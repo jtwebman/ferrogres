@@ -143,6 +143,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: load upstream `.po` files (`src/backend/po/*.po`), look up msgid → msgstr (incl. plural forms), render per language; separate client vs. log language; stable message ID (hash of msgid, document it) sent as an extra ErrorResponse field (pick an unused field code, note it in `DEVIATIONS.md`).
 - done when: tests render a known message in German and English from the same `PgError`.
 
+### P1-14 guc — configuration parameters
+- status: doing (agent p1-guc)
+- owns: crates/guc
+- do: generate the full parameter table from `upstream/src/backend/utils/misc/guc_parameters.dat` at build time (name, type, context, flags incl. GUC_REPORT, default, min/max, units, enum options from `guc_tables.c`). Value parsing and SHOW formatting exactly like `guc.c` (units `kB/MB/GB/TB`, `us/ms/s/min/h/d`, rounding, bool spellings, enum matching, list values), all the upstream messages (`unrecognized configuration parameter "%s"`, `invalid value for parameter "%s": "%s"`, `%d%s%s is outside the valid range…`, context errors like `parameter "%s" cannot be changed now`). Per-session state with set/reset/RESET ALL, transaction-scoped SET LOCAL stacking (`NewGUCNestLevel`/`AtEOXact_GUC` semantics), source priority (default < file < database < user < client < session), `postgresql.conf` + `postgresql.auto.conf` parsing (`guc-file.l`). Check hooks only for what phase 1 needs (DateStyle, client_encoding, TimeZone name check can be stubbed with a `ponytail:` note).
+- done when: tests cover parsing/formatting/units/errors against values from `upstream/src/test/regress/expected/guc.out`, and a stock-initdb `postgresql.conf` loads with the same SHOW values as stock for every reported parameter.
+
 ### P1-13 first regression files pass
 - status: todo
 - deps: P1-8, P1-9, P1-10
@@ -165,6 +171,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-2 `crates/server`: `ferrogres -D dir -p port -k sockdir [-h addr] [-c k=v]`; stock psql connects and gets `ERROR: query execution is not implemented yet` (0A000). ParameterStatus matches stock 19.0 byte for byte except TimeZone (no postgresql.conf yet → P1-14). Query glue goes in `session.rs` `command_loop`; `flags.cancel` per query. Socket paths on macOS must be < ~104 bytes. `scripts/ferro-regress.sh [--check|--save]` builds+runs ferrogres and the suite; it's in `scripts/check.sh`. Pass count: **0/243** (pg_regress bails at `DROP DATABASE IF EXISTS`).
 - P1-6 `crates/types`: `Datum = ByVal(u64) | ByRef(Arc<[u8]>)` (untyped; NULL is `Option<Datum>`; ByRef holds bytes without the varlena header, bpchar padded, name 64 bytes). `type_io(oid)` for in/out/recv/send, `builtin(prosrc)` registry (~330 strict fns). Float output matches libpgcommon on ~6M values. Storage: by-value = LE bytes zero-extended; varlena alignment rule (nonzero first byte = no pad); TOAST values error FEATURE_NOT_SUPPORTED but `total_size` works. Typmod for char(n)/varchar(n) = n+4. C collation only.
 - P1-3b Checked lexer against 19.0: `standard_conforming_strings` can't be turned off in 19 either and `escape_string_warning` is gone; scan.l/parser.c/scansup.c/kwlist.h identical to the old pin. Comments only.
 - P1-3 `crates/parser` lexer: lazy `TokenStream` (pull one token at a time so lexer errors surface where upstream's do), `scanner_yyerror` for syntax errors, keywords from kwlist.h with category/bare_label. Ints that overflow i32 arrive as `FConst`. Collect notices with `take_notices()` even when parsing fails. `errors::Arg::Msg` lets a msgid nest inside another.
