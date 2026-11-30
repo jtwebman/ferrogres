@@ -28,6 +28,7 @@ At most three agents work at once.
   Cite the file you matched (e.g. `// matches src/backend/utils/adt/int.c int4in`).
 - Workspace: one crate per area under `crates/`, picked up by the `crates/*` glob.
   Crate names are short and plain (`wire`, `parser`, `storage`), no `ferrogres-` prefix.
+  Every crate's Cargo.toml has `[lints] workspace = true`.
 - Errors: use the `errors` crate. Message strings are the **exact upstream msgid**
   (printf style, `%s`), so upstream `.po` translations apply:
   `error!(sqlstate::SYNTAX_ERROR, "syntax error at or near \"%s\"", tok).position(p)`.

@@ -7,3 +7,6 @@ publish.workspace = true
 
 [dependencies]
 errors = { path = "../errors" }
+
+[lints]
+workspace = true

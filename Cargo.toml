@@ -6,3 +6,7 @@ members = ["crates/*"]
 edition = "2024"
 license = "PostgreSQL"
 publish = false
+
+# Crates opt in with `[lints] workspace = true`.
+[workspace.lints.clippy]
+result_large_err = "allow" # PgError is big; errors are the cold path
