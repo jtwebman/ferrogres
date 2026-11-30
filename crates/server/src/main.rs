@@ -6,6 +6,7 @@
 //! [-c name=value | --name=value]...`
 
 mod session;
+mod signals;
 
 use errors::{PgError, report, sqlstate};
 use session::{Gucs, log, set_guc};
@@ -53,6 +54,15 @@ fn main() {
 }
 
 fn start() -> Result<(), PgError> {
+    // Before any thread exists, so every thread inherits the blocked mask.
+    let signals = signals::Signals::block(&[signals::SIGINT, signals::SIGTERM]).map_err(|e| {
+        report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not set up signal handlers: %s",
+            e.to_string()
+        )
+    })?;
     let (data_dir, gucs) = parse_args(std::env::args().skip(1))?;
     if !data_dir.is_dir() {
         return Err(report!(
@@ -141,24 +151,12 @@ fn start() -> Result<(), PgError> {
         ));
     }
 
-    let mut signals = signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-    ])
-    .map_err(|e| {
-        report!(
-            Fatal,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "could not set up signal handlers: %s",
-            e.to_string()
-        )
-    })?;
     log(&report!(
         Log,
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is ready to accept connections"
     ));
-    if signals.forever().next().is_some() {
+    if signals.wait().is_ok() {
         shutdown(&shared, &socket_files);
     }
     Ok(())

@@ -12,8 +12,6 @@ path = "src/main.rs"
 [dependencies]
 errors = { path = "../errors" }
 wire = { path = "../wire" }
-# SIGINT/SIGTERM handling without unsafe code in this crate.
-signal-hook = "0.4"
 
 [lints]
 workspace = true

@@ -38,7 +38,9 @@ At most three agents work at once.
   makes threads, the embedded library, and WASM possible later.
 - File I/O for relations goes through the storage crate's smgr module only (WASM swaps it).
 - `unsafe` is allowed, but a crate containing it must have a fuzz target under
-  `fuzz/fuzz_targets/<crate>_*.rs`. CI checks this.
+  `fuzz/fuzz_targets/<crate>_*.rs`; `scripts/check.sh` checks this. Only exception: a
+  tiny file of plain OS calls with no input data, marked `// unsafe-ffi-only: <reason>`
+  (e.g. `crates/server/src/signals.rs`). Prefer that over adding a crate like `libc`.
 - Few dependencies. Ask (via `## Questions`) before adding a big one.
 - Output must match upstream byte for byte unless listed in `DEVIATIONS.md` with a
   patched expected file under `tests/overrides/`.
