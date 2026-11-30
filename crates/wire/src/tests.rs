@@ -563,7 +563,7 @@ fn error_response_fields() {
 }
 
 /// Truncations, byte flips and random bytes never panic (cheap stand-in for
-/// a fuzzer; the crate has no `unsafe`).
+/// a fuzzer; no fuzz target needed while the crate stays safe Rust).
 #[test]
 fn garbage_never_panics() {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
