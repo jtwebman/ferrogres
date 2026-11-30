@@ -44,7 +44,11 @@ At most three agents work at once.
 
 ## Commands
 
-- `scripts/build-upstream.sh` — build stock Postgres into `build/pg-install` (reference
+- `scripts/build-upstream.sh` — build stock Postgres into `build/pg-install` of the main checkout (shared by worktrees; reference
   server, `initdb`, `psql`, `pg_regress`). Bins: `build/pg-install/bin`.
 - `scripts/check.sh` — fmt, clippy, tests, unsafe-needs-fuzz. Run before landing.
   There is no GitHub CI on purpose (CPU credits); checks run locally.
+- `scripts/stock-server.sh start [port]` — stock reference server (default port 54320,
+  socket dir `build/sock`, user `postgres`, trust auth).
+- `scripts/regress.sh [--check|--save] [port]` — upstream regression suite against a
+  running server; prints `passed/total`. Stock passes 243/243.

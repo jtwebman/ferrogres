@@ -3,13 +3,15 @@
 # Usage: scripts/check-world.sh [extra meson test args]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+# build/ lives in the main checkout, shared by all worktrees.
+build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 export PERL5LIB="$HOME/perl5/lib/perl5${PERL5LIB:+:$PERL5LIB}"
 start=$(date +%s)
-meson test -C "$root/build/pg" -q --print-errorlogs --num-processes "$(sysctl -n hw.ncpu)" "$@" \
-  > "$root/build/check-world.log" 2>&1 || true
+meson test -C "$build/pg" -q --print-errorlogs --num-processes "$(sysctl -n hw.ncpu)" "$@" \
+  > "$build/check-world.log" 2>&1 || true
 echo "elapsed: $(( $(date +%s) - start ))s"
 # Per-suite pass/fail from meson's JSON log.
-python3 - "$root/build/pg/meson-logs/testlog.json" <<'PY'
+python3 - "$build/pg/meson-logs/testlog.json" <<'PY'
 import json, sys, collections
 c = collections.defaultdict(collections.Counter)
 fails = []

@@ -55,7 +55,7 @@ so we get pg_type/pg_proc/pg_operator for free. Our own initdb comes later (P2).
 Writes in phase 1 have no WAL yet (P2 adds it).
 
 ### P1-1 wire — protocol messages
-- status: doing (agent p1-wire)
+- status: done
 - owns: crates/wire
 - do: encode/decode every frontend and backend message of protocol 3.0 and 3.2 (`upstream/doc/src/sgml/protocol.sgml`): startup packet, SSLRequest/GSSENCRequest, CancelRequest (3.2 variable-length key), NegotiateProtocolVersion, all Authentication* (incl. SASL), simple and extended query, COPY, notices/errors (all field codes), ParameterStatus, BackendKeyData, NotificationResponse, FunctionCall. Pure: works over `Read`/`Write` and byte buffers, no sockets. Max message length checks like upstream (`pq_getmessage`).
 - done when: round-trip tests for every message; malformed input returns an error, never panics; `PgError` → ErrorResponse/NoticeResponse encoding.
@@ -116,7 +116,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create table + insert through our server, stop it, and stock `postgres` (after we write a clean `pg_control`) reads the rows. Document what's not crash-safe yet.
 
 ### P1-10 regress harness and pass count
-- status: todo
+- status: done
 - deps: P0-1
 - owns: scripts/regress.sh, tests/passcount.txt
 - do: run upstream `pg_regress` (`--use-existing`, `--host/--port`, `--schedule`, `--outputdir build/regress`) against a running server; also isolation via `pg_isolation_regress`. Print `passed/total`, write `tests/passcount.txt`; `--check` fails if lower than the committed count. Apply `tests/overrides/` expected files. Works against stock now (sanity), ours later.
@@ -139,7 +139,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 ### P1-13 first regression files pass
 - status: todo
 - deps: P1-8, P1-9, P1-10
-- do: get `test_setup` + `boolean` passing. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
+- do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
 ## Phase 2 — Storage core (split when reached)
 Buffer manager, WAL (same record format), checkpoints and recovery, MVCC snapshots, subtransactions, multixacts, TOAST, FSM/VM, VACUUM, btree, our own initdb (bootstrap from `postgres.bki` data). Test: data folders swap both ways with stock.
@@ -157,6 +157,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-1 `crates/wire`: all 3.0/3.2 messages. Strings are raw bytes; startup policy (user required, `_pq_` options, NegotiateProtocolVersion, cancel key length by version, rejecting `p` outside auth, direct-SSL peek) is the server's job — see the crate docs. `p q F L R` error fields not sent yet.
+- P1-10 `scripts/regress.sh` + `scripts/stock-server.sh`: stock passes 243/243 (~3 min). `--save` only for ferrogres. pg_regress must NOT get `--use-existing` (it then skips CREATE DATABASE).
 - P0-3 `scripts/check.sh` = fmt + clippy + tests + unsafe-needs-fuzz. Run it before landing.
 - P0-1 Stock Postgres 20devel builds with meson (`scripts/build-upstream.sh`); needs brew `meson ninja bison pkgconf icu4c` and Perl `IPC::Run` in `~/perl5` (cpanm --local-lib).
 - P0-0 Workspace + `errors` crate (SqlState from errcodes.txt, `PgError`, printf-style msgids), CLAUDE.md, this backlog.
