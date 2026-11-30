@@ -80,8 +80,10 @@ pub enum BackslashQuote {
     SafeEncoding,
 }
 
-/// Session settings the lexer reads. `standard_conforming_strings` is always on
-/// in Postgres 20 (setting it off is an error), so it is not an option here.
+/// Session settings the lexer reads. Not here: `standard_conforming_strings`,
+/// which Postgres 19 only allows to be on (`check_standard_conforming_strings`
+/// rejects off: "non-standard string literals are not supported"), and
+/// `escape_string_warning`, which 19 no longer has. scan.l has no code for either.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LexerOptions {
     pub backslash_quote: BackslashQuote,

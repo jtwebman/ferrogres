@@ -225,7 +225,7 @@ fn plain_strings() {
     assert_eq!(toks("'a'\n"), [s("a")]);
     assert_eq!(toks("'a'-1"), [s("a"), Char('-'), IConst(1)]);
     assert_eq!(toks("'a'\n-1"), [s("a"), Char('-'), IConst(1)]);
-    assert_eq!(toks(r"'a\n'"), [s("a\\n")]); // standard_conforming_strings is always on
+    assert_eq!(toks(r"'a\n'"), [s("a\\n")]); // standard_conforming_strings is always on in 19
     // strings.out: the third line is a separate token, and the grammar's error
     // text is exactly its span.
     let sql = "SELECT 'first line'\n' - next line' /* this comment is not allowed here */\n' - third line'\n\tAS \"Illegal comment within continuation\";";
