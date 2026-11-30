@@ -4,7 +4,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 bad=0
 for c in "$root"/crates/*/; do
   name=$(basename "$c")
-  if grep -rqE '\bunsafe\b' "$c/src" 2>/dev/null; then
+  if grep -rqE '\bunsafe[[:space:]]*([{(]|fn\b|impl\b|trait\b|extern\b)' "$c/src" 2>/dev/null; then
     ls "$root"/fuzz/fuzz_targets/"$name"_*.rs >/dev/null 2>&1 || { echo "crate '$name' uses unsafe but has no fuzz/fuzz_targets/${name}_*.rs"; bad=1; }
   fi
 done

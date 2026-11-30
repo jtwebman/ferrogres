@@ -73,6 +73,9 @@ pub enum Arg {
     Int(i64),
     UInt(u64),
     Float(f64),
+    /// A nested message, itself a msgid (e.g. scan.l's `"%s at or near \"%s\""`
+    /// takes `"syntax error"`). Rendered with `%s`.
+    Msg(Msg),
 }
 
 macro_rules! arg_from {
@@ -98,6 +101,11 @@ impl From<&String> for Arg {
         Arg::Str(v.clone())
     }
 }
+impl From<Msg> for Arg {
+    fn from(v: Msg) -> Arg {
+        Arg::Msg(v)
+    }
+}
 impl From<char> for Arg {
     fn from(v: char) -> Arg {
         Arg::Str(v.to_string())
@@ -112,6 +120,13 @@ pub struct Msg {
 }
 
 impl Msg {
+    /// A message with no arguments.
+    pub fn new(id: &'static str) -> Msg {
+        Msg {
+            id,
+            args: Vec::new(),
+        }
+    }
     /// Render with a translated format string (or `self.id` for English).
     pub fn render_with(&self, fmt: &str) -> String {
         printf(fmt, &self.args)
@@ -302,7 +317,7 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
                 Some(Arg::UInt(v)) => *v as i128,
                 Some(Arg::Float(v)) => *v as i128,
                 Some(Arg::Str(s)) => s.parse().unwrap_or(0),
-                None => 0,
+                Some(Arg::Msg(_)) | None => 0,
             }
         };
         let mut s = match conv {
@@ -312,6 +327,7 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
                     Some(Arg::Int(v)) => v.to_string(),
                     Some(Arg::UInt(v)) => v.to_string(),
                     Some(Arg::Float(v)) => v.to_string(),
+                    Some(Arg::Msg(m)) => m.render(),
                     None => "(null)".into(),
                 };
                 if let Some(p) = prec {
@@ -399,6 +415,10 @@ mod tests {
             "1 -2 3 ff"
         );
         assert_eq!(printf("%.2f", &a(args![1.005f64])), "1.00");
+        assert_eq!(
+            printf("%s at end of input", &a(args![Msg::new("syntax error")])),
+            "syntax error at end of input"
+        );
     }
 
     #[test]
