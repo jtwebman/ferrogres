@@ -49,6 +49,15 @@ Some things never change, because apps and tools depend on them:
 - The structure of `EXPLAIN (FORMAT JSON)` (tools parse it).
 - Query results, except where SQL leaves the row order undefined.
 
+## i18n
+
+Every message a person reads goes through one message catalog: errors, notices, hints, and log lines. The only things that stay untranslated are the SQL language and the names apps rely on: keywords, function names, config names, and SQLSTATE codes.
+
+- **English text matches upstream,** so the tests still pass.
+- **Start with upstream's translations.** Postgres already has 15 languages for about 6,900 server messages, as gettext `.po` files under the same license. We import them, so we keep the `.po` format.
+- **Better than upstream:** the client's language and the server log's language are set separately. Upstream uses one setting (`lc_messages`) for both, so only a superuser can change it. With ours, any user can choose their language while the log stays in one language for admins.
+- **A stable message ID on each error,** sent as an extra error field. The protocol tells clients to ignore fields they don't know, so old drivers won't break. Apps get to match on the ID instead of the translated text.
+
 ## How we get test signal early
 
 A blank page gives no test signal until the server can run. So we build one thin slice that works end to end first, then widen it:
