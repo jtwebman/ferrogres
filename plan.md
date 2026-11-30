@@ -1,6 +1,4 @@
-# postgres-rs plan
-
-(Working name. See question 1.)
+# Ferrogres plan
 
 ## Goal
 
@@ -19,7 +17,7 @@ Done means:
 - **Only Postgres 20.** We don't read older data folders, and there's no pg_upgrade from older versions. To move from an older version, upgrade with stock Postgres first, then open the folder with ours.
 - **Keep the wire protocol, drop the libpq C API.** Every driver (JDBC, psycopg, node-postgres, sqlx) talks the wire protocol, and so do upstream's tests, so the protocol stays, both versions 3.0 and 3.2. The libpq C library and its API go away. We'll write our own Rust client.
 - **`unsafe` is allowed anywhere.** Any module with `unsafe` must have its own fuzz target, and CI checks for it.
-- **Repo is public.** https://github.com/jtwebman/postgres-rs
+- **Repo is public.** https://github.com/jtwebman/ferrogres
 
 ## Scope (C lines in upstream, for size only)
 
@@ -79,6 +77,6 @@ A blank page gives no test signal until the server can run. So we build one thin
 
 About 2,000 to 4,000 AI hours. A blank page means we read and understand the C code instead of translating it line by line. Dropping libpq and old versions saves a little. Phase 1 will give us a real rate, and we'll update this then.
 
-## Open questions
+## Name
 
-1. **Name?** Both "Rust" and "Postgres" are trademarks, and both ban using them in a product name without permission. "Rustgres" is already a crate, and other repos use it too, including another Rust Postgres server. Free options: **Ferrogres**, **Oxigres**, **Irongres**, **TuskDB**.
+Ferrogres. Ferro means iron, and rust is iron oxide. It avoids both the "Rust" and "Postgres" trademarks.
