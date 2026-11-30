@@ -1,0 +1,674 @@
+//! `real` and `double precision`; matches src/backend/utils/adt/float.c,
+//! src/include/utils/float.h, src/common/{d2s.c,f2s.c} (output format) and
+//! glibc's strtod/strtof (input syntax).
+
+use std::cmp::Ordering;
+use std::str::FromStr;
+
+use crate::int::division_by_zero;
+use crate::{PgError, Result, getarray, is_space};
+use errors::{error, sqlstate};
+
+trait Float: FromStr + Copy {
+    fn is_inf(self) -> bool;
+    fn is_zero(self) -> bool;
+    const NAN: Self;
+}
+impl Float for f32 {
+    fn is_inf(self) -> bool {
+        self.is_infinite()
+    }
+    fn is_zero(self) -> bool {
+        self == 0.0
+    }
+    const NAN: f32 = f32::NAN;
+}
+impl Float for f64 {
+    fn is_inf(self) -> bool {
+        self.is_infinite()
+    }
+    fn is_zero(self) -> bool {
+        self == 0.0
+    }
+    const NAN: f64 = f64::NAN;
+}
+
+/// Length of the longest prefix glibc `strtod` accepts (0 if none): sign,
+/// then `inf`/`infinity`/`nan`/`nan(chars)` or decimal digits with optional
+/// point and exponent.
+// ponytail: no hex floats ("0x1p3"); glibc takes them, upstream calls them unportable.
+fn strtod_prefix(b: &[u8]) -> usize {
+    let mut i = matches!(b.first(), Some(b'+' | b'-')) as usize;
+    let rest = &b[i..];
+    let starts =
+        |w: &str| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w.as_bytes());
+    if starts("infinity") {
+        return i + 8;
+    }
+    if starts("inf") {
+        return i + 3;
+    }
+    if starts("nan") {
+        let j = i + 3;
+        if b.get(j) == Some(&b'(') {
+            let k = b[j + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count();
+            if b.get(j + 1 + k) == Some(&b')') {
+                return j + 2 + k;
+            }
+        }
+        return j;
+    }
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i - start
+    };
+    let mut n = digits(&mut i);
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        n += digits(&mut i);
+    }
+    if n == 0 {
+        return 0;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if digits(&mut j) > 0 {
+            i = j;
+        }
+    }
+    i
+}
+
+/// `float8in_internal` / `float4in_internal`.
+fn float_in<T: Float>(orig: &str, typname: &str, out_of_range: fn(&str) -> PgError) -> Result<T> {
+    let invalid = || {
+        error!(
+            sqlstate::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type %s: \"%s\"", typname, orig
+        )
+    };
+    let num = orig.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
+    let end = strtod_prefix(num.as_bytes());
+    if end == 0 {
+        return Err(invalid());
+    }
+    let tok = &num[..end];
+    let unsigned = tok.trim_start_matches(['+', '-']);
+    let val = if unsigned.starts_with(['n', 'N']) {
+        T::NAN
+    } else {
+        let v: T = tok.parse().map_err(|_| invalid())?;
+        let special = unsigned.starts_with(['i', 'I']);
+        let mantissa = tok.split(['e', 'E']).next().unwrap();
+        // strtod's ERANGE: overflow to infinity, or a nonzero input that
+        // rounded to zero. (Subnormal results are fine.)
+        if !special
+            && (v.is_inf() || (v.is_zero() && mantissa.bytes().any(|c| matches!(c, b'1'..=b'9'))))
+        {
+            return Err(out_of_range(tok));
+        }
+        v
+    };
+    if !num[end..].bytes().all(is_space) {
+        return Err(invalid());
+    }
+    Ok(val)
+}
+
+pub fn float4in(s: &str) -> Result<f32> {
+    float_in(s, "real", |n| {
+        error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "\"%s\" is out of range for type real", n
+        )
+    })
+}
+
+pub fn float8in(s: &str) -> Result<f64> {
+    float_in(s, "double precision", |n| {
+        error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "\"%s\" is out of range for type double precision", n
+        )
+    })
+}
+
+/// What the shortest-output search needs from f32/f64.
+trait Bits: Float + std::fmt::LowerExp + PartialEq {
+    const MAX_DIGITS: usize;
+    /// `(m, e, narrow_below)`: the value is `m * 2^e`; `narrow_below` when
+    /// the gap to the next lower float is half the gap above (a power of 2).
+    fn decompose(self) -> (u64, i32, bool);
+}
+impl Bits for f32 {
+    const MAX_DIGITS: usize = 9;
+    fn decompose(self) -> (u64, i32, bool) {
+        let b = self.to_bits();
+        let (frac, exp) = ((b & 0x7F_FFFF) as u64, ((b >> 23) & 0xFF) as i32);
+        if exp == 0 {
+            (frac, -149, false)
+        } else {
+            (frac | 1 << 23, exp - 150, frac == 0 && exp > 1)
+        }
+    }
+}
+impl Bits for f64 {
+    const MAX_DIGITS: usize = 17;
+    fn decompose(self) -> (u64, i32, bool) {
+        let b = self.to_bits();
+        let (frac, exp) = (b & 0xF_FFFF_FFFF_FFFF, ((b >> 52) & 0x7FF) as i32);
+        if exp == 0 {
+            (frac, -1074, false)
+        } else {
+            (frac | 1 << 52, exp - 1075, frac == 0 && exp > 1)
+        }
+    }
+}
+
+/// Whether `d * 10^e10 == n * 2^e2` exactly, for odd `n`.
+fn dec_eq_bin(d: u64, e10: i32, n: u64, e2: i32) -> bool {
+    if d == 0 {
+        return false;
+    }
+    let (mut d, mut twos, mut fives) = (d, 0, 0);
+    while d % 2 == 0 {
+        d /= 2;
+        twos += 1;
+    }
+    while d % 5 == 0 {
+        d /= 5;
+        fives += 1;
+    }
+    // d * 2^(twos+e10) * 5^(fives+e10), d coprime to 10.
+    if twos + e10 != e2 || fives + e10 < 0 {
+        return false;
+    }
+    let mut x = d as u128;
+    for _ in 0..fives + e10 {
+        x *= 5;
+        if x > n as u128 {
+            return false;
+        }
+    }
+    x == n as u128
+}
+
+/// `d * 10^e10` rounds to `v` and is not exactly on either rounding
+/// boundary: Postgres' Ryu (`STRICTLY_SHORTEST 0`, src/common/ryu_common.h)
+/// never accepts a boundary, even where round-half-even would.
+fn strictly_inside<T: Bits>(v: T, d: u64, e10: i32) -> bool {
+    if format!("{d}e{e10}").parse::<T>().ok() != Some(v) {
+        return false;
+    }
+    let (m, e2, narrow) = v.decompose();
+    let below = if narrow {
+        dec_eq_bin(d, e10, 4 * m - 1, e2 - 2)
+    } else {
+        dec_eq_bin(d, e10, 2 * m - 1, e2 - 1)
+    };
+    !below && !dec_eq_bin(d, e10, 2 * m + 1, e2 - 1)
+}
+
+/// Rust's `{:e}` / `{:.Ne}` output as `(digits, exponent of the last digit)`.
+fn parse_sci(s: &str) -> (u64, i32) {
+    let (mant, exp) = s.split_once('e').unwrap();
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    (
+        digits.parse().unwrap(),
+        exp.parse::<i32>().unwrap() - (digits.len() as i32 - 1),
+    )
+}
+
+/// Shortest digits that round-trip, as Postgres' Ryu picks them, for a
+/// finite positive `v`: `(digits without trailing zeros, exponent of last digit)`.
+/// Rust's shortest output gives the minimum length (nothing shorter rounds
+/// to `v`), but it may sit on a boundary or break a tie the other way; so
+/// from that length up take the correctly rounded (half-even) value, or its
+/// neighbor, that is strictly inside, as Ryu does.
+/// (Checked against libpgcommon on 6M random floats and doubles.)
+// ponytail: a few format/parse round trips per value (~1us); port Ryu if float output shows up in profiles.
+fn shortest_digits<T: Bits>(v: T) -> (u64, i32) {
+    let len = parse_sci(&format!("{v:e}")).0.to_string().len();
+    let (mut d, mut e) = parse_sci(&format!("{:.*e}", T::MAX_DIGITS - 1, v));
+    'search: for p in len..=T::MAX_DIGITS {
+        let (c, ce) = parse_sci(&format!("{:.*e}", p - 1, v));
+        for cand in [c, c + 1, c - 1] {
+            if strictly_inside(v, cand, ce) {
+                (d, e) = (cand, ce);
+                break 'search;
+            }
+        }
+    }
+    while d % 10 == 0 && d != 0 {
+        d /= 10;
+        e += 1;
+    }
+    (d, e)
+}
+
+/// Shortest output laid out like src/common/d2s.c `to_chars`: fixed
+/// notation when the decimal exponent is in `-4..fixed_below`, else
+/// `d.ddde+XX`. `v` is finite.
+fn shortest<T: Bits>(v: T, neg: bool, fixed_below: i32) -> String {
+    let (digits, exp) = if v.is_zero() {
+        ("0".to_string(), 0)
+    } else {
+        let (d, e) = shortest_digits(v);
+        let digits = d.to_string();
+        let exp = e + digits.len() as i32 - 1;
+        (digits, exp)
+    };
+    let mut out = String::with_capacity(24);
+    if neg {
+        out.push('-');
+    }
+    if (-4..fixed_below).contains(&exp) {
+        if exp < 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', (-exp - 1) as usize));
+            out.push_str(&digits);
+        } else {
+            let int_len = exp as usize + 1;
+            if digits.len() <= int_len {
+                out.push_str(&digits);
+                out.extend(std::iter::repeat_n('0', int_len - digits.len()));
+            } else {
+                out.push_str(&digits[..int_len]);
+                out.push('.');
+                out.push_str(&digits[int_len..]);
+            }
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push_str(&format!(
+            "e{}{:02}",
+            if exp < 0 { '-' } else { '+' },
+            exp.abs()
+        ));
+    }
+    out
+}
+
+/// `pg_strfromd`: C `%.*g` with precision clamped to 1..=32, plus
+/// NaN/Infinity spelled the Postgres way.
+fn strfromd(v: f64, precision: i32) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let a = v.abs();
+    if a.is_infinite() {
+        return format!("{sign}Infinity");
+    }
+    let p = precision.clamp(1, 32);
+    let e = format!("{:.*e}", (p - 1) as usize, a);
+    let (mant, x) = e.split_once('e').unwrap();
+    let x: i32 = x.parse().unwrap();
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if x < -4 || x >= p {
+        format!(
+            "{sign}{}e{}{:02}",
+            trim(mant),
+            if x < 0 { '-' } else { '+' },
+            x.abs()
+        )
+    } else {
+        format!("{sign}{}", trim(&format!("{:.*}", (p - 1 - x) as usize, a)))
+    }
+}
+
+fn special(v: f64) -> Option<&'static str> {
+    if v.is_nan() {
+        Some("NaN")
+    } else if v.is_infinite() {
+        Some(if v > 0.0 { "Infinity" } else { "-Infinity" })
+    } else {
+        None
+    }
+}
+
+/// `float4out`; `extra_float_digits` > 0 means shortest exact output.
+pub fn float4out(v: f32, extra_float_digits: i32) -> String {
+    if extra_float_digits > 0 {
+        special(v as f64).map_or_else(|| shortest(v.abs(), v.is_sign_negative(), 6), String::from)
+    } else {
+        strfromd(v as f64, 6 + extra_float_digits)
+    }
+}
+
+/// `float8out_internal`.
+pub fn float8out(v: f64, extra_float_digits: i32) -> String {
+    if extra_float_digits > 0 {
+        special(v).map_or_else(|| shortest(v.abs(), v.is_sign_negative(), 15), String::from)
+    } else {
+        strfromd(v, 15 + extra_float_digits)
+    }
+}
+
+pub fn float4recv(buf: &mut &[u8]) -> Result<f32> {
+    getarray(buf).map(f32::from_be_bytes)
+}
+pub fn float8recv(buf: &mut &[u8]) -> Result<f64> {
+    getarray(buf).map(f64::from_be_bytes)
+}
+pub fn float4send(v: f32) -> Vec<u8> {
+    v.to_be_bytes().into()
+}
+pub fn float8send(v: f64) -> Vec<u8> {
+    v.to_be_bytes().into()
+}
+
+fn overflow() -> PgError {
+    error!(
+        sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "value out of range: overflow"
+    )
+}
+fn underflow() -> PgError {
+    error!(
+        sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "value out of range: underflow"
+    )
+}
+
+/// The checked operators of src/include/utils/float.h.
+macro_rules! float_ops {
+    ($t:ty; $pl:ident $mi:ident $mul:ident $div:ident) => {
+        pub fn $pl(a: $t, b: $t) -> Result<$t> {
+            let r = a + b;
+            if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+                return Err(overflow());
+            }
+            Ok(r)
+        }
+        pub fn $mi(a: $t, b: $t) -> Result<$t> {
+            let r = a - b;
+            if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+                return Err(overflow());
+            }
+            Ok(r)
+        }
+        pub fn $mul(a: $t, b: $t) -> Result<$t> {
+            let r = a * b;
+            if r.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+                return Err(overflow());
+            }
+            if r == 0.0 && a != 0.0 && b != 0.0 {
+                return Err(underflow());
+            }
+            Ok(r)
+        }
+        pub fn $div(a: $t, b: $t) -> Result<$t> {
+            if b == 0.0 && !a.is_nan() {
+                return Err(division_by_zero());
+            }
+            let r = a / b;
+            if r.is_infinite() && !a.is_infinite() {
+                return Err(overflow());
+            }
+            if r == 0.0 && a != 0.0 && !b.is_infinite() {
+                return Err(underflow());
+            }
+            Ok(r)
+        }
+    };
+}
+
+float_ops!(f32; float4pl float4mi float4mul float4div);
+float_ops!(f64; float8pl float8mi float8mul float8div);
+
+macro_rules! float48_ops {
+    ($a:ty, $b:ty; $pl:ident $mi:ident $mul:ident $div:ident) => {
+        pub fn $pl(a: $a, b: $b) -> Result<f64> {
+            float8pl(a as f64, b as f64)
+        }
+        pub fn $mi(a: $a, b: $b) -> Result<f64> {
+            float8mi(a as f64, b as f64)
+        }
+        pub fn $mul(a: $a, b: $b) -> Result<f64> {
+            float8mul(a as f64, b as f64)
+        }
+        pub fn $div(a: $a, b: $b) -> Result<f64> {
+            float8div(a as f64, b as f64)
+        }
+    };
+}
+
+float48_ops!(f32, f64; float48pl float48mi float48mul float48div);
+float48_ops!(f64, f32; float84pl float84mi float84mul float84div);
+
+/// NaN-aware total order: all NaNs are equal and sort above everything else
+/// (`float8_eq`, `float8_lt`, ... and `btfloat8cmp`). `-0 == 0`.
+pub fn float8_cmp(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => a.partial_cmp(&b).unwrap(),
+    }
+}
+
+/// Same order for float4 (widening is exact, so mixed compares use this too).
+pub fn float4_cmp(a: f32, b: f32) -> Ordering {
+    float8_cmp(a as f64, b as f64)
+}
+
+pub fn float8larger(a: f64, b: f64) -> f64 {
+    if float8_cmp(a, b) == Ordering::Greater {
+        a
+    } else {
+        b
+    }
+}
+pub fn float8smaller(a: f64, b: f64) -> f64 {
+    if float8_cmp(a, b) == Ordering::Less {
+        a
+    } else {
+        b
+    }
+}
+pub fn float4larger(a: f32, b: f32) -> f32 {
+    if float4_cmp(a, b) == Ordering::Greater {
+        a
+    } else {
+        b
+    }
+}
+pub fn float4smaller(a: f32, b: f32) -> f32 {
+    if float4_cmp(a, b) == Ordering::Less {
+        a
+    } else {
+        b
+    }
+}
+
+// Casts.
+
+pub fn dtof(v: f64) -> Result<f32> {
+    let r = v as f32;
+    if r.is_infinite() && !v.is_infinite() {
+        return Err(overflow());
+    }
+    if r == 0.0 && v != 0.0 {
+        return Err(underflow());
+    }
+    Ok(r)
+}
+
+/// Round half to even (C `rint`), then range check like `FLOAT8_FITS_IN_INT*`.
+fn float_to_int(v: f64, min: f64, oor: fn() -> PgError) -> Result<f64> {
+    let r = v.round_ties_even();
+    if r.is_nan() || !(r >= min && r < -min) {
+        return Err(oor());
+    }
+    Ok(r)
+}
+fn smallint_oor() -> PgError {
+    error!(
+        sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "smallint out of range"
+    )
+}
+fn integer_oor() -> PgError {
+    error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range")
+}
+fn bigint_oor() -> PgError {
+    error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range")
+}
+
+pub fn dtoi2(v: f64) -> Result<i16> {
+    float_to_int(v, i16::MIN as f64, smallint_oor).map(|r| r as i16)
+}
+pub fn dtoi4(v: f64) -> Result<i32> {
+    float_to_int(v, i32::MIN as f64, integer_oor).map(|r| r as i32)
+}
+pub fn dtoi8(v: f64) -> Result<i64> {
+    float_to_int(v, i64::MIN as f64, bigint_oor).map(|r| r as i64)
+}
+// float4 -> int: rint in float4 then the same check; widening to f64 is exact.
+pub fn ftoi2(v: f32) -> Result<i16> {
+    dtoi2(v.round_ties_even() as f64)
+}
+pub fn ftoi4(v: f32) -> Result<i32> {
+    dtoi4(v.round_ties_even() as f64)
+}
+pub fn ftoi8(v: f32) -> Result<i64> {
+    dtoi8(v.round_ties_even() as f64)
+}
+
+// Rounding and friends.
+
+pub fn dround(v: f64) -> f64 {
+    v.round_ties_even()
+}
+pub fn dtrunc(v: f64) -> f64 {
+    v.trunc()
+}
+pub fn dsign(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+pub fn dsqrt(v: f64) -> Result<f64> {
+    if v < 0.0 {
+        return Err(error!(
+            sqlstate::INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+            "cannot take square root of a negative number"
+        ));
+    }
+    Ok(v.sqrt())
+}
+pub fn dcbrt(v: f64) -> f64 {
+    v.cbrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(r: Result<impl std::fmt::Debug>) -> String {
+        r.unwrap_err().message.render()
+    }
+
+    #[test]
+    fn input() {
+        assert_eq!(float8in("  1004.30  ").unwrap(), 1004.3);
+        assert_eq!(float8in("-INFINiTY").unwrap(), f64::NEG_INFINITY);
+        assert!(float8in(" nan(123) ").unwrap().is_nan());
+        assert_eq!(
+            float8in("1e").unwrap_err().message.render(),
+            "invalid input syntax for type double precision: \"1e\""
+        );
+        assert_eq!(float8in("1.e+5").unwrap(), 1e5);
+        assert_eq!(
+            msg(float8in(" -10e-400")),
+            "\"-10e-400\" is out of range for type double precision"
+        );
+        assert_eq!(float8in("0e-400").unwrap(), 0.0);
+        assert_eq!(float8in("4.9e-324").unwrap(), 5e-324);
+        assert_eq!(
+            msg(float4in("10e-70")),
+            "\"10e-70\" is out of range for type real"
+        );
+        assert_eq!(float4in("7038531e-32").unwrap().to_bits(), 0x15ae43fd);
+        assert_eq!(
+            msg(float4in("infinit")),
+            "invalid input syntax for type real: \"infinit\""
+        );
+    }
+
+    #[test]
+    fn output() {
+        assert_eq!(float8out(1e20, 1), "1e+20");
+        assert_eq!(float8out(1e15, 1), "1e+15");
+        assert_eq!(float8out(123456789012345.0, 1), "123456789012345");
+        assert_eq!(float8out(1e-4, 1), "0.0001");
+        assert_eq!(float8out(1e-5, 1), "1e-05");
+        assert_eq!(float8out(-0.0, 1), "-0");
+        assert_eq!(float8out(1.2345678901234e200, 1), "1.2345678901234e+200");
+        assert_eq!(float8out(f64::NAN, 0), "NaN");
+        assert_eq!(float8out(-0.0, 0), "-0");
+        assert_eq!(float8out(1004.3, 0), "1004.3");
+        assert_eq!(float8out(1.2345678901234e-200, 0), "1.2345678901234e-200");
+        assert_eq!(float8out(0.1, 3), "0.1");
+        assert_eq!(float8out(0.1, -14), "0.1");
+        assert_eq!(float8out(1.0 / 3.0, 0), "0.333333333333333");
+        assert_eq!(float8out(123456.0, -14), "1e+05");
+        assert_eq!(float4out(1e6, 1), "1e+06");
+        assert_eq!(float4out(123456.0, 1), "123456");
+        assert_eq!(float4out(1.2345679e-20, 0), "1.23457e-20");
+        assert_eq!(float4out(f32::NEG_INFINITY, 0), "-Infinity");
+    }
+
+    #[test]
+    fn ops() {
+        assert_eq!(msg(float8mul(1e200, 1e200)), "value out of range: overflow");
+        assert_eq!(
+            msg(float8mul(1e-200, 1e-200)),
+            "value out of range: underflow"
+        );
+        assert_eq!(msg(float8div(1.0, 0.0)), "division by zero");
+        assert!(float8div(f64::NAN, 0.0).unwrap().is_nan());
+        assert_eq!(float8div(42.0, f64::INFINITY).unwrap(), 0.0);
+        assert!(float8div(f64::INFINITY, f64::INFINITY).unwrap().is_nan());
+        assert_eq!(msg(float4pl(3e38, 3e38)), "value out of range: overflow");
+        assert_eq!(float8_cmp(f64::NAN, f64::INFINITY), Ordering::Greater);
+        assert_eq!(float8_cmp(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(msg(dtof(1e300)), "value out of range: overflow");
+        assert_eq!(dtoi4(-2147483648.4).unwrap(), i32::MIN);
+        assert_eq!(msg(dtoi4(2147483647.5)), "integer out of range");
+        assert_eq!(dtoi2(32767.4).unwrap(), 32767);
+        assert_eq!(msg(ftoi2(32767.6)), "smallint out of range");
+        assert_eq!(dtoi8(-9223372036854775808.0).unwrap(), i64::MIN);
+        assert_eq!(msg(dtoi8(9223372036854775807.0)), "bigint out of range");
+        assert_eq!(msg(ftoi8(f32::NAN)), "bigint out of range");
+        assert_eq!(dround(2.5), 2.0);
+        assert_eq!(
+            msg(dsqrt(-1.0)),
+            "cannot take square root of a negative number"
+        );
+    }
+}

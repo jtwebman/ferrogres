@@ -1,0 +1,318 @@
+//! Built-in data types: the `Datum` value representation, per-type text and
+//! binary I/O, and the basic operators.
+//!
+//! # `Datum`
+//!
+//! A `Datum` mirrors how Postgres itself splits types, by `pg_type.typbyval`:
+//!
+//! - [`Datum::ByVal`] holds a by-value type (bool, int2/4/8, oid, float4/8,
+//!   "char", and later date, time, ...) as a `u64`. The bits are the value's
+//!   on-disk little-endian bytes, **zero-extended**: `int2 -1` is `0xFFFF`,
+//!   `float4` is its IEEE bits. So a heap tuple's `typlen` bytes become a
+//!   datum with `u64::from_le_bytes` (padded with zeros) and go back with
+//!   `to_le_bytes()[..typlen]`; no type knowledge needed. Use the typed
+//!   constructors (`Datum::from_i32`) and accessors (`as_i32`) everywhere else.
+//! - [`Datum::ByRef`] holds a by-reference type's bytes exactly as stored on
+//!   disk, minus any varlena header: text/varchar/bpchar are the string bytes
+//!   (bpchar keeps its blank padding), `name` is all 64 bytes, NUL-padded.
+//!   Varlenas are always plain here; detoasting and decompression happen
+//!   before a value becomes a `Datum` (see [`varlena`]). The bytes sit in an
+//!   `Arc<[u8]>`, so copying a datum around the executor is a refcount bump.
+//!
+//! The enum is untyped like Postgres' `Datum`: the type OID lives in the tuple
+//! descriptor, not in each value. That keeps `Datum` 24 bytes, lets storage
+//! deform tuples by `typlen`/`typbyval` alone, and means new types need no
+//! new variants. NULL is `Option<Datum>` at the call site.
+//!
+//! # Functions
+//!
+//! Each type has Rust-typed functions named after their upstream C function
+//! (and `pg_proc.prosrc`): `int4in`, `int4out`, `int4recv`, `int4send`,
+//! `int4pl`, ... Text input takes `&str` (the server encoding is UTF8), binary
+//! receive takes a `&mut &[u8]` cursor and consumes what it reads.
+//! [`type_io`] dispatches I/O by type OID; [`builtin`] maps a `prosrc` name to
+//! a uniform `fn(&[Datum]) -> Result<Datum>` for strict, non-I/O functions.
+//!
+//! Text comparisons use the C collation (byte order) for now.
+
+use std::sync::Arc;
+
+pub use errors::{PgError, Result};
+use errors::{error, sqlstate};
+
+mod boolean;
+mod builtins;
+mod float;
+mod int;
+mod text;
+pub mod varlena;
+
+pub use boolean::*;
+pub use builtins::{Builtin, builtin};
+pub use float::*;
+pub use int::*;
+pub use text::*;
+
+pub type Oid = u32;
+
+/// Built-in type OIDs (`pg_type.oid`, from upstream `pg_type.dat`).
+pub mod typoid {
+    use super::Oid;
+    pub const BOOL: Oid = 16;
+    pub const CHAR: Oid = 18;
+    pub const NAME: Oid = 19;
+    pub const INT8: Oid = 20;
+    pub const INT2: Oid = 21;
+    pub const INT4: Oid = 23;
+    pub const TEXT: Oid = 25;
+    pub const OID: Oid = 26;
+    pub const FLOAT4: Oid = 700;
+    pub const FLOAT8: Oid = 701;
+    pub const BPCHAR: Oid = 1042;
+    pub const VARCHAR: Oid = 1043;
+}
+
+/// A value; see the crate docs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Datum {
+    ByVal(u64),
+    ByRef(Arc<[u8]>),
+}
+
+impl Datum {
+    pub fn from_bool(v: bool) -> Datum {
+        Datum::ByVal(v as u64)
+    }
+    pub fn from_char(v: u8) -> Datum {
+        Datum::ByVal(v as u64)
+    }
+    pub fn from_i16(v: i16) -> Datum {
+        Datum::ByVal(v as u16 as u64)
+    }
+    pub fn from_i32(v: i32) -> Datum {
+        Datum::ByVal(v as u32 as u64)
+    }
+    pub fn from_i64(v: i64) -> Datum {
+        Datum::ByVal(v as u64)
+    }
+    pub fn from_oid(v: Oid) -> Datum {
+        Datum::ByVal(v as u64)
+    }
+    pub fn from_f32(v: f32) -> Datum {
+        Datum::ByVal(v.to_bits() as u64)
+    }
+    pub fn from_f64(v: f64) -> Datum {
+        Datum::ByVal(v.to_bits())
+    }
+    pub fn from_bytes(v: impl Into<Arc<[u8]>>) -> Datum {
+        Datum::ByRef(v.into())
+    }
+
+    /// The raw by-value word. Panics on a by-reference datum (a caller bug,
+    /// like `DatumGetInt32` on a pointer in C).
+    pub fn word(&self) -> u64 {
+        match self {
+            Datum::ByVal(v) => *v,
+            Datum::ByRef(_) => panic!("by-reference Datum used as by-value"),
+        }
+    }
+    pub fn as_bool(&self) -> bool {
+        self.word() as u8 != 0
+    }
+    pub fn as_char(&self) -> u8 {
+        self.word() as u8
+    }
+    pub fn as_i16(&self) -> i16 {
+        self.word() as i16
+    }
+    pub fn as_i32(&self) -> i32 {
+        self.word() as i32
+    }
+    pub fn as_i64(&self) -> i64 {
+        self.word() as i64
+    }
+    pub fn as_oid(&self) -> Oid {
+        self.word() as u32
+    }
+    pub fn as_f32(&self) -> f32 {
+        f32::from_bits(self.word() as u32)
+    }
+    pub fn as_f64(&self) -> f64 {
+        f64::from_bits(self.word())
+    }
+    /// The bytes of a by-reference datum. Panics on a by-value datum.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Datum::ByRef(b) => b,
+            Datum::ByVal(_) => panic!("by-value Datum used as by-reference"),
+        }
+    }
+}
+
+/// Session settings that change output text.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputConfig {
+    /// The `extra_float_digits` GUC (-15..=3, default 1).
+    pub extra_float_digits: i32,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        OutputConfig {
+            extra_float_digits: 1,
+        }
+    }
+}
+
+/// A type's I/O functions (`typinput`, `typoutput`, `typreceive`, `typsend`).
+/// `typmod` is the column's `atttypmod` (-1 if none).
+#[derive(Clone, Copy)]
+pub struct TypeIo {
+    pub input: fn(&str, i32) -> Result<Datum>,
+    pub output: fn(&Datum, &OutputConfig) -> String,
+    pub recv: fn(&mut &[u8], i32) -> Result<Datum>,
+    pub send: fn(&Datum) -> Vec<u8>,
+}
+
+/// I/O functions for a built-in type, or `None` if we don't have it yet.
+pub fn type_io(typ: Oid) -> Option<TypeIo> {
+    use typoid::*;
+    macro_rules! io {
+        ($in:expr, $out:expr, $recv:expr, $send:expr) => {
+            TypeIo {
+                input: $in,
+                output: $out,
+                recv: $recv,
+                send: $send,
+            }
+        };
+    }
+    macro_rules! byval {
+        ($in:ident, $out:ident, $recv:ident, $send:ident, $from:ident, $as:ident) => {
+            io!(
+                |s, _| $in(s).map(Datum::$from),
+                |d, _| $out(d.$as()),
+                |b, _| $recv(b).map(Datum::$from),
+                |d| $send(d.$as())
+            )
+        };
+    }
+    let text_out = |d: &Datum, _: &OutputConfig| textout(d.as_bytes());
+    let text_send = |d: &Datum| textsend(d.as_bytes());
+    Some(match typ {
+        BOOL => byval!(boolin, boolout, boolrecv, boolsend, from_bool, as_bool),
+        CHAR => byval!(charin, charout, charrecv, charsend, from_char, as_char),
+        INT2 => byval!(int2in, int2out, int2recv, int2send, from_i16, as_i16),
+        INT4 => byval!(int4in, int4out, int4recv, int4send, from_i32, as_i32),
+        INT8 => byval!(int8in, int8out, int8recv, int8send, from_i64, as_i64),
+        OID => byval!(oidin, oidout, oidrecv, oidsend, from_oid, as_oid),
+        FLOAT4 => io!(
+            |s, _| float4in(s).map(Datum::from_f32),
+            |d, c| float4out(d.as_f32(), c.extra_float_digits),
+            |b, _| float4recv(b).map(Datum::from_f32),
+            |d| float4send(d.as_f32())
+        ),
+        FLOAT8 => io!(
+            |s, _| float8in(s).map(Datum::from_f64),
+            |d, c| float8out(d.as_f64(), c.extra_float_digits),
+            |b, _| float8recv(b).map(Datum::from_f64),
+            |d| float8send(d.as_f64())
+        ),
+        TEXT => io!(
+            |s, _| Ok(Datum::from_bytes(textin(s))),
+            text_out,
+            |b, _| textrecv(b).map(Datum::from_bytes),
+            text_send
+        ),
+        VARCHAR => io!(
+            |s, m| varcharin(s, m).map(Datum::from_bytes),
+            text_out,
+            |b, m| varcharrecv(b, m).map(Datum::from_bytes),
+            text_send
+        ),
+        BPCHAR => io!(
+            |s, m| bpcharin(s, m).map(Datum::from_bytes),
+            text_out,
+            |b, m| bpcharrecv(b, m).map(Datum::from_bytes),
+            text_send
+        ),
+        NAME => io!(
+            |s, _| Ok(Datum::from_bytes(namein(s))),
+            |d, _| nameout(d.as_bytes()),
+            |b, _| namerecv(b).map(Datum::from_bytes),
+            |d| namesend(d.as_bytes())
+        ),
+        _ => return None,
+    })
+}
+
+/// C `isspace()` in the C locale (Rust's `is_ascii_whitespace` misses `\v`).
+pub(crate) fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+// Binary receive helpers; match src/backend/libpq/pqformat.c.
+
+pub(crate) fn getbytes<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    if buf.len() < n {
+        return Err(error!(
+            sqlstate::PROTOCOL_VIOLATION,
+            "insufficient data left in message"
+        ));
+    }
+    let (head, rest) = buf.split_at(n);
+    *buf = rest;
+    Ok(head)
+}
+
+pub(crate) fn getarray<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N]> {
+    Ok(getbytes(buf, N)?.try_into().unwrap())
+}
+
+/// `pq_getmsgbyte`.
+pub(crate) fn getbyte(buf: &mut &[u8]) -> Result<u8> {
+    let Some((&b, rest)) = buf.split_first() else {
+        return Err(error!(
+            sqlstate::PROTOCOL_VIOLATION,
+            "no data left in message"
+        ));
+    };
+    *buf = rest;
+    Ok(b)
+}
+
+/// `pq_getmsgtext` of the rest of the buffer: takes it all and checks that it
+/// is valid in the server encoding (UTF8), like `pg_verify_mbstr`.
+pub(crate) fn getmsgtext<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
+    let b = std::mem::take(buf);
+    let bad = match std::str::from_utf8(b) {
+        Ok(s) => match b.iter().position(|&c| c == 0) {
+            None => return Ok(s),
+            Some(p) => p,
+        },
+        Err(e) => {
+            let ok = e.valid_up_to();
+            b[..ok].iter().position(|&c| c == 0).unwrap_or(ok)
+        }
+    };
+    // matches src/backend/utils/mb/mbutils.c report_invalid_encoding
+    let c = b[bad];
+    let mblen = match c {
+        _ if c & 0x80 == 0 => 1,
+        _ if c & 0xe0 == 0xc0 => 2,
+        _ if c & 0xf0 == 0xe0 => 3,
+        _ if c & 0xf8 == 0xf0 => 4,
+        _ => 1,
+    };
+    let n = mblen.min(b.len() - bad).min(8);
+    let hex: Vec<String> = b[bad..bad + n]
+        .iter()
+        .map(|c| format!("0x{c:02x}"))
+        .collect();
+    Err(error!(
+        sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+        "invalid byte sequence for encoding \"%s\": %s",
+        "UTF8",
+        hex.join(" ")
+    ))
+}
