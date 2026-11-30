@@ -7,6 +7,13 @@ name = "errors"
 version = "0.1.0"
 
 [[package]]
+name = "parser"
+version = "0.1.0"
+dependencies = [
+ "errors",
+]
+
+[[package]]
 name = "wire"
 version = "0.1.0"
 dependencies = [

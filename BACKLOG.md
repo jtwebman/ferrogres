@@ -23,7 +23,7 @@ Answered:
 - done when: `initdb`, `postgres`, `psql`, `pg_regress`, `isolationtester` run from `build/pg-install/bin`.
 
 ### P0-2 check-world baseline
-- status: doing (lead)
+- status: doing (lead; restarted for 19.0)
 - deps: P0-1
 - owns: scripts/check-world.sh, baseline/check-world.md
 - do: script that runs check-world on the stock build and prints pass/fail counts per suite (regress, isolation, TAP, contrib).
@@ -50,7 +50,7 @@ Answered:
 
 ## Phase 1 — Thin slice
 
-Phase 1 opens a data folder made by **stock `initdb`** and reads its catalogs from disk,
+Target is **Postgres 19.0** (`upstream/` at `REL_19_0`). Phase 1 opens a data folder made by **stock `initdb`** and reads its catalogs from disk,
 so we get pg_type/pg_proc/pg_operator for free. Our own initdb comes later (P2).
 Writes in phase 1 have no WAL yet (P2 adds it).
 
@@ -68,10 +68,17 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock `psql -h <socketdir> -p <port> -c 'select 1'` connects and prints our error, and a test drives the handshake with the `wire` crate.
 
 ### P1-3 parser — lexer
-- status: doing (agent p1-lexer)
+- status: done
 - owns: crates/parser (lexer modules)
 - do: match `src/backend/parser/scan.l`: keywords generated from `src/include/parser/kwlist.h` at build time, identifiers (downcase, truncate to 63 bytes with the NOTICE), quoted idents, all string forms (`''`, `E''`, `U&''` + UESCAPE, `B''`, `X''`, `$tag$`), numbers (decimal, `0x`/`0o`/`0b`, `_` separators, the "trailing junk" errors), `$n` params, operator lexing rules (the `+`/`-` trailing rules), nested comments, `standard_conforming_strings`. Token positions are byte offsets; errors carry the 1-based character position.
 - done when: unit tests cover each scan.l rule incl. every lexer error message, matching stock output text.
+
+### P1-3b lexer — Postgres 19 behaviour
+- status: doing (agent p1-lexer)
+- deps: P1-3
+- owns: crates/parser (lexer modules)
+- do: P1-3 was written against 20devel, where `standard_conforming_strings` is always on. In 19 it can be turned off: support `off` (backslash escapes in plain `''`, `escape_string_warning` warnings), and check the lexer against 19's `scan.l`/`parser.c` and 19's expected files for any other differences.
+- done when: lexer tests pass against 19's `strings.out` etc., incl. the `standard_conforming_strings = off` sections.
 
 ### P1-4 parser — grammar, phase-1 subset
 - status: todo
@@ -157,6 +164,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-3 `crates/parser` lexer: lazy `TokenStream` (pull one token at a time so lexer errors surface where upstream's do), `scanner_yyerror` for syntax errors, keywords from kwlist.h with category/bare_label. Ints that overflow i32 arrive as `FConst`. Collect notices with `take_notices()` even when parsing fails. `errors::Arg::Msg` lets a msgid nest inside another.
 - P1-1 `crates/wire`: all 3.0/3.2 messages. Strings are raw bytes; startup policy (user required, `_pq_` options, NegotiateProtocolVersion, cancel key length by version, rejecting `p` outside auth, direct-SSL peek) is the server's job — see the crate docs. `p q F L R` error fields not sent yet.
 - P1-10 `scripts/regress.sh` + `scripts/stock-server.sh`: stock passes 243/243 (~3 min). `--save` only for ferrogres. pg_regress must NOT get `--use-existing` (it then skips CREATE DATABASE).
 - P0-3 `scripts/check.sh` = fmt + clippy + tests + unsafe-needs-fuzz. Run it before landing.

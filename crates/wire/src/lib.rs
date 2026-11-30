@@ -13,7 +13,6 @@
 //! `pq_sendstring` do `pg_client_to_server` / `pg_server_to_client`) is the
 //! caller's job. When encoding, a string is cut at its first NUL, as C would.
 
-
 mod backend;
 mod frontend;
 #[cfg(test)]
