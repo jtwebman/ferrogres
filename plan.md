@@ -5,16 +5,16 @@
 Write PostgreSQL again from a blank page, in idiomatic Rust.
 
 Done means:
-- **100% compatible with Postgres 20.** Passes all of upstream's tests (`check-world`): 245 regression files, 141 isolation specs, 301 TAP test files.
-- **Same on-disk format as Postgres 20.** A stock `postgres` 20 server can open our data folder, and we can open its folder.
+- **100% compatible with Postgres 19.** Passes all of upstream's tests (`check-world`): 245 regression files, 141 isolation specs, 301 TAP test files.
+- **Same on-disk format as Postgres 19.** A stock `postgres` 19 server can open our data folder, and we can open its folder.
 - **Same speed or faster** on pgbench, TPC-H, and the time it takes to run the test suite.
 - **Things C Postgres can't do:** many connections as threads in one process, an embedded library like SQLite, and WASM.
 
 ## Decisions
 
 - **Blank page, not a line-by-line port.** We write the code the Rust way. Upstream C is only a reference to read, plus a running server to compare against.
-- **Target Postgres 20.** That's upstream master (`20devel`). `upstream/` is pinned to a commit, and we bump it often. We switch to the `REL_20_0` tag when it ships (around Sept 2027).
-- **Only Postgres 20.** We don't read older data folders, and there's no pg_upgrade from older versions. To move from an older version, upgrade with stock Postgres first, then open the folder with ours.
+- **Target Postgres 19, the latest stable release.** `upstream/` is pinned to the `REL_19_0` tag, and we move to each 19.x minor release as it ships (bug fixes only, same on-disk format). Postgres 20 support comes later, once 19 is done.
+- **Only Postgres 19.** We don't read older data folders, and there's no pg_upgrade from older versions. To move from an older version, upgrade with stock Postgres first, then open the folder with ours.
 - **Keep the wire protocol, drop the libpq C API.** Every driver (JDBC, psycopg, node-postgres, sqlx) talks the wire protocol, and so do upstream's tests, so the protocol stays, both versions 3.0 and 3.2. The libpq C library and its API go away. We'll write our own Rust client.
 - **`unsafe` is allowed anywhere.** Any module with `unsafe` must have its own fuzz target, and CI checks for it.
 - **Repo is public.** https://github.com/jtwebman/ferrogres
@@ -64,13 +64,13 @@ A blank page gives no test signal until the server can run. So we build one thin
 
 1. A server that speaks the wire protocol, so upstream's `pg_regress` and C `psql` can run against it on day one.
 2. **The pass count is our main metric.** CI runs all of check-world on every commit and tracks how many tests pass. It should never go down.
-3. Differential testing: send the same SQL to our server and to stock Postgres 20, then compare the results.
+3. Differential testing: send the same SQL to our server and to stock Postgres 19, then compare the results.
 
 ## Phases
 
-0. **Baseline.** Build stock Postgres 20 with meson. Run check-world. Record pgbench and TPC-H numbers on the M4 Max. Set up CI.
+0. **Baseline.** Build stock Postgres 19 with meson. Run check-world. Record pgbench and TPC-H numbers on the M4 Max. Set up local checks (no GitHub CI until a beta).
 1. **Thin slice.** Wire protocol, parser, a heap table stored in the real Postgres page format, sequential scan, simple INSERT and SELECT. Get the first regression files passing.
-2. **Storage core.** Buffer manager, WAL, MVCC, transactions, and btree. Test: data folders swap both ways with stock Postgres 20.
+2. **Storage core.** Buffer manager, WAL, MVCC, transactions, and btree. Test: data folders swap both ways with stock Postgres 19.
 3. **SQL breadth.** All the data types, functions, and catalogs, the full planner, and the executor. Most regression files should pass by the end of this phase.
 4. **The rest of the server.** Other index types (GIN, GiST, BRIN, hash, SP-GiST), replication, PL/pgSQL, and contrib.
 5. **Speed.** Profile it and beat the baseline.
@@ -81,13 +81,13 @@ A blank page gives no test signal until the server can run. So we build one thin
 
 - **Matching behavior with no shared code.** Planner costs, error text, and edge cases in data types (numeric, dates and times, collation) all have to match exactly. Differential fuzzing against stock Postgres is how we catch the gaps.
 - **On-disk format.** Pages, WAL records, commit logs, TOAST, and catalogs have to match byte for byte. A small bug here corrupts data without any warning.
-- **A moving target.** Master changes every day. Each time we bump `upstream/`, some tests may start to fail.
+- **Moving to Postgres 20 later.** Each major release changes catalogs and some output. We take that on after 19 is done.
 - **Speed.** Postgres's hot paths have been tuned for 30 years. We check pgbench every phase, not just at the end.
 
 ## Our own tests (finding bugs in theirs)
 
 - Fuzz targets for every module that uses `unsafe` (required).
-- Differential fuzzing against stock Postgres 20.
+- Differential fuzzing against stock Postgres 19.
 - SQLancer and sqlsmith to find wrong-answer bugs in queries.
 - Crash tests: kill -9 while writing, then recover and check the data.
 - Bugs that exist in upstream too get reported to pgsql-bugs.

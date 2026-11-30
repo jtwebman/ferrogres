@@ -2,4 +2,4 @@
 	path = upstream
 	url = https://github.com/postgres/postgres.git
 	shallow = true
-	branch = master
+	branch = REL_19_STABLE
