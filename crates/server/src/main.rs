@@ -1,0 +1,295 @@
+//! `ferrogres`: the server binary. Listens on TCP and Unix sockets and runs
+//! one thread per connection (upstream forks a backend per connection from
+//! `src/backend/postmaster/postmaster.c`).
+//!
+//! Usage: `ferrogres -D datadir [-p port] [-k socketdir] [-h addresses]
+//! [-c name=value | --name=value]...`
+
+mod session;
+
+use errors::{PgError, report, sqlstate};
+use session::{Gucs, log, set_guc};
+use std::collections::HashMap;
+use std::io;
+use std::net::{Shutdown, TcpListener, ToSocketAddrs};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Flags other threads set on a session.
+#[derive(Default)]
+pub struct Flags {
+    /// A cancel request matched this session's key.
+    pub cancel: AtomicBool,
+    /// Shutdown: end the session with a FATAL.
+    pub terminate: AtomicBool,
+}
+
+/// A live session as other threads see it.
+pub struct Handle {
+    pub key: Vec<u8>,
+    pub flags: Arc<Flags>,
+    /// Unblocks the session's pending read (shuts down the read half).
+    pub wake: Box<dyn Fn() + Send + Sync>,
+}
+
+/// State shared by all connections.
+pub struct Shared {
+    /// Boot values plus the command line's `-c` settings.
+    pub gucs: Gucs,
+    pub sessions: Mutex<HashMap<i32, Handle>>,
+    /// Session ids double as the "process id" in BackendKeyData.
+    pub next_pid: AtomicI32,
+}
+
+fn main() {
+    if let Err(e) = start() {
+        log(&e);
+        std::process::exit(1);
+    }
+}
+
+fn start() -> Result<(), PgError> {
+    let (data_dir, gucs) = parse_args(std::env::args().skip(1))?;
+    if !data_dir.is_dir() {
+        return Err(report!(
+            Fatal,
+            sqlstate::UNDEFINED_FILE,
+            "data directory \"%s\" does not exist",
+            data_dir.display().to_string()
+        ));
+    }
+    let guc = |n: &str| gucs[n].1.clone();
+    let port: u16 = guc("port").parse().map_err(|_| {
+        report!(
+            Fatal,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"%s\": \"%s\"",
+            "port",
+            guc("port")
+        )
+    })?;
+    let shared = Arc::new(Shared {
+        gucs,
+        sessions: Mutex::new(HashMap::new()),
+        next_pid: AtomicI32::new(std::process::id() as i32),
+    });
+
+    let mut threads = Vec::new();
+    for addr in list(&shared.gucs["listen_addresses"].1) {
+        // "*" means every IPv4 and IPv6 address.
+        let hosts = if addr == "*" {
+            vec!["0.0.0.0", "::"]
+        } else {
+            vec![addr]
+        };
+        for h in hosts {
+            let Ok(addrs) = (h, port).to_socket_addrs() else {
+                eprintln!("WARNING:  could not translate host name \"{h}\"");
+                continue;
+            };
+            for a in addrs {
+                let fam = if a.is_ipv4() { "IPv4" } else { "IPv6" };
+                match TcpListener::bind(a) {
+                    Ok(l) => {
+                        log(&report!(
+                            Log,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "listening on %s address \"%s\", port %d",
+                            fam,
+                            a.ip().to_string(),
+                            port
+                        ));
+                        let shared = shared.clone();
+                        threads.push(thread::spawn(move || accept_tcp(l, shared)));
+                    }
+                    // ponytail: %m messages go out unformatted until the errors crate renders %m.
+                    Err(e) => eprintln!("LOG:  could not bind {fam} address \"{}\": {e}", a.ip()),
+                }
+            }
+        }
+    }
+    let mut socket_files = Vec::new();
+    for dir in list(&shared.gucs["unix_socket_directories"].1) {
+        let path = Path::new(dir).join(format!(".s.PGSQL.{port}"));
+        match bind_unix(&path) {
+            Ok(l) => {
+                log(&report!(
+                    Log,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "listening on Unix socket \"%s\"",
+                    path.display().to_string()
+                ));
+                socket_files.push(path);
+                let shared = shared.clone();
+                threads.push(thread::spawn(move || accept_unix(l, shared)));
+            }
+            Err(e) => eprintln!(
+                "LOG:  could not bind Unix address \"{}\": {e}",
+                path.display()
+            ),
+        }
+    }
+    if threads.is_empty() {
+        return Err(report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "no socket created for listening"
+        ));
+    }
+
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])
+    .map_err(|e| {
+        report!(
+            Fatal,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "could not set up signal handlers: %s",
+            e.to_string()
+        )
+    })?;
+    log(&report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "database system is ready to accept connections"
+    ));
+    if signals.forever().next().is_some() {
+        shutdown(&shared, &socket_files);
+    }
+    Ok(())
+}
+
+/// Fast shutdown: end every session with a FATAL, remove the sockets.
+// ponytail: SIGTERM is treated as fast shutdown too; add smart shutdown
+// (wait for clients) if anyone needs it.
+fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
+    log(&report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "received fast shutdown request"
+    ));
+    for h in shared.sessions.lock().unwrap().values() {
+        h.flags.terminate.store(true, Ordering::SeqCst);
+        (h.wake)();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.sessions.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    for f in socket_files {
+        let _ = std::fs::remove_file(f);
+    }
+    log(&report!(
+        Log,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "database system is shut down"
+    ));
+}
+
+/// A comma-separated list setting, blanks trimmed, empties dropped.
+fn list(s: &str) -> impl Iterator<Item = &str> {
+    s.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Binds a Unix socket, replacing a stale socket file nobody listens on.
+// ponytail: no `.lock` file; a live server is detected by connecting.
+fn bind_unix(path: &Path) -> io::Result<UnixListener> {
+    if path.exists() && UnixStream::connect(path).is_err() {
+        std::fs::remove_file(path)?;
+    }
+    UnixListener::bind(path)
+}
+
+fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
+    for s in l.incoming() {
+        let Ok(s) = s else { continue };
+        let _ = s.set_nodelay(true);
+        let Ok(w) = s.try_clone() else { continue };
+        let shared = shared.clone();
+        thread::spawn(move || {
+            let wake = Box::new(move || {
+                let _ = w.shutdown(Shutdown::Read);
+            });
+            session::serve(s, wake, &shared)
+        });
+    }
+}
+
+fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
+    for s in l.incoming() {
+        let Ok(s) = s else { continue };
+        let Ok(w) = s.try_clone() else { continue };
+        let shared = shared.clone();
+        thread::spawn(move || {
+            let wake = Box::new(move || {
+                let _ = w.shutdown(Shutdown::Read);
+            });
+            session::serve(s, wake, &shared)
+        });
+    }
+}
+
+/// Command line (postmaster.c `PostmasterMain` getopt subset). Values may
+/// be attached (`-p5432`) or separate (`-p 5432`). `-D` falls back to
+/// `$PGDATA`.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Gucs), PgError> {
+    let mut gucs = session::boot_gucs();
+    let mut data_dir = std::env::var_os("PGDATA").map(PathBuf::from);
+    let bad = |msg: &'static str, arg: String| {
+        PgError::new(
+            errors::Severity::Fatal,
+            sqlstate::SYNTAX_ERROR,
+            msg,
+            errors::args![arg],
+        )
+    };
+    while let Some(arg) = args.next() {
+        if let Some(long) = arg.strip_prefix("--") {
+            // --name=value, dashes in the name become underscores.
+            let Some((name, value)) = long.split_once('=') else {
+                return Err(bad("--%s requires a value", long.into()));
+            };
+            set_guc(&mut gucs, &name.replace('-', "_"), value, false)?;
+            continue;
+        }
+        let Some(opt) = arg
+            .strip_prefix('-')
+            .and_then(|o| o.chars().next())
+            .filter(|o| "Dpkhc".contains(*o))
+        else {
+            return Err(bad("invalid command-line argument: %s", arg));
+        };
+        let value = match &arg[2..] {
+            "" => args
+                .next()
+                .ok_or_else(|| bad("option requires an argument -- %s", opt.into()))?,
+            v => v.to_string(),
+        };
+        match opt {
+            'D' => data_dir = Some(value.into()),
+            'p' => set_guc(&mut gucs, "port", &value, false)?,
+            'k' => set_guc(&mut gucs, "unix_socket_directories", &value, false)?,
+            'h' => set_guc(&mut gucs, "listen_addresses", &value, false)?,
+            _ => {
+                let Some((name, v)) = value.split_once('=') else {
+                    return Err(bad("-c %s requires a value", value));
+                };
+                set_guc(&mut gucs, &name.replace('-', "_"), v, false)?;
+            }
+        }
+    }
+    let data_dir = data_dir.ok_or_else(|| {
+        report!(
+            Fatal,
+            sqlstate::SYNTAX_ERROR,
+            "%s does not know where to find the server configuration file.\nYou must specify the --config-file or -D invocation option or set the PGDATA environment variable.",
+            "ferrogres"
+        )
+    })?;
+    Ok((data_dir, gucs))
+}
