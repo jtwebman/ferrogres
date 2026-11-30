@@ -37,7 +37,17 @@ Most of their tests compare output byte for byte against an expected file. So we
 - **EXPLAIN output.** 78 of the 245 regression files run EXPLAIN. That means the planner must make the same choices and print the same costs. So the cost model is something we copy, not something we redesign.
 - **Row order** in places where upstream's order comes from how rows sit on disk or how they hash.
 
-We can still find better ways to do things inside the code. What users and the tests can see has to match exactly.
+This is the default, not a hard rule. If matching upstream would cost us speed or make things worse for users, we can choose to be different. Each difference must:
+- Have a reason, and be listed in `DEVIATIONS.md`.
+- Come with a patched expected file in our test overrides. That way the test still runs and checks our new output.
+
+So "100% of tests pass" stays honest: every test passes, either matching upstream or matching a documented change.
+
+Some things never change, because apps and tools depend on them:
+- SQLSTATE error codes (apps check these, not the message text).
+- The wire protocol.
+- The structure of `EXPLAIN (FORMAT JSON)` (tools parse it).
+- Query results, except where SQL leaves the row order undefined.
 
 ## How we get test signal early
 
