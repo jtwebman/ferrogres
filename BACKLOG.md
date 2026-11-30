@@ -1,0 +1,157 @@
+# Backlog
+
+The source of truth for what's done and what's next. How to claim and finish a
+task: see `CLAUDE.md`. Status is one of `todo`, `doing (<who>)`, `done`, `blocked (<why>)`.
+Later phases are coarse on purpose; split them into tasks when we get there.
+
+## Questions
+
+Decisions that need a human. Agents: add here, then work on something else.
+
+- Q1. May agents push `main` to GitHub (public repo) as tasks land, or should everything stay local until you review?
+- Q2. TPC-H: the official `dbgen` is under the TPC EULA. OK to download and use it locally for the baseline (not committed)? Or use an open re-implementation?
+
+## Phase 0 — Baseline
+
+### P0-1 Build stock Postgres 20
+- status: doing (lead)
+- owns: scripts/build-upstream.sh
+- do: meson build of `upstream/` into `build/pg-install` (release, TAP on, ICU, OpenSSL, lz4, zstd).
+- done when: `initdb`, `postgres`, `psql`, `pg_regress`, `isolationtester` run from `build/pg-install/bin`.
+
+### P0-2 check-world baseline
+- status: todo
+- deps: P0-1
+- owns: scripts/check-world.sh, baseline/check-world.md
+- do: script that runs check-world on the stock build and prints pass/fail counts per suite (regress, isolation, TAP, contrib).
+- done when: `baseline/check-world.md` lists counts, time taken, and any test that fails on stock (those are our known-bad list).
+
+### P0-3 CI
+- status: todo
+- owns: .github/workflows/, scripts/check-unsafe-fuzz.sh
+- do: GitHub Actions on push/PR: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, and the unsafe-needs-fuzz check (any `crates/<c>` with `unsafe` must have `fuzz/fuzz_targets/<c>_*.rs`). Check out the submodule (errors crate reads it). Cache cargo.
+- done when: workflow file passes `actionlint` (or equivalent) and the check script works locally.
+
+### P0-4 pgbench baseline
+- status: todo
+- deps: P0-1
+- owns: scripts/bench-pgbench.sh, baseline/pgbench.md
+- do: scripted pgbench run on stock (init scale 100; TPC-B-like and select-only; 1, 8, 32 clients; 60s each), with machine info.
+- done when: numbers recorded in `baseline/pgbench.md` and the script is rerunnable against any server by port.
+
+### P0-5 TPC-H baseline
+- status: blocked (Q2)
+- deps: P0-1
+- owns: scripts/bench-tpch.sh, baseline/tpch.md
+- do: SF1 load and the 22 queries on stock, timings recorded.
+
+## Phase 1 — Thin slice
+
+Phase 1 opens a data folder made by **stock `initdb`** and reads its catalogs from disk,
+so we get pg_type/pg_proc/pg_operator for free. Our own initdb comes later (P2).
+Writes in phase 1 have no WAL yet (P2 adds it).
+
+### P1-1 wire — protocol messages
+- status: doing (agent p1-wire)
+- owns: crates/wire
+- do: encode/decode every frontend and backend message of protocol 3.0 and 3.2 (`upstream/doc/src/sgml/protocol.sgml`): startup packet, SSLRequest/GSSENCRequest, CancelRequest (3.2 variable-length key), NegotiateProtocolVersion, all Authentication* (incl. SASL), simple and extended query, COPY, notices/errors (all field codes), ParameterStatus, BackendKeyData, NotificationResponse, FunctionCall. Pure: works over `Read`/`Write` and byte buffers, no sockets. Max message length checks like upstream (`pq_getmessage`).
+- done when: round-trip tests for every message; malformed input returns an error, never panics; `PgError` → ErrorResponse/NoticeResponse encoding.
+
+### P1-2 server — accept connections
+- status: todo
+- deps: P1-1
+- owns: crates/server
+- do: binary `ferrogres`: `-D datadir -p port -k socketdir -c name=value`. Listens on TCP and the Unix socket (`.s.PGSQL.<port>`), thread per connection, refuses SSL/GSS with `N`, trust auth, sends the same ParameterStatus set as stock Postgres 20 (check with a stock server), BackendKeyData, ReadyForQuery; simple-query loop that answers every query with an ERROR for now; Terminate; cancel requests; clean shutdown on SIGINT/SIGTERM. Session state struct with GUC values (`SET`/`SHOW` come with P1-8).
+- done when: stock `psql -h <socketdir> -p <port> -c 'select 1'` connects and prints our error, and a test drives the handshake with the `wire` crate.
+
+### P1-3 parser — lexer
+- status: doing (agent p1-lexer)
+- owns: crates/parser (lexer modules)
+- do: match `src/backend/parser/scan.l`: keywords generated from `src/include/parser/kwlist.h` at build time, identifiers (downcase, truncate to 63 bytes with the NOTICE), quoted idents, all string forms (`''`, `E''`, `U&''` + UESCAPE, `B''`, `X''`, `$tag$`), numbers (decimal, `0x`/`0o`/`0b`, `_` separators, the "trailing junk" errors), `$n` params, operator lexing rules (the `+`/`-` trailing rules), nested comments, `standard_conforming_strings`. Token positions are byte offsets; errors carry the 1-based character position.
+- done when: unit tests cover each scan.l rule incl. every lexer error message, matching stock output text.
+
+### P1-4 parser — grammar, phase-1 subset
+- status: todo
+- deps: P1-3
+- owns: crates/parser (grammar, ast)
+- do: hand-written recursive descent with precedence climbing for `a_expr`/`b_expr` (gram.y's precedence table). Raw parse tree named after `parsenodes.h` (SelectStmt, ResTarget, A_Expr, ColumnRef, …). Subset: SELECT (targets, FROM with joins, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, set ops), VALUES, INSERT, UPDATE, DELETE, CREATE/DROP TABLE (columns, NOT NULL, DEFAULT), BEGIN/COMMIT/ROLLBACK, SET/SHOW/RESET, CASE, casts (`::`, CAST), IN, BETWEEN, LIKE, IS [NOT] NULL, function calls, `*`. Multi-statement strings. Errors: `syntax error at or near "%s"` / `syntax error at end of input` at the same token bison reports.
+- done when: tests over a corpus of statements from `upstream/src/test/regress/sql/` (subset ones) parse; syntax-error positions match stock for a list of bad statements.
+
+### P1-5 storage — read a stock data folder
+- status: todo
+- deps: P0-1
+- owns: crates/storage
+- do: `pg_control` (layout + CRC-32C), `pg_filenode.map` (global and per-db), relation paths (`base/<db>/<filenode>`, `.N` segments, `_fsm`/`_vm` forks) behind an `smgr` module, page header, page checksums (initdb enables them by default), line pointers, heap tuple header, null bitmap, attribute deforming by typlen/typalign/typbyval, `pg_xact` status lookup, simple visibility (xmin committed and xmax not). Cite `bufpage.h`, `htup_details.h`, `pg_control.h`, `relmapper.c`, `clog.c`, `checksum_impl.h`.
+- done when: a test runs stock `initdb` into a temp dir and our reader lists every `pg_class.relname`, matching `SELECT relname FROM pg_class` on stock.
+
+### P1-6 types — first built-in types
+- status: doing (agent p1-types)
+- deps: —
+- owns: crates/types
+- do: `Datum` representation; in/out/send/recv for bool, int2, int4, int8, oid, float4, float8 (shortest round-trip output, `extra_float_digits`), text, varchar, bpchar, name, char; varlena headers (1-byte, 4-byte; detect compressed/TOAST pointer and error for now). Basic operators and comparison for these. Exact upstream error text (`invalid input syntax for type %s: "%s"`, `value "%s" is out of range for type %s`, …). Cite `utils/adt/{bool,int,int8,float,varlena,varchar,name,char,numutils}.c`.
+- done when: tests cover in/out edge cases taken from the `boolean`, `int2`, `int4`, `int8`, `float4`, `float8` regression files.
+
+### P1-7 catalog — load catalogs from disk
+- status: todo
+- deps: P1-5, P1-6
+- owns: crates/catalog
+- do: read pg_namespace, pg_class, pg_attribute, pg_type, pg_proc, pg_operator, pg_cast, pg_database, pg_authid into caches keyed by oid and name; built-in function registry mapping `pg_proc.prosrc` of internal functions to Rust fns (start with P1-6's).
+- done when: tests look up `int4pl`, `pg_catalog.int4`, `pg_class` columns from a stock-initdb folder.
+
+### P1-8 query — analyze, plan, execute (thin)
+- status: todo
+- deps: P1-4, P1-7, P1-2
+- owns: crates/query, crates/server (glue)
+- do: parse analysis (name resolution, operator/function resolution with implicit casts per `parse_func.c`/`parse_oper.c`), a simple planner (Result, SeqScan, Filter, Projection, Values, Sort, Limit), volcano executor, RowDescription/DataRow output, `SET`/`SHOW`.
+- done when: through stock psql: `select 1+1`, `select relname from pg_class where relkind = 'r' order by 1`, `show server_version` match stock output.
+
+### P1-9 storage — heap writes and transactions (no WAL)
+- status: todo
+- deps: P1-5, P1-7
+- owns: crates/storage (heap write, xact), crates/catalog (catalog writes)
+- do: xid assignment, `pg_xact` writes, heap insert/update/delete on real pages (page init, free space, line pointers, HOT later), CREATE TABLE / DROP TABLE writing pg_class, pg_attribute, pg_type (rowtype), pg_depend rows like stock.
+- done when: create table + insert through our server, stop it, and stock `postgres` (after we write a clean `pg_control`) reads the rows. Document what's not crash-safe yet.
+
+### P1-10 regress harness and pass count
+- status: todo
+- deps: P0-1
+- owns: scripts/regress.sh, tests/passcount.txt
+- do: run upstream `pg_regress` (`--use-existing`, `--host/--port`, `--schedule`, `--outputdir build/regress`) against a running server; also isolation via `pg_isolation_regress`. Print `passed/total`, write `tests/passcount.txt`; `--check` fails if lower than the committed count. Apply `tests/overrides/` expected files. Works against stock now (sanity), ours later.
+- done when: against stock it reports the full pass count; against `ferrogres` it runs and reports 0 without hanging.
+
+### P1-11 difftest — differential testing tool
+- status: todo
+- deps: P1-1
+- owns: crates/difftest
+- do: send the same SQL to stock and to ferrogres over the wire, compare rows, column types, command tags, and error SQLSTATE + message; read SQL from files or stdin; report diffs.
+- done when: runs a file of queries against two stock servers with zero diffs and flags an injected difference.
+
+### P1-12 i18n — message catalog
+- status: todo
+- deps: —
+- owns: crates/errors
+- do: load upstream `.po` files (`src/backend/po/*.po`), look up msgid → msgstr (incl. plural forms), render per language; separate client vs. log language; stable message ID (hash of msgid, document it) sent as an extra ErrorResponse field (pick an unused field code, note it in `DEVIATIONS.md`).
+- done when: tests render a known message in German and English from the same `PgError`.
+
+### P1-13 first regression files pass
+- status: todo
+- deps: P1-8, P1-9, P1-10
+- do: get `test_setup` + `boolean` passing. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
+
+## Phase 2 — Storage core (split when reached)
+Buffer manager, WAL (same record format), checkpoints and recovery, MVCC snapshots, subtransactions, multixacts, TOAST, FSM/VM, VACUUM, btree, our own initdb (bootstrap from `postgres.bki` data). Test: data folders swap both ways with stock.
+
+## Phase 3 — SQL breadth (split when reached)
+All types/functions/operators, full grammar, full planner with upstream's cost model, executor nodes, catalogs and system views, DDL. Most regression files pass.
+
+## Phase 4 — Rest of the server (split when reached)
+GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TAP suites.
+
+## Phase 5 — Speed
+## Phase 6 — Threads, embedded library, WASM
+## Phase 7 — Rust client, psql, pg_dump
+
+## Done log
+One line per finished task, newest first.
+
+- P0-0 Workspace + `errors` crate (SqlState from errcodes.txt, `PgError`, printf-style msgids), CLAUDE.md, this backlog.

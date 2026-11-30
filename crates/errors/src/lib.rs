@@ -1,0 +1,393 @@
+//! Errors and notices, Postgres style.
+//!
+//! Every message keeps its English printf-style format string (the gettext
+//! msgid, byte-identical to upstream) plus its arguments, and is rendered late.
+//! That lets the client and the server log each pick their own language, and
+//! lets us reuse upstream's `.po` translations unchanged.
+
+use std::fmt;
+
+/// A five-character SQLSTATE code.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SqlState(pub [u8; 5]);
+
+impl SqlState {
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap()
+    }
+}
+
+impl fmt::Debug for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// SQLSTATE constants, generated from upstream's errcodes.txt.
+/// Names drop the `ERRCODE_` prefix: `sqlstate::DIVISION_BY_ZERO`.
+pub mod sqlstate {
+    use super::SqlState;
+    include!(concat!(env!("OUT_DIR"), "/sqlstate.rs"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Debug5,
+    Debug4,
+    Debug3,
+    Debug2,
+    Debug1,
+    Log,
+    Info,
+    Notice,
+    Warning,
+    Error,
+    Fatal,
+    Panic,
+}
+
+impl Severity {
+    /// The untranslated name (the protocol's `V` field).
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Debug5 | Severity::Debug4 | Severity::Debug3 | Severity::Debug2 | Severity::Debug1 => "DEBUG",
+            Severity::Log => "LOG",
+            Severity::Info => "INFO",
+            Severity::Notice => "NOTICE",
+            Severity::Warning => "WARNING",
+            Severity::Error => "ERROR",
+            Severity::Fatal => "FATAL",
+            Severity::Panic => "PANIC",
+        }
+    }
+}
+
+/// One printf argument.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Arg {
+    Str(String),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+}
+
+macro_rules! arg_from {
+    ($variant:ident, $conv:ty: $($t:ty),*) => {$(
+        impl From<$t> for Arg { fn from(v: $t) -> Arg { Arg::$variant(v as $conv) } }
+    )*};
+}
+arg_from!(Int, i64: i8, i16, i32, i64, isize);
+arg_from!(UInt, u64: u8, u16, u32, u64, usize);
+arg_from!(Float, f64: f32, f64);
+impl From<&str> for Arg {
+    fn from(v: &str) -> Arg {
+        Arg::Str(v.to_owned())
+    }
+}
+impl From<String> for Arg {
+    fn from(v: String) -> Arg {
+        Arg::Str(v)
+    }
+}
+impl From<&String> for Arg {
+    fn from(v: &String) -> Arg {
+        Arg::Str(v.clone())
+    }
+}
+impl From<char> for Arg {
+    fn from(v: char) -> Arg {
+        Arg::Str(v.to_string())
+    }
+}
+
+/// A message not yet rendered: msgid plus arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Msg {
+    pub id: &'static str,
+    pub args: Vec<Arg>,
+}
+
+impl Msg {
+    /// Render with a translated format string (or `self.id` for English).
+    pub fn render_with(&self, fmt: &str) -> String {
+        printf(fmt, &self.args)
+    }
+    pub fn render(&self) -> String {
+        self.render_with(self.id)
+    }
+}
+
+/// An error or notice report (upstream's ErrorData).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PgError {
+    pub severity: Severity,
+    pub code: SqlState,
+    pub message: Msg,
+    pub detail: Option<Msg>,
+    pub hint: Option<Msg>,
+    pub context: Option<Msg>,
+    /// 1-based character position in the query text (protocol field `P`).
+    pub position: Option<u32>,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub column: Option<String>,
+    pub datatype: Option<String>,
+    pub constraint: Option<String>,
+}
+
+pub type Result<T, E = PgError> = std::result::Result<T, E>;
+
+impl PgError {
+    pub fn new(severity: Severity, code: SqlState, id: &'static str, args: Vec<Arg>) -> PgError {
+        PgError {
+            severity,
+            code,
+            message: Msg { id, args },
+            detail: None,
+            hint: None,
+            context: None,
+            position: None,
+            schema: None,
+            table: None,
+            column: None,
+            datatype: None,
+            constraint: None,
+        }
+    }
+    pub fn detail(mut self, id: &'static str, args: Vec<Arg>) -> Self {
+        self.detail = Some(Msg { id, args });
+        self
+    }
+    pub fn hint(mut self, id: &'static str, args: Vec<Arg>) -> Self {
+        self.hint = Some(Msg { id, args });
+        self
+    }
+    pub fn position(mut self, pos: u32) -> Self {
+        self.position = Some(pos);
+        self
+    }
+}
+
+impl fmt::Display for PgError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:  {}", self.severity.name(), self.message.render())
+    }
+}
+
+impl std::error::Error for PgError {}
+
+/// `error!(sqlstate::SYNTAX_ERROR, "syntax error at or near \"%s\"", tok)`
+/// The format string must be the exact upstream msgid.
+#[macro_export]
+macro_rules! error {
+    ($code:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
+        $crate::PgError::new($crate::Severity::Error, $code, $fmt, vec![$($crate::Arg::from($arg)),*])
+    };
+}
+
+/// Like `error!` with an explicit severity: `report!(Notice, code, "...")`.
+#[macro_export]
+macro_rules! report {
+    ($sev:ident, $code:expr, $fmt:literal $(, $arg:expr)* $(,)?) => {
+        $crate::PgError::new($crate::Severity::$sev, $code, $fmt, vec![$($crate::Arg::from($arg)),*])
+    };
+}
+
+/// Build the argument vector for `.detail(...)` / `.hint(...)`.
+#[macro_export]
+macro_rules! args {
+    ($($arg:expr),* $(,)?) => { vec![$($crate::Arg::from($arg)),*] };
+}
+
+/// C printf subset used by upstream messages: `%%`, `%N$` positions, flags
+/// `-0+ #`, width and precision (incl. `*`), length modifiers (ignored), and
+/// conversions `s d i u ld lld zu x X o c f g e`.
+pub fn printf(fmt: &str, args: &[Arg]) -> String {
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut next = 0usize;
+    let mut take = |pos: Option<usize>| -> Option<&Arg> {
+        let i = pos.unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        args.get(i)
+    };
+    let b = fmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            let start = i;
+            while i < b.len() && b[i] != b'%' {
+                i += 1;
+            }
+            out.push_str(&fmt[start..i]);
+            continue;
+        }
+        i += 1;
+        if i < b.len() && b[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let num = |i: &mut usize| {
+            let s = *i;
+            while *i < b.len() && b[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            fmt[s..*i].parse::<usize>().ok()
+        };
+        // Positional "%N$".
+        let save = i;
+        let mut pos = None;
+        if let Some(n) = num(&mut i) {
+            if i < b.len() && b[i] == b'$' {
+                pos = Some(n - 1);
+                i += 1;
+            } else {
+                i = save;
+            }
+        }
+        let (mut left, mut zero, mut plus) = (false, false, false);
+        while i < b.len() && matches!(b[i], b'-' | b'0' | b'+' | b' ' | b'#') {
+            match b[i] {
+                b'-' => left = true,
+                b'0' => zero = true,
+                b'+' => plus = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let width = if i < b.len() && b[i] == b'*' {
+            i += 1;
+            match take(None) {
+                Some(Arg::Int(w)) => {
+                    if *w < 0 {
+                        left = true;
+                    }
+                    Some(w.unsigned_abs() as usize)
+                }
+                Some(Arg::UInt(w)) => Some(*w as usize),
+                _ => None,
+            }
+        } else {
+            num(&mut i)
+        };
+        let mut prec = None;
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            prec = if i < b.len() && b[i] == b'*' {
+                i += 1;
+                match take(None) {
+                    Some(Arg::Int(p)) if *p >= 0 => Some(*p as usize),
+                    Some(Arg::UInt(p)) => Some(*p as usize),
+                    _ => None,
+                }
+            } else {
+                Some(num(&mut i).unwrap_or(0))
+            };
+        }
+        while i < b.len() && matches!(b[i], b'l' | b'h' | b'z' | b'j' | b't' | b'L' | b'q') {
+            i += 1;
+        }
+        let Some(&conv) = b.get(i) else { break };
+        i += 1;
+        let arg = take(pos);
+        let int = |a: Option<&Arg>| -> i128 {
+            match a {
+                Some(Arg::Int(v)) => *v as i128,
+                Some(Arg::UInt(v)) => *v as i128,
+                Some(Arg::Float(v)) => *v as i128,
+                Some(Arg::Str(s)) => s.parse().unwrap_or(0),
+                None => 0,
+            }
+        };
+        let mut s = match conv {
+            b's' => {
+                let mut s = match arg {
+                    Some(Arg::Str(s)) => s.clone(),
+                    Some(Arg::Int(v)) => v.to_string(),
+                    Some(Arg::UInt(v)) => v.to_string(),
+                    Some(Arg::Float(v)) => v.to_string(),
+                    None => "(null)".into(),
+                };
+                if let Some(p) = prec {
+                    // Precision counts bytes in C; cut on a char boundary.
+                    let mut end = p.min(s.len());
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    s.truncate(end);
+                }
+                s
+            }
+            b'd' | b'i' | b'u' => {
+                let v = int(arg);
+                if plus && v >= 0 { format!("+{v}") } else { v.to_string() }
+            }
+            b'x' => format!("{:x}", int(arg)),
+            b'X' => format!("{:X}", int(arg)),
+            b'o' => format!("{:o}", int(arg)),
+            b'c' => match arg {
+                Some(Arg::Str(s)) => s.chars().next().map(String::from).unwrap_or_default(),
+                a => char::from_u32(int(a) as u32).map(String::from).unwrap_or_default(),
+            },
+            b'f' | b'g' | b'e' => {
+                let v = match arg {
+                    Some(Arg::Float(v)) => *v,
+                    a => int(a) as f64,
+                };
+                match conv {
+                    b'f' => format!("{:.*}", prec.unwrap_or(6), v),
+                    b'e' => format!("{:.*e}", prec.unwrap_or(6), v),
+                    _ => v.to_string(), // ponytail: %g approximated by shortest repr; match C if a message needs it
+                }
+            }
+            _ => String::new(),
+        };
+        if let Some(w) = width {
+            let len = s.chars().count();
+            if len < w {
+                let pad = w - len;
+                if left {
+                    s.extend(std::iter::repeat_n(' ', pad));
+                } else if zero && conv != b's' {
+                    let neg = s.starts_with(['-', '+']) as usize;
+                    s.insert_str(neg, &"0".repeat(pad));
+                } else {
+                    s.insert_str(0, &" ".repeat(pad));
+                }
+            }
+        }
+        out.push_str(&s);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printf_subset() {
+        let a = |v: Vec<Arg>| v;
+        assert_eq!(printf("100%%", &[]), "100%");
+        assert_eq!(
+            printf("invalid input syntax for type %s: \"%s\"", &a(args!["integer", "abc"])),
+            "invalid input syntax for type integer: \"abc\""
+        );
+        assert_eq!(printf("%2$s then %1$s", &a(args!["a", "b"])), "b then a");
+        assert_eq!(printf("[%5d|%-5d|%05d]", &a(args![42, 42, -42])), "[   42|42   |-0042]");
+        assert_eq!(printf("%.*s!", &a(args![3, "abcdef"])), "abc!");
+        assert_eq!(printf("%lu %lld %zu %x", &a(args![1u64, -2i64, 3usize, 255])), "1 -2 3 ff");
+        assert_eq!(printf("%.2f", &a(args![1.005f64])), "1.00");
+    }
+
+    #[test]
+    fn sqlstate_generated() {
+        assert_eq!(sqlstate::DIVISION_BY_ZERO.as_str(), "22012");
+        assert_eq!(sqlstate::SYNTAX_ERROR.as_str(), "42601");
+        let e = error!(sqlstate::SYNTAX_ERROR, "syntax error at or near \"%s\"", "FROM").position(8);
+        assert_eq!(e.to_string(), "ERROR:  syntax error at or near \"FROM\"");
+        assert_eq!(e.position, Some(8));
+    }
+}

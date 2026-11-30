@@ -1,0 +1,49 @@
+# Ferrogres — agent guide
+
+Read `plan.md` (goals, decisions) and `BACKLOG.md` (tasks) first. `BACKLOG.md` is the
+source of truth for what is done, in progress, and next. If you get shut down, the next
+agent picks up from it, so keep it current.
+
+## Working on a task
+
+1. Pick the top `todo` task in `BACKLOG.md` whose `deps` are all `done` and whose `owns`
+   paths don't overlap a task that is `doing`.
+2. Claim it on `main`: set `status: doing (<agent/branch name>)` and commit
+   `Backlog: claim <ID>`. (When a lead agent is coordinating, it claims for you.)
+3. Work on a branch / worktree named after the task ID (e.g. `p1-wire`). Only touch the
+   paths your task `owns`, plus `Cargo.lock`. Need a change elsewhere? Add a backlog
+   task, or keep it tiny and say why in the commit.
+4. Done = the task's `done when` holds, and `cargo test`, `cargo clippy -- -D warnings`
+   and `cargo fmt --check` pass. Merge to `main` (rebase first), set `status: done`,
+   add a one-line note on what landed and anything the next task must know.
+5. Found new work? Append tasks to the backlog (next free ID in that phase). Split big
+   tasks instead of half-finishing them. Blocked on a human decision? Put it under
+   `## Questions` in `BACKLOG.md` and move on to something else.
+
+At most three agents work at once.
+
+## Code rules
+
+- Upstream C (`upstream/`) is a reference to read, not to translate line by line.
+  Cite the file you matched (e.g. `// matches src/backend/utils/adt/int.c int4in`).
+- Workspace: one crate per area under `crates/`, picked up by the `crates/*` glob.
+  Crate names are short and plain (`wire`, `parser`, `storage`), no `ferrogres-` prefix.
+- Errors: use the `errors` crate. Message strings are the **exact upstream msgid**
+  (printf style, `%s`), so upstream `.po` translations apply:
+  `error!(sqlstate::SYNTAX_ERROR, "syntax error at or near \"%s\"", tok).position(p)`.
+  Never `format!` a user-facing message.
+- No global mutable state. Per-connection state lives in a session struct, shared state
+  behind `Arc`. Connections are threads (blocking I/O, no async runtime). This is what
+  makes threads, the embedded library, and WASM possible later.
+- File I/O for relations goes through the storage crate's smgr module only (WASM swaps it).
+- `unsafe` is allowed, but a crate containing it must have a fuzz target under
+  `fuzz/fuzz_targets/<crate>_*.rs`. CI checks this.
+- Few dependencies. Ask (via `## Questions`) before adding a big one.
+- Output must match upstream byte for byte unless listed in `DEVIATIONS.md` with a
+  patched expected file under `tests/overrides/`.
+
+## Commands
+
+- `scripts/build-upstream.sh` — build stock Postgres into `build/pg-install` (reference
+  server, `initdb`, `psql`, `pg_regress`). Bins: `build/pg-install/bin`.
+- `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check`.
