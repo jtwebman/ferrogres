@@ -81,7 +81,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: lexer tests pass against 19's `strings.out` etc., incl. the `standard_conforming_strings = off` sections.
 
 ### P1-4 parser — grammar, phase-1 subset
-- status: todo
+- status: doing (agent p1-grammar)
 - deps: P1-3
 - owns: crates/parser (grammar, ast)
 - do: hand-written recursive descent with precedence climbing for `a_expr`/`b_expr` (gram.y's precedence table). Raw parse tree named after `parsenodes.h` (SelectStmt, ResTarget, A_Expr, ColumnRef, …). Subset: SELECT (targets, FROM with joins, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, set ops), VALUES, INSERT, UPDATE, DELETE, CREATE/DROP TABLE (columns, NOT NULL, DEFAULT), BEGIN/COMMIT/ROLLBACK, SET/SHOW/RESET, CASE, casts (`::`, CAST), IN, BETWEEN, LIKE, IS [NOT] NULL, function calls, `*`. Multi-statement strings. Errors: `syntax error at or near "%s"` / `syntax error at end of input` at the same token bison reports.
