@@ -3,3 +3,4 @@
 /baseline/install
 *.profraw
 build-upstream.log
+/.claude/worktrees
