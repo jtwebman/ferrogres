@@ -2,9 +2,11 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../upstream/src/backend/utils/errcodes.txt");
+    let src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../upstream/src/backend/utils/errcodes.txt");
     println!("cargo:rerun-if-changed={}", src.display());
-    let text = fs::read_to_string(&src).expect("read upstream errcodes.txt (is the submodule checked out?)");
+    let text = fs::read_to_string(&src)
+        .expect("read upstream errcodes.txt (is the submodule checked out?)");
     let mut out = String::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -15,5 +17,9 @@ fn main() {
         let name = f[2].trim_start_matches("ERRCODE_");
         out += &format!("pub const {name}: SqlState = SqlState(*b\"{}\");\n", f[0]);
     }
-    fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("sqlstate.rs"), out).unwrap();
+    fs::write(
+        Path::new(&env::var("OUT_DIR").unwrap()).join("sqlstate.rs"),
+        out,
+    )
+    .unwrap();
 }

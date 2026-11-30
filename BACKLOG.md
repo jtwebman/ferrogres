@@ -8,29 +8,32 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
-- Q1. May agents push `main` to GitHub (public repo) as tasks land, or should everything stay local until you review?
-- Q2. TPC-H: the official `dbgen` is under the TPC EULA. OK to download and use it locally for the baseline (not committed)? Or use an open re-implementation?
+(none open)
+
+Answered:
+- Q1. Push finished tasks straight to `main`. No GitHub Actions CI until a beta (CPU credits); all checks run locally via `scripts/check.sh`.
+- Q2. Use official TPC-H `dbgen` locally; never commit it.
 
 ## Phase 0 — Baseline
 
 ### P0-1 Build stock Postgres 20
-- status: doing (lead)
+- status: done
 - owns: scripts/build-upstream.sh
 - do: meson build of `upstream/` into `build/pg-install` (release, TAP on, ICU, OpenSSL, lz4, zstd).
 - done when: `initdb`, `postgres`, `psql`, `pg_regress`, `isolationtester` run from `build/pg-install/bin`.
 
 ### P0-2 check-world baseline
-- status: todo
+- status: doing (lead)
 - deps: P0-1
 - owns: scripts/check-world.sh, baseline/check-world.md
 - do: script that runs check-world on the stock build and prints pass/fail counts per suite (regress, isolation, TAP, contrib).
 - done when: `baseline/check-world.md` lists counts, time taken, and any test that fails on stock (those are our known-bad list).
 
-### P0-3 CI
-- status: todo
-- owns: .github/workflows/, scripts/check-unsafe-fuzz.sh
-- do: GitHub Actions on push/PR: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, and the unsafe-needs-fuzz check (any `crates/<c>` with `unsafe` must have `fuzz/fuzz_targets/<c>_*.rs`). Check out the submodule (errors crate reads it). Cache cargo.
-- done when: workflow file passes `actionlint` (or equivalent) and the check script works locally.
+### P0-3 Local checks (no GitHub CI, see Q1)
+- status: done
+- owns: scripts/check.sh, scripts/check-unsafe-fuzz.sh
+- do: one script: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the unsafe-needs-fuzz check (any `crates/<c>` with `unsafe` must have `fuzz/fuzz_targets/<c>_*.rs`). Later also the regress pass-count check (P1-10).
+- done when: `scripts/check.sh` passes on main and fails when a crate has `unsafe` without a fuzz target.
 
 ### P0-4 pgbench baseline
 - status: todo
@@ -40,7 +43,7 @@ Decisions that need a human. Agents: add here, then work on something else.
 - done when: numbers recorded in `baseline/pgbench.md` and the script is rerunnable against any server by port.
 
 ### P0-5 TPC-H baseline
-- status: blocked (Q2)
+- status: todo
 - deps: P0-1
 - owns: scripts/bench-tpch.sh, baseline/tpch.md
 - do: SF1 load and the 22 queries on stock, timings recorded.
@@ -154,4 +157,6 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P0-3 `scripts/check.sh` = fmt + clippy + tests + unsafe-needs-fuzz. Run it before landing.
+- P0-1 Stock Postgres 20devel builds with meson (`scripts/build-upstream.sh`); needs brew `meson ninja bison pkgconf icu4c` and Perl `IPC::Run` in `~/perl5` (cpanm --local-lib).
 - P0-0 Workspace + `errors` crate (SqlState from errcodes.txt, `PgError`, printf-style msgids), CLAUDE.md, this backlog.

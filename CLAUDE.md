@@ -13,8 +13,8 @@ agent picks up from it, so keep it current.
 3. Work on a branch / worktree named after the task ID (e.g. `p1-wire`). Only touch the
    paths your task `owns`, plus `Cargo.lock`. Need a change elsewhere? Add a backlog
    task, or keep it tiny and say why in the commit.
-4. Done = the task's `done when` holds, and `cargo test`, `cargo clippy -- -D warnings`
-   and `cargo fmt --check` pass. Merge to `main` (rebase first), set `status: done`,
+4. Done = the task's `done when` holds and `scripts/check.sh` passes. Merge to `main`
+   (rebase first), push to origin, set `status: done`,
    add a one-line note on what landed and anything the next task must know.
 5. Found new work? Append tasks to the backlog (next free ID in that phase). Split big
    tasks instead of half-finishing them. Blocked on a human decision? Put it under
@@ -46,4 +46,5 @@ At most three agents work at once.
 
 - `scripts/build-upstream.sh` — build stock Postgres into `build/pg-install` (reference
   server, `initdb`, `psql`, `pg_regress`). Bins: `build/pg-install/bin`.
-- `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check`.
+- `scripts/check.sh` — fmt, clippy, tests, unsafe-needs-fuzz. Run before landing.
+  There is no GitHub CI on purpose (CPU credits); checks run locally.

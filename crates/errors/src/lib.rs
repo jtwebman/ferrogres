@@ -50,7 +50,11 @@ impl Severity {
     /// The untranslated name (the protocol's `V` field).
     pub fn name(self) -> &'static str {
         match self {
-            Severity::Debug5 | Severity::Debug4 | Severity::Debug3 | Severity::Debug2 | Severity::Debug1 => "DEBUG",
+            Severity::Debug5
+            | Severity::Debug4
+            | Severity::Debug3
+            | Severity::Debug2
+            | Severity::Debug1 => "DEBUG",
             Severity::Log => "LOG",
             Severity::Info => "INFO",
             Severity::Notice => "NOTICE",
@@ -322,14 +326,20 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
             }
             b'd' | b'i' | b'u' => {
                 let v = int(arg);
-                if plus && v >= 0 { format!("+{v}") } else { v.to_string() }
+                if plus && v >= 0 {
+                    format!("+{v}")
+                } else {
+                    v.to_string()
+                }
             }
             b'x' => format!("{:x}", int(arg)),
             b'X' => format!("{:X}", int(arg)),
             b'o' => format!("{:o}", int(arg)),
             b'c' => match arg {
                 Some(Arg::Str(s)) => s.chars().next().map(String::from).unwrap_or_default(),
-                a => char::from_u32(int(a) as u32).map(String::from).unwrap_or_default(),
+                a => char::from_u32(int(a) as u32)
+                    .map(String::from)
+                    .unwrap_or_default(),
             },
             b'f' | b'g' | b'e' => {
                 let v = match arg {
@@ -372,13 +382,22 @@ mod tests {
         let a = |v: Vec<Arg>| v;
         assert_eq!(printf("100%%", &[]), "100%");
         assert_eq!(
-            printf("invalid input syntax for type %s: \"%s\"", &a(args!["integer", "abc"])),
+            printf(
+                "invalid input syntax for type %s: \"%s\"",
+                &a(args!["integer", "abc"])
+            ),
             "invalid input syntax for type integer: \"abc\""
         );
         assert_eq!(printf("%2$s then %1$s", &a(args!["a", "b"])), "b then a");
-        assert_eq!(printf("[%5d|%-5d|%05d]", &a(args![42, 42, -42])), "[   42|42   |-0042]");
+        assert_eq!(
+            printf("[%5d|%-5d|%05d]", &a(args![42, 42, -42])),
+            "[   42|42   |-0042]"
+        );
         assert_eq!(printf("%.*s!", &a(args![3, "abcdef"])), "abc!");
-        assert_eq!(printf("%lu %lld %zu %x", &a(args![1u64, -2i64, 3usize, 255])), "1 -2 3 ff");
+        assert_eq!(
+            printf("%lu %lld %zu %x", &a(args![1u64, -2i64, 3usize, 255])),
+            "1 -2 3 ff"
+        );
         assert_eq!(printf("%.2f", &a(args![1.005f64])), "1.00");
     }
 
@@ -386,7 +405,11 @@ mod tests {
     fn sqlstate_generated() {
         assert_eq!(sqlstate::DIVISION_BY_ZERO.as_str(), "22012");
         assert_eq!(sqlstate::SYNTAX_ERROR.as_str(), "42601");
-        let e = error!(sqlstate::SYNTAX_ERROR, "syntax error at or near \"%s\"", "FROM").position(8);
+        let e = error!(
+            sqlstate::SYNTAX_ERROR,
+            "syntax error at or near \"%s\"", "FROM"
+        )
+        .position(8);
         assert_eq!(e.to_string(), "ERROR:  syntax error at or near \"FROM\"");
         assert_eq!(e.position, Some(8));
     }
