@@ -336,7 +336,7 @@ fn set_sequence(cx: &FnCx, relid: Oid, next: i64, iscalled: bool) -> Result<()> 
 
 fn setval(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let next = a[1].as_ref().unwrap().as_i64();
-    let called = a.get(2).map_or(true, |d| d.as_ref().unwrap().as_bool());
+    let called = a.get(2).is_none_or(|d| d.as_ref().unwrap().as_bool());
     set_sequence(cx, regclass_arg(a), next, called)?;
     int8(next)
 }
@@ -488,6 +488,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
         "format_type" => Scalar(format_type),
+        // (sequence.sql compares `page_lsn` with it)
+        "pg_current_wal_lsn" => Scalar(|cx, _| {
+            let lsn = env(cx.io)?.xact.cluster().insert_lsn()?;
+            Ok(Some(Datum::from_i64(lsn as i64)))
+        }),
         "pg_is_other_temp_schema" => Scalar(|cx, a| {
             let e = env(cx.io)?;
             let nsp = a[0].as_ref().unwrap().as_oid();

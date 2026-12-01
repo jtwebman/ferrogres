@@ -154,6 +154,10 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
 /// The output function (`typoutput`) of `typ`.
 pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
     use oid::*;
+    // a domain prints as its base type
+    if cx.cat.typ(typ).is_some_and(|t| t.typtype == b'd') {
+        return output(cx, cx.cat.base_type(typ), d);
+    }
     if let Some(io) = cx.cat.type_io(typ) {
         return Ok(io.output_with(d, &cx.cfg, cx.dt));
     }

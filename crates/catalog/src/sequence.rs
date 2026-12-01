@@ -36,6 +36,9 @@ pub struct SeqForm {
     pub seqcycle: bool,
 }
 
+/// A `pg_sequence` row with its tid and all its values.
+type SeqRow = (storage::Tid, SeqForm, Vec<Option<types::Datum>>);
+
 /// A sequence to make.
 pub struct NewSequence {
     pub name: String,
@@ -115,11 +118,7 @@ impl CatalogSnapshot {
     }
 
     /// The `pg_sequence` row of `relid` (syscache `SEQRELID`) with its tid.
-    fn sequence_row(
-        &self,
-        x: &Transaction,
-        relid: Oid,
-    ) -> Result<Option<(storage::Tid, SeqForm, Vec<Option<types::Datum>>)>> {
+    fn sequence_row(&self, x: &Transaction, relid: Oid) -> Result<Option<SeqRow>> {
         let desc = self.tuple_desc(PG_SEQUENCE);
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_SEQUENCE)?, &snap)? {

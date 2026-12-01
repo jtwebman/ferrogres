@@ -364,7 +364,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         tl.iter()
             .filter(|t| !t.resjunk)
             .map(|t| {
-                let typ = t.expr.typ();
+                // RowDescription gives a domain's base type
+                let typ = ctx.catalog.base_type(t.expr.typ());
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     table_oid: t.resorigtbl,
