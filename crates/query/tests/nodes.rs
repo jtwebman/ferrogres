@@ -1,7 +1,8 @@
 //! `pg_node_tree` text against stock 19.0: every `adbin`, `conbin` and
 //! `proargdefaults` of a stock cluster reads and writes back to the same
 //! text, and the defaults our CREATE TABLE stores (`adbin` and the
-//! `pg_depend` rows for what they use) equal stock's for the same table.
+//! `pg_depend` rows for what they use) equal stock's for the same table,
+//! and writes check stock-made CHECK constraints (`conbin`) like stock.
 //! Skips (passes with a message) when the stock binaries aren't built:
 //! `scripts/build-upstream.sh`, or set `PG_BIN`.
 
@@ -46,7 +47,27 @@ create table chk (a int, b text, c varchar(3),
 create table ser (id serial, n bigserial);
 create table gen (a int, b int generated always as (a * 2) stored, c text default 'q' collate \"C\");
 create table arr (a int[] default '{1,2}', b text[] default array['a', 'b']);
+create table chk2 (a int check (a > 0), b text default 'd', constraint b_ok check (b <> 'bad'),
+  constraint a_small check (a < 100));
+create table chk3 (a int, b text, check (b::int > 0), check (a is distinct from 5),
+  check (case when a = 1 then b = 'q' else coalesce(b, 'z') <> 'w' end));
 ";
+
+/// Run by stock (one at a time) and then by us on the folder stock left.
+const WRITES: &[&str] = &[
+    "insert into chk2 values (1, 'ok') returning *",
+    "insert into chk2 values (0, 'ok')",
+    "insert into chk2 values (200, 'bad')",
+    "insert into chk2 values (null, null) returning a, b",
+    "insert into chk2 (a) values (5) returning *",
+    "update chk2 set b = 'bad' where a = 1",
+    "update chk2 set a = a + 1000 where a = 1",
+    "insert into chk3 values (4, 'x')",
+    "insert into chk3 values (5, '7')",
+    "insert into chk3 values (1, 'q')",
+    "insert into chk3 values (2, null), (3, '3') returning *",
+    "insert into chk3 values (3, 'w')",
+];
 
 fn bin_dir() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("PG_BIN") {
@@ -86,10 +107,10 @@ impl Drop for StopServer<'_> {
     }
 }
 
-/// Stock's answers: `(table, attnum) -> adbin` and the default's
-/// dependencies other than on its column, as `table|attnum|refclassid|
-/// refobjid|refobjsubid|deptype` lines.
-fn stock(bin: &Path, dir: &Path) -> (Vec<String>, Vec<String>) {
+/// Stock's answers: `table|attnum|adbin` lines, the defaults'
+/// dependencies other than on their column (`table|attnum|refclassid|
+/// refobjid|refobjsubid|deptype`), and the output of each of [`WRITES`].
+fn stock(bin: &Path, dir: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
     run(Command::new(bin.join("initdb"))
         .args(["-U", "postgres", "--auth=trust", "--no-sync", "--locale=C"])
         .args(["-E", "UTF8", "--no-instructions", "-D"])
@@ -149,7 +170,28 @@ fn stock(bin: &Path, dir: &Path) -> (Vec<String>, Vec<String>) {
          where c.relname ~ '^s[0-9]+$' and d.refobjid <> a.adrelid
          order by c.relname, a.adnum, d.refclassid, d.refobjid",
     ));
-    (adbins, deps)
+    let writes = WRITES
+        .iter()
+        .map(|w| {
+            let out = Command::new(bin.join("psql"))
+                .args(["-X", "-q", "-At", "-h", "127.0.0.1"])
+                .args([
+                    "-p",
+                    &port.to_string(),
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "postgres",
+                    "-c",
+                ])
+                .arg(w)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr)
+        })
+        .collect();
+    (adbins, deps, writes)
 }
 
 #[test]
@@ -161,7 +203,7 @@ fn node_trees_match_stock() {
     let dir =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("nodes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (stock_adbins, stock_deps) = stock(&bin, &dir);
+    let (stock_adbins, stock_deps, stock_writes) = stock(&bin, &dir);
     let cluster = Arc::new(Cluster::open(&dir).unwrap());
     let cat = CatalogSnapshot::load(&cluster, "postgres").unwrap();
 
@@ -285,6 +327,48 @@ fn node_trees_match_stock() {
     }
     assert!(!stock_deps.is_empty());
     diff("dependencies", &stock_deps, &deps);
+    xact.abort().unwrap();
+
+    // Writes through CHECK constraints (in a fresh transaction).
+    let xact = storage::Transaction::start(&cluster);
+    let sp = cat.search_path("\"$user\", public", role, None).unwrap();
+    for (w, theirs) in WRITES.iter().zip(&stock_writes) {
+        let snapshot = xact.snapshot();
+        let ctx = query::QueryCtx {
+            xact: &xact,
+            snapshot: &snapshot,
+            xact_snapshot: false,
+            read_only: false,
+            role,
+            superuser: true,
+            catalog: &cat,
+            search_path: &sp,
+            output: Default::default(),
+            cancel: &flag,
+        };
+        let stmt = parser::raw_parser(w, Default::default(), &mut Vec::new())
+            .unwrap()
+            .remove(0);
+        let mine = match query::run(w, &stmt, &ctx) {
+            Ok(r) => r
+                .rows
+                .iter()
+                .map(|r| {
+                    let v: Vec<&str> = r.iter().map(|v| v.as_deref().unwrap_or("")).collect();
+                    v.join("|") + "\n"
+                })
+                .collect::<String>(),
+            Err(e) => {
+                let mut s = format!("ERROR:  {}\n", e.message.render());
+                if let Some(d) = &e.detail {
+                    s += &format!("DETAIL:  {}\n", d.render());
+                }
+                s
+            }
+        };
+        assert_eq!(&mine, theirs, "{w}");
+        xact.command_counter_increment().unwrap();
+    }
     xact.abort().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

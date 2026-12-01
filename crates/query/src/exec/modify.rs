@@ -1,10 +1,10 @@
 //! ModifyTable: INSERT, UPDATE and DELETE (src/backend/executor/
 //! nodeModifyTable.c `ExecInsert`/`ExecUpdate`/`ExecDelete`, execMain.c
-//! `ExecConstraints` for NOT NULL, `ExecBuildSlotValueDescription`).
+//! `ExecConstraints` for NOT NULL and CHECK, `ExecBuildSlotValueDescription`).
 //!
 //! Refused for now (clear errors, not silent wrong data): tables with
-//! indexes (btree is P2-4), CHECK constraints, triggers or rules (need
-//! conbin/adbin, P1-15), relations other than plain tables, and values of
+//! indexes (btree is P2-4), triggers or rules, relations other than plain
+//! tables, and values of
 //! types whose storage format we can't produce yet (numeric is kept as
 //! literal text until the types crate has it). A row being changed by a
 //! concurrent transaction is an error instead of a wait (no lock manager,
@@ -37,9 +37,6 @@ fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relhasindex {
         return Err(cannot_write(rel, "indexes"));
     }
-    if rel.relchecks > 0 {
-        return Err(cannot_write(rel, "CHECK constraints"));
-    }
     if rel.relhastriggers {
         return Err(cannot_write(rel, "triggers"));
     }
@@ -66,18 +63,90 @@ pub(crate) fn tid_datum((blk, off): Tid) -> Datum {
     Datum::from_bytes(b)
 }
 
+/// `ExecBuildSlotValueDescription`: `(v1, v2, ...)`.
+fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<String> {
+    let mut vals = Vec::new();
+    for (a, v) in attrs.iter().zip(row).filter(|(a, _)| !a.attisdropped) {
+        let s = match v {
+            None => "null".to_string(),
+            Some(d) => typeio::output(&cx.io, a.atttypid, d)?,
+        };
+        vals.push(clip(s, 64));
+    }
+    Ok(format!("({})", vals.join(", ")))
+}
+
+/// `ExecRelCheck`'s constraints: the table's enforced CHECK constraints,
+/// by name, compiled over the new row (their Vars have varno 1).
+fn check_constraints(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+) -> Result<Vec<(String, ExprState)>> {
+    if rel.relchecks == 0 {
+        return Ok(Vec::new());
+    }
+    let cat = cx.io.cat;
+    let layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((1, a.attnum), i))
+        .collect();
+    let mut cons: Vec<_> = cat
+        .constraints_of(rel.oid)
+        .filter(|c| c.contype == b'c' && c.conenforced)
+        .collect();
+    cons.sort_by(|a, b| a.conname.cmp(&b.conname));
+    cons.into_iter()
+        .map(|c| {
+            let bin = c.conbin.as_deref().ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "null conbin for relation \"%s\"", &rel.relname
+                )
+            })?;
+            let e = crate::nodes::read::string_to_node(bin)?;
+            Ok((c.conname.clone(), compile(cat, &e, &layout)?))
+        })
+        .collect()
+}
+
+/// `ExecConstraints`, CHECK part: NULL passes.
+fn check_checks(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+    checks: &[(String, ExprState)],
+    row: &Row,
+) -> Result<()> {
+    for (name, e) in checks {
+        if e.eval(row, &cx.io, None)?.is_some_and(|v| !v.as_bool()) {
+            let mut e = error!(
+                sqlstate::CHECK_VIOLATION,
+                "new row for relation \"%s\" violates check constraint \"%s\"", &rel.relname, name
+            )
+            .detail(
+                "Failing row contains %s.",
+                errors::args![row_description(cx, attrs, row)?],
+            );
+            // errtableconstraint
+            e.schema = cx
+                .io
+                .cat
+                .namespace(rel.relnamespace)
+                .map(|n| n.nspname.clone());
+            e.table = Some(rel.relname.clone());
+            e.constraint = Some(name.clone());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// `ExecConstraints`, NOT NULL part.
 fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<()> {
     for (a, v) in attrs.iter().zip(row) {
         if a.attnotnull && !a.attisdropped && v.is_none() {
-            let mut vals = Vec::new();
-            for (a, v) in attrs.iter().zip(row).filter(|(a, _)| !a.attisdropped) {
-                let s = match v {
-                    None => "null".to_string(),
-                    Some(d) => typeio::output(&cx.io, a.atttypid, d)?,
-                };
-                vals.push(clip(s, 64));
-            }
             let mut e = error!(
                 sqlstate::NOT_NULL_VIOLATION,
                 "null value in column \"%s\" of relation \"%s\" violates not-null constraint",
@@ -86,7 +155,7 @@ fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) 
             )
             .detail(
                 "Failing row contains %s.",
-                errors::args![format!("({})", vals.join(", "))],
+                errors::args![row_description(cx, attrs, row)?],
             );
             // errtablecol
             e.schema = cx
@@ -213,6 +282,10 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             .collect(),
         _ => vec![false; attrs.len()],
     };
+    let checks = match operation {
+        CmdType::Delete => Vec::new(),
+        _ => check_constraints(cx, rel, attrs)?,
+    };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
@@ -242,6 +315,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 }
             }
             check_not_null(cx, rel, attrs, &row)?;
+            check_checks(cx, rel, attrs, &checks, &row)?;
         }
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, loc, &desc, &row)?),
