@@ -184,11 +184,11 @@ const QUERIES: &[&str] = &[
 /// Known differences, each a gap with a backlog item. They must still
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
-    "select count(*) from pg_class", // aggregates
-    "select 1 union select 2",       // set operations
+    "select count(*) from pg_class",                    // aggregates
+    "select 1 union select 2",                          // set operations
     "select distinct relkind from pg_class order by 1", // DISTINCT
-    "select 'x' || 1",               // textanycat is a SQL function
-    "select 1 = any('{1,2}')",       // array input
+    "select 'x' || 1",                                  // textanycat is a SQL function
+    "select 1 = any('{1,2}')",                          // array input
 ];
 
 fn bin_dir() -> Option<PathBuf> {
