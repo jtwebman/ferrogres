@@ -49,6 +49,7 @@ mod dbsize;
 pub mod digest;
 mod float;
 mod floatmath;
+pub mod formatting;
 pub mod hashfn;
 mod int;
 mod like;

@@ -261,7 +261,14 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
         }
     }
 
-    // datetime: date.c (datetime/date.rs)
+    // formatting.c (formatting.rs); the NULL-returning ones are also in TABLE_FULL
+    {
+        use formatting::*;
+        add! {
+            "to_timestamp" => c2!(to_timestamp), "to_date" => c2!(to_date),
+            "timestamptz_to_char" => c2!(timestamptz_to_char),
+        }
+    }
 
     m
 });
@@ -271,6 +278,15 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
+    }
+    {
+        use formatting::*;
+        add! {
+            "numeric_to_char" => f2!(numeric_to_char), "int4_to_char" => f2!(int4_to_char),
+            "int8_to_char" => f2!(int8_to_char), "float4_to_char" => f2!(float4_to_char),
+            "float8_to_char" => f2!(float8_to_char), "numeric_to_number" => f2!(numeric_to_number),
+            "timestamp_to_char" => f2!(timestamp_to_char), "interval_to_char" => f2!(interval_to_char),
+        }
     }
     // The six comparison operators plus the btree support function, from an
     // `Ordering` function. `$lt` etc. are the operator function names.
@@ -876,6 +892,20 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     m.insert("extract_interval", s2!(|u, i, _: C| extract_interval(u, i)));
     m.insert("extract_date", s2!(|u, d, _: C| extract_date(u, d)));
     m.insert("timestamp_time", s1!(|t, _: C| timestamp_time(t)));
+    // formatting.c: NULL for an empty picture or an infinite value
+    m.insert(
+        "timestamp_to_char",
+        s2!(|t, f, _: C| formatting::timestamp_to_char(t, f)),
+    );
+    m.insert("timestamptz_to_char", s2!(formatting::timestamptz_to_char));
+    m.insert(
+        "interval_to_char",
+        s2!(|i, f, _: C| formatting::interval_to_char(i, f)),
+    );
+    m.insert(
+        "numeric_to_number",
+        s2!(|v, f, _: C| formatting::numeric_to_number(v, f)),
+    );
     m.insert("timestamptz_time", s1!(timestamptz_time));
     m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
     // regexp.c `similar_escape`: the pre-v13 SIMILAR TO expansion, non-strict

@@ -1679,9 +1679,12 @@ pub fn timestamp_bin(
 
 /// `isoweek2j`.
 pub fn isoweek2j(year: i32, week: i32) -> i32 {
+    // wrapping: to_char/to_date pass unchecked interval and input values
     let day4 = date2j(year, 1, 4);
-    let day0 = j2day(day4 - 1);
-    (week - 1) * 7 + (day4 - day0)
+    let day0 = j2day(day4.wrapping_sub(1));
+    (week.wrapping_sub(1))
+        .wrapping_mul(7)
+        .wrapping_add(day4.wrapping_sub(day0))
 }
 /// `isoweek2date`: `year` in = ISO year, out = Gregorian year.
 pub fn isoweek2date(woy: i32, year: &mut i32) -> (i32, i32) {
@@ -1692,24 +1695,26 @@ pub fn isoweek2date(woy: i32, year: &mut i32) -> (i32, i32) {
 /// `isoweekdate2date`: (year, mon, mday).
 pub fn isoweekdate2date(isoweek: i32, wday: i32, year: i32) -> (i32, i32, i32) {
     let mut jday = isoweek2j(year, isoweek);
-    jday += if wday > 1 { wday - 2 } else { 6 };
+    jday = jday.wrapping_add(if wday > 1 { wday - 2 } else { 6 });
     j2date(jday)
 }
-/// `date2isoweek`.
+/// `date2isoweek`. Arithmetic wraps like C (interval to_char passes
+/// arbitrary fields).
 pub fn date2isoweek(year: i32, mon: i32, mday: i32) -> i32 {
     let dayn = date2j(year, mon, mday);
-    let mut day4 = date2j(year, 1, 4);
-    let mut day0 = j2day(day4 - 1);
-    if dayn < day4 - day0 {
-        day4 = date2j(year - 1, 1, 4);
-        day0 = j2day(day4 - 1);
+    let start = |y: i32| {
+        let day4 = date2j(y, 1, 4);
+        day4.wrapping_sub(j2day(day4.wrapping_sub(1)))
+    };
+    let mut s = start(year);
+    if dayn < s {
+        s = start(year.wrapping_sub(1));
     }
-    let mut week = (dayn - (day4 - day0)) / 7 + 1;
+    let mut week = dayn.wrapping_sub(s) / 7 + 1;
     if week >= 52 {
-        day4 = date2j(year + 1, 1, 4);
-        day0 = j2day(day4 - 1);
-        if dayn >= day4 - day0 {
-            week = (dayn - (day4 - day0)) / 7 + 1;
+        let s = start(year.wrapping_add(1));
+        if dayn >= s {
+            week = dayn.wrapping_sub(s) / 7 + 1;
         }
     }
     week
@@ -1718,26 +1723,26 @@ pub fn date2isoweek(year: i32, mon: i32, mday: i32) -> i32 {
 pub fn date2isoyear(year: i32, mon: i32, mday: i32) -> i32 {
     let mut year = year;
     let dayn = date2j(year, mon, mday);
-    let mut day4 = date2j(year, 1, 4);
-    let mut day0 = j2day(day4 - 1);
-    if dayn < day4 - day0 {
-        day4 = date2j(year - 1, 1, 4);
-        day0 = j2day(day4 - 1);
-        year -= 1;
+    let start = |y: i32| {
+        let day4 = date2j(y, 1, 4);
+        day4.wrapping_sub(j2day(day4.wrapping_sub(1)))
+    };
+    let mut s = start(year);
+    if dayn < s {
+        s = start(year.wrapping_sub(1));
+        year = year.wrapping_sub(1);
     }
-    let week = (dayn - (day4 - day0)) / 7 + 1;
-    if week >= 52 {
-        day4 = date2j(year + 1, 1, 4);
-        day0 = j2day(day4 - 1);
-        if dayn >= day4 - day0 {
-            year += 1;
-        }
+    let week = dayn.wrapping_sub(s) / 7 + 1;
+    if week >= 52 && dayn >= start(year.wrapping_add(1)) {
+        year = year.wrapping_add(1);
     }
     year
 }
 /// `date2isoyearday`.
 pub fn date2isoyearday(year: i32, mon: i32, mday: i32) -> i32 {
-    date2j(year, mon, mday) - isoweek2j(date2isoyear(year, mon, mday), 1) + 1
+    date2j(year, mon, mday)
+        .wrapping_sub(isoweek2j(date2isoyear(year, mon, mday), 1))
+        .wrapping_add(1)
 }
 
 // ---------------------------------------------------------------- date_trunc
