@@ -339,7 +339,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` core cases and test_setup's COPY lines match stock.
 
 ### P1-41 query — regex in the executor
-- status: todo
+- status: doing (agent p1-regex-exec)
 - deps: P1-32, P1-38
 - owns: crates/query
 - do: per-session `types::regexp::RegexCache` passed to regex calls (today every call recompiles); register `regexp_matches` / `regexp_split_to_table` as SRFs (Rust fns ready in `types::regexp`); NULL-returning regex fns via `builtin_full` (wired in P1-38).
@@ -711,13 +711,20 @@ Test for the phase: data folders swap both ways with stock.
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
 ### P2-6 TOAST writes
-- status: doing (agent p2-toastwrite)
+- status: done (leftovers → P2-6b)
 - deps: P1-56
 - owns: crates/storage (toast, heapam), crates/types (pglz/lz4 compressors)
 - do: see below.
 - done when: stock reads values we compressed/toasted, byte-identical files for the same inserts where feasible.
 
-- P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
+### P2-6b TOAST write leftovers
+- status: todo
+- deps: P2-6
+- owns: crates/storage (toast, heapam), crates/types (Datum), crates/query (ALTER TABLE SET STORAGE)
+- do: keep unchanged toasted columns' pointers on UPDATE (needs a TOAST-pointer Datum variant; today re-saved), `toast_tuple_target` reloption, relcache so toasted writes don't scan pg_class/pg_attribute, ALTER TABLE … SET STORAGE / SET COMPRESSION, pg_statistic toasting (with P2-9), rewrite-time `rd_toastoid`.
+- done when: update-heavy oracle test keeps TOAST tables byte-identical to stock.
+
+- (old note) P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 - P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
 - P2-8 Multixacts.
 - P2-9 FSM/VM maintenance, hint bits, HOT, VACUUM, ANALYZE (statistics feed the cost model).
@@ -740,6 +747,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P2-6 TOAST writes: `types::pglz::compress` / `types::lz4::compress_default` byte-identical to libpgcommon / liblz4 1.11.1 (4000 oracle rounds); `storage::toast` heap_toast_insert_or_update (threshold/target, p/e/m/x attempts, inline compression, external chunks via the TOAST btree), delete of old chunks on UPDATE/DELETE (`heapam::delete_toasted`, used by catalog deletes), per-column attcompression + session `default_toast_compression`. Oracle test: stock reads ours, TOAST chunk md5s match a stock twin. Large views (3-way UNION) now create. `tests/sql/toast.sql` 0 diffs. Leftovers → P2-6b.
 - P1-42 slice 1 composite values: record datums in stock layout (`exec/record.rs`, plus a trailer of column type OIDs stock ignores, so record_eq/cmp run catalog-free), record_in/out, ROW()/(a,b), casts to named composites, FieldSelect execution, `(x).*`, row IS NULL, row comparisons (RowCompare), whole-row `t`/`t.*`, composite columns; reader/writer ROWEXPR/ROWCOMPARE; `information_schema.columns` matches stock. `tests/sql/rows.sql` ~85 stmts 0 diffs. Slice 2 listed under P1-42.
 - P1-25 constant folding: `plan/clauses.rs` (eval_const_expressions, negate_clause, canonicalize_qual) run in `prepare` with the executor's evaluator; planning errors before RowDescription (simple) / at Bind (extended, via `prepare_for_bind` + `Prepared::check_planned`); EXPLAIN shows folded consts, constant-false scans/joins → `Plan::Dummy` (`Replaces:` like stock 19); `precheck_consts` removed. `tests/sql/constfold.sql` ~80 stmts 0 diffs. Leftovers → P1-83.
 - P1-73 slice 2: query deparser (`ruleutils/query.rs`: get_query_def, FROM/joins, grouping, windows, CTEs, setops, sublinks, aggs with FILTER/ORDER BY/DISTINCT, VALUES, special SQL forms), pg_get_viewdef (all forms, pretty, wrap) and pg_get_ruledef for `_RETURN`: all 86 pg_catalog + 65 information_schema views match stock; `pg_views` and psql `\d+` on views identical. `Expr::FieldSelect` (read + deparse; execution → P1-42), `Query.lateral`, CTE `aliascolnames`. `tests/sql/viewdef.sql` 0 diffs. pg_rewrite rows over 8160 bytes fail (→ P2-6).
