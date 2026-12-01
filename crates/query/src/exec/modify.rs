@@ -159,7 +159,12 @@ fn part_ok(cx: &ExecCx, t: &Target, row: &Row) -> Result<bool> {
 }
 
 /// `ExecPartitionCheckEmitError`, the row shown in `attrs`' columns.
-pub(crate) fn partition_error(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<PgError> {
+pub(crate) fn partition_error(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+    row: &Row,
+) -> Result<PgError> {
     let mut e = error!(
         sqlstate::CHECK_VIOLATION,
         "new row for relation \"%s\" violates partition constraint", &rel.relname
@@ -844,7 +849,16 @@ pub(crate) fn run_into(
             mine.insert((dt.rel.oid, ntid));
             crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
             if let Some(rt) = &dt.trigs {
-                after.add(cx, rt, ROW, INSERT, None, Some(&lrow), None, (None, Some(ntid)))?;
+                after.add(
+                    cx,
+                    rt,
+                    ROW,
+                    INSERT,
+                    None,
+                    Some(&lrow),
+                    None,
+                    (None, Some(ntid)),
+                )?;
             }
             count += 1;
             if !ret.is_empty() {
@@ -882,7 +896,10 @@ pub(crate) fn run_into(
         }
         // ExecCheckIndexConstraints: a live row with the same key in an
         // arbiter index means no insertion.
-        let leaf_conflict = leaf_conflicts.iter().find(|l| l.0 == tableoid).map(|l| &l.1);
+        let leaf_conflict = leaf_conflicts
+            .iter()
+            .find(|l| l.0 == tableoid)
+            .map(|l| &l.1);
         if let Some(c) = conflict.as_ref().or(leaf_conflict) {
             let mut hit = None;
             for &i in &c.arbiters {

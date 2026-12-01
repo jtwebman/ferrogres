@@ -309,9 +309,7 @@ impl ParseState<'_> {
             ExprKind::IndexExpression => {
                 Some("window functions are not allowed in index expressions")
             }
-            ExprKind::PartitionBound => {
-                Some("window functions are not allowed in partition bound")
-            }
+            ExprKind::PartitionBound => Some("window functions are not allowed in partition bound"),
             ExprKind::PartitionExpression => {
                 Some("window functions are not allowed in partition key expressions")
             }

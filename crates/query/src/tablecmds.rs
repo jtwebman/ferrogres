@@ -594,7 +594,8 @@ fn alter_table_rec(
                         // ponytail: NOT NULL doesn't recurse to partitions
                         // yet, so their key columns must have it already.
                         let has_nn = c.keys.iter().all(|k| {
-                            cat.attribute_by_name(relid, k).is_some_and(|a| a.attnotnull)
+                            cat.attribute_by_name(relid, k)
+                                .is_some_and(|a| a.attnotnull)
                         });
                         if primary
                             && !cat.inheritance_children(relid).is_empty()
@@ -714,10 +715,9 @@ fn alter_table_rec(
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
             },
             T::AttachPartition | T::DetachPartition => match &cmd.def {
-                Some(Node::PartitionCmd(pc)) if !pc.concurrent => (
-                    MISC,
-                    Work::Partition(pc, cmd.subtype == T::AttachPartition),
-                ),
+                Some(Node::PartitionCmd(pc)) if !pc.concurrent => {
+                    (MISC, Work::Partition(pc, cmd.subtype == T::AttachPartition))
+                }
                 _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
             },
             T::EnableTrig

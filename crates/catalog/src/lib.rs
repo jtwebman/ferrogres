@@ -55,11 +55,11 @@ pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
-pub use partition::PartitionKeyDef;
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
+pub use partition::PartitionKeyDef;
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;

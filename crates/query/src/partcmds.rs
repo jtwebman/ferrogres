@@ -298,7 +298,10 @@ fn violated(
         let mut q = qual.clone();
         part::map_vars(cat, &mut q, over, leaf)?;
         let rows = crate::tablecmds::scan_table(cat, ctx, leaf, vec![q])?;
-        if rows.iter().any(|r| r[0].as_ref().is_some_and(|d| !d.as_bool())) {
+        if rows
+            .iter()
+            .any(|r| r[0].as_ref().is_some_and(|d| !d.as_bool()))
+        {
             return Ok(true);
         }
     }
@@ -348,7 +351,9 @@ pub(crate) fn alter_index_attach(
     if prel.relkind != b'I' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "ALTER action %s cannot be performed on relation \"%s\"", "ATTACH PARTITION", &prel.relname
+            "ALTER action %s cannot be performed on relation \"%s\"",
+            "ATTACH PARTITION",
+            &prel.relname
         )
         .detail(crate::tablecmds::relkind_detail(prel.relkind), vec![]));
     }
@@ -491,8 +496,8 @@ fn named_rel(cx: &Cx, cat: &CatalogSnapshot, rv: &ast::RangeVar) -> Result<Oid> 
             rv.schemaname.as_deref(),
             &rv.relname,
             false,
-        )
-        ?.unwrap())
+        )?
+        .unwrap())
 }
 
 fn violation(cat: &CatalogSnapshot, leaf: Oid, default: bool) -> errors::PgError {
@@ -533,7 +538,9 @@ pub(crate) fn attach_partition(
     if !matches!(c.relkind, b'r' | b'p' | b'f') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "ALTER action %s cannot be performed on relation \"%s\"", "ATTACH PARTITION", &c.relname
+            "ALTER action %s cannot be performed on relation \"%s\"",
+            "ATTACH PARTITION",
+            &c.relname
         )
         .detail(crate::tablecmds::relkind_detail(c.relkind), vec![]));
     }
@@ -599,7 +606,10 @@ pub(crate) fn attach_partition(
                 &c.relname,
                 &a.attname
             )
-            .detail("The new partition may not contain an identity column.", vec![]));
+            .detail(
+                "The new partition may not contain an identity column.",
+                vec![],
+            ));
         }
         if cat.attribute_by_name(parent, &a.attname).is_none() {
             return Err(error!(

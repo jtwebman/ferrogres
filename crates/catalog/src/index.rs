@@ -391,7 +391,12 @@ impl CatalogSnapshot {
 
     /// `pg_index.indisvalid` (a partitioned index made with ONLY is
     /// invalid until every partition has its index).
-    pub fn set_index_valid(&self, x: &Transaction, index: Oid, valid: bool) -> Result<CatalogSnapshot> {
+    pub fn set_index_valid(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        valid: bool,
+    ) -> Result<CatalogSnapshot> {
         let new = self.update::<PgIndex>(
             x,
             |i| i.indexrelid == index,

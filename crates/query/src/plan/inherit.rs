@@ -116,7 +116,10 @@ pub(super) fn expand_inherited_tables(
 }
 
 /// A partitioned table's leaf partitions, in bound order, depth first.
-pub(crate) fn partition_leaves(cat: &CatalogSnapshot, relid: storage::Oid) -> Result<Vec<storage::Oid>> {
+pub(crate) fn partition_leaves(
+    cat: &CatalogSnapshot,
+    relid: storage::Oid,
+) -> Result<Vec<storage::Oid>> {
     let key = crate::partition::part_key(cat, relid)?;
     let desc = crate::partition::part_desc(cat, &key, relid)?;
     let mut out = Vec::new();

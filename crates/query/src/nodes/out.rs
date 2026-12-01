@@ -53,7 +53,9 @@ pub fn partbound_to_string(b: &PartitionBoundSpec) -> String {
         "{{PARTITIONBOUNDSPEC :strategy {} :is_default {} :modulus {} :remainder {} :listdatums ",
         b.strategy as char, b.is_default, b.modulus, b.remainder
     );
-    list(&mut s, &b.listdatums, |s, c| node(s, &Expr::Const(c.clone())));
+    list(&mut s, &b.listdatums, |s, c| {
+        node(s, &Expr::Const(c.clone()))
+    });
     let datum = |s: &mut Out, d: &PartitionRangeDatum| {
         let _ = write!(s, "{{PARTITIONRANGEDATUM :kind {} :value ", d.kind);
         match &d.value {

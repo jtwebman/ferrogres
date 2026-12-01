@@ -990,7 +990,12 @@ fn get_partition_constraintdef(io: &IoCx, relid: Oid) -> Result<Option<String>> 
         return Ok(None);
     }
     let e = crate::partition::ands_explicit(q);
-    Ok(Some(deparse_expression(io, &e, relid, Pretty::flags(false))))
+    Ok(Some(deparse_expression(
+        io,
+        &e,
+        relid,
+        Pretty::flags(false),
+    )))
 }
 
 /// `get_partition_ancestors`: parent, grandparent, ...
@@ -1548,13 +1553,20 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         }),
         "pg_get_partkeydef" => Scalar(|cx, a| {
             let Some(r) = &a[0] else { return Ok(None) };
-            reply(get_partkeydef(cx.io, r.as_oid(), false, Pretty::flags(false)))
+            reply(get_partkeydef(
+                cx.io,
+                r.as_oid(),
+                false,
+                Pretty::flags(false),
+            ))
         }),
         "pg_get_partition_constraintdef" => Scalar(|cx, a| {
             let Some(r) = &a[0] else { return Ok(None) };
             reply(get_partition_constraintdef(cx.io, r.as_oid()))
         }),
-        "satisfies_hash_partition" => Scalar(|cx, a| crate::partition::satisfies_hash(cx.io.cat, a)),
+        "satisfies_hash_partition" => {
+            Scalar(|cx, a| crate::partition::satisfies_hash(cx.io.cat, a))
+        }
         // publicationcmds.c: there are no publications yet.
         "pg_relation_is_publishable" => Scalar(|cx, a| {
             Ok(a[0]

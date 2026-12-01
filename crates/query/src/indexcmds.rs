@@ -885,10 +885,9 @@ pub(crate) fn same_index(
     let parse = |s: &Option<String>| -> Result<Option<Vec<Expr>>> {
         match s {
             None => Ok(None),
-            Some(s) => Ok(Some(
-                crate::nodes::read::string_to_list(s)
-                    .or_else(|_| crate::nodes::read::string_to_node(s).map(|e| vec![e]))?,
-            )),
+            Some(s) => Ok(Some(crate::nodes::read::string_to_list(s).or_else(
+                |_| crate::nodes::read::string_to_node(s).map(|e| vec![e]),
+            )?)),
         }
     };
     Ok(mapped(&p.indexprs)? == parse(&c.indexprs)? && mapped(&p.indpred)? == parse(&c.indpred)?)

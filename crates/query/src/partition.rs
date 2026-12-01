@@ -38,10 +38,8 @@ pub(crate) struct KeyCol {
     pub typmod: i32,
     pub typcoll: Oid,
     pub typlen: i16,
-    pub typbyval: bool,
     /// `partcollation`.
     pub collation: Oid,
-    pub opclass: Oid,
     pub opfamily: Oid,
     pub opcintype: Oid,
     /// BTORDER_PROC (list, range) or HASHEXTENDED_PROC (hash).
@@ -64,8 +62,7 @@ pub(crate) fn key_uses(cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> Result
     let key = part_key(cat, relid)?;
     Ok(key.cols.iter().any(|k| {
         k.attnum == attnum
-            || k
-                .expr
+            || k.expr
                 .as_ref()
                 .is_some_and(|e| e.vars().iter().any(|v| v.varattno == attnum))
     }))
@@ -124,9 +121,7 @@ pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
             typmod,
             typcoll,
             typlen: t.typlen,
-            typbyval: t.typbyval,
             collation: p.partcollation[i],
-            opclass: opc.oid,
             opfamily: opc.opcfamily,
             opcintype: opc.opcintype,
             sup,
@@ -145,7 +140,6 @@ fn cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
 /// `PartitionBoundInfoData`.
 #[derive(Clone, Debug)]
 pub(crate) struct Bounds {
-    pub strategy: u8,
     /// Hash: (modulus, remainder); list: the value; range: one per key
     /// column (a placeholder where `kind` isn't a value).
     pub datums: Vec<Vec<Datum>>,
@@ -321,7 +315,6 @@ fn bounds_create(specs: &[PartitionBoundSpec], key: &PartKey) -> Result<(Bounds,
     let n = specs.len();
     let mut mapping = vec![-1i32; n];
     let mut b = Bounds {
-        strategy: key.strategy,
         datums: Vec::new(),
         kind: Vec::new(),
         indexes: Vec::new(),
@@ -396,7 +389,9 @@ fn bounds_create(specs: &[PartitionBoundSpec], key: &PartKey) -> Result<(Bounds,
                 all.push(make_rbound(i, &s.lowerdatums, true));
                 all.push(make_rbound(i, &s.upperdatums, false));
             }
-            try_sort(&mut all, |a, b| rbound_cmp(key, &a.datums, &a.kind, a.lower, b))?;
+            try_sort(&mut all, |a, b| {
+                rbound_cmp(key, &a.datums, &a.kind, a.lower, b)
+            })?;
             // Keep distinct bounds only (an upper equal to the next lower).
             let mut kept: Vec<RBound> = Vec::new();
             for cur in all {
@@ -532,8 +527,8 @@ pub(crate) fn hash_value(key: &PartKey, vals: &[Option<Datum>]) -> Result<u64> {
     let mut row: u64 = 0;
     for (k, v) in key.cols.iter().zip(vals) {
         if let Some(v) = v {
-            let h = (k.sup)(&[v.clone(), Datum::from_i64(HASH_PARTITION_SEED as i64)])?.as_i64()
-                as u64;
+            let h =
+                (k.sup)(&[v.clone(), Datum::from_i64(HASH_PARTITION_SEED as i64)])?.as_i64() as u64;
             // hash_combine64
             row ^= h
                 .wrapping_add(0x49a0f4dd15e5a8e3)
@@ -659,7 +654,11 @@ fn bound_value(
                 consttypmod: k.typmod,
                 constcollid: k.collation,
                 constlen: k.typlen,
-                value: rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
+                value: rows
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.into_iter().next())
+                    .flatten(),
                 location: Loc(-1),
             }
         }
@@ -770,7 +769,8 @@ pub(crate) fn transform_bound(
         ps.pos(
             error!(
                 sqlstate::INVALID_TABLE_DEFINITION,
-                "invalid bound specification for a %s partition", what.to_string()
+                "invalid bound specification for a %s partition",
+                what.to_string()
             ),
             spec.location,
         )
@@ -1132,8 +1132,8 @@ fn partition_op_expr(
         arg1
     };
     if key.strategy == b'l' {
-        let is_array = cat.element_type(k.typid) != 0
-            && cat.typ(k.typid).is_some_and(|t| t.typlen == -1);
+        let is_array =
+            cat.element_type(k.typid) != 0 && cat.typ(k.typid).is_some_and(|t| t.typlen == -1);
         if arg2.len() > 1 && !is_array {
             let arr = Expr::Array(ArrayExpr {
                 array_typeid: cat.typ(k.typid).map_or(0, |t| t.typarray),
@@ -1570,7 +1570,12 @@ impl Router {
         let exprs = key
             .cols
             .iter()
-            .map(|k| k.expr.as_ref().map(|e| compile(cat, e, &layout)).transpose())
+            .map(|k| {
+                k.expr
+                    .as_ref()
+                    .map(|e| compile(cat, e, &layout))
+                    .transpose()
+            })
             .collect::<Result<_>>()?;
         let maps = desc
             .oids
@@ -1599,11 +1604,7 @@ impl Router {
 
     /// `ExecFindPartition`: the leaf for `row` (in the root's columns) and
     /// the row in the leaf's columns.
-    pub(crate) fn route(
-        &self,
-        cx: &crate::exec::ExecCx,
-        row: &Row,
-    ) -> Result<(Oid, Row)> {
+    pub(crate) fn route(&self, cx: &crate::exec::ExecCx, row: &Row) -> Result<(Oid, Row)> {
         let cat = cx.io.cat;
         let mut rel = self.root;
         let mut row = row.clone();
