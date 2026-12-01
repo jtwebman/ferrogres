@@ -550,6 +550,92 @@ const QUERIES: &[&str] = &[
     "select ntile(0) over () from pg_am",
     "select rank() ignore nulls over () from pg_am",
     "select sum(oid::int) ignore nulls over () from pg_am",
+    // sort tie order (P1-48): equal keys come out in stock's order
+    "select * from sort_t order by a",
+    "select * from sort_t order by a desc",
+    "select * from sort_t order by a nulls first",
+    "select * from sort_t order by a desc nulls last",
+    "select * from sort_t order by b",
+    "select * from sort_t order by b desc",
+    "select * from sort_t order by c",
+    "select * from sort_t order by c desc nulls last",
+    "select * from sort_t order by d",
+    "select * from sort_t order by e",
+    "select * from sort_t order by e desc",
+    "select * from sort_t order by f",
+    "select * from sort_t order by g",
+    "select * from sort_t order by h desc",
+    "select * from sort_t order by i",
+    "select * from sort_t order by j",
+    "select * from sort_t order by k",
+    "select * from sort_t order by a, c",
+    "select * from sort_t order by g, b desc",
+    "select * from sort_t order by c, a nulls first",
+    "select * from sort_t order by d, e",
+    "select * from sort_t where id < 6 order by a",
+    "select * from sort_t where id < 30 order by a",
+    "select * from sort_t where id < 39 order by c",
+    "select * from sort_t where id < 41 order by c",
+    "select * from sort_t where id < 300 order by b",
+    "select * from sort_t order by a limit 5",
+    "select * from sort_t order by a limit 1",
+    "select * from sort_t order by a limit 10 offset 7",
+    "select * from sort_t order by c limit 30",
+    "select * from sort_t order by d limit 3",
+    "select * from sort_t order by a, b limit 999",
+    "select * from sort_t order by a limit 1000",
+    "select * from sort_t order by c limit 600",
+    "select * from (select * from sort_t order by b) s limit 4",
+    "select * from sort_t where id < 30 order by a limit 5",
+    "select distinct on (a) a, id from sort_t order by a",
+    "select distinct on (c) c, id from sort_t order by c",
+    "select a, string_agg(id::text, ',') from sort_t group by a order by a",
+    "select c, string_agg(id::text, ',') from sort_t group by c order by c",
+    "select id, a, row_number() over (order by a) from sort_t",
+    "select id, c, row_number() over (partition by g order by c) from sort_t",
+    "select string_agg(id::text, ',' order by a) from sort_t",
+    "select string_agg(id::text, ',' order by c) from sort_t",
+    "select * from sort_p order by c",
+    "select * from sort_p order by c limit 7",
+    "select * from sort_m order by c",
+    "select * from sort_m order by c desc",
+    "select * from sort_l order by c",
+    "select * from sort_b order by c",
+    "select * from sort_b order by c desc",
+];
+
+/// Run on stock before the queries; we then read the same pages, so the
+/// sort input (heap order) is the same.
+const SETUP: &[&str] = &[
+    // keep stock's sorts in memory and grouping sorted, like ours
+    "set work_mem = '64MB'",
+    "set enable_hashagg = off",
+    // P1-48: many ties of every leading-key kind (radix: int4/date,
+    // int8/timestamp, abbreviated text/varchar/bpchar/bytea; quicksort:
+    // numeric/float8/bool), with NULLs
+    "create table sort_t (id int4, a int4, b int8, c text, d numeric, e float8, f date, g bool, \
+     h timestamp, i bytea, j varchar, k char(3))",
+    "insert into sort_t select i, case when i % 13 = 0 then null else (i * 37) % 11 end, \
+     (i * 7) % 5 - 2, case when i % 17 = 0 then null else 'x' || ((i * 13) % 7) end, \
+     ((i * 17) % 9) / 4.0, case when i % 50 = 0 then 'NaN' else ((i * 3) % 6) / 2.0 end, \
+     date '2020-01-01' + (i * 11) % 8, i % 3 = 0, \
+     timestamp '2020-01-01' + ((i * 5) % 6) * interval '1 hour', \
+     ('\\x0' || ((i * 7) % 4))::bytea, 'v' || ((i * 3) % 5), ((i * 19) % 4)::text \
+     from generate_series(1, 2000) i",
+    // text whose abbreviated keys are all equal: abbreviation aborts at 160 rows
+    "create table sort_p (id int4, c text)",
+    "insert into sort_p select i, 'same-prefix-' || (i % 300) from generate_series(1, 1000) i",
+    // distinct prefixes: abbreviation kept, radix sort on the abbreviated keys
+    "create table sort_m (id int4, c text)",
+    "insert into sort_m select i, md5((i % 50)::text) from generate_series(1, 1000) i",
+    // abbreviation aborts late (HyperLogLog check at 5120 rows); 1000 tied pairs
+    "create table sort_l (id int4, c text)",
+    "insert into sort_l select i, lpad((i % 1000)::text, 4, '0') || 'tail' || (i % 11) \
+     from generate_series(1, 12000) i",
+    // abbreviated/full cardinality right at the 0.2 abort ratio at 5120 rows
+    "create table sort_b (id int4, c text)",
+    "insert into sort_b select i, lpad((i % 1000)::text, 4, '0') || 'tail' || (i % 5) \
+     from generate_series(1, 6000) i",
 ];
 
 /// Known differences, each a gap with a backlog item. They must still
@@ -740,6 +826,10 @@ fn stock() -> Option<&'static Stock> {
             .arg(&dir));
         let stop = StopServer(&bin, &dir);
         let mut c = Client::connect(port);
+        for q in SETUP {
+            let r = c.query(q);
+            assert!(!r.starts_with("ERROR"), "{q}: {r}");
+        }
         let answers = QUERIES
             .iter()
             .chain(GAPS)
