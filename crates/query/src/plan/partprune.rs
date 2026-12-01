@@ -92,6 +92,7 @@ struct Gen<'a> {
 }
 
 /// What the scan's quals leave of a partition tree.
+#[derive(Default)]
 pub(crate) struct Pruned {
     /// The leaf partitions, in bound order, depth first.
     pub leaves: Vec<Oid>,
@@ -886,20 +887,203 @@ fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// `predicate_refuted_by(preds, clauses, false)`, for an AND of atoms:
-/// some predicate's negation follows from the clauses.
+/// `predicate_refuted_by(preds, clauses, false)`: the AND of `clauses`
+/// being true makes the AND of `preds` false (predtest.c, a subset:
+/// AND/OR structure, NULL tests and btree comparisons with constants).
 fn refuted_by(cat: &CatalogSnapshot, preds: &[Expr], clauses: &[Expr]) -> bool {
-    // ponytail: only atoms of the predicate are refuted (by implying
-    // their negation); OR/NOT predicates (default partitions' own
-    // constraints) never are.
-    preds.iter().any(|p| {
-        matches!(p, Expr::Op(_) | Expr::NullTest(_))
-            && crate::plan::indxpath::implied_by(
-                cat,
-                &crate::plan::clauses::negate(cat, p.clone()),
-                clauses,
-            )
-    })
+    clauses
+        .iter()
+        .any(|c| preds.iter().any(|p| refutes(cat, c, p)))
+}
+
+fn bool_args(e: &Expr, op: BoolExprType) -> Option<&[Expr]> {
+    match e {
+        Expr::Bool(b) if b.boolop == op => Some(&b.args),
+        _ => None,
+    }
+}
+
+/// `predicate_refuted_by_recurse`: `c` true makes `p` false.
+fn refutes(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+    use BoolExprType::{And, Or};
+    if let Some(cs) = bool_args(c, And) {
+        return cs.iter().any(|x| refutes(cat, x, p))
+            || bool_args(p, And).is_some_and(|ps| ps.iter().any(|x| refutes(cat, c, x)))
+            || bool_args(p, Or).is_some_and(|ps| ps.iter().all(|x| refutes(cat, c, x)));
+    }
+    if let Some(cs) = bool_args(c, Or) {
+        return cs.iter().all(|x| refutes(cat, x, p));
+    }
+    if let Some(ps) = bool_args(p, And) {
+        return ps.iter().any(|x| refutes(cat, c, x));
+    }
+    if let Some(ps) = bool_args(p, Or) {
+        return ps.iter().all(|x| refutes(cat, c, x));
+    }
+    atom_refutes(cat, c, p)
+}
+
+/// A comparison `expr op constant` (commuted if the constant is first):
+/// the expression, the operator, its collation, the constant.
+fn cmp_clause<'e>(cat: &CatalogSnapshot, e: &'e Expr) -> Option<(&'e Expr, Oid, Oid, &'e Const)> {
+    let Expr::Op(o) = e else { return None };
+    if o.kind != OpKind::Op || o.args.len() != 2 {
+        return None;
+    }
+    match (strip(&o.args[0]), strip(&o.args[1])) {
+        (Expr::Const(_), Expr::Const(_)) => None,
+        (x, Expr::Const(k)) => Some((x, o.opno, o.inputcollid, k)),
+        (Expr::Const(k), x) => {
+            let com = cat.oper(o.opno).map_or(0, |op| op.oprcom);
+            (com != 0).then_some((x, com, o.inputcollid, k))
+        }
+        _ => None,
+    }
+}
+
+/// `predicate_refuted_by_simple_clause` with `operator_predicate_proof`.
+fn atom_refutes(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+    const NE: i16 = 6;
+    let strict_on = |e: &Expr, x: &Expr| match e {
+        Expr::Op(o) => {
+            o.args.iter().any(|a| same(a, x))
+                && cat
+                    .oper(o.opno)
+                    .and_then(|op| cat.proc(op.oprcode))
+                    .is_some_and(|f| f.proisstrict)
+        }
+        Expr::NullTest(n) => n.nulltesttype == NullTestType::IsNotNull && same(&n.arg, x),
+        _ => false,
+    };
+    if let Expr::NullTest(n) = p
+        && !n.argisrow
+    {
+        return match n.nulltesttype {
+            NullTestType::IsNotNull => matches!(c, Expr::NullTest(m)
+                if m.nulltesttype == NullTestType::IsNull && !m.argisrow && same(&m.arg, &n.arg)),
+            NullTestType::IsNull => strict_on(c, &n.arg),
+        };
+    }
+    let (Some((cx, cop, ccoll, cc)), Some((px, pop, pcoll, pc))) =
+        (cmp_clause(cat, c), cmp_clause(cat, p))
+    else {
+        return false;
+    };
+    if !same(cx, px) || ccoll != pcoll {
+        return false;
+    }
+    let (Some(cv), Some(pv)) = (&cc.value, &pc.value) else {
+        return false;
+    };
+    // (family, strategy, righttype) per btree family `op` (or, for `<>`,
+    // its negator) is in.
+    let fams = |op: Oid| -> Vec<(Oid, i16, Oid)> {
+        let direct: Vec<_> = (cat.amops_of(op))
+            .filter(|a| a.amopmethod == crate::partition::BTREE_AM)
+            .map(|a| (a.amopfamily, a.amopstrategy, a.amoprighttype))
+            .collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+        let neg = cat.oper(op).map_or(0, |o| o.oprnegate);
+        (cat.amops_of(neg))
+            .filter(|a| a.amopmethod == crate::partition::BTREE_AM && a.amopstrategy == BT_EQ)
+            .map(|a| (a.amopfamily, NE, a.amoprighttype))
+            .collect()
+    };
+    let holds = |s: i16, r: i32| match s {
+        BT_LT => r < 0,
+        BT_LE => r <= 0,
+        BT_EQ => r == 0,
+        BT_GE => r >= 0,
+        BT_GT => r > 0,
+        _ => r != 0,
+    };
+    let pf = fams(pop);
+    for (fam, cs, ct) in fams(cop) {
+        let Some(&(_, ps, pt)) = pf.iter().find(|f| f.0 == fam) else {
+            continue;
+        };
+        let Some(cmp) = cat
+            .amproc(fam, ct, pt, 1)
+            .and_then(|f| cat.builtin(f.amproc))
+        else {
+            continue;
+        };
+        let Ok(r) = cmp(&[cv.clone(), pv.clone()]) else {
+            return false;
+        };
+        let r = r.as_i32().signum();
+        return match (cs, ps) {
+            (BT_EQ, _) => !holds(ps, r),
+            (_, BT_EQ) => !holds(cs, -r),
+            (NE, _) | (_, NE) => false,
+            (BT_LT | BT_LE, BT_GT | BT_GE) => r < 0 || (r == 0 && (cs == BT_LT || ps == BT_GT)),
+            (BT_GT | BT_GE, BT_LT | BT_LE) => r > 0 || (r == 0 && (cs == BT_GT || ps == BT_LT)),
+            _ => false,
+        };
+    }
+    false
+}
+
+/// `relation_excluded_by_constraints` for member `child` of inheritance
+/// parent `parent` (scanned as `rti`): the scan's quals contradict each
+/// other or the child's CHECK and NOT NULL constraints.
+pub(crate) fn excluded_by_constraints(
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    child: Oid,
+    rti: usize,
+    quals: &[Expr],
+) -> Result<bool> {
+    let immutable = |e: &Expr| {
+        let mut ok = true;
+        walk(e, &mut |x| {
+            let f = match x {
+                Expr::Func(f) => f.funcid,
+                Expr::Op(o) => o.opfuncid,
+                _ => 0,
+            };
+            if f != 0 && cat.proc(f).is_none_or(|p| p.provolatile != b'i') {
+                ok = false;
+            }
+        });
+        ok
+    };
+    let safe: Vec<Expr> = quals.iter().filter(|q| immutable(q)).cloned().collect();
+    if refuted_by(cat, &safe, &safe) {
+        return Ok(true);
+    }
+    let tmap = crate::plan::inherit::translation(cat, parent, child)?;
+    let mut preds = Vec::new();
+    for con in cat.constraints_of(child) {
+        if con.contype != b'c' || !con.convalidated {
+            continue;
+        }
+        let mut e =
+            crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+        map_to_root(&mut e, &tmap, rti);
+        if !immutable(&e) {
+            continue;
+        }
+        match e {
+            Expr::Bool(b) if b.boolop == BoolExprType::And => preds.extend(b.args),
+            e => preds.push(e),
+        }
+    }
+    for a in cat.columns(child) {
+        if a.attnotnull && !a.attisdropped {
+            let mut e = Expr::NullTest(NullTest {
+                arg: Box::new(var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation)),
+                nulltesttype: NullTestType::IsNotNull,
+                argisrow: false,
+                location: Loc(-1),
+            });
+            map_to_root(&mut e, &tmap, rti);
+            preds.push(e);
+        }
+    }
+    Ok(refuted_by(cat, &preds, quals))
 }
 
 /// `PruneStepResult`.

@@ -66,6 +66,7 @@ use inherit::expand_inherited_tables;
 use joinpath::LVL;
 
 use crate::analyze::BTREE_AM_OID;
+use indxpath::ConstraintExclusion;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
@@ -1956,41 +1957,56 @@ impl Planner<'_, '_> {
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
-        if let RteKind::Relation {
-            relid,
-            relkind: b'p',
-            ..
-        } = self.q.rte(rti).kind
+        if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
             && self.inh.contains_key(&rti)
             && !qual.is_empty()
-            && self.g.env.is_none_or(|e| e.enable.partition_pruning)
         {
-            // prune_append_rel_partitions
-            let p = partprune::prune(
-                self.cat,
-                relid,
-                rti,
-                &qual,
-                partprune::Target::Planner,
-                &mut |_| unreachable!("the planner prunes with constants only"),
-            )?;
-            let kids = self.inh.get_mut(&rti).unwrap();
-            kids.retain(|c| p.leaves.contains(&c.relid));
-            if kids.is_empty() {
+            let enable = self.g.env.map_or(Default::default(), |e| e.enable);
+            let pruning = relkind == b'p' && enable.partition_pruning;
+            if pruning {
+                // prune_append_rel_partitions
+                let p = partprune::prune(
+                    self.cat,
+                    relid,
+                    rti,
+                    &qual,
+                    partprune::Target::Planner,
+                    &mut |_| unreachable!("the planner prunes with constants only"),
+                )?;
+                self.inh
+                    .get_mut(&rti)
+                    .unwrap()
+                    .retain(|c| p.leaves.contains(&c.relid));
+            }
+            // relation_excluded_by_constraints for each member
+            if enable.constraint_exclusion != ConstraintExclusion::Off {
+                let mut keep = Vec::new();
+                for c in &self.inh[&rti] {
+                    if !partprune::excluded_by_constraints(self.cat, relid, c.relid, rti, &qual)? {
+                        keep.push(c.clone());
+                    }
+                }
+                self.inh.insert(rti, keep);
+            }
+            if self.inh[&rti].is_empty() {
                 let scan = self.inherited_scan(rti, qual)?;
                 return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
             }
             // make_partition_pruneinfo: quals the executor can prune with.
-            let parts: Vec<Oid> = kids.iter().map(|c| c.relid).collect();
-            let rt = partprune::prune(
-                self.cat,
-                relid,
-                rti,
-                &qual,
-                partprune::Target::Check,
-                &mut |_| unreachable!("checking evaluates nothing"),
-            )?;
+            let rt = if pruning {
+                partprune::prune(
+                    self.cat,
+                    relid,
+                    rti,
+                    &qual,
+                    partprune::Target::Check,
+                    &mut |_| unreachable!("checking evaluates nothing"),
+                )?
+            } else {
+                Default::default()
+            };
             if rt.mutable || rt.exec_param {
+                let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
                 let mut scan = self.inherited_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {
                     *prune = Some(Box::new(AppendPrune {
@@ -1998,7 +2014,6 @@ impl Planner<'_, '_> {
                         quals: qual,
                         parts,
                         initial: rt.mutable,
-                        removed: 0,
                     }));
                 }
                 return Ok((scan, Vec::new()));

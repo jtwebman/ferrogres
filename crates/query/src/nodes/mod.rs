@@ -1603,8 +1603,6 @@ pub struct AppendPrune {
     /// Initial pruning can remove children (some quals have stable
     /// functions or external Params), not only exec-time pruning.
     pub initial: bool,
-    /// How many children initial pruning removed (set for EXPLAIN).
-    pub removed: usize,
 }
 
 /// A member table of an inheritance parent's scan (an `AppendRelInfo`).
