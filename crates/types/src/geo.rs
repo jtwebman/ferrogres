@@ -316,10 +316,8 @@ impl Cur<'_> {
             while is_space(self.s.as_bytes().get(cp).copied().unwrap_or(0)) {
                 cp += 1;
             }
-            if self.s.as_bytes().get(cp) == Some(&b'(') {
-                depth += 1;
-                self.i = cp;
-            } else if self.s[self.i..].rfind('(') == Some(0) {
+            // "((x,y),...)", or "(x,y,...)" with no other '('
+            if self.s.as_bytes().get(cp) == Some(&b'(') || self.s[self.i..].rfind('(') == Some(0) {
                 depth += 1;
                 self.i = cp;
             }
