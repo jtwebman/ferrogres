@@ -1811,6 +1811,16 @@ pub(crate) fn truncate(
             .unwrap();
         // ExecuteTruncate: the inheritance children too, unless ONLY.
         let root = relid;
+        if !rv.inh && cat.rel(relid).is_some_and(|r| r.relkind == b'p') {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot truncate only a partitioned table"
+            )
+            .hint(
+                "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+                vec![],
+            ));
+        }
         let members = match rv.inh {
             true => cat.find_all_inheritors(relid),
             false => vec![relid],
@@ -1895,6 +1905,10 @@ pub(crate) fn truncate(
     }
     let mut cur = copy(cat);
     for relid in relids {
+        // ExecuteTruncateGuts: partitioned tables have no storage.
+        if cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+            continue;
+        }
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
         } else {

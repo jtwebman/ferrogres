@@ -1401,10 +1401,11 @@ fn copy_from(
     let view = rel.relkind == b'v';
     let instead = (cat.triggers(relid).iter()).any(|t| t.tgtype & ins == ins);
     relation_check_from(rel, instead)?;
-    if !view {
+    let partitioned = rel.relkind == b'p';
+    if !view && !partitioned {
         modify::check_writable(rel)?;
     }
-    if rel.relkind != b'r' && !view {
+    if rel.relkind != b'r' && !view && !partitioned {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot write to table \"%s\": %s are not supported yet",
@@ -1510,7 +1511,7 @@ fn copy_from(
     let ecx = bare_cx(ctx);
     let checks = modify_checks(&ecx, rel, attrs)?;
     let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
-    let (loc, indexes) = match view {
+    let (loc, indexes) = match view || partitioned {
         true => (None, Vec::new()),
         false => (
             Some(cat.locator(ctx.xact.cluster(), relid)?),
@@ -1519,6 +1520,15 @@ fn copy_from(
     };
     let trigs = crate::trigger::RelTriggers::load(&ecx, relid)?;
     let mut after = crate::trigger::AfterQueue::default();
+    // Tuple routing (CopyFrom → ExecFindPartition), the partitions opened
+    // as rows reach them; a partition copied into directly checks its
+    // constraint.
+    let router = match partitioned {
+        true => Some(crate::partition::Router::new(cat, relid)?),
+        false => None,
+    };
+    let mut leaves: Vec<(storage::Oid, LeafRel)> = Vec::new();
+    let own_check = crate::partition::partition_check(cat, relid)?;
 
     if stmt.filename.is_none() {
         fe.copy_in_start(false, attnums.len())?;
@@ -1740,9 +1750,47 @@ fn copy_from(
                     continue;
                 }
             }
+            if let Some(r) = &router {
+                let (leaf, mut lrow) = r.route(&ecx, &row)?;
+                if !leaves.iter().any(|l| l.0 == leaf) {
+                    leaves.push((leaf, LeafRel::open(&ecx, leaf)?));
+                }
+                let l = &leaves.iter().find(|l| l.0 == leaf).unwrap().1;
+                if let Some(rt) = &l.trigs
+                    && !rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut lrow), None)?
+                {
+                    continue;
+                }
+                modify::check_not_null(&ecx, l.rel, l.attrs, &lrow)?;
+                modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow)?;
+                let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
+                if !l.indexes.is_empty() {
+                    wh.line = None;
+                    crate::indexcmds::insert_entries(&ecx, l.loc, &l.indexes, &lrow, tid)?;
+                }
+                if let Some(rt) = &l.trigs {
+                    after.add(
+                        &ecx,
+                        rt,
+                        ROW,
+                        INSERT,
+                        None,
+                        Some(&lrow),
+                        None,
+                        (None, Some(tid)),
+                    )?;
+                }
+                processed += 1;
+                continue;
+            }
             let loc = loc.unwrap();
             modify::check_not_null(&ecx, rel, attrs, &row)?;
             modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
+            if let Some(c) = &own_check
+                && c.eval(&row, &ecx, None)?.is_some_and(|v| !v.as_bool())
+            {
+                return Err(modify::partition_error(&ecx, rel, attrs, &row)?);
+            }
             let tid = heapam::insert(ctx.xact, loc, &desc, &row)?;
             if !indexes.is_empty() {
                 // Stock indexes the rows when it flushes its multi-insert
@@ -1865,6 +1913,35 @@ fn soft_error(
             args: errors::args![rel],
         });
         notices.push(n);
+    }
+}
+
+/// A partition COPY routes rows to (its `ResultRelInfo`).
+struct LeafRel<'c> {
+    rel: &'c PgClass,
+    attrs: &'c [PgAttribute],
+    desc: Vec<Attr>,
+    loc: storage::RelFileLocator,
+    checks: Vec<(String, ExprState)>,
+    indexes: Vec<crate::indexcmds::IndexInfo>,
+    trigs: Option<std::rc::Rc<crate::trigger::RelTriggers>>,
+}
+
+impl<'c> LeafRel<'c> {
+    fn open(cx: &ExecCx<'c>, relid: storage::Oid) -> Result<LeafRel<'c>> {
+        let cat = cx.io.cat;
+        let rel = cat.rel(relid).unwrap();
+        modify::check_writable(rel)?;
+        let attrs = cat.columns(relid);
+        Ok(LeafRel {
+            rel,
+            attrs,
+            desc: attrs.iter().map(PgAttribute::attr).collect(),
+            loc: cat.locator(cx.cluster, relid)?,
+            checks: modify::check_constraints(cx, rel, attrs)?,
+            indexes: crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+            trigs: crate::trigger::RelTriggers::load(cx, relid)?,
+        })
     }
 }
 

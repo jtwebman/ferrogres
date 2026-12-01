@@ -159,7 +159,7 @@ fn part_ok(cx: &ExecCx, t: &Target, row: &Row) -> Result<bool> {
 }
 
 /// `ExecPartitionCheckEmitError`, the row shown in `attrs`' columns.
-fn partition_error(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<PgError> {
+pub(crate) fn partition_error(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<PgError> {
     let mut e = error!(
         sqlstate::CHECK_VIOLATION,
         "new row for relation \"%s\" violates partition constraint", &rel.relname
