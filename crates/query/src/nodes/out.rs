@@ -557,7 +557,7 @@ pub fn query_to_string(
         s.push('(');
         perms.push('(');
         for (i, rte) in q.rtable.iter().enumerate() {
-            let RteKind::Relation { relid, relkind } = &rte.kind else {
+            let RteKind::Relation { relid, relkind, inh } = &rte.kind else {
                 return Err(unstorable("FROM items other than tables"));
             };
             if i > 0 {
@@ -576,7 +576,7 @@ pub fn query_to_string(
                 " :rtekind 0 :relid {relid} :inh {} :relkind {} :rellockmode {} \
                  :perminfoindex {} :tablesample <> :lateral false :inFromCl {} \
                  :securityQuals <>}}",
-                b(!insert),
+                b(*inh),
                 *relkind as char,
                 if insert { 3 } else { 1 },
                 i + 1,
@@ -595,7 +595,7 @@ pub fn query_to_string(
                 perms,
                 "{{RTEPERMISSIONINFO :relid {relid} :inh {} :requiredPerms {required} \
                  :checkAsUser 0 :selectedCols ",
-                b(!insert)
+                b(*inh)
             );
             cols(&mut perms, c);
             perms.push_str(" :insertedCols ");

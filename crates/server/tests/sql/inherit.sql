@@ -1,0 +1,86 @@
+-- Table inheritance (P1-61): CREATE TABLE ... INHERITS (column merging,
+-- pg_inherits, attinhcount/attislocal, inherited NOT NULL and defaults),
+-- scans of parents including children (ONLY, tableoid), UPDATE/DELETE
+-- through parents, ALTER TABLE INHERIT / NO INHERIT, DROP with children.
+-- Partitioning is not here.
+create table person (name text, age int4, location point);
+create table emp (salary int4, manager name) inherits (person);
+create table student (gpa float8) inherits (person);
+create table stud_emp (percent int4) inherits (emp, student);
+create table road (name text, thepath path);
+create table ihighway () inherits (road);
+create table shighway (surface text) inherits (road);
+insert into person values ('mike', 40, '(3.1,6.2)'), ('joe', 20, '(5.5,2.5)');
+insert into emp values ('sharon', 25, '(15,12)', 1000, 'sam'), ('sam', 30, '(10,5)', 2000, 'bill');
+insert into student values ('fred', 28, '(3.1,-1.5)', 3.7);
+insert into stud_emp values ('jeff', 23, '(8,7.7)', 600, 'sharon', 3.5, null), ('cim', 30, '(10.5,4.7)', 400, null, 3.4, null);
+insert into road values ('I- 580', '[(1,2),(3,4)]'), ('Main St', '[(0,0),(1,1)]');
+insert into ihighway select * from only road where name ~ 'I- .*';
+insert into shighway select *, 'asphalt' from only road where name !~ 'I- .*';
+select inhrelid::regclass, inhparent::regclass, inhseqno, inhdetachpending from pg_inherits order by 1, 2;
+select attrelid::regclass, attname, attnum, attislocal, attinhcount, attnotnull from pg_attribute
+  where attrelid in ('emp'::regclass, 'stud_emp'::regclass, 'shighway'::regclass) and attnum > 0 order by 1, 3;
+select relname, relhassubclass from pg_class where relname in ('person', 'emp', 'student', 'stud_emp', 'road') order by 1;
+select classid::regclass, objid::regclass, refobjid::regclass, deptype from pg_depend
+  where classid = 'pg_class'::regclass and refclassid = 'pg_class'::regclass and deptype = 'n' order by 2, 3;
+-- scans
+select * from person order by name;
+select * from only person order by name;
+select * from person* order by name;
+select name, tableoid::regclass from person order by 1;
+select tableoid::regclass, count(*) from person group by 1 order by 1;
+select name, age from person where age > 25 order by name;
+select p.name from person p, emp e where p.name = e.manager order by 1;
+select name from emp order by 1;
+select name, salary from only emp order by 1;
+select count(*) from road;
+select name, surface from shighway;
+select * from student where gpa > 3.5;
+-- updates and deletes through the parent
+update person set age = age + 1 where name in ('mike', 'sam', 'jeff') returning name, age, tableoid::regclass;
+select name, age, tableoid::regclass from person order by 1;
+update only person set age = 0 where name = 'sam';
+update emp set salary = salary * 2 returning *;
+select * from stud_emp order by name;
+delete from person where name = 'fred' returning name, tableoid::regclass;
+delete from only person where name = 'sam';
+select name, tableoid::regclass from person order by 1;
+-- merging
+create table m1 (a int, b text default 'x');
+create table m2 (b text default 'x', c int not null);
+create table m3 (a int, c int) inherits (m1, m2);
+select attname, attnum, attislocal, attinhcount, attnotnull, atthasdef from pg_attribute
+  where attrelid = 'm3'::regclass and attnum > 0 order by attnum;
+select conname, contype, conislocal, coninhcount, connoinherit from pg_constraint
+  where conrelid in ('m2'::regclass, 'm3'::regclass) order by conrelid, conname;
+insert into m3 (a) values (1);
+insert into m3 (a, c) values (1, 2) returning *;
+create table m4 (c bigint) inherits (m2);
+create table m5 (b int) inherits (m1);
+create table m6 () inherits (m1, m1);
+create table m7 () inherits (nosuch);
+create table m8 (b text default 'y') inherits (m1, m2);
+create table m9 (b text default 'z') inherits (m1);
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'm9'::regclass;
+create table d1 (x int default 1);
+create table d2 (x int default 2);
+create table d3 () inherits (d1, d2);
+create table d4 (x int default 3) inherits (d1, d2);
+create table n1 (a int not null, b int);
+create table n2 (a int not null, b int not null) inherits (n1);
+select conname, conislocal, coninhcount from pg_constraint where conrelid = 'n2'::regclass order by 1;
+create table n3 () inherits (n1, n2);
+select conname, conislocal, coninhcount from pg_constraint where conrelid = 'n3'::regclass order by 1;
+insert into n3 values (1, null);
+create temp table tt (a int);
+create table tc () inherits (tt);
+create temp table tc () inherits (tt);
+drop table tc;
+-- DROP
+drop table person;
+drop table emp;
+drop table stud_emp;
+drop table m1;
+drop table m1 cascade;
+drop table person cascade;
+select inhrelid::regclass, inhparent::regclass from pg_inherits order by 1, 2;

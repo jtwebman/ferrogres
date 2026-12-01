@@ -136,7 +136,11 @@ impl ParseState<'_> {
             colnames,
         };
         self.add_rte(RangeTblEntry {
-            kind: RteKind::Relation { relid, relkind },
+            kind: RteKind::Relation {
+                relid,
+                relkind,
+                inh: rv.inh,
+            },
             alias,
             eref: eref.clone(),
         });
@@ -177,7 +181,7 @@ impl ParseState<'_> {
         if result.is_some() {
             return Ok(result);
         }
-        if let RteKind::Relation { relid, relkind } = &self.rtable[ns.rtindex - 1].kind
+        if let RteKind::Relation { relid, relkind, .. } = &self.rtable[ns.rtindex - 1].kind
             && *relkind != b'c'
             && let Some(att) = special_att_num(colname)
             && self.cx.cat.attribute(*relid, att).is_some()
@@ -494,7 +498,7 @@ impl ParseState<'_> {
                 }
             }
             if !exact
-                && let RteKind::Relation { relid, relkind } = rte.kind
+                && let RteKind::Relation { relid, relkind, .. } = rte.kind
                 && relkind != b'c'
                 && special_att_num(colname)
                     .is_some_and(|a| self.cx.cat.attribute(relid, a).is_some())

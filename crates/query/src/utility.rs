@@ -24,7 +24,7 @@ use crate::tablecmds;
 pub use crate::tablecmds::{pre_commit, remove_temp_relations};
 use catalog::CatalogSnapshot;
 use catalog::{ColumnDef, CreateTable};
-use errors::{PgError, Result, error, report, sqlstate};
+use errors::{Arg, Msg, PgError, Result, error, report, sqlstate};
 use parser::ast::{self, ConstrType, Node, ObjectType, OnCommitAction, Stmt, TableElt};
 use storage::Oid;
 
@@ -479,6 +479,8 @@ pub(crate) fn column_def(
             not_null,
             default_deps: Vec::new(),
             default: None,
+            inhcount: 0,
+            is_local: true,
         },
         default,
     ))
@@ -506,9 +508,6 @@ fn create_table(
         ));
         return Ok(made);
     }
-    if !stmt.inh_relations.is_empty() {
-        return Err(not_supported("INHERITS"));
-    }
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
     for elt in &stmt.table_elts {
@@ -535,13 +534,22 @@ fn create_table(
         return Err(not_supported("partitioned tables"));
     }
     let options = reloptions(&[], &stmt.options, false)?;
+    let m = crate::inherit::merge_attributes(
+        cx,
+        ctx,
+        &stmt.inh_relations,
+        columns,
+        persistence,
+    )?;
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
         owner: ctx.role,
-        columns,
+        columns: m.columns,
         persistence,
         options,
+        parents: m.parents,
+        inherited_not_nulls: m.not_nulls,
     };
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;
     register_on_commit(ctx, relid, stmt.oncommit)?;
@@ -756,8 +764,72 @@ fn drop_table(
         }
         relids.push(relid);
     }
+    // findDependentObjects + reportDependentObjects, for the tables that
+    // depend on these (inheritance children).
+    let targets = cat.find_dependent_tables(ctx.xact, &relids)?;
+    let table = |r: Oid| {
+        Arg::Msg(Msg {
+            id: "table %s",
+            args: vec![Arg::from(cat.rel(r).map_or("", |c| c.relname.as_str()))],
+        })
+    };
+    let lines: Vec<Arg> = (targets.iter().rev())
+        .filter_map(|&(r, from)| {
+            let from = from?;
+            Some(Arg::Msg(match stmt.behavior {
+                ast::DropBehavior::Restrict => Msg {
+                    id: "%s depends on %s",
+                    args: vec![table(r), table(from)],
+                },
+                _ => Msg {
+                    id: "drop cascades to %s",
+                    args: vec![table(r)],
+                },
+            }))
+        })
+        .collect();
+    if let Some(first) = lines.first() {
+        let mut detail = first.clone();
+        for l in &lines[1..] {
+            detail = Arg::Msg(Msg {
+                id: "%s\n%s",
+                args: vec![detail, l.clone()],
+            });
+        }
+        if stmt.behavior == ast::DropBehavior::Restrict {
+            let e = match relids[..] {
+                [r] => error!(
+                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop %s because other objects depend on it",
+                    table(r)
+                ),
+                _ => error!(
+                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop desired object(s) because other objects depend on them"
+                ),
+            };
+            return Err(e
+                .detail("%s", vec![detail])
+            .hint(
+                "Use DROP ... CASCADE to drop the dependent objects too.",
+                vec![],
+            ));
+        }
+        notices.push(if lines.len() == 1 {
+            let Arg::Msg(m) = detail else { unreachable!() };
+            report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "drop cascades to %s", m.args[0].clone())
+        } else {
+            report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "drop cascades to %d other objects",
+                lines.len() as i32
+            )
+            .detail("%s", vec![detail])
+        });
+    }
     let mut snap: Option<CatalogSnapshot> = None;
-    for relid in relids {
+    for relid in targets.into_iter().map(|t| t.0) {
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.drop_table(ctx.xact, relid)?;
         ctx.xact.command_counter_increment()?;

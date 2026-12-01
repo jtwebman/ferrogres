@@ -147,6 +147,21 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `SetRelationHasSubclass(parent, true)`, if not set yet.
+    pub(crate) fn set_has_subclass(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        parent: Oid,
+    ) -> Result<()> {
+        if rows.class.iter().any(|c| c.oid == parent && c.relhassubclass) {
+            return Ok(());
+        }
+        self.update_class(x, rows, parent, |_, e| {
+            e.set("relhassubclass", boolean(true))
+        })
+    }
+
     fn update_atts(
         &self,
         x: &Transaction,
@@ -299,6 +314,8 @@ impl CatalogSnapshot {
                 hasdef: col.default.is_some(),
                 collation,
                 options: with_version(None, version),
+                islocal: col.is_local,
+                inhcount: col.inhcount,
             },
         );
         if let Some(m) = &missing {
@@ -458,6 +475,7 @@ impl CatalogSnapshot {
             rel.relnamespace,
             relid,
             attnum,
+            (true, 0),
         ))?);
         w.depend(
             (PG_CONSTRAINT, con_oid, 0),

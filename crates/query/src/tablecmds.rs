@@ -1349,6 +1349,8 @@ pub(crate) fn create_table_as(
             not_null: false,
             default: None,
             default_deps: Vec::new(),
+            inhcount: 0,
+            is_local: true,
         });
     }
     if names.next().is_some() {
@@ -1364,6 +1366,8 @@ pub(crate) fn create_table_as(
         columns,
         persistence,
         options: reloptions(&[], &into.options, false)?,
+        parents: Vec::new(),
+        inherited_not_nulls: Vec::new(),
     };
     crate::utility::check_on_commit(into.on_commit, persistence)?;
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;

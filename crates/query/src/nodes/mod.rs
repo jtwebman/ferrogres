@@ -775,9 +775,12 @@ pub struct Alias {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RteKind {
+    /// `inh`: the table's inheritance children are scanned too (no
+    /// `ONLY`).
     Relation {
         relid: Oid,
         relkind: u8,
+        inh: bool,
     },
     Subquery(Box<Query>),
     /// `joinaliasvars`: what each join output column is.

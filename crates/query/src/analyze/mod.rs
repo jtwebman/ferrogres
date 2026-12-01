@@ -1059,6 +1059,10 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     // The target is visible only to RETURNING.
     let target = ps.add_relation(rel)?;
     let target_rti = target.rtindex;
+    // setTargetTable(..., inh = false)
+    if let RteKind::Relation { inh, .. } = &mut ps.rtable[target_rti - 1].kind {
+        *inh = false;
+    }
     ps.namespace = vec![target];
     q.result_relation = target_rti;
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
