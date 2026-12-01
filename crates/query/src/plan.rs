@@ -109,6 +109,30 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
 
     let mut child: Option<Plan> = None;
     for n in &q.jointree.fromlist {
+        // A function reading earlier FROM items (LATERAL) runs per row of
+        // the join so far.
+        if let JoinNode::Rel(rti) = n
+            && let RteKind::Function { functions, .. } = &q.rte(*rti).kind
+            && functions
+                .iter()
+                .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != *rti))
+        {
+            let RteKind::Function {
+                functions,
+                ordinality,
+            } = q.rte(*rti).kind.clone()
+            else {
+                unreachable!()
+            };
+            child = Some(Plan::FunctionScan {
+                scanrelid: *rti,
+                functions,
+                ordinality,
+                qual: p.pushed.remove(rti).unwrap_or_default(),
+                child: child.map(Box::new),
+            });
+            continue;
+        }
         let sub = p.join_node(n)?;
         child = Some(match child {
             None => sub,
@@ -121,7 +145,7 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
             },
         });
     }
-    let mut plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+    let plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
         p.agg(child, top_quals)?
     } else {
         Plan::Result {
@@ -130,6 +154,8 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
             child: child.map(Box::new),
         }
     };
+
+    let mut plan = project_set(cat, plan)?;
 
     if !q.sort_clause.is_empty() {
         let mut keys = Vec::new();
@@ -162,6 +188,87 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
         };
     }
     Ok(plan)
+}
+
+/// Whether `e` calls a set-returning function.
+fn has_srf(e: &Expr) -> bool {
+    matches!(e, Expr::Func(f) if f.funcretset) || e.children().into_iter().any(has_srf)
+}
+
+/// The set-returning calls in `e` that have none in their arguments.
+fn bottom_srfs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Func(f) if f.funcretset && !f.args.iter().any(has_srf) => {
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        _ => e.children().into_iter().for_each(|c| bottom_srfs(c, out)),
+    }
+}
+
+/// Replace the calls in `srfs` with Vars `(varno, i + 1)`.
+fn replace_srfs(e: &mut Expr, srfs: &[Expr], varno: usize) {
+    if let Some(i) = srfs.iter().position(|s| s == e) {
+        *e = crate::analyze::var(varno, i as i16 + 1, e.typ(), e.typmod(), e.collation());
+        return;
+    }
+    for c in e.children_mut() {
+        replace_srfs(c, srfs, varno);
+    }
+}
+
+/// Split set-returning functions out of a projection into `ProjectSet`s
+/// under it, one level per nesting depth (`split_pathtarget_at_srfs`): the
+/// first level runs the calls whose arguments have none, the next the
+/// calls over those, and so on; the projection reads their results. The
+/// projection's qual (WHERE or HAVING) filters the lowest level's input.
+fn project_set(cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
+    let Plan::Result {
+        mut tlist,
+        qual,
+        mut child,
+    } = plan
+    else {
+        unreachable!()
+    };
+    if !tlist.iter().any(has_srf) {
+        return Ok(Plan::Result { tlist, qual, child });
+    }
+    let mut qual = Some(qual);
+    let mut varno = PROJSET_VARNO;
+    loop {
+        let mut found = Vec::new();
+        for e in &tlist {
+            bottom_srfs(e, &mut found);
+        }
+        if found.is_empty() {
+            break;
+        }
+        let srfs: Vec<Expr> = found.into_iter().cloned().collect();
+        if srfs.iter().any(|e| {
+            e.typ() == catalog::pseudo::RECORD || cat.typ(e.typ()).is_some_and(|t| t.typrelid != 0)
+        }) {
+            return Err(crate::analyze::not_supported(
+                "set-returning functions returning rows in the target list",
+            ));
+        }
+        for e in tlist.iter_mut() {
+            replace_srfs(e, &srfs, varno);
+        }
+        child = Some(Box::new(Plan::ProjectSet {
+            srfs,
+            varno,
+            qual: qual.take().unwrap_or_default(),
+            child,
+        }));
+        varno -= 1;
+    }
+    Ok(Plan::Result {
+        tlist,
+        qual: Vec::new(),
+        child,
+    })
 }
 
 /// The target list position of a sort or group clause's expression.
@@ -263,6 +370,11 @@ impl Planner<'_> {
                 vars.push(v);
             }
         }
+        if groups.iter().any(|g| has_srf(g)) {
+            return Err(crate::analyze::not_supported(
+                "set-returning functions in GROUP BY",
+            ));
+        }
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
         input_tlist.extend(vars.iter().map(|&v| Expr::Var(v.clone())));
         let mut input = Plan::Result {
@@ -327,6 +439,11 @@ impl Planner<'_> {
         for n in &self.q.jointree.fromlist {
             join_quals(n, &mut exprs);
         }
+        for rte in &self.q.rtable {
+            if let RteKind::Function { functions, .. } = &rte.kind {
+                exprs.extend(functions.iter().map(|f| &f.funcexpr));
+            }
+        }
         for e in exprs {
             for v in e.vars() {
                 self.needed.entry(v.varno).or_default().insert(v.varattno);
@@ -377,6 +494,16 @@ impl Planner<'_> {
                 ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
                 child: Box::new(plan(self.cat, sub)?),
                 qual,
+            },
+            RteKind::Function {
+                functions,
+                ordinality,
+            } => Plan::FunctionScan {
+                scanrelid: rti,
+                functions: functions.clone(),
+                ordinality: *ordinality,
+                qual,
+                child: None,
             },
             RteKind::Join { .. } => unreachable!("join RTE in a scan position"),
         })

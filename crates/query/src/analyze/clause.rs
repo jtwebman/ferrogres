@@ -9,6 +9,9 @@ use parser::ast::{self, CoercionForm, JoinType, TableRef};
 use storage::Oid;
 use types::typoid::{INT8, TEXT};
 
+const VOID: Oid = 2278;
+const CSTRING: Oid = 2275;
+
 const HASH_AM_OID: Oid = 405;
 const BT_LESS: i16 = 1;
 const BT_EQUAL: i16 = 3;
@@ -93,7 +96,7 @@ impl ParseState<'_> {
                 };
                 Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
             }
-            TableRef::RangeFunction(_) => Err(not_supported("functions in FROM")),
+            TableRef::RangeFunction(rf) => self.transform_range_function(rf),
             TableRef::JoinExpr(j) => self.transform_join(j),
             _ => Err(not_supported("this FROM item")),
         }
@@ -766,4 +769,209 @@ fn check_namespace_conflicts(ps: &ParseState, ns1: &[NsItem], ns2: &[NsItem]) ->
         }
     }
     Ok(())
+}
+
+impl ParseState<'_> {
+    /// `transformRangeFunction` + `addRangeTableEntryForFunction`. Every
+    /// FROM function may read the FROM items before it (implicit LATERAL).
+    fn transform_range_function(
+        &mut self,
+        rf: &ast::RangeFunction,
+    ) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
+        let nfuncs = rf.functions.len();
+        let mut functions = Vec::new();
+        let mut cols: Vec<(String, Oid, i32, Oid)> = Vec::new();
+        let mut first_name = None;
+        for (i, f) in rf.functions.iter().enumerate() {
+            let before = self.srf_count;
+            let mut e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(f))?;
+            if self.srf_count != before
+                && !(self.srf_count == before + 1 && matches!(&e, Expr::Func(x) if x.funcretset))
+            {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "set-returning functions must appear at top level of FROM"
+                    ),
+                    self.last_srf,
+                ));
+            }
+            super::collate::assign_expr_collations(self.cx.cat, &mut e);
+            let funcname = super::target::figure_colname(f);
+            let coldeflist = match rf.function_coldeflists.get(i) {
+                Some(l) if !l.is_empty() => {
+                    if !rf.coldeflist.is_empty() {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::SYNTAX_ERROR,
+                                "multiple column definition lists are not allowed for the same function"
+                            ),
+                            rf.coldeflist[0].location,
+                        ));
+                    }
+                    l.as_slice()
+                }
+                _ => rf.coldeflist.as_slice(),
+            };
+            let fcols = self.function_columns(&e, &funcname, rf, nfuncs, coldeflist)?;
+            first_name.get_or_insert(funcname);
+            functions.push(RangeTblFunction {
+                funcexpr: e,
+                colcount: fcols.len(),
+            });
+            cols.extend(fcols);
+        }
+        if rf.ordinality {
+            cols.push(("ordinality".into(), INT8, -1, 0));
+        }
+        let alias = rf.alias.as_ref().map(|a| Alias {
+            aliasname: a.aliasname.clone(),
+            colnames: a.colnames.clone(),
+        });
+        let aliasname = alias
+            .as_ref()
+            .map_or(first_name.unwrap_or_default(), |a| a.aliasname.clone());
+        let aliases = alias.as_ref().map_or(&[][..], |a| &a.colnames[..]);
+        if aliases.len() > cols.len() {
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "table \"%s\" has %d columns available but %d columns specified",
+                &aliasname,
+                cols.len(),
+                aliases.len()
+            ));
+        }
+        let colnames: Vec<String> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| aliases.get(i).unwrap_or(&c.0).clone())
+            .collect();
+        let eref = Alias {
+            aliasname,
+            colnames,
+        };
+        let rtindex = self.rtable.len() + 1;
+        let columns = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Some(super::var(rtindex, i as i16 + 1, c.1, c.2, c.3)))
+            .collect();
+        self.add_rte(RangeTblEntry {
+            kind: RteKind::Function {
+                functions,
+                ordinality: rf.ordinality,
+            },
+            alias,
+            eref: eref.clone(),
+        });
+        let ns = NsItem {
+            rtindex,
+            names: eref,
+            columns,
+            rel_visible: true,
+            cols_visible: true,
+        };
+        Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
+    }
+
+    /// A FROM function's result columns (`get_expr_result_type` and the
+    /// coldeflist checks): (name, type, typmod, collation).
+    fn function_columns(
+        &self,
+        e: &Expr,
+        funcname: &str,
+        rf: &ast::RangeFunction,
+        nfuncs: usize,
+        coldeflist: &[ast::ColumnDef],
+    ) -> Result<Vec<(String, Oid, i32, Oid)>> {
+        let cat = self.cx.cat;
+        // OUT parameters (build_function_result_tupdesc_t).
+        let mut outs: Vec<(String, Oid)> = Vec::new();
+        if let Expr::Func(f) = e
+            && let Some(p) = cat.proc(f.funcid)
+            && let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes)
+        {
+            for (i, m) in modes.iter().enumerate() {
+                if matches!(m, b'o' | b'b' | b't') {
+                    let name = p
+                        .proargnames
+                        .as_ref()
+                        .and_then(|n| n.get(i))
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                        .unwrap_or_default();
+                    outs.push((name, types[i]));
+                }
+            }
+        }
+        let rettype = e.typ();
+        let composite = outs.len() > 1;
+        let record = rettype == catalog::pseudo::RECORD && !composite;
+        let cdl_loc = coldeflist.first().map_or(-1, |c| c.location);
+        if !coldeflist.is_empty() {
+            let msg = if record {
+                return Err(self.pos(not_supported("column definition lists"), cdl_loc));
+            } else if composite {
+                "a column definition list is redundant for a function with OUT parameters"
+            } else if self.cx.is_complex(rettype) {
+                "a column definition list is redundant for a function returning a named composite type"
+            } else {
+                "a column definition list is only allowed for functions returning \"record\""
+            };
+            let e = errors::PgError::new(errors::Severity::Error, sqlstate::SYNTAX_ERROR, msg, vec![]);
+            return Err(self.pos(e, cdl_loc));
+        }
+        if record {
+            return Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "a column definition list is required for functions returning \"record\""
+                ),
+                e.location(),
+            ));
+        }
+        if composite {
+            if outs.iter().any(|o| super::coerce::is_polymorphic(o.1)) {
+                return Err(self.pos(not_supported("polymorphic OUT parameters"), e.location()));
+            }
+            return Ok(outs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (n, t))| {
+                    let n = if n.is_empty() {
+                        format!("column{}", i + 1)
+                    } else {
+                        n
+                    };
+                    let coll = cat.typ(t).map_or(0, |t| t.typcollation);
+                    (n, t, -1, coll)
+                })
+                .collect());
+        }
+        if self.cx.is_complex(rettype) {
+            return Err(self.pos(
+                not_supported("functions returning composite types in FROM"),
+                e.location(),
+            ));
+        }
+        let pseudo = cat.typ(rettype).is_some_and(|t| t.typtype == b'p');
+        if pseudo && rettype != VOID && rettype != CSTRING {
+            return Err(self.pos(
+                error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "function \"%s\" in FROM has unsupported return type %s",
+                    funcname,
+                    self.cx.format_type(rettype)
+                ),
+                e.location(),
+            ));
+        }
+        // chooseScalarFunctionAlias
+        let name = match (outs.first(), &rf.alias) {
+            (Some((n, _)), _) if !n.is_empty() => n.clone(),
+            (_, Some(a)) if nfuncs == 1 => a.aliasname.clone(),
+            _ => funcname.to_string(),
+        };
+        Ok(vec![(name, rettype, e.typmod(), e.collation())])
+    }
 }

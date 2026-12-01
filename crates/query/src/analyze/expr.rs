@@ -46,6 +46,7 @@ impl ParseState<'_> {
             }
             Node::TypeCast(tc) => self.transform_type_cast(tc),
             Node::FuncCall(fc) => {
+                let before = self.srf_count;
                 let mut args = Vec::new();
                 for a in &fc.args {
                     if let Node::NamedArgExpr(na) = a {
@@ -68,11 +69,18 @@ impl ParseState<'_> {
                         a.aggfilter = filter;
                         self.transform_aggregate_call(*a, fc)
                     }
+                    e @ Expr::Func(FuncExpr { funcretset: true, .. }) => {
+                        self.check_srf_call_placement(before, fc.location)?;
+                        self.srf_count += 1;
+                        self.last_srf = e.location();
+                        Ok(e)
+                    }
                     e => Ok(e),
                 }
             }
             Node::CaseExpr(c) => self.transform_case(c),
             Node::CoalesceExpr(c) => {
+                let before = self.srf_count;
                 let mut args = Vec::new();
                 for a in &c.args {
                     args.push(self.transform_expr(a)?);
@@ -83,6 +91,7 @@ impl ParseState<'_> {
                     .into_iter()
                     .map(|a| self.cx.coerce_to_common_type(a, t, "COALESCE"))
                     .collect::<Result<_>>()?;
+                self.check_no_srf(before, "COALESCE")?;
                 Ok(Expr::Coalesce(CoalesceExpr {
                     coalescetype: t,
                     coalescecollid: 0,
@@ -523,6 +532,7 @@ impl ParseState<'_> {
 
     /// `transformCaseExpr`.
     fn transform_case(&mut self, c: &ast::CaseExpr) -> Result<Expr> {
+        let before = self.srf_count;
         let mut arg = match &c.arg {
             Some(a) => Some(self.transform_expr(a)?),
             None => None,
@@ -578,6 +588,7 @@ impl ParseState<'_> {
             let r = std::mem::replace(&mut w.result, super::null_const(UNKNOWN));
             w.result = self.cx.coerce_to_common_type(r, t, "CASE/WHEN")?;
         }
+        self.check_no_srf(before, "CASE")?;
         Ok(Expr::Case(CaseExpr {
             casetype: t,
             casecollid: 0,

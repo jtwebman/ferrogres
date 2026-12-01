@@ -86,6 +86,76 @@ pub enum Node<'a> {
         left: Option<Option<i64>>,
     },
     Agg(Box<agg::AggNode<'a>>),
+    ProjectSet(Box<ProjectSet<'a>>),
+    FunctionScan(Box<FunctionScan<'a>>),
+}
+
+/// Rows from one input row's calls of set-returning functions, lockstep.
+struct SetRun {
+    input: Row,
+    rows: Vec<std::iter::Fuse<funcs::Rows>>,
+    /// Columns per call (for NULL padding).
+    widths: Vec<usize>,
+}
+
+impl SetRun {
+    /// The next step: the input row followed by each call's columns, or
+    /// `None` when every call is done.
+    fn step(&mut self) -> Result<Option<Row>> {
+        let mut row = self.input.clone();
+        let mut any = false;
+        for (it, &w) in self.rows.iter_mut().zip(&self.widths) {
+            match it.next() {
+                Some(r) => {
+                    any = true;
+                    row.extend(r?);
+                }
+                None => row.extend(std::iter::repeat_n(None, w)),
+            }
+        }
+        Ok(any.then_some(row))
+    }
+}
+
+/// The input of ProjectSet and FunctionScan: a child, or one empty row.
+enum Input<'a> {
+    Child(Node<'a>),
+    Once(bool),
+}
+
+impl<'a> Input<'a> {
+    fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        match self {
+            Input::Child(c) => c.next(cx),
+            Input::Once(done) if *done => Ok(None),
+            Input::Once(done) => {
+                *done = true;
+                Ok(Some(Vec::new()))
+            }
+        }
+    }
+}
+
+/// What a FROM function runs: a set-returning (or record-returning)
+/// call, or an expression giving one value.
+enum FromCall {
+    Set(expr::SetCall),
+    Value(ExprState),
+}
+
+pub struct ProjectSet<'a> {
+    input: Input<'a>,
+    srfs: Vec<expr::SetCall>,
+    qual: Vec<ExprState>,
+    cur: Option<SetRun>,
+}
+
+pub struct FunctionScan<'a> {
+    input: Input<'a>,
+    calls: Vec<(FromCall, usize)>,
+    ordinality: Option<i64>,
+    qual: Vec<ExprState>,
+    cur: Option<SetRun>,
 }
 
 pub struct NestLoop<'a> {
@@ -236,7 +306,64 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 done: false,
             }))
         }
+        Plan::ProjectSet {
+            srfs, qual, child, ..
+        } => {
+            let l = child.as_ref().map_or(Layout::new(), |c| layout_of(&c.layout()));
+            let srfs = srfs
+                .iter()
+                .map(|e| match e {
+                    crate::nodes::Expr::Func(f) => expr::compile_set_call(cat, f, &l),
+                    _ => unreachable!("ProjectSet item is not a function call"),
+                })
+                .collect::<Result<_>>()?;
+            Node::ProjectSet(Box::new(ProjectSet {
+                input: input(cx, child)?,
+                srfs,
+                qual: quals(qual, &l)?,
+                cur: None,
+            }))
+        }
+        Plan::FunctionScan {
+            functions,
+            ordinality,
+            qual,
+            child,
+            ..
+        } => {
+            let l = child.as_ref().map_or(Layout::new(), |c| layout_of(&c.layout()));
+            let mut calls = Vec::new();
+            for f in functions {
+                let call = match &f.funcexpr {
+                    crate::nodes::Expr::Func(fe)
+                        if fe.funcretset
+                            || matches!(
+                                expr::implementation(cat, fe.funcid)?.0,
+                                expr::Impl::Native(funcs::Native::Set(_))
+                            ) =>
+                    {
+                        FromCall::Set(expr::compile_set_call(cat, fe, &l)?)
+                    }
+                    e => FromCall::Value(compile(cat, e, &l)?),
+                };
+                calls.push((call, f.colcount));
+            }
+            Node::FunctionScan(Box::new(FunctionScan {
+                input: input(cx, child)?,
+                calls,
+                ordinality: ordinality.then_some(0),
+                qual: quals(qual, &layout_of(&plan.layout()))?,
+                cur: None,
+            }))
+        }
         Plan::ModifyTable { .. } => unreachable!("ModifyTable runs through modify::run"),
+    })
+}
+
+fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input<'a>> {
+    Ok(match child {
+        Some(c) => Input::Child(init(cx, c)?),
+        None => Input::Once(false),
     })
 }
 
@@ -362,6 +489,69 @@ impl<'a> Node<'a> {
                 }
             },
             Node::NestLoop(n) => n.next(cx),
+            Node::ProjectSet(p) => loop {
+                if p.cur.is_none() {
+                    let Some(input) = p.input.next(cx)? else {
+                        return Ok(None);
+                    };
+                    if !qual(&p.qual, &input, io)? {
+                        continue;
+                    }
+                    let rows = p
+                        .srfs
+                        .iter()
+                        .map(|s| Ok(s.start(&input, io)?.fuse()))
+                        .collect::<Result<_>>()?;
+                    p.cur = Some(SetRun {
+                        widths: vec![1; p.srfs.len()],
+                        input,
+                        rows,
+                    });
+                }
+                cx.check_cancel()?;
+                match p.cur.as_mut().unwrap().step()? {
+                    Some(r) => return Ok(Some(r)),
+                    None => p.cur = None,
+                }
+            },
+            Node::FunctionScan(f) => loop {
+                if f.cur.is_none() {
+                    let Some(input) = f.input.next(cx)? else {
+                        return Ok(None);
+                    };
+                    let mut rows = Vec::with_capacity(f.calls.len());
+                    for (c, _) in &f.calls {
+                        let it: funcs::Rows = match c {
+                            FromCall::Set(s) => s.start(&input, io)?,
+                            FromCall::Value(e) => {
+                                Box::new(std::iter::once(Ok(vec![e.eval(&input, io, None)?])))
+                            }
+                        };
+                        rows.push(it.fuse());
+                    }
+                    f.cur = Some(SetRun {
+                        widths: f.calls.iter().map(|c| c.1).collect(),
+                        input,
+                        rows,
+                    });
+                    if let Some(o) = &mut f.ordinality {
+                        *o = 0;
+                    }
+                }
+                cx.check_cancel()?;
+                match f.cur.as_mut().unwrap().step()? {
+                    Some(mut r) => {
+                        if let Some(o) = &mut f.ordinality {
+                            *o += 1;
+                            r.push(Some(Datum::from_i64(*o)));
+                        }
+                        if qual(&f.qual, &r, io)? {
+                            return Ok(Some(r));
+                        }
+                    }
+                    None => f.cur = None,
+                }
+            },
             Node::Agg(a) => a.next(cx),
             Node::Sort { child, keys, rows } => {
                 if rows.is_none() {

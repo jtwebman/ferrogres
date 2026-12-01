@@ -553,6 +553,19 @@ pub enum RteKind {
         coltypes: Vec<Oid>,
         coltypmods: Vec<i32>,
     },
+    /// Functions in FROM (`ROWS FROM (...)` has several), each with its
+    /// result column count; then the ordinality column if asked for.
+    Function {
+        functions: Vec<RangeTblFunction>,
+        ordinality: bool,
+    },
+}
+
+/// One function of a [`RteKind::Function`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeTblFunction {
+    pub funcexpr: Expr,
+    pub colcount: usize,
 }
 
 /// `RangeTblEntry`. `eref.colnames` has one entry per column, `""` for a
@@ -657,6 +670,10 @@ pub struct SortKey {
 /// (attno 1..) and then its aggregates (setrefs.c's `OUTER_VAR` role).
 pub const AGG_VARNO: usize = usize::MAX;
 
+/// `varno` of the set-returning function results of the first (lowest)
+/// [`Plan::ProjectSet`]; the next one up uses one less, and so on.
+pub const PROJSET_VARNO: usize = usize::MAX - 1;
+
 /// A plan tree (plannodes.h). Scans and joins output rows laid out as the
 /// concatenation of their range table entries' needed columns
 /// ([`Plan::layout`]); `Result` and everything above it output the target
@@ -718,6 +735,29 @@ pub enum Plan {
         layout: Vec<(usize, i16)>,
         child: Box<Plan>,
     },
+    /// Set-returning functions in the target list (nodeProjectSet.c): per
+    /// input row (from `child`, or one empty row) that passes `qual`, the
+    /// calls in `srfs` run in lockstep, one output row per step until all
+    /// are done (finished ones give NULL). Output: the input row, then each
+    /// call's value as `(varno, 1..)`.
+    ProjectSet {
+        srfs: Vec<Expr>,
+        varno: usize,
+        qual: Vec<Expr>,
+        child: Option<Box<Plan>>,
+    },
+    /// Functions in FROM (nodeFunctionscan.c): their rows side by side
+    /// (`ROWS FROM`, shorter ones padded with NULLs), then the ordinality.
+    /// With a `child` (a LATERAL reference: the functions read its
+    /// columns), the functions run once per child row and each output row
+    /// is the child row followed by the function columns.
+    FunctionScan {
+        scanrelid: usize,
+        functions: Vec<RangeTblFunction>,
+        ordinality: bool,
+        qual: Vec<Expr>,
+        child: Option<Box<Plan>>,
+    },
     /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
     /// the child row holds the columns `attnums` (others are NULL).
     /// UPDATE/DELETE: the child row is the whole new (UPDATE) or old
@@ -754,6 +794,25 @@ impl Plan {
                 l
             }
             Plan::Agg { layout, .. } => layout.clone(),
+            Plan::ProjectSet {
+                srfs, varno, child, ..
+            } => {
+                let mut l = child.as_ref().map_or(Vec::new(), |c| c.layout());
+                l.extend((1..=srfs.len() as i16).map(|a| (*varno, a)));
+                l
+            }
+            Plan::FunctionScan {
+                scanrelid,
+                functions,
+                ordinality,
+                child,
+                ..
+            } => {
+                let mut l = child.as_ref().map_or(Vec::new(), |c| c.layout());
+                let n = functions.iter().map(|f| f.colcount).sum::<usize>() + *ordinality as usize;
+                l.extend((1..=n as i16).map(|a| (*scanrelid, a)));
+                l
+            }
             _ => Vec::new(),
         }
     }

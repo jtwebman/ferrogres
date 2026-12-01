@@ -87,6 +87,31 @@ impl ParseState<'_> {
     /// where the expression kind allows them.
     fn check_agglevels_and_constraints(&mut self, agg: &Aggref) -> Result<()> {
         let loc = agg.location.0;
+        fn first_srf(e: &Expr) -> Option<&Expr> {
+            if matches!(e, Expr::Func(f) if f.funcretset) {
+                return Some(e);
+            }
+            e.children().into_iter().find_map(first_srf)
+        }
+        if let Some(srf) = agg
+            .args
+            .iter()
+            .map(|t| &t.expr)
+            .chain(&agg.aggfilter)
+            .find_map(first_srf)
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "aggregate function calls cannot contain set-returning function calls"
+                )
+                .hint(
+                    "You might be able to move the set-returning function into a LATERAL FROM item.",
+                    vec![],
+                ),
+                srf.location(),
+            ));
+        }
         if let Some(inner) = agg
             .args
             .iter()

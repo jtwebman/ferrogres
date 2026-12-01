@@ -517,6 +517,11 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// `get_base_element_type`.
+    fn cx_base_element_type(&self, t: Oid) -> Oid {
+        self.cat.element_type(self.cat.base_type(t))
+    }
+
     /// `FuncNameAsType`: a type named like the function, for
     /// `typename(arg)` casts.
     fn func_name_as_type(&self, names: &[&str]) -> Option<Oid> {
@@ -615,12 +620,9 @@ impl Cx<'_> {
         let funcname = &fc.funcname;
         let pos = |e: PgError| self.pos(e, location);
         let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
-        if fc.func_variadic {
-            return Err(pos(not_supported("VARIADIC")));
-        }
         let mut flags = 0;
         let detail = self
-            .func_get_detail(funcname, &fargs, &actual, true, &mut flags)
+            .func_get_detail(funcname, &fargs, &actual, !fc.func_variadic, &mut flags)
             .map_err(pos)?;
         let sig = || self.func_signature(funcname, &actual);
         let nl = || name_list(funcname);
@@ -826,7 +828,10 @@ impl Cx<'_> {
             .map_err(pos)?;
         self.check_internal(&declared, rettype, location)?;
         self.make_fn_arguments(&mut fargs, &actual, &declared)?;
+        // A function that isn't variadic forgets a VARIADIC decoration.
+        let mut func_variadic = fc.func_variadic && vatype != 0;
         if nvargs > 0 && vatype != ANY {
+            func_variadic = true;
             let a = self.array_type(vatype);
             if a == 0 {
                 return Err(pos(error!(
@@ -845,6 +850,19 @@ impl Cx<'_> {
                 multidims: false,
                 location: Loc(loc),
             }));
+        }
+        if vatype == ANY
+            && func_variadic
+            && let Some(last) = actual.get(fargs.len().wrapping_sub(1))
+            && self.cx_base_element_type(*last) == 0
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "VARIADIC argument must be an array"
+                ),
+                fargs.last().unwrap().location(),
+            ));
         }
         if kind == b'a' {
             if fc.over.is_some() {
@@ -891,14 +909,11 @@ impl Cx<'_> {
                 location: Loc(location),
             })));
         }
-        if retset {
-            return Err(pos(not_supported("set-returning functions")));
-        }
         Ok(Expr::Func(FuncExpr {
             funcid,
             funcresulttype: rettype,
             funcretset: retset,
-            funcvariadic: false,
+            funcvariadic: func_variadic,
             funcformat: fc.funcformat,
             funccollid: 0,
             inputcollid: 0,

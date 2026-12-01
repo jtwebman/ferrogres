@@ -184,6 +184,9 @@ pub(crate) enum ExprKind {
     Limit,
     Offset,
     Values,
+    /// A single-row VALUES (INSERT's), which is like a target list.
+    ValuesSingle,
+    FromFunction,
     UpdateSource,
     Returning,
     ColumnDefault,
@@ -203,7 +206,8 @@ impl ExprKind {
             ExprKind::OrderBy => "ORDER BY",
             ExprKind::Limit => "LIMIT",
             ExprKind::Offset => "OFFSET",
-            ExprKind::Values => "VALUES",
+            ExprKind::Values | ExprKind::ValuesSingle => "VALUES",
+            ExprKind::FromFunction => "functions in FROM",
             ExprKind::UpdateSource => "UPDATE",
             ExprKind::Returning => "RETURNING",
             ExprKind::ColumnDefault => "DEFAULT",
@@ -221,6 +225,67 @@ pub(crate) struct ParseState<'a> {
     pub expr_kind: ExprKind,
     /// An aggregate call was seen (`p_hasAggs`).
     pub has_aggs: bool,
+    /// Set-returning calls seen so far and where the last one is
+    /// (`p_last_srf`: a change in the count means one was seen).
+    pub srf_count: usize,
+    pub last_srf: i32,
+}
+
+impl ParseState<'_> {
+    /// The error when a set-returning call seen since `before` sits inside
+    /// a construct that can't run sets (CASE, COALESCE, ...).
+    pub fn check_no_srf(&self, before: usize, what: &str) -> Result<()> {
+        if self.srf_count == before {
+            return Ok(());
+        }
+        Err(self.pos(
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in %s", what
+            )
+            .hint(
+                "You might be able to move the set-returning function into a LATERAL FROM item.",
+                vec![],
+            ),
+            self.last_srf,
+        ))
+    }
+
+    /// `check_srf_call_placement`: a set-returning call at `location`,
+    /// with `before` the count before its arguments were analyzed.
+    pub fn check_srf_call_placement(&self, before: usize, location: i32) -> Result<()> {
+        let err = match self.expr_kind {
+            ExprKind::Other
+            | ExprKind::SelectTarget
+            | ExprKind::GroupBy
+            | ExprKind::OrderBy
+            | ExprKind::ValuesSingle => return Ok(()),
+            ExprKind::FromFunction if self.srf_count == before => return Ok(()),
+            ExprKind::FromFunction => {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "set-returning functions must appear at top level of FROM"
+                    ),
+                    self.last_srf,
+                ));
+            }
+            ExprKind::JoinOn => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in JOIN conditions"
+            ),
+            ExprKind::ColumnDefault => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in DEFAULT expressions"
+            ),
+            k => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in %s",
+                k.name()
+            ),
+        };
+        Err(self.pos(err, location))
+    }
 }
 
 pub(crate) fn not_supported(what: &'static str) -> PgError {
@@ -239,6 +304,8 @@ impl<'a> ParseState<'a> {
             namespace: Vec::new(),
             expr_kind: ExprKind::Other,
             has_aggs: false,
+            srf_count: 0,
+            last_srf: -1,
         }
     }
 
@@ -480,14 +547,14 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 && sel.limit_offset.is_none() =>
         {
             if sel.values_lists.len() == 1 {
-                let l = ps.insert_values(&sel.values_lists[0], &icolumns, &attrs)?;
+                let l = ps.insert_values(&sel.values_lists[0], true, &icolumns, &attrs)?;
                 ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target
                 // columns, then read through a VALUES RTE.
                 let mut lists: Vec<Vec<Expr>> = Vec::new();
                 for sub in &sel.values_lists {
-                    let l = ps.insert_values(sub, &icolumns, &attrs)?;
+                    let l = ps.insert_values(sub, false, &icolumns, &attrs)?;
                     if let Some(first) = lists.first()
                         && first.len() != l.len()
                     {
@@ -611,6 +678,7 @@ impl ParseState<'_> {
     fn insert_values(
         &mut self,
         l: &[ast::Node],
+        single: bool,
         icolumns: &[(String, i16, i32)],
         attrs: &[catalog::PgAttribute],
     ) -> Result<Vec<Expr>> {
@@ -627,7 +695,14 @@ impl ParseState<'_> {
                     }
                     .unwrap_or_else(|| null_const(UNKNOWN))
                 }
-                n => self.with_kind(ExprKind::Values, |ps| ps.transform_expr(n))?,
+                n => self.with_kind(
+                    if single {
+                        ExprKind::ValuesSingle
+                    } else {
+                        ExprKind::Values
+                    },
+                    |ps| ps.transform_expr(n),
+                )?,
             });
         }
         Ok(out)
