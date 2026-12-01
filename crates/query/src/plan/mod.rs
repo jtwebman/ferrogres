@@ -37,10 +37,13 @@
 //! joins (pull_up_sublinks) and subplans are never hashed: same answers,
 //! different speed.
 //!
-//! ponytail: no costs, no join order search, no hash/merge joins, no
-//! indexes, no constant folding. Upstream's cost model goes here (EXPLAIN
-//! needs it); keep `Plan` free of executor state so costs can be added as
-//! fields.
+//! A plain table's scan is chosen by cost among a Seq Scan and its btree
+//! index paths (`indxpath`), including ORDER BY / LIMIT through index
+//! order when the table is the whole FROM list.
+//!
+//! ponytail: costs drive only that scan choice; no join order search, no
+//! hash/merge joins, no parameterized index scans, constant folding only
+//! of scan quals. EXPLAIN computes the other nodes' costs.
 
 pub mod cost;
 pub mod indxpath;

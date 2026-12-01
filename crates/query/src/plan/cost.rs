@@ -3,10 +3,10 @@
 //! selectivities of clausesel.c/selfuncs.c. Without ANALYZE (P2-9) every
 //! estimate is the one stock makes for a never-analyzed table.
 //!
-//! ponytail: only EXPLAIN reads these so far; the planner still picks one
-//! fixed plan shape. Range-pair selectivity (`addRangeClause`), extended
-//! statistics, support-function row counts and spill costs of sorts that
-//! exceed `work_mem` beyond the run count are not modeled.
+//! ponytail: the planner uses these only to choose table scans (see
+//! `indxpath`); EXPLAIN costs the rest. Extended statistics,
+//! support-function row counts and spill costs of sorts that exceed
+//! `work_mem` beyond the run count are not modeled.
 
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
