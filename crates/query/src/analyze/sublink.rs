@@ -300,7 +300,13 @@ impl ParseState<'_> {
                 }
                 let opfamilies = lists
                     .iter()
-                    .map(|l| l.iter().filter(|x| x.0 == strategy).map(|x| x.1).min().unwrap())
+                    .map(|l| {
+                        l.iter()
+                            .filter(|x| x.0 == strategy)
+                            .map(|x| x.1)
+                            .min()
+                            .unwrap()
+                    })
                     .collect();
                 return Ok(Expr::RowCompare(Box::new(RowCompareExpr {
                     rctype: strategy,

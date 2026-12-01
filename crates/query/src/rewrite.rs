@@ -547,11 +547,20 @@ fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
             }
             RteKind::Subquery(sq) => {
                 let tl: Vec<_> = sq.target_list.iter().filter(|t| !t.resjunk).collect();
-                let names = tl.iter().map(|t| t.resname.clone().unwrap_or_default()).collect();
+                let names = tl
+                    .iter()
+                    .map(|t| t.resname.clone().unwrap_or_default())
+                    .collect();
                 let args = tl
                     .iter()
                     .map(|t| {
-                        var(i + 1, t.resno, t.expr.typ(), t.expr.typmod(), t.expr.collation())
+                        var(
+                            i + 1,
+                            t.resno,
+                            t.expr.typ(),
+                            t.expr.typmod(),
+                            t.expr.collation(),
+                        )
                     })
                     .collect();
                 Some((catalog::pseudo::RECORD, names, args))

@@ -626,7 +626,9 @@ impl<'a> Ex<'a> {
                 self.expr(buf, &f.arg, ctx, lvl, prefix, showimplicit);
                 let argt = f.arg.typ();
                 let name = match &f.arg {
-                    Expr::Row(r) if argt == 2249 => r.colnames.get(f.fieldnum as usize - 1).cloned(),
+                    Expr::Row(r) if argt == 2249 => {
+                        r.colnames.get(f.fieldnum as usize - 1).cloned()
+                    }
                     _ => self
                         .cat
                         .typ(argt)

@@ -612,7 +612,11 @@ impl ParseState<'_> {
         let named = reltype != 0;
         Ok(Expr::Row(RowExpr {
             args,
-            row_typeid: if named { reltype } else { catalog::pseudo::RECORD },
+            row_typeid: if named {
+                reltype
+            } else {
+                catalog::pseudo::RECORD
+            },
             row_format: ast::CoercionForm::ImplicitCast,
             colnames: if named { Vec::new() } else { colnames },
             location: Loc(loc),

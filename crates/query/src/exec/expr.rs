@@ -257,13 +257,41 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
                 .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
         }),
         // rowtypes.c (built-in column types only, see record::compare)
-        "record_eq" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], true)? == 0))),
-        "record_ne" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], true)? != 0))),
-        "record_lt" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? < 0))),
-        "record_gt" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? > 0))),
-        "record_le" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? <= 0))),
-        "record_ge" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? >= 0))),
-        "btrecordcmp" => Some(|a| Ok(Datum::from_i32(super::record::compare(&a[0], &a[1], false)?))),
+        "record_eq" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], true)? == 0,
+            ))
+        }),
+        "record_ne" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], true)? != 0,
+            ))
+        }),
+        "record_lt" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? < 0,
+            ))
+        }),
+        "record_gt" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? > 0,
+            ))
+        }),
+        "record_le" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? <= 0,
+            ))
+        }),
+        "record_ge" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? >= 0,
+            ))
+        }),
+        "btrecordcmp" => Some(|a| {
+            Ok(Datum::from_i32(super::record::compare(
+                &a[0], &a[1], false,
+            )?))
+        }),
         // mbutils.c; ponytail: only UTF8 (6) is multibyte here.
         "pg_encoding_max_length_sql" => {
             Some(|a| Ok(Datum::from_i32(if a[0].as_i32() == 6 { 4 } else { 1 })))
@@ -737,10 +765,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 "WindowFunc found in non-WindowAgg plan node"
             ));
         }
-        Expr::NullTest(n) if n.argisrow => ExprState::RowNullTest(
-            Box::new(c(&n.arg)?),
-            n.nulltesttype == NullTestType::IsNull,
-        ),
+        Expr::NullTest(n) if n.argisrow => {
+            ExprState::RowNullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
+        }
         Expr::Row(r) => {
             let desc = if r.row_typeid == catalog::pseudo::RECORD {
                 r.args
@@ -762,7 +789,10 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             let mut cmps = Vec::new();
             for (op, fam) in r.opnos.iter().zip(&r.opfamilies) {
                 let o = cat.oper(*op).ok_or_else(|| {
-                    error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for operator %u", *op)
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "cache lookup failed for operator %u", *op
+                    )
                 })?;
                 let p = cat.amproc(*fam, o.oprleft, o.oprright, 1).ok_or_else(|| {
                     error!(

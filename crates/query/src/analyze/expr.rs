@@ -907,18 +907,28 @@ impl ParseState<'_> {
         let found: Option<(usize, Oid, i32, Oid)> = if t == catalog::pseudo::RECORD {
             match &base {
                 Expr::Row(r) => r.colnames.iter().position(|c| c == name).map(|i| {
-                    (i, r.args[i].typ(), r.args[i].typmod(), r.args[i].collation())
+                    (
+                        i,
+                        r.args[i].typ(),
+                        r.args[i].typmod(),
+                        r.args[i].collation(),
+                    )
                 }),
                 // expandRecordVariable: a column of a subquery that is a ROW
                 Expr::Var(v) => {
                     let p = self.up(v.varlevelsup);
                     match &p.rtable[v.varno - 1].kind {
                         RteKind::Subquery(q) => match q.target_list.get(v.varattno as usize - 1) {
-                            Some(TargetEntry { expr: Expr::Row(r), .. }) => {
-                                r.colnames.iter().position(|c| c == name).map(|i| {
-                                    (i, r.args[i].typ(), r.args[i].typmod(), r.args[i].collation())
-                                })
-                            }
+                            Some(TargetEntry {
+                                expr: Expr::Row(r), ..
+                            }) => r.colnames.iter().position(|c| c == name).map(|i| {
+                                (
+                                    i,
+                                    r.args[i].typ(),
+                                    r.args[i].typmod(),
+                                    r.args[i].collation(),
+                                )
+                            }),
                             _ => None,
                         },
                         _ => None,
@@ -967,7 +977,8 @@ impl ParseState<'_> {
         // (ROW(...)).f is just the argument.
         if let Expr::Row(r) = &base
             && r.args.len() > i
-            && (t == catalog::pseudo::RECORD || r.args.len() == cat.columns(cat.typ(t).map_or(0, |t| t.typrelid)).len())
+            && (t == catalog::pseudo::RECORD
+                || r.args.len() == cat.columns(cat.typ(t).map_or(0, |t| t.typrelid)).len())
         {
             return Ok(r.args[i].clone());
         }
@@ -981,13 +992,20 @@ impl ParseState<'_> {
     }
 
     /// `ExpandRowReference`: the fields of a composite-valued expression.
-    pub(super) fn expand_row_reference(&self, base: Expr, location: i32) -> Result<Vec<(String, Expr)>> {
+    pub(super) fn expand_row_reference(
+        &self,
+        base: Expr,
+        location: i32,
+    ) -> Result<Vec<(String, Expr)>> {
         let t = base.typ();
         let cat = self.cx.cat;
         if t == catalog::pseudo::RECORD {
             return match base {
                 Expr::Row(r) => Ok(r.colnames.into_iter().zip(r.args).collect()),
-                _ => Err(self.pos(not_supported("expanding a record that is not a row constructor"), location)),
+                _ => Err(self.pos(
+                    not_supported("expanding a record that is not a row constructor"),
+                    location,
+                )),
             };
         }
         if !self.cx.is_complex(t) {

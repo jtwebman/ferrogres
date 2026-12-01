@@ -42,7 +42,11 @@ fn is_composite(cat: &CatalogSnapshot, t: Oid) -> bool {
 pub fn trailer(cat: &CatalogSnapshot, desc: &[Attr]) -> Vec<u8> {
     let mut v = Vec::with_capacity(desc.len() * 4);
     for a in desc {
-        let f = if is_composite(cat, a.typid) { COMPOSITE } else { 0 };
+        let f = if is_composite(cat, a.typid) {
+            COMPOSITE
+        } else {
+            0
+        };
         v.extend_from_slice(&(a.typid | f).to_le_bytes());
     }
     v
@@ -148,10 +152,7 @@ pub fn type_of(d: &Datum) -> Option<Oid> {
 
 /// `heap_deform_tuple` of a composite datum; `desc_of` makes the column
 /// descriptors from the type and the trailer's column types.
-fn deform_with(
-    d: &Datum,
-    desc_of: &dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>,
-) -> Result<Record> {
+fn deform_with(d: &Datum, desc_of: &dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>) -> Result<Record> {
     let b = d.as_bytes();
     let typid = type_of(d).ok_or_else(corrupt)?;
     let mut tup = vec![0u8; 4];
@@ -171,14 +172,22 @@ fn deform_with(
         ))
     })?;
     let comp = ids.iter().map(|i| i & COMPOSITE != 0).collect();
-    Ok(Record { typid, desc, comp, vals })
+    Ok(Record {
+        typid,
+        desc,
+        comp,
+        vals,
+    })
 }
 
 /// `lookup_rowtype_tupdesc` + `heap_deform_tuple`.
 pub fn deform(cat: &CatalogSnapshot, d: &Datum) -> Result<Record> {
     deform_with(d, &|typid, ids| {
         if typid == RECORD {
-            Ok(ids.iter().map(|&t| attr_of_type(cat, t & !COMPOSITE)).collect())
+            Ok(ids
+                .iter()
+                .map(|&t| attr_of_type(cat, t & !COMPOSITE))
+                .collect())
         } else {
             named_desc(cat, typid)
         }
