@@ -39,8 +39,11 @@ types = q("select t.oid, t.typname, a.prosrc, b.prosrc, c.prosrc, d.prosrc from 
 
 
 def implemented(builtins_rs, lib_rs):
-    """Every string literal in builtins.rs, plus I/O of types type_io knows."""
+    """Every string literal in builtins.rs, the names in `geo!(fN; ...)`
+    lists, plus I/O of types type_io knows."""
     impl = set(re.findall(r'"([a-z_0-9]+)"', builtins_rs))
+    for names in re.findall(r'geo!\(f\d; ([^)]*)\)', builtins_rs):
+        impl.update(names.split())
     typoids = set(re.findall(r'pub const \w+: Oid = (\d+);', lib_rs))
     for oid, _, *fns in types:
         if oid in typoids:
@@ -132,7 +135,7 @@ blocked elsewhere:
 - **session/catalog/GUC**: `pg_input_is_valid`/`pg_input_error_info`, `current_setting`,
   `set_config`, `random`/`setseed` (per-session PRNG), `current_database`,
   `pg_backend_pid`, `version`, `reg*` I/O, `format_type`, `pg_get_*def`.
-- **other types**: arrays (P1-20), geometric, network, jsonb, ranges, enums.
+- **other types**: arrays (P1-20), network, jsonb, ranges, enums.
 - **big pieces**: regex (Spencer engine port), `to_char`/`to_number` (formatting.c),
   encoding conversion (`convert_to/from`, `length_in_encoding`), Unicode normalization,
   `gamma`/`lgamma`/`erf`/`erfc` (no stable Rust std; need a libm port).
