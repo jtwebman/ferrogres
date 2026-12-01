@@ -395,22 +395,10 @@ impl<'a> Compiler<'a> {
                 ));
             }
         };
-        match self
+        Ok(self
             .cat
-            .range_var_get_relid(self.sp, catname, schema, rel, true)?
-        {
-            Some(r) => Ok(r),
-            None => Err(match schema {
-                Some(s) => error!(
-                    sqlstate::UNDEFINED_TABLE,
-                    "relation \"%s.%s\" does not exist", s, rel
-                ),
-                None => error!(
-                    sqlstate::UNDEFINED_TABLE,
-                    "relation \"%s\" does not exist", rel
-                ),
-            }),
-        }
+            .range_var_get_relid(self.sp, catname, schema, rel, false)?
+            .expect("missing_ok is false"))
     }
 
     /// `plpgsql_parse_wordrowtype` / `plpgsql_parse_cwordrowtype`.

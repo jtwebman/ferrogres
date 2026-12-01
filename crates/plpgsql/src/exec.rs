@@ -716,13 +716,19 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     /// Run expression or statement `id` (SPI_execute_plan).
     fn run_expr(&mut self, id: ExprId, limit: u64) -> Result<(SpiResult, bool)> {
+        self.run_query(id, limit, false)
+    }
+
+    /// Run `id`; `as_expr`: for `exec_eval_expr`, the only caller that
+    /// takes the simple-expression path (statements always go via SPI).
+    fn run_query(&mut self, id: ExprId, limit: u64, as_expr: bool) -> Result<(SpiResult, bool)> {
         let e = &self.func.exprs[id];
         let (mode, q) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
         let params = self.param_values(&p)?;
         // A simple expression already being evaluated up the stack
         // (recursion) runs through SPI (exec_eval_simple_expr).
-        let simple = p.simple && !e.simple_in_use.get();
+        let simple = as_expr && p.simple && !e.simple_in_use.get();
         // ponytail: stock folds constant simple expressions at plan time,
         // inside SPI (so its context line); we only run them. A simple
         // expression without variables stands in for "folded".
@@ -739,7 +745,7 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     /// `exec_eval_expr`: a single value, its type and typmod.
     fn eval_expr(&mut self, id: ExprId) -> Result<(Option<Datum>, Oid, i32)> {
-        let (r, _) = self.run_expr(id, 0)?;
+        let (r, _) = self.run_query(id, 0, true)?;
         let q = &self.func.exprs[id].query;
         let query_ctx = |e: PgError| {
             add_context(
