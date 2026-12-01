@@ -266,6 +266,7 @@ impl<'a> Reader<'a> {
                     vartype,
                     vartypmod,
                     varcollid,
+                    varlevelsup: 0,
                     location: self.location()?,
                 })
             }

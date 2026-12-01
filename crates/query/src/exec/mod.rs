@@ -8,7 +8,9 @@ pub mod funcs;
 pub mod modify;
 pub mod typeio;
 
-use crate::nodes::{Plan, SortKey};
+use crate::nodes::{Plan, SetOpKind, SortKey};
+use std::cell::RefCell;
+use std::rc::Rc;
 use errors::{PgError, Result, error, sqlstate};
 use expr::{ExprState, Layout, Row, compile, layout_of, qual};
 use parser::ast::JoinType;
@@ -31,7 +33,80 @@ pub struct ExecCx<'a> {
     pub io: IoCx<'a>,
     pub cancel: &'a AtomicBool,
     /// WARNINGs raised while running (page checksum failures).
-    pub notices: std::cell::RefCell<Vec<PgError>>,
+    pub notices: RefCell<Vec<PgError>>,
+    /// `PARAM_EXEC` values (`es_param_exec_vals`).
+    pub params: RefCell<Vec<Option<Datum>>>,
+    /// The materialized WITH queries' plans and their rows so far.
+    pub cte_plans: &'a [Plan],
+    pub ctes: Vec<RefCell<CteState<'a>>>,
+    /// The working tables of recursive unions.
+    pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+}
+
+/// A materialized WITH query: computed as its scans need rows, once.
+#[derive(Default)]
+pub struct CteState<'a> {
+    node: Option<Node<'a>>,
+    rows: Vec<Row>,
+    done: bool,
+}
+
+impl<'a> ExecCx<'a> {
+    /// The state for a statement planned as `p`.
+    pub fn new(
+        cluster: &'a Cluster,
+        xact: &'a Transaction,
+        snapshot: &'a Snapshot,
+        io: IoCx<'a>,
+        cancel: &'a AtomicBool,
+        p: &'a crate::plan::Planned,
+    ) -> ExecCx<'a> {
+        ExecCx {
+            cluster,
+            xact,
+            snapshot,
+            xact_snapshot: false,
+            read_only: false,
+            io,
+            cancel,
+            notices: Default::default(),
+            params: RefCell::new(vec![None; p.nparams]),
+            cte_plans: &p.ctes,
+            ctes: p.ctes.iter().map(|_| Default::default()).collect(),
+            worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
+        }
+    }
+
+    /// Forget the rows of WITH queries `ids` (they read parameters that
+    /// changed).
+    pub fn reset_ctes(&self, ids: std::ops::Range<usize>) {
+        for i in ids {
+            *self.ctes[i].borrow_mut() = CteState::default();
+        }
+    }
+
+    /// Row `pos` of WITH query `id`, computing it if need be.
+    fn cte_row(&self, id: usize, pos: usize) -> Result<Option<Row>> {
+        let mut st = self.ctes[id].borrow_mut();
+        loop {
+            if let Some(r) = st.rows.get(pos) {
+                return Ok(Some(r.clone()));
+            }
+            if st.done {
+                return Ok(None);
+            }
+            if st.node.is_none() {
+                st.node = Some(init(self, &self.cte_plans[id])?);
+            }
+            match st.node.as_mut().unwrap().next(self)? {
+                Some(r) => st.rows.push(r),
+                None => {
+                    st.done = true;
+                    st.node = None;
+                }
+            }
+        }
+    }
 }
 
 impl ExecCx<'_> {
@@ -89,6 +164,116 @@ pub enum Node<'a> {
     Agg(Box<agg::AggNode<'a>>),
     ProjectSet(Box<ProjectSet<'a>>),
     FunctionScan(Box<FunctionScan<'a>>),
+    Unique {
+        child: Box<Node<'a>>,
+        keys: Vec<(SortKey, Builtin)>,
+        prev: Option<Row>,
+    },
+    Append {
+        children: Vec<Node<'a>>,
+        cur: usize,
+    },
+    SetOp(Box<SetOp<'a>>),
+    CteScan {
+        cte: usize,
+        pos: usize,
+        qual: Vec<ExprState>,
+    },
+    WorkTableScan {
+        rows: Rc<Vec<Row>>,
+        pos: usize,
+        qual: Vec<ExprState>,
+    },
+    RecursiveUnion(Box<RecursiveUnion<'a>>),
+}
+
+/// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
+pub struct SetOp<'a> {
+    op: SetOpKind,
+    all: bool,
+    keys: Vec<(SortKey, Builtin)>,
+    left: Node<'a>,
+    right: Node<'a>,
+    out: Option<std::vec::IntoIter<Row>>,
+}
+
+/// `RecursiveUnionState`.
+pub struct RecursiveUnion<'a> {
+    wt: usize,
+    nonrec: Option<Node<'a>>,
+    rec_plan: Plan,
+    rec: Option<Node<'a>>,
+    /// This round's rows: the next round's working table.
+    intermediate: Vec<Row>,
+    /// UNION: the rows seen so far.
+    seen: Option<RowSet>,
+}
+
+/// Rows hashed by their columns' hash functions, compared by their
+/// equality operators (TupleHashTable).
+pub struct RowSet {
+    cols: Vec<(Builtin, Builtin)>,
+    map: std::collections::HashMap<u32, Vec<Row>>,
+}
+
+impl RowSet {
+    fn new(cat: &catalog::CatalogSnapshot, types: &[Oid]) -> Result<RowSet> {
+        const HASH_AM_OID: Oid = 405;
+        let mut cols = Vec::new();
+        for &t in types {
+            let opc = cat
+                .default_opclass(t, HASH_AM_OID)?
+                .and_then(|o| cat.opclass(o))
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "could not identify a hash function for type %u", t
+                    )
+                })?;
+            let (fam, ty) = (opc.opcfamily, opc.opcintype);
+            let hash = cat.amproc(fam, ty, ty, 1).map(|p| p.amproc);
+            let eq = cat
+                .amop(fam, ty, ty, 1)
+                .and_then(|o| cat.oper(o.amopopr))
+                .map(|o| o.oprcode);
+            let (Some(hash), Some(eq)) = (hash, eq) else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify a hash function for type %u", t
+                ));
+            };
+            cols.push((expr::function(cat, hash)?.0, expr::function(cat, eq)?.0));
+        }
+        Ok(RowSet {
+            cols,
+            map: Default::default(),
+        })
+    }
+
+    /// Add `r`; false if an equal row is there already (NULLs equal).
+    fn insert(&mut self, r: &Row) -> Result<bool> {
+        let mut h: u32 = 0;
+        for (v, (hash, _)) in r.iter().zip(&self.cols) {
+            let x = match v {
+                Some(d) => hash(std::slice::from_ref(d))?.as_i32() as u32,
+                None => 0,
+            };
+            h = h.rotate_left(1) ^ x;
+        }
+        let bucket = self.map.entry(h).or_default();
+        'rows: for other in bucket.iter() {
+            for ((a, b), (_, eq)) in other.iter().zip(r).zip(&self.cols) {
+                match (a, b) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) if eq(&[a.clone(), b.clone()])?.as_bool() => {}
+                    _ => continue 'rows,
+                }
+            }
+            return Ok(false);
+        }
+        bucket.push(r.clone());
+        Ok(true)
+    }
 }
 
 /// Rows from one input row's calls of set-returning functions, lockstep.
@@ -162,6 +347,10 @@ pub struct FunctionScan<'a> {
 pub struct NestLoop<'a> {
     jointype: JoinType,
     outer: Node<'a>,
+    /// LATERAL: the inner plan, run again per outer row after setting
+    /// these parameters from it.
+    inner_plan: Option<Plan>,
+    params: Vec<(usize, ExprState)>,
     /// The inner side, read once.
     inner: Vec<Row>,
     inner_width: usize,
@@ -238,16 +427,25 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             inner,
             joinqual,
             qual,
+            params,
         } => {
             let l = layout_of(&plan.layout());
-            let mut inner_node = init(cx, inner)?;
             let mut rows = Vec::new();
-            while let Some(r) = inner_node.next(cx)? {
-                rows.push(r);
+            if params.is_empty() {
+                let mut inner_node = init(cx, inner)?;
+                while let Some(r) = inner_node.next(cx)? {
+                    rows.push(r);
+                }
             }
+            let ol = layout_of(&outer.layout());
             Node::NestLoop(Box::new(NestLoop {
                 jointype: *jointype,
                 outer: init(cx, outer)?,
+                inner_plan: (!params.is_empty()).then(|| (**inner).clone()),
+                params: params
+                    .iter()
+                    .map(|(id, e)| Ok((*id, compile(cat, e, &ol)?)))
+                    .collect::<Result<_>>()?,
                 inner_matched: vec![false; rows.len()],
                 inner: rows,
                 inner_width: inner.layout().len(),
@@ -361,8 +559,64 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 cur: None,
             }))
         }
+        Plan::Unique { keys, child } => Node::Unique {
+            child: Box::new(init(cx, child)?),
+            keys: sort_fns(cat, keys)?,
+            prev: None,
+        },
+        Plan::Append { children } => Node::Append {
+            children: children
+                .iter()
+                .map(|c| init(cx, c))
+                .collect::<Result<_>>()?,
+            cur: 0,
+        },
+        Plan::SetOp {
+            op,
+            all,
+            keys,
+            left,
+            right,
+        } => Node::SetOp(Box::new(SetOp {
+            op: *op,
+            all: *all,
+            keys: sort_fns(cat, keys)?,
+            left: init(cx, left)?,
+            right: init(cx, right)?,
+            out: None,
+        })),
+        Plan::CteScan { cte, qual, .. } => Node::CteScan {
+            cte: *cte,
+            pos: 0,
+            qual: quals(qual, &layout_of(&plan.layout()))?,
+        },
+        Plan::WorkTableScan { wt, qual, .. } => Node::WorkTableScan {
+            rows: cx.worktables.borrow()[*wt].clone(),
+            pos: 0,
+            qual: quals(qual, &layout_of(&plan.layout()))?,
+        },
+        Plan::RecursiveUnion {
+            wt,
+            nonrec,
+            rec,
+            distinct,
+        } => Node::RecursiveUnion(Box::new(RecursiveUnion {
+            wt: *wt,
+            nonrec: Some(init(cx, nonrec)?),
+            rec_plan: (**rec).clone(),
+            rec: None,
+            intermediate: Vec::new(),
+            seen: distinct.as_ref().map(|t| RowSet::new(cat, t)).transpose()?,
+        })),
         Plan::ModifyTable { .. } => unreachable!("ModifyTable runs through modify::run"),
     })
+}
+
+/// Sort keys with their comparison functions.
+fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(SortKey, Builtin)>> {
+    keys.iter()
+        .map(|k| Ok((k.clone(), expr::function(cat, k.cmp_proc)?.0)))
+        .collect()
 }
 
 fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input<'a>> {
@@ -398,14 +652,14 @@ pub(crate) fn compare(
     Ok(Ordering::Equal)
 }
 
-fn project(tlist: &[ExprState], row: &[Option<Datum>], io: &IoCx) -> Result<Row> {
-    tlist.iter().map(|e| e.eval(row, io, None)).collect()
+fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Row> {
+    tlist.iter().map(|e| e.eval(row, cx, None)).collect()
 }
 
 impl<'a> Node<'a> {
     /// `ExecProcNode`: the next row, or `None` at the end.
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let io = &cx.io;
+        let io = cx;
         match self {
             Node::Result {
                 tlist,
@@ -529,7 +783,7 @@ impl<'a> Node<'a> {
                         let it: funcs::Rows = match c {
                             FromCall::Set(s) => s.start(&input, io)?,
                             FromCall::Value(e) => {
-                                Box::new(std::iter::once(Ok(vec![e.eval(&input, io, None)?])))
+                                Box::new(std::iter::once(Ok(vec![e.eval(&input, cx, None)?])))
                             }
                         };
                         rows.push(it.fuse());
@@ -558,6 +812,47 @@ impl<'a> Node<'a> {
                 }
             },
             Node::Agg(a) => a.next(cx),
+            Node::Unique { child, keys, prev } => loop {
+                let Some(r) = child.next(cx)? else {
+                    return Ok(None);
+                };
+                if let Some(p) = prev
+                    && compare(keys, p, &r)? == Ordering::Equal
+                {
+                    continue;
+                }
+                *prev = Some(r.clone());
+                return Ok(Some(r));
+            },
+            Node::Append { children, cur } => loop {
+                let Some(c) = children.get_mut(*cur) else {
+                    return Ok(None);
+                };
+                match c.next(cx)? {
+                    Some(r) => return Ok(Some(r)),
+                    None => *cur += 1,
+                }
+            },
+            Node::SetOp(s) => s.next(cx),
+            Node::CteScan { cte, pos, qual: q } => loop {
+                let Some(r) = cx.cte_row(*cte, *pos)? else {
+                    return Ok(None);
+                };
+                *pos += 1;
+                if qual(q, &r, cx)? {
+                    return Ok(Some(r));
+                }
+            },
+            Node::WorkTableScan { rows, pos, qual: q } => loop {
+                let Some(r) = rows.get(*pos) else {
+                    return Ok(None);
+                };
+                *pos += 1;
+                if qual(q, r, cx)? {
+                    return Ok(Some(r.clone()));
+                }
+            },
+            Node::RecursiveUnion(u) => u.next(cx),
             Node::Sort { child, keys, rows } => {
                 if rows.is_none() {
                     let mut all = Vec::new();
@@ -577,7 +872,7 @@ impl<'a> Node<'a> {
                 if left.is_none() {
                     let eval = |e: &Option<ExprState>| -> Result<Option<i64>> {
                         Ok(match e {
-                            Some(e) => e.eval(&[], io, None)?.map(|d| d.as_i64()),
+                            Some(e) => e.eval(&[], cx, None)?.map(|d| d.as_i64()),
                             None => None,
                         })
                     };
@@ -617,9 +912,93 @@ impl<'a> Node<'a> {
     }
 }
 
+impl<'a> SetOp<'a> {
+    fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.out.is_none() {
+            let mut sides = [Vec::new(), Vec::new()];
+            for (side, node) in sides.iter_mut().zip([&mut self.left, &mut self.right]) {
+                while let Some(r) = node.next(cx)? {
+                    cx.check_cancel()?;
+                    side.push(r);
+                }
+            }
+            let [l, r] = sides;
+            let l = agg::sort_rows(l, &self.keys)?;
+            let r = agg::sort_rows(r, &self.keys)?;
+            let mut out = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            while i < l.len() {
+                // The next group of the left side; skip smaller right rows.
+                while j < r.len() && compare(&self.keys, &r[j], &l[i])? == Ordering::Less {
+                    j += 1;
+                }
+                let mut nl = 1;
+                while i + nl < l.len() && compare(&self.keys, &l[i], &l[i + nl])? == Ordering::Equal {
+                    nl += 1;
+                }
+                let mut nr = 0;
+                while j + nr < r.len() && compare(&self.keys, &l[i], &r[j + nr])? == Ordering::Equal {
+                    nr += 1;
+                }
+                let n = match (self.op, self.all) {
+                    (SetOpKind::Intersect, false) => usize::from(nr > 0),
+                    (SetOpKind::Intersect, true) => nl.min(nr),
+                    (_, false) => usize::from(nr == 0),
+                    (_, true) => nl.saturating_sub(nr),
+                };
+                out.extend(std::iter::repeat_n(l[i].clone(), n));
+                i += nl;
+                j += nr;
+            }
+            self.out = Some(out.into_iter());
+        }
+        Ok(self.out.as_mut().unwrap().next())
+    }
+}
+
+impl<'a> RecursiveUnion<'a> {
+    fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        loop {
+            let r = if let Some(n) = &mut self.nonrec {
+                match n.next(cx)? {
+                    Some(r) => r,
+                    None => {
+                        self.nonrec = None;
+                        continue;
+                    }
+                }
+            } else {
+                if self.rec.is_none() {
+                    if self.intermediate.is_empty() {
+                        return Ok(None);
+                    }
+                    cx.worktables.borrow_mut()[self.wt] =
+                        Rc::new(std::mem::take(&mut self.intermediate));
+                    self.rec = Some(init(cx, &self.rec_plan)?);
+                }
+                cx.check_cancel()?;
+                match self.rec.as_mut().unwrap().next(cx)? {
+                    Some(r) => r,
+                    None => {
+                        self.rec = None;
+                        continue;
+                    }
+                }
+            };
+            if let Some(seen) = &mut self.seen
+                && !seen.insert(&r)?
+            {
+                continue;
+            }
+            self.intermediate.push(r.clone());
+            return Ok(Some(r));
+        }
+    }
+}
+
 impl<'a> NestLoop<'a> {
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let io = &cx.io;
+        let io = cx;
         let right_side = matches!(self.jointype, JoinType::Right | JoinType::Full);
         let left_side = matches!(self.jointype, JoinType::Left | JoinType::Full);
         loop {
@@ -640,6 +1019,19 @@ impl<'a> NestLoop<'a> {
             if self.cur.is_none() {
                 match self.outer.next(cx)? {
                     Some(r) => {
+                        if let Some(p) = &self.inner_plan {
+                            // nestloop params: run the LATERAL side for this row.
+                            for (id, e) in &self.params {
+                                let v = e.eval(&r, cx, None)?;
+                                cx.params.borrow_mut()[*id] = v;
+                            }
+                            let mut n = init(cx, p)?;
+                            self.inner.clear();
+                            while let Some(ir) = n.next(cx)? {
+                                self.inner.push(ir);
+                            }
+                            self.inner_matched = vec![false; self.inner.len()];
+                        }
                         self.cur = Some(r);
                         self.cur_matched = false;
                         self.pos = 0;

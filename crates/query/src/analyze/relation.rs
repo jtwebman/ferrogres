@@ -65,6 +65,18 @@ impl ParseState<'_> {
                     sqlstate::UNDEFINED_TABLE,
                     "relation \"%s.%s\" does not exist", s, &rv.relname
                 ),
+                None if self.is_future_cte(&rv.relname) => error!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "relation \"%s\" does not exist", &rv.relname
+                )
+                .detail(
+                    "There is a WITH item named \"%s\", but it cannot be referenced from this part of the query.",
+                    errors::args![&rv.relname],
+                )
+                .hint(
+                    "Use WITH RECURSIVE, or re-order the WITH items to remove forward references.",
+                    vec![],
+                ),
                 None => error!(
                     sqlstate::UNDEFINED_TABLE,
                     "relation \"%s\" does not exist", &rv.relname
@@ -134,6 +146,8 @@ impl ParseState<'_> {
             columns,
             rel_visible: true,
             cols_visible: true,
+            lateral_only: false,
+            lateral_ok: true,
         })
     }
 
@@ -210,81 +224,146 @@ impl ParseState<'_> {
         Ok(Some(e))
     }
 
-    /// `colNameToVar`: an unqualified column through the namespace.
-    pub fn col_name_to_var(&self, colname: &str, location: i32) -> Result<Option<Expr>> {
-        let mut result = None;
-        for ns in self.namespace.iter().filter(|n| n.cols_visible) {
-            if let Some(e) = self.scan_nsitem_for_column(ns, colname, location)? {
-                if result.is_some() {
-                    return Err(self.pos(
-                        error!(
-                            sqlstate::AMBIGUOUS_COLUMN,
-                            "column reference \"%s\" is ambiguous", colname
-                        ),
-                        location,
-                    ));
+    /// `colNameToVar`: an unqualified column through the namespace, then
+    /// (unless `local_only`) the outer query levels'.
+    pub fn col_name_to_var(
+        &self,
+        colname: &str,
+        local_only: bool,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        let mut ps = Some(self);
+        let mut up = 0;
+        while let Some(p) = ps {
+            let mut result = None;
+            for ns in p.namespace.iter().filter(|n| n.cols_visible) {
+                if ns.lateral_only && !p.lateral_active {
+                    continue;
                 }
-                result = Some(e);
+                if let Some(e) = p.scan_nsitem_for_column(ns, colname, location)? {
+                    if result.is_some() {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::AMBIGUOUS_COLUMN,
+                                "column reference \"%s\" is ambiguous", colname
+                            ),
+                            location,
+                        ));
+                    }
+                    p.check_lateral_ref_ok(ns, location)?;
+                    result = Some(e);
+                }
             }
+            if let Some(mut e) = result {
+                increment_levels_up(&mut e, up);
+                return Ok(Some(e));
+            }
+            if local_only {
+                break;
+            }
+            ps = p.parent;
+            up += 1;
         }
-        Ok(result)
+        Ok(None)
     }
 
-    /// `refnameNamespaceItem`: the visible FROM item `[schema.]name`.
+    /// `check_lateral_ref_ok`.
+    fn check_lateral_ref_ok(&self, ns: &NsItem, location: i32) -> Result<()> {
+        if ns.lateral_only && !ns.lateral_ok {
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "invalid reference to FROM-clause entry for table \"%s\"",
+                    &ns.names.aliasname
+                )
+                .detail(
+                    "The combining JOIN type must be INNER or LEFT for a LATERAL reference.",
+                    vec![],
+                ),
+                location,
+            ));
+        }
+        Ok(())
+    }
+
+    /// `refnameNamespaceItem`: the visible FROM item `[schema.]name`, here
+    /// or at an outer level: (levels up, namespace index there).
     pub fn refname_nsitem(
         &self,
         schema: Option<&str>,
         name: &str,
         location: i32,
-    ) -> Result<Option<usize>> {
-        let mut result = None;
-        match schema {
+    ) -> Result<Option<(u32, usize)>> {
+        let relid = match schema {
             Some(s) => {
                 let relid = self
                     .cx
                     .cat
                     .range_var_get_relid(self.cx.sp, None, Some(s), name, true)
                     .map_err(|e| self.pos(e, location))?;
-                let Some(relid) = relid else {
-                    return Ok(None);
+                match relid {
+                    Some(r) => Some(r),
+                    None => return Ok(None),
+                }
+            }
+            None => None,
+        };
+        let mut ps = Some(self);
+        let mut up = 0;
+        while let Some(p) = ps {
+            let mut result = None;
+            for (i, ns) in p.namespace.iter().enumerate() {
+                if !ns.rel_visible || (ns.lateral_only && !p.lateral_active) {
+                    continue;
+                }
+                let rte = &p.rtable[ns.rtindex - 1];
+                let hit = match relid {
+                    Some(relid) => {
+                        rte.alias.is_none()
+                            && matches!(rte.kind, RteKind::Relation { relid: r, .. } if r == relid)
+                    }
+                    None => ns.names.aliasname == name,
                 };
-                for (i, ns) in self.namespace.iter().enumerate() {
-                    let rte = &self.rtable[ns.rtindex - 1];
-                    if ns.rel_visible
-                        && rte.alias.is_none()
-                        && matches!(rte.kind, RteKind::Relation { relid: r, .. } if r == relid)
-                    {
-                        if result.is_some() {
-                            return Err(self.pos(
-                                error!(
-                                    sqlstate::AMBIGUOUS_ALIAS,
-                                    "table reference %u is ambiguous", relid
-                                ),
-                                location,
-                            ));
-                        }
-                        result = Some(i);
-                    }
+                if !hit {
+                    continue;
                 }
-            }
-            None => {
-                for (i, ns) in self.namespace.iter().enumerate() {
-                    if ns.rel_visible && ns.names.aliasname == name {
-                        if result.is_some() {
-                            return Err(self.pos(
-                                error!(
-                                    sqlstate::AMBIGUOUS_ALIAS,
-                                    "table reference \"%s\" is ambiguous", name
-                                ),
-                                location,
-                            ));
-                        }
-                        result = Some(i);
-                    }
+                if result.is_some() {
+                    let e = match relid {
+                        Some(r) => error!(
+                            sqlstate::AMBIGUOUS_ALIAS,
+                            "table reference %u is ambiguous", r
+                        ),
+                        None => error!(
+                            sqlstate::AMBIGUOUS_ALIAS,
+                            "table reference \"%s\" is ambiguous", name
+                        ),
+                    };
+                    return Err(self.pos(e, location));
                 }
+                p.check_lateral_ref_ok(ns, location)?;
+                result = Some(i);
             }
+            if let Some(i) = result {
+                return Ok(Some((up, i)));
+            }
+            ps = p.parent;
+            up += 1;
         }
-        Ok(result)
+        Ok(None)
+    }
+
+    /// The range tables of this level and the outer ones, innermost first:
+    /// (levels up, range table index - 1, entry).
+    fn all_rtes(&self) -> Vec<(u32, usize, &RangeTblEntry)> {
+        let mut out = Vec::new();
+        let mut ps = Some(self);
+        let mut up = 0;
+        while let Some(p) = ps {
+            out.extend(p.rtable.iter().enumerate().map(|(i, r)| (up, i, r)));
+            ps = p.parent;
+            up += 1;
+        }
+        out
     }
 
     /// `errorMissingRTE`.
@@ -301,20 +380,21 @@ impl ParseState<'_> {
             .range_var_get_relid(self.cx.sp, None, schema, relname, true)
             .ok()
             .flatten();
-        let found = self.rtable.iter().position(|rte| {
+        let found = self.all_rtes().into_iter().find(|(_, _, rte)| {
             matches!(rte.kind, RteKind::Relation { relid: r, .. } if Some(r) == relid)
+                || matches!(&rte.kind, RteKind::Cte { ctename, .. }
+                    if schema.is_none() && ctename == relname)
                 || rte.eref.aliasname == relname
         });
         let e = match found {
-            Some(i) => {
-                let rte = &self.rtable[i];
+            Some((up, i, rte)) => {
                 let bad_alias = rte.alias.is_some()
                     && rte.eref.aliasname != relname
                     && self
                         .refname_nsitem(None, &rte.eref.aliasname, location)
                         .ok()
                         .flatten()
-                        .is_some_and(|n| self.namespace[n].rtindex == i + 1);
+                        .is_some_and(|(u, n)| u == up && self.up(u).namespace[n].rtindex == i + 1);
                 let e = error!(
                     sqlstate::UNDEFINED_TABLE,
                     "invalid reference to FROM-clause entry for table \"%s\"", relname
@@ -354,7 +434,8 @@ impl ParseState<'_> {
             exact2: None,
         };
         // searchRangeTableForCol
-        for (i, rte) in self.rtable.iter().enumerate() {
+        let rtes = self.all_rtes();
+        for (i, &(_, _, rte)) in rtes.iter().enumerate() {
             if matches!(rte.kind, RteKind::Join { .. }) {
                 continue;
             }
@@ -413,7 +494,7 @@ impl ParseState<'_> {
             ),
         };
         let name = |(i, j): (usize, usize)| {
-            let rte = &self.rtable[i];
+            let rte = rtes[i].2;
             (rte.eref.aliasname.clone(), rte.eref.colnames[j].clone())
         };
         let e = if let Some(x1) = st.exact1 {
@@ -430,13 +511,15 @@ impl ParseState<'_> {
             } else {
                 let e = msg().detail(
                     "There is a column named \"%s\" in table \"%s\", but it cannot be referenced from this part of the query.",
-                    errors::args![colname, &self.rtable[x1].eref.aliasname],
+                    errors::args![colname, &rtes[x1].2.eref.aliasname],
                 );
                 // rte_visible_if_qualified
+                let (up, ri, _) = rtes[x1];
                 let visible = self
+                    .up(up)
                     .namespace
                     .iter()
-                    .any(|n| n.rtindex == x1 + 1 && n.rel_visible);
+                    .any(|n| n.rtindex == ri + 1 && n.rel_visible);
                 if relname.is_none() && visible {
                     e.hint(
                         "To reference that column, you must use a table-qualified name.",
@@ -491,19 +574,23 @@ impl ParseState<'_> {
             .collect();
         let whole_row = || Err(self.pos(not_supported("whole-row references"), loc));
         let qualified = |schema: Option<&str>, rel: &str, col: Option<&str>| -> Result<Expr> {
-            let Some(n) = self.refname_nsitem(schema, rel, loc)? else {
+            let Some((up, n)) = self.refname_nsitem(schema, rel, loc)? else {
                 return Err(self.error_missing_rte(schema, rel, loc));
             };
             let Some(col) = col else {
                 return whole_row();
             };
-            match self.scan_nsitem_for_column(&self.namespace[n], col, loc)? {
-                Some(e) => Ok(e),
+            let p = self.up(up);
+            match p.scan_nsitem_for_column(&p.namespace[n], col, loc)? {
+                Some(mut e) => {
+                    increment_levels_up(&mut e, up);
+                    Ok(e)
+                }
                 None => Err(self.error_missing_column(Some(rel), col, loc)),
             }
         };
         match strs.as_slice() {
-            [Some(col)] => match self.col_name_to_var(col, loc)? {
+            [Some(col)] => match self.col_name_to_var(col, false, loc)? {
                 Some(e) => Ok(e),
                 None => {
                     if self.refname_nsitem(None, col, loc)?.is_some() {
@@ -541,6 +628,14 @@ impl ParseState<'_> {
                 loc,
             )),
         }
+    }
+}
+
+/// `IncrementVarSublevelsUp` for an expression found `up` levels out:
+/// its Vars refer to that level.
+pub(crate) fn increment_levels_up(e: &mut Expr, up: u32) {
+    if up > 0 {
+        crate::nodes::adjust_levels(e, up as i32, 0);
     }
 }
 

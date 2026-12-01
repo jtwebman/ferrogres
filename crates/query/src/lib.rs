@@ -191,7 +191,7 @@ pub struct QueryResult {
 #[derive(Clone, Debug)]
 pub struct Prepared {
     pub query: Query,
-    pub plan: nodes::Plan,
+    pub plan: plan::Planned,
     columns: Option<Vec<Column>>,
 }
 
@@ -250,30 +250,31 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
 
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
-    let cx = exec::ExecCx {
-        cluster: ctx.xact.cluster(),
-        xact: ctx.xact,
-        snapshot: ctx.snapshot,
-        xact_snapshot: ctx.xact_snapshot,
-        read_only: ctx.read_only,
-        io: IoCx {
-            cat: ctx.catalog,
-            sp: ctx.search_path,
-            cfg: ctx.output,
-            env: Some(Env {
-                guc: ctx.guc,
-                session: ctx.session,
-                role: ctx.role,
-            }),
-        },
-        cancel: ctx.cancel,
-        notices: Default::default(),
+    let io = IoCx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        env: Some(Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+        }),
     };
+    let mut cx = exec::ExecCx::new(
+        ctx.xact.cluster(),
+        ctx.xact,
+        ctx.snapshot,
+        io,
+        ctx.cancel,
+        &p.plan,
+    );
+    cx.xact_snapshot = ctx.xact_snapshot;
+    cx.read_only = ctx.read_only;
     let cols = p.columns.as_deref().unwrap_or_default();
-    let (count, datums) = if let nodes::Plan::ModifyTable { .. } = p.plan {
-        exec::modify::run(&cx, &p.plan)?
+    let (count, datums) = if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
+        exec::modify::run(&cx, &p.plan.plan)?
     } else {
-        let mut node = exec::init(&cx, &p.plan)?;
+        let mut node = exec::init(&cx, &p.plan.plan)?;
         let mut rows = Vec::new();
         while let Some(r) = node.next(&cx)? {
             cx.check_cancel()?;

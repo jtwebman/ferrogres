@@ -131,9 +131,7 @@ impl ParseState<'_> {
                 }))
             }
             Node::CollateClause(c) => Err(self.pos(not_supported("COLLATE"), c.location)),
-            Node::SubLink(s) => {
-                Err(self.pos(not_supported("subqueries in expressions"), s.location))
-            }
+            Node::SubLink(s) => self.transform_sub_link(s, None),
             Node::AArrayExpr(a) => self.transform_array_expr(a, 0, 0, -1),
             Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
             Node::MinMaxExpr(m) => {
@@ -358,6 +356,12 @@ impl ParseState<'_> {
                         "postfix operators are not supported"
                     ));
                 }
+                // `row op (subquery)` is a ROWCOMPARE sublink.
+                if let (Some(l @ Node::RowExpr(_)), Node::SubLink(sl)) = (&a.lexpr, rexpr())
+                    && sl.sub_link_type == ast::SubLinkType::Expr
+                {
+                    return self.transform_sub_link(sl, Some((l, &a.name, loc)));
+                }
                 self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)
             }
             AExprKind::OpAny | AExprKind::OpAll => {
@@ -498,7 +502,7 @@ impl ParseState<'_> {
         let mut all = Vec::new();
         for i in items {
             let e = self.transform_expr(i)?;
-            if e.vars().is_empty() {
+            if super::clause::locate_var_of_level(&e, 0).is_none() {
                 rnonvars.push(e.clone());
             } else {
                 rvars.push(e.clone());

@@ -89,7 +89,10 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::CaseTest(_)
         | Expr::CoerceToDomainValue(_)
         | Expr::SqlValueFunction(_)
-        | Expr::NextValue(_) => {}
+        | Expr::NextValue(_)
+        | Expr::Param(_)
+        | Expr::SubLink(_)
+        | Expr::SubPlan(_) => {}
     }
 }
 
@@ -108,7 +111,11 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
 /// `assign_collations_walker`: set `e`'s collations, return its state.
 fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     match e {
-        Expr::Var(_) | Expr::Const(_) | Expr::CaseTest(_) | Expr::CoerceToDomainValue(_) => {
+        Expr::Var(_)
+        | Expr::Const(_)
+        | Expr::CaseTest(_)
+        | Expr::CoerceToDomainValue(_)
+        | Expr::Param(_) => {
             return State::leaf(e.collation());
         }
         _ => {}
@@ -137,6 +144,19 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         loc.merge(walk(cat, &mut r.refexpr));
         if let Some(a) = &mut r.refassgnexpr {
             loc.merge(walk(cat, a));
+        }
+    } else if let Expr::SubLink(s) = e {
+        // The subquery is done; it counts as its first output column.
+        if let Some(t) = &mut s.testexpr {
+            loc.merge(walk(cat, t));
+        }
+        if let Some(te) = s.subselect.target_list.first()
+            && !te.resjunk
+        {
+            loc.merge(State {
+                collation: te.expr.collation(),
+                strength: Strength::Implicit,
+            });
         }
     } else if let Expr::Aggref(a) = e {
         // assign_aggregate_collations: junk (ORDER BY) entries on their own.

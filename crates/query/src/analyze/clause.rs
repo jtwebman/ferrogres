@@ -21,11 +21,14 @@ impl ParseState<'_> {
     /// `transformFromClause`.
     pub fn transform_from_clause(&mut self, from: &[TableRef]) -> Result<()> {
         for item in from {
-            let (node, _top, ns) = self.transform_from_item(item)?;
+            let (node, _top, mut ns) = self.transform_from_item(item)?;
             check_namespace_conflicts(self, &self.namespace, &ns)?;
+            // Visible only to LATERAL items until the FROM list is done.
+            set_lateral_state(&mut ns, true, true);
             self.joinlist.push(node);
             self.namespace.extend(ns);
         }
+        set_lateral_state(&mut self.namespace, false, true);
         Ok(())
     }
 
@@ -34,16 +37,20 @@ impl ParseState<'_> {
     fn transform_from_item(&mut self, item: &TableRef) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
         match item {
             TableRef::RangeVar(rv) => {
-                let ns = self.add_relation(rv)?;
+                let ns = match self.cte_reference(rv)? {
+                    Some(ns) => ns,
+                    None => self.add_relation(rv)?,
+                };
                 Ok((JoinNode::Rel(ns.rtindex), ns.clone(), vec![ns]))
             }
             TableRef::RangeSubselect(rs) => {
-                if rs.lateral {
-                    return Err(not_supported("LATERAL"));
-                }
-                // ponytail: analyzed without a parent level, so no outer
-                // references (and no "cannot be referenced" hints) yet.
-                let sub = super::transform_select_stmt(self.cx, &rs.subquery)?;
+                // transformRangeSubselect
+                let saved = std::mem::replace(&mut self.expr_kind, ExprKind::FromSubselect);
+                self.lateral_active = rs.lateral;
+                let sub = super::parse_sub_analyze(self, &rs.subquery, None, true);
+                self.lateral_active = false;
+                self.expr_kind = saved;
+                let sub = sub?;
                 let alias = rs.alias.as_ref().map(|a| Alias {
                     aliasname: a.aliasname.clone(),
                     colnames: a.colnames.clone(),
@@ -93,18 +100,34 @@ impl ParseState<'_> {
                     columns,
                     rel_visible: visible,
                     cols_visible: true,
+                    lateral_only: false,
+                    lateral_ok: true,
                 };
                 Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
             }
-            TableRef::RangeFunction(rf) => self.transform_range_function(rf),
+            TableRef::RangeFunction(rf) => {
+                // Functions in FROM may always read the items before them.
+                let saved = std::mem::replace(&mut self.lateral_active, true);
+                let r = self.transform_range_function(rf);
+                self.lateral_active = saved;
+                r
+            }
             TableRef::JoinExpr(j) => self.transform_join(j),
             _ => Err(not_supported("this FROM item")),
         }
     }
 
     fn transform_join(&mut self, j: &ast::JoinExpr) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
-        let (larg, l_ns, l_namespace) = self.transform_from_item(&j.larg)?;
-        let (rarg, r_ns, r_namespace) = self.transform_from_item(&j.rarg)?;
+        let (larg, l_ns, mut l_namespace) = self.transform_from_item(&j.larg)?;
+        // The left side is visible to LATERAL items on the right (an
+        // error to reference unless INNER or LEFT).
+        let lateral_ok = matches!(j.jointype, JoinType::Inner | JoinType::Left);
+        set_lateral_state(&mut l_namespace, true, lateral_ok);
+        let sv = self.namespace.len();
+        self.namespace.extend(l_namespace.iter().cloned());
+        let r = self.transform_from_item(&j.rarg);
+        self.namespace.truncate(sv);
+        let (rarg, r_ns, r_namespace) = r?;
         check_namespace_conflicts(self, &l_namespace, &r_namespace)?;
         let mut my_namespace: Vec<NsItem> = l_namespace.into_iter().chain(r_namespace).collect();
 
@@ -195,7 +218,9 @@ impl ParseState<'_> {
             })
         } else if let Some(q) = &j.quals {
             // transformJoinOnClause: only this join's items are visible.
-            let saved = std::mem::replace(&mut self.namespace, my_namespace.clone());
+            let mut on_ns = my_namespace.clone();
+            set_lateral_state(&mut on_ns, false, true);
+            let saved = std::mem::replace(&mut self.namespace, on_ns);
             let r = self
                 .with_kind(ExprKind::JoinOn, |ps| ps.transform_expr(q))
                 .and_then(|e| self.cx.coerce_to_boolean(e, "JOIN/ON"));
@@ -259,6 +284,8 @@ impl ParseState<'_> {
             columns: res_columns,
             rel_visible: j.alias.is_some(),
             cols_visible: true,
+            lateral_only: false,
+            lateral_ok: true,
         };
         if j.alias.is_some() {
             my_namespace.clear();
@@ -358,13 +385,13 @@ impl ParseState<'_> {
             let Some(c) = clause else { continue };
             let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;
             let e = self.cx.coerce_to_specific_type(e, INT8, name)?;
-            if let Some(v) = e.vars().first() {
+            if let Some(loc) = locate_var_of_level(&e, 0) {
                 return Err(self.pos(
                     error!(
                         sqlstate::INVALID_COLUMN_REFERENCE,
                         "argument of %s must not contain variables", name
                     ),
-                    v.location.0,
+                    loc,
                 ));
             }
             *dst = Some(e);
@@ -437,7 +464,7 @@ impl ParseState<'_> {
     /// aggregate.
     fn check_target_list_entry_sql92(&self, te: &TargetEntry, kind: &str) -> Result<()> {
         if kind == "GROUP BY"
-            && self.has_aggs
+            && self.has_aggs.get()
             && let Some(a) = te.expr.first_agg()
         {
             return Err(self.pos(
@@ -462,7 +489,7 @@ impl ParseState<'_> {
     ) -> Result<usize> {
         if let ast::Node::ColumnRef(c) = node
             && let [ast::ColumnField::String(name)] = c.fields.as_slice()
-            && !(kind == "GROUP BY" && self.col_name_to_var(name, c.location)?.is_some())
+            && !(kind == "GROUP BY" && self.col_name_to_var(name, true, c.location)?.is_some())
         {
             let mut found: Option<usize> = None;
             for (i, te) in tlist.iter().enumerate() {
@@ -660,7 +687,7 @@ impl ParseState<'_> {
     /// `get_sort_group_operators` via the type's default btree (or, for
     /// equality, hash) opclass:
     /// `(lt, eq, gt)`.
-    fn sort_group_operators(
+    pub(super) fn sort_group_operators(
         &self,
         t: Oid,
         need_lt: bool,
@@ -724,8 +751,122 @@ impl ParseState<'_> {
     }
 }
 
+/// `setNamespaceLateralState`.
+fn set_lateral_state(ns: &mut [NsItem], lateral_only: bool, lateral_ok: bool) {
+    for n in ns {
+        n.lateral_only = lateral_only;
+        n.lateral_ok = lateral_ok;
+    }
+}
+
+/// `locate_var_of_level`: where the first Var of query level `level`
+/// (relative to `e`) is, if any.
+pub(crate) fn locate_var_of_level(e: &Expr, level: u32) -> Option<i32> {
+    let mut found = None;
+    walk_expr(e, 0, &mut |n, depth| {
+        if found.is_some() {
+            return false;
+        }
+        if let Expr::Var(v) = n
+            && v.varlevelsup == level + depth
+        {
+            found = Some(v.location.0);
+        }
+        true
+    });
+    found
+}
+
+impl ParseState<'_> {
+    /// `transformDistinctClause` (SELECT DISTINCT): the ORDER BY items,
+    /// then every other output column.
+    pub fn transform_distinct_clause(
+        &self,
+        tlist: &mut [TargetEntry],
+        sort: &[SortGroupClause],
+    ) -> Result<Vec<SortGroupClause>> {
+        let mut out = Vec::new();
+        for sc in sort {
+            let te = &tlist[crate::plan::sort_group_col(tlist, sc)];
+            if te.resjunk {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::INVALID_COLUMN_REFERENCE,
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                    ),
+                    te.expr.location(),
+                ));
+            }
+            out.push(sc.clone());
+        }
+        for i in 0..tlist.len() {
+            if !tlist[i].resjunk {
+                let loc = tlist[i].expr.location();
+                self.add_target_to_group_list(i, &mut out, tlist, loc)?;
+            }
+        }
+        if out.is_empty() {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "SELECT DISTINCT must have at least one column"
+            ));
+        }
+        Ok(out)
+    }
+
+    /// `transformDistinctOnClause`: the DISTINCT ON items, taking the
+    /// semantics of a matching ORDER BY prefix.
+    pub fn transform_distinct_on_clause(
+        &mut self,
+        items: &[ast::Node],
+        tlist: &mut Vec<TargetEntry>,
+        sort: &[SortGroupClause],
+    ) -> Result<Vec<SortGroupClause>> {
+        let mut refs = Vec::new();
+        self.with_kind(ExprKind::DistinctOn, |ps| {
+            for d in items {
+                let i = ps.find_target_list_entry_sql92(d, tlist, "DISTINCT ON")?;
+                refs.push(assign_sort_group_ref(i, tlist));
+            }
+            Ok(())
+        })?;
+        let mismatch = |ps: &Self, loc: i32| {
+            ps.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
+                ),
+                loc,
+            )
+        };
+        let mut out: Vec<SortGroupClause> = Vec::new();
+        let mut skipped = false;
+        for sc in sort {
+            if let Some(k) = refs.iter().position(|&r| r == sc.tle_sort_group_ref) {
+                if skipped {
+                    return Err(mismatch(self, items[k].location()));
+                }
+                out.push(sc.clone());
+            } else {
+                skipped = true;
+            }
+        }
+        for (d, &r) in items.iter().zip(&refs) {
+            if out.iter().any(|s| s.tle_sort_group_ref == r) {
+                continue;
+            }
+            if skipped {
+                return Err(mismatch(self, d.location()));
+            }
+            let i = tlist.iter().position(|t| t.ressortgroupref == r).unwrap();
+            self.add_target_to_group_list(i, &mut out, tlist, d.location())?;
+        }
+        Ok(out)
+    }
+}
+
 /// `assignSortGroupRef`: entry `i`'s ressortgroupref, set if it has none.
-fn assign_sort_group_ref(i: usize, tlist: &mut [TargetEntry]) -> u32 {
+pub(super) fn assign_sort_group_ref(i: usize, tlist: &mut [TargetEntry]) -> u32 {
     if tlist[i].ressortgroupref == 0 {
         tlist[i].ressortgroupref = tlist.iter().map(|t| t.ressortgroupref).max().unwrap_or(0) + 1;
     }
@@ -923,6 +1064,8 @@ impl ParseState<'_> {
             columns,
             rel_visible: true,
             cols_visible: true,
+            lateral_only: false,
+            lateral_ok: true,
         };
         Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
     }

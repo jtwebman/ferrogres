@@ -19,6 +19,9 @@ mod agg;
 mod clause;
 mod coerce;
 pub(crate) mod collate;
+pub(crate) mod cte;
+mod setop;
+mod sublink;
 mod expr;
 pub(crate) use expr::parse_type_string;
 mod func;
@@ -160,6 +163,22 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
     buf
 }
 
+/// `format_type_with_typemod`: the type with its modifier, e.g.
+/// `character varying(3)`.
+// ponytail: only the char/varchar and numeric modifiers are spelled out.
+pub(crate) fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
+    match (t, typmod) {
+        (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
+        (_, m) if m < 0 => cx.format_type(t),
+        (typoid::BPCHAR | typoid::VARCHAR, m) => format!("{}({})", cx.format_type(t), m - 4),
+        (1700, m) => {
+            let m = m - 4;
+            format!("numeric({},{})", (m >> 16) & 0xffff, ((m & 0x7ff) ^ 1024) - 1024)
+        }
+        _ => cx.format_type(t),
+    }
+}
+
 /// One FROM item as name lookup sees it (`ParseNamespaceItem`).
 #[derive(Clone, Debug)]
 pub(crate) struct NsItem {
@@ -170,6 +189,10 @@ pub(crate) struct NsItem {
     pub columns: Vec<Option<Expr>>,
     pub rel_visible: bool,
     pub cols_visible: bool,
+    /// Visible only to LATERAL items (`p_lateral_only`), and if so whether
+    /// a reference is allowed (`p_lateral_ok`).
+    pub lateral_only: bool,
+    pub lateral_ok: bool,
 }
 
 /// Where an expression is (`ParseExprKind`): what aggregates (and column
@@ -190,6 +213,8 @@ pub(crate) enum ExprKind {
     /// A single-row VALUES (INSERT's), which is like a target list.
     ValuesSingle,
     FromFunction,
+    FromSubselect,
+    DistinctOn,
     UpdateSource,
     Returning,
     ColumnDefault,
@@ -211,6 +236,8 @@ impl ExprKind {
             ExprKind::Offset => "OFFSET",
             ExprKind::Values | ExprKind::ValuesSingle => "VALUES",
             ExprKind::FromFunction => "functions in FROM",
+            ExprKind::FromSubselect => "sub-SELECT in FROM",
+            ExprKind::DistinctOn => "DISTINCT ON",
             ExprKind::UpdateSource => "UPDATE",
             ExprKind::Returning => "RETURNING",
             ExprKind::ColumnDefault => "DEFAULT",
@@ -218,20 +245,34 @@ impl ExprKind {
     }
 }
 
-/// Per-query analysis state (`ParseState`).
+/// Per-query analysis state (`ParseState`). `parent` is the query this
+/// one is nested in (sublinks, FROM subqueries, WITH items, set operation
+/// leaves): its names are visible here as outer references.
 pub(crate) struct ParseState<'a> {
     pub cx: &'a Cx<'a>,
+    pub parent: Option<&'a ParseState<'a>>,
     pub rtable: Vec<RangeTblEntry>,
     pub joinlist: Vec<JoinNode>,
     pub namespace: Vec<NsItem>,
     /// What is being analyzed (`p_expr_kind`).
     pub expr_kind: ExprKind,
-    /// An aggregate call was seen (`p_hasAggs`).
-    pub has_aggs: bool,
+    /// An aggregate call of this level was seen (`p_hasAggs`; set from
+    /// nested queries for outer-level aggregates).
+    pub has_aggs: std::cell::Cell<bool>,
     /// Set-returning calls seen so far and where the last one is
     /// (`p_last_srf`: a change in the count means one was seen).
     pub srf_count: usize,
     pub last_srf: i32,
+    /// A LATERAL item is being analyzed: `lateral_only` items are visible.
+    pub lateral_active: bool,
+    /// WITH items in scope (`p_ctenamespace`) and those not yet in scope
+    /// (`p_future_ctes`, for error hints).
+    pub ctes: Vec<std::rc::Rc<cte::CteItem>>,
+    pub future_ctes: Vec<String>,
+    /// The WITH item whose query this is (`p_parent_cte`).
+    pub parent_cte: Option<std::rc::Rc<cte::CteItem>>,
+    /// Unknown-type outputs become text (`p_resolve_unknowns`).
+    pub resolve_unknowns: bool,
 }
 
 impl ParseState<'_> {
@@ -302,14 +343,37 @@ impl<'a> ParseState<'a> {
     pub fn new(cx: &'a Cx<'a>) -> ParseState<'a> {
         ParseState {
             cx,
+            parent: None,
             rtable: Vec::new(),
             joinlist: Vec::new(),
             namespace: Vec::new(),
             expr_kind: ExprKind::Other,
-            has_aggs: false,
+            has_aggs: Default::default(),
             srf_count: 0,
             last_srf: -1,
+            lateral_active: false,
+            ctes: Vec::new(),
+            future_ctes: Vec::new(),
+            parent_cte: None,
+            resolve_unknowns: true,
         }
+    }
+
+    /// `make_parsestate(parent)`.
+    pub fn child(parent: &'a ParseState<'a>) -> ParseState<'a> {
+        ParseState {
+            parent: Some(parent),
+            ..ParseState::new(parent.cx)
+        }
+    }
+
+    /// The query `levels` up.
+    pub fn up(&self, levels: u32) -> &ParseState<'a> {
+        let mut p = self;
+        for _ in 0..levels {
+            p = p.parent.expect("query level");
+        }
+        p
     }
 
     pub fn pos(&self, e: PgError, loc: i32) -> PgError {
@@ -332,7 +396,7 @@ impl<'a> ParseState<'a> {
 /// `transformStmt`: analyze one statement. Only SELECT, VALUES and INSERT.
 pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
     match stmt {
-        Stmt::Select(s) => transform_select_stmt(cx, s),
+        Stmt::Select(s) => transform_select(ParseState::new(cx), s),
         Stmt::Insert(i) => transform_insert_stmt(cx, i),
         Stmt::Update(u) => modify::transform_update_stmt(cx, u),
         Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
@@ -354,19 +418,45 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         limit_count: None,
         result_relation: 0,
         returning_list: Vec::new(),
+        distinct_clause: Vec::new(),
+        has_distinct_on: false,
+        set_operations: None,
+        cte_list: Vec::new(),
     }
 }
 
-/// `transformSelectStmt` / `transformValuesClause`, by statement shape.
-pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
+/// `parse_sub_analyze`: a SELECT nested in `parent`'s query.
+pub(crate) fn parse_sub_analyze(
+    parent: &ParseState,
+    s: &ast::SelectStmt,
+    parent_cte: Option<std::rc::Rc<cte::CteItem>>,
+    resolve_unknowns: bool,
+) -> Result<Query> {
+    let mut ps = ParseState::child(parent);
+    ps.parent_cte = parent_cte;
+    ps.resolve_unknowns = resolve_unknowns;
+    transform_select(ps, s)
+}
+
+/// `transformStmt` for a SelectStmt, by shape: set operation, VALUES or
+/// plain SELECT.
+pub(crate) fn transform_select(ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
     if s.op != ast::SetOperation::None {
-        return Err(not_supported("UNION/INTERSECT/EXCEPT"));
+        return setop::transform_set_operation_stmt(ps, s);
     }
     if !s.values_lists.is_empty() {
-        return transform_values_clause(cx, s);
+        return transform_values_clause(ps, s);
     }
-    let mut ps = ParseState::new(cx);
+    transform_select_stmt(ps, s)
+}
+
+/// `transformSelectStmt`.
+fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);
+    if let Some(w) = &s.with_clause {
+        ps.transform_with_clause(w)?;
+    }
     ps.transform_from_clause(&s.from_clause)?;
     q.target_list = ps.with_kind(ExprKind::SelectTarget, |ps| {
         ps.transform_target_list(&s.target_list)
@@ -379,15 +469,27 @@ pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Quer
     // doesn't have.
     q.group_clause =
         ps.transform_group_clause(&s.group_clause, &mut q.target_list, &q.sort_clause)?;
-    if s.distinct_clause.is_some() {
-        return Err(not_supported("DISTINCT"));
+    match &s.distinct_clause {
+        None => {}
+        Some(d) if d.is_empty() => {
+            q.distinct_clause =
+                ps.transform_distinct_clause(&mut q.target_list, &q.sort_clause)?;
+        }
+        Some(d) => {
+            q.distinct_clause =
+                ps.transform_distinct_on_clause(d, &mut q.target_list, &q.sort_clause)?;
+            q.has_distinct_on = true;
+        }
     }
     ps.transform_limits(s, &mut q)?;
-    ps.resolve_target_list_unknowns(&mut q.target_list)?;
     if !s.window_clause.is_empty() {
         return Err(not_supported("WINDOW"));
     }
-    q.has_aggs = ps.has_aggs;
+    if ps.resolve_unknowns {
+        ps.resolve_target_list_unknowns(&mut q.target_list)?;
+    }
+    q.has_aggs = ps.has_aggs.get();
+    q.cte_list = ps.take_cte_list();
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -401,9 +503,12 @@ pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Quer
 }
 
 /// `transformValuesClause`: a bare `VALUES (...), (...)`.
-fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
-    let mut ps = ParseState::new(cx);
+fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);
+    if let Some(w) = &s.with_clause {
+        ps.transform_with_clause(w)?;
+    }
     let mut lists: Vec<Vec<Expr>> = Vec::new();
     for sub in &s.values_lists {
         let l = ps.with_kind(ExprKind::Values, |ps| ps.transform_expression_list(sub))?;
@@ -475,6 +580,8 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
         columns: columns.clone(),
         rel_visible: false,
         cols_visible: true,
+        lateral_only: false,
+        lateral_ok: true,
     });
     for (i, c) in columns.into_iter().enumerate() {
         q.target_list.push(TargetEntry {
@@ -489,6 +596,7 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
     }
     q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;
     ps.transform_limits(s, &mut q)?;
+    q.cte_list = ps.take_cte_list();
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -600,7 +708,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         }
         Some(sel) => {
             // A general SELECT becomes a subquery RTE.
-            let sub = transform_select_stmt(cx, sel)?;
+            let sub = parse_sub_analyze(&ps, sel, None, true)?;
             let mut colnames = Vec::new();
             let mut vars = Vec::new();
             for (i, te) in sub.target_list.iter().filter(|t| !t.resjunk).enumerate() {
@@ -823,6 +931,7 @@ pub(crate) fn var(
         vartype,
         vartypmod,
         varcollid,
+        varlevelsup: 0,
         location: Loc(-1),
     })
 }

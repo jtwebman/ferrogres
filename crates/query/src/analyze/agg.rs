@@ -1,6 +1,5 @@
-//! Aggregates: src/backend/parser/parse_agg.c. Only the current query
-//! level (no sublinks yet, so no outer-level aggregates or variables), no
-//! grouping sets, ordered-set aggregates or window functions.
+//! Aggregates: src/backend/parser/parse_agg.c, outer-level ones included;
+//! no grouping sets, ordered-set aggregates or window functions.
 
 use super::{Cx, ExprKind, ParseState};
 use crate::nodes::*;
@@ -79,27 +78,43 @@ impl ParseState<'_> {
         agg.args = tlist;
         agg.aggorder = torder;
         agg.aggdistinct = tdistinct;
-        self.check_agglevels_and_constraints(&agg)?;
+        self.check_agglevels_and_constraints(&mut agg)?;
         Ok(Expr::Aggref(Box::new(agg)))
     }
 
-    /// `check_agglevels_and_constraints`: no nested aggregates, and only
-    /// where the expression kind allows them.
-    fn check_agglevels_and_constraints(&mut self, agg: &Aggref) -> Result<()> {
+    /// `check_agglevels_and_constraints`: the aggregate's query level
+    /// (`check_agg_arguments`: the lowest level its arguments reference),
+    /// no nested aggregates, and only where that level's expression kind
+    /// allows them.
+    fn check_agglevels_and_constraints(&mut self, agg: &mut Aggref) -> Result<()> {
         let loc = agg.location.0;
-        fn first_srf(e: &Expr) -> Option<&Expr> {
-            if matches!(e, Expr::Func(f) if f.funcretset) {
-                return Some(e);
-            }
-            e.children().into_iter().find_map(first_srf)
+        let mut min_var: Option<u32> = None;
+        let mut min_agg: Option<u32> = None;
+        let mut srf: Option<i32> = None;
+        let exprs: Vec<&Expr> = agg.args.iter().map(|t| &t.expr).chain(&agg.aggfilter).collect();
+        for e in &exprs {
+            walk_expr(e, 0, &mut |n, depth| {
+                match n {
+                    Expr::Var(v) if v.varlevelsup >= depth => {
+                        let l = v.varlevelsup - depth;
+                        min_var = Some(min_var.map_or(l, |m| m.min(l)));
+                    }
+                    Expr::Aggref(a) if a.agglevelsup >= depth => {
+                        let l = a.agglevelsup - depth;
+                        min_agg = Some(min_agg.map_or(l, |m| m.min(l)));
+                    }
+                    Expr::Func(f) if f.funcretset && depth == 0 && srf.is_none() => {
+                        srf = Some(n.location())
+                    }
+                    Expr::Op(o) if o.opretset && depth == 0 && srf.is_none() => {
+                        srf = Some(n.location())
+                    }
+                    _ => {}
+                }
+                true
+            });
         }
-        if let Some(srf) = agg
-            .args
-            .iter()
-            .map(|t| &t.expr)
-            .chain(&agg.aggfilter)
-            .find_map(first_srf)
-        {
+        if let Some(l) = srf {
             return Err(self.pos(
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -109,32 +124,56 @@ impl ParseState<'_> {
                     "You might be able to move the set-returning function into a LATERAL FROM item.",
                     vec![],
                 ),
-                srf.location(),
+                l,
             ));
         }
-        if let Some(inner) = agg
-            .args
-            .iter()
-            .map(|t| &t.expr)
-            .chain(&agg.aggfilter)
-            .find_map(Expr::first_agg)
-        {
+        let level = match (min_var, min_agg) {
+            (None, None) => 0,
+            (Some(v), None) => v,
+            (None, Some(a)) => a,
+            (Some(v), Some(a)) => v.min(a),
+        };
+        if min_agg == Some(level) {
+            // locate_agg_of_level
+            let mut at = -1;
+            for e in &exprs {
+                walk_expr(e, 0, &mut |n, depth| {
+                    if at < 0
+                        && let Expr::Aggref(a) = n
+                        && a.agglevelsup == level + depth
+                    {
+                        at = a.location.0;
+                    }
+                    at < 0
+                });
+            }
             return Err(self.pos(
                 error!(
                     sqlstate::GROUPING_ERROR,
                     "aggregate function calls cannot be nested"
                 ),
-                inner.location.0,
+                at,
             ));
         }
-        self.has_aggs = true;
-        let e = match self.expr_kind {
-            ExprKind::Other | ExprKind::SelectTarget | ExprKind::Having | ExprKind::OrderBy => {
+        agg.agglevelsup = level;
+        let ps = self.up(level);
+        ps.has_aggs.set(true);
+        let e = match ps.expr_kind {
+            ExprKind::Other
+            | ExprKind::SelectTarget
+            | ExprKind::Having
+            | ExprKind::OrderBy
+            | ExprKind::DistinctOn
+            | ExprKind::ValuesSingle => {
                 return Ok(());
             }
             ExprKind::JoinOn => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in JOIN conditions"
+            ),
+            ExprKind::FromSubselect => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in FROM clause of their own query level"
             ),
             ExprKind::ColumnDefault => error!(
                 sqlstate::GROUPING_ERROR,
@@ -172,10 +211,10 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &Query) -> Result<()> {
         func_grouped: Vec::new(),
     };
     for t in &q.target_list {
-        c.check(&t.expr)?;
+        c.check(&t.expr, 0)?;
     }
     if let Some(h) = &q.having_qual {
-        c.check(h)?;
+        c.check(h, 0)?;
     }
     Ok(())
 }
@@ -193,21 +232,52 @@ struct Check<'a> {
 impl Check<'_> {
     /// `substitute_grouped_columns_mutator`, checking only (the planner
     /// matches grouped expressions again).
-    fn check(&mut self, e: &Expr) -> Result<()> {
+    /// `e` is `depth` query levels below the grouped query.
+    fn check(&mut self, e: &Expr, depth: u32) -> Result<()> {
         match e {
-            Expr::Aggref(_) => return Ok(()),
-            _ if self.non_var && self.groups.contains(&e) => return Ok(()),
-            Expr::Const(_) => return Ok(()),
-            Expr::Var(v) => return self.check_var(v),
+            Expr::Aggref(a) if a.agglevelsup >= depth => return Ok(()),
+            _ if self.non_var && self.is_group(e, depth) => return Ok(()),
+            Expr::Const(_) | Expr::Param(_) => return Ok(()),
+            Expr::Var(v) if v.varlevelsup == depth => return self.check_var(v, depth),
+            Expr::Var(_) => return Ok(()),
+            Expr::SubLink(s) => self.check_query(&s.subselect, depth + 1)?,
             _ => {}
         }
         for c in e.children() {
-            self.check(c)?;
+            self.check(c, depth)?;
         }
         Ok(())
     }
 
-    fn check_var(&mut self, v: &Var) -> Result<()> {
+    /// The expressions of a query nested `depth` levels down.
+    fn check_query(&mut self, q: &Query, depth: u32) -> Result<()> {
+        for e in q.exprs() {
+            self.check(e, depth)?;
+        }
+        for rte in &q.rtable {
+            if let RteKind::Subquery(sq) = &rte.kind {
+                self.check_query(sq, depth + 1)?;
+            }
+        }
+        for c in &q.cte_list {
+            self.check_query(&c.query, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// `e` (at `depth`) is a GROUP BY expression.
+    fn is_group(&self, e: &Expr, depth: u32) -> bool {
+        if depth == 0 {
+            return self.groups.contains(&e);
+        }
+        self.groups.iter().any(|g| {
+            let mut g = (*g).clone();
+            adjust_levels(&mut g, depth as i32, 0);
+            &g == e
+        })
+    }
+
+    fn check_var(&mut self, v: &Var, depth: u32) -> Result<()> {
         let grouped =
             |g: &&Expr| matches!(g, Expr::Var(g) if g.varno == v.varno && g.varattno == v.varattno);
         if (!self.non_var && self.groups.iter().any(grouped))
@@ -231,15 +301,22 @@ impl Check<'_> {
             -5 => "cmax",
             _ => "tableoid",
         };
-        Err(self.cx.pos(
+        let e = if depth == 0 {
             error!(
                 sqlstate::GROUPING_ERROR,
                 "column \"%s.%s\" must appear in the GROUP BY clause or be used in an aggregate function",
                 &rte.eref.aliasname,
                 attname
-            ),
-            v.location.0,
-        ))
+            )
+        } else {
+            error!(
+                sqlstate::GROUPING_ERROR,
+                "subquery uses ungrouped column \"%s.%s\" from outer query",
+                &rte.eref.aliasname,
+                attname
+            )
+        };
+        Err(self.cx.pos(e, v.location.0))
     }
 
     /// `check_functional_grouping` (pg_constraint.c): the relation's

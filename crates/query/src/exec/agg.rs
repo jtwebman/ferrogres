@@ -71,14 +71,88 @@ enum State {
     Numeric(NumericAggState),
     Float([f64; 3]),
     Str(Option<Vec<u8>>),
-    /// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
-    /// before the first), and for array inputs their shape.
-    Arr {
-        items: Option<Vec<Option<Datum>>>,
-        n: i32,
-        dims: Vec<i32>,
-        lbs: Vec<i32>,
-    },
+    Arr(ArrayBuild),
+}
+
+/// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
+/// before the first), and for array inputs their shape.
+#[derive(Default)]
+pub(crate) struct ArrayBuild {
+    items: Option<Vec<Option<Datum>>>,
+    n: i32,
+    dims: Vec<i32>,
+    lbs: Vec<i32>,
+}
+
+impl ArrayBuild {
+    /// `accumArrayResult` (`arrays`: `accumArrayResultArr`).
+    pub(crate) fn add(&mut self, elem: &Elem, arrays: bool, v: Option<Datum>) -> Result<()> {
+        let items = self.items.get_or_insert_with(Vec::new);
+        if !arrays {
+            if items.len() >= types::array::MAX_ARRAY_SIZE {
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "array size exceeds the maximum allowed (%zu)",
+                    types::array::MAX_ARRAY_SIZE
+                ));
+            }
+            items.push(v);
+            self.n += 1;
+            return Ok(());
+        }
+        let Some(v) = &v else {
+            return Err(error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "cannot accumulate null arrays"
+            ));
+        };
+        let x = Array::decode(v.as_bytes(), elem)?;
+        if self.n == 0 {
+            if x.ndim() == 0 {
+                return Err(error!(
+                    sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                    "cannot accumulate empty arrays"
+                ));
+            }
+            if x.ndim() + 1 > types::array::MAXDIM {
+                return Err(error!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "number of array dimensions (%d) exceeds the maximum allowed (%d)",
+                    x.ndim() as i32 + 1,
+                    types::array::MAXDIM as i32
+                ));
+            }
+            self.dims = x.dims.clone();
+            self.lbs = x.lbounds.clone();
+        } else if self.dims != x.dims || self.lbs != x.lbounds {
+            return Err(error!(
+                sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                "cannot accumulate arrays of different dimensionality"
+            ));
+        }
+        items.extend(x.items);
+        self.n += 1;
+        Ok(())
+    }
+
+    /// `makeArrayResult`: `None` if nothing was added.
+    pub(crate) fn finish(self, elem: &Elem) -> Result<Option<Datum>> {
+        let Some(items) = self.items else {
+            return Ok(None);
+        };
+        let (mut d, mut l) = (vec![self.n], vec![1]);
+        d.extend(self.dims);
+        l.extend(self.lbs);
+        Ok(Some(
+            Array {
+                elemtype: elem.typ,
+                dims: d,
+                lbounds: l,
+                items,
+            }
+            .build(elem)?,
+        ))
+    }
 }
 
 /// One aggregate call (`AggStatePerTrans` + `AggStatePerAgg`).
@@ -270,12 +344,7 @@ impl AggRun {
             Trans::Numeric { x2 } => State::Numeric(NumericAggState::new(x2)),
             Trans::Float => State::Float([0.0; 3]),
             Trans::StringAgg => State::Str(None),
-            Trans::ArrayAgg { .. } => State::Arr {
-                items: None,
-                n: 0,
-                dims: Vec::new(),
-                lbs: Vec::new(),
-            },
+            Trans::ArrayAgg { .. } => State::Arr(ArrayBuild::default()),
         }
     }
 
@@ -378,65 +447,7 @@ impl AggRun {
                     }
                 }
             }
-            (
-                Trans::ArrayAgg { elem, arrays },
-                State::Arr {
-                    items,
-                    n,
-                    dims,
-                    lbs,
-                },
-            ) => {
-                let items = items.get_or_insert_with(Vec::new);
-                if !arrays {
-                    if items.len() >= types::array::MAX_ARRAY_SIZE {
-                        return Err(error!(
-                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                            "array size exceeds the maximum allowed (%zu)",
-                            types::array::MAX_ARRAY_SIZE
-                        ));
-                    }
-                    items.push(a[0].clone());
-                    *n += 1;
-                    return Ok(());
-                }
-                // accumArrayResultArr
-                let Some(v) = &a[0] else {
-                    return Err(error!(
-                        sqlstate::NULL_VALUE_NOT_ALLOWED,
-                        "cannot accumulate null arrays"
-                    ));
-                };
-                let x = Array::decode(v.as_bytes(), elem)?;
-                let mismatch = || {
-                    error!(
-                        sqlstate::ARRAY_SUBSCRIPT_ERROR,
-                        "cannot accumulate arrays of different dimensionality"
-                    )
-                };
-                if *n == 0 {
-                    if x.ndim() == 0 {
-                        return Err(error!(
-                            sqlstate::ARRAY_SUBSCRIPT_ERROR,
-                            "cannot accumulate empty arrays"
-                        ));
-                    }
-                    if x.ndim() + 1 > types::array::MAXDIM {
-                        return Err(error!(
-                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                            "number of array dimensions (%d) exceeds the maximum allowed (%d)",
-                            x.ndim() as i32 + 1,
-                            types::array::MAXDIM as i32
-                        ));
-                    }
-                    *dims = x.dims.clone();
-                    *lbs = x.lbounds.clone();
-                } else if *dims != x.dims || *lbs != x.lbounds {
-                    return Err(mismatch());
-                }
-                items.extend(x.items);
-                *n += 1;
-            }
+            (Trans::ArrayAgg { elem, arrays }, State::Arr(b)) => b.add(elem, *arrays, a[0].clone())?,
             _ => unreachable!("state of another transition"),
         }
         Ok(())
@@ -471,35 +482,11 @@ impl AggRun {
                 })
             }
             (Final::StringAgg, State::Str(s)) => bytes(s),
-            (
-                Final::ArrayAgg,
-                State::Arr {
-                    items,
-                    n,
-                    dims,
-                    lbs,
-                },
-            ) => {
+            (Final::ArrayAgg, State::Arr(b)) => {
                 let Trans::ArrayAgg { elem, .. } = &self.trans else {
                     unreachable!()
                 };
-                match items {
-                    None => None,
-                    Some(items) => {
-                        let (mut d, mut l) = (vec![n], vec![1]);
-                        d.extend(dims);
-                        l.extend(lbs);
-                        Some(
-                            Array {
-                                elemtype: elem.typ,
-                                dims: d,
-                                lbounds: l,
-                                items,
-                            }
-                            .build(elem)?,
-                        )
-                    }
-                }
+                b.finish(elem)?
             }
             _ => unreachable!("final function of another transition"),
         })
@@ -560,14 +547,14 @@ impl<'a> AggNode<'a> {
             cx.check_cancel()?;
             for (a, g) in self.aggs.iter().zip(&mut groups) {
                 if let Some(f) = &a.filter
-                    && !f.eval(&r, &cx.io, None)?.is_some_and(|v| v.as_bool())
+                    && !f.eval(&r, cx, None)?.is_some_and(|v| v.as_bool())
                 {
                     continue;
                 }
                 let vals: Row = a
                     .args
                     .iter()
-                    .map(|e| e.eval(&r, &cx.io, None))
+                    .map(|e| e.eval(&r, cx, None))
                     .collect::<Result<_>>()?;
                 if a.order.is_empty() {
                     a.advance(&mut g.state, &vals[..a.nargs])?;

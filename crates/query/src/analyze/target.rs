@@ -191,7 +191,13 @@ impl ParseState<'_> {
                     }
                 }
                 match self.refname_nsitem(schema, rel, c.location)? {
-                    Some(n) => Ok(with_loc(Self::expand_nsitem(&self.namespace[n]))),
+                    Some((up, n)) => {
+                        let mut v = Self::expand_nsitem(&self.up(up).namespace[n]);
+                        for (_, e) in &mut v {
+                            super::relation::increment_levels_up(e, up);
+                        }
+                        Ok(with_loc(v))
+                    }
                     None => Err(self.error_missing_rte(schema, rel, c.location)),
                 }
             }
@@ -210,11 +216,34 @@ impl ParseState<'_> {
     pub fn mark_target_list_origins(&self, tlist: &mut [TargetEntry]) {
         for te in tlist {
             if let Expr::Var(v) = &te.expr
-                && let Some((tbl, col)) = var_origin(&self.rtable, v)
+                && let Some((tbl, col)) = self.var_origin(v)
             {
                 te.resorigtbl = tbl;
                 te.resorigcol = col;
             }
+        }
+    }
+
+    /// `markTargetListOrigin` for one Var: the table column it shows.
+    fn var_origin(&self, v: &Var) -> Option<(storage::Oid, i16)> {
+        let ps = self.up(v.varlevelsup);
+        let from_tlist = |q: &Query| {
+            let te = q.target_list.iter().find(|t| t.resno == v.varattno)?;
+            (te.resorigtbl != 0).then_some((te.resorigtbl, te.resorigcol))
+        };
+        match &ps.rtable[v.varno - 1].kind {
+            RteKind::Relation { relid, .. } => Some((*relid, v.varattno)),
+            RteKind::Subquery(q) => from_tlist(q),
+            RteKind::Cte {
+                ctename,
+                levelsup,
+                self_reference: false,
+            } => {
+                let item = ps.up(*levelsup).ctes.iter().find(|c| &c.name == ctename)?;
+                let q = item.query.borrow();
+                from_tlist(q.as_ref()?)
+            }
+            _ => None,
         }
     }
 
@@ -235,16 +264,5 @@ impl ParseState<'_> {
             }
         }
         Ok(())
-    }
-}
-
-fn var_origin(rtable: &[RangeTblEntry], v: &Var) -> Option<(storage::Oid, i16)> {
-    match &rtable[v.varno - 1].kind {
-        RteKind::Relation { relid, .. } => Some((*relid, v.varattno)),
-        RteKind::Subquery(q) => {
-            let te = q.target_list.iter().find(|t| t.resno == v.varattno)?;
-            (te.resorigtbl != 0).then_some((te.resorigtbl, te.resorigcol))
-        }
-        _ => None,
     }
 }

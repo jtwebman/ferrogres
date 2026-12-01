@@ -2,6 +2,8 @@
 //! [`Expr`] against its input row layout) and execExprInterp.c (evaluate).
 
 use super::funcs::{FnCx, Native, ScalarFn, SetFn};
+use super::ExecCx;
+use super::agg::ArrayBuild;
 use super::typeio::{self, IoCx, elem_info};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
@@ -72,6 +74,30 @@ pub enum ExprState {
     },
     NullTest(Box<ExprState>, bool),
     BoolTest(Box<ExprState>, BoolTestType),
+    /// `PARAM_EXEC` parameter `n`.
+    Param(usize),
+    SubPlan(Box<SubPlanState>),
+}
+
+/// A compiled [`SubPlan`] (`SubPlanState`, nodeSubplan.c). The plan is
+/// started afresh per evaluation; without parameters the answer (or, for
+/// ANY/ALL/ROWCOMPARE, the rows) is kept after the first.
+pub struct SubPlanState {
+    kind: SubLinkType,
+    testexpr: Option<ExprState>,
+    param_ids: Vec<usize>,
+    plan: Plan,
+    par_params: Vec<usize>,
+    args: Vec<ExprState>,
+    ctes: std::ops::Range<usize>,
+    /// ARRAY: the result's element type and whether the rows are arrays.
+    array: Option<(Elem, bool)>,
+    cache: std::cell::OnceCell<Cached>,
+}
+
+enum Cached {
+    Value(Option<Datum>),
+    Rows(Vec<Row>),
 }
 
 /// A compiled `SubscriptingRef` (`ExecInitSubscriptingRef`).
@@ -106,11 +132,12 @@ pub struct SetCall {
 impl SetCall {
     /// Start the call on `row`: its rows (none if strict and an argument
     /// is NULL).
-    pub fn start(&self, row: &[Option<Datum>], io: &IoCx) -> Result<super::funcs::Rows> {
+    pub fn start(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<super::funcs::Rows> {
+        let io = &cx.io;
         let vals = self
             .args
             .iter()
-            .map(|a| a.eval(row, io, None))
+            .map(|a| a.eval(row, cx, None))
             .collect::<Result<Vec<_>>>()?;
         if self.strict && vals.iter().any(Option::is_none) {
             return Ok(Box::new(std::iter::empty()));
@@ -448,6 +475,30 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             ExprState::NullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }
         Expr::BooleanTest(b) => ExprState::BoolTest(Box::new(c(&b.arg)?), b.booltesttype),
+        Expr::Param(p) if p.paramkind == ParamKind::Exec => ExprState::Param(p.paramid),
+        Expr::Param(_) | Expr::SubLink(_) => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "unexpected SubLink or sublink parameter in a plan"
+            ));
+        }
+        Expr::SubPlan(sp) => ExprState::SubPlan(Box::new(SubPlanState {
+            kind: sp.sub_link_type,
+            testexpr: sp.testexpr.as_ref().map(c).transpose()?,
+            param_ids: sp.param_ids.clone(),
+            plan: (*sp.plan).clone(),
+            par_params: sp.par_params.clone(),
+            args: all(&sp.args)?,
+            ctes: sp.ctes.clone(),
+            array: match sp.sub_link_type {
+                SubLinkType::Array => Some((
+                    elem_info(cat, cat.element_type(sp.typ))?,
+                    sp.first_col_type == sp.typ,
+                )),
+                _ => None,
+            },
+            cache: Default::default(),
+        })),
     })
 }
 
@@ -456,10 +507,11 @@ impl ExprState {
     pub fn eval(
         &self,
         row: &[Option<Datum>],
-        io: &IoCx,
+        cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        let ev = |e: &ExprState| e.eval(row, io, case);
+        let io = &cx.io;
+        let ev = |e: &ExprState| e.eval(row, cx, case);
         Ok(match self {
             ExprState::Slot(i) => row[*i].clone(),
             ExprState::Const(v) => v.clone(),
@@ -565,13 +617,13 @@ impl ExprState {
                 Some(a) => {
                     let mut a = Array::decode(a.as_bytes(), from)?;
                     for it in &mut a.items {
-                        *it = elemexpr.eval(row, io, Some(&it.take()))?;
+                        *it = elemexpr.eval(row, cx, Some(&it.take()))?;
                     }
                     a.elemtype = to.typ;
                     Some(a.encode(to))
                 }
             },
-            ExprState::Subscript(st) => st.eval(row, io, case)?,
+            ExprState::Subscript(st) => st.eval(row, cx, case)?,
             ExprState::And(args) | ExprState::Or(args) => {
                 let is_and = matches!(self, ExprState::And(_));
                 let mut any_null = false;
@@ -600,7 +652,7 @@ impl ExprState {
                 let test = arg.as_ref().map(|a| ev(a)).transpose()?;
                 for (cond, result) in whens {
                     let c = match &test {
-                        Some(t) => cond.eval(row, io, Some(t))?,
+                        Some(t) => cond.eval(row, cx, Some(t))?,
                         None => ev(cond)?,
                     };
                     if c.is_some_and(|c| c.as_bool()) {
@@ -652,6 +704,8 @@ impl ExprState {
                     BoolTestType::IsNotUnknown => v.is_some(),
                 }))
             }
+            ExprState::Param(n) => cx.params.borrow()[*n].clone(),
+            ExprState::SubPlan(sp) => sp.eval(row, cx)?,
         })
     }
 }
@@ -735,10 +789,10 @@ impl SubscriptState {
     fn eval(
         &self,
         row: &[Option<Datum>],
-        io: &IoCx,
+        cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
-        let ev = |e: &ExprState| e.eval(row, io, case);
+        let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;
         let assign = self.assign.is_some();
         if container.is_none() && !assign {
@@ -801,11 +855,137 @@ impl SubscriptState {
 }
 
 /// `ExecQual`: all true (NULL counts as false).
-pub fn qual(q: &[ExprState], row: &[Option<Datum>], io: &IoCx) -> Result<bool> {
+pub fn qual(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<bool> {
     for e in q {
-        if !e.eval(row, io, None)?.is_some_and(|v| v.as_bool()) {
+        if !e.eval(row, cx, None)?.is_some_and(|v| v.as_bool()) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+impl SubPlanState {
+    /// `ExecSubPlan`.
+    fn eval(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Datum>> {
+        let correlated = !self.par_params.is_empty();
+        if !correlated && let Some(c) = self.cache.get() {
+            return self.cached(c, row, cx);
+        }
+        if correlated {
+            let vals = self
+                .args
+                .iter()
+                .map(|a| a.eval(row, cx, None))
+                .collect::<Result<Vec<_>>>()?;
+            let mut p = cx.params.borrow_mut();
+            for (&id, v) in self.par_params.iter().zip(vals) {
+                p[id] = v;
+            }
+        }
+        cx.reset_ctes(self.ctes.clone());
+        let mut node = super::init(cx, &self.plan)?;
+        if correlated {
+            return self.scan(&mut || node.next(cx), row, cx);
+        }
+        let c = match self.kind {
+            SubLinkType::Exists | SubLinkType::Expr | SubLinkType::Array => {
+                Cached::Value(self.scan(&mut || node.next(cx), row, cx)?)
+            }
+            _ => {
+                let mut rows = Vec::new();
+                while let Some(r) = node.next(cx)? {
+                    cx.check_cancel()?;
+                    rows.push(r);
+                }
+                Cached::Rows(rows)
+            }
+        };
+        let c = self.cache.get_or_init(|| c);
+        self.cached(c, row, cx)
+    }
+
+    fn cached(&self, c: &Cached, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Datum>> {
+        match c {
+            Cached::Value(v) => Ok(v.clone()),
+            Cached::Rows(rows) => {
+                let mut it = rows.iter();
+                self.scan(&mut || Ok(it.next().cloned()), row, cx)
+            }
+        }
+    }
+
+    /// Set the output-column parameters from a subquery row.
+    fn set_params(&self, r: &[Option<Datum>], cx: &ExecCx) {
+        let mut p = cx.params.borrow_mut();
+        for (i, &id) in self.param_ids.iter().enumerate() {
+            p[id] = r[i].clone();
+        }
+    }
+
+    /// `ExecScanSubPlan` over the subquery's rows.
+    fn scan(
+        &self,
+        next: &mut dyn FnMut() -> Result<Option<Row>>,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+    ) -> Result<Option<Datum>> {
+        let more_than_one = || {
+            error!(
+                sqlstate::CARDINALITY_VIOLATION,
+                "more than one row returned by a subquery used as an expression"
+            )
+        };
+        let mut found = false;
+        let mut value = None;
+        let mut is_null = false;
+        let mut arr = ArrayBuild::default();
+        while let Some(r) = next()? {
+            cx.check_cancel()?;
+            match self.kind {
+                SubLinkType::Exists => return Ok(Some(Datum::from_bool(true))),
+                SubLinkType::Expr => {
+                    if found {
+                        return Err(more_than_one());
+                    }
+                    found = true;
+                    value = r.into_iter().next().flatten();
+                }
+                SubLinkType::Array => {
+                    let (elem, arrays) = self.array.as_ref().unwrap();
+                    arr.add(elem, *arrays, r.into_iter().next().flatten())?;
+                }
+                SubLinkType::RowCompare => {
+                    if found {
+                        return Err(more_than_one());
+                    }
+                    found = true;
+                    self.set_params(&r, cx);
+                    value = self.testexpr.as_ref().unwrap().eval(row, cx, None)?;
+                }
+                SubLinkType::Any | SubLinkType::All => {
+                    self.set_params(&r, cx);
+                    let any = self.kind == SubLinkType::Any;
+                    match self.testexpr.as_ref().unwrap().eval(row, cx, None)? {
+                        None => is_null = true,
+                        Some(b) if b.as_bool() == any => return Ok(Some(b)),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(match self.kind {
+            SubLinkType::Exists => Some(Datum::from_bool(false)),
+            SubLinkType::Expr | SubLinkType::RowCompare => value,
+            SubLinkType::Array => {
+                let elem = &self.array.as_ref().unwrap().0;
+                match arr.finish(elem)? {
+                    Some(a) => Some(a),
+                    None => Some(Array::empty(elem.typ).encode(elem)),
+                }
+            }
+            SubLinkType::Any | SubLinkType::All if is_null => None,
+            SubLinkType::Any => Some(Datum::from_bool(false)),
+            SubLinkType::All => Some(Datum::from_bool(true)),
+        })
+    }
 }

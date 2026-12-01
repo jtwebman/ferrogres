@@ -59,6 +59,11 @@ pub enum Expr {
     SqlValueFunction(SqlValueFunction),
     NextValue(NextValueExpr),
     Aggref(Box<Aggref>),
+    Param(Param),
+    /// A subquery in an expression, as analysis leaves it.
+    SubLink(Box<SubLink>),
+    /// A [`SubLink`] after planning.
+    SubPlan(Box<SubPlan>),
 }
 
 /// A column of a range table entry. `varattno` < 0 is a system column.
@@ -70,6 +75,8 @@ pub struct Var {
     pub vartype: Oid,
     pub vartypmod: i32,
     pub varcollid: Oid,
+    /// Query levels up (0 = this query), for outer references.
+    pub varlevelsup: u32,
     pub location: Loc,
 }
 
@@ -312,7 +319,77 @@ pub struct Aggref {
     pub aggfilter: Option<Expr>,
     pub aggstar: bool,
     pub aggkind: u8,
+    /// The query level it aggregates over (0 = this one).
+    pub agglevelsup: u32,
     pub location: Loc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamKind {
+    /// A value set while the plan runs (`PARAM_EXEC`): an outer reference
+    /// or a subplan's output column; `paramid` indexes `ExecCx.params`.
+    Exec,
+    /// Output column `paramid` of the enclosing SubLink's subquery, in its
+    /// `testexpr` (`PARAM_SUBLINK`; the planner turns these into `Exec`).
+    Sublink,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub paramkind: ParamKind,
+    pub paramid: usize,
+    pub paramtype: Oid,
+    pub paramtypmod: i32,
+    pub paramcollid: Oid,
+    pub location: Loc,
+}
+
+/// `SubLinkType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubLinkType {
+    Exists,
+    All,
+    Any,
+    /// `(a, b) op (subquery)`.
+    RowCompare,
+    Expr,
+    Array,
+}
+
+/// `SubLink`: `testexpr` compares the left side with the subquery's
+/// columns (Sublink params) for ANY/ALL/ROWCOMPARE.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubLink {
+    pub sub_link_type: SubLinkType,
+    pub testexpr: Option<Expr>,
+    pub subselect: Box<Query>,
+    /// Result type, typmod and collation (`exprType` etc.; fixed at
+    /// analysis because ARRAY's can fail).
+    pub typ: Oid,
+    pub typmod: i32,
+    pub collid: Oid,
+    pub location: Loc,
+}
+
+/// `SubPlan`: run `plan` with `par_params` set from `args` (evaluated in
+/// the outer row), per [`SubLinkType`]. Each subquery row sets `param_ids`
+/// before `testexpr` is evaluated. With no `par_params` the result
+/// can be computed once (an initplan upstream).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubPlan {
+    pub sub_link_type: SubLinkType,
+    pub testexpr: Option<Expr>,
+    pub param_ids: Vec<usize>,
+    pub plan: Box<Plan>,
+    pub par_params: Vec<usize>,
+    pub args: Vec<Expr>,
+    /// CTEs defined inside `plan` (their state resets per run).
+    pub ctes: std::ops::Range<usize>,
+    /// The type of the subquery's first output column.
+    pub first_col_type: Oid,
+    pub typ: Oid,
+    pub typmod: i32,
+    pub collid: Oid,
 }
 
 impl Expr {
@@ -340,6 +417,9 @@ impl Expr {
             Expr::SqlValueFunction(f) => f.typ,
             Expr::NextValue(n) => n.type_id,
             Expr::Aggref(a) => a.aggtype,
+            Expr::Param(p) => p.paramtype,
+            Expr::SubLink(s) => s.typ,
+            Expr::SubPlan(s) => s.typ,
         }
     }
 
@@ -387,6 +467,9 @@ impl Expr {
             Expr::CoerceToDomain(c) => c.resulttypmod,
             Expr::CoerceToDomainValue(c) => c.type_mod,
             Expr::SqlValueFunction(f) => f.typmod,
+            Expr::Param(p) => p.paramtypmod,
+            Expr::SubLink(s) => s.typmod,
+            Expr::SubPlan(s) => s.typmod,
             _ => -1,
         }
     }
@@ -418,6 +501,9 @@ impl Expr {
             Expr::SqlValueFunction(f) if f.typ == types::typoid::NAME => C_COLLATION_OID,
             Expr::SqlValueFunction(_) => 0,
             Expr::Aggref(a) => a.aggcollid,
+            Expr::Param(p) => p.paramcollid,
+            Expr::SubLink(s) => s.collid,
+            Expr::SubPlan(s) => s.collid,
         }
     }
 
@@ -455,6 +541,13 @@ impl Expr {
             Expr::CoerceToDomainValue(c) => c.location.0,
             Expr::SqlValueFunction(f) => f.location.0,
             Expr::Aggref(a) => a.location.0,
+            Expr::Param(p) => p.location.0,
+            // exprLocation of a SubLink: the leftmost of it and its testexpr.
+            Expr::SubLink(s) => leftmost(
+                s.location.0,
+                s.testexpr.as_ref().map_or(-1, Expr::location),
+            ),
+            Expr::SubPlan(s) => s.testexpr.as_ref().map_or(-1, Expr::location),
         }
     }
 
@@ -466,7 +559,10 @@ impl Expr {
             | Expr::CaseTest(_)
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
+            | Expr::Param(_)
             | Expr::NextValue(_) => vec![],
+            Expr::SubLink(s) => s.testexpr.iter().collect(),
+            Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
             Expr::Func(f) => f.args.iter().collect(),
             Expr::Op(o) => o.args.iter().collect(),
             Expr::ScalarArrayOp(o) => o.args.iter().collect(),
@@ -509,7 +605,13 @@ impl Expr {
             | Expr::CaseTest(_)
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
+            | Expr::Param(_)
             | Expr::NextValue(_) => vec![],
+            Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
+            Expr::SubPlan(s) => {
+                let s = &mut **s;
+                s.testexpr.iter_mut().chain(&mut s.args).collect()
+            }
             Expr::Func(f) => f.args.iter_mut().collect(),
             Expr::Op(o) => o.args.iter_mut().collect(),
             Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
@@ -616,6 +718,73 @@ pub enum RteKind {
         functions: Vec<RangeTblFunction>,
         ordinality: bool,
     },
+    /// A reference to WITH query `ctename` of the query `levelsup` levels
+    /// up; `self_reference` inside its own recursive term.
+    Cte {
+        ctename: String,
+        levelsup: u32,
+        self_reference: bool,
+    },
+}
+
+/// `CTEMaterialize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CteMaterialize {
+    Default,
+    Always,
+    Never,
+}
+
+/// An analyzed WITH item (`CommonTableExpr`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonTableExpr {
+    pub ctename: String,
+    pub materialized: CteMaterialize,
+    pub recursive: bool,
+    /// References other than its own recursive self-reference.
+    pub refcount: usize,
+    pub query: Query,
+    pub colnames: Vec<String>,
+    pub coltypes: Vec<Oid>,
+    pub coltypmods: Vec<i32>,
+    pub colcollations: Vec<Oid>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// One side of a [`SetOperationStmt`]: a leaf subquery (range table
+/// index) or a nested operation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetOpChild {
+    Leaf(usize),
+    Op(Box<SetOperationStmt>),
+}
+
+/// `varno` of a set operation child's output columns in
+/// [`SetOperationStmt::larg_tlist`] / `rarg_tlist`.
+pub const SETOP_VARNO: usize = usize::MAX / 2;
+
+/// `SetOperationStmt`. `larg_tlist`/`rarg_tlist` convert each child's
+/// output columns (Vars `(SETOP_VARNO, n)` of the child's types) to
+/// `col_types` (generate_setop_tlist's coercions, done at analysis here).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetOperationStmt {
+    pub op: SetOpKind,
+    pub all: bool,
+    pub larg: SetOpChild,
+    pub rarg: SetOpChild,
+    pub col_types: Vec<Oid>,
+    pub col_typmods: Vec<i32>,
+    pub col_collations: Vec<Oid>,
+    /// Equality/ordering per column, unless UNION ALL.
+    pub group_clauses: Vec<SortGroupClause>,
+    pub larg_tlist: Vec<Expr>,
+    pub rarg_tlist: Vec<Expr>,
 }
 
 /// One function of a [`RteKind::Function`].
@@ -705,11 +874,158 @@ pub struct Query {
     /// RETURNING: expressions over the target relation's columns (Vars
     /// with `varno == result_relation`; system columns `ctid`, `tableoid`).
     pub returning_list: Vec<TargetEntry>,
+    /// SELECT DISTINCT [ON]: the target entries made distinct.
+    pub distinct_clause: Vec<SortGroupClause>,
+    pub has_distinct_on: bool,
+    /// UNION/INTERSECT/EXCEPT: the leaves are subquery range table entries
+    /// and the target list is Vars of the leftmost one.
+    pub set_operations: Option<Box<SetOperationStmt>>,
+    /// WITH items.
+    pub cte_list: Vec<CommonTableExpr>,
 }
 
 impl Query {
     pub fn rte(&self, rti: usize) -> &RangeTblEntry {
         &self.rtable[rti - 1]
+    }
+
+    /// This query's own expressions, not those of queries nested in its
+    /// range table or WITH list (`query_tree_walker`'s expression part).
+    pub fn exprs(&self) -> Vec<&Expr> {
+        fn join<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
+            if let JoinNode::Join(j) = n {
+                join(&j.larg, out);
+                join(&j.rarg, out);
+                out.extend(&j.quals);
+            }
+        }
+        let mut out: Vec<&Expr> = self
+            .target_list
+            .iter()
+            .chain(&self.returning_list)
+            .map(|t| &t.expr)
+            .collect();
+        for n in &self.jointree.fromlist {
+            join(n, &mut out);
+        }
+        out.extend(&self.jointree.quals);
+        out.extend(&self.having_qual);
+        out.extend(&self.limit_offset);
+        out.extend(&self.limit_count);
+        for rte in &self.rtable {
+            match &rte.kind {
+                RteKind::Function { functions, .. } => {
+                    out.extend(functions.iter().map(|f| &f.funcexpr))
+                }
+                RteKind::Values { lists, .. } => out.extend(lists.iter().flatten()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// [`exprs`](Self::exprs), mutable.
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        fn join<'a>(n: &'a mut JoinNode, out: &mut Vec<&'a mut Expr>) {
+            if let JoinNode::Join(j) = n {
+                let j = &mut **j;
+                join(&mut j.larg, out);
+                join(&mut j.rarg, out);
+                out.extend(&mut j.quals);
+            }
+        }
+        let mut out: Vec<&mut Expr> = self
+            .target_list
+            .iter_mut()
+            .chain(&mut self.returning_list)
+            .map(|t| &mut t.expr)
+            .collect();
+        for n in &mut self.jointree.fromlist {
+            join(n, &mut out);
+        }
+        out.extend(&mut self.jointree.quals);
+        out.extend(&mut self.having_qual);
+        out.extend(&mut self.limit_offset);
+        out.extend(&mut self.limit_count);
+        for rte in &mut self.rtable {
+            match &mut rte.kind {
+                RteKind::Function { functions, .. } => {
+                    out.extend(functions.iter_mut().map(|f| &mut f.funcexpr))
+                }
+                RteKind::Values { lists, .. } => out.extend(lists.iter_mut().flatten()),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Visit `e` and everything under it, sublink subqueries included, with
+/// the query depth relative to where `e` is; `f` returns whether to go
+/// below the node (`expression_tree_walker` + `query_tree_walker`).
+pub fn walk_expr(e: &Expr, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    if !f(e, depth) {
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        walk_query(&s.subselect, depth + 1, f);
+    }
+    for c in e.children() {
+        walk_expr(c, depth, f);
+    }
+}
+
+/// [`walk_expr`] over every expression of `q` (at `depth`) and of the
+/// queries nested in it (deeper).
+pub fn walk_query(q: &Query, depth: u32, f: &mut dyn FnMut(&Expr, u32) -> bool) {
+    for e in q.exprs() {
+        walk_expr(e, depth, f);
+    }
+    for rte in &q.rtable {
+        if let RteKind::Subquery(sq) = &rte.kind {
+            walk_query(sq, depth + 1, f);
+        }
+    }
+    for c in &q.cte_list {
+        walk_query(&c.query, depth + 1, f);
+    }
+}
+
+/// `IncrementVarSublevelsUp`: add `delta` to the level of every Var,
+/// aggregate and CTE reference pointing `min` or more levels out of `e`.
+pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
+    let bump = |l: &mut u32| {
+        if *l >= min {
+            *l = (*l as i32 + delta) as u32;
+        }
+    };
+    match e {
+        Expr::Var(v) => bump(&mut v.varlevelsup),
+        Expr::Aggref(a) => bump(&mut a.agglevelsup),
+        Expr::SubLink(s) => adjust_query_levels(&mut s.subselect, delta, min + 1),
+        _ => {}
+    }
+    for c in e.children_mut() {
+        adjust_levels(c, delta, min);
+    }
+}
+
+/// [`adjust_levels`] over a query (whose own level is `min` - 1 deep).
+pub fn adjust_query_levels(q: &mut Query, delta: i32, min: u32) {
+    for e in q.exprs_mut() {
+        adjust_levels(e, delta, min);
+    }
+    for rte in &mut q.rtable {
+        match &mut rte.kind {
+            RteKind::Subquery(sq) => adjust_query_levels(sq, delta, min + 1),
+            RteKind::Cte { levelsup, .. } if *levelsup >= min => {
+                *levelsup = (*levelsup as i32 + delta) as u32
+            }
+            _ => {}
+        }
+    }
+    for c in &mut q.cte_list {
+        adjust_query_levels(&mut c.query, delta, min + 1);
     }
 }
 
@@ -762,12 +1078,57 @@ pub enum Plan {
         child: Box<Plan>,
         qual: Vec<Expr>,
     },
+    /// With `params` (a LATERAL inner side), each outer row sets them
+    /// (expressions over the outer row) and the inner side runs again.
     NestLoop {
         jointype: JoinType,
         outer: Box<Plan>,
         inner: Box<Plan>,
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
+        params: Vec<(usize, Expr)>,
+    },
+    /// Rows of `child` (sorted on `keys`) that differ from the previous
+    /// one on `keys` (nodeUnique.c).
+    Unique {
+        keys: Vec<SortKey>,
+        child: Box<Plan>,
+    },
+    /// The children's rows, one child after another (nodeAppend.c).
+    Append {
+        children: Vec<Plan>,
+    },
+    /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
+    /// (nodeSetOp.c, sorted strategy).
+    SetOp {
+        op: SetOpKind,
+        all: bool,
+        keys: Vec<SortKey>,
+        left: Box<Plan>,
+        right: Box<Plan>,
+    },
+    /// The rows of WITH query `cte` (computed once, shared by all scans).
+    CteScan {
+        scanrelid: usize,
+        cte: usize,
+        ncols: usize,
+        qual: Vec<Expr>,
+    },
+    /// The working table of [`Plan::RecursiveUnion`] `wt`.
+    WorkTableScan {
+        scanrelid: usize,
+        wt: usize,
+        ncols: usize,
+        qual: Vec<Expr>,
+    },
+    /// `nonrec`, then `rec` over and over with the previous round's rows as
+    /// working table `wt`, until a round adds none. `distinct` (UNION):
+    /// the column types to drop duplicate rows by.
+    RecursiveUnion {
+        wt: usize,
+        nonrec: Box<Plan>,
+        rec: Box<Plan>,
+        distinct: Option<Vec<Oid>>,
     },
     Sort {
         keys: Vec<SortKey>,
@@ -843,6 +1204,12 @@ impl Plan {
                 .map(|a| (*scanrelid, a))
                 .collect(),
             Plan::SubqueryScan {
+                scanrelid, ncols, ..
+            } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
+            Plan::CteScan {
+                scanrelid, ncols, ..
+            }
+            | Plan::WorkTableScan {
                 scanrelid, ncols, ..
             } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
             Plan::NestLoop { outer, inner, .. } => {

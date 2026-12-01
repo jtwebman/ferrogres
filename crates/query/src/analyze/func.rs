@@ -905,6 +905,7 @@ impl Cx<'_> {
                 aggfilter: None,
                 aggstar: fc.agg_star,
                 aggkind,
+                agglevelsup: 0,
                 location: Loc(location),
             })));
         }

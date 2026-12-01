@@ -120,7 +120,7 @@ fn check_checks(
     row: &Row,
 ) -> Result<()> {
     for (name, e) in checks {
-        if e.eval(row, &cx.io, None)?.is_some_and(|v| !v.as_bool()) {
+        if e.eval(row, cx, None)?.is_some_and(|v| !v.as_bool()) {
             let mut e = error!(
                 sqlstate::CHECK_VIOLATION,
                 "new row for relation \"%s\" violates check constraint \"%s\"", &rel.relname, name
@@ -349,7 +349,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             row.push(Some(Datum::from_oid(*relid)));
             out.push(
                 ret.iter()
-                    .map(|e| e.eval(&row, &cx.io, None))
+                    .map(|e| e.eval(&row, cx, None))
                     .collect::<Result<Row>>()?,
             );
         }

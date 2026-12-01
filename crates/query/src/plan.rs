@@ -1,10 +1,12 @@
 //! The planner, trivially: one fixed plan shape per query (the optimizer
-//! directory upstream, `planner.c`/`createplan.c`/`setrefs.c`).
+//! directory upstream, `planner.c`/`createplan.c`/`setrefs.c`,
+//! `subselect.c`, `prepunion.c`).
 //!
 //! FROM items become a left-deep tree of nested loops in FROM order; a WHERE
 //! conjunct that names one relation (not on the nullable side of an outer
 //! join) is pushed into that scan; the rest filters the top. Then a
-//! projection (`Result`) computing the target list, `Sort`, `Limit`.
+//! projection (`Result`) computing the target list, DISTINCT (`Sort` +
+//! `Unique`), `Sort`, `Limit`.
 //!
 //! A grouped query (aggregates, GROUP BY or HAVING) puts an `Agg` under
 //! that projection: a `Result` computing the group keys and the columns
@@ -12,9 +14,22 @@
 //! projection reads the keys and aggregates from it (setrefs.c's job) and
 //! filters by HAVING.
 //!
-//! ponytail: grouping is always sorted. Stock often hashes (HashAgg) and
-//! then returns groups in hash order; that choice needs the cost model, so
-//! without ORDER BY our group order can differ from stock's.
+//! Subqueries (`subselect.c`): references to outer query levels (Vars and
+//! aggregates with a levelsup) become `PARAM_EXEC` [`Param`]s, numbered
+//! across the statement; the level they point to supplies them, as the
+//! `args` of the [`SubPlan`] a SubLink becomes, or as the `params` of the
+//! nested loop over a LATERAL subquery. WITH queries are inlined as
+//! subqueries or planned once into [`Planned::ctes`] (`SS_process_ctes`'s
+//! rules); recursive ones become a `RecursiveUnion`. Set operations are an
+//! `Append` of the children (prepunion.c), deduplicated by `Sort` +
+//! `Unique` (UNION) or a sorted `SetOp` (INTERSECT, EXCEPT).
+//!
+//! ponytail: grouping, DISTINCT and set operations are always sorted.
+//! Stock often hashes (HashAgg, hashed SetOp) and then returns rows in hash
+//! order; that choice needs the cost model, so without ORDER BY our row
+//! order can differ from stock's. Sublinks in WHERE are never turned into
+//! joins (pull_up_sublinks) and subplans are never hashed: same answers,
+//! different speed.
 //!
 //! ponytail: no costs, no join order search, no hash/merge joins, no
 //! indexes, no constant folding. Upstream's cost model goes here (EXPLAIN
@@ -29,10 +44,503 @@ use parser::ast::{BoolExprType, JoinType};
 use std::collections::{BTreeSet, HashMap};
 
 const BTORDER_PROC: i16 = 1;
+const HASH_AM_OID: storage::Oid = 405;
 
-struct Planner<'a> {
+/// A planned statement: what execution needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Planned {
+    pub plan: Plan,
+    /// The number of `PARAM_EXEC` parameters.
+    pub nparams: usize,
+    /// The materialized WITH queries, by `CteScan.cte`.
+    pub ctes: Vec<Plan>,
+    /// The number of `RecursiveUnion` working tables.
+    pub nworktables: usize,
+}
+
+/// How a reference to a WITH item is planned.
+#[derive(Clone)]
+enum CtePlan {
+    /// Copied in as a subquery.
+    Inline(Box<Query>),
+    /// Read from materialized CTE `id`; a recursive one's self-reference
+    /// reads working table `wt`.
+    Scan {
+        id: usize,
+        ncols: usize,
+        wt: Option<usize>,
+    },
+}
+
+/// State shared by the planning of all levels (`PlannerGlobal`, plus each
+/// level's `plan_params` and WITH items).
+struct Glob<'a> {
+    cat: &'a CatalogSnapshot,
+    nparams: usize,
+    /// Per query level being planned (outermost first): the values its
+    /// subqueries need from it, each with its parameter number.
+    levels: Vec<Vec<(Expr, usize)>>,
+    /// Per query level: its WITH items.
+    cte_levels: Vec<Vec<(String, CtePlan)>>,
+    ctes: Vec<Option<Plan>>,
+    nworktables: usize,
+    /// The next query planned is this recursive WITH item's (its working
+    /// table).
+    recursive: Option<usize>,
+}
+
+impl Glob<'_> {
+    fn level(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    /// The parameter carrying `e` from the query `up` levels out
+    /// (`replace_outer_var` / `replace_outer_agg`).
+    fn param_for(&mut self, up: u32, e: Expr) -> Expr {
+        let lvl = self.level() - up as usize;
+        let id = match self.levels[lvl].iter().find(|(x, _)| *x == e) {
+            Some((_, id)) => *id,
+            None => {
+                let id = self.nparams;
+                self.nparams += 1;
+                self.levels[lvl].push((e.clone(), id));
+                id
+            }
+        };
+        Expr::Param(Param {
+            paramkind: ParamKind::Exec,
+            paramid: id,
+            paramtype: e.typ(),
+            paramtypmod: e.typmod(),
+            paramcollid: e.collation(),
+            location: Loc(-1),
+        })
+    }
+
+    fn new_param(&mut self) -> usize {
+        self.nparams += 1;
+        self.nparams - 1
+    }
+
+    fn cte(&self, up: u32, name: &str) -> Result<&CtePlan> {
+        self.cte_levels[self.level() - up as usize]
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, c)| c)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not find CTE \"%s\"", name
+                )
+            })
+    }
+}
+
+/// Plan an analyzed statement.
+pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
+    let mut g = Glob {
+        cat,
+        nparams: 0,
+        levels: Vec::new(),
+        cte_levels: Vec::new(),
+        ctes: Vec::new(),
+        nworktables: 0,
+        recursive: None,
+    };
+    let plan = plan_query(&mut g, q)?;
+    Ok(Planned {
+        plan,
+        nparams: g.nparams,
+        ctes: g.ctes.into_iter().map(|c| c.expect("planned CTE")).collect(),
+        nworktables: g.nworktables,
+    })
+}
+
+/// Plan `q` as a new query level.
+fn plan_query(g: &mut Glob, q: &Query) -> Result<Plan> {
+    g.levels.push(Vec::new());
+    g.cte_levels.push(Vec::new());
+    let r = plan_level(g, q);
+    g.cte_levels.pop();
+    g.levels.pop();
+    r
+}
+
+/// Plan `q` one level below the current one: its plan and the values it
+/// needs from the current level (its `plan_params`).
+fn plan_child(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<(Expr, usize)>)> {
+    let cur = g.level();
+    let saved = std::mem::take(&mut g.levels[cur]);
+    let r = plan_query(g, q);
+    let pp = std::mem::replace(&mut g.levels[cur], saved);
+    Ok((r?, pp))
+}
+
+/// `contain_volatile_functions` over a whole query tree.
+fn has_volatile(cat: &CatalogSnapshot, q: &Query) -> bool {
+    let mut found = false;
+    walk_query(q, 0, &mut |e, _| {
+        let f = match e {
+            Expr::Func(f) => f.funcid,
+            Expr::Op(o) => o.opfuncid,
+            _ => 0,
+        };
+        if f != 0 && cat.proc(f).is_some_and(|p| p.provolatile == b'v') {
+            found = true;
+        }
+        !found
+    });
+    found
+}
+
+/// The query's WITH items: inlined, or planned once (SS_process_ctes).
+fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
+    let cur = g.level();
+    for cte in &q.cte_list {
+        if cte.refcount == 0 && !cte.recursive {
+            continue;
+        }
+        let inline = !cte.recursive
+            && (cte.materialized == CteMaterialize::Never
+                || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
+            && !has_volatile(g.cat, &cte.query);
+        if inline {
+            g.cte_levels[cur].push((cte.ctename.clone(), CtePlan::Inline(Box::new(cte.query.clone()))));
+            continue;
+        }
+        let id = g.ctes.len();
+        g.ctes.push(None);
+        let wt = cte.recursive.then(|| {
+            g.nworktables += 1;
+            g.nworktables - 1
+        });
+        g.cte_levels[cur].push((
+            cte.ctename.clone(),
+            CtePlan::Scan {
+                id,
+                ncols: cte.coltypes.len(),
+                wt,
+            },
+        ));
+        g.recursive = wt;
+        let (p, _) = plan_child(g, &cte.query)?;
+        g.ctes[id] = Some(p);
+    }
+    Ok(())
+}
+
+/// Replace references to outer query levels in `e` by parameters (not
+/// inside sublink subqueries: those are planned on their own).
+fn replace_correlation(g: &mut Glob, e: &mut Expr) {
+    match e {
+        Expr::Var(v) if v.varlevelsup > 0 => {
+            let up = v.varlevelsup;
+            let mut v = v.clone();
+            v.varlevelsup = 0;
+            *e = g.param_for(up, Expr::Var(v));
+            return;
+        }
+        Expr::Aggref(a) if a.agglevelsup > 0 => {
+            let up = a.agglevelsup;
+            let mut a = Expr::Aggref(a.clone());
+            adjust_levels(&mut a, -(up as i32), 0);
+            *e = g.param_for(up, a);
+            return;
+        }
+        Expr::SubLink(s) => {
+            if let Some(t) = &mut s.testexpr {
+                replace_correlation(g, t);
+            }
+            return;
+        }
+        _ => {}
+    }
+    for c in e.children_mut() {
+        replace_correlation(g, c);
+    }
+}
+
+/// `make_subplan`: each SubLink in `e` becomes a SubPlan.
+fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
+    for c in e.children_mut() {
+        convert_sublinks(g, c)?;
+    }
+    let Expr::SubLink(s) = e else {
+        return Ok(());
+    };
+    let ctes_start = g.ctes.len();
+    let (plan, pp) = plan_child(g, &s.subselect)?;
+    let ctes = ctes_start..g.ctes.len();
+    let mut ids = HashMap::new();
+    let mut param_ids = Vec::new();
+    for t in s.subselect.target_list.iter().filter(|t| !t.resjunk) {
+        let id = g.new_param();
+        ids.insert(t.resno as usize, id);
+        param_ids.push(id);
+    }
+    fn sublink_params(e: &mut Expr, ids: &HashMap<usize, usize>) {
+        if let Expr::Param(p) = e
+            && p.paramkind == ParamKind::Sublink
+        {
+            p.paramkind = ParamKind::Exec;
+            p.paramid = ids[&p.paramid];
+        }
+        for c in e.children_mut() {
+            sublink_params(c, ids);
+        }
+    }
+    let mut testexpr = s.testexpr.take();
+    if let Some(t) = &mut testexpr {
+        sublink_params(t, &ids);
+    }
+    let (par_params, mut args): (Vec<usize>, Vec<Expr>) =
+        pp.into_iter().map(|(e, id)| (id, e)).unzip();
+    for a in &mut args {
+        convert_sublinks(g, a)?;
+    }
+    *e = Expr::SubPlan(Box::new(SubPlan {
+        sub_link_type: s.sub_link_type,
+        testexpr,
+        param_ids,
+        plan: Box::new(plan),
+        par_params,
+        args,
+        ctes,
+        first_col_type: s
+            .subselect
+            .target_list
+            .first()
+            .map_or(0, |t| t.expr.typ()),
+        typ: s.typ,
+        typmod: s.typmod,
+        collid: s.collid,
+    }));
+    Ok(())
+}
+
+/// The leftmost leaf of a set operation tree.
+fn leftmost(op: &SetOperationStmt) -> usize {
+    let mut node = &op.larg;
+    loop {
+        match node {
+            SetOpChild::Leaf(rti) => return *rti,
+            SetOpChild::Op(o) => node = &o.larg,
+        }
+    }
+}
+
+/// Plan one level: preprocessing (WITH, outer references, sublinks), then
+/// the set operation or the join tree, then the upper steps.
+fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
+    let recursive = g.recursive.take();
+    let mut q = q.clone();
+    plan_ctes(g, &q)?;
+    // Inline the WITH items that are copied in.
+    for rte in &mut q.rtable {
+        if let RteKind::Cte {
+            ctename,
+            levelsup,
+            self_reference: false,
+        } = &rte.kind
+            && let CtePlan::Inline(cq) = g.cte(*levelsup, ctename)?
+        {
+            let mut cq = (**cq).clone();
+            adjust_query_levels(&mut cq, *levelsup as i32, 1);
+            rte.kind = RteKind::Subquery(Box::new(cq));
+        }
+    }
+    for e in q.exprs_mut() {
+        replace_correlation(g, e);
+    }
+    for e in q.exprs_mut() {
+        convert_sublinks(g, e)?;
+    }
+    let q = &q;
+    let mut p = Planner {
+        cat: g.cat,
+        q,
+        g,
+        needed: HashMap::new(),
+        pushed: HashMap::new(),
+    };
+    let cat = p.cat;
+
+    let mut plan = if let Some(op) = &q.set_operations {
+        let body = match recursive {
+            Some(wt) => p.recursive_union(op, wt)?,
+            None => p.set_op(op)?,
+        };
+        Plan::Result {
+            tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+            qual: Vec::new(),
+            child: Some(Box::new(Plan::SubqueryScan {
+                scanrelid: leftmost(op),
+                ncols: op.col_types.len(),
+                child: Box::new(body),
+                qual: Vec::new(),
+            })),
+        }
+    } else {
+        p.collect_needed();
+        let mut top_quals = Vec::new();
+        if let Some(w) = q.jointree.quals.clone() {
+            let mut cs = Vec::new();
+            conjuncts(w, &mut cs);
+            let mut nulls = BTreeSet::new();
+            for n in &q.jointree.fromlist {
+                nullable(n, &mut nulls);
+            }
+            for c in cs {
+                let rels: BTreeSet<usize> = c.vars().iter().map(|v| v.varno).collect();
+                match rels.iter().next() {
+                    Some(&r) if rels.len() == 1 && !nulls.contains(&r) => {
+                        p.pushed.entry(r).or_default().push(c)
+                    }
+                    _ => top_quals.push(c),
+                }
+            }
+        }
+
+        let mut child: Option<Plan> = None;
+        for n in &q.jointree.fromlist {
+            // A function reading earlier FROM items (LATERAL) runs per row of
+            // the join so far.
+            if let JoinNode::Rel(rti) = n
+                && let RteKind::Function { functions, .. } = &q.rte(*rti).kind
+                && functions
+                    .iter()
+                    .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != *rti))
+            {
+                let RteKind::Function {
+                    functions,
+                    ordinality,
+                } = q.rte(*rti).kind.clone()
+                else {
+                    unreachable!()
+                };
+                child = Some(Plan::FunctionScan {
+                    scanrelid: *rti,
+                    functions,
+                    ordinality,
+                    qual: p.pushed.remove(rti).unwrap_or_default(),
+                    child: child.map(Box::new),
+                });
+                continue;
+            }
+            let (sub, params) = p.join_node(n)?;
+            child = Some(match child {
+                None if params.is_empty() => sub,
+                None => {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "LATERAL reference with nothing to its left"
+                    ));
+                }
+                Some(outer) => Plan::NestLoop {
+                    jointype: JoinType::Inner,
+                    outer: Box::new(outer),
+                    inner: Box::new(sub),
+                    joinqual: Vec::new(),
+                    qual: Vec::new(),
+                    params,
+                },
+            });
+        }
+        let plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+            p.agg(child, top_quals)?
+        } else {
+            Plan::Result {
+                tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                qual: top_quals,
+                child: child.map(Box::new),
+            }
+        };
+        project_set(cat, plan)?
+    };
+
+    // The order the rows are in so far (sort clauses), for ORDER BY.
+    let mut sorted: Vec<&SortGroupClause> = Vec::new();
+    if !q.distinct_clause.is_empty() {
+        // create_final_distinct_paths, sorted: DISTINCT ON sorts by the
+        // ORDER BY if that is longer.
+        let by: Vec<&SortGroupClause> =
+            if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
+                q.sort_clause.iter().collect()
+            } else {
+                q.distinct_clause.iter().collect()
+            };
+        let keys = sort_keys(cat, &q.target_list, &by)?;
+        let dkeys = sort_keys(cat, &q.target_list, &q.distinct_clause.iter().collect::<Vec<_>>())?;
+        plan = Plan::Unique {
+            keys: dkeys,
+            child: Box::new(Plan::Sort {
+                keys,
+                child: Box::new(plan),
+            }),
+        };
+        sorted = by;
+    }
+    let satisfied = q.sort_clause.len() <= sorted.len()
+        && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+            a.tle_sort_group_ref == b.tle_sort_group_ref
+                && a.sortop == b.sortop
+                && a.nulls_first == b.nulls_first
+        });
+    if !satisfied {
+        let keys = sort_keys(cat, &q.target_list, &q.sort_clause.iter().collect::<Vec<_>>())?;
+        plan = Plan::Sort {
+            keys,
+            child: Box::new(plan),
+        };
+    }
+    if q.limit_offset.is_some() || q.limit_count.is_some() {
+        plan = Plan::Limit {
+            offset: q.limit_offset.clone(),
+            count: q.limit_count.clone(),
+            child: Box::new(plan),
+        };
+    }
+    if q.command_type != CmdType::Select {
+        let RteKind::Relation { relid, .. } = q.rte(q.result_relation).kind else {
+            unreachable!()
+        };
+        plan = Plan::ModifyTable {
+            operation: q.command_type,
+            relid,
+            rti: q.result_relation,
+            attnums: q.target_list.iter().map(|t| t.resno).collect(),
+            returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
+            child: Box::new(plan),
+        };
+    }
+    Ok(plan)
+}
+
+/// Sort keys over the target list positions of `clauses`.
+fn sort_keys(
+    cat: &CatalogSnapshot,
+    tlist: &[TargetEntry],
+    clauses: &[&SortGroupClause],
+) -> Result<Vec<SortKey>> {
+    clauses
+        .iter()
+        .map(|sc| {
+            if sc.sortop == 0 {
+                // ponytail: such types (equality but no btree ordering)
+                // need hashing.
+                return Err(crate::analyze::not_supported(
+                    "DISTINCT of a type that cannot be sorted",
+                ));
+            }
+            sort_key(cat, sc, sort_group_col(tlist, sc))
+        })
+        .collect()
+}
+
+struct Planner<'a, 'g> {
     cat: &'a CatalogSnapshot,
     q: &'a Query,
+    g: &'a mut Glob<'g>,
     /// Attnums used per relation rtindex.
     needed: HashMap<usize, BTreeSet<i16>>,
     /// WHERE conjuncts pushed into each base relation's scan.
@@ -76,118 +584,6 @@ fn nullable(n: &JoinNode, out: &mut BTreeSet<usize>) {
             rels_of(&j.rarg, out);
         }
     }
-}
-
-/// Plan an analyzed query.
-pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
-    let mut p = Planner {
-        cat,
-        q,
-        needed: HashMap::new(),
-        pushed: HashMap::new(),
-    };
-    p.collect_needed();
-
-    let mut top_quals = Vec::new();
-    if let Some(w) = q.jointree.quals.clone() {
-        let mut cs = Vec::new();
-        conjuncts(w, &mut cs);
-        let mut nulls = BTreeSet::new();
-        for n in &q.jointree.fromlist {
-            nullable(n, &mut nulls);
-        }
-        for c in cs {
-            let rels: BTreeSet<usize> = c.vars().iter().map(|v| v.varno).collect();
-            match rels.iter().next() {
-                Some(&r) if rels.len() == 1 && !nulls.contains(&r) => {
-                    p.pushed.entry(r).or_default().push(c)
-                }
-                _ => top_quals.push(c),
-            }
-        }
-    }
-
-    let mut child: Option<Plan> = None;
-    for n in &q.jointree.fromlist {
-        // A function reading earlier FROM items (LATERAL) runs per row of
-        // the join so far.
-        if let JoinNode::Rel(rti) = n
-            && let RteKind::Function { functions, .. } = &q.rte(*rti).kind
-            && functions
-                .iter()
-                .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != *rti))
-        {
-            let RteKind::Function {
-                functions,
-                ordinality,
-            } = q.rte(*rti).kind.clone()
-            else {
-                unreachable!()
-            };
-            child = Some(Plan::FunctionScan {
-                scanrelid: *rti,
-                functions,
-                ordinality,
-                qual: p.pushed.remove(rti).unwrap_or_default(),
-                child: child.map(Box::new),
-            });
-            continue;
-        }
-        let sub = p.join_node(n)?;
-        child = Some(match child {
-            None => sub,
-            Some(outer) => Plan::NestLoop {
-                jointype: JoinType::Inner,
-                outer: Box::new(outer),
-                inner: Box::new(sub),
-                joinqual: Vec::new(),
-                qual: Vec::new(),
-            },
-        });
-    }
-    let plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
-        p.agg(child, top_quals)?
-    } else {
-        Plan::Result {
-            tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-            qual: top_quals,
-            child: child.map(Box::new),
-        }
-    };
-
-    let mut plan = project_set(cat, plan)?;
-
-    if !q.sort_clause.is_empty() {
-        let mut keys = Vec::new();
-        for sc in &q.sort_clause {
-            keys.push(sort_key(cat, sc, sort_group_col(&q.target_list, sc))?);
-        }
-        plan = Plan::Sort {
-            keys,
-            child: Box::new(plan),
-        };
-    }
-    if q.limit_offset.is_some() || q.limit_count.is_some() {
-        plan = Plan::Limit {
-            offset: q.limit_offset.clone(),
-            count: q.limit_count.clone(),
-            child: Box::new(plan),
-        };
-    }
-    if q.command_type != CmdType::Select {
-        let RteKind::Relation { relid, .. } = q.rte(q.result_relation).kind else {
-            unreachable!()
-        };
-        plan = Plan::ModifyTable {
-            operation: q.command_type,
-            relid,
-            rti: q.result_relation,
-            attnums: q.target_list.iter().map(|t| t.resno).collect(),
-            returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
-            child: Box::new(plan),
-        };
-    }
-    Ok(plan)
 }
 
 /// Whether `e` calls a set-returning function.
@@ -346,7 +742,7 @@ fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
     out
 }
 
-impl Planner<'_> {
+impl Planner<'_, '_> {
     /// The plan of a grouped query up to its projection (see the module docs).
     fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Plan> {
         let q = self.q;
@@ -426,97 +822,248 @@ impl Planner<'_> {
     }
 
     fn collect_needed(&mut self) {
-        let mut exprs: Vec<&Expr> = self.q.target_list.iter().map(|t| &t.expr).collect();
-        exprs.extend(&self.q.jointree.quals);
-        exprs.extend(&self.q.having_qual);
-        fn join_quals<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
-            if let JoinNode::Join(j) = n {
-                out.extend(&j.quals);
-                join_quals(&j.larg, out);
-                join_quals(&j.rarg, out);
-            }
+        let mut needed: Vec<(usize, i16)> = Vec::new();
+        for e in self.q.exprs() {
+            needed.extend(e.vars().iter().map(|v| (v.varno, v.varattno)));
         }
-        for n in &self.q.jointree.fromlist {
-            join_quals(n, &mut exprs);
-        }
+        // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
-            if let RteKind::Function { functions, .. } = &rte.kind {
-                exprs.extend(functions.iter().map(|f| &f.funcexpr));
+            if let RteKind::Subquery(sq) = &rte.kind {
+                walk_query(sq, 1, &mut |e, depth| {
+                    if let Expr::Var(v) = e
+                        && v.varlevelsup == depth
+                    {
+                        needed.push((v.varno, v.varattno));
+                    }
+                    true
+                });
             }
         }
-        for e in exprs {
-            for v in e.vars() {
-                self.needed.entry(v.varno).or_default().insert(v.varattno);
-            }
+        for (varno, attno) in needed {
+            self.needed.entry(varno).or_default().insert(attno);
         }
     }
 
-    fn join_node(&mut self, n: &JoinNode) -> Result<Plan> {
+    /// A join tree node's plan and the parameters (LATERAL references)
+    /// it needs from items to its left that it can't supply itself.
+    fn join_node(&mut self, n: &JoinNode) -> Result<(Plan, Vec<(usize, Expr)>)> {
         match n {
             JoinNode::Rel(rti) => self.scan(*rti),
             JoinNode::Join(j) => {
-                let outer = self.join_node(&j.larg)?;
-                let inner = self.join_node(&j.rarg)?;
+                let (outer, mut up) = self.join_node(&j.larg)?;
+                let (inner, iparams) = self.join_node(&j.rarg)?;
+                let mut lrels = BTreeSet::new();
+                rels_of(&j.larg, &mut lrels);
+                let mut params = Vec::new();
+                for (id, e) in iparams {
+                    if e.vars().iter().all(|v| lrels.contains(&v.varno)) {
+                        params.push((id, e));
+                    } else {
+                        up.push((id, e));
+                    }
+                }
                 let mut joinqual = Vec::new();
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut joinqual);
                 }
-                Ok(Plan::NestLoop {
-                    jointype: j.jointype,
-                    outer: Box::new(outer),
-                    inner: Box::new(inner),
-                    joinqual,
-                    qual: Vec::new(),
-                })
+                Ok((
+                    Plan::NestLoop {
+                        jointype: j.jointype,
+                        outer: Box::new(outer),
+                        inner: Box::new(inner),
+                        joinqual,
+                        qual: Vec::new(),
+                        params,
+                    },
+                    up,
+                ))
             }
         }
     }
 
-    fn scan(&mut self, rti: usize) -> Result<Plan> {
+    fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
-        Ok(match &self.q.rte(rti).kind {
-            RteKind::Relation { relid, .. } => Plan::SeqScan {
-                scanrelid: rti,
-                relid: *relid,
-                cols: self
-                    .needed
-                    .get(&rti)
-                    .map_or(Vec::new(), |s| s.iter().copied().collect()),
-                qual,
+        Ok((
+            match &self.q.rte(rti).kind {
+                RteKind::Relation { relid, .. } => Plan::SeqScan {
+                    scanrelid: rti,
+                    relid: *relid,
+                    cols: self
+                        .needed
+                        .get(&rti)
+                        .map_or(Vec::new(), |s| s.iter().copied().collect()),
+                    qual,
+                },
+                RteKind::Values { lists, .. } => Plan::ValuesScan {
+                    scanrelid: rti,
+                    lists: lists.clone(),
+                    qual,
+                },
+                RteKind::Subquery(sub) => {
+                    let (child, pp) = plan_child(self.g, sub)?;
+                    let plan = Plan::SubqueryScan {
+                        scanrelid: rti,
+                        ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
+                        child: Box::new(child),
+                        qual,
+                    };
+                    return Ok((plan, pp.into_iter().map(|(e, id)| (id, e)).collect()));
+                }
+                RteKind::Cte {
+                    ctename,
+                    levelsup,
+                    self_reference,
+                } => match self.g.cte(*levelsup, ctename)? {
+                    CtePlan::Scan { ncols, wt, .. } if *self_reference => Plan::WorkTableScan {
+                        scanrelid: rti,
+                        wt: wt.expect("recursive CTE"),
+                        ncols: *ncols,
+                        qual,
+                    },
+                    CtePlan::Scan { id, ncols, .. } => Plan::CteScan {
+                        scanrelid: rti,
+                        cte: *id,
+                        ncols: *ncols,
+                        qual,
+                    },
+                    CtePlan::Inline(_) => unreachable!("inlined CTE reference"),
+                },
+                RteKind::Function { functions, .. }
+                    if functions
+                        .iter()
+                        .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != rti)) =>
+                {
+                    // ponytail: only a FROM-list item can read the items before
+                    // it; inside JOIN ... ON that needs parameterized nested loops.
+                    return Err(crate::analyze::not_supported(
+                        "LATERAL references to other FROM items inside a JOIN",
+                    ));
+                }
+                RteKind::Function {
+                    functions,
+                    ordinality,
+                } => Plan::FunctionScan {
+                    scanrelid: rti,
+                    functions: functions.clone(),
+                    ordinality: *ordinality,
+                    qual,
+                    child: None,
+                },
+                RteKind::Join { .. } => unreachable!("join RTE in a scan position"),
             },
-            RteKind::Values { lists, .. } => Plan::ValuesScan {
-                scanrelid: rti,
-                lists: lists.clone(),
-                qual,
-            },
-            RteKind::Subquery(sub) => Plan::SubqueryScan {
-                scanrelid: rti,
-                ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
-                child: Box::new(plan(self.cat, sub)?),
-                qual,
-            },
-            RteKind::Function { functions, .. }
-                if functions
-                    .iter()
-                    .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != rti)) =>
-            {
-                // ponytail: only a FROM-list item can read the items before
-                // it; inside JOIN ... ON that needs parameterized nested loops.
-                return Err(crate::analyze::not_supported(
-                    "LATERAL references to other FROM items inside a JOIN",
-                ));
+            Vec::new(),
+        ))
+    }
+
+    /// A set operation child's rows in the parent's column types
+    /// (`recurse_set_operations` + `generate_setop_tlist`).
+    fn set_op_child(&mut self, c: &SetOpChild, tlist: &[Expr]) -> Result<Plan> {
+        let (child, ncols) = match c {
+            SetOpChild::Leaf(rti) => {
+                let RteKind::Subquery(sq) = &self.q.rte(*rti).kind else {
+                    unreachable!("set operation leaf is not a subquery")
+                };
+                let (p, _) = plan_child(self.g, sq)?;
+                (p, sq.target_list.iter().filter(|t| !t.resjunk).count())
             }
-            RteKind::Function {
-                functions,
-                ordinality,
-            } => Plan::FunctionScan {
-                scanrelid: rti,
-                functions: functions.clone(),
-                ordinality: *ordinality,
-                qual,
-                child: None,
-            },
-            RteKind::Join { .. } => unreachable!("join RTE in a scan position"),
+            SetOpChild::Op(o) => (self.set_op(o)?, o.col_types.len()),
+        };
+        Ok(Plan::Result {
+            tlist: tlist.to_vec(),
+            qual: Vec::new(),
+            child: Some(Box::new(Plan::SubqueryScan {
+                scanrelid: SETOP_VARNO,
+                ncols,
+                child: Box::new(child),
+                qual: Vec::new(),
+            })),
+        })
+    }
+
+    /// The children of a UNION, flattening nested UNIONs that can be
+    /// (`recurse_union_children`).
+    fn union_children(&mut self, op: &SetOperationStmt, out: &mut Vec<Plan>) -> Result<()> {
+        for (c, tlist) in [(&op.larg, &op.larg_tlist), (&op.rarg, &op.rarg_tlist)] {
+            if let SetOpChild::Op(o) = c
+                && o.op == SetOpKind::Union
+                && (o.all == op.all || o.all)
+                && o.col_types == op.col_types
+                && o.col_collations == op.col_collations
+            {
+                self.union_children(o, out)?;
+                continue;
+            }
+            out.push(self.set_op_child(c, tlist)?);
+        }
+        Ok(())
+    }
+
+    /// Sort keys on every column, by the set operation's group clauses.
+    fn set_op_keys(&self, op: &SetOperationStmt) -> Result<Vec<SortKey>> {
+        op.group_clauses
+            .iter()
+            .enumerate()
+            .map(|(i, sc)| {
+                if sc.sortop == 0 {
+                    // ponytail: equality-only types need hashed set ops.
+                    return Err(crate::analyze::not_supported(
+                        "UNION/INTERSECT/EXCEPT of a type that cannot be sorted",
+                    ));
+                }
+                sort_key(self.cat, sc, i)
+            })
+            .collect()
+    }
+
+    /// A set operation's rows, in its column types.
+    fn set_op(&mut self, op: &SetOperationStmt) -> Result<Plan> {
+        if op.op == SetOpKind::Union {
+            let mut children = Vec::new();
+            self.union_children(op, &mut children)?;
+            let plan = Plan::Append { children };
+            if op.all {
+                return Ok(plan);
+            }
+            let keys = self.set_op_keys(op)?;
+            return Ok(Plan::Unique {
+                keys: keys.clone(),
+                child: Box::new(Plan::Sort {
+                    keys,
+                    child: Box::new(plan),
+                }),
+            });
+        }
+        let keys = self.set_op_keys(op)?;
+        Ok(Plan::SetOp {
+            op: op.op,
+            all: op.all,
+            keys,
+            left: Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?),
+            right: Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
+        })
+    }
+
+    /// A recursive WITH item's UNION (`generate_recursion_path`).
+    fn recursive_union(&mut self, op: &SetOperationStmt, wt: usize) -> Result<Plan> {
+        let distinct = if op.all {
+            None
+        } else {
+            for &t in &op.col_types {
+                if self.cat.default_opclass(t, HASH_AM_OID)?.is_none() {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "could not implement recursive UNION"
+                    )
+                    .detail("All column datatypes must be hashable.", vec![]));
+                }
+            }
+            Some(op.col_types.clone())
+        };
+        Ok(Plan::RecursiveUnion {
+            wt,
+            nonrec: Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?),
+            rec: Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
+            distinct,
         })
     }
 }
