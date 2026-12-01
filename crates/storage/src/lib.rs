@@ -71,7 +71,7 @@ pub use control::ControlFile;
 pub use errors::{PgError, Result};
 pub use heap::{Attr, HeapScan, HeapTuple, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
-pub use xact::{CommandId, Snapshot, Transaction};
+pub use xact::{CommandId, Snapshot, SubTransactionId, Transaction};
 
 use errors::{error, sqlstate};
 use std::path::PathBuf;

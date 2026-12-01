@@ -15,16 +15,17 @@
 //! SSI yet). The command counter goes up between the statements of a
 //! block.
 //!
-//! Subtransactions don't exist yet (P2-7): a savepoint is only a GUC nest
-//! level. ROLLBACK TO works if nothing was written since the savepoint and
-//! is an error otherwise, rather than leaving the writes in place.
+//! Subtransactions: each savepoint level is a storage subtransaction
+//! ([`Transaction::begin_sub`]) and a GUC nest level, and remembers the
+//! catalogs it started on; rolling it back aborts its xids and puts the
+//! session back on those catalogs.
 
 use crate::Catalogs;
 use catalog::CatalogSnapshot;
 use errors::{PgError, error, report, sqlstate};
 use guc::{Action, Context, Guc, Source};
 use std::sync::Arc;
-use storage::{Cluster, CommandId, Oid, Snapshot, Transaction};
+use storage::{Cluster, Oid, Snapshot, Transaction};
 use wire::TransactionStatus;
 
 /// `TBlockState`.
@@ -74,8 +75,13 @@ struct Level {
     name: Option<String>,
     /// `gucNestLevel`.
     guc_level: u32,
-    /// The command id when it started: a savepoint wrote if it moved.
-    cid: CommandId,
+    /// The storage subtransaction is open (`StartSubTransaction` ran and
+    /// no abort yet).
+    started: bool,
+    /// The transaction's DDL state when it started, back after a rollback.
+    ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+    /// `prevXactReadOnly`: `transaction_read_only` when it started.
+    read_only: String,
 }
 
 /// What a session's transactions run on.
@@ -175,7 +181,9 @@ impl Xact {
                 block: Default,
                 name: None,
                 guc_level: 0,
-                cid: 0,
+                started: false,
+                ddl: None,
+                read_only: String::new(),
             }],
             chain: false,
             pipelining: false,
@@ -647,19 +655,6 @@ impl Xact {
             b => unexpected("RollbackToSavepoint", b),
         }
         let target = self.find_savepoint(name)?;
-        // ponytail: no subtransactions (P2-7), so writes since the
-        // savepoint can't be undone; refuse instead of keeping them.
-        if let Some(tx) = &self.tx {
-            // The failed statement may have written without a CCI yet.
-            tx.command_counter_increment()?;
-            if tx.command_id(false) != self.stack[target].cid {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "cannot roll back to savepoint \"%s\": undoing changes made after a savepoint is not supported yet",
-                    name
-                ));
-            }
-        }
         for l in &mut self.stack[target + 1..] {
             l.block = match l.block {
                 SubInProgress => SubAbortPending,
@@ -757,27 +752,54 @@ impl Xact {
     /// `PushTransaction`: a new subtransaction level (SubBegin).
     fn push_transaction(&mut self, guc: &mut Guc, name: Option<String>) {
         let guc_level = guc.new_nest_level();
-        let cid = self.tx.as_ref().map_or(0, |t| t.command_id(false));
         self.stack.push(Level {
             block: SubBegin,
             name,
             guc_level,
-            cid,
+            started: false,
+            ddl: self.ddl.clone(),
+            read_only: guc.get(CHARS[1]).unwrap_or_default(),
         });
     }
 
     /// `StartSubTransaction`.
-    fn start_subtransaction(&mut self) {}
+    fn start_subtransaction(&mut self) {
+        if let Some(tx) = &self.tx {
+            tx.begin_sub();
+            self.stack.last_mut().unwrap().started = true;
+        }
+    }
 
     /// `CommitSubTransaction`: merge into the parent and pop.
     fn commit_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(true, self.cur().guc_level);
-        self.stack.pop();
+        if let (Some(tx), true) = (&self.tx, self.cur().started) {
+            tx.commit_sub();
+        }
+        let l = self.stack.pop().unwrap();
+        // CommitSubTransaction: `XactReadOnly = s->prevXactReadOnly`.
+        if guc.get(CHARS[1]).is_some_and(|v| v != l.read_only) {
+            let _ = guc.set(
+                CHARS[1],
+                Some(&l.read_only),
+                Context::Suset,
+                Source::Session,
+                Action::Local,
+            );
+        }
     }
 
-    /// `AbortSubTransaction`: undo, keep the level until cleanup.
+    /// `AbortSubTransaction`: undo its writes and catalog changes, keep
+    /// the level until cleanup.
     fn abort_subtransaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, self.cur().guc_level);
+        let l = self.stack.last_mut().unwrap();
+        if let (Some(tx), true) = (&self.tx, std::mem::take(&mut l.started))
+            && let Err(e) = tx.abort_sub()
+        {
+            crate::session::log(&e);
+        }
+        self.ddl = l.ddl.clone();
     }
 
     /// `CleanupSubTransaction`: pop.
