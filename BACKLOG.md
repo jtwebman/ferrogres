@@ -88,7 +88,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tests over a corpus of statements from `upstream/src/test/regress/sql/` (subset ones) parse; syntax-error positions match stock for a list of bad statements.
 
 ### P1-5 storage — read a stock data folder
-- status: doing (agent p1-storage)
+- status: done
 - deps: P0-1
 - owns: crates/storage
 - do: `pg_control` (layout + CRC-32C), `pg_filenode.map` (global and per-db), relation paths (`base/<db>/<filenode>`, `.N` segments, `_fsm`/`_vm` forks) behind an `smgr` module, page header, page checksums (initdb enables them by default), line pointers, heap tuple header, null bitmap, attribute deforming by typlen/typalign/typbyval, `pg_xact` status lookup, simple visibility (xmin committed and xmax not). Cite `bufpage.h`, `htup_details.h`, `pg_control.h`, `relmapper.c`, `clog.c`, `checksum_impl.h`.
@@ -102,7 +102,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tests cover in/out edge cases taken from the `boolean`, `int2`, `int4`, `int8`, `float4`, `float8` regression files.
 
 ### P1-7 catalog — load catalogs from disk
-- status: todo
+- status: doing (agent p1-catalog)
 - deps: P1-5, P1-6
 - owns: crates/catalog
 - do: read pg_namespace, pg_class, pg_attribute, pg_type, pg_proc, pg_operator, pg_cast, pg_database, pg_authid into caches keyed by oid and name; built-in function registry mapping `pg_proc.prosrc` of internal functions to Rust fns (start with P1-6's).
@@ -171,6 +171,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-5 `crates/storage`: `Cluster::open(dir)`, `c.locator(db, relid, relname, relfilenode, reltablespace)` (handles relmapper), `c.scan(loc)` yields visible tuples, `t.deform(&desc)` (prefix of columns OK, missing trailing cols = NULL → apply `atthasmissing`). Bootstrap descs for pg_class/attribute/type/namespace/database only. Visibility = "committed now", no snapshots; multixact xmax errors; TOAST errors; no buffer cache (one read per block). `ControlFile.raw` + CRC recompute for writing; checksums on → writers must set `pd_checksum`. Tablespace dir `PG_19_202610061` hardcoded in smgr. `errors` printf treats `%m` as `%s` (pass OS error text).
 - Server: dropped `signal-hook`; `crates/server/src/signals.rs` blocks SIGINT/SIGTERM and `sigwait`s (plain FFI, no libc crate). Files of plain OS calls marked `// unsafe-ffi-only:` are exempt from the fuzz rule.
 - P1-2 `crates/server`: `ferrogres -D dir -p port -k sockdir [-h addr] [-c k=v]`; stock psql connects and gets `ERROR: query execution is not implemented yet` (0A000). ParameterStatus matches stock 19.0 byte for byte except TimeZone (no postgresql.conf yet → P1-14). Query glue goes in `session.rs` `command_loop`; `flags.cancel` per query. Socket paths on macOS must be < ~104 bytes. `scripts/ferro-regress.sh [--check|--save]` builds+runs ferrogres and the suite; it's in `scripts/check.sh`. Pass count: **0/243** (pg_regress bails at `DROP DATABASE IF EXISTS`).
 - P1-6 `crates/types`: `Datum = ByVal(u64) | ByRef(Arc<[u8]>)` (untyped; NULL is `Option<Datum>`; ByRef holds bytes without the varlena header, bpchar padded, name 64 bytes). `type_io(oid)` for in/out/recv/send, `builtin(prosrc)` registry (~330 strict fns). Float output matches libpgcommon on ~6M values. Storage: by-value = LE bytes zero-extended; varlena alignment rule (nonzero first byte = no pad); TOAST values error FEATURE_NOT_SUPPORTED but `total_size` works. Typmod for char(n)/varchar(n) = n+4. C collation only.
