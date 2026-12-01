@@ -1364,6 +1364,7 @@ pub(crate) fn create_table_as(
         columns,
         persistence,
         options: reloptions(&[], &into.options, false)?,
+        tablespace: 0,
     };
     crate::utility::check_on_commit(into.on_commit, persistence)?;
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;

@@ -214,6 +214,9 @@ PgDatabase = 1262; {
     datcollversion: Option<String>,
 });
 
+catalog_row!(/// `pg_tablespace` (shared).
+PgTablespace = 1213; { oid: Oid, spcname: String, spcowner: Oid });
+
 catalog_row!(/// `pg_db_role_setting` (shared): `ALTER DATABASE/ROLE ... SET`.
 PgDbRoleSetting = 2964; { setdatabase: Oid, setrole: Oid, setconfig: Option<Vec<String>> });
 

@@ -208,6 +208,15 @@ impl Smgr {
     /// exists).
     pub fn create(&self, rel: &RelFileLocator, fork: Fork) -> Result<()> {
         let path = rel.path(fork);
+        // matches tablespace.c TablespaceCreateDbspace: a tablespace's
+        // per-database directory is made with its first relation.
+        if rel.spc != DEFAULT_TABLESPACE && rel.spc != GLOBAL_TABLESPACE {
+            let dir = db_path(rel.spc, rel.db);
+            std::fs::create_dir_all(self.root.join(&dir)).map_err(|e| {
+                let (code, m) = file_error(&e);
+                error!(code, "could not create directory \"%s\": %m", &dir, m)
+            })?;
+        }
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -268,6 +277,117 @@ impl Smgr {
             })?;
         }
         Ok(())
+    }
+
+    /// `create_tablespace_directories`: `pg_tblspc/<oid>` (a real directory
+    /// for an in-place tablespace, else a symlink to `location`) and the
+    /// version directory inside it.
+    pub fn create_tablespace_dirs(&self, oid: Oid, location: &str) -> Result<()> {
+        use std::fs;
+        let fail = |what: &str, p: &str, e: &io::Error| {
+            let (code, m) = file_error(e);
+            error!(code, "could not %s \"%s\": %m", what, p, m)
+        };
+        let linkloc = format!("pg_tblspc/{oid}");
+        let in_place = location.is_empty();
+        if in_place {
+            match fs::create_dir(self.root.join(&linkloc)) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(fail("create directory", &linkloc, &e));
+                }
+                _ => {}
+            }
+        }
+        let (versioned, vpath) = if in_place {
+            let v = format!("{linkloc}/{TABLESPACE_VERSION_DIRECTORY}");
+            let p = self.root.join(&v);
+            (v, p)
+        } else {
+            let v = format!("{location}/{TABLESPACE_VERSION_DIRECTORY}");
+            let p = PathBuf::from(&v);
+            (v, p)
+        };
+        if !in_place && !std::path::Path::new(location).is_dir() {
+            return Err(match fs::metadata(location) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => error!(
+                    sqlstate::UNDEFINED_FILE,
+                    "directory \"%s\" does not exist", location
+                ),
+                Err(e) => fail("set permissions on directory", location, &e),
+                Ok(_) => error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" exists but is not a directory", location
+                ),
+            });
+        }
+        match fs::metadata(&vpath) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&vpath).map_err(|e| fail("create directory", &versioned, &e))?;
+            }
+            Err(e) => return Err(fail("stat directory", &versioned, &e)),
+            Ok(m) if !m.is_dir() => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" exists but is not a directory", &versioned
+                ));
+            }
+            Ok(_) => {
+                return Err(error!(
+                    sqlstate::OBJECT_IN_USE,
+                    "directory \"%s\" already in use as a tablespace", &versioned
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if !in_place {
+            std::os::unix::fs::symlink(location, self.root.join(&linkloc))
+                .map_err(|e| fail("create symbolic link", &linkloc, &e))?;
+        }
+        Ok(())
+    }
+
+    /// `destroy_tablespace_directories` (not redo): `Ok(false)` if some
+    /// database directory in it still has files (nothing removed then).
+    pub fn destroy_tablespace_dirs(&self, oid: Oid) -> Result<bool> {
+        use std::fs;
+        let linkloc = format!("pg_tblspc/{oid}");
+        let versioned = format!("{linkloc}/{TABLESPACE_VERSION_DIRECTORY}");
+        let rm_err = |what: &str, p: &str, e: &io::Error| {
+            let (code, m) = file_error(e);
+            error!(code, "could not %s \"%s\": %m", what, p, m)
+        };
+        match fs::read_dir(self.root.join(&versioned)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // ponytail: stock sends this WARNING to the client.
+                eprintln!("WARNING:  could not open directory \"{versioned}\"");
+            }
+            Err(e) => return Err(rm_err("open directory", &versioned, &e)),
+            Ok(dir) => {
+                let subs: Vec<_> = dir.filter_map(|d| d.ok()).collect();
+                for d in &subs {
+                    if fs::read_dir(d.path()).is_ok_and(|mut r| r.next().is_some()) {
+                        return Ok(false);
+                    }
+                }
+                for d in subs {
+                    let shown = format!("{versioned}/{}", d.file_name().to_string_lossy());
+                    fs::remove_dir(d.path()).map_err(|e| rm_err("remove directory", &shown, &e))?;
+                }
+                fs::remove_dir(self.root.join(&versioned))
+                    .map_err(|e| rm_err("remove directory", &versioned, &e))?;
+            }
+        }
+        let full = self.root.join(&linkloc);
+        match fs::symlink_metadata(&full) {
+            Ok(m) if m.is_dir() => fs::remove_dir(&full),
+            Ok(_) => fs::remove_file(&full),
+            Err(e) => Err(e),
+        }
+        .or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(rm_err("remove directory", &linkloc, &e)),
+        })?;
+        Ok(true)
     }
 
     /// Whether a directory exists (`check_db_file_conflict`).

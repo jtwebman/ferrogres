@@ -34,6 +34,7 @@ mod namespace;
 mod proc_ddl;
 mod rows;
 mod tablecmds;
+mod tablespace;
 
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};

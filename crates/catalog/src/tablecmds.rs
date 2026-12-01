@@ -49,7 +49,7 @@ fn typed<R: Row>(desc: &[Attr], vals: &[Option<Datum>]) -> R {
 }
 
 /// Put `new` rows in place of the ones with the same key.
-fn swap_in<R, K: PartialEq>(v: &mut Vec<R>, new: Vec<R>, key: impl Fn(&R) -> K) {
+pub(crate) fn swap_in<R, K: PartialEq>(v: &mut Vec<R>, new: Vec<R>, key: impl Fn(&R) -> K) {
     for n in new {
         match v.iter().position(|r| key(r) == key(&n)) {
             Some(i) => v[i] = n,
@@ -171,7 +171,7 @@ impl CatalogSnapshot {
         Ok(())
     }
 
-    fn rel_row(&self, relid: Oid) -> Result<&PgClass> {
+    pub(crate) fn rel_row(&self, relid: Oid) -> Result<&PgClass> {
         self.rel(relid).ok_or_else(|| crate::lookup_failed(relid))
     }
 
@@ -1011,6 +1011,7 @@ impl CatalogSnapshot {
                 persistence: rel.relpersistence,
                 frozenxid: xmin,
                 minmxid: mxid,
+                tablespace: rel.reltablespace,
             };
             cur.create_toast(&Writer { snap: &cur, x }, &mut rows, relid, &nt, backend)?;
         }
@@ -1070,6 +1071,7 @@ impl CatalogSnapshot {
             persistence: rel.relpersistence,
             frozenxid: x.snapshot().xmin,
             minmxid: x.cluster().control.next_multi,
+            tablespace: rel.reltablespace,
         };
         self.create_toast(&Writer { snap: self, x }, &mut rows, relid, &nt, backend)?;
         self.update_class(x, &mut rows, relid, |_, e| e.set("reltoastrelid", oid(t)))?;
