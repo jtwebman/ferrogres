@@ -735,9 +735,12 @@ impl Cx<'_> {
                 true_typeids,
             ),
         };
+        // The defaults' types count for polymorphism; the defaults
+        // themselves are added at execution (expand_function_arguments).
+        let mut actual = actual;
         if ndargs > 0 {
-            // ponytail: needs pg_proc.proargdefaults (P1-15).
-            return Err(pos(not_supported("default arguments")));
+            let defaults = crate::exec::expr::function_defaults(self.cat, funcid, fargs.len())?;
+            actual.extend(defaults.iter().map(Expr::typ));
         }
         let rettype = self
             .enforce_generic_type_consistency(&actual, &mut declared, rettype)

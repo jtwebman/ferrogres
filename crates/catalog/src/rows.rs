@@ -279,15 +279,16 @@ PgType = 1247; {
     typnotnull: bool, typbasetype: Oid, typtypmod: i32, typndims: i32, typcollation: Oid,
 });
 
-catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `proargnames`, `proargdefaults`
-/// (named and defaulted calls need them) and `prosqlbody` are not kept.
+catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `proargnames` (named calls need
+/// it) and `prosqlbody` are not kept. `proargdefaults` is `nodeToString`
+/// text, read by the query crate.
 PgProc = 1255; {
     oid: Oid, proname: String, pronamespace: Oid, proowner: Oid, prolang: Oid,
     procost: f32, prorows: f32, provariadic: Oid, prosupport: Oid, prokind: u8,
     prosecdef: bool, proleakproof: bool, proisstrict: bool, proretset: bool,
     provolatile: u8, proparallel: u8, pronargs: i16, pronargdefaults: i16,
     prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
-    proargmodes: Option<Vec<u8>>, prosrc: String,
+    proargmodes: Option<Vec<u8>>, proargdefaults: Option<String>, prosrc: String,
 });
 
 catalog_row!(/// `pg_operator`.
@@ -307,12 +308,12 @@ catalog_row!(/// `pg_attrdef`. `adbin` is the `nodeToString` text of the default
 /// expression; parsing it (readfuncs.c) is the analyzer's job.
 PgAttrdef = 2604; { oid: Oid, adrelid: Oid, adnum: i16, adbin: String });
 
-catalog_row!(/// `pg_constraint`, without the expression (`conbin`) and FK details.
+catalog_row!(/// `pg_constraint`, without FK details. `conbin` is `nodeToString` text.
 PgConstraint = 2606; {
     oid: Oid, conname: String, connamespace: Oid, contype: u8, condeferrable: bool,
     condeferred: bool, conenforced: bool, convalidated: bool, conrelid: Oid,
     contypid: Oid, conindid: Oid, conparentid: Oid, confrelid: Oid, conislocal: bool,
-    coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>,
+    coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>, conbin: Option<String>,
 });
 
 catalog_row!(/// `pg_collation`.

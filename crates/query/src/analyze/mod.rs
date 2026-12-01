@@ -21,7 +21,6 @@ mod target;
 
 pub(crate) use clause::ordering_op_properties;
 pub use coerce::CoercionContext;
-pub(crate) use modify::default_not_supported;
 
 use crate::exec::typeio::{self, IoCx, oid::UNKNOWN};
 use crate::nodes::*;
@@ -171,6 +170,8 @@ pub(crate) struct ParseState<'a> {
     pub rtable: Vec<RangeTblEntry>,
     pub joinlist: Vec<JoinNode>,
     pub namespace: Vec<NsItem>,
+    /// Analyzing a column default (`EXPR_KIND_COLUMN_DEFAULT`).
+    pub default_expr: bool,
 }
 
 pub(crate) fn not_supported(what: &'static str) -> PgError {
@@ -187,6 +188,7 @@ impl<'a> ParseState<'a> {
             rtable: Vec::new(),
             joinlist: Vec::new(),
             namespace: Vec::new(),
+            default_expr: false,
         }
     }
 
@@ -503,24 +505,36 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         });
     }
     q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), target_rti)?;
-    // The rewriter fills in defaults for columns not given.
-    for a in attrs.iter().filter(|a| !a.attisdropped) {
-        if modify::has_default(a) && !icolumns.iter().any(|c| c.1 == a.attnum) {
-            return Err(modify::default_not_supported(&a.attname));
-        }
-    }
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
         quals: None,
     };
     collate::assign_query_collations(cx.cat, &mut q);
+    // rewriteTargetListIU: defaults for the columns not given, and the
+    // target list in attribute order.
+    for a in attrs.iter().filter(|a| !a.attisdropped) {
+        if !icolumns.iter().any(|c| c.1 == a.attnum)
+            && let Some(e) = cx.column_default(a)?
+        {
+            q.target_list.push(TargetEntry {
+                expr: e,
+                resno: a.attnum,
+                resname: Some(a.attname.clone()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            });
+        }
+    }
+    q.target_list.sort_by_key(|t| t.resno);
     Ok(q)
 }
 
 impl ParseState<'_> {
-    /// One VALUES row of INSERT: `DEFAULT` is NULL for a column without a
-    /// default (rewriteValuesRTE), else unsupported.
+    /// One VALUES row of INSERT: `DEFAULT` is the column's default, NULL
+    /// if it has none (rewriteValuesRTE).
     fn insert_values(
         &mut self,
         l: &[ast::Node],
@@ -531,13 +545,14 @@ impl ParseState<'_> {
         for (i, n) in l.iter().enumerate() {
             out.push(match n {
                 ast::Node::SetToDefault(_) => {
-                    if let Some(c) = icolumns.get(i)
-                        && let Some(a) = attrs.iter().find(|a| a.attnum == c.1)
-                        && modify::has_default(a)
-                    {
-                        return Err(modify::default_not_supported(&a.attname));
+                    let a = icolumns
+                        .get(i)
+                        .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
+                    match a {
+                        Some(a) => self.cx.column_default(a)?,
+                        None => None,
                     }
-                    null_const(UNKNOWN)
+                    .unwrap_or_else(|| null_const(UNKNOWN))
                 }
                 n => self.transform_expr(n)?,
             });

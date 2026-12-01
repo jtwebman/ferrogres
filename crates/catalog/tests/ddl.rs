@@ -105,6 +105,7 @@ fn columns(cat: &CatalogSnapshot, table: &str, adbin: &HashMap<i16, String>) -> 
         collation: None,
         not_null,
         default: adbin.get(&attnum).filter(|_| table == "t").cloned(),
+        default_deps: Vec::new(),
     };
     match table {
         "t" => vec![

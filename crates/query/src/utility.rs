@@ -8,17 +8,19 @@
 //! rest of the transaction and publishes it at commit.
 //!
 //! Not here yet: TEMP/UNLOGGED, INHERITS, table constraints, CHECK/UNIQUE/
-//! PRIMARY KEY, COLLATE, defaults other than NULL (P1-15), DROP ... CASCADE
+//! PRIMARY KEY, COLLATE, identity and generated columns, DROP ... CASCADE
 //! of dependents (P2-10).
 
 use crate::QueryCtx;
+use crate::analyze::collate::assign_expr_collations;
 use crate::analyze::{Cx, ParseState, not_supported};
 use crate::exec::typeio::oid::UNKNOWN;
-use crate::nodes::Expr;
+use crate::nodes::{Expr, out::node_to_string};
 use catalog::CatalogSnapshot;
 use catalog::{ColumnDef, CreateTable};
 use errors::{PgError, Result, error, report, sqlstate};
 use parser::ast::{self, ConstrType, ObjectType, Stmt, TableElt};
+use storage::Oid;
 
 /// A finished utility statement.
 pub struct UtilityResult {
@@ -171,11 +173,12 @@ fn create_table(
                 _ => return Err(ps.pos(not_supported("this column constraint"), c.location)),
             }
         }
+        let mut default = None;
         for c in &col.constraints {
             if c.contype == ConstrType::Default
                 && let Some(raw) = &c.raw_expr
             {
-                cook_null_default(&mut ps, raw, &col.colname, typid, typmod)?;
+                default = cook_default(&mut ps, raw, &col.colname, typid, typmod)?;
             }
         }
         columns.push(ColumnDef {
@@ -185,7 +188,11 @@ fn create_table(
             ndims: col.type_name.array_bounds.len() as i16,
             collation: None,
             not_null,
-            default: None,
+            default_deps: match &default {
+                Some(e) => expr_references(cx.cat, e)?,
+                None => Vec::new(),
+            },
+            default: default.as_ref().map(node_to_string),
         });
     }
     let def = CreateTable {
@@ -198,17 +205,19 @@ fn create_table(
     Ok(Some(snap))
 }
 
-/// `cookDefault`, as far as we go: a default that is a NULL constant is no
-/// default at all (`AddRelationNewConstraints` skips it); anything else
-/// needs `adbin` (P1-15).
-fn cook_null_default(
+/// `cookDefault`. `None` for a NULL constant, which is no default at all
+/// (`AddRelationNewConstraints` skips it).
+fn cook_default(
     ps: &mut ParseState,
     raw: &ast::Node,
     col: &str,
     typid: u32,
     typmod: i32,
-) -> Result<()> {
-    let e = ps.transform_expr(raw)?;
+) -> Result<Option<Expr>> {
+    ps.default_expr = true;
+    let e = ps.transform_expr(raw);
+    ps.default_expr = false;
+    let e = e?;
     let t = e.typ();
     let loc = e.location();
     let cooked = ps.cx.coerce_to_target_type(
@@ -232,9 +241,85 @@ fn cook_null_default(
             .hint("You will need to rewrite or cast the expression.", vec![]),
             loc,
         )),
-        Some(Expr::Const(c)) if c.value.is_none() => Ok(()),
-        Some(_) => Err(crate::analyze::default_not_supported(col)),
+        Some(Expr::Const(c)) if c.value.is_none() => Ok(None),
+        Some(mut e) => {
+            assign_expr_collations(ps.cx.cat, &mut e);
+            Ok(Some(e))
+        }
     }
+}
+
+/// `find_expr_references_walker` + `eliminate_duplicate_dependencies`
+/// (dependency.c) for an expression without Vars: the objects it uses,
+/// `(classid, objid, objsubid)`, sorted.
+fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
+    const PG_TYPE: Oid = 1247;
+    const PG_PROC: Oid = 1255;
+    const PG_CLASS: Oid = 1259;
+    const PG_NAMESPACE: Oid = 2615;
+    const PG_OPERATOR: Oid = 2617;
+    const PG_COLLATION: Oid = 3456;
+    const DEFAULT_COLLATION_OID: Oid = 100;
+    fn walk(cat: &CatalogSnapshot, e: &Expr, out: &mut Vec<(Oid, Oid, i32)>) -> Result<()> {
+        let mut add = |class, obj| out.push((class, obj, 0));
+        let mut typ_coll = |t: Oid, c: Oid| {
+            add(PG_TYPE, t);
+            if c != 0 && c != DEFAULT_COLLATION_OID {
+                add(PG_COLLATION, c);
+            }
+        };
+        match e {
+            Expr::Const(c) => {
+                typ_coll(c.consttype, c.constcollid);
+                if let Some(v) = &c.value {
+                    let o = v.as_oid();
+                    let found = match c.consttype {
+                        24 | 2202 => cat.proc(o).map(|_| PG_PROC),
+                        2203 | 2204 => cat.oper(o).map(|_| PG_OPERATOR),
+                        2205 => cat.rel(o).map(|_| PG_CLASS),
+                        2206 => cat.typ(o).map(|_| PG_TYPE),
+                        4191 => cat.collation(o).map(|_| PG_COLLATION),
+                        4089 => cat.namespace(o).map(|_| PG_NAMESPACE),
+                        // ponytail: regconfig/regdictionary constants record no
+                        // dependency (the text search catalogs aren't loaded).
+                        4096 | 6490 => {
+                            let t = if c.consttype == 4096 {
+                                "regrole"
+                            } else {
+                                "regdatabase"
+                            };
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "constant of the type %s cannot be used here", t
+                            ));
+                        }
+                        _ => None,
+                    };
+                    if let Some(class) = found {
+                        out.push((class, o, 0));
+                    }
+                }
+            }
+            Expr::Func(f) => add(PG_PROC, f.funcid),
+            Expr::Op(o) => add(PG_OPERATOR, o.opno),
+            Expr::ScalarArrayOp(o) => add(PG_OPERATOR, o.opno),
+            Expr::Relabel(r) => typ_coll(r.resulttype, r.resultcollid),
+            Expr::CoerceViaIO(r) => typ_coll(r.resulttype, r.resultcollid),
+            Expr::ArrayCoerce(r) => typ_coll(r.resulttype, r.resultcollid),
+            Expr::CoerceToDomain(d) => add(PG_TYPE, d.resulttype),
+            Expr::NextValue(n) => add(PG_CLASS, n.seqid),
+            _ => {}
+        }
+        for c in e.children() {
+            walk(cat, c, out)?;
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(cat, e, &mut out)?;
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// `DropErrorMsgWrongType`'s hints, by the relkind found.

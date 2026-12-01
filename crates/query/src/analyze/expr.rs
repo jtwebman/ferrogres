@@ -109,7 +109,26 @@ impl ParseState<'_> {
             Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
             Node::MinMaxExpr(m) => Err(self.pos(not_supported("GREATEST/LEAST"), m.location)),
             Node::SqlValueFunction(f) => {
-                Err(self.pos(not_supported("this SQL function"), f.location))
+                // transformSQLValueFunction
+                use ast::SqlValueFunctionOp::*;
+                let typ = match f.op {
+                    CurrentDate => 1082,
+                    CurrentTime | CurrentTimeN => 1266,
+                    CurrentTimestamp | CurrentTimestampN => 1184,
+                    Localtime | LocaltimeN => 1083,
+                    Localtimestamp | LocaltimestampN => 1114,
+                    _ => types::typoid::NAME,
+                };
+                if f.typmod > 6 {
+                    // ponytail: stock warns "precision reduced to maximum allowed".
+                    return Err(self.pos(not_supported("this precision"), f.location));
+                }
+                Ok(Expr::SqlValueFunction(SqlValueFunction {
+                    op: f.op,
+                    typ,
+                    typmod: f.typmod,
+                    location: Loc(f.location),
+                }))
             }
             Node::AIndirection(_) => Err(not_supported("subscripts and field selection")),
             Node::SetToDefault(d) => Err(self.pos(

@@ -91,6 +91,31 @@ pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
     Ok((f, p.proisstrict))
 }
 
+/// The defaults for the arguments after the first `nargs` of function
+/// `funcid` (`add_function_defaults`, clauses.c).
+// ponytail: no recheck_cast_function_args, so a default of a polymorphic
+// parameter keeps its stored type.
+pub fn function_defaults(cat: &CatalogSnapshot, funcid: Oid, nargs: usize) -> Result<Vec<Expr>> {
+    let p = cat.proc(funcid).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for function %u", funcid
+        )
+    })?;
+    let defaults = match &p.proargdefaults {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let pronargs = p.pronargs as usize;
+    match (nargs + defaults.len()).checked_sub(pronargs) {
+        Some(skip) if nargs <= pronargs => Ok(defaults[skip..].to_vec()),
+        _ => Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "not enough default arguments"
+        )),
+    }
+}
+
 /// `ExecInitExpr`.
 pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprState> {
     let c = |e: &Expr| compile(cat, e, layout);
@@ -105,10 +130,17 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::Const(k) => ExprState::Const(k.value.clone()),
         Expr::Func(f) => {
             let (func, strict) = function(cat, f.funcid)?;
+            let mut args = all(&f.args)?;
+            if cat
+                .proc(f.funcid)
+                .is_some_and(|p| (p.pronargs as usize) > f.args.len())
+            {
+                args.extend(all(&function_defaults(cat, f.funcid, f.args.len())?)?);
+            }
             ExprState::Func {
                 f: func,
                 strict,
-                args: all(&f.args)?,
+                args,
             }
         }
         Expr::Op(o) => {

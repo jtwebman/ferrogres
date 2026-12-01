@@ -472,6 +472,15 @@ impl ParseState<'_> {
     /// `transformColumnRef`.
     pub fn transform_column_ref(&self, cref: &ast::ColumnRef) -> Result<Expr> {
         let loc = cref.location;
+        if self.default_expr {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use column reference in DEFAULT expression"
+                ),
+                loc,
+            ));
+        }
         let strs: Vec<Option<&str>> = cref
             .fields
             .iter()

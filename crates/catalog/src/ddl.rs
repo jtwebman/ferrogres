@@ -15,8 +15,8 @@
 //!
 //! # Also not here
 //!
-//! The `adbin` text of defaults comes from the caller (P1-15 writes it);
-//! dependencies on objects a default expression uses are not recorded.
+//! The `adbin` text of defaults and the objects it depends on come from
+//! the caller (the query crate's `cookDefault`).
 //! No ACLs, no inheritance, partitioning, CHECK/UNIQUE/PK/FK constraints,
 //! tablespaces, temp/unlogged tables, `WITH` options, or `IF NOT EXISTS`
 //! (check `rel_by_name` first). A same-named auto-generated array type is an
@@ -69,6 +69,10 @@ pub struct ColumnDef {
     pub not_null: bool,
     /// `pg_attrdef.adbin`: `nodeToString` of the cooked default.
     pub default: Option<String>,
+    /// What the default uses, `(classid, objid, objsubid)`, sorted and
+    /// without duplicates (dependency.c `find_expr_references_walker`);
+    /// recorded as normal dependencies unless pinned.
+    pub default_deps: Vec<(Oid, Oid, i32)>,
 }
 
 /// CREATE TABLE (heap, permanent, no options).
@@ -511,7 +515,13 @@ impl CatalogSnapshot {
         for (i, col) in def.columns.iter().enumerate() {
             if let Some(adbin) = &col.default {
                 let used: HashSet<Oid> = self.rows.attrdef.iter().map(|d| d.oid).collect();
-                attrdefs.push((self.new_oid(x, |o| used.contains(&o))?, i as i16 + 1, adbin));
+                let deps = &col.default_deps;
+                attrdefs.push((
+                    self.new_oid(x, |o| used.contains(&o))?,
+                    i as i16 + 1,
+                    adbin,
+                    deps,
+                ));
             }
         }
         let mut nn_names: Vec<String> = Vec::new();
@@ -714,7 +724,7 @@ impl CatalogSnapshot {
         w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, def.namespace, 0), b'n')?;
 
         // pg_attrdef (StoreAttrDefault)
-        for &(def_oid, attnum, adbin) in &attrdefs {
+        for &(def_oid, attnum, adbin, deps) in &attrdefs {
             rows.attrdef.push(w.insert_row(vec![
                 ("oid", oid(def_oid)),
                 ("adrelid", oid(relid)),
@@ -726,6 +736,10 @@ impl CatalogSnapshot {
                 (PG_CLASS, relid, attnum as i32),
                 b'a',
             )?;
+            // recordDependencyOnSingleRelExpr
+            for &d in deps {
+                w.depend((PG_ATTRDEF, def_oid, 0), d, b'n')?;
+            }
         }
 
         // pg_constraint 'n' (StoreRelNotNull)

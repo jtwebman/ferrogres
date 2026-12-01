@@ -8,7 +8,8 @@
 //! column, NULL for dropped ones) and then the `ctid` junk column.
 //!
 //! Not here: SET with subscripts/fields, `SET (a, b) = ...`, RETURNING
-//! `old.`/`new.` and columns of other FROM items, defaults (P1-15).
+//! `old.`/`new.` and columns of other FROM items, identity and generated
+//! columns, domain defaults.
 
 use super::coerce::CoercionContext;
 use super::{NsItem, ParseState, empty_query, not_supported, null_const, var};
@@ -18,18 +19,50 @@ use catalog::PgAttribute;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, CoercionForm, Node};
 
-/// `column "%s" has a default value`: defaults need adbin (P1-15).
-pub(crate) fn default_not_supported(name: &str) -> errors::PgError {
-    // Our own msgid: stock evaluates the default.
+/// Identity and generated columns aren't supported yet.
+fn default_not_supported(name: &str) -> errors::PgError {
+    // Our own msgid: stock computes the value.
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
-        "column \"%s\" has a default value, and default values are not supported yet", name
+        "column \"%s\" is an identity or generated column, which is not supported yet", name
     )
 }
 
-/// Whether writing a column without a value would need its default.
-pub(crate) fn has_default(a: &PgAttribute) -> bool {
-    a.atthasdef || a.attidentity != 0 || a.attgenerated != 0
+impl super::Cx<'_> {
+    /// `build_column_default` (rewriteHandler.c): column `a`'s default,
+    /// coerced to its type, or `None` if it has none.
+    pub(crate) fn column_default(&self, a: &PgAttribute) -> Result<Option<Expr>> {
+        if a.attidentity != 0 || a.attgenerated != 0 {
+            return Err(default_not_supported(&a.attname));
+        }
+        if !a.atthasdef {
+            return Ok(None);
+        }
+        let Some(d) = self.cat.attrdef(a.attrelid, a.attnum) else {
+            return Ok(None);
+        };
+        let e = crate::nodes::read::string_to_node(&d.adbin)?;
+        let t = e.typ();
+        match self.coerce_to_target_type(
+            e,
+            t,
+            a.atttypid,
+            a.atttypmod,
+            CoercionContext::Assignment,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(e) => Ok(Some(e)),
+            None => Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" is of type %s but default expression is of type %s",
+                &a.attname,
+                self.format_type(a.atttypid),
+                self.format_type(t)
+            )
+            .hint("You will need to rewrite or cast the expression.", vec![])),
+        }
+    }
 }
 
 impl ParseState<'_> {
@@ -222,8 +255,7 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         }
         let e = match e {
             Some(e) => e,
-            None if has_default(a) => return Err(default_not_supported(name)),
-            None => null_const(UNKNOWN),
+            None => cx.column_default(a)?.unwrap_or_else(|| null_const(UNKNOWN)),
         };
         let e = ps.transform_assigned_expr(e, name, a)?;
         set.push((a.attnum, e));
