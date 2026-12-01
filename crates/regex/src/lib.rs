@@ -34,6 +34,9 @@ mod exec;
 mod lex;
 mod locale;
 mod nfa;
+mod prefix;
+
+pub use prefix::Prefix;
 
 /// A character: a code point, `pg_wchar`.
 pub type Chr = u32;
@@ -155,12 +158,38 @@ pub struct Regex {
     pub(crate) cm: color::ColorMap,
     /// Lookaround constraints; slot 0 is unused, as upstream.
     pub(crate) lacons: Vec<comp::Subre>,
+    /// Matching may recurse deeply (deep subexpression tree, many
+    /// lookarounds): run it on a big stack.
+    pub(crate) deep: bool,
+}
+
+/// Patterns longer than this compile on a big stack.
+const LONG_PATTERN: usize = 128;
+const BIG_STACK: usize = 256 << 20;
+
+/// Run `f` on a scoped thread with a [`BIG_STACK`]. Upstream recurses on
+/// the C stack up to `max_stack_depth` (2MB); the same recursion in Rust
+/// needs several times that, more than a connection thread has.
+// ponytail: one thread per call for long patterns / deep trees; an
+// iterative parser and dissector would avoid it (and is needed for WASM).
+fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new()
+            .stack_size(BIG_STACK)
+            .spawn_scoped(s, f)
+            .expect("spawn regex thread");
+        h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
 }
 
 impl Regex {
     /// `pg_regcomp`: compile `pattern` with `REG_*` compile flags.
     pub fn new(pattern: &[Chr], cflags: i32) -> Result<Regex, Error> {
-        comp::compile(pattern, cflags)
+        if pattern.len() > LONG_PATTERN {
+            on_big_stack(|| comp::compile(pattern, cflags))
+        } else {
+            comp::compile(pattern, cflags)
+        }
     }
 
     /// Number of capturing subexpressions (`re_nsub`).
@@ -186,7 +215,16 @@ impl Regex {
         eflags: i32,
         details: Option<&mut RegMatch>,
     ) -> Result<bool, Error> {
-        exec::exec(self, string, search_start, pmatch, eflags, details)
+        if self.deep {
+            on_big_stack(|| exec::exec(self, string, search_start, pmatch, eflags, details))
+        } else {
+            exec::exec(self, string, search_start, pmatch, eflags, details)
+        }
+    }
+
+    /// `pg_regprefix`: the fixed prefix (or exact string) every match has.
+    pub fn prefix(&self) -> Prefix {
+        prefix::prefix(self)
     }
 
     /// Convenience: does the pattern match anywhere in `string`?

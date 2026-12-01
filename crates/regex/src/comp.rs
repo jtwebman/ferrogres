@@ -60,9 +60,13 @@ pub(crate) struct Subre {
 }
 
 /// Parse recursion deeper than this is "too complex" (upstream: stack
-/// depth check in `subre`).
-// ponytail: fixed depth keeps Rust frames under a 2MB thread stack.
-const MAX_PARSE_DEPTH: usize = 1000;
+/// depth check in `subre`). In stock, NFA traversal depth
+/// (`nfa::MAX_DEPTH`) runs out first for every shape we measured, so this
+/// only guards our own stack (see `on_big_stack`).
+const MAX_PARSE_DEPTH: usize = 20_000;
+
+/// Subexpression tree depth above which matching runs on a big stack.
+const DEEP_TREE: usize = 32;
 
 /// Compile-time state (`struct vars`).
 pub(crate) struct Compiler<'a> {
@@ -140,6 +144,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
     v.nfa.optimize(&v.cm)?;
     makesearch(&mut v.nfa)?;
     let search = v.nfa.compact(&v.cm)?;
+    let deep = v.treedepth(root) > DEEP_TREE || v.lacons.len() > DEEP_TREE;
     Ok(Regex {
         nsub: v.nsubexp,
         info: v.info,
@@ -150,6 +155,7 @@ pub(crate) fn compile(pattern: &[Chr], flags: i32) -> R<Regex> {
         ntree,
         cm: v.cm,
         lacons: v.lacons,
+        deep,
     })
 }
 
@@ -1078,6 +1084,16 @@ impl Compiler<'_> {
             self.tree[t].op = b'=';
             self.tree[t].flags &= !MIXED;
         }
+    }
+
+    fn treedepth(&self, t: usize) -> usize {
+        let mut d = 0;
+        let mut t2 = self.tree[t].child;
+        while t2 != NIL {
+            d = d.max(self.treedepth(t2));
+            t2 = self.tree[t2].sibling;
+        }
+        d + 1
     }
 
     /// `numst`: number the tree nodes.

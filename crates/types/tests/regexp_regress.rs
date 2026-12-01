@@ -323,6 +323,7 @@ impl Ev<'_> {
         }
         Some(match (f, a.len()) {
             ("chr", 1) => Ok(V::T(vec![n(0)? as u8])),
+            ("repeat", 2) => Ok(V::T(tb(&a[0]).repeat(n(1)? as usize))),
             ("length", 1) => Ok(V::I(
                 String::from_utf8_lossy(tb(&a[0])).chars().count() as i64
             )),
@@ -579,12 +580,13 @@ fn expected_rows(block: &[String]) -> Vec<Vec<String>> {
     rows
 }
 
-#[test]
-fn strings_regex_cases() {
+/// Replay `expected/<file>`'s regex statements; returns (pass, fail, skipped).
+fn replay(file: &str) -> (usize, usize, Vec<String>) {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../upstream/src/test/regress/expected/strings.out");
+        .join("../../upstream/src/test/regress/expected")
+        .join(file);
     let text = std::fs::read_to_string(p).unwrap();
-    let (mut pass, mut fail, mut skip) = (0, 0, 0);
+    let (mut pass, mut fail, mut skipped) = (0, 0, Vec::new());
     for (stmt, block) in blocks(&text) {
         let u = stmt.to_ascii_lowercase();
         let relevant = u.contains("regexp_")
@@ -596,8 +598,7 @@ fn strings_regex_cases() {
             continue;
         }
         let Some(got) = eval(&stmt) else {
-            eprintln!("skipped: {}", stmt.trim_end());
-            skip += 1;
+            skipped.push(stmt.trim_end().to_string());
             continue;
         };
         let ok = match &got {
@@ -618,7 +619,26 @@ fn strings_regex_cases() {
             eprintln!("FAIL: {}expected: {block:?}\ngot: {got:?}\n", stmt);
         }
     }
-    eprintln!("strings.out regex statements: {pass} passed, {fail} failed, {skip} skipped");
+    eprintln!(
+        "{file} regex statements: {pass} passed, {fail} failed, {} skipped",
+        skipped.len()
+    );
+    (pass, fail, skipped)
+}
+
+#[test]
+fn strings_regex_cases() {
+    let (_, fail, skipped) = replay("strings.out");
     assert_eq!(fail, 0);
-    assert_eq!(skip, 0);
+    assert!(skipped.is_empty(), "{skipped:#?}");
+}
+
+/// regex.sql; statements over tables or needing EXPLAIN are not here.
+#[test]
+fn regex_cases() {
+    let (_, fail, skipped) = replay("regex.out");
+    for s in &skipped {
+        eprintln!("skipped: {s}");
+    }
+    assert_eq!(fail, 0);
 }

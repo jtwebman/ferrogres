@@ -6,8 +6,9 @@ use crate::locale;
 use crate::nfa::{Cnfa, Color, DUPINF, NIL};
 use crate::*;
 
-/// Dissection recursion limit (upstream: stack depth check in cdissect).
-const MAX_EXEC_DEPTH: usize = 1000;
+/// Dissection/lookaround recursion limit (upstream: stack depth check in
+/// cdissect and lacon); deep regexes run on a big stack (`Regex::deep`).
+const MAX_EXEC_DEPTH: usize = 20_000;
 
 /// Execution state (`struct vars` of regexec.c).
 pub(crate) struct Vars<'a> {

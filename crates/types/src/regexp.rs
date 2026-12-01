@@ -697,6 +697,27 @@ pub fn regexp_substr(
     Ok(Some(m.substr(s, so, eo)))
 }
 
+/// `regexp_fixed_prefix`: the fixed prefix of pattern `pat`, and whether
+/// it is an exact match, for the planner's index conditions.
+pub fn regexp_fixed_prefix(
+    cache: &mut RegexCache,
+    pat: &[u8],
+    case_insensitive: bool,
+) -> Result<Option<(Vec<u8>, bool)>> {
+    let mut cflags = REG_ADVANCED | REG_NOSUB;
+    if case_insensitive {
+        cflags |= REG_ICASE;
+    }
+    let re = cache.compile(pat, cflags)?;
+    let (s, exact) = match re.prefix() {
+        Prefix::None => return Ok(None),
+        Prefix::Prefix(s) => (s, false),
+        Prefix::Exact(s) => (s, true),
+    };
+    let s: String = s.iter().filter_map(|&c| char::from_u32(c)).collect();
+    Ok(Some((s.into_bytes(), exact)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +751,16 @@ mod tests {
             regexp_instr(c, b"abcabc", b"c", Some(1), Some(2), Some(1), None, None).unwrap(),
             7
         );
+        // regex.out's EXPLAIN index conditions
+        let fp = |p: &[u8]| regexp_fixed_prefix(&mut RegexCache::new(), p, false).unwrap();
+        assert_eq!(fp(b"abc"), None);
+        assert_eq!(fp(b"^abc"), Some((b"abc".to_vec(), false)));
+        assert_eq!(fp(b"^abc$"), Some((b"abc".to_vec(), true)));
+        assert_eq!(fp(b"^abcd*e"), Some((b"abc".to_vec(), false)));
+        assert_eq!(fp(b"^abc+d"), Some((b"abc".to_vec(), false)));
+        assert_eq!(fp(b"^(abc)(def)"), Some((b"abcdef".to_vec(), false)));
+        assert_eq!(fp(b"^(abc)$"), Some((b"abc".to_vec(), true)));
+        assert_eq!(fp(b"^(abc)?d"), None);
+        assert_eq!(fp(b"^abcd(x|(?=\\w\\w)q)"), Some((b"abcd".to_vec(), false)));
     }
 }
