@@ -1,0 +1,1496 @@
+//! Configuration parameters (GUCs), matching
+//! `src/backend/utils/misc/guc.c`, `guc_funcs.c` and `guc-file.l`.
+//!
+//! [`DEFS`] is the built-in parameter table, generated at build time from
+//! `guc_parameters.dat`; it is immutable and shared by everyone. All mutable
+//! state lives in a [`Guc`]: the postmaster builds one at startup (boot
+//! values, command line, config files), puts it behind an `Arc`, and each
+//! session starts from a clone of it — the same thing `fork` gives upstream.
+//!
+//! Errors use upstream's exact msgids and SQLSTATEs. Reports below ERROR
+//! (config-file problems are LOG, per-database settings WARNING, NOTICEs from
+//! name truncation) go to [`Guc::take_messages`].
+
+mod file;
+mod hooks;
+mod value;
+
+pub use file::{ConfigItem, deescape_quoted_string, parse_config_file};
+pub use hooks::{split_guc_list, split_identifier_string};
+pub use value::{parse_int, parse_real, unit_name};
+
+use errors::{Msg, PgError, Severity, args, error, sqlstate};
+use std::path::PathBuf;
+
+pub const GUC_LIST_INPUT: u32 = 0x000001;
+pub const GUC_LIST_QUOTE: u32 = 0x000002;
+pub const GUC_NO_SHOW_ALL: u32 = 0x000004;
+pub const GUC_NO_RESET: u32 = 0x000008;
+pub const GUC_NO_RESET_ALL: u32 = 0x000010;
+pub const GUC_EXPLAIN: u32 = 0x000020;
+pub const GUC_REPORT: u32 = 0x000040;
+pub const GUC_NOT_IN_SAMPLE: u32 = 0x000080;
+pub const GUC_DISALLOW_IN_FILE: u32 = 0x000100;
+pub const GUC_CUSTOM_PLACEHOLDER: u32 = 0x000200;
+pub const GUC_SUPERUSER_ONLY: u32 = 0x000400;
+pub const GUC_IS_NAME: u32 = 0x000800;
+pub const GUC_NOT_WHILE_SEC_REST: u32 = 0x001000;
+pub const GUC_DISALLOW_IN_AUTO_FILE: u32 = 0x002000;
+pub const GUC_RUNTIME_COMPUTED: u32 = 0x004000;
+pub const GUC_ALLOW_IN_PARALLEL: u32 = 0x008000;
+pub const GUC_UNIT_KB: u32 = 0x01000000;
+pub const GUC_UNIT_BLOCKS: u32 = 0x02000000;
+pub const GUC_UNIT_XBLOCKS: u32 = 0x03000000;
+pub const GUC_UNIT_MB: u32 = 0x04000000;
+pub const GUC_UNIT_BYTE: u32 = 0x05000000;
+pub const GUC_UNIT_MEMORY: u32 = 0x0F000000;
+pub const GUC_UNIT_MS: u32 = 0x10000000;
+pub const GUC_UNIT_S: u32 = 0x20000000;
+pub const GUC_UNIT_MIN: u32 = 0x30000000;
+pub const GUC_UNIT_TIME: u32 = 0x70000000;
+pub const GUC_UNIT: u32 = GUC_UNIT_MEMORY | GUC_UNIT_TIME;
+
+/// `GucContext`: when a parameter may be set. Ordered like upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Context {
+    Internal,
+    Postmaster,
+    Sighup,
+    SuBackend,
+    Backend,
+    Suset,
+    Userset,
+}
+
+impl Context {
+    /// `GucContext_Names` (pg_settings.context).
+    pub fn name(self) -> &'static str {
+        [
+            "internal",
+            "postmaster",
+            "sighup",
+            "superuser-backend",
+            "backend",
+            "superuser",
+            "user",
+        ][self as usize]
+    }
+}
+
+/// `GucSource`: where the current value came from; a value only replaces
+/// one from the same or a lower source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Default,
+    DynamicDefault,
+    EnvVar,
+    File,
+    Argv,
+    Global,
+    Database,
+    User,
+    DatabaseUser,
+    Client,
+    Override,
+    Interactive,
+    Test,
+    Session,
+}
+
+impl Source {
+    /// `GucSource_Names` (pg_settings.source).
+    pub fn name(self) -> &'static str {
+        [
+            "default",
+            "default",
+            "environment variable",
+            "configuration file",
+            "command line",
+            "global",
+            "database",
+            "user",
+            "database user",
+            "client",
+            "override",
+            "interactive",
+            "test",
+            "session",
+        ][self as usize]
+    }
+}
+
+/// `GucAction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Regular SET.
+    Set,
+    /// SET LOCAL.
+    Local,
+    /// Function SET clause, or a temporary assignment.
+    Save,
+}
+
+/// One enum option (`config_enum_entry`). `val` is the index of the first
+/// option with the same C value, so aliases share it.
+#[derive(Debug)]
+pub struct EnumOpt {
+    pub name: &'static str,
+    pub val: u16,
+    pub hidden: bool,
+}
+
+#[derive(Debug)]
+pub enum Kind {
+    Bool {
+        boot: bool,
+    },
+    Int {
+        boot: i32,
+        min: i32,
+        max: i32,
+    },
+    Real {
+        boot: f64,
+        min: f64,
+        max: f64,
+    },
+    Str {
+        boot: Option<&'static str>,
+    },
+    Enum {
+        boot: u16,
+        options: &'static [EnumOpt],
+    },
+}
+
+/// A parameter definition (`config_generic`'s static part).
+#[derive(Debug)]
+pub struct Def {
+    pub name: &'static str,
+    pub context: Context,
+    pub flags: u32,
+    pub short_desc: &'static str,
+    pub kind: Kind,
+}
+
+include!(concat!(env!("OUT_DIR"), "/tables.rs"));
+
+/// The definition used for custom `prefix.name` placeholders.
+static PLACEHOLDER: Def = Def {
+    name: "",
+    context: Context::Userset,
+    flags: GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER,
+    short_desc: "GUC placeholder variable",
+    kind: Kind::Str { boot: None },
+};
+
+/// Obsolete names mapped to current ones (`map_old_guc_names`).
+const OLD_NAMES: &[(&str, &str)] = &[
+    ("sort_mem", "work_mem"),
+    ("vacuum_mem", "maintenance_work_mem"),
+    ("ssl_ecdh_curve", "ssl_groups"),
+];
+
+/// A parameter value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    Bool(bool),
+    Int(i32),
+    Real(f64),
+    /// `None` is C's NULL (placeholders and a few boot values).
+    Str(Option<String>),
+    /// Index into the definition's options (see [`EnumOpt::val`]).
+    Enum(u16),
+}
+
+/// What `set_config_option` did (upstream's +1 / -1 / 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetResult {
+    Applied,
+    /// Valid, but not applied (lower-priority source, or a check only).
+    NotApplied,
+    /// Invalid, reported below ERROR (see [`Guc::take_messages`]).
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StackState {
+    Save,
+    Set,
+    Local,
+    SetLocal,
+}
+
+/// `GucStack`.
+#[derive(Clone, Debug)]
+struct Stack {
+    nest_level: u32,
+    state: StackState,
+    prior: Val,
+    source: Source,
+    scontext: Context,
+    masked: Val,
+    masked_scontext: Context,
+}
+
+/// Per-variable state.
+#[derive(Clone, Debug)]
+struct Var {
+    val: Val,
+    reset: Val,
+    source: Source,
+    reset_source: Source,
+    scontext: Context,
+    reset_scontext: Context,
+    stack: Vec<Stack>,
+    sourcefile: Option<(String, u32)>,
+    pending_restart: bool,
+    needs_report: bool,
+    last_reported: Option<String>,
+}
+
+/// One session's (or the postmaster's) parameter state.
+#[derive(Clone, Debug)]
+pub struct Guc {
+    vars: Vec<Var>,
+    /// Placeholders, indexed after `vars`.
+    custom: Vec<(String, Var)>,
+    nest_level: u32,
+    reserved_prefixes: Vec<String>,
+    /// Variables to report, pushed in order; reported newest first.
+    report_list: Vec<usize>,
+    reporting: bool,
+    messages: Vec<PgError>,
+    pub(crate) data_dir: Option<PathBuf>,
+    /// A backend (set by [`Guc::start_backend`]), not the postmaster.
+    backend: bool,
+}
+
+/// `guc_name_compare`: ASCII-only case folding.
+fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn boot_val(def: &Def) -> Val {
+    match def.kind {
+        Kind::Bool { boot } => Val::Bool(boot),
+        Kind::Int { boot, .. } => Val::Int(boot),
+        Kind::Real { boot, .. } => Val::Real(boot),
+        Kind::Str { boot } => Val::Str(boot.map(str::to_string)),
+        Kind::Enum { boot, .. } => Val::Enum(boot),
+    }
+}
+
+fn new_var(val: Val) -> Var {
+    Var {
+        reset: val.clone(),
+        val,
+        source: Source::Default,
+        reset_source: Source::Default,
+        scontext: Context::Internal,
+        reset_scontext: Context::Internal,
+        stack: Vec::new(),
+        sourcefile: None,
+        pending_restart: false,
+        needs_report: false,
+        last_reported: None,
+    }
+}
+
+/// `valid_custom_variable_name`: two or more identifiers separated by dots.
+fn valid_custom_name(name: &str) -> bool {
+    let mut saw_sep = false;
+    let mut start = true;
+    for c in name.bytes() {
+        if c == b'.' {
+            if start {
+                return false;
+            }
+            saw_sep = true;
+            start = true;
+        } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            start = false;
+        } else if !start && (c.is_ascii_digit() || c == b'$') {
+        } else {
+            return false;
+        }
+    }
+    !start && saw_sep
+}
+
+fn enum_name(def: &Def, v: u16) -> &'static str {
+    match def.kind {
+        Kind::Enum { options, .. } => options[v as usize].name,
+        _ => unreachable!(),
+    }
+}
+
+/// `config_enum_get_options` as the HINT for a bad enum value.
+fn enum_hint(options: &[EnumOpt]) -> String {
+    let names: Vec<&str> = options
+        .iter()
+        .filter(|o| !o.hidden)
+        .map(|o| o.name)
+        .collect();
+    format!("Available values: {}.", names.join(", "))
+}
+
+/// `truncate_identifier` for UTF-8: at most NAMEDATALEN-1 bytes.
+pub(crate) fn truncate_identifier(s: &mut String) -> bool {
+    if s.len() < 64 {
+        return false;
+    }
+    let mut n = 63;
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    s.truncate(n);
+    true
+}
+
+impl Default for Guc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Guc {
+    /// `InitializeGUCOptions`: every parameter at its boot value, plus the
+    /// transaction-mode overrides.
+    pub fn new() -> Guc {
+        let mut g = Guc {
+            vars: DEFS.iter().map(|d| new_var(boot_val(d))).collect(),
+            custom: Vec::new(),
+            nest_level: 0,
+            reserved_prefixes: Vec::new(),
+            report_list: Vec::new(),
+            reporting: false,
+            messages: Vec::new(),
+            data_dir: None,
+            backend: false,
+        };
+        for (n, v) in [
+            ("transaction_isolation", "read committed"),
+            ("transaction_read_only", "no"),
+            ("transaction_deferrable", "no"),
+        ] {
+            g.set_internal(n, v, Context::Postmaster, Source::Override);
+        }
+        // ponytail: upstream derives this from the stack rlimit
+        // (InitializeGUCOptionsFromEnvironment); 2MB is what an 8MB main
+        // thread stack gives. Connection threads need >= 2MB + slop stacks.
+        g.set_internal(
+            "max_stack_depth",
+            "2048",
+            Context::Postmaster,
+            Source::DynamicDefault,
+        );
+        g
+    }
+
+    /// The environment part of `InitializeGUCOptionsFromEnvironment`
+    /// (`PGPORT`, `PGDATESTYLE`, `PGCLIENTENCODING`).
+    pub fn apply_environment(&mut self, getenv: impl Fn(&str) -> Option<String>) {
+        for (var, guc) in [
+            ("PGPORT", "port"),
+            ("PGDATESTYLE", "datestyle"),
+            ("PGCLIENTENCODING", "client_encoding"),
+        ] {
+            if let Some(v) = getenv(var) {
+                self.set_internal(guc, &v, Context::Postmaster, Source::EnvVar);
+            }
+        }
+    }
+
+    /// `SetConfigOption`: errors below ERROR go to the messages.
+    pub(crate) fn set_internal(&mut self, name: &str, value: &str, ctx: Context, src: Source) {
+        if let Err(e) = self.set(name, Some(value), ctx, src, Action::Set) {
+            self.messages.push(e);
+        }
+    }
+
+    fn def(&self, id: usize) -> &'static Def {
+        DEFS.get(id).unwrap_or(&PLACEHOLDER)
+    }
+
+    fn name(&self, id: usize) -> &str {
+        match DEFS.get(id) {
+            Some(d) => d.name,
+            None => &self.custom[id - DEFS.len()].0,
+        }
+    }
+
+    fn var(&self, id: usize) -> &Var {
+        match self.vars.get(id) {
+            Some(v) => v,
+            None => &self.custom[id - DEFS.len()].1,
+        }
+    }
+
+    fn var_mut(&mut self, id: usize) -> &mut Var {
+        let n = self.vars.len();
+        match self.vars.get_mut(id) {
+            Some(v) => v,
+            None => &mut self.custom[id - n].1,
+        }
+    }
+
+    /// Index of a built-in or placeholder parameter, by case-insensitive
+    /// name or obsolete alias.
+    fn lookup(&self, name: &str) -> Option<usize> {
+        if let Ok(i) = DEFS.binary_search_by(|d| name_cmp(d.name, name)) {
+            return Some(i);
+        }
+        if let Some(i) = self
+            .custom
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return Some(DEFS.len() + i);
+        }
+        OLD_NAMES
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(name))
+            .and_then(|(_, new)| self.lookup(new))
+    }
+
+    /// Report `e` at `elevel`: ERROR and up are returned, lower levels
+    /// are queued as messages.
+    fn ereport(&mut self, elevel: Severity, mut e: PgError) -> Result<(), PgError> {
+        e.severity = elevel;
+        if elevel >= Severity::Error {
+            Err(e)
+        } else {
+            self.messages.push(e);
+            Ok(())
+        }
+    }
+
+    /// `assignable_custom_variable_name`, reporting at `elevel`.
+    fn assignable_custom_name(
+        &mut self,
+        name: &str,
+        skip_errors: bool,
+        elevel: Severity,
+    ) -> Result<bool, PgError> {
+        let Some(dot) = name.find('.') else {
+            if !skip_errors {
+                let e = error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "unrecognized configuration parameter \"%s\"", name
+                );
+                self.ereport(elevel, e)?;
+            }
+            return Ok(false);
+        };
+        if !valid_custom_name(name) {
+            if !skip_errors {
+                let e = error!(
+                    sqlstate::INVALID_NAME,
+                    "invalid configuration parameter name \"%s\"", name
+                )
+                .detail(
+                    "Custom parameter names must be two or more simple identifiers separated by dots.",
+                    vec![],
+                );
+                self.ereport(elevel, e)?;
+            }
+            return Ok(false);
+        }
+        if let Some(p) = self.reserved_prefixes.iter().find(|p| **p == name[..dot]) {
+            if !skip_errors {
+                let e = error!(
+                    sqlstate::INVALID_NAME,
+                    "invalid configuration parameter name \"%s\"", name
+                )
+                .detail("\"%s\" is a reserved prefix.", args![p]);
+                self.ereport(elevel, e)?;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `find_option`.
+    fn find_option(
+        &mut self,
+        name: &str,
+        create_placeholders: bool,
+        skip_errors: bool,
+        elevel: Severity,
+    ) -> Result<Option<usize>, PgError> {
+        if let Some(id) = self.lookup(name) {
+            return Ok(Some(id));
+        }
+        if create_placeholders {
+            if self.assignable_custom_name(name, skip_errors, elevel)? {
+                self.custom
+                    .push((name.to_string(), new_var(Val::Str(None))));
+                return Ok(Some(DEFS.len() + self.custom.len() - 1));
+            }
+            return Ok(None);
+        }
+        if !skip_errors {
+            let e = error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "unrecognized configuration parameter \"%s\"", name
+            );
+            self.ereport(elevel, e)?;
+        }
+        Ok(None)
+    }
+
+    /// `MarkGUCPrefixReserved`: drop placeholders under `prefix` (with a
+    /// WARNING each) and refuse new ones.
+    pub fn mark_prefix_reserved(&mut self, prefix: &str) {
+        let mut kept = Vec::new();
+        for (n, v) in std::mem::take(&mut self.custom) {
+            if n.len() > prefix.len() && n.starts_with(prefix) && n.as_bytes()[prefix.len()] == b'.'
+            {
+                self.messages.push(
+                    errors::report!(
+                        Warning,
+                        sqlstate::INVALID_NAME,
+                        "invalid configuration parameter name \"%s\", removing it",
+                        n.as_str()
+                    )
+                    .detail("\"%s\" is now a reserved prefix.", args![prefix]),
+                );
+            } else {
+                kept.push((n, v));
+            }
+        }
+        // Placeholder ids shift; nothing may hold one across this call.
+        self.report_list.retain(|&i| i < DEFS.len());
+        self.custom = kept;
+        self.reserved_prefixes.push(prefix.to_string());
+    }
+
+    /// `parse_and_validate_value`, including the check hook. `Ok(None)` means
+    /// the error was reported below ERROR.
+    fn parse_and_validate(
+        &mut self,
+        id: usize,
+        value: &str,
+        source: Source,
+        elevel: Severity,
+    ) -> Result<Option<Val>, PgError> {
+        let def = self.def(id);
+        let name = self.name(id).to_string();
+        let invalid = |hint: Option<&'static str>| {
+            let e = error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid value for parameter \"%s\": \"%s\"",
+                name.as_str(),
+                value
+            );
+            match hint {
+                Some(h) => e.hint(h, vec![]),
+                None => e,
+            }
+        };
+        let unit = value::unit_name(def.flags);
+        let (unitspace, unit) = match unit {
+            Some(u) => (" ", u),
+            None => ("", ""),
+        };
+        let mut v = match def.kind {
+            Kind::Bool { .. } => match types::parse_bool(value) {
+                Some(b) => Val::Bool(b),
+                None => {
+                    let e = error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "parameter \"%s\" requires a Boolean value",
+                        name.as_str()
+                    );
+                    self.ereport(elevel, e)?;
+                    return Ok(None);
+                }
+            },
+            Kind::Int { min, max, .. } => match value::parse_int(value, def.flags) {
+                Err(h) => {
+                    self.ereport(elevel, invalid(h))?;
+                    return Ok(None);
+                }
+                Ok(n) if n < min || n > max => {
+                    let e = error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "%d%s%s is outside the valid range for parameter \"%s\" (%d%s%s .. %d%s%s)",
+                        n,
+                        unitspace,
+                        unit,
+                        name.as_str(),
+                        min,
+                        unitspace,
+                        unit,
+                        max,
+                        unitspace,
+                        unit
+                    );
+                    self.ereport(elevel, e)?;
+                    return Ok(None);
+                }
+                Ok(n) => Val::Int(n),
+            },
+            Kind::Real { min, max, .. } => match value::parse_real(value, def.flags) {
+                Err(h) => {
+                    self.ereport(elevel, invalid(h))?;
+                    return Ok(None);
+                }
+                Ok(n) if n < min || n > max => {
+                    let e = error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "%g%s%s is outside the valid range for parameter \"%s\" (%g%s%s .. %g%s%s)",
+                        n,
+                        unitspace,
+                        unit,
+                        name.as_str(),
+                        min,
+                        unitspace,
+                        unit,
+                        max,
+                        unitspace,
+                        unit
+                    );
+                    self.ereport(elevel, e)?;
+                    return Ok(None);
+                }
+                Ok(n) => Val::Real(n),
+            },
+            Kind::Str { .. } => {
+                let mut s = value.to_string();
+                if def.flags & GUC_IS_NAME != 0 && truncate_identifier(&mut s) {
+                    self.messages.push(errors::report!(
+                        Notice,
+                        sqlstate::NAME_TOO_LONG,
+                        "identifier \"%s\" will be truncated to \"%s\"",
+                        value,
+                        s.as_str()
+                    ));
+                }
+                Val::Str(Some(s))
+            }
+            Kind::Enum { options, .. } => {
+                match options.iter().find(|o| o.name.eq_ignore_ascii_case(value)) {
+                    Some(o) => Val::Enum(o.val),
+                    None => {
+                        let e = invalid(None).hint("%s", args![enum_hint(options)]);
+                        self.ereport(elevel, e)?;
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        if !self.call_check_hook(id, &mut v, source, elevel)? {
+            return Ok(None);
+        }
+        Ok(Some(v))
+    }
+
+    /// `call_*_check_hook`: run the hook and report its failure.
+    fn call_check_hook(
+        &mut self,
+        id: usize,
+        v: &mut Val,
+        source: Source,
+        elevel: Severity,
+    ) -> Result<bool, PgError> {
+        let name = self.name(id).to_string();
+        let Err(h) = hooks::check(self, &name, v, source) else {
+            return Ok(true);
+        };
+        let mut e = match h.msg {
+            Some(m) => PgError::new(Severity::Error, h.code, m.id, m.args),
+            None => {
+                let n = name.as_str();
+                match v {
+                    Val::Bool(b) => error!(
+                        h.code,
+                        "invalid value for parameter \"%s\": %d", n, *b as i32
+                    ),
+                    Val::Int(i) => error!(h.code, "invalid value for parameter \"%s\": %d", n, *i),
+                    Val::Real(r) => error!(h.code, "invalid value for parameter \"%s\": %g", n, *r),
+                    Val::Str(s) => error!(
+                        h.code,
+                        "invalid value for parameter \"%s\": \"%s\"",
+                        n,
+                        s.as_deref().unwrap_or("")
+                    ),
+                    Val::Enum(x) => error!(
+                        h.code,
+                        "invalid value for parameter \"%s\": \"%s\"",
+                        n,
+                        enum_name(self.def(id), *x)
+                    ),
+                }
+            }
+        };
+        e.detail = h.detail;
+        e.hint = h.hint;
+        self.ereport(elevel, e)?;
+        Ok(false)
+    }
+
+    /// `set_config_option` with `changeVal = true` and the default error
+    /// level for `source`: ERROR for interactive sources (returned as `Err`),
+    /// WARNING for per-database/user settings and LOG for files and defaults
+    /// (queued as messages, with [`SetResult::Failed`]). `value: None` resets
+    /// (to the boot value when `source` is [`Source::Default`]).
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        context: Context,
+        source: Source,
+        action: Action,
+    ) -> Result<SetResult, PgError> {
+        self.set_ext(name, value, context, source, action, true, None, false)
+    }
+
+    /// Full `set_config_option`: `change_val = false` only checks;
+    /// `elevel` overrides the error level; `is_reload` is for restoring
+    /// another process's state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_ext(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        mut context: Context,
+        mut source: Source,
+        action: Action,
+        mut change_val: bool,
+        elevel: Option<Severity>,
+        is_reload: bool,
+    ) -> Result<SetResult, PgError> {
+        let elevel = elevel.unwrap_or(match source {
+            Source::Default | Source::File => Severity::Log,
+            Source::Global | Source::Database | Source::User | Source::DatabaseUser => {
+                Severity::Warning
+            }
+            _ => Severity::Error,
+        });
+        let Some(id) = self.find_option(name, true, false, elevel)? else {
+            return Ok(SetResult::Failed);
+        };
+        let def = self.def(id);
+        let rname = self.name(id).to_string();
+        let cant = |msg: &'static str| {
+            PgError::new(
+                Severity::Error,
+                sqlstate::CANT_CHANGE_RUNTIME_PARAM,
+                msg,
+                args![rname.as_str()],
+            )
+        };
+        let mut prohibit_value_change = false;
+        let denied = || {
+            error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to set parameter \"%s\"",
+                rname.as_str()
+            )
+        };
+        match def.context {
+            Context::Internal if context != Context::Internal => {
+                self.ereport(elevel, cant("parameter \"%s\" cannot be changed"))?;
+                return Ok(SetResult::Failed);
+            }
+            Context::Postmaster if context == Context::Sighup => prohibit_value_change = true,
+            Context::Postmaster if context != Context::Postmaster => {
+                self.ereport(
+                    elevel,
+                    cant("parameter \"%s\" cannot be changed without restarting the server"),
+                )?;
+                return Ok(SetResult::Failed);
+            }
+            Context::Sighup if context != Context::Sighup && context != Context::Postmaster => {
+                self.ereport(elevel, cant("parameter \"%s\" cannot be changed now"))?;
+                return Ok(SetResult::Failed);
+            }
+            Context::SuBackend | Context::Backend => {
+                // ponytail: pg_parameter_aclcheck needs the catalog; no
+                // GRANT SET ON PARAMETER yet, so non-superusers are denied.
+                if def.context == Context::SuBackend && context == Context::Backend {
+                    self.ereport(elevel, denied())?;
+                    return Ok(SetResult::Failed);
+                }
+                if context == Context::Sighup {
+                    // A running backend ignores config-file changes to these.
+                    if change_val && !is_reload && self.backend {
+                        return Ok(SetResult::NotApplied);
+                    }
+                } else if context != Context::Postmaster
+                    && context != Context::Backend
+                    && context != Context::SuBackend
+                    && source != Source::Client
+                {
+                    self.ereport(
+                        elevel,
+                        cant("parameter \"%s\" cannot be set after connection start"),
+                    )?;
+                    return Ok(SetResult::Failed);
+                }
+            }
+            Context::Suset if context == Context::Userset || context == Context::Backend => {
+                self.ereport(elevel, denied())?;
+                return Ok(SetResult::Failed);
+            }
+            _ => {}
+        }
+        // ponytail: GUC_NOT_WHILE_SEC_REST and parallel-mode checks need the
+        // executor's security context; add them with SECURITY DEFINER.
+        if def.flags & GUC_NO_RESET != 0 {
+            if value.is_none() {
+                let e = error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "parameter \"%s\" cannot be reset",
+                    rname.as_str()
+                );
+                self.ereport(elevel, e)?;
+                return Ok(SetResult::Failed);
+            }
+            if action == Action::Save {
+                let e = error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "parameter \"%s\" cannot be set locally in functions",
+                    rname.as_str()
+                );
+                self.ereport(elevel, e)?;
+                return Ok(SetResult::Failed);
+            }
+        }
+
+        let make_default = change_val
+            && source <= Source::Override
+            && (value.is_some() || source == Source::Default);
+        if self.var(id).source > source {
+            if change_val && !make_default {
+                return Ok(SetResult::NotApplied);
+            }
+            change_val = false;
+        }
+
+        let (orig_context, orig_source) = (context, source);
+        let newval = if let Some(v) = value {
+            match self.parse_and_validate(id, v, source, elevel)? {
+                Some(v) => v,
+                None => return Ok(SetResult::Failed),
+            }
+        } else if source == Source::Default {
+            let mut v = boot_val(def);
+            if !self.call_check_hook(id, &mut v, source, elevel)? {
+                return Ok(SetResult::Failed);
+            }
+            v
+        } else {
+            let var = self.var(id);
+            source = var.reset_source;
+            context = var.reset_scontext;
+            var.reset.clone()
+        };
+
+        if prohibit_value_change {
+            let var = self.var_mut(id);
+            let different = match (&var.val, &newval) {
+                (Val::Str(a), Val::Str(b)) => a.is_none() || b.is_none() || a != b,
+                (a, b) => a != b,
+            };
+            if different {
+                var.pending_restart = true;
+                self.ereport(
+                    elevel,
+                    cant("parameter \"%s\" cannot be changed without restarting the server"),
+                )?;
+                return Ok(SetResult::Failed);
+            }
+            var.pending_restart = false;
+            return Ok(SetResult::NotApplied);
+        }
+
+        if change_val {
+            if !make_default {
+                self.push_old_value(id, action);
+            }
+            let var = self.var_mut(id);
+            var.val = newval.clone();
+            var.source = source;
+            var.scontext = context;
+            // SET SESSION AUTHORIZATION also does SET ROLE NONE (RESET ROLE
+            // for a reset), with the same lifespan.
+            if !is_reload && rname == "session_authorization" {
+                self.set_ext(
+                    "role",
+                    value.map(|_| "none"),
+                    orig_context,
+                    if orig_source == Source::Override {
+                        Source::DynamicDefault
+                    } else {
+                        orig_source
+                    },
+                    action,
+                    true,
+                    Some(elevel),
+                    is_reload,
+                )?;
+            }
+        }
+        if make_default {
+            let var = self.var_mut(id);
+            if var.reset_source <= source {
+                var.reset = newval.clone();
+                var.reset_source = source;
+                var.reset_scontext = context;
+            }
+            for st in var.stack.iter_mut() {
+                if st.source <= source {
+                    st.prior = newval.clone();
+                    st.source = source;
+                    st.scontext = context;
+                }
+            }
+        }
+        if change_val {
+            self.mark_report(id);
+            Ok(SetResult::Applied)
+        } else {
+            Ok(SetResult::NotApplied)
+        }
+    }
+
+    fn mark_report(&mut self, id: usize) {
+        if self.def(id).flags & GUC_REPORT != 0 && !self.var(id).needs_report {
+            self.var_mut(id).needs_report = true;
+            self.report_list.push(id);
+        }
+    }
+
+    /// `push_old_value`.
+    fn push_old_value(&mut self, id: usize, action: Action) {
+        let level = self.nest_level;
+        if level == 0 {
+            return;
+        }
+        let var = self.var_mut(id);
+        if let Some(st) = var.stack.last_mut().filter(|s| s.nest_level >= level) {
+            match action {
+                Action::Set => st.state = StackState::Set,
+                Action::Local => {
+                    if st.state == StackState::Set {
+                        st.masked_scontext = var.scontext;
+                        st.masked = var.val.clone();
+                        st.state = StackState::SetLocal;
+                    }
+                }
+                Action::Save => {}
+            }
+            return;
+        }
+        var.stack.push(Stack {
+            nest_level: level,
+            state: match action {
+                Action::Set => StackState::Set,
+                Action::Local => StackState::Local,
+                Action::Save => StackState::Save,
+            },
+            prior: var.val.clone(),
+            source: var.source,
+            scontext: var.scontext,
+            masked: var.val.clone(),
+            masked_scontext: var.scontext,
+        });
+    }
+
+    /// `AtStart_GUC`: called at main-transaction start.
+    pub fn start_transaction(&mut self) {
+        if self.nest_level != 0 {
+            self.messages.push(errors::report!(
+                Warning,
+                sqlstate::INTERNAL_ERROR,
+                "GUC nest level = %d at transaction start",
+                self.nest_level
+            ));
+        }
+        self.nest_level = 1;
+    }
+
+    /// `NewGUCNestLevel`: at subtransaction start, function entry with SET
+    /// clauses, etc. Returns the new level for [`Guc::end_nest_level`].
+    pub fn new_nest_level(&mut self) -> u32 {
+        self.nest_level += 1;
+        self.nest_level
+    }
+
+    /// Current nest level (1 inside a main transaction).
+    pub fn nest_level(&self) -> u32 {
+        self.nest_level
+    }
+
+    /// `AtEOXact_GUC`: leave nest levels `>= level` (1 = the main
+    /// transaction), keeping or undoing their settings.
+    pub fn end_nest_level(&mut self, commit: bool, level: u32) {
+        for id in 0..self.vars.len() + self.custom.len() {
+            let mut changed = false;
+            loop {
+                let var = self.var_mut(id);
+                let Some(st) = var.stack.last().cloned() else {
+                    break;
+                };
+                if st.nest_level < level {
+                    break;
+                }
+                let n = var.stack.len();
+                let prev_level = (n >= 2).then(|| var.stack[n - 2].nest_level);
+                let (mut restore_prior, mut restore_masked) = (false, false);
+                if !commit || st.state == StackState::Save {
+                    restore_prior = true;
+                } else if st.nest_level == 1 {
+                    match st.state {
+                        StackState::SetLocal => restore_masked = true,
+                        StackState::Set => {}
+                        _ => restore_prior = true,
+                    }
+                } else if prev_level.is_none_or(|p| p < st.nest_level - 1) {
+                    // Just move this entry down a level.
+                    var.stack[n - 1].nest_level -= 1;
+                    continue;
+                } else {
+                    // Merge into the previous entry (see guc README).
+                    let prev = &mut var.stack[n - 2];
+                    match st.state {
+                        StackState::Save => unreachable!(),
+                        StackState::Set => prev.state = StackState::Set,
+                        StackState::Local => {
+                            if prev.state == StackState::Set {
+                                prev.masked_scontext = st.scontext;
+                                prev.masked = st.prior.clone();
+                                prev.state = StackState::SetLocal;
+                            }
+                        }
+                        StackState::SetLocal => {
+                            prev.masked_scontext = st.masked_scontext;
+                            prev.masked = st.masked.clone();
+                            prev.state = StackState::SetLocal;
+                        }
+                    }
+                }
+                if restore_prior || restore_masked {
+                    let (v, src, ctx) = if restore_masked {
+                        (st.masked, Source::Session, st.masked_scontext)
+                    } else {
+                        (st.prior, st.source, st.scontext)
+                    };
+                    if var.val != v {
+                        var.val = v;
+                        changed = true;
+                    }
+                    var.source = src;
+                    var.scontext = ctx;
+                }
+                var.stack.pop();
+            }
+            if changed {
+                self.mark_report(id);
+            }
+        }
+        self.nest_level = level.saturating_sub(1);
+    }
+
+    /// `ResetAllOptions` (RESET ALL).
+    pub fn reset_all(&mut self) {
+        for id in 0..self.vars.len() + self.custom.len() {
+            let def = self.def(id);
+            if !matches!(def.context, Context::Suset | Context::Userset)
+                || def.flags & GUC_NO_RESET_ALL != 0
+                || self.var(id).source <= Source::Override
+            {
+                continue;
+            }
+            self.push_old_value(id, Action::Set);
+            let var = self.var_mut(id);
+            var.val = var.reset.clone();
+            var.source = var.reset_source;
+            var.scontext = var.reset_scontext;
+            self.mark_report(id);
+        }
+    }
+
+    /// `ShowGUCOption`: the value as SHOW prints it (`use_units`), or as
+    /// `pg_settings.setting` prints it (raw numbers).
+    fn show_option(&self, id: usize, use_units: bool) -> String {
+        let def = self.def(id);
+        if let Some(s) = hooks::show(self, def.name) {
+            return s;
+        }
+        match &self.var(id).val {
+            Val::Int(i) => value::show_int(*i, def.flags, use_units),
+            Val::Real(r) => value::show_real(*r, def.flags, use_units),
+            v => raw_string(def, v),
+        }
+    }
+
+    /// `GetConfigOptionByName`: SHOW's value and the canonical spelling of
+    /// the name. Unknown names are an ERROR.
+    ///
+    /// ponytail: GUC_SUPERUSER_ONLY visibility (pg_read_all_settings) needs
+    /// roles; everyone can see everything for now.
+    pub fn show(&mut self, name: &str) -> Result<(String, String), PgError> {
+        let id = self
+            .find_option(name, false, false, Severity::Error)?
+            .unwrap();
+        Ok((self.name(id).to_string(), self.show_option(id, true)))
+    }
+
+    /// Like [`Guc::show`] but `None` for unknown names
+    /// (`current_setting(name, true)`).
+    pub fn show_opt(&self, name: &str) -> Option<String> {
+        self.lookup(name).map(|id| self.show_option(id, true))
+    }
+
+    /// SHOW ALL: (name, setting, description), sorted by name, without
+    /// GUC_NO_SHOW_ALL parameters.
+    pub fn show_all(&self) -> Vec<(&str, String, &'static str)> {
+        let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
+            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0)
+            .collect();
+        ids.sort_by(|&a, &b| name_cmp(self.name(a), self.name(b)));
+        ids.into_iter()
+            .map(|i| {
+                (
+                    self.name(i),
+                    self.show_option(i, true),
+                    self.def(i).short_desc,
+                )
+            })
+            .collect()
+    }
+
+    /// `GetConfigOption`: the raw value, no units or show hook (`None` if
+    /// unknown).
+    pub fn get(&self, name: &str) -> Option<String> {
+        let id = self.lookup(name)?;
+        Some(raw_string(self.def(id), &self.var(id).val))
+    }
+
+    /// `GetConfigOptionResetString`.
+    pub fn reset_string(&self, name: &str) -> Option<String> {
+        let id = self.lookup(name)?;
+        Some(raw_string(self.def(id), &self.var(id).reset))
+    }
+
+    /// The definition of a parameter (`None` for unknown names and
+    /// placeholders, whose definition is generic).
+    pub fn definition(name: &str) -> Option<&'static Def> {
+        DEFS.binary_search_by(|d| name_cmp(d.name, name))
+            .ok()
+            .map(|i| &DEFS[i])
+    }
+
+    /// Current value's source.
+    pub fn source(&self, name: &str) -> Option<Source> {
+        self.lookup(name).map(|id| self.var(id).source)
+    }
+
+    /// File and line the current value came from.
+    pub fn sourcefile(&self, name: &str) -> Option<(&str, u32)> {
+        let (f, l) = self.var(self.lookup(name)?).sourcefile.as_ref()?;
+        Some((f, *l))
+    }
+
+    pub(crate) fn set_sourcefile(&mut self, name: &str, file: &str, line: u32) {
+        if let Some(id) = self.lookup(name) {
+            self.var_mut(id).sourcefile = Some((file.to_string(), line));
+        }
+    }
+
+    /// The raw value of a built-in parameter. Panics on an unknown name:
+    /// that is a bug in the caller.
+    pub fn value(&self, name: &str) -> &Val {
+        &self.var(self.lookup(name).expect("unknown GUC")).val
+    }
+
+    /// A built-in bool parameter's value.
+    pub fn bool(&self, name: &str) -> bool {
+        match self.value(name) {
+            Val::Bool(b) => *b,
+            v => panic!("{name} is not bool: {v:?}"),
+        }
+    }
+
+    /// A built-in int parameter's value, in its base unit.
+    pub fn int(&self, name: &str) -> i32 {
+        match self.value(name) {
+            Val::Int(i) => *i,
+            v => panic!("{name} is not int: {v:?}"),
+        }
+    }
+
+    /// A built-in real parameter's value, in its base unit.
+    pub fn real(&self, name: &str) -> f64 {
+        match self.value(name) {
+            Val::Real(r) => *r,
+            v => panic!("{name} is not real: {v:?}"),
+        }
+    }
+
+    /// A string parameter's value ("" for NULL).
+    pub fn str(&self, name: &str) -> &str {
+        match self.value(name) {
+            Val::Str(s) => s.as_deref().unwrap_or(""),
+            v => panic!("{name} is not a string: {v:?}"),
+        }
+    }
+
+    /// An enum parameter's canonical option name.
+    pub fn enum_str(&self, name: &str) -> &'static str {
+        let id = self.lookup(name).expect("unknown GUC");
+        match self.var(id).val {
+            Val::Enum(e) => enum_name(self.def(id), e),
+            ref v => panic!("{name} is not an enum: {v:?}"),
+        }
+    }
+
+    /// `BeginReportingGUCOptions`: start reporting, and return every
+    /// GUC_REPORT parameter as (name, value) in upstream's order (its GUC
+    /// hash table's iteration order).
+    pub fn begin_reporting(&mut self) -> Vec<(String, String)> {
+        self.reporting = true;
+        let mut ids: Vec<usize> = (0..DEFS.len())
+            .filter(|&i| DEFS[i].flags & GUC_REPORT != 0)
+            .collect();
+        // dynahash: bucket = guc_name_hash & (nbuckets - 1), chained in
+        // insertion (= table) order; nbuckets = next power of 2 >= n * 5/4.
+        let nbuckets = (DEFS.len() + DEFS.len() / 4).next_power_of_two() as u32;
+        ids.sort_by_key(|&i| (name_hash(DEFS[i].name) & (nbuckets - 1), i));
+        for &i in &ids {
+            self.vars[i].needs_report = false;
+        }
+        self.report_list.retain(|i| !ids.contains(i));
+        ids.into_iter().filter_map(|i| self.report(i)).collect()
+    }
+
+    /// `ReportChangedGUCOptions`: changed GUC_REPORT parameters to send as
+    /// ParameterStatus before the next ReadyForQuery.
+    pub fn take_reports(&mut self) -> Vec<(String, String)> {
+        if !self.reporting {
+            return Vec::new();
+        }
+        let list = std::mem::take(&mut self.report_list);
+        let mut out = Vec::new();
+        for id in list.into_iter().rev() {
+            self.var_mut(id).needs_report = false;
+            out.extend(self.report(id));
+        }
+        out
+    }
+
+    /// `ReportGUCOption`: Some if the value differs from the last report.
+    fn report(&mut self, id: usize) -> Option<(String, String)> {
+        let val = self.show_option(id, false);
+        let var = self.var_mut(id);
+        if var.last_reported.as_deref() == Some(&val) {
+            return None;
+        }
+        var.last_reported = Some(val.clone());
+        Some((self.name(id).to_string(), val))
+    }
+
+    /// Reports below ERROR queued since the last call.
+    pub fn take_messages(&mut self) -> Vec<PgError> {
+        std::mem::take(&mut self.messages)
+    }
+
+    /// The backend-start part of `InitPostgres` (InitializeSessionUserId,
+    /// process_startup_options, CheckMyDatabase): who we are, then the
+    /// startup packet's options, then the database encoding. Errors should
+    /// be reported to the client as FATAL.
+    ///
+    /// ponytail: pg_db_role_setting (ALTER ROLE/DATABASE SET) needs the
+    /// catalog; apply it between the options and the encoding when it lands.
+    pub fn start_backend(
+        &mut self,
+        user: &str,
+        superuser: bool,
+        options: &[(String, String)],
+        db_encoding: &str,
+    ) -> Result<(), PgError> {
+        self.backend = true;
+        self.set(
+            "session_authorization",
+            Some(user),
+            Context::Backend,
+            Source::Override,
+            Action::Set,
+        )?;
+        let su = if superuser { "on" } else { "off" };
+        self.set(
+            "is_superuser",
+            Some(su),
+            Context::Internal,
+            Source::DynamicDefault,
+            Action::Set,
+        )?;
+        let ctx = if superuser {
+            Context::SuBackend
+        } else {
+            Context::Backend
+        };
+        for (k, v) in options {
+            self.set(k, Some(v), ctx, Source::Client, Action::Set)?;
+        }
+        self.set(
+            "server_encoding",
+            Some(db_encoding),
+            Context::Internal,
+            Source::DynamicDefault,
+            Action::Set,
+        )?;
+        self.set(
+            "client_encoding",
+            Some(db_encoding),
+            Context::Backend,
+            Source::DynamicDefault,
+            Action::Set,
+        )?;
+        Ok(())
+    }
+
+    /// `flatten_set_variable_args`: the value string for
+    /// `SET name TO args` (`None` for an empty list, i.e. `TO DEFAULT`).
+    pub fn flatten_set_args(&self, name: &str, args: &[SetArg]) -> Result<Option<String>, PgError> {
+        if args.is_empty() {
+            return Ok(None);
+        }
+        let flags = self.lookup(name).map_or(0, |id| self.def(id).flags);
+        if flags & GUC_LIST_INPUT != 0 {
+            if let [SetArg::Null] = args {
+                return Ok(Some(String::new()));
+            }
+        } else if args.len() != 1 {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "SET %s takes only one argument", name
+            ));
+        }
+        let mut out = String::new();
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                out += ", ";
+            }
+            match a {
+                SetArg::Null => {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "NULL is an invalid value for %s", name
+                    ));
+                }
+                SetArg::Int(n) => out += &n.to_string(),
+                SetArg::Float(s) => out += s,
+                SetArg::Str(s) if flags & GUC_LIST_QUOTE != 0 => {
+                    out += &quote_identifier(s, self.bool("quote_all_identifiers"))
+                }
+                SetArg::Str(s) => out += s,
+                SetArg::Interval(s) => out += &format!("INTERVAL '{s}'"),
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// One argument of `SET name TO ...` (an `A_Const`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetArg {
+    Null,
+    Int(i32),
+    /// A numeric literal, as written.
+    Float(String),
+    /// A string literal or identifier.
+    Str(String),
+    /// `INTERVAL '...'` (SET TIME ZONE), already through interval_in/out.
+    Interval(String),
+}
+
+/// `quote_identifier` (ruleutils.c).
+pub fn quote_identifier(s: &str, quote_all: bool) -> String {
+    let b = s.as_bytes();
+    let safe = !quote_all
+        && b.first()
+            .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+        && parser::Keyword::lookup(s)
+            .is_none_or(|k| k.category() == parser::KeywordCategory::Unreserved);
+    if safe {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+fn raw_string(def: &Def, v: &Val) -> String {
+    match v {
+        Val::Bool(b) => (if *b { "on" } else { "off" }).into(),
+        Val::Int(i) => i.to_string(),
+        Val::Real(r) => errors::fmt_g(*r, 6),
+        Val::Str(s) => s.clone().unwrap_or_default(),
+        Val::Enum(e) => enum_name(def, *e).into(),
+    }
+}
+
+/// `guc_name_hash`.
+fn name_hash(name: &str) -> u32 {
+    name.bytes().fold(0u32, |h, c| {
+        h.rotate_left(5) ^ c.to_ascii_lowercase() as u32
+    })
+}
+
+/// Make an error message from a msgid with arguments (for hooks).
+pub(crate) fn msg(id: &'static str, args: Vec<errors::Arg>) -> Msg {
+    Msg { id, args }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_sorted_and_complete() {
+        assert!(
+            DEFS.windows(2)
+                .all(|w| name_cmp(w[0].name, w[1].name).is_lt())
+        );
+        assert!(Guc::definition("WORK_MEM").is_some());
+        assert_eq!(
+            DEFS.iter().filter(|d| d.flags & GUC_REPORT != 0).count(),
+            15
+        );
+    }
+
+    #[test]
+    fn report_order_matches_stock() {
+        // The order stock 19.0 sends ParameterStatus at startup.
+        let mut g = Guc::new();
+        let names: Vec<String> = g.begin_reporting().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names,
+            [
+                "IntervalStyle",
+                "search_path",
+                "is_superuser",
+                "standard_conforming_strings",
+                "session_authorization",
+                "client_encoding",
+                "server_version",
+                "server_encoding",
+                "in_hot_standby",
+                "integer_datetimes",
+                "TimeZone",
+                "application_name",
+                "default_transaction_read_only",
+                "scram_iterations",
+                "DateStyle",
+            ]
+        );
+    }
+}

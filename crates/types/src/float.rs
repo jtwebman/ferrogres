@@ -37,7 +37,7 @@ impl Float for f64 {
 /// then `inf`/`infinity`/`nan`/`nan(chars)` or decimal digits with optional
 /// point and exponent.
 // ponytail: no hex floats ("0x1p3"); glibc takes them, upstream calls them unportable.
-fn strtod_prefix(b: &[u8]) -> usize {
+pub fn strtod_prefix(b: &[u8]) -> usize {
     let mut i = matches!(b.first(), Some(b'+' | b'-')) as usize;
     let rest = &b[i..];
     let starts =

@@ -366,7 +366,7 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
                 match conv {
                     b'f' => format!("{:.*}", prec.unwrap_or(6), v),
                     b'e' => format!("{:.*e}", prec.unwrap_or(6), v),
-                    _ => v.to_string(), // ponytail: %g approximated by shortest repr; match C if a message needs it
+                    _ => fmt_g(v, prec.unwrap_or(6)),
                 }
             }
             _ => String::new(),
@@ -388,6 +388,35 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
         out.push_str(&s);
     }
     out
+}
+
+/// C `%.<prec>g` (glibc spelling of inf/nan).
+pub fn fmt_g(v: f64, prec: usize) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let a = v.abs();
+    if a.is_infinite() {
+        return format!("{sign}inf");
+    }
+    let p = prec.max(1) as i32;
+    let e = format!("{:.*e}", (p - 1) as usize, a);
+    let (mant, x) = e.split_once('e').unwrap();
+    let x: i32 = x.parse().unwrap();
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if x < -4 || x >= p {
+        let sgn = if x < 0 { '-' } else { '+' };
+        format!("{sign}{}e{sgn}{:02}", trim(mant), x.abs())
+    } else {
+        format!("{sign}{}", trim(&format!("{:.*}", (p - 1 - x) as usize, a)))
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +445,18 @@ mod tests {
             "1 -2 3 ff"
         );
         assert_eq!(printf("%.2f", &a(args![1.005f64])), "1.00");
+        assert_eq!(
+            printf(
+                "%g %g %g %g %g",
+                &a(args![10000.0, 1e-5, 1.5e300, 0.1, 123456789.0])
+            ),
+            "10000 1e-05 1.5e+300 0.1 1.23457e+08"
+        );
+        assert_eq!(printf("%g", &a(args![f64::MAX])), "1.79769e+308");
+        assert_eq!(
+            printf("x: %m", &a(args!["No such file"])),
+            "x: No such file"
+        );
         assert_eq!(
             printf("%s at end of input", &a(args![Msg::new("syntax error")])),
             "syntax error at end of input"

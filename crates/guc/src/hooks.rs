@@ -1,0 +1,531 @@
+//! Check and show hooks, for the parameters that don't need a catalog or
+//! a running server to validate.
+//!
+//! ponytail: hooks not here accept any value that passes the type checks:
+//! TimeZone/log_timezone (names shown as given, no offsets/abbrevs),
+//! timezone_abbreviations, lc_* (no setlocale check), role and
+//! session_authorization (no role lookup), default_text_search_config,
+//! default_table_access_method, default_tablespace, temp_tablespaces'
+//! catalog part, transaction_* (no snapshot/subxact state), client_encoding's
+//! conversion check, max_stack_depth's rlimit check, temp_buffers,
+//! backtrace_functions, debug_io_direct, log_connections,
+//! createrole_self_grant, restrict_nonsystem_relation_kind,
+//! wal_consistency_checking, synchronous_standby_names,
+//! synchronized_standby_slots, primary_slot_name and recovery_target*.
+//! Add each when its subsystem lands.
+
+use crate::{Guc, Msg, Source, Val, msg};
+use errors::{SqlState, args, sqlstate};
+
+pub(crate) struct HookErr {
+    pub code: SqlState,
+    /// Replaces the default "invalid value for parameter" message.
+    pub msg: Option<Msg>,
+    pub detail: Option<Msg>,
+    pub hint: Option<Msg>,
+}
+
+fn detail(m: Msg) -> HookErr {
+    HookErr {
+        code: sqlstate::INVALID_PARAMETER_VALUE,
+        msg: None,
+        detail: Some(m),
+        hint: None,
+    }
+}
+
+fn errmsg(code: SqlState, m: Msg) -> HookErr {
+    HookErr {
+        code,
+        msg: Some(m),
+        detail: None,
+        hint: None,
+    }
+}
+
+fn list_invalid() -> HookErr {
+    detail(msg("List syntax is invalid.", vec![]))
+}
+
+/// `scanner_isspace`.
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// `SplitIdentifierString` / `SplitGUCList`: `None` on a syntax error.
+fn split(s: &str, sep: u8, downcase: bool) -> Option<Vec<String>> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let skip = |i: &mut usize| {
+        while *i < b.len() && is_space(b[*i]) {
+            *i += 1;
+        }
+    };
+    skip(&mut i);
+    let mut out = Vec::new();
+    if i == b.len() {
+        return Some(out);
+    }
+    loop {
+        let mut name = if b.get(i) == Some(&b'"') {
+            let mut v = Vec::new();
+            i += 1;
+            loop {
+                let q = b[i..].iter().position(|&c| c == b'"')? + i;
+                v.extend_from_slice(&b[i..q]);
+                if b.get(q + 1) == Some(&b'"') {
+                    v.push(b'"');
+                    i = q + 2;
+                } else {
+                    i = q + 1;
+                    break;
+                }
+            }
+            String::from_utf8(v).ok()?
+        } else {
+            let st = i;
+            while i < b.len() && b[i] != sep && !is_space(b[i]) {
+                i += 1;
+            }
+            if i == st {
+                return None;
+            }
+            let t = &s[st..i];
+            if downcase {
+                t.to_ascii_lowercase()
+            } else {
+                t.to_string()
+            }
+        };
+        skip(&mut i);
+        let done = if b.get(i) == Some(&sep) {
+            i += 1;
+            skip(&mut i);
+            false
+        } else if i == b.len() {
+            true
+        } else {
+            return None;
+        };
+        if downcase {
+            crate::truncate_identifier(&mut name);
+        }
+        out.push(name);
+        if done {
+            return Some(out);
+        }
+    }
+}
+
+/// `SplitIdentifierString`: unquoted names are downcased and truncated.
+pub fn split_identifier_string(s: &str, sep: u8) -> Option<Vec<String>> {
+    split(s, sep, true)
+}
+
+/// `SplitGUCList`: like [`split_identifier_string`] without case folding.
+pub fn split_guc_list(s: &str, sep: u8) -> Option<Vec<String>> {
+    split(s, sep, false)
+}
+
+/// `pg_clean_ascii`: bytes outside printable ASCII become `\xNN`.
+fn clean_ascii(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.bytes() {
+        if (32..=126).contains(&c) {
+            out.push(c as char);
+        } else {
+            out += &format!("\\x{c:02x}");
+        }
+    }
+    out
+}
+
+/// `canonicalize_path` (Unix): collapse `//`, `.`, and `..` where possible,
+/// drop trailing slashes.
+pub(crate) fn canonicalize_path(p: &str) -> String {
+    let abs = p.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            ".." if abs => {}
+            c => parts.push(c),
+        }
+    }
+    let j = parts.join("/");
+    match (abs, j.is_empty()) {
+        (true, _) => format!("/{j}"),
+        (false, true) => ".".into(),
+        (false, false) => j,
+    }
+}
+
+/// `check_datestyle`: canonical "Style, Order".
+fn datestyle(g: &Guc, s: &str) -> Result<String, HookErr> {
+    let cur = g.str("DateStyle");
+    let (style, order) = cur.split_once(", ").unwrap_or(("ISO", "MDY"));
+    let (mut style, mut order) = (style.to_string(), order.to_string());
+    let (mut have_style, mut have_order, mut ok) = (false, false, true);
+    let list = split_identifier_string(s, b',').ok_or_else(list_invalid)?;
+    let starts = |t: &str, p: &str| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p);
+    for tok in &list {
+        let t = tok.as_str();
+        let mut set_style = |new: &str| {
+            if have_style && style != new {
+                ok = false;
+            }
+            style = new.into();
+            have_style = true;
+        };
+        if t.eq_ignore_ascii_case("ISO") {
+            set_style("ISO");
+        } else if t.eq_ignore_ascii_case("SQL") {
+            set_style("SQL");
+        } else if starts(t, "POSTGRES") {
+            set_style("Postgres");
+        } else if t.eq_ignore_ascii_case("GERMAN") {
+            set_style("German");
+            if !have_order {
+                order = "DMY".into();
+            }
+        } else if t.eq_ignore_ascii_case("YMD")
+            || t.eq_ignore_ascii_case("DMY")
+            || starts(t, "EURO")
+            || t.eq_ignore_ascii_case("MDY")
+            || t.eq_ignore_ascii_case("US")
+            || starts(t, "NONEURO")
+        {
+            let new = if t.eq_ignore_ascii_case("YMD") {
+                "YMD"
+            } else if t.eq_ignore_ascii_case("DMY") || (starts(t, "EURO")) {
+                "DMY"
+            } else {
+                "MDY"
+            };
+            if have_order && order != new {
+                ok = false;
+            }
+            order = new.into();
+            have_order = true;
+        } else if t.eq_ignore_ascii_case("DEFAULT") {
+            let sub = datestyle(g, &g.reset_string("DateStyle").unwrap_or_default())?;
+            let (s2, o2) = sub.split_once(", ").unwrap();
+            if !have_style {
+                style = s2.into();
+            }
+            if !have_order {
+                order = o2.into();
+            }
+        } else {
+            return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
+        }
+    }
+    if !ok {
+        return Err(detail(msg(
+            "Conflicting \"DateStyle\" specifications.",
+            vec![],
+        )));
+    }
+    Ok(format!("{style}, {order}"))
+}
+
+/// Process-type names of `proctypelist.h` (log_min_messages).
+const PROCESS_TYPES: &[&str] = &[
+    "archiver",
+    "autovacuum",
+    "backend",
+    "bgworker",
+    "bgwriter",
+    "checkpointer",
+    "postmaster",
+    "ioworker",
+    "syslogger",
+    "slotsyncworker",
+    "startup",
+    "walreceiver",
+    "walsender",
+    "walsummarizer",
+    "walwriter",
+];
+
+const LOG_LEVELS: &[&str] = &[
+    "debug5", "debug4", "debug3", "debug2", "debug1", "debug", "info", "notice", "warning",
+    "error", "log", "fatal", "panic",
+];
+
+/// `check_log_min_messages` (elog.c): canonical, sorted form.
+fn log_min_messages(s: &str) -> Result<String, HookErr> {
+    let mut list = split_guc_list(s, b',').ok_or_else(list_invalid)?;
+    let level_ok = |l: &str| LOG_LEVELS.iter().any(|x| x.eq_ignore_ascii_case(l));
+    let mut have_default = false;
+    let mut seen: Vec<&str> = Vec::new();
+    for e in &list {
+        match e.split_once(':') {
+            None => {
+                if have_default {
+                    return Err(detail(msg(
+                        "Redundant specification of default log level.",
+                        vec![],
+                    )));
+                }
+                if !level_ok(e) {
+                    return Err(detail(msg("Unrecognized log level: \"%s\".", args![e])));
+                }
+                have_default = true;
+            }
+            Some((ptype, level)) => {
+                if !level_ok(level) {
+                    return Err(detail(msg(
+                        "Unrecognized log level for process type \"%s\": \"%s\".",
+                        args![ptype, level],
+                    )));
+                }
+                let Some(p) = PROCESS_TYPES.iter().find(|p| p.eq_ignore_ascii_case(ptype)) else {
+                    return Err(detail(msg(
+                        "Unrecognized process type \"%s\".",
+                        args![ptype],
+                    )));
+                };
+                if seen.contains(p) {
+                    return Err(detail(msg(
+                        "Redundant log level specification for process type \"%s\".",
+                        args![ptype],
+                    )));
+                }
+                seen.push(p);
+            }
+        }
+    }
+    if !have_default {
+        return Err(detail(msg("Default log level was not defined.", vec![])));
+    }
+    list.sort_by(|a, b| match (a.contains(':'), b.contains(':')) {
+        (false, _) => std::cmp::Ordering::Less,
+        (_, false) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    });
+    Ok(list.join(", "))
+}
+
+/// `check_client_encoding`, minus the conversion check.
+fn client_encoding(s: &str) -> Option<String> {
+    let clean: String = s
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let (_, canon) = crate::ENCODINGS.iter().find(|(a, _)| *a == clean)?;
+    // Pre-9.1 JDBC drivers want "UNICODE" read back as sent.
+    Some(if s == "UNICODE" {
+        s.into()
+    } else {
+        canon.to_string()
+    })
+}
+
+const SLRU_BUFFERS: &[&str] = &[
+    "commit_timestamp_buffers",
+    "multixact_member_buffers",
+    "multixact_offset_buffers",
+    "notify_buffers",
+    "serializable_buffers",
+    "subtransaction_buffers",
+    "transaction_buffers",
+];
+
+/// The check hook for `name`; may canonicalize `v`.
+pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result<(), HookErr> {
+    let linux = cfg!(target_os = "linux");
+    match (name, v) {
+        ("application_name" | "cluster_name", Val::Str(Some(s))) => *s = clean_ascii(s),
+        ("DateStyle", Val::Str(Some(s))) => *s = datestyle(g, s)?,
+        ("client_encoding", Val::Str(Some(s))) => {
+            *s = client_encoding(s).ok_or(HookErr {
+                code: sqlstate::INVALID_PARAMETER_VALUE,
+                msg: None,
+                detail: None,
+                hint: None,
+            })?
+        }
+        ("search_path" | "temp_tablespaces", Val::Str(Some(s))) => {
+            split_identifier_string(s, b',').ok_or_else(list_invalid)?;
+        }
+        ("output_plugin_libraries", Val::Str(Some(s))) => {
+            split_guc_list(s, b',').ok_or_else(list_invalid)?;
+        }
+        ("log_destination", Val::Str(Some(s))) => {
+            for t in split_identifier_string(s, b',').ok_or_else(list_invalid)? {
+                if !["stderr", "csvlog", "jsonlog", "syslog"]
+                    .contains(&t.to_ascii_lowercase().as_str())
+                {
+                    return Err(detail(msg("Unrecognized key word: \"%s\".", args![t])));
+                }
+            }
+        }
+        ("log_min_messages", Val::Str(Some(s))) => *s = log_min_messages(s)?,
+        ("external_pid_file" | "log_directory", Val::Str(Some(s))) => *s = canonicalize_path(s),
+        ("default_with_oids", Val::Bool(true)) => {
+            return Err(errmsg(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                msg("tables declared WITH OIDS are not supported", vec![]),
+            ));
+        }
+        ("standard_conforming_strings", Val::Bool(false)) => {
+            return Err(errmsg(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                msg("non-standard string literals are not supported", vec![]),
+            ));
+        }
+        ("bonjour", Val::Bool(true)) => {
+            return Err(errmsg(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                msg("Bonjour is not supported by this build", vec![]),
+            ));
+        }
+        ("log_parser_stats" | "log_planner_stats" | "log_executor_stats", Val::Bool(true))
+            if g.bool("log_statement_stats") =>
+        {
+            return Err(detail(msg(
+                "Cannot enable parameter when \"log_statement_stats\" is true.",
+                vec![],
+            )));
+        }
+        ("log_statement_stats", Val::Bool(true))
+            if g.bool("log_parser_stats")
+                || g.bool("log_planner_stats")
+                || g.bool("log_executor_stats") =>
+        {
+            return Err(detail(msg(
+                "Cannot enable \"log_statement_stats\" when \"log_parser_stats\", \"log_planner_stats\", or \"log_executor_stats\" is true.",
+                vec![],
+            )));
+        }
+        ("wal_buffers", Val::Int(n)) => {
+            if *n == -1 {
+                if g.int("wal_buffers") == -1 {
+                    return Ok(());
+                }
+                // XLOGChooseNumBuffers: ~3% of shared_buffers, 8 .. one segment.
+                *n = (g.int("shared_buffers") / 32)
+                    .min(g.int("wal_segment_size") / 8192)
+                    .max(8);
+            }
+            *n = (*n).max(4);
+        }
+        ("autovacuum_work_mem", Val::Int(n)) if *n != -1 => *n = (*n).max(64),
+        (s, Val::Int(n)) if SLRU_BUFFERS.contains(&s) && *n % 16 != 0 => {
+            return Err(detail(msg(
+                "\"%s\" must be a multiple of %d.",
+                args![s, 16],
+            )));
+        }
+        ("vacuum_buffer_usage_limit", Val::Int(n))
+            if *n != 0 && !(128..=16 * 1024 * 1024).contains(n) =>
+        {
+            return Err(detail(msg(
+                "\"%s\" must be 0 or between %d kB and %d kB.",
+                args!["vacuum_buffer_usage_limit", 128, 16 * 1024 * 1024],
+            )));
+        }
+        ("wal_segment_size", Val::Int(n))
+            if !(n.count_ones() == 1 && (1 << 20..=1 << 30).contains(n)) =>
+        {
+            return Err(detail(msg(
+                "The WAL segment size must be a power of two between 1 MB and 1 GB.",
+                vec![],
+            )));
+        }
+        ("io_max_concurrency", Val::Int(0)) => {
+            return Err(detail(msg(
+                "Only -1 or values bigger than 0 are valid.",
+                vec![],
+            )));
+        }
+        ("huge_page_size", Val::Int(n)) if !linux && *n != 0 => {
+            return Err(detail(msg(
+                "\"huge_page_size\" must be 0 on this platform.",
+                vec![],
+            )));
+        }
+        // RECOVERY_PREFETCH_ON is option index 1.
+        ("recovery_prefetch", Val::Enum(1)) if !linux => {
+            return Err(detail(msg(
+                "\"recovery_prefetch\" is not supported on platforms that lack support for issuing read-ahead advice.",
+                vec![],
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The show hook for `name`, if it has one.
+pub(crate) fn show(g: &Guc, name: &str) -> Option<String> {
+    Some(match name {
+        "archive_command" if g.enum_str("archive_mode") == "off" => "(disabled)".into(),
+        "data_directory_mode" | "log_file_mode" | "unix_socket_permissions" => {
+            format!("{:04o}", g.int(name))
+        }
+        "effective_wal_level" => match g.enum_str("wal_level") {
+            "minimal" => "minimal".into(),
+            // ponytail: also "logical" once logical slots raise it at runtime.
+            l => l.into(),
+        },
+        "seed" => "unavailable".into(),
+        // pq_getkeepalives*: the plain number (0 on a Unix socket).
+        "tcp_keepalives_count"
+        | "tcp_keepalives_idle"
+        | "tcp_keepalives_interval"
+        | "tcp_user_timeout" => g.int(name).to_string(),
+        "timing_clock_source" => match g.enum_str(name) {
+            "auto" => "auto (system)".into(),
+            s => s.into(),
+        },
+        "role" if g.str("role").is_empty() => "none".into(),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitting() {
+        let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            split_identifier_string(" a , \"B c\",D ", b','),
+            v(&["a", "B c", "d"])
+        );
+        assert_eq!(split_identifier_string("", b','), v(&[]));
+        assert_eq!(split_identifier_string("\"\"", b','), v(&[""]));
+        assert_eq!(split_identifier_string("a\"\"b", b','), v(&["a\"\"b"]));
+        assert_eq!(split_identifier_string("\"a\"\"b\"", b','), v(&["a\"b"]));
+        assert_eq!(split_identifier_string("a,", b','), None);
+        assert_eq!(split_identifier_string("a b", b','), None);
+        assert_eq!(split_guc_list("pgoutput,", b','), None);
+        assert_eq!(split_guc_list("Foo", b','), v(&["Foo"]));
+    }
+
+    #[test]
+    fn paths_and_ascii() {
+        assert_eq!(canonicalize_path("log/"), "log");
+        assert_eq!(canonicalize_path("/a//b/./c/../d/"), "/a/b/d");
+        assert_eq!(canonicalize_path("../x"), "../x");
+        assert_eq!(canonicalize_path("/.."), "/");
+        assert_eq!(clean_ascii("héllo\t"), "h\\xc3\\xa9llo\\x09");
+    }
+
+    #[test]
+    fn encodings() {
+        assert_eq!(client_encoding("utf-8").as_deref(), Some("UTF8"));
+        assert_eq!(client_encoding("UNICODE").as_deref(), Some("UNICODE"));
+        assert_eq!(client_encoding("unicode").as_deref(), Some("UTF8"));
+        assert_eq!(client_encoding("latin1").as_deref(), Some("LATIN1"));
+        assert_eq!(client_encoding("SQL_ASCII").as_deref(), Some("SQL_ASCII"));
+        assert_eq!(client_encoding("nope"), None);
+    }
+}

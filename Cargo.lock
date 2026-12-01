@@ -7,6 +7,15 @@ name = "errors"
 version = "0.1.0"
 
 [[package]]
+name = "guc"
+version = "0.1.0"
+dependencies = [
+ "errors",
+ "parser",
+ "types",
+]
+
+[[package]]
 name = "parser"
 version = "0.1.0"
 dependencies = [
