@@ -346,7 +346,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regex-using lines of `strings.sql`/`regex.sql` match through the server.
 
 ### P1-42 query — row constructors, RowCompareExpr, composite values
-- status: doing (slice 1, agent p1-rows)
+- status: todo (slice 1 done; slice 2: composite-returning fns in FROM, record SQL fns with coldef lists, PL/pgSQL row vars, `t.col.field`, record hash, record send/recv, COPY of composite columns, comparisons of arrays/enums/ranges/domains inside records)
 - deps: P1-18
 - owns: crates/query, crates/types (record I/O)
 - do: `ROW(...)`/`(a, b)` values, record_in/out/send/recv, row comparisons `(a,b) < (c,d)` incl. subquery forms, whole-row references `t.*` as a value, field selection `(x).f`, composite-returning functions in FROM and target list.
@@ -507,7 +507,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` COPY statements (not blocked by other features) match stock.
 
 ### P1-65 triggers (CREATE TRIGGER + PL/pgSQL trigger functions)
-- status: todo
+- status: doing (slice 1, agent p1-triggers)
 - deps: P1-55
 - owns: crates/catalog (pg_trigger), crates/query (trigger firing in ModifyTable, `trigger.c`), crates/plpgsql (trigger entry, NEW/OLD/TG_*)
 - do: CREATE/DROP/ALTER TRIGGER, BEFORE/AFTER/INSTEAD OF, ROW/STATEMENT, WHEN, transition tables, constraint triggers later with FKs; PL/pgSQL trigger functions; event triggers separate. (CREATE TRIGGER ~251 errors across the suite.)
@@ -632,15 +632,22 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: P1-70 put analysis-time WARNINGs (TIME/TIMESTAMP precision reduced) in a thread-local in `analyze/mod.rs` drained by `prepare`/`utility` — against the no-global-state rule (breaks embedded/WASM with many sessions per thread). Move it onto `Cx` (~45 construction sites) and drain on the SPI/PL path too. Also: difftest binary-result option (cover `to_binary`), confirm docs-style `LMT` input.
 - done when: no thread-local in analyze; datetime stock test still 0 diffs.
 
+### P1-83 constant folding leftovers
+- status: todo
+- deps: P1-25
+- owns: crates/query (plan/clauses.rs, explain)
+- do: fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
+- done when: constfold-related explain blocks in the suite match.
+
 ### P1-25 query — analyze/plan split and constant folding
-- status: doing (agent p1-constfold)
+- status: done (leftovers → P1-83)
 - deps: P1-8
 - owns: crates/query
 - do: separate analyze → plan → execute like upstream so planner-time errors happen at plan time (stock folds constants in `eval_const_expressions`: `select 1/0` fails before RowDescription, at Bind in extended protocol); constant folding of immutable functions with stock's rules (`clauses.c`).
 - done when: `select 1/0`, `select true::text::int4` and similar match stock in simple and extended mode via difftest.
 
 ### P1-26 exec — hash join, streaming results, stop on disconnect
-- status: todo
+- status: doing (slice 1: hash join, agent p1-hashjoin)
 - deps: P1-8c
 - owns: crates/query (exec), crates/server (result streaming)
 - do: HashJoin (and the planner choosing it for equijoins until the real cost model exists — note it as a temporary heuristic), stream rows to the client instead of collecting, and stop executing when the client goes away (today threads keep running after disconnect). `type_sanity`/`opr_sanity` currently time out (pg_proc × pg_proc nested loops).
@@ -703,6 +710,13 @@ Test for the phase: data folders swap both ways with stock.
 - do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
+### P2-6 TOAST writes
+- status: doing (agent p2-toastwrite)
+- deps: P1-56
+- owns: crates/storage (toast, heapam), crates/types (pglz/lz4 compressors)
+- do: see below.
+- done when: stock reads values we compressed/toasted, byte-identical files for the same inserts where feasible.
+
 - P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 - P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
 - P2-8 Multixacts.
@@ -724,6 +738,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-42 slice 1 composite values: record datums in stock layout (`exec/record.rs`, plus a trailer of column type OIDs stock ignores, so record_eq/cmp run catalog-free), record_in/out, ROW()/(a,b), casts to named composites, FieldSelect execution, `(x).*`, row IS NULL, row comparisons (RowCompare), whole-row `t`/`t.*`, composite columns; reader/writer ROWEXPR/ROWCOMPARE; `information_schema.columns` matches stock. `tests/sql/rows.sql` ~85 stmts 0 diffs. Slice 2 listed under P1-42.
+- P1-25 constant folding: `plan/clauses.rs` (eval_const_expressions, negate_clause, canonicalize_qual) run in `prepare` with the executor's evaluator; planning errors before RowDescription (simple) / at Bind (extended, via `prepare_for_bind` + `Prepared::check_planned`); EXPLAIN shows folded consts, constant-false scans/joins → `Plan::Dummy` (`Replaces:` like stock 19); `precheck_consts` removed. `tests/sql/constfold.sql` ~80 stmts 0 diffs. Leftovers → P1-83.
 - P1-73 slice 2: query deparser (`ruleutils/query.rs`: get_query_def, FROM/joins, grouping, windows, CTEs, setops, sublinks, aggs with FILTER/ORDER BY/DISTINCT, VALUES, special SQL forms), pg_get_viewdef (all forms, pretty, wrap) and pg_get_ruledef for `_RETURN`: all 86 pg_catalog + 65 information_schema views match stock; `pg_views` and psql `\d+` on views identical. `Expr::FieldSelect` (read + deparse; execution → P1-42), `Query.lateral`, CTE `aliascolnames`. `tests/sql/viewdef.sql` 0 diffs. pg_rewrite rows over 8160 bytes fail (→ P2-6).
 - **pg_regress 36/243** (after P2-4b, P1-70, P1-73 slice 1). P1-27 numeric columns: `numeric(p[,s])`/`decimal` typmods via numerictypmodin (that was the blocker), rounding/overflow on INSERT/UPDATE/COPY, indexes, ALTER TYPE; dead NUMERIC arms and text-based numeric_float stubs removed. `tests/sql/numeric_cols.sql` 60+ stmts 0 diffs (simple protocol; extended differs until constant folding P1-25). ALTER TYPE on indexed tables still refused (P2-4e).
 - P1-73 slice 1: COLLATE expressions (`Expr::Collate`, strength, coercions pushed under), `query/ruleutils.rs` (get_rule_expr port, pretty/non-pretty), pg_get_expr, pg_get_indexdef, pg_get_constraintdef (CHECK/NOT NULL/PK/UNIQUE), pg_table_is_visible + partition/publication/statistics stubs: stock psql `\d` on tables/indexes/sequences prints identically (`tests/sql/ruleutils.sql` via psql, byte-compared). Next slice: pg_get_viewdef; column COLLATE in CREATE TABLE.
