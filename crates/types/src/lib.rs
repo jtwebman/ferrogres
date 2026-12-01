@@ -43,7 +43,9 @@ use errors::{error, sqlstate};
 mod boolean;
 mod builtins;
 mod float;
+pub mod hashfn;
 mod int;
+mod numeric;
 mod text;
 pub mod varlena;
 
@@ -51,6 +53,7 @@ pub use boolean::*;
 pub use builtins::{Builtin, builtin};
 pub use float::*;
 pub use int::*;
+pub use numeric::*;
 pub use text::*;
 
 pub type Oid = u32;
@@ -70,6 +73,7 @@ pub mod typoid {
     pub const FLOAT8: Oid = 701;
     pub const BPCHAR: Oid = 1042;
     pub const VARCHAR: Oid = 1043;
+    pub const NUMERIC: Oid = 1700;
 }
 
 /// A value; see the crate docs.
@@ -241,6 +245,12 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d, _| nameout(d.as_bytes()),
             |b, _| namerecv(b).map(Datum::from_bytes),
             |d| namesend(d.as_bytes())
+        ),
+        NUMERIC => io!(
+            |s, m| numeric_in(s, m).map(Datum::from_bytes),
+            |d, _| numeric_out(d.as_bytes()),
+            |b, m| numeric_recv(b, m).map(Datum::from_bytes),
+            |d| numeric_send(d.as_bytes())
         ),
         _ => return None,
     })

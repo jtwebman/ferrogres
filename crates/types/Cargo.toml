@@ -8,5 +8,9 @@ publish.workspace = true
 [dependencies]
 errors = { path = "../errors" }
 
+[dev-dependencies]
+difftest = { path = "../difftest" }
+wire = { path = "../wire" }
+
 [lints]
 workspace = true

@@ -213,6 +213,41 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "char_text" => f1!(char_text), "text_char" => f1!(text_char), "char_bpchar" => f1!(char_bpchar),
         "chartoi4" => f1!(chartoi4), "i4tochar" => f1!(i4tochar),
     }
+
+    // numeric
+    cmp!(&[u8], &[u8], numeric_cmp; "numeric_eq" "numeric_ne" "numeric_lt" "numeric_le" "numeric_gt" "numeric_ge" "numeric_cmp");
+    add! {
+        "numeric" => f2!(numeric), "numeric_abs" => f1!(numeric_abs),
+        "numeric_uminus" => f1!(numeric_uminus), "numeric_uplus" => f1!(numeric_uplus),
+        "numeric_sign" => f1!(numeric_sign), "numeric_round" => f2!(numeric_round),
+        "numeric_trunc" => f2!(numeric_trunc), "numeric_ceil" => f1!(numeric_ceil),
+        "numeric_floor" => f1!(numeric_floor), "numeric_inc" => f1!(numeric_inc),
+        "numeric_add" => f2!(numeric_add), "numeric_sub" => f2!(numeric_sub),
+        "numeric_mul" => f2!(numeric_mul), "numeric_div" => f2!(numeric_div),
+        "numeric_div_trunc" => f2!(numeric_div_trunc), "numeric_mod" => f2!(numeric_mod),
+        "numeric_smaller" => f2!(numeric_smaller), "numeric_larger" => f2!(numeric_larger),
+        "numeric_gcd" => f2!(numeric_gcd), "numeric_lcm" => f2!(numeric_lcm),
+        "numeric_fac" => f1!(numeric_fac), "numeric_sqrt" => f1!(numeric_sqrt),
+        "numeric_exp" => f1!(numeric_exp), "numeric_ln" => f1!(numeric_ln),
+        "numeric_log" => f2!(numeric_log), "numeric_power" => f2!(numeric_power),
+        "numeric_trim_scale" => f1!(numeric_trim_scale),
+        "hash_numeric" => f1!(hash_numeric), "hash_numeric_extended" => f2!(hash_numeric_extended),
+        "int2_numeric" => f1!(|x: i16| int8_numeric(x as i64)),
+        "int4_numeric" => f1!(|x: i32| int8_numeric(x as i64)),
+        "int8_numeric" => f1!(int8_numeric),
+        "float4_numeric" => f1!(float4_numeric), "float8_numeric" => f1!(float8_numeric),
+        "numeric_int2" => f1!(numeric_int2), "numeric_int4" => f1!(numeric_int4),
+        "numeric_int8" => f1!(numeric_int8),
+        "numeric_float4" => f1!(numeric_float4), "numeric_float8" => f1!(numeric_float8),
+        "width_bucket_numeric" => (|a: &[Datum]| {
+            width_bucket_numeric(a[0].as_bytes(), a[1].as_bytes(), a[2].as_bytes(), a[3].as_i32())
+                .map(Datum::from_i32)
+        }) as Builtin,
+        "in_range_numeric_numeric" => (|a: &[Datum]| {
+            in_range_numeric_numeric(a[0].as_bytes(), a[1].as_bytes(), a[2].as_bytes(), a[3].as_bool(), a[4].as_bool())
+                .map(Datum::from_bool)
+        }) as Builtin,
+    }
     m
 });
 

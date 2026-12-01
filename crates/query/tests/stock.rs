@@ -34,6 +34,8 @@ const QUERIES: &[&str] = &[
     "select -1::int2, (-32768)::int2, 7::int8 * 3::int2",
     "select int4(12), int8('42'), float8(2), text('x')",
     "select abs(-3), abs(-2.5::float8)",
+    "select 1.5, 1.5 + 2, 10.0 / 3, 2.5::int4, 1e400::float8",
+    "select 1, 1e400000",
     // CASE, COALESCE, NULLIF, boolean logic, tests
     "select case when 1 = 1 then 'yes' else 'no' end",
     "select case 2 when 1 then 'one' when 2 then 'two' end, case when false then 1 end",
@@ -181,13 +183,12 @@ const QUERIES: &[&str] = &[
 /// Known differences, each a gap with a backlog item. They must still
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
-    "select 1.5",                                               // numeric output (Phase 3)
-    "select count(*) from pg_class",                            // aggregates
+    "select count(*) from pg_class", // aggregates
     "select relname from pg_class where relname like 'pg_am%'", // textlike not implemented
-    "select 1 union select 2",                                  // set operations
-    "select distinct relkind from pg_class order by 1",         // DISTINCT
-    "select 'x' || 1",                                          // textanycat is a SQL function
-    "select 1 = any('{1,2}')",                                  // array input
+    "select 1 union select 2",       // set operations
+    "select distinct relkind from pg_class order by 1", // DISTINCT
+    "select 'x' || 1",               // textanycat is a SQL function
+    "select 1 = any('{1,2}')",       // array input
 ];
 
 fn bin_dir() -> Option<PathBuf> {
