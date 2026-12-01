@@ -57,7 +57,8 @@ enum Final {
     ArrayAgg,
 }
 
-enum State {
+#[derive(Clone)]
+pub(super) enum State {
     /// `transValue`; `no_value` = `noTransValue` (no initial value and no
     /// input yet).
     Value {
@@ -76,7 +77,7 @@ enum State {
 
 /// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
 /// before the first), and for array inputs their shape.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ArrayBuild {
     items: Option<Vec<Option<Datum>>>,
     n: i32,
@@ -158,10 +159,10 @@ impl ArrayBuild {
 /// One aggregate call (`AggStatePerTrans` + `AggStatePerAgg`).
 pub struct AggRun {
     /// Every argument entry, junk ORDER BY ones too.
-    args: Vec<ExprState>,
+    pub(super) args: Vec<ExprState>,
     /// The non-junk arguments come first.
-    nargs: usize,
-    filter: Option<ExprState>,
+    pub(super) nargs: usize,
+    pub(super) filter: Option<ExprState>,
     argtype: Oid,
     /// Sort the group's inputs by these (ORDER BY, or DISTINCT's keys).
     order: Vec<(SortKey, Builtin)>,
@@ -334,7 +335,7 @@ impl AggRun {
         })
     }
 
-    fn new_state(&self) -> State {
+    pub(super) fn new_state(&self) -> State {
         match self.trans {
             Trans::Generic { .. } | Trans::IntSum => State::Value {
                 v: self.init.clone(),
@@ -357,7 +358,7 @@ impl AggRun {
     }
 
     /// `advance_transition_function` for one input row's arguments.
-    fn advance(&self, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+    pub(super) fn advance(&self, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
         match (&self.trans, st) {
             (Trans::Generic { f, strict }, State::Value { v, no_value }) => {
                 if *strict {
@@ -456,7 +457,7 @@ impl AggRun {
     }
 
     /// `finalize_aggregate`.
-    fn finish(&self, st: State) -> Result<Option<Datum>> {
+    pub(super) fn finish(&self, st: State) -> Result<Option<Datum>> {
         let bytes = |r: Option<Vec<u8>>| r.map(Datum::from_bytes);
         Ok(match (&self.fin, st) {
             (Final::None, State::Value { v, .. }) => v,

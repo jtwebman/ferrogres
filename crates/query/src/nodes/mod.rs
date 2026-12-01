@@ -1107,6 +1107,14 @@ pub const AGG_VARNO: usize = usize::MAX;
 /// [`Plan::ProjectSet`]; the next one up uses one less, and so on.
 pub const PROJSET_VARNO: usize = usize::MAX - 1;
 
+/// `varno` of the window PARTITION BY / ORDER BY values, computed once
+/// below the first [`Plan::WindowAgg`] (attno 1..).
+pub const WINKEY_VARNO: usize = usize::MAX / 2 + 1;
+
+/// `varno` of window function results: `(WINDOW_VARNO, n)` is the n-th
+/// distinct window function call of the query.
+pub const WINDOW_VARNO: usize = usize::MAX / 2 + 2;
+
 /// A plan tree (plannodes.h). Scans and joins output rows laid out as the
 /// concatenation of their range table entries' needed columns
 /// ([`Plan::layout`]); `Result` and everything above it output the target
@@ -1211,6 +1219,20 @@ pub enum Plan {
         layout: Vec<(usize, i16)>,
         child: Box<Plan>,
     },
+    /// The window functions of one window (`WindowAgg`, nodeWindowAgg.c).
+    /// The child's rows come sorted on `partition` then `order`; each
+    /// output row is the input row (columns named by `layout`) and then
+    /// each function's value, as `(WINDOW_VARNO, ids[i])`.
+    WindowAgg {
+        funcs: Vec<WindowFunc>,
+        ids: Vec<i16>,
+        partition: Vec<SortKey>,
+        order: Vec<SortKey>,
+        /// The frame (options, offsets, RANGE support functions).
+        clause: WindowClause,
+        layout: Vec<(usize, i16)>,
+        child: Box<Plan>,
+    },
     /// Set-returning functions in the target list (nodeProjectSet.c): per
     /// input row (from `child`, or one empty row) that passes `qual`, the
     /// calls in `srfs` run in lockstep, one output row per step until all
@@ -1276,6 +1298,11 @@ impl Plan {
                 l
             }
             Plan::Agg { layout, .. } => layout.clone(),
+            Plan::WindowAgg { layout, ids, .. } => {
+                let mut l = layout.clone();
+                l.extend(ids.iter().map(|&i| (WINDOW_VARNO, i)));
+                l
+            }
             Plan::ProjectSet {
                 srfs, varno, child, ..
             } => {

@@ -7,6 +7,7 @@ pub mod expr;
 pub mod funcs;
 pub mod modify;
 pub mod typeio;
+pub mod window;
 
 use crate::nodes::{Plan, SetOpKind, SortKey};
 use errors::{PgError, Result, error, sqlstate};
@@ -162,6 +163,7 @@ pub enum Node<'a> {
         left: Option<Option<i64>>,
     },
     Agg(Box<agg::AggNode<'a>>),
+    Window(Box<window::WindowNode<'a>>),
     ProjectSet(Box<ProjectSet<'a>>),
     FunctionScan(Box<FunctionScan<'a>>),
     Unique {
@@ -505,6 +507,23 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 done: false,
             }))
         }
+        Plan::WindowAgg {
+            funcs,
+            partition,
+            order,
+            clause,
+            layout,
+            child,
+            ..
+        } => Node::Window(Box::new(window::WindowNode::new(
+            cx,
+            funcs,
+            partition,
+            order,
+            clause,
+            &layout_of(layout),
+            init(cx, child)?,
+        )?)),
         Plan::ProjectSet {
             srfs, qual, child, ..
         } => {
@@ -811,6 +830,7 @@ impl<'a> Node<'a> {
                 }
             },
             Node::Agg(a) => a.next(cx),
+            Node::Window(w) => w.next(cx),
             Node::Unique { child, keys, prev } => loop {
                 let Some(r) = child.next(cx)? else {
                     return Ok(None);

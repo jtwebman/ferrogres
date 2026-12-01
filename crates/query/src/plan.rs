@@ -14,6 +14,10 @@
 //! projection reads the keys and aggregates from it (setrefs.c's job) and
 //! filters by HAVING.
 //!
+//! Window functions go between that and the projection: a `Result`
+//! computing the windows' sort keys, then a `Sort` and a `WindowAgg` per
+//! window (`create_window_paths`, see `Planner::windows`).
+//!
 //! Subqueries (`subselect.c`): references to outer query levels (Vars and
 //! aggregates with a levelsup) become `PARAM_EXEC` [`Param`]s, numbered
 //! across the statement; the level they point to supplies them, as the
@@ -444,7 +448,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
                 },
             });
         }
-        let plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+        let mut plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
             p.agg(child, top_quals)?
         } else {
             Plan::Result {
@@ -453,6 +457,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
                 child: child.map(Box::new),
             }
         };
+        if q.has_window_funcs {
+            plan = p.windows(plan)?;
+        }
         project_set(cat, plan)?
     };
 
@@ -1070,6 +1077,242 @@ impl Planner<'_, '_> {
             nonrec: Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?),
             rec: Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
             distinct,
+        })
+    }
+}
+
+/// The distinct window function calls in `e`, depth first.
+fn window_funcs(e: &Expr, out: &mut Vec<WindowFunc>) {
+    if let Expr::WindowFunc(w) = e {
+        if !out.contains(w) {
+            out.push((**w).clone());
+        }
+        return;
+    }
+    for c in e.children() {
+        window_funcs(c, out);
+    }
+}
+
+/// Window function calls in `e` become their `WindowAgg` result columns.
+fn replace_window_funcs(e: &mut Expr, funcs: &[WindowFunc]) {
+    if let Expr::WindowFunc(w) = e {
+        let i = funcs.iter().position(|f| f == &**w).expect("window function");
+        *e = crate::analyze::var(WINDOW_VARNO, i as i16 + 1, w.wintype, -1, w.wincollid);
+        return;
+    }
+    for c in e.children_mut() {
+        replace_window_funcs(c, funcs);
+    }
+}
+
+/// `optimize_window_clauses`: a window whose functions all say (through
+/// their support functions) that the frame doesn't matter to them runs
+/// as ROWS UNBOUNDED PRECEDING; if that makes it equal to another window,
+/// its functions move there (`funcs`' winrefs change).
+fn optimize_window_clauses(
+    cat: &CatalogSnapshot,
+    clauses: &[WindowClause],
+    funcs: &mut [WindowFunc],
+) -> Vec<WindowClause> {
+    use parser::ast::{
+        FRAMEOPTION_END_CURRENT_ROW, FRAMEOPTION_NONDEFAULT, FRAMEOPTION_ROWS,
+        FRAMEOPTION_START_UNBOUNDED_PRECEDING,
+    };
+    // What window_row_number_support and its siblings answer.
+    const ROWS_TO_CURRENT: i32 = FRAMEOPTION_NONDEFAULT
+        | FRAMEOPTION_ROWS
+        | FRAMEOPTION_START_UNBOUNDED_PRECEDING
+        | FRAMEOPTION_END_CURRENT_ROW;
+    let mut clauses = clauses.to_vec();
+    for i in 0..clauses.len() {
+        let wr = clauses[i].winref;
+        let mine: Vec<usize> = (0..funcs.len()).filter(|&f| funcs[f].winref == wr).collect();
+        let optimizable = !mine.is_empty()
+            && mine.iter().all(|&f| {
+                let support = cat.proc(funcs[f].winfnoid).map_or(0, |p| p.prosupport);
+                cat.proc(support).is_some_and(|p| {
+                    p.prosrc.starts_with("window_") && p.prosrc.ends_with("_support")
+                })
+            });
+        if !optimizable || clauses[i].frame_options == ROWS_TO_CURRENT {
+            continue;
+        }
+        clauses[i].frame_options = ROWS_TO_CURRENT;
+        let wc = &clauses[i];
+        let dup = clauses.iter().enumerate().find(|(j, x)| {
+            *j != i
+                && x.partition_clause == wc.partition_clause
+                && x.order_clause == wc.order_clause
+                && x.frame_options == wc.frame_options
+                && x.start_offset == wc.start_offset
+                && x.end_offset == wc.end_offset
+        });
+        if let Some((_, x)) = dup {
+            let to = x.winref;
+            for f in mine {
+                funcs[f].winref = to;
+            }
+        }
+    }
+    clauses
+}
+
+/// `common_prefix_cmp` (planner.c): windows needing the same sort end up
+/// next to each other, a stronger sort before a weaker prefix of it.
+fn common_prefix_cmp(a: &[&SortGroupClause], b: &[&SortGroupClause]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = y
+            .tle_sort_group_ref
+            .cmp(&x.tle_sort_group_ref)
+            .then(y.sortop.cmp(&x.sortop))
+            .then(y.nulls_first.cmp(&x.nulls_first));
+        if o.is_ne() {
+            return o;
+        }
+    }
+    b.len().cmp(&a.len())
+}
+
+impl Planner<'_, '_> {
+    /// Window functions (`create_window_paths`): under the projection
+    /// `plan`, a `Result` computing the windows' PARTITION BY / ORDER BY
+    /// values (once, as `WINKEY_VARNO` columns) and the columns the rest
+    /// needs, then per active window in `select_active_windows` order a
+    /// `Sort` and a `WindowAgg`. The projection reads their results; its
+    /// qual (WHERE or HAVING) moves down to that first `Result`.
+    fn windows(&self, plan: Plan) -> Result<Plan> {
+        let Plan::Result {
+            mut tlist,
+            qual,
+            child,
+        } = plan
+        else {
+            unreachable!()
+        };
+        let (q, cat) = (self.q, self.cat);
+        let mut funcs = Vec::new();
+        for e in &tlist {
+            window_funcs(e, &mut funcs);
+        }
+        let mut wfuncs = funcs.clone();
+        let clauses = optimize_window_clauses(cat, &q.window_clause, &mut wfuncs);
+        let mut active: Vec<(&WindowClause, Vec<&SortGroupClause>)> = clauses
+            .iter()
+            .filter(|w| wfuncs.iter().any(|f| f.winref == w.winref))
+            .map(|w| {
+                let mut u: Vec<&SortGroupClause> = w.partition_clause.iter().collect();
+                for o in &w.order_clause {
+                    if !u.contains(&o) {
+                        u.push(o);
+                    }
+                }
+                (w, u)
+            })
+            .collect();
+        // pg's qsort is an insertion sort at these sizes: stable.
+        active.sort_by(|a, b| common_prefix_cmp(&a.1, &b.1));
+        for (w, _) in &active {
+            for (l, what, detail) in [
+                (
+                    &w.partition_clause,
+                    "could not implement window PARTITION BY",
+                    "Window partitioning columns must be of sortable datatypes.",
+                ),
+                (
+                    &w.order_clause,
+                    "could not implement window ORDER BY",
+                    "Window ordering columns must be of sortable datatypes.",
+                ),
+            ] {
+                if l.iter().any(|sc| sc.sortop == 0) {
+                    let e = errors::PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        what,
+                        vec![],
+                    );
+                    return Err(e.detail(detail, vec![]));
+                }
+            }
+        }
+        // The key columns: target entries some active window sorts on.
+        let mut keys: Vec<usize> = Vec::new();
+        for (w, _) in &active {
+            for sc in w.partition_clause.iter().chain(&w.order_clause) {
+                let i = sort_group_col(&q.target_list, sc);
+                if !keys.contains(&i) {
+                    keys.push(i);
+                }
+            }
+        }
+        let mut input_tlist: Vec<Expr> = keys.iter().map(|&i| tlist[i].clone()).collect();
+        let mut layout: Vec<(usize, i16)> = (1..=keys.len())
+            .map(|a| (WINKEY_VARNO, a as i16))
+            .collect();
+        for (j, &i) in keys.iter().enumerate() {
+            let e = &tlist[i];
+            tlist[i] = crate::analyze::var(
+                WINKEY_VARNO,
+                j as i16 + 1,
+                e.typ(),
+                e.typmod(),
+                e.collation(),
+            );
+        }
+        for e in &tlist {
+            for v in e.vars() {
+                if v.varno != WINKEY_VARNO && !layout.contains(&(v.varno, v.varattno)) {
+                    layout.push((v.varno, v.varattno));
+                    input_tlist.push(Expr::Var(v.clone()));
+                }
+            }
+        }
+        let mut plan = Plan::Result {
+            tlist: input_tlist,
+            qual,
+            child,
+        };
+        for (w, order) in active {
+            let col = |sc: &SortGroupClause| {
+                let i = sort_group_col(&q.target_list, sc);
+                keys.iter().position(|&k| k == i).expect("window key")
+            };
+            let sk = |l: &mut dyn Iterator<Item = &SortGroupClause>| {
+                l.map(|sc| sort_key(cat, sc, col(sc)))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let sort = sk(&mut order.into_iter())?;
+            if !sort.is_empty() {
+                plan = Plan::Sort {
+                    keys: sort,
+                    child: Box::new(plan),
+                };
+            }
+            let (ids, mine): (Vec<i16>, Vec<WindowFunc>) = wfuncs
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.winref == w.winref)
+                .map(|(i, f)| (i as i16 + 1, f.clone()))
+                .unzip();
+            plan = Plan::WindowAgg {
+                funcs: mine,
+                ids: ids.clone(),
+                partition: sk(&mut w.partition_clause.iter())?,
+                order: sk(&mut w.order_clause.iter())?,
+                clause: w.clone(),
+                layout: layout.clone(),
+                child: Box::new(plan),
+            };
+            layout.extend(ids.iter().map(|&i| (WINDOW_VARNO, i)));
+        }
+        for e in &mut tlist {
+            replace_window_funcs(e, &funcs);
+        }
+        Ok(Plan::Result {
+            tlist,
+            qual: Vec::new(),
+            child: Some(Box::new(plan)),
         })
     }
 }
