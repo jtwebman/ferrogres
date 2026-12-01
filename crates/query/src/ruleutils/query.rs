@@ -427,7 +427,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
         }
         self.target_list_def(&q.target_list);
-        self.from_clause(q, " FROM ");
+        self.clause_from(q, " FROM ");
         if let Some(w) = &q.jointree.quals {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
             self.expr(w, false);
@@ -761,17 +761,17 @@ impl<'a, 'b> Dp<'a, 'b> {
     }
 
     /// `get_from_clause`.
-    fn from_clause(&mut self, q: &Query, prefix: &str) {
+    fn clause_from(&mut self, q: &Query, prefix: &str) {
         let mut first = true;
         for item in &q.jointree.fromlist {
             if first {
                 self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
                 first = false;
-                self.from_item(item, q);
+                self.item_def(item, q);
             } else {
                 self.buf.push_str(", ");
                 let outer = std::mem::take(&mut self.buf);
-                self.from_item(item, q);
+                self.item_def(item, q);
                 let itembuf = std::mem::replace(&mut self.buf, outer);
                 if self.indent() && self.wrap_column >= 0 {
                     if itembuf.starts_with('\n') {
@@ -803,7 +803,7 @@ impl<'a, 'b> Dp<'a, 'b> {
     }
 
     /// `get_from_clause_item`.
-    fn from_item(&mut self, n: &JoinNode, q: &Query) {
+    fn item_def(&mut self, n: &JoinNode, q: &Query) {
         match n {
             JoinNode::Rel(varno) => {
                 let rte = &q.rtable[*varno - 1];
@@ -878,7 +878,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if !self.pretty.paren {
                     self.buf.push('(');
                 }
-                self.from_item(&j.larg, q);
+                self.item_def(&j.larg, q);
                 let kw = match j.jointype {
                     parser::ast::JoinType::Inner => {
                         if j.quals.is_some() {
@@ -895,7 +895,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if need_paren_on_right {
                     self.buf.push('(');
                 }
-                self.from_item(&j.rarg, q);
+                self.item_def(&j.rarg, q);
                 if need_paren_on_right {
                     self.buf.push(')');
                 }
@@ -969,12 +969,10 @@ impl<'a, 'b> Dp<'a, 'b> {
         if a.aggstar {
             self.buf.push('*');
         } else {
-            let mut i = 0;
-            for tle in a.args.iter().filter(|t| !t.resjunk) {
+            for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                 if i > 0 {
                     self.buf.push_str(", ");
                 }
-                i += 1;
                 self.expr(&tle.expr, true);
             }
         }
