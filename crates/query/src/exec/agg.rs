@@ -5,6 +5,7 @@
 
 use super::expr::{ExprState, Layout, Row, compile, function};
 use super::sort::sort_rows;
+use super::tuplehash::{Keys, SimpleHash};
 use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
 use crate::nodes::{Aggref, SortKey};
@@ -561,8 +562,9 @@ fn not_implemented(cat: &CatalogSnapshot, f: Oid) -> errors::PgError {
 }
 
 /// One group's aggregate states.
+#[derive(Default)]
 struct Group {
-    state: State,
+    state: Option<State>,
     /// Argument rows, when the aggregate sorts or de-duplicates its input.
     rows: Vec<Row>,
 }
@@ -570,8 +572,13 @@ struct Group {
 /// The `Agg` node's run-time state.
 pub struct AggNode<'a> {
     pub(super) child: Node<'a>,
-    /// Group keys (the first input columns); empty for plain aggregation.
+    /// Group keys (the first input columns); empty for plain or hashed
+    /// aggregation.
     pub(super) group: Vec<(SortKey, Builtin)>,
+    /// Hashed aggregation: the keys and the initial table size.
+    pub(super) hash: Option<(Keys, u32)>,
+    /// Hashed aggregation's result rows, last first.
+    pub(super) out: Option<Vec<Row>>,
     pub(super) aggs: Vec<AggRun>,
     /// Input row width.
     pub(super) width: usize,
@@ -581,7 +588,92 @@ pub struct AggNode<'a> {
 }
 
 impl<'a> AggNode<'a> {
+    fn new_groups(&self) -> Vec<Group> {
+        self.aggs
+            .iter()
+            .map(|a| Group {
+                state: Some(a.new_state()),
+                rows: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// `advance_aggregates` for input row `r`.
+    fn advance(&self, groups: &mut [Group], r: &Row, cx: &ExecCx<'a>) -> Result<()> {
+        for (a, g) in self.aggs.iter().zip(groups) {
+            if let Some(f) = &a.filter
+                && !f.eval(r, cx, None)?.is_some_and(|v| v.as_bool())
+            {
+                continue;
+            }
+            let vals: Row = a
+                .args
+                .iter()
+                .map(|e| e.eval(r, cx, None))
+                .collect::<Result<_>>()?;
+            if a.order.is_empty() {
+                a.advance(g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+            } else {
+                g.rows.push(vals);
+            }
+        }
+        Ok(())
+    }
+
+    /// `finalize_aggregates`: `out` (the group's first row) and then the
+    /// aggregates' results.
+    fn finish(&self, mut out: Row, groups: Vec<Group>) -> Result<Row> {
+        for (a, g) in self.aggs.iter().zip(groups) {
+            let mut state = g.state.unwrap();
+            if !a.order.is_empty() {
+                // process_ordered_aggregate_{single,multi}
+                let rows = sort_rows(g.rows, &a.order)?;
+                let mut prev: Option<&Row> = None;
+                for r in &rows {
+                    if a.distinct
+                        && let Some(p) = prev
+                        && compare(&a.order, p, r)? == Ordering::Equal
+                    {
+                        continue;
+                    }
+                    a.advance(&mut state, &r[..a.nargs])?;
+                    prev = Some(r);
+                }
+            }
+            out.push(a.finish(state)?);
+        }
+        Ok(out)
+    }
+
+    /// `agg_fill_hash_table` + `agg_retrieve_hash_table`, in memory.
+    fn fill_hash_table(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
+        let (keys, nbuckets) = self.hash.as_ref().unwrap();
+        let mut table = SimpleHash::new(*nbuckets);
+        let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
+        while let Some(r) = self.child.next(cx)? {
+            cx.check_cancel()?;
+            let h = keys.hash(&r)?;
+            let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, &r))?;
+            if !found {
+                groups.push((r.clone(), self.new_groups()));
+            }
+            self.advance(&mut groups[g].1, &r, cx)?;
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for g in table.order().into_iter().rev() {
+            let (first, states) = std::mem::take(&mut groups[g]);
+            out.push(self.finish(first, states)?);
+        }
+        Ok(out)
+    }
+
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.hash.is_some() {
+            if self.out.is_none() {
+                self.out = Some(self.fill_hash_table(cx)?);
+            }
+            return Ok(self.out.as_mut().unwrap().pop());
+        }
         if self.done {
             return Ok(None);
         }
@@ -593,34 +685,11 @@ impl<'a> AggNode<'a> {
             self.done = true;
             return Ok(None);
         }
-        let mut groups: Vec<Group> = self
-            .aggs
-            .iter()
-            .map(|a| Group {
-                state: a.new_state(),
-                rows: Vec::new(),
-            })
-            .collect();
+        let mut groups = self.new_groups();
         let mut row = first.clone();
         while let Some(r) = row {
             cx.check_cancel()?;
-            for (a, g) in self.aggs.iter().zip(&mut groups) {
-                if let Some(f) = &a.filter
-                    && !f.eval(&r, cx, None)?.is_some_and(|v| v.as_bool())
-                {
-                    continue;
-                }
-                let vals: Row = a
-                    .args
-                    .iter()
-                    .map(|e| e.eval(&r, cx, None))
-                    .collect::<Result<_>>()?;
-                if a.order.is_empty() {
-                    a.advance(&mut g.state, &vals[..a.nargs])?;
-                } else {
-                    g.rows.push(vals);
-                }
-            }
+            self.advance(&mut groups, &r, cx)?;
             row = match self.child.next(cx)? {
                 None => {
                     self.done = true;
@@ -643,25 +712,7 @@ impl<'a> AggNode<'a> {
         if first.is_none() {
             self.done = true;
         }
-        let mut out = first.unwrap_or_else(|| vec![None; self.width]);
-        for (a, mut g) in self.aggs.iter().zip(groups) {
-            if !a.order.is_empty() {
-                // process_ordered_aggregate_{single,multi}
-                let rows = sort_rows(std::mem::take(&mut g.rows), &a.order)?;
-                let mut prev: Option<&Row> = None;
-                for r in &rows {
-                    if a.distinct
-                        && let Some(p) = prev
-                        && compare(&a.order, p, r)? == Ordering::Equal
-                    {
-                        continue;
-                    }
-                    a.advance(&mut g.state, &r[..a.nargs])?;
-                    prev = Some(r);
-                }
-            }
-            out.push(a.finish(g.state)?);
-        }
-        Ok(Some(out))
+        let out = first.unwrap_or_else(|| vec![None; self.width]);
+        Ok(Some(self.finish(out, groups)?))
     }
 }

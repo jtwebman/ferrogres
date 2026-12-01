@@ -163,6 +163,25 @@ pub fn rel_size(cat: &CatalogSnapshot, relid: Oid, curpages: u32) -> (f64, f64) 
     (cur, (density * cur).round_ties_even())
 }
 
+/// nodeAgg.c `hash_agg_entry_size`: a hash aggregation table entry's
+/// bytes for `ntrans` transition states, input rows of `width` and
+/// `trans_space` bytes of by-reference transition values.
+pub fn hash_agg_entry_size(ntrans: usize, width: i32, trans_space: usize) -> usize {
+    let maxalign = |n: usize| (n + 7) & !7;
+    // MAXALIGN(SizeofMinimalTupleHeader) + width, MAXALIGNed
+    let tuple = maxalign(16 + width.max(0) as usize);
+    // sizeof(AggStatePerGroupData)
+    let pergroup = ntrans * 16;
+    // CHUNKHDRSZ + the power-of-two AllocSet chunk
+    let trans = if trans_space > 0 {
+        8 + trans_space.next_power_of_two()
+    } else {
+        0
+    };
+    // sizeof(TupleHashEntryData)
+    16 + tuple + pergroup + trans
+}
+
 /// `relation_byte_size`.
 fn relation_byte_size(tuples: f64, width: i32) -> f64 {
     tuples * (((width + 7) & !7) as f64 + 24.0)
@@ -314,6 +333,81 @@ impl Params {
             total: input.startup + run,
             ..input
         }
+    }
+
+    /// nodeAgg.c `hash_agg_set_limits` (no hash bits used yet):
+    /// (mem_limit, ngroups_limit, num_partitions) for `input_groups`
+    /// entries of `entrysize` bytes.
+    pub fn hash_agg_set_limits(&self, entrysize: usize, input_groups: f64) -> (usize, u64, i32) {
+        const BUF: f64 = storage::BLCKSZ as f64;
+        let hash_mem = self.hash_mem() as usize;
+        let e = entrysize as f64;
+        if input_groups * e <= hash_mem as f64 {
+            return (hash_mem, (hash_mem as f64 / e) as u64, 0);
+        }
+        // hash_choose_num_partitions
+        let partition_limit = (hash_mem as f64 * 0.25 - BUF) / BUF;
+        let mem_wanted = 1.5 * input_groups * e;
+        let d = (1.0 + mem_wanted / hash_mem as f64)
+            .min(partition_limit)
+            .clamp(4.0, 1024.0);
+        let npartitions = 1i32 << (d as u32).next_power_of_two().trailing_zeros();
+        let partition_mem = storage::BLCKSZ + storage::BLCKSZ * npartitions as usize;
+        let mem_limit = if hash_mem > 4 * partition_mem {
+            hash_mem - partition_mem
+        } else {
+            (hash_mem as f64 * 0.75) as usize
+        };
+        let ngroups_limit = if mem_limit > entrysize {
+            (mem_limit as f64 / e) as u64
+        } else {
+            1
+        };
+        (mem_limit, ngroups_limit, npartitions)
+    }
+
+    /// `cost_agg`'s disk costs of a hash aggregation that spills:
+    /// (startup, total) to add for `ngroups` groups of `entrysize` bytes
+    /// from `input_rows` rows of `width`.
+    pub fn hashagg_spill(
+        &self,
+        entrysize: usize,
+        ngroups: f64,
+        input_rows: f64,
+        width: i32,
+    ) -> (f64, f64) {
+        let (mem_limit, ngroups_limit, partitions) = self.hash_agg_set_limits(entrysize, ngroups);
+        let nbatches = (ngroups * entrysize as f64 / mem_limit as f64)
+            .max(ngroups / ngroups_limit as f64)
+            .ceil()
+            .max(1.0);
+        let depth = (nbatches.ln() / (partitions.max(2) as f64).ln()).ceil() as i32 as f64;
+        let pages = relation_byte_size(input_rows, width) / storage::BLCKSZ as f64;
+        let written = pages * depth * 2.0;
+        let read = pages * depth * 2.0;
+        let spill = depth * input_rows * 2.0 * self.cpu_tuple_cost;
+        let startup = written * self.random_page_cost + spill;
+        (startup, startup + read * self.seq_page_cost)
+    }
+
+    /// `build_hash_tables` + `BuildTupleHashTable`: the initial size of
+    /// a hash aggregation's table for the planned `ngroups` (a long) of
+    /// `entrysize` bytes with `ntrans` transition states.
+    pub fn hashagg_buckets(&self, entrysize: usize, ngroups: f64, ntrans: usize) -> u32 {
+        let (mem_limit, _, _) = self.hash_agg_set_limits(entrysize, ngroups);
+        // hash_choose_num_buckets
+        let n = ngroups.min(mem_limit as f64 / entrysize as f64 / 2.0);
+        if n.is_nan() || n <= 0.0 {
+            return 1;
+        }
+        let n = if n >= u32::MAX as f64 {
+            u32::MAX
+        } else {
+            n as u32
+        };
+        // sizeof(TupleHashEntryData) + numtrans * sizeof(AggStatePerGroupData)
+        let cap = self.hash_mem() as usize / (16 + 16 * ntrans);
+        n.min(cap.min(u32::MAX as usize) as u32)
     }
 
     /// `get_hash_memory_limit` in bytes.
@@ -967,8 +1061,8 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     if vars.is_empty() {
         return 1.0;
     }
-    // group by relation: (key, tuples, rows, product, count)
-    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize)> = Vec::new();
+    // group by relation: (key, tuples, rows, product, count, max)
+    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize, f64)> = Vec::new();
     for v in vars {
         let info = rel(v);
         let nd = numdistinct(
@@ -983,6 +1077,7 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
             Some(r) => {
                 r.3 *= nd;
                 r.4 += 1;
+                r.5 = r.5.max(nd);
             }
             None => rels.push((
                 key,
@@ -990,14 +1085,16 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
                 info.map_or(0.0, |i| i.2),
                 nd,
                 1,
+                nd,
             )),
         }
     }
     let mut n = 1.0;
-    for (key, tuples, rows, mut d, cnt) in rels {
+    for (key, tuples, rows, mut d, cnt, max) in rels {
         if key.is_some() && tuples > 0.0 {
             let clamp = if cnt > 1 {
-                (tuples / 10.0).max(d.min(tuples))
+                let c = tuples * 0.1;
+                if c < max { max.min(tuples) } else { c }
             } else {
                 tuples
             };

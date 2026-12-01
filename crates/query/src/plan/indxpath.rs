@@ -53,6 +53,7 @@ pub struct Enable {
     pub sort: bool,
     pub nestloop: bool,
     pub hashjoin: bool,
+    pub hashagg: bool,
     pub material: bool,
 }
 
@@ -66,6 +67,7 @@ impl Default for Enable {
             sort: true,
             nestloop: true,
             hashjoin: true,
+            hashagg: true,
             material: true,
         }
     }
@@ -91,6 +93,7 @@ impl<'a> Env<'a> {
                 sort: g.bool("enable_sort"),
                 nestloop: g.bool("enable_nestloop"),
                 hashjoin: g.bool("enable_hashjoin"),
+                hashagg: g.bool("enable_hashagg"),
                 material: g.bool("enable_material"),
             },
         }

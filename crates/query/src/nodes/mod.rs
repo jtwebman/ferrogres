@@ -1259,6 +1259,17 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// Hashed grouping of a [`Plan::Agg`] (nodeAgg.c `AGG_HASHED`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggHash {
+    /// Per group key: its hash function and equality function.
+    pub procs: Vec<(Oid, Oid)>,
+    /// The initial hash table size (`build_hash_tables`' nbuckets).
+    pub nbuckets: u32,
+    /// `hash_planned_partitions` (EXPLAIN's "Planned Partitions").
+    pub partitions: i32,
+}
+
 /// `varno` of the columns an [`Plan::Agg`] computes: its group keys
 /// (attno 1..) and then its aggregates (setrefs.c's `OUTER_VAR` role).
 pub const AGG_VARNO: usize = usize::MAX;
@@ -1406,11 +1417,14 @@ pub enum Plan {
         relids: Vec<usize>,
     },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
-    /// (nodeSetOp.c, sorted strategy).
+    /// (nodeSetOp.c): sorted inputs, or with `hashed` (`partitions`
+    /// unused) the left input in a hash table, its groups out in stock's
+    /// table order.
     SetOp {
         op: SetOpKind,
         all: bool,
         keys: Vec<SortKey>,
+        hashed: Option<AggHash>,
         left: Box<Plan>,
         right: Box<Plan>,
     },
@@ -1455,8 +1469,13 @@ pub enum Plan {
     /// input row (NULLs for plain aggregation over no rows), then each
     /// aggregate's result. `layout` names the output columns: group keys
     /// and aggregates as `(AGG_VARNO, n)`, the others as their Vars.
+    /// With `hashed`, the input is unsorted and the groups come out in
+    /// stock's hash table order (`AGG_HASHED`). An empty `layout` (hashed
+    /// DISTINCT / UNION, no aggregates): the output is the input's
+    /// columns, `group` naming the key columns among them.
     Agg {
         group: Vec<SortKey>,
+        hashed: Option<AggHash>,
         /// Arguments are over the input row (the first columns of `layout`).
         aggs: Vec<Aggref>,
         layout: Vec<(usize, i16)>,

@@ -1,0 +1,218 @@
+//! Tuple hash tables (src/backend/executor/execGrouping.c over
+//! src/include/lib/simplehash.h): open addressing with linear probing
+//! and robin hood insertion, grown and iterated exactly like stock's, so
+//! that hashed grouping returns its groups in stock's order.
+//!
+//! A table maps a row's key columns to a group number (the order groups
+//! were first seen); the caller keeps the groups.
+
+use errors::{Result, error, sqlstate};
+use types::{Builtin, Datum};
+
+/// The key columns of a table: column, hash function, equality function.
+pub struct Keys(pub Vec<(usize, Builtin, Builtin)>);
+
+/// `murmurhash32` (common/hashfn.h).
+fn murmurhash32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
+
+impl Keys {
+    /// `TupleHashTableHash_internal` over `ExecBuildHash32FromAttrs`:
+    /// the key hashes combined by rotating (a NULL adds nothing), then
+    /// murmurhash32.
+    pub fn hash(&self, row: &[Option<Datum>]) -> Result<u32> {
+        let mut h: u32 = 0;
+        for (col, f, _) in &self.0 {
+            h = h.rotate_left(1);
+            if let Some(v) = &row[*col] {
+                h ^= f(std::slice::from_ref(v))?.as_i32() as u32;
+            }
+        }
+        Ok(murmurhash32(h))
+    }
+
+    /// `ExecBuildGroupingEqual`: NULLs are equal to each other.
+    pub fn equal(&self, a: &[Option<Datum>], b: &[Option<Datum>]) -> Result<bool> {
+        for (col, _, eq) in &self.0 {
+            match (&a[*col], &b[*col]) {
+                (None, None) => {}
+                (Some(x), Some(y)) => {
+                    if !eq(&[x.clone(), y.clone()])?.as_bool() {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
+const FILLFACTOR: f64 = 0.9;
+const MAX_FILLFACTOR: f64 = 0.98;
+const GROW_MAX_DIB: u32 = 25;
+const GROW_MAX_MOVE: u32 = 150;
+const GROW_MIN_FILLFACTOR: f64 = 0.1;
+const MAX_SIZE: u64 = u32::MAX as u64 + 1;
+
+/// `tuplehash_hash`: buckets of (hash, group number).
+pub struct SimpleHash {
+    data: Vec<Option<(u32, usize)>>,
+    members: u64,
+    grow_threshold: f64,
+}
+
+impl SimpleHash {
+    /// `SH_CREATE` for `nelements` elements.
+    pub fn new(nelements: u32) -> SimpleHash {
+        let size = (MAX_SIZE as f64).min(nelements as f64 / FILLFACTOR) as u64;
+        let mut t = SimpleHash {
+            data: Vec::new(),
+            members: 0,
+            grow_threshold: 0.0,
+        };
+        t.resize(size);
+        t
+    }
+
+    /// `SH_COMPUTE_SIZE` + `SH_UPDATE_PARAMETERS`: a fresh empty array.
+    fn resize(&mut self, newsize: u64) {
+        let size = newsize.max(2).next_power_of_two();
+        self.data = vec![None; size as usize];
+        let ff = if size == MAX_SIZE {
+            MAX_FILLFACTOR
+        } else {
+            FILLFACTOR
+        };
+        self.grow_threshold = size as f64 * ff;
+    }
+
+    fn mask(&self) -> usize {
+        self.data.len() - 1
+    }
+
+    /// `SH_GROW`.
+    fn grow(&mut self, newsize: u64) {
+        let old = std::mem::take(&mut self.data);
+        self.resize(newsize);
+        let mask = self.mask();
+        // the first bucket that's empty or holds an entry at its optimal
+        // place (by the new mask, as stock computes it)
+        let start = old
+            .iter()
+            .enumerate()
+            .find(|(i, e)| e.is_none_or(|(h, _)| h as usize & mask == *i))
+            .map_or(0, |(i, _)| i);
+        for k in 0..old.len() {
+            if let Some((h, g)) = old[(start + k) % old.len()] {
+                let mut cur = h as usize & mask;
+                while self.data[cur].is_some() {
+                    cur = (cur + 1) & mask;
+                }
+                self.data[cur] = Some((h, g));
+            }
+        }
+    }
+
+    /// `SH_INSERT_HASH`: the group of the entry equal to the new row
+    /// (`eq` tells whether group `g` matches it), else `new` inserted;
+    /// with whether it was found.
+    pub fn insert(
+        &mut self,
+        hash: u32,
+        new: usize,
+        mut eq: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<(usize, bool)> {
+        'restart: loop {
+            if self.members as f64 >= self.grow_threshold {
+                if self.data.len() as u64 == MAX_SIZE {
+                    return Err(error!(sqlstate::INTERNAL_ERROR, "hash table size exceeded"));
+                }
+                self.grow(self.data.len() as u64 * 2);
+            }
+            let mask = self.mask();
+            let size = self.data.len();
+            let mut cur = hash as usize & mask;
+            let mut insertdist: u32 = 0;
+            loop {
+                let Some((h, g)) = self.data[cur] else {
+                    self.members += 1;
+                    self.data[cur] = Some((hash, new));
+                    return Ok((new, false));
+                };
+                if h == hash && eq(g)? {
+                    return Ok((g, true));
+                }
+                let optimal = h as usize & mask;
+                let curdist = if optimal <= cur {
+                    cur - optimal
+                } else {
+                    size + cur - optimal
+                } as u32;
+                let sparse = (self.members as f64 / size as f64) < GROW_MIN_FILLFACTOR;
+                if insertdist > curdist {
+                    let mut empty = cur;
+                    let mut emptydist: u32 = 0;
+                    loop {
+                        empty = (empty + 1) & mask;
+                        if self.data[empty].is_none() {
+                            break;
+                        }
+                        emptydist += 1;
+                        if emptydist > GROW_MAX_MOVE && !sparse {
+                            self.grow_threshold = 0.0;
+                            continue 'restart;
+                        }
+                    }
+                    // shift the entries from `cur` on forward by one
+                    while empty != cur {
+                        let prev = (empty + size - 1) & mask;
+                        self.data[empty] = self.data[prev];
+                        empty = prev;
+                    }
+                    self.members += 1;
+                    self.data[cur] = Some((hash, new));
+                    return Ok((new, false));
+                }
+                cur = (cur + 1) & mask;
+                insertdist += 1;
+                if insertdist > GROW_MAX_DIB && !sparse {
+                    self.grow_threshold = 0.0;
+                    continue 'restart;
+                }
+            }
+        }
+    }
+
+    /// `SH_LOOKUP_HASH`: the group of the entry `eq` matches.
+    pub fn lookup(
+        &self,
+        hash: u32,
+        mut eq: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        let mask = self.mask();
+        let mut cur = hash as usize & mask;
+        while let Some((h, g)) = self.data[cur] {
+            if h == hash && eq(g)? {
+                return Ok(Some(g));
+            }
+            cur = (cur + 1) & mask;
+        }
+        Ok(None)
+    }
+
+    /// `SH_START_ITERATE` + `SH_ITERATE`: the groups in stock's order
+    /// (backwards from the first empty bucket, wrapping around).
+    pub fn order(&self) -> Vec<usize> {
+        let size = self.data.len();
+        let start = self.data.iter().position(Option::is_none).unwrap_or(0);
+        (0..size)
+            .filter_map(|k| self.data[(start + size - k) % size].map(|(_, g)| g))
+            .collect()
+    }
+}
