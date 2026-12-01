@@ -79,6 +79,7 @@
 pub mod analyze;
 pub mod exec;
 pub mod funccmds;
+mod inline;
 pub mod nodes;
 pub mod plan;
 pub mod utility;
@@ -224,7 +225,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         sql,
         params: None,
     };
-    let query = analyze::analyze(&cx, &stmt.stmt)?;
+    let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
     let plan = plan::plan(ctx.catalog, &query)?;
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),

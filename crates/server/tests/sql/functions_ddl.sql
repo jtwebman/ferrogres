@@ -94,6 +94,12 @@ create procedure badp(int) language sql immutable as 'select 1';
 -- runtime errors (not inlinable: two statements)
 create function divz(x int) returns int language sql as 'select 1; select 1 / x';
 select divz(0);
+-- inlined (stock: no SQL function context on errors)
+create function inl(x int) returns int language sql immutable as 'select x * 10';
+select inl(a) from ft order by a;
+create function inldiv(x int) returns int language sql as 'select 10 / x';
+select inldiv(a - a) from ft where a = 1;
+select 'a' || a from ft order by a;
 -- internal-language functions
 create function myint4pl(int, int) returns int language internal strict as 'int4pl';
 select myint4pl(2, 3);
