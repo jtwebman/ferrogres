@@ -1654,7 +1654,7 @@ impl<'a> Cx<'a> {
                     }
                 };
                 if time_precision != -1 {
-                    let p = anytimestamp_typmod_check(false, time_precision)?;
+                    let (p, _w) = anytimestamp_typmod_check(false, time_precision)?;
                     let mut t = value.as_i64();
                     if adjust_timestamp_for_typmod(&mut t, p).is_err() {
                         ret_err!(
@@ -1706,7 +1706,7 @@ impl<'a> Cx<'a> {
                     _ => value,
                 };
                 if time_precision != -1 {
-                    let p = anytimestamp_typmod_check(true, time_precision)?;
+                    let (p, _w) = anytimestamp_typmod_check(true, time_precision)?;
                     let mut t = value.as_i64();
                     if adjust_timestamp_for_typmod(&mut t, p).is_err() {
                         ret_err!(

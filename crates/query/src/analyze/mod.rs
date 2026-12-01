@@ -50,6 +50,20 @@ use types::typoid;
 pub(crate) const BTREE_AM_OID: Oid = 403;
 pub(crate) const TYPCATEGORY_STRING: u8 = b'S';
 
+thread_local! {
+    /// WARNINGs raised while analyzing (a connection is a thread, so this
+    /// is per-session); [`take_warnings`] drains them into the statement.
+    static WARNINGS: std::cell::RefCell<Vec<errors::PgError>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn warn(e: errors::PgError) {
+    WARNINGS.with(|w| w.borrow_mut().push(e));
+}
+
+pub(crate) fn take_warnings() -> Vec<errors::PgError> {
+    WARNINGS.with(|w| w.take())
+}
+
 /// What analysis reads: the catalogs, the session's search path, and the
 /// query text (for error positions).
 pub struct Cx<'a> {
