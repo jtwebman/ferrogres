@@ -768,8 +768,13 @@ impl CatalogSnapshot {
             return snap.drop_column(x, relid, attnum);
         }
         let mut rows = self.rows.clone();
+        // sequences the column owns (serial, identity) go with it
+        let mut owned_seqs = Vec::new();
         for (class, obj, _) in self.column_dependents(x, relid, attnum)? {
             match class {
+                PG_CLASS if self.rel(obj).is_some_and(|r| r.relkind == b'S') => {
+                    owned_seqs.push(obj);
+                }
                 PG_ATTRDEF => {
                     self.remove_default(x, &mut rows, relid, attnum)?;
                 }
@@ -812,7 +817,15 @@ impl CatalogSnapshot {
                 e.set("attfdwoptions", None);
             },
         )?;
-        Ok(CatalogSnapshot::new(self.db, rows))
+        let mut snap = CatalogSnapshot::new(self.db, rows);
+        if !owned_seqs.is_empty() {
+            x.command_counter_increment()?;
+            for seq in owned_seqs {
+                snap = snap.drop_table(x, seq)?;
+                x.command_counter_increment()?;
+            }
+        }
+        Ok(snap)
     }
 
     /// RENAME COLUMN (`renameatt_internal`).

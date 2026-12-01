@@ -168,6 +168,8 @@ pub(crate) fn run_plan(
             session: ctx.session,
             role: ctx.role,
             superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
         }),
     };
     let cx = crate::exec::ExecCx::new(

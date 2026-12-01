@@ -78,8 +78,12 @@ The lead session coordinates; agents do the tasks in git worktrees.
   wiring tasks with a recipe in the backlog, test/infra fixes). Opus for design-heavy work
   (planner/cost model, PL/pgSQL, WAL/recovery, buffer manager, locking, btree).
 - **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
-  whole files; run `scripts/check.sh` once at the end, not repeatedly; commit after each
-  working piece; reply with a short summary (branch, what landed, metrics, gaps).
+  whole files; run `scripts/check.sh` once at the end, not repeatedly, in the **foreground**
+  (Bash timeout 600000) — never in the background with sleep/Monitor polling loops, which
+  wake the agent and the lead every few seconds; commit after each working piece; reply
+  with a short summary (branch, what landed, metrics, gaps).
+- The lead runs `check.sh --regress` (>10 min) in the background and waits for its single
+  completion notice; no polling.
 - After each merge: `scripts/check.sh` (merges without conflicts still break the build).
   Once per batch of merges: `scripts/check.sh --regress`, `scripts/ferro-regress.sh --save`
   when the count rises, update `BACKLOG.md` (status, Done-log line), push.

@@ -215,6 +215,8 @@ impl<'a> Spi<'a> {
                 session: ctx.session,
                 role: ctx.role,
                 superuser: ctx.superuser,
+                xact: ctx.xact,
+                read_only: ctx.read_only,
             },
             cancel: ctx.cancel,
             snapshot: RefCell::new(ctx.snapshot.clone()),

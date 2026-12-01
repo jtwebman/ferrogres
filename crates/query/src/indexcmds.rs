@@ -90,7 +90,7 @@ fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
 
 /// indexcmds.c `makeObjectName`'s cousin `ChooseRelationName`: a name
 /// unused in `nsp`, with a number after `label` if needed.
-fn choose_relation_name(
+pub(crate) fn choose_relation_name(
     cat: &CatalogSnapshot,
     name1: &str,
     name2: &str,

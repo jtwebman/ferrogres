@@ -95,6 +95,7 @@ pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;
 mod schemacmds;
+mod seqcmds;
 pub mod spi;
 mod tablecmds;
 pub mod typecmds;
@@ -164,6 +165,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
+    pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
     /// A stack address of the outermost function call (`stack_base_ptr`).
@@ -357,6 +360,9 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
     let plan = plan::plan(ctx.catalog, &query)?;
+    if query.command_type == CmdType::Insert {
+        precheck_consts(ctx, &query)?;
+    }
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
@@ -366,7 +372,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         tl.iter()
             .filter(|t| !t.resjunk)
             .map(|t| {
-                let typ = t.expr.typ();
+                // RowDescription gives a domain's base type
+                let typ = ctx.catalog.base_type(t.expr.typ());
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     table_oid: t.resorigtbl,
@@ -386,6 +393,54 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     })
 }
 
+/// An INSERT's constant expressions that fail (`1/0`, an out-of-range
+/// cast): stock folds them while planning, so the statement fails before
+/// any default's `nextval` draws a value. We have no constant folding;
+/// evaluating them once here has the same effect.
+// ponytail: only INSERT target lists and VALUES; a planner constant folder replaces this.
+fn precheck_consts(ctx: &QueryCtx, q: &Query) -> Result<()> {
+    use nodes::Expr;
+    fn pure(e: &Expr) -> bool {
+        !matches!(
+            e,
+            Expr::Var(_)
+                | Expr::Param(_)
+                | Expr::SubLink(_)
+                | Expr::SubPlan(_)
+                | Expr::NextValue(_)
+                | Expr::Aggref(_)
+                | Expr::WindowFunc(_)
+        ) && e.children().into_iter().all(pure)
+    }
+    let mut exprs: Vec<&Expr> = q
+        .target_list
+        .iter()
+        .filter(|t| !t.resjunk)
+        .map(|t| &t.expr)
+        .collect();
+    for rte in &q.rtable {
+        if let nodes::RteKind::Values { lists, .. } = &rte.kind {
+            exprs.extend(lists.iter().flatten());
+        }
+    }
+    let exprs: Vec<&Expr> = exprs
+        .into_iter()
+        .filter(|e| !matches!(e, Expr::Const(_)) && pure(e))
+        .filter(|e| inline::volatility(ctx.catalog, e) == b'i')
+        .collect();
+    if exprs.is_empty() {
+        return Ok(());
+    }
+    let cx = copy::bare_cx(ctx);
+    let empty = exec::expr::Layout::new();
+    for e in exprs {
+        if let Ok(st) = exec::expr::compile(ctx.catalog, e, &empty) {
+            st.eval(&[], &cx, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// The executor state for running `p` in `ctx`.
 fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     let io = IoCx {
@@ -398,6 +453,8 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             session: ctx.session,
             role: ctx.role,
             superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
         }),
     };
     let mut cx = exec::ExecCx::new(

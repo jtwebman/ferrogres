@@ -940,6 +940,8 @@ pub struct SortGroupClause {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub command_type: CmdType,
+    /// INSERT's OVERRIDING clause.
+    pub override_: parser::ast::OverridingKind,
     pub rtable: Vec<RangeTblEntry>,
     pub jointree: FromExpr,
     pub target_list: Vec<TargetEntry>,

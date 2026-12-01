@@ -55,6 +55,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::rolecmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
         || crate::comment::handles(stmt)
+        || crate::seqcmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -163,6 +164,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::comment::handles(stmt) {
         return crate::comment::run(sql, stmt, ctx);
+    }
+    if crate::seqcmds::handles(stmt) {
+        return crate::seqcmds::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {
@@ -604,6 +608,9 @@ fn create_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    if crate::seqcmds::has_serial(stmt) {
+        return crate::seqcmds::create_serial_table(cx, stmt, ctx, notices);
+    }
     create_relation(cx, stmt, ctx, notices, b'r')
 }
 

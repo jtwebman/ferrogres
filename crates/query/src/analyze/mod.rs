@@ -28,6 +28,8 @@ mod sublink;
 pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;
 mod func;
+mod identity;
+pub(crate) use identity::assigned as identity_assigned;
 mod modify;
 mod onconflict;
 mod relation;
@@ -612,6 +614,7 @@ fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Quer
 pub(crate) fn empty_query(command_type: CmdType) -> Query {
     Query {
         command_type,
+        override_: ast::OverridingKind::NotSet,
         rtable: Vec::new(),
         jointree: FromExpr::default(),
         target_list: Vec::new(),
@@ -1103,6 +1106,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         ));
         ps.namespace = vec![target];
     }
+    q.override_ = stmt.override_;
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
         // process_matched_tle
         if let Some(t) = q.target_list.iter_mut().find(|t| t.resno == *attnum) {
@@ -1127,6 +1131,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         quals: None,
     };
     collate::assign_query_collations(cx.cat, &mut q);
+    identity::apply_insert(cx.cat, &mut q, &attrs, stmt.override_)?;
     // rewriteTargetListIU: defaults for the columns not given, and the
     // target list in attribute order.
     for a in attrs.iter().filter(|a| !a.attisdropped) {
