@@ -234,6 +234,55 @@ impl Smgr {
         Ok(())
     }
 
+    /// Whether a directory exists (`check_db_file_conflict`).
+    pub fn dir_exists(&self, path: &str) -> bool {
+        self.root.join(path).is_dir()
+    }
+
+    /// Copy a database directory's files into a new directory, fsynced
+    /// (copydir.c `copydir` without recursion, as `CreateDatabaseUsingFileCopy`
+    /// uses it). `pg_internal.init` (the relcache init file) is left out, as
+    /// the default WAL_LOG strategy leaves it out: it is rebuilt on connect.
+    pub fn copy_dir(&self, src: &str, dst: &str) -> Result<()> {
+        let io = |what: &'static str, path: &str, e: &io::Error| {
+            let (code, m) = file_error(e);
+            PgError::new(errors::Severity::Error, code, what, errors::args![path, m])
+        };
+        let to = self.root.join(dst);
+        std::fs::create_dir(&to)
+            .map_err(|e| io("could not create directory \"%s\": %m", dst, &e))?;
+        let entries = std::fs::read_dir(self.root.join(src))
+            .map_err(|e| io("could not open directory \"%s\": %m", src, &e))?;
+        for ent in entries {
+            let ent = ent.map_err(|e| io("could not read directory \"%s\": %m", src, &e))?;
+            let name = ent.file_name();
+            let is_file = ent.file_type().is_ok_and(|t| t.is_file());
+            if !is_file || name == "pg_internal.init" {
+                continue;
+            }
+            let (from, dest) = (ent.path(), to.join(&name));
+            let shown = format!("{src}/{}", name.to_string_lossy());
+            std::fs::copy(&from, &dest)
+                .map_err(|e| io("could not copy file \"%s\": %m", &shown, &e))?;
+            File::open(&dest)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| fsync_error(&shown, &e))?;
+        }
+        File::open(&to)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| fsync_error(dst, &e))
+    }
+
+    /// Remove a database directory and everything in it (`rmtree`). Like
+    /// `remove_dbtablespaces`, failure is only a WARNING upstream; the
+    /// caller decides.
+    pub fn remove_dir(&self, path: &str) -> io::Result<()> {
+        match std::fs::remove_dir_all(self.root.join(path)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
     /// Write one block (`mdwritev`/`mdextend`); the caller has set the
     /// checksum. Blocks past the end extend the file.
     pub fn write_block(

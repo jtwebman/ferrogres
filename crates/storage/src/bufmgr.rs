@@ -103,6 +103,34 @@ impl Pool {
         self.pages.retain(|t, _| t.0 != rel);
         self.nblocks.retain(|t, _| t.0 != rel);
     }
+
+    /// Drop a database's pages (`DropDatabaseBuffers`).
+    pub fn forget_db(&mut self, db: crate::Db) {
+        let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
+        self.pages.retain(|t, _| !ours(&t.0));
+        self.nblocks.retain(|t, _| !ours(&t.0));
+    }
+
+    /// Give database `dst` copies of `src`'s modified pages: what a file
+    /// copy would see had the pages been flushed first (createdb's
+    /// checkpoint), without writing them early.
+    pub fn copy_db(&mut self, src: crate::Db, dst: crate::Db) {
+        let map = |r: RelFileLocator| {
+            (r.db == src.oid && r.spc == src.tablespace).then_some(RelFileLocator {
+                spc: dst.tablespace,
+                db: dst.oid,
+                ..r
+            })
+        };
+        let pages: Vec<_> = (self.pages.iter())
+            .filter_map(|(t, p)| Some(((map(t.0)?, t.1, t.2), p.clone())))
+            .collect();
+        let sizes: Vec<_> = (self.nblocks.iter())
+            .filter_map(|(t, &n)| Some(((map(t.0)?, t.1), n)))
+            .collect();
+        self.pages.extend(pages);
+        self.nblocks.extend(sizes);
+    }
 }
 
 impl Buffers {
