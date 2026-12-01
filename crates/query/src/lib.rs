@@ -30,6 +30,7 @@
 //!     cancel: &cancel,
 //!     guc: &gucs,
 //!     session: &session,
+//!     dt: query::exec::typeio::default_dt(),
 //! };
 //! let sql = "select relname from pg_class order by 1";
 //! let mut notices = Vec::new();

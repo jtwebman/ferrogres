@@ -949,6 +949,7 @@ fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
         cancel: &flag,
         guc: &guc,
         session: &session,
+        dt: query::exec::typeio::default_dt(),
     };
     let mut notices = Vec::new();
     let stmts = match parser::raw_parser(sql, Default::default(), &mut notices) {
