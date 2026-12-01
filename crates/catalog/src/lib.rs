@@ -37,6 +37,7 @@ mod opcmds;
 mod proc_ddl;
 mod roles;
 mod rows;
+mod schema;
 mod tablecmds;
 mod tablespace;
 mod typecmds;
@@ -53,6 +54,7 @@ pub use opcmds::{
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
+pub use schema::object_is_pinned;
 pub use tablecmds::{ColumnType, NewStorage};
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 

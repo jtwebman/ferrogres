@@ -23,6 +23,9 @@ const PG_PROC: Oid = 1255;
 const PG_CLASS: Oid = 1259;
 const PG_ATTRDEF: Oid = 2604;
 const PG_CAST: Oid = 2605;
+const PG_NAMESPACE: Oid = 2615;
+const PG_REWRITE: Oid = 2618;
+const PG_CONSTRAINT: Oid = 2606;
 const BTREE_AM: Oid = 403;
 
 /// Whether [`run`] handles `stmt`.
@@ -539,6 +542,44 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 args: args![col, d.map_or(String::new(), |d| rel(d.adrelid))],
             }
         }
+        PG_NAMESPACE => Msg {
+            id: "schema %s",
+            args: args![cat.namespace(obj).map_or("", |n| n.nspname.as_str())],
+        },
+        PG_REWRITE => {
+            let r = cat.rows.rewrite.iter().find(|r| r.oid == obj);
+            Msg {
+                id: "rule %s on %s",
+                args: vec![
+                    Arg::from(r.map_or("", |r| r.rulename.as_str())),
+                    Arg::Msg(describe(cx, (PG_CLASS, r.map_or(0, |r| r.ev_class), 0))),
+                ],
+            }
+        }
+        PG_CONSTRAINT => {
+            let c = cat.constraint(obj);
+            let name = c.map_or("", |c| c.conname.as_str());
+            match c {
+                Some(c) if c.conrelid != 0 => Msg {
+                    id: "constraint %s on %s",
+                    args: vec![
+                        Arg::from(name),
+                        Arg::Msg(describe(cx, (PG_CLASS, c.conrelid, 0))),
+                    ],
+                },
+                Some(c) => Msg {
+                    id: "constraint %s on %s",
+                    args: vec![
+                        Arg::from(name),
+                        Arg::Msg(describe(cx, (PG_TYPE, c.contypid, 0))),
+                    ],
+                },
+                None => Msg {
+                    id: "constraint %s",
+                    args: args![name],
+                },
+            }
+        }
         PG_CLASS if sub != 0 => {
             let col = cat
                 .attribute(obj, sub as i16)
@@ -706,8 +747,6 @@ pub(crate) fn perform_deletion(
         .filter(|(o, _, k)| *k == b'n' && !roots.contains(o))
         .map(|(o, _, _)| describe(cx, *o))
         .collect();
-    let mut extra = extra;
-    extra.reverse();
     match extra.len() {
         0 => {}
         1 => notices.push(report!(

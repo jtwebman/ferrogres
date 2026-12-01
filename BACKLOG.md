@@ -580,7 +580,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-51
 - owns: crates/catalog, crates/query, crates/server
-- do: ALTER DEFAULT PRIVILEGES + pg_default_acl applied at CREATE; ACL checks for queries run via SPI/SQL functions and for sequence functions; ALTER … OWNER for schemas/types/databases; DROP OWNED / REASSIGN OWNED for all object kinds; ACLs on tablespaces, FDWs/servers, large objects, parameters; SCRAM-SHA-256 password storage (+ auth later); `UPDATE t SET a = a` counts `a`; `createrole_self_grant`.
+- do: `createrole_self_grant` applied by CREATE ROLE (rest of create_role.sql diffs); default ACLs applied in create_schema; ALTER DEFAULT PRIVILEGES + pg_default_acl applied at CREATE; ACL checks for queries run via SPI/SQL functions and for sequence functions; ALTER … OWNER for schemas/types/databases; DROP OWNED / REASSIGN OWNED for all object kinds; ACLs on tablespaces, FDWs/servers, large objects, parameters; SCRAM-SHA-256 password storage (+ auth later); `UPDATE t SET a = a` counts `a`; `createrole_self_grant`.
 - done when: `privileges.sql` hunks left are other features.
 
 ### P1-76 executor support functions that need context
@@ -598,7 +598,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `enum.sql`/`rangetypes.sql`/`domain.sql` hunks left are other features.
 
 ### P1-78 CREATE/ALTER/DROP SCHEMA, COMMENT ON
-- status: doing (agent p1-schema)
+- status: done (namespace.sql waits on sequences/indexes; leftovers → P1-75, P1-80)
 - deps: P1-51
 - owns: crates/catalog (pg_namespace, pg_description), crates/query (schemacmds, comment)
 - do: CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION] with schema elements, ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] (stock DETAIL/NOTICE order), COMMENT ON every object kind with pg_description/pg_shdescription rows identical to stock, obj_description/col_description/shobj_description (needs the built-in SQL fns from P1-58 or Rust impls).
@@ -610,6 +610,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog, crates/query (opclass DDL, typeio)
 - do: CREATE OPERATOR CLASS/FAMILY for gist/gin/spgist/brin (their IndexAmRoutine properties and `amadjustmembers`), regoper/regoperator input+output, then the schema-permission cases from create_operator.sql in `tests/sql/opcmds.sql` (after P1-78).
 - done when: `create_operator.sql` fully matches stock.
+
+### P1-80 COMMENT ON leftovers
+- status: todo
+- deps: P1-78
+- owns: crates/query (comment), crates/catalog
+- do: COMMENT on collations, conversions, opclasses/opfamilies, text search objects, extensions, FDW objects, publications, large objects, triggers, rules, policies as those catalogs land; FK clauses in CREATE SCHEMA's embedded CREATE TABLE (with P2-4c); `DROP SCHEMA information_schema CASCADE` (drop_table refuses its relations as system catalogs).
+- done when: every COMMENT ON line in the suite matches stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -689,6 +696,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-78 CREATE SCHEMA (IF NOT EXISTS, AUTHORIZATION, embedded elements in stock order), ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] with stock DETAIL/NOTICE order; COMMENT ON ~20 object kinds (pg_description/pg_shdescription identical; obj_/col_/shobj_description work); comments removed on DROP. `find_dependent_objects` is now a depth-first walk in stock's report order. Search path is recomputed after DDL. `tests/sql/schemas.sql` ~200 stmts 0 diffs. Leftovers → P1-75, P1-80.
 - P1-63 CREATE/ALTER/DROP OPERATOR (shell operators for COMMUTATOR/NEGATOR, all checks), OPERATOR CLASS/FAMILY for btree/hash (support-fn signature checks, hard/soft member deps per amadjustmembers); pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc/pg_depend identical to stock; user operators run SQL/PL/pgSQL fns. DROP FUNCTION now uses the shared `typecmds::perform_deletion`. test_setup's hash opclasses work. `tests/sql/opcmds.sql` ~230 stmts 0 diffs. **pg_regress 33/243.** Leftovers → P1-79.
 - P1-31 views: stored `ev_action` read + view expansion (`query/rewrite.rs`); node reader handles joins/subqueries/function RTEs/VALUES/CTEs/setops/sublinks/aggs/windows; pg_tables/pg_roles/pg_user/pg_shadow/pg_group match stock, pg_settings via `pg_show_all_settings()`; domain casts execute with constraints; CREATE [OR REPLACE] [TEMP] VIEW (ev_action byte-identical on fresh folders), DROP/ALTER VIEW RENAME, DROP TABLE sees dependent views, auto-updatable views (+RETURNING). `tests/sql/views.sql` 0 diffs. Gaps: pg_get_viewdef (→ P1-73), CHECK OPTION/rules/checkAsUser (→ P1-74), information_schema needs FieldSelect (P1-42).
 - P1-51 roles/ACLs: aclitem + ACL arrays + grant/revoke merge (cascading, best grantor), pg_authid/pg_auth_members identical, CREATE/ALTER/DROP ROLE/USER/GROUP, membership with INHERIT/SET/ADMIN, SET ROLE / SET SESSION AUTHORIZATION, GRANT/REVOKE on all main object kinds incl. ALL IN SCHEMA, pg_shdepend ACL rows, DROP/REASSIGN OWNED (partial), permission checks on DML (column-level)/EXECUTE/TRUNCATE/COPY/schema USAGE+CREATE/MAINTAIN, has_*_privilege & co. `tests/sql/roles.sql` 0 diffs. **pg_regress 31/243.** Leftovers → P1-75; CREATE SCHEMA/COMMENT → P1-78.

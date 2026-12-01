@@ -714,6 +714,8 @@ impl Session {
             self.xact.set_catalog(self.catalog.clone(), c);
             if let Some(c) = self.xact.catalog()? {
                 self.catalog = c;
+                // schema renames and drops change what the path names
+                self.search_path = None;
             }
         }
         Ok(())

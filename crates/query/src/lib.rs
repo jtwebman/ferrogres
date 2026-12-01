@@ -79,6 +79,7 @@
 
 pub mod aclchk;
 pub mod analyze;
+mod comment;
 pub mod copy;
 pub mod exec;
 pub mod explain;
@@ -91,6 +92,7 @@ pub mod opcmds;
 pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;
+mod schemacmds;
 pub mod spi;
 mod tablecmds;
 pub mod typecmds;
