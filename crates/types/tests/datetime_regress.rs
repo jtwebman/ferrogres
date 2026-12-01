@@ -1080,6 +1080,7 @@ impl Db {
                 mods[0]
             }
             "varchar" | "bpchar" => mods[0] + 4,
+            "numeric" => numerictypmodin(&mods)?,
             _ => return skip(format!("typmod for {name}")),
         };
         Ok((typ, typmod))
@@ -1523,7 +1524,33 @@ fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
                 let Node::FuncCall(fc) = &rf.functions[0] else {
                     return skip("from function");
                 };
-                if fc.funcname.last().map(String::as_str) != Some("pg_input_error_info") {
+                let fname = fc.funcname.last().map(String::as_str);
+                if fname == Some("generate_series") && fc.args.len() == 2 {
+                    // integer series: one int4 column named after the alias
+                    let mut ends = vec![];
+                    for a in &fc.args {
+                        let v = db.eval(a, &Row::new(), &[])?;
+                        let v = db.coerce(v, 23, -1, Ctx::Implicit)?;
+                        let Some(d) = v.d else {
+                            return skip("from function");
+                        };
+                        ends.push(d.as_i32());
+                    }
+                    let alias = rf
+                        .alias
+                        .as_ref()
+                        .map_or("generate_series".to_string(), |a| a.aliasname.clone());
+                    let rows = (ends[0]..=ends[1]).map(|i| vec![int4(i)]).collect();
+                    sources.push((
+                        alias.clone(),
+                        std::borrow::Cow::Owned(Table {
+                            cols: vec![(alias, 23, -1)],
+                            rows,
+                        }),
+                    ));
+                    continue;
+                }
+                if fname != Some("pg_input_error_info") {
                     return skip("from function");
                 }
                 let a: Vec<String> = fc
@@ -1861,6 +1888,18 @@ fn is_formatting(sql: &str) -> bool {
 fn run_file(name: &str, only_fmt: bool) -> Stats {
     let text = upstream(&format!("src/test/regress/expected/{name}.out"));
     let mut db = Db::new();
+    if only_fmt {
+        // test_setup.sql's small tables (INT8_TBL, ...), as pg_regress
+        // runs it first
+        for (sql, _) in blocks(&upstream("src/test/regress/expected/test_setup.out")) {
+            let l = sql.to_ascii_lowercase();
+            if (l.starts_with("create table") || l.starts_with("insert into"))
+                && l.split_whitespace().nth(2).is_some_and(|t| t.contains("_tbl"))
+            {
+                let _ = statement(&sql, &mut db);
+            }
+        }
+    }
     let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
     let mut it = src.lines();
     while let Some(l) = it.next() {
