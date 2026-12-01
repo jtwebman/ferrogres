@@ -967,6 +967,50 @@ pub struct Query {
     pub has_window_funcs: bool,
     /// The windows they use (and those of the WINDOW clause).
     pub window_clause: Vec<WindowClause>,
+    /// INSERT ... ON CONFLICT.
+    pub on_conflict: Option<Box<OnConflictExpr>>,
+}
+
+/// `OnConflictAction` (DO SELECT isn't supported).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnConflictKind {
+    Nothing,
+    Update,
+}
+
+/// One element of an ON CONFLICT inference clause (`InferenceElem`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InferenceElem {
+    pub expr: Expr,
+    pub infercollid: Oid,
+    pub inferopclass: Oid,
+}
+
+/// `OnConflictExpr`. The `excluded` row's columns are Vars of
+/// `excl_rel_index`; SET and WHERE also read the target (`result_relation`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnConflictExpr {
+    pub action: OnConflictKind,
+    pub arbiter_elems: Vec<InferenceElem>,
+    pub arbiter_where: Option<Expr>,
+    /// ON CONSTRAINT: the constraint's OID, else 0.
+    pub constraint: Oid,
+    /// DO UPDATE SET: `(attnum, new value)`.
+    pub set: Vec<(i16, Expr)>,
+    pub where_clause: Option<Expr>,
+    pub excl_rel_index: usize,
+}
+
+/// The ON CONFLICT of a ModifyTable plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnConflictPlan {
+    pub action: OnConflictKind,
+    /// The unique indexes that arbitrate; none: every unique index
+    /// (DO NOTHING without an inference clause).
+    pub arbiters: Vec<Oid>,
+    pub excl_rel_index: usize,
+    pub set: Vec<(i16, Expr)>,
+    pub where_clause: Option<Expr>,
 }
 
 impl Query {
@@ -1314,6 +1358,8 @@ pub enum Plan {
         /// (the parent first); the child row ends with `tableoid` after
         /// the ctid.
         children: Vec<InhChild>,
+        /// INSERT ... ON CONFLICT.
+        on_conflict: Option<Box<OnConflictPlan>>,
     },
 }
 

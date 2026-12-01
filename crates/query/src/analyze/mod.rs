@@ -29,6 +29,7 @@ pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;
 mod func;
 mod modify;
+mod onconflict;
 mod relation;
 pub(crate) mod target;
 
@@ -628,6 +629,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         cte_list: Vec::new(),
         has_window_funcs: false,
         window_clause: Vec::new(),
+        on_conflict: None,
     }
 }
 
@@ -1084,8 +1086,14 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     if let RteKind::Relation { inh, .. } = &mut ps.rtable[target_rti - 1].kind {
         *inh = false;
     }
-    ps.namespace = vec![target];
+    ps.namespace = vec![target.clone()];
     q.result_relation = target_rti;
+    if let Some(oc) = &stmt.on_conflict_clause {
+        q.on_conflict = Some(Box::new(
+            ps.transform_on_conflict(oc, rel, relid, &target, &attrs)?,
+        ));
+        ps.namespace = vec![target];
+    }
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
         // process_matched_tle
         if let Some(t) = q.target_list.iter_mut().find(|t| t.resno == *attnum) {

@@ -893,11 +893,11 @@ pub(crate) fn add_check_rec(
     let rows_before = cat.constraints_of(relid).count();
     let (mut cat, v) = add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing), notices)
         .map_err(|mut e| {
-            if recursing {
-                e.position = None;
-            }
-            e
-        })?;
+        if recursing {
+            e.position = None;
+        }
+        e
+    })?;
     for (n, e) in v {
         verify.push((relid, n, e));
     }

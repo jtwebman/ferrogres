@@ -653,15 +653,7 @@ fn alter_table_rec(
         let work = std::mem::take(&mut passes[pass]);
         let mut readd = Vec::new();
         for w in work {
-            exec_cmd(
-                cx,
-                ctx,
-                &mut tab,
-                w,
-                notices,
-                &mut passes,
-                &mut readd,
-            )?;
+            exec_cmd(cx, ctx, &mut tab, w, notices, &mut passes, &mut readd)?;
             ctx.xact.command_counter_increment()?;
         }
         if pass == ALTER_TYPE {

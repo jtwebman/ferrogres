@@ -199,7 +199,7 @@ fn is_mutable(cat: &CatalogSnapshot, e: &Expr) -> bool {
 }
 
 /// A `COLLATE` name's collation (`get_collation_oid`).
-fn collation_oid(cat: &CatalogSnapshot, names: &[String]) -> Result<Oid> {
+pub(crate) fn collation_oid(cat: &CatalogSnapshot, names: &[String]) -> Result<Oid> {
     let n = names.last().unwrap();
     let enc = cat.database(cat.db.oid).map_or(6, |d| d.encoding);
     (cat.rows.collation.iter())
@@ -706,6 +706,8 @@ pub(crate) fn define_index(
 /// One index of a table being written (`IndexInfo` + its relation).
 pub(crate) struct IndexInfo {
     pub bt: BtIndex,
+    /// The index's pg_class OID.
+    pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
     attnums: Vec<i16>,
     exprs: Vec<ExprState>,
@@ -797,6 +799,7 @@ fn index_info(
         .and_then(|r| cat.namespace(r.relnamespace))
         .map(|n| n.nspname.clone());
     Ok(IndexInfo {
+        oid: index,
         attnums: ind.indkey.clone(),
         exprs: exprs
             .iter()
@@ -848,6 +851,23 @@ impl IndexInfo {
         e.constraint = Some(self.bt.name.clone());
         e
     }
+}
+
+/// `ExecCheckIndexConstraints` for one index: the heap tuple `row` would
+/// conflict with, if any.
+pub(crate) fn find_conflict(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    ix: &IndexInfo,
+    row: &Row,
+) -> Result<Option<Tid>> {
+    if !ix.bt.unique {
+        return Ok(None);
+    }
+    let Some(values) = ix.values(cx, row)? else {
+        return Ok(None);
+    };
+    nbtree::insert::find_conflict(cx.xact, &ix.bt, heap, &values)
 }
 
 /// `ExecInsertIndexTuples`: index the new heap tuple at `tid` in every

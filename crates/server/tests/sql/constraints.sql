@@ -221,3 +221,90 @@ select conname, connamespace::regnamespace from pg_constraint where conrelid = '
 alter table cs.s1 add unique (b);
 select relname, relnamespace::regnamespace from pg_class where relname like 's1%' order by 1;
 drop schema cs cascade;
+-- INSERT ... ON CONFLICT
+create table oc (key int4, fruit text);
+insert into oc values (1) on conflict (key int4_ops (fillfactor=10)) do nothing;
+insert into oc values (1) on conflict (key asc) do nothing;
+insert into oc values (1) on conflict (key nulls last) do nothing;
+insert into oc values (1, 'a') on conflict (key) do nothing;
+insert into oc values (1, 'a') on conflict do nothing;
+insert into oc values (1, 'a') on conflict do update set fruit = 'x';
+create unique index key_index on oc (key);
+insert into oc values (1, 'Apple') on conflict do update set fruit = excluded.fruit;
+insert into oc values (1, 'Apple') on conflict (key) do update set fruit = excluded.fruit;
+insert into oc values (1, 'Pear') on conflict (key) do update set fruit = excluded.fruit;
+insert into oc values (2, 'Orange') on conflict (key, key, key) do update set fruit = excluded.fruit;
+select * from oc order by key;
+insert into oc values (1, 'Apple'), (2, 'Orange') on conflict (key) do update set fruit = excluded.fruit, key = excluded.key;
+insert into oc values (1, 'Apple') on conflict (key) do update set fruit = excluded.fruit returning excluded.fruit;
+insert into oc values (1, 'Apple') on conflict (keyy) do update set fruit = excluded.fruit;
+insert into oc values (1, 'Apple') on conflict (key) do update set fruit = excluded.fruitt;
+insert into oc values (3, 'Kiwi') on conflict (key, fruit) do update set fruit = excluded.fruit;
+insert into oc values (5, 'Lemon') on conflict (fruit) do update set fruit = excluded.fruit;
+insert into oc values (6, 'Passionfruit') on conflict (lower(fruit)) do update set fruit = excluded.fruit;
+insert into oc values (1, 'Plum') on conflict (key) do nothing returning *;
+insert into oc values (7, 'Fig') on conflict (key) do nothing returning *;
+insert into oc values (1, 'Apple'), (8, 'Lime'), (2, 'Orange'), (9, 'Mango') on conflict (key) do nothing returning key, fruit;
+insert into oc values (1, 'Grape') on conflict (key) do update set fruit = excluded.fruit where oc.fruit != 'Pear' returning *;
+insert into oc values (1, 'Grape') on conflict (key) do update set fruit = excluded.fruit where oc.fruit = 'Pear' returning *;
+insert into oc values (1, 'Grape') on conflict (key) do update set fruit = oc.fruit || '+' || excluded.fruit where excluded.fruit != 'Elderberry' returning *;
+insert into oc values (1, 'Elderberry') on conflict (key) do update set fruit = excluded.fruit where excluded.fruit != 'Elderberry' returning *;
+insert into oc values (1, 'x'), (1, 'y') on conflict (key) do update set fruit = excluded.fruit;
+insert into oc values (20, 'x'), (20, 'y') on conflict (key) do update set fruit = excluded.fruit;
+insert into oc values (21, 'x'), (21, 'y') on conflict (key) do nothing;
+select * from oc order by key;
+insert into oc select i, 'v' || i from generate_series(1, 5) i on conflict (key) do update set fruit = oc.fruit || excluded.fruit returning key, fruit;
+insert into oc values (1, 'a') on conflict (key) do update set key = 100 returning *;
+insert into oc values (1, 'a') on conflict (key) do update set nosuch = 1;
+-- ON CONSTRAINT
+create table oc2 (a int primary key, b int unique, c int check (c > 0));
+insert into oc2 values (1, 1, 1);
+insert into oc2 values (1, 2, 1) on conflict on constraint oc2_pkey do update set c = excluded.c + 10 returning *;
+insert into oc2 values (5, 1, 1) on conflict on constraint oc2_b_key do update set a = excluded.a returning *;
+insert into oc2 values (5, 1, 1) on conflict on constraint oc2_b_key do nothing;
+insert into oc2 values (6, 6, 0) on conflict on constraint oc2_b_key do nothing;
+insert into oc2 values (6, 6, 1) on conflict on constraint nosuch do nothing;
+insert into oc2 values (6, 6, 1) on conflict on constraint oc2_c_check do nothing;
+insert into oc2 values (5, 7, 1) on conflict on constraint oc2_b_key do nothing;
+insert into oc2 values (5, 7, 1) on conflict do nothing;
+insert into oc2 values (5, 1, 1) on conflict (a) do nothing;
+insert into oc2 values (6, 1, 1) on conflict (a) do nothing;
+insert into oc2 values (6, 1, 1) on conflict (a, b) do nothing;
+insert into oc2 values (5, 1, -1) on conflict (b) do update set c = excluded.c;
+select * from oc2 order by a;
+-- partial index inference
+create table oc3 (a int, b int);
+create unique index oc3_ix on oc3 (a) where b > 0;
+insert into oc3 values (1, 1) on conflict (a) do nothing;
+insert into oc3 values (1, 1) on conflict (a) where b > 0 do nothing;
+insert into oc3 values (1, 1) on conflict (a) where b > 0 do nothing;
+insert into oc3 values (1, -1) on conflict (a) where b > 0 do nothing;
+insert into oc3 values (1, -1) on conflict (a) where b > 0 do nothing;
+select * from oc3 order by 1, 2;
+-- expression index inference
+create table oc4 (a text, b int);
+create unique index oc4_ix on oc4 (lower(a));
+insert into oc4 values ('X', 1) on conflict (lower(a)) do update set b = excluded.b + 1 returning *;
+insert into oc4 values ('x', 1) on conflict (lower(a)) do update set b = excluded.b + 1 returning *;
+insert into oc4 values ('x', 1) on conflict (a) do nothing;
+insert into oc4 values ('x', 1) on conflict (upper(a)) do nothing;
+-- NOT NULL and CHECK still apply first
+insert into oc2 values (null, 1, 1) on conflict do nothing;
+insert into oc2 values (9, 9, -1) on conflict do nothing;
+-- NULLS NOT DISTINCT
+create table oc5 (a int unique nulls not distinct, b int);
+insert into oc5 values (null, 1) on conflict (a) do update set b = excluded.b + 1 returning *;
+insert into oc5 values (null, 1) on conflict (a) do update set b = excluded.b + 1 returning *;
+create table oc6 (a int unique, b int);
+insert into oc6 values (null, 1) on conflict (a) do nothing;
+insert into oc6 values (null, 1) on conflict (a) do nothing;
+select * from oc6;
+-- system catalogs
+insert into pg_class values (1) on conflict do nothing;
+-- inherited table
+create table oci (a int primary key, b int);
+create table oci2 (c int) inherits (oci);
+insert into oci values (1, 1);
+insert into oci values (1, 2) on conflict (a) do update set b = excluded.b returning *;
+insert into oci2 values (1, 3, 3);
+select * from oci order by 1;

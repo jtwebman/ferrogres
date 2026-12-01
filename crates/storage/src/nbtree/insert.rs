@@ -20,6 +20,8 @@ struct InsertState {
     /// 0, the posting list position to split, or -1 (an LP_DEAD posting
     /// list is in the way).
     postingoff: i32,
+    /// `check_unique` found a live entry for this heap tuple.
+    conflict: Option<Tid>,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -66,6 +68,7 @@ pub fn insert(
         low: 0,
         stricthigh: 0,
         postingoff: 0,
+        conflict: None,
     };
     if checkingunique {
         r.check_unique(&mut st, x, heap, dup)?;
@@ -83,6 +86,53 @@ pub fn insert(
     r.insertonpg(
         blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )
+}
+
+/// The heap tuple a new entry with `values` would conflict with in a unique
+/// index, if any (`check_exclusion_or_unique_constraint`, as ON CONFLICT
+/// arbitration needs it): nothing is inserted. Keys with a NULL never
+/// conflict unless the index is NULLS NOT DISTINCT.
+pub fn find_conflict(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+) -> Result<Option<Tid>> {
+    let c = x.cluster();
+    let itup = form_tuple(&ix.atts, values, (0, 0))?;
+    let mut pool = c.buffers.lock();
+    let mut r = Rel {
+        pool: &mut pool,
+        c,
+        ix,
+    };
+    let (_, meta) = r.meta()?;
+    let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
+    if key.anynullkeys {
+        return Ok(None);
+    }
+    key.scantid = None;
+    let Some((blk, page, _)) = r.search(&key)? else {
+        return Ok(None);
+    };
+    let mut st = InsertState {
+        itemsz: maxalign(tuple_size(&itup)),
+        itup,
+        key,
+        blk,
+        page,
+        bounds_valid: false,
+        low: 0,
+        stricthigh: 0,
+        postingoff: 0,
+        conflict: None,
+    };
+    match r.check_unique(&mut st, x, heap, &|| {
+        error!(sqlstate::UNIQUE_VIOLATION, "conflict")
+    }) {
+        Ok(()) => Ok(None),
+        Err(e) => st.conflict.map(Some).ok_or(e),
+    }
 }
 
 /// `_bt_check_third_page`.
@@ -334,6 +384,7 @@ impl Rel<'_> {
                         }
                         // ponytail: no SnapshotSelf recheck of our own new
                         // row (only a trigger could have deleted it).
+                        st.conflict = Some(htid);
                         return Err(dup());
                     }
                     // ponytail: dead entries aren't marked LP_DEAD.
