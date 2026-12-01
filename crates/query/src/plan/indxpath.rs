@@ -1778,7 +1778,7 @@ impl Rel<'_, '_> {
                 scanrelid: r.rti,
                 relid: r.relid,
                 cols: r.cols.clone(),
-                qual: r.quals.clone(),
+                qual: super::order_qual_clauses(self.cat, r.quals.clone()),
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];
@@ -1798,7 +1798,7 @@ impl Rel<'_, '_> {
                     scanrelid: r.rti,
                     relid: r.relid,
                     cols: r.cols.clone(),
-                    qual,
+                    qual: super::order_qual_clauses(self.cat, qual),
                     index: Box::new(self.spec(ip)),
                     backward: ip.backward,
                     index_only: ip.only,
@@ -1818,6 +1818,7 @@ impl Rel<'_, '_> {
                     .cloned()
                     .collect();
                 let recheck = bqual.into_iter().filter(|q| !qual.contains(q)).collect();
+                let qual = super::order_qual_clauses(self.cat, qual);
                 Plan::BitmapHeapScan {
                     scanrelid: r.rti,
                     relid: r.relid,

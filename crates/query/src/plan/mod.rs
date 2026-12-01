@@ -900,6 +900,27 @@ fn ec_order(cat: &CatalogSnapshot, quals: Vec<Expr>) -> Vec<Expr> {
     rest.into_iter().chain(ec).collect()
 }
 
+fn has_subplan(e: &Expr) -> bool {
+    matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
+}
+
+/// `order_qual_clauses`: the order a scan evaluates its quals in,
+/// cheapest first (stable); SubPlans last (ponytail: their cost is
+/// EXPLAIN's to compute).
+pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>) -> Vec<Expr> {
+    let cp = cost::Params::default();
+    let key = |e: &Expr| {
+        let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
+        (has_subplan(e), c.per_tuple)
+    };
+    qs.sort_by(|a, b| {
+        let (ka, kb) = (key(a), key(b));
+        ka.0.cmp(&kb.0)
+            .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    qs
+}
+
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
 fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     match e {
@@ -1384,7 +1405,7 @@ impl Planner<'_, '_> {
                             scanrelid: rti,
                             relid: *relid,
                             cols,
-                            qual,
+                            qual: order_qual_clauses(self.cat, qual),
                         },
                     }
                 }

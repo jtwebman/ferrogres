@@ -36,6 +36,21 @@ pub struct Params {
     pub effective_cache_size: f64,
 }
 
+impl Default for Params {
+    /// The settings' defaults.
+    fn default() -> Params {
+        Params {
+            seq_page_cost: 1.0,
+            random_page_cost: 4.0,
+            cpu_tuple_cost: 0.01,
+            cpu_operator_cost: 0.0025,
+            cpu_index_tuple_cost: 0.005,
+            work_mem: 4096.0,
+            effective_cache_size: 524288.0,
+        }
+    }
+}
+
 impl Params {
     pub fn from_guc(g: &guc::Guc) -> Params {
         Params {
