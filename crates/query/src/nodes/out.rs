@@ -4,24 +4,56 @@
 //! the text is what stock stores in `pg_attrdef.adbin` & co.
 
 use super::*;
+use parser::ast::JoinType;
 use std::fmt::Write;
+
+/// The text being written, and what Vars need to know of where they are:
+/// per query level (outermost first), the outer joins that null each
+/// range table entry's columns at the current point (`varnullingrels`).
+#[derive(Default)]
+pub(crate) struct Out<'a> {
+    cat: Option<&'a catalog::CatalogSnapshot>,
+    s: String,
+    levels: Vec<Vec<Vec<usize>>>,
+}
+
+impl std::ops::Deref for Out<'_> {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.s
+    }
+}
+
+impl std::ops::DerefMut for Out<'_> {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.s
+    }
+}
+
+impl Out<'_> {
+    fn nulling(&self, v: &Var) -> &[usize] {
+        let l = self.levels.len().checked_sub(1 + v.varlevelsup as usize);
+        l.and_then(|l| self.levels[l].get(v.varno))
+            .map_or(&[], |n| &n[..])
+    }
+}
 
 /// `nodeToString` of one expression.
 pub fn node_to_string(e: &Expr) -> String {
-    let mut s = String::new();
+    let mut s = Out::default();
     node(&mut s, e);
-    s
+    s.s
 }
 
 /// `nodeToString` of a list of expressions (`pg_proc.proargdefaults`).
 pub fn list_to_string(l: &[Expr]) -> String {
-    let mut s = String::new();
+    let mut s = Out::default();
     list(&mut s, l, node);
-    s
+    s.s
 }
 
 /// `_outList` (a NIL list is `<>`).
-fn list<T>(s: &mut String, l: &[T], f: fn(&mut String, &T)) {
+fn list<T>(s: &mut Out, l: &[T], f: impl Fn(&mut Out, &T)) {
     if l.is_empty() {
         s.push_str("<>");
         return;
@@ -36,7 +68,7 @@ fn list<T>(s: &mut String, l: &[T], f: fn(&mut String, &T)) {
     s.push(')');
 }
 
-fn opt(s: &mut String, e: Option<&Expr>) {
+fn opt(s: &mut Out, e: Option<&Expr>) {
     match e {
         Some(e) => node(s, e),
         None => s.push_str("<>"),
@@ -44,7 +76,7 @@ fn opt(s: &mut String, e: Option<&Expr>) {
 }
 
 /// `outToken`: a string with read.c's special characters backslashed.
-fn token(s: &mut String, t: &str) {
+fn token(s: &mut Out, t: &str) {
     if t.is_empty() {
         s.push_str("\"\"");
         return;
@@ -91,7 +123,7 @@ fn byval_word(consttype: Oid, len: i16, w: u64) -> u64 {
 
 /// `outDatum`: `len [ b b ... ]`, bytes as signed chars (as stock prints
 /// them on platforms with signed `char`: x86-64, Apple arm64).
-fn datum(s: &mut String, c: &Const, d: &Datum) {
+fn datum(s: &mut Out, c: &Const, d: &Datum) {
     let bytes: Vec<u8> = match d {
         Datum::ByVal(w) => byval_word(c.consttype, c.constlen, *w)
             .to_le_bytes()
@@ -121,7 +153,7 @@ fn datum(s: &mut String, c: &Const, d: &Datum) {
     s.push(']');
 }
 
-fn case_when(s: &mut String, w: &CaseWhen) {
+fn case_when(s: &mut Out, w: &CaseWhen) {
     s.push_str("{CASEWHEN :expr ");
     node(s, &w.expr);
     s.push_str(" :result ");
@@ -130,21 +162,30 @@ fn case_when(s: &mut String, w: &CaseWhen) {
 }
 
 /// `outNode` for an expression.
-fn node(s: &mut String, e: &Expr) {
+fn node(s: &mut Out, e: &Expr) {
     macro_rules! w {
         ($($arg:tt)*) => { let _ = write!(s, $($arg)*); };
     }
     match e {
         Expr::Var(v) => {
             w!(
-                "{{VAR :varno {0} :varattno {1} :vartype {2} :vartypmod {3} :varcollid {4} \
-                 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn {0} \
-                 :varattnosyn {1} :location -1}}",
+                "{{VAR :varno {} :varattno {} :vartype {} :vartypmod {} :varcollid {} \
+                 :varnullingrels (b",
                 v.varno,
                 v.varattno,
                 v.vartype,
                 v.vartypmod,
                 v.varcollid
+            );
+            let n: Vec<usize> = s.nulling(v).to_vec();
+            for j in n {
+                w!(" {j}");
+            }
+            w!(
+                ") :varlevelsup {} :varreturningtype 0 :varnosyn {} :varattnosyn {} :location -1}}",
+                v.varlevelsup,
+                v.varno,
+                v.varattno
             );
         }
         Expr::Const(c) => {
@@ -384,14 +425,93 @@ fn node(s: &mut String, e: &Expr) {
         }
         Expr::Param(p) => param(s, p),
         // Rejected wherever an expression is stored (DEFAULT, CHECK).
-        Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::SubLink(_) | Expr::SubPlan(_) => {
-            unreachable!("aggregates and subqueries are not stored yet")
+        Expr::Aggref(a) => {
+            w!(
+                "{{AGGREF :aggfnoid {} :aggtype {} :aggcollid {} :inputcollid {} \
+                 :aggtranstype 0 :aggargtypes ",
+                a.aggfnoid,
+                a.aggtype,
+                a.aggcollid,
+                a.inputcollid
+            );
+            oids(s, 'o', &a.aggargtypes);
+            s.push_str(" :aggdirectargs <> :args ");
+            list(s, &a.args, target_entry);
+            s.push_str(" :aggorder ");
+            list(s, &a.aggorder, sort_clause);
+            s.push_str(" :aggdistinct ");
+            list(s, &a.aggdistinct, sort_clause);
+            s.push_str(" :aggfilter ");
+            opt(s, a.aggfilter.as_ref());
+            // ponytail: aggvariadic (VARIADIC in the call) isn't kept.
+            w!(
+                " :aggstar {} :aggvariadic false :aggkind {} :aggpresorted false :agglevelsup {} \
+                 :aggsplit 0 :aggno -1 :aggtransno -1 :location -1}}",
+                b(a.aggstar),
+                a.aggkind as char,
+                a.agglevelsup
+            );
         }
+        Expr::WindowFunc(wf) => {
+            w!(
+                "{{WINDOWFUNC :winfnoid {} :wintype {} :wincollid {} :inputcollid {} :args ",
+                wf.winfnoid,
+                wf.wintype,
+                wf.wincollid,
+                wf.inputcollid
+            );
+            list(s, &wf.args, node);
+            s.push_str(" :aggfilter ");
+            opt(s, wf.aggfilter.as_ref());
+            w!(
+                " :runCondition <> :winref {} :winstar {} :winagg {} :ignore_nulls {} :location -1}}",
+                wf.winref,
+                b(wf.winstar),
+                b(wf.winagg),
+                wf.ignore_nulls
+            );
+        }
+        Expr::SubLink(l) => {
+            let t = match l.sub_link_type {
+                SubLinkType::Exists => 0,
+                SubLinkType::All => 1,
+                SubLinkType::Any => 2,
+                SubLinkType::RowCompare => 3,
+                SubLinkType::Expr => 4,
+                SubLinkType::Array => 6,
+            };
+            w!("{{SUBLINK :subLinkType {t} :subLinkId 0 :testexpr ");
+            opt(s, l.testexpr.as_ref());
+            s.push_str(" :operName ");
+            match (&l.testexpr, l.sub_link_type) {
+                (Some(e), SubLinkType::Any | SubLinkType::All | SubLinkType::RowCompare) => {
+                    let opno = match e {
+                        Expr::Op(o) => Some(o.opno),
+                        Expr::Bool(b) => b.args.first().and_then(|a| match a {
+                            Expr::Op(o) => Some(o.opno),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let name = (opno.zip(s.cat))
+                        .and_then(|(o, c)| c.oper(o).map(|o| o.oprname.clone()))
+                        .unwrap_or_default();
+                    s.push_str("(\"");
+                    s.push_str(&name);
+                    s.push_str("\")");
+                }
+                _ => s.push_str("<>"),
+            }
+            s.push_str(" :subselect ");
+            query(s, &l.subselect, false);
+            s.push_str(" :location -1}");
+        }
+        Expr::SubPlan(_) => unreachable!("subplans are not stored"),
     }
 }
 
 /// `{PARAM ...}`.
-fn param(s: &mut String, p: &Param) {
+fn param(s: &mut Out, p: &Param) {
     let kind = match p.paramkind {
         ParamKind::Extern => 0,
         ParamKind::Exec => 1,
@@ -405,7 +525,7 @@ fn param(s: &mut String, p: &Param) {
     );
 }
 
-fn target_entry(s: &mut String, t: &TargetEntry) {
+fn target_entry(s: &mut Out, t: &TargetEntry) {
     s.push_str("{TARGETENTRY :expr ");
     node(s, &t.expr);
     let _ = write!(s, " :resno {} :resname ", t.resno);
@@ -425,7 +545,7 @@ fn target_entry(s: &mut String, t: &TargetEntry) {
 
 /// `outBitmapset` of attribute numbers offset by
 /// `FirstLowInvalidHeapAttributeNumber` (-7).
-fn cols(s: &mut String, attnos: &[i16]) {
+fn cols(s: &mut Out, attnos: &[i16]) {
     s.push_str("(b");
     for a in attnos {
         let _ = write!(s, " {}", *a as i32 + 7);
@@ -433,7 +553,7 @@ fn cols(s: &mut String, attnos: &[i16]) {
     s.push(')');
 }
 
-fn alias(s: &mut String, a: &Alias) {
+fn alias(s: &mut Out, a: &Alias) {
     s.push_str("{ALIAS :aliasname ");
     token(s, &a.aliasname);
     s.push_str(" :colnames ");
@@ -460,226 +580,640 @@ fn alias(s: &mut String, a: &Alias) {
     s.push('}');
 }
 
-/// Why a query can't be stored in `pg_proc.prosqlbody` yet.
-fn unstorable(what: &'static str) -> errors::PgError {
-    // Our own msgid: stock stores any query.
-    errors::error!(
-        errors::sqlstate::FEATURE_NOT_SUPPORTED,
-        "SQL function bodies with %s are not supported yet",
-        what
-    )
+/// An integer or OID list (`(i 1 2)`, `(o 25)`), `<>` if empty.
+fn oids<T: std::fmt::Display>(s: &mut Out, tag: char, l: &[T]) {
+    if l.is_empty() {
+        s.push_str("<>");
+        return;
+    }
+    let _ = write!(s, "({tag}");
+    for v in l {
+        let _ = write!(s, " {v}");
+    }
+    s.push(')');
+}
+
+fn opt_token(s: &mut Out, t: Option<&str>) {
+    match t {
+        Some(t) => token(s, t),
+        None => s.push_str("<>"),
+    }
+}
+
+fn sort_clause(s: &mut Out, c: &SortGroupClause) {
+    // A `>` operator sorts in reverse (btree strategy 5).
+    let (reverse, hashable) = match s.cat {
+        Some(cat) => (
+            cat.amops_of(c.sortop)
+                .any(|a| a.amopmethod == 403 && a.amopstrategy == 5),
+            cat.oper(c.eqop).is_some_and(|o| o.oprcanhash),
+        ),
+        None => (false, false),
+    };
+    let _ = write!(
+        s,
+        "{{SORTGROUPCLAUSE :tleSortGroupRef {} :eqop {} :sortop {} :reverse_sort {} \
+         :nulls_first {} :hashable {}}}",
+        c.tle_sort_group_ref,
+        c.eqop,
+        c.sortop,
+        b(reverse),
+        b(c.nulls_first),
+        b(hashable)
+    );
+}
+
+fn window_clause(s: &mut Out, w: &WindowClause) {
+    s.push_str("{WINDOWCLAUSE :name ");
+    opt_token(s, w.name.as_deref());
+    s.push_str(" :refname ");
+    opt_token(s, w.refname.as_deref());
+    s.push_str(" :partitionClause ");
+    list(s, &w.partition_clause, sort_clause);
+    s.push_str(" :orderClause ");
+    list(s, &w.order_clause, sort_clause);
+    let _ = write!(s, " :frameOptions {} :startOffset ", w.frame_options);
+    opt(s, w.start_offset.as_ref());
+    s.push_str(" :endOffset ");
+    opt(s, w.end_offset.as_ref());
+    let _ = write!(
+        s,
+        " :startInRangeFunc {} :endInRangeFunc {} :inRangeColl {} :inRangeAsc {} \
+         :inRangeNullsFirst {} :winref {} :copiedOrder {}}}",
+        w.start_in_range_func,
+        w.end_in_range_func,
+        w.in_range_coll,
+        b(w.in_range_asc),
+        b(w.in_range_nulls_first),
+        w.winref,
+        b(w.copied_order)
+    );
+}
+
+fn cte(s: &mut Out, c: &CommonTableExpr) {
+    s.push_str("{COMMONTABLEEXPR :ctename ");
+    token(s, &c.ctename);
+    let m = match c.materialized {
+        CteMaterialize::Default => 0,
+        CteMaterialize::Always => 1,
+        CteMaterialize::Never => 2,
+    };
+    let _ = write!(s, " :aliascolnames <> :ctematerialized {m} :ctequery ");
+    // A WITH query sees none of this level's relations.
+    let saved = s.levels.last_mut().map(std::mem::take);
+    query(s, &c.query, false);
+    if let (Some(l), Some(v)) = (s.levels.last_mut(), saved) {
+        *l = v;
+    }
+    let _ = write!(
+        s,
+        " :search_clause <> :cycle_clause <> :location -1 :cterecursive {} :cterefcount {} \
+         :ctecolnames ",
+        b(c.recursive),
+        c.refcount
+    );
+    strings(s, &c.colnames);
+    s.push_str(" :ctecoltypes ");
+    oids(s, 'o', &c.coltypes);
+    s.push_str(" :ctecoltypmods ");
+    oids(s, 'i', &c.coltypmods);
+    s.push_str(" :ctecolcollations ");
+    oids(s, 'o', &c.colcollations);
+    s.push('}');
+}
+
+/// A list of String nodes.
+fn strings(s: &mut Out, l: &[String]) {
+    if l.is_empty() {
+        s.push_str("<>");
+        return;
+    }
+    s.push('(');
+    for (i, c) in l.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push('"');
+        for ch in c.chars() {
+            if ch == '"' || ch == '\\' {
+                s.push('\\');
+            }
+            s.push(ch);
+        }
+        s.push('"');
+    }
+    s.push(')');
+}
+
+fn set_op(s: &mut Out, c: &SetOpChild) {
+    match c {
+        SetOpChild::Leaf(r) => {
+            let _ = write!(s, "{{RANGETBLREF :rtindex {r}}}");
+        }
+        SetOpChild::Op(op) => {
+            let k = match op.op {
+                SetOpKind::Union => 1,
+                SetOpKind::Intersect => 2,
+                SetOpKind::Except => 3,
+            };
+            let _ = write!(s, "{{SETOPERATIONSTMT :op {k} :all {} :larg ", b(op.all));
+            set_op(s, &op.larg);
+            s.push_str(" :rarg ");
+            set_op(s, &op.rarg);
+            s.push_str(" :colTypes ");
+            oids(s, 'o', &op.col_types);
+            s.push_str(" :colTypmods ");
+            oids(s, 'i', &op.col_typmods);
+            s.push_str(" :colCollations ");
+            oids(s, 'o', &op.col_collations);
+            s.push_str(" :groupClauses ");
+            list(s, &op.group_clauses, sort_clause);
+            s.push('}');
+        }
+    }
+}
+
+/// Per range table entry, the outer joins that null its columns.
+type Nulling = Vec<Vec<usize>>;
+
+/// The nulling of the relations under `n` as seen above it; `at` gets,
+/// per join, the nulling inside its ON clause and at its output.
+fn nulling(n: &JoinNode, q: &Query, at: &mut Vec<Option<(Nulling, Nulling)>>) -> Nulling {
+    let size = q.rtable.len() + 2;
+    match n {
+        JoinNode::Rel(_) => vec![Vec::new(); size],
+        JoinNode::Join(j) => {
+            let l = nulling(&j.larg, q, at);
+            let r = nulling(&j.rarg, q, at);
+            let (lr, rr) = (rels_under(&j.larg), rels_under(&j.rarg));
+            let mut inside = vec![Vec::new(); size];
+            for (i, v) in inside.iter_mut().enumerate() {
+                v.extend(&l[i]);
+                v.extend(&r[i]);
+            }
+            let mut out = inside.clone();
+            let null_left = matches!(j.jointype, JoinType::Right | JoinType::Full);
+            let null_right = matches!(j.jointype, JoinType::Left | JoinType::Full);
+            for (rels, null) in [(&lr, null_left), (&rr, null_right)] {
+                if null {
+                    for &r in rels {
+                        out[r].push(j.rtindex);
+                        out[r].sort_unstable();
+                    }
+                }
+            }
+            if let Some(slot) = at.get_mut(j.rtindex) {
+                *slot = Some((inside, out.clone()));
+            }
+            out
+        }
+    }
+}
+
+/// The range table entries a join tree node covers (joins included).
+fn rels_under(n: &JoinNode) -> Vec<usize> {
+    match n {
+        JoinNode::Rel(r) => vec![*r],
+        JoinNode::Join(j) => {
+            let mut v = rels_under(&j.larg);
+            v.extend(rels_under(&j.rarg));
+            v.push(j.rtindex);
+            v
+        }
+    }
+}
+
+fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nulling)>]) {
+    match n {
+        JoinNode::Rel(r) => {
+            let _ = write!(s, "{{RANGETBLREF :rtindex {r}}}");
+        }
+        JoinNode::Join(j) => {
+            let jt = match j.jointype {
+                JoinType::Inner => 0,
+                JoinType::Left => 1,
+                JoinType::Full => 2,
+                JoinType::Right => 3,
+            };
+            let _ = write!(s, "{{JOINEXPR :jointype {jt} :isNatural false :larg ");
+            join_node(s, &j.larg, q, at);
+            s.push_str(" :rarg ");
+            join_node(s, &j.rarg, q, at);
+            s.push_str(" :usingClause <> :join_using_alias <> :quals ");
+            let inside = at.get(j.rtindex).and_then(|a| a.as_ref()).map(|a| a.0.clone());
+            let saved = std::mem::replace(s.levels.last_mut().unwrap(), inside.unwrap_or_default());
+            opt(s, j.quals.as_ref());
+            *s.levels.last_mut().unwrap() = saved;
+            s.push_str(" :alias ");
+            match q.rtable.get(j.rtindex - 1).and_then(|r| r.alias.as_ref()) {
+                Some(a) => alias(s, a),
+                None => s.push_str("<>"),
+            }
+            let _ = write!(s, " :rtindex {}}}", j.rtindex);
+        }
+    }
+}
+
+/// Replace, outside aggregate arguments, each expression equal to a
+/// GROUP BY expression by a Var of the GROUP range table entry `grti`
+/// (parse_agg.c `substitute_grouped_columns`).
+fn group_vars(e: &mut Expr, groups: &[Expr], grti: usize) {
+    if let Some(i) = groups.iter().position(|g| g == e) {
+        *e = Expr::Var(Var {
+            varno: grti,
+            varattno: i as i16 + 1,
+            vartype: e.typ(),
+            vartypmod: e.typmod(),
+            varcollid: e.collation(),
+            varlevelsup: 0,
+            location: Loc(-1),
+        });
+        return;
+    }
+    if matches!(e, Expr::Aggref(_)) {
+        return;
+    }
+    for c in e.children_mut() {
+        group_vars(c, groups, grti);
+    }
+}
+
+/// `outNode` of a Query.
+fn query(s: &mut Out, q: &Query, is_return: bool) {
+    macro_rules! w {
+        ($($arg:tt)*) => { let _ = write!(s, $($arg)*); };
+    }
+    let mut q = std::borrow::Cow::Borrowed(q);
+    // The GROUP range table entry (parseCheckAggregates).
+    let groups: Vec<&TargetEntry> = (q.group_clause.iter())
+        .filter_map(|g| {
+            (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref)
+        })
+        .collect();
+    let group = (!groups.is_empty()).then(|| {
+        let exprs: Vec<Expr> = groups.iter().map(|t| t.expr.clone()).collect();
+        let names: Vec<String> = (groups.iter())
+            .map(|t| t.resname.clone().unwrap_or_else(|| "?column?".into()))
+            .collect();
+        (exprs, names)
+    });
+    let grti = q.rtable.len() + 1;
+    if let Some((exprs, _)) = &group {
+        let qm = q.to_mut();
+        for t in &mut qm.target_list {
+            group_vars(&mut t.expr, exprs, grti);
+        }
+        if let Some(h) = &mut qm.having_qual {
+            group_vars(h, exprs, grti);
+        }
+    }
+    let q = &*q;
+
+    let mut srfs = false;
+    for t in &q.target_list {
+        walk_expr(&t.expr, 0, &mut |e, _| {
+            srfs |= matches!(e, Expr::Func(f) if f.funcretset);
+            true
+        });
+    }
+    let sublinks = q.exprs().iter().any(|e| {
+        let mut f = false;
+        walk_expr(e, 0, &mut |e, d| {
+            f |= d == 0 && matches!(e, Expr::SubLink(_));
+            d == 0
+        });
+        f
+    });
+    let cmd = match q.command_type {
+        CmdType::Select => 1,
+        CmdType::Update => 2,
+        CmdType::Insert => 3,
+        CmdType::Delete => 4,
+    };
+    w!(
+        "{{QUERY :commandType {cmd} :querySource 0 :canSetTag true :utilityStmt <> \
+         :resultRelation {} :hasAggs {} :hasWindowFuncs {} :hasTargetSRFs {} \
+         :hasSubLinks {} :hasDistinctOn {} :hasRecursive {} :hasModifyingCTE false \
+         :hasForUpdate false :hasRowSecurity false :hasGroupRTE {} :isReturn {} :cteList ",
+        q.result_relation,
+        b(q.has_aggs),
+        b(q.has_window_funcs),
+        b(srfs),
+        b(sublinks),
+        b(q.has_distinct_on),
+        b(q.cte_list.iter().any(|c| c.recursive)),
+        b(group.is_some()),
+        b(is_return)
+    );
+    // Nulling at the top (target list, WHERE) and inside each join.
+    let mut at = vec![None; q.rtable.len() + 2];
+    let mut top: Nulling = vec![Vec::new(); q.rtable.len() + 2];
+    for n in &q.jointree.fromlist {
+        let m = nulling(n, q, &mut at);
+        for (t, v) in top.iter_mut().zip(m) {
+            t.extend(v);
+        }
+    }
+    s.levels.push(Vec::new());
+    list(s, &q.cte_list, cte);
+
+    // The columns each relation entry reads (markVarForSelectPriv).
+    let mut selected: Vec<Vec<i16>> = vec![Vec::new(); q.rtable.len() + 1];
+    walk_query(q, 0, &mut |e, depth| {
+        if let Expr::Var(v) = e
+            && v.varlevelsup == depth
+            && let Some(c) = selected.get_mut(v.varno)
+        {
+            c.push(v.varattno);
+        }
+        true
+    });
+    let write = matches!(q.command_type, CmdType::Insert | CmdType::Update | CmdType::Delete);
+    let leaves: Vec<usize> = match &q.set_operations {
+        Some(op) => {
+            fn walk(c: &SetOpChild, out: &mut Vec<usize>) {
+                match c {
+                    SetOpChild::Leaf(r) => out.push(*r),
+                    SetOpChild::Op(o) => {
+                        walk(&o.larg, out);
+                        walk(&o.rarg, out);
+                    }
+                }
+            }
+            let mut v = Vec::new();
+            walk(&SetOpChild::Op(op.clone()), &mut v);
+            v
+        }
+        None => Vec::new(),
+    };
+    s.push_str(" :rtable ");
+    let mut perms = Vec::new();
+    if q.rtable.is_empty() && group.is_none() {
+        s.push_str("<>");
+    } else {
+        s.push('(');
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let rti = i + 1;
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str("{RANGETBLENTRY :alias ");
+            match &rte.alias {
+                Some(a) => alias(s, a),
+                None => s.push_str("<>"),
+            }
+            s.push_str(" :eref ");
+            alias(s, &rte.eref);
+            let target = write && rti == q.result_relation;
+            let in_from = !target && !leaves.contains(&rti);
+            match &rte.kind {
+                RteKind::Relation {
+                    relid,
+                    relkind,
+                    inh,
+                } => {
+                    perms.push((rti, *relid, *inh));
+                    w!(
+                        " :rtekind 0 :relid {relid} :inh {} :relkind {} :rellockmode {} \
+                         :perminfoindex {} :tablesample <>",
+                        b(*inh),
+                        *relkind as char,
+                        if target { 3 } else { 1 },
+                        perms.len()
+                    );
+                }
+                RteKind::Subquery(sq) => {
+                    s.push_str(" :rtekind 1 :subquery ");
+                    *s.levels.last_mut().unwrap() = Vec::new();
+                    query(s, sq, false);
+                    s.push_str(
+                        " :security_barrier false :relid 0 :inh false :relkind <> \
+                         :rellockmode 0 :perminfoindex 0",
+                    );
+                }
+                RteKind::Join {
+                    jointype,
+                    aliasvars,
+                } => {
+                    let jt = match jointype {
+                        JoinType::Inner => 0,
+                        JoinType::Left => 1,
+                        JoinType::Full => 2,
+                        JoinType::Right => 3,
+                    };
+                    // The join's inputs: its join tree node's children.
+                    fn find(n: &JoinNode, rti: usize) -> Option<&JoinTree> {
+                        match n {
+                            JoinNode::Rel(_) => None,
+                            JoinNode::Join(j) if j.rtindex == rti => Some(j),
+                            JoinNode::Join(j) => find(&j.larg, rti).or_else(|| find(&j.rarg, rti)),
+                        }
+                    }
+                    let width = |n: &JoinNode| {
+                        let r = match n {
+                            JoinNode::Rel(r) => *r,
+                            JoinNode::Join(j) => j.rtindex,
+                        };
+                        let names = q.rtable.get(r - 1).map(|r| &r.eref.colnames);
+                        names.map_or(0, |c| c.iter().filter(|n| !n.is_empty()).count())
+                    };
+                    let j = q.jointree.fromlist.iter().find_map(|n| find(n, rti));
+                    let (nl, nr) = j.map_or((0, 0), |j| (width(&j.larg), width(&j.rarg)));
+                    let merged = (nl + nr).saturating_sub(aliasvars.len());
+                    w!(" :rtekind 2 :jointype {jt} :joinmergedcols {merged} :joinaliasvars ");
+                    let out = at.get(rti).and_then(|a| a.as_ref()).map(|a| a.1.clone());
+                    *s.levels.last_mut().unwrap() = out.unwrap_or_default();
+                    list(s, aliasvars, node);
+                    let lc: Vec<usize> = (1..=nl).collect();
+                    let rc: Vec<usize> = (1..=nr).collect();
+                    s.push_str(" :joinleftcols ");
+                    oids(s, 'i', &lc);
+                    s.push_str(" :joinrightcols ");
+                    oids(s, 'i', &rc);
+                    s.push_str(" :join_using_alias <>");
+                }
+                RteKind::Function {
+                    functions,
+                    ordinality,
+                } => {
+                    s.push_str(" :rtekind 3 :functions ");
+                    *s.levels.last_mut().unwrap() = Vec::new();
+                    list(s, functions, |s, f| {
+                        s.push_str("{RANGETBLFUNCTION :funcexpr ");
+                        node(s, &f.funcexpr);
+                        let _ = write!(
+                            s,
+                            " :funccolcount {} :funccolnames <> :funccoltypes <> \
+                             :funccoltypmods <> :funccolcollations <> :funcparams (b)}}",
+                            f.colcount
+                        );
+                    });
+                    w!(" :funcordinality {}", b(*ordinality));
+                }
+                RteKind::Values {
+                    lists,
+                    coltypes,
+                    coltypmods,
+                } => {
+                    s.push_str(" :rtekind 5 :values_lists ");
+                    *s.levels.last_mut().unwrap() = Vec::new();
+                    list(s, lists, |s, l| list(s, l, node));
+                    s.push_str(" :coltypes ");
+                    oids(s, 'o', coltypes);
+                    s.push_str(" :coltypmods ");
+                    oids(s, 'i', coltypmods);
+                    let colls: Vec<Oid> = (0..coltypes.len())
+                        .map(|c| lists.first().and_then(|l| l.get(c)).map_or(0, Expr::collation))
+                        .collect();
+                    s.push_str(" :colcollations ");
+                    oids(s, 'o', &colls);
+                }
+                RteKind::Cte {
+                    ctename,
+                    levelsup,
+                    self_reference,
+                } => {
+                    s.push_str(" :rtekind 6 :ctename ");
+                    token(s, ctename);
+                    w!(
+                        " :ctelevelsup {levelsup} :self_reference {}",
+                        b(*self_reference)
+                    );
+                    let c = (*levelsup == 0)
+                        .then(|| q.cte_list.iter().find(|c| &c.ctename == ctename))
+                        .flatten();
+                    let (t, m, co) = c.map_or((&[][..], &[][..], &[][..]), |c| {
+                        (&c.coltypes[..], &c.coltypmods[..], &c.colcollations[..])
+                    });
+                    s.push_str(" :coltypes ");
+                    oids(s, 'o', t);
+                    s.push_str(" :coltypmods ");
+                    oids(s, 'i', m);
+                    s.push_str(" :colcollations ");
+                    oids(s, 'o', co);
+                }
+            }
+            w!(" :lateral false :inFromCl {} :securityQuals <>}}", b(in_from));
+        }
+        if let Some((exprs, names)) = &group {
+            if !q.rtable.is_empty() {
+                s.push(' ');
+            }
+            s.push_str("{RANGETBLENTRY :alias <> :eref ");
+            alias(
+                s,
+                &Alias {
+                    aliasname: "*GROUP*".into(),
+                    colnames: names.clone(),
+                },
+            );
+            s.push_str(" :rtekind 9 :groupexprs ");
+            *s.levels.last_mut().unwrap() = top.clone();
+            list(s, exprs, node);
+            s.push_str(" :lateral false :inFromCl false :securityQuals <>}");
+        }
+        s.push(')');
+    }
+    s.push_str(" :rteperminfos ");
+    if perms.is_empty() {
+        s.push_str("<>");
+    } else {
+        s.push('(');
+        for (i, (rti, relid, inh)) in perms.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            let c = &mut selected[*rti];
+            c.sort_unstable();
+            c.dedup();
+            let target = write && *rti == q.result_relation;
+            // ACL_INSERT 1, ACL_SELECT 2, ACL_UPDATE 4, ACL_DELETE 8.
+            let required = if target {
+                let w = match q.command_type {
+                    CmdType::Insert => 1,
+                    CmdType::Update => 4,
+                    _ => 8,
+                };
+                w | if c.is_empty() { 0 } else { 2 }
+            } else {
+                2
+            };
+            w!(
+                "{{RTEPERMISSIONINFO :relid {relid} :inh {} :requiredPerms {required} \
+                 :checkAsUser 0 :selectedCols ",
+                b(*inh)
+            );
+            cols(s, c);
+            let set: Vec<i16> = if target {
+                (q.target_list.iter())
+                    .filter(|t| !t.resjunk)
+                    .map(|t| t.resno)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (ins, upd) = match q.command_type {
+                CmdType::Insert => (set, Vec::new()),
+                CmdType::Update => (Vec::new(), set),
+                _ => (Vec::new(), Vec::new()),
+            };
+            s.push_str(" :insertedCols ");
+            cols(s, &ins);
+            s.push_str(" :updatedCols ");
+            cols(s, &upd);
+            s.push('}');
+        }
+        s.push(')');
+    }
+    s.push_str(" :jointree {FROMEXPR :fromlist ");
+    *s.levels.last_mut().unwrap() = top.clone();
+    list(s, &q.jointree.fromlist, |s, n| join_node(s, n, q, &at));
+    s.push_str(" :quals ");
+    opt(s, q.jointree.quals.as_ref());
+    s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
+    list(s, &q.target_list, target_entry);
+    if q.returning_list.is_empty() {
+        s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
+    } else {
+        s.push_str(" :override 0 :onConflict <> :returningOldAlias old :returningNewAlias new :returningList ");
+        list(s, &q.returning_list, target_entry);
+    }
+    s.push_str(" :groupClause ");
+    list(s, &q.group_clause, sort_clause);
+    s.push_str(" :groupDistinct false :groupingSets <> :havingQual ");
+    opt(s, q.having_qual.as_ref());
+    s.push_str(" :windowClause ");
+    list(s, &q.window_clause, window_clause);
+    s.push_str(" :distinctClause ");
+    list(s, &q.distinct_clause, sort_clause);
+    s.push_str(" :sortClause ");
+    list(s, &q.sort_clause, sort_clause);
+    s.push_str(" :limitOffset ");
+    opt(s, q.limit_offset.as_ref());
+    s.push_str(" :limitCount ");
+    opt(s, q.limit_count.as_ref());
+    s.push_str(" :limitOption 0 :rowMarks <> :setOperations ");
+    match &q.set_operations {
+        Some(op) => set_op(s, &SetOpChild::Op(op.clone())),
+        None => s.push_str("<>"),
+    }
+    s.push_str(" :constraintDeps <> :withCheckOptions <> :stmt_location -1 :stmt_len -1}");
+    s.levels.pop();
 }
 
 /// `nodeToString` of a Query of a SQL-standard function body (`RETURN`
-/// if `is_return`). Only SELECTs over plain tables (no joins, grouping,
-/// set operations, WITH, sublinks or aggregates) can be written yet.
+/// if `is_return`).
 pub fn query_to_string(
     cat: &catalog::CatalogSnapshot,
     q: &Query,
     is_return: bool,
 ) -> errors::Result<String> {
-    macro_rules! w {
-        ($s:expr, $($arg:tt)*) => { let _ = write!($s, $($arg)*); };
-    }
-    // INSERT: the caller checked it has the shape stock stores (one VALUES
-    // row naming every column in order, so no defaults were filled in).
-    let insert = q.command_type == CmdType::Insert;
-    if !insert && q.command_type != CmdType::Select {
-        return Err(unstorable("UPDATE or DELETE"));
-    }
-    if insert && (q.rtable.len() != 1 || q.result_relation != 1 || !q.jointree.fromlist.is_empty())
-    {
-        return Err(unstorable("INSERT ... SELECT or multi-row VALUES"));
-    }
-    if !q.group_clause.is_empty() || q.having_qual.is_some() || q.has_aggs {
-        return Err(unstorable("aggregates or GROUP BY"));
-    }
-    if !q.distinct_clause.is_empty() || q.set_operations.is_some() || !q.cte_list.is_empty() {
-        return Err(unstorable("DISTINCT, set operations or WITH"));
-    }
-    if q.has_window_funcs {
-        return Err(unstorable("window functions"));
-    }
-    let mut sublinks = false;
-    walk_query(q, 0, &mut |e, _| {
-        sublinks |= matches!(e, Expr::SubLink(_) | Expr::SubPlan(_) | Expr::Aggref(_));
-        true
-    });
-    if sublinks {
-        return Err(unstorable("subqueries"));
-    }
-    if q.jointree
-        .fromlist
-        .iter()
-        .any(|j| !matches!(j, JoinNode::Rel(_)))
-    {
-        return Err(unstorable("joins"));
-    }
-    let tsrfs = q.target_list.iter().any(|t| {
-        let mut f = false;
-        walk_expr(&t.expr, 0, &mut |e, _| {
-            f |= matches!(e, Expr::Func(fe) if fe.funcretset);
-            true
-        });
-        f
-    });
-    // The columns each relation reads (markVarForSelectPriv).
-    let mut selected: Vec<Vec<i16>> = vec![Vec::new(); q.rtable.len()];
-    for e in q.exprs() {
-        walk_expr(e, 0, &mut |e, depth| {
-            if let Expr::Var(v) = e
-                && v.varlevelsup == depth
-                && let Some(c) = selected.get_mut(v.varno - 1)
-            {
-                c.push(v.varattno);
-            }
-            true
-        });
-    }
-    let mut s = String::new();
-    w!(
-        s,
-        "{{QUERY :commandType {} :querySource 0 :canSetTag true :utilityStmt <> \
-         :resultRelation {} :hasAggs false :hasWindowFuncs false :hasTargetSRFs {} \
-         :hasSubLinks false :hasDistinctOn false :hasRecursive false :hasModifyingCTE false \
-         :hasForUpdate false :hasRowSecurity false :hasGroupRTE false :isReturn {} \
-         :cteList <> :rtable ",
-        if insert { 3 } else { 1 },
-        q.result_relation,
-        b(tsrfs),
-        b(is_return)
-    );
-    let mut perms = String::new();
-    if q.rtable.is_empty() {
-        s.push_str("<>");
-        perms.push_str("<>");
-    } else {
-        s.push('(');
-        perms.push('(');
-        for (i, rte) in q.rtable.iter().enumerate() {
-            let RteKind::Relation {
-                relid,
-                relkind,
-                inh,
-            } = &rte.kind
-            else {
-                return Err(unstorable("FROM items other than tables"));
-            };
-            if i > 0 {
-                s.push(' ');
-                perms.push(' ');
-            }
-            s.push_str("{RANGETBLENTRY :alias ");
-            match &rte.alias {
-                Some(a) => alias(&mut s, a),
-                None => s.push_str("<>"),
-            }
-            s.push_str(" :eref ");
-            alias(&mut s, &rte.eref);
-            w!(
-                s,
-                " :rtekind 0 :relid {relid} :inh {} :relkind {} :rellockmode {} \
-                 :perminfoindex {} :tablesample <> :lateral false :inFromCl {} \
-                 :securityQuals <>}}",
-                b(*inh),
-                *relkind as char,
-                if insert { 3 } else { 1 },
-                i + 1,
-                b(!insert)
-            );
-            let c = &mut selected[i];
-            c.sort_unstable();
-            c.dedup();
-            // ACL_INSERT 1, ACL_SELECT 2.
-            let required = if insert {
-                1 | if c.is_empty() { 0 } else { 2 }
-            } else {
-                2
-            };
-            w!(
-                perms,
-                "{{RTEPERMISSIONINFO :relid {relid} :inh {} :requiredPerms {required} \
-                 :checkAsUser 0 :selectedCols ",
-                b(*inh)
-            );
-            cols(&mut perms, c);
-            perms.push_str(" :insertedCols ");
-            let ins: Vec<i16> = if insert {
-                q.target_list.iter().map(|t| t.resno).collect()
-            } else {
-                Vec::new()
-            };
-            cols(&mut perms, &ins);
-            perms.push_str(" :updatedCols (b)}");
-        }
-        s.push(')');
-        perms.push(')');
-    }
-    w!(s, " :rteperminfos {perms} :jointree {{FROMEXPR :fromlist ");
-    if q.jointree.fromlist.is_empty() {
-        s.push_str("<>");
-    } else {
-        s.push('(');
-        for (i, j) in q.jointree.fromlist.iter().enumerate() {
-            if let JoinNode::Rel(r) = j {
-                if i > 0 {
-                    s.push(' ');
-                }
-                w!(s, "{{RANGETBLREF :rtindex {r}}}");
-            }
-        }
-        s.push(')');
-    }
-    s.push_str(" :quals ");
-    opt(&mut s, q.jointree.quals.as_ref());
-    s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
-    list(&mut s, &q.target_list, target_entry);
-    if q.returning_list.is_empty() {
-        s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
-    } else {
-        s.push_str(" :override 0 :onConflict <> :returningOldAlias old :returningNewAlias new :returningList ");
-        list(&mut s, &q.returning_list, target_entry);
-    }
-    s.push_str(
-        " :groupClause <> :groupDistinct false :groupingSets <> \
-         :havingQual <> :windowClause <> :distinctClause <> :sortClause ",
-    );
-    if q.sort_clause.is_empty() {
-        s.push_str("<>");
-    } else {
-        s.push('(');
-        for (i, c) in q.sort_clause.iter().enumerate() {
-            if i > 0 {
-                s.push(' ');
-            }
-            // A `>` operator sorts in reverse (btree strategy 5).
-            let reverse = cat
-                .amops_of(c.sortop)
-                .any(|a| a.amopmethod == 403 && a.amopstrategy == 5);
-            let hashable = cat.oper(c.eqop).is_some_and(|o| o.oprcanhash);
-            w!(
-                s,
-                "{{SORTGROUPCLAUSE :tleSortGroupRef {} :eqop {} :sortop {} :reverse_sort {} \
-                 :nulls_first {} :hashable {}}}",
-                c.tle_sort_group_ref,
-                c.eqop,
-                c.sortop,
-                b(reverse),
-                b(c.nulls_first),
-                b(hashable)
-            );
-        }
-        s.push(')');
-    }
-    s.push_str(" :limitOffset ");
-    opt(&mut s, q.limit_offset.as_ref());
-    s.push_str(" :limitCount ");
-    opt(&mut s, q.limit_count.as_ref());
-    s.push_str(
-        " :limitOption 0 :rowMarks <> :setOperations <> :constraintDeps <> \
-         :withCheckOptions <> :stmt_location -1 :stmt_len -1}",
-    );
-    Ok(s)
+    let mut s = Out {
+        cat: Some(cat),
+        ..Out::default()
+    };
+    query(&mut s, q, is_return);
+    Ok(s.s)
 }
 
 /// `nodeToString(list_make1(queries))`: a BEGIN ATOMIC body.
@@ -692,4 +1226,14 @@ pub fn body_to_string(cat: &catalog::CatalogSnapshot, qs: &[Query]) -> errors::R
         parts.push(query_to_string(cat, q, false)?);
     }
     Ok(format!("(({}))", parts.join(" ")))
+}
+
+/// `nodeToString` of a rule's action list (`pg_rewrite.ev_action`).
+pub fn actions_to_string(cat: &catalog::CatalogSnapshot, qs: &[Query]) -> String {
+    let mut s = Out {
+        cat: Some(cat),
+        ..Out::default()
+    };
+    list(&mut s, qs, |s, q| query(s, q, false));
+    s.s
 }

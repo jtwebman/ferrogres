@@ -1266,11 +1266,19 @@ pub(crate) fn rename(
 ) -> Result<Option<CatalogSnapshot>> {
     let rv = stmt.relation.as_ref().unwrap();
     let cat = cx.cat;
-    if stmt.rename_type == ObjectType::Table {
+    if matches!(stmt.rename_type, ObjectType::Table | ObjectType::View) {
         let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
             skip_notice(notices, &rv.relname);
             return Ok(None);
         };
+        // RangeVarCallbackForAlterRelation
+        if stmt.rename_type == ObjectType::View && cat.rel(relid).is_some_and(|r| r.relkind != b'v')
+        {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a view", &rv.relname
+            ));
+        }
         return Ok(Some(cat.rename_relation(ctx.xact, relid, &stmt.newname)?));
     }
     // renameatt
