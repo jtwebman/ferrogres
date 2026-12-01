@@ -51,6 +51,9 @@ pub struct Enable {
     pub indexonlyscan: bool,
     pub bitmapscan: bool,
     pub sort: bool,
+    pub nestloop: bool,
+    pub hashjoin: bool,
+    pub material: bool,
 }
 
 impl Default for Enable {
@@ -61,6 +64,9 @@ impl Default for Enable {
             indexonlyscan: true,
             bitmapscan: true,
             sort: true,
+            nestloop: true,
+            hashjoin: true,
+            material: true,
         }
     }
 }
@@ -83,6 +89,9 @@ impl<'a> Env<'a> {
                 indexonlyscan: g.bool("enable_indexonlyscan"),
                 bitmapscan: g.bool("enable_bitmapscan"),
                 sort: g.bool("enable_sort"),
+                nestloop: g.bool("enable_nestloop"),
+                hashjoin: g.bool("enable_hashjoin"),
+                material: g.bool("enable_material"),
             },
         }
     }

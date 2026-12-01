@@ -342,6 +342,14 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     }
 }
 
+/// The inner side of hash clause `c` (`outer = inner`).
+pub(crate) fn inner_key(c: &Expr) -> &Expr {
+    match c {
+        Expr::Op(o) if o.args.len() == 2 => &o.args[1],
+        _ => c,
+    }
+}
+
 /// The number of output columns of `p`.
 fn ncols(p: &Plan) -> usize {
     match p {
@@ -785,6 +793,9 @@ impl<'a> Ex<'a> {
                     ("WorkTable Scan".into(), "WorkTable Scan", None, None)
                 }
                 Plan::NestLoop { .. } => ("Nested Loop".into(), "Nested Loop", None, None),
+                Plan::HashJoin { .. } => ("Hash Join".into(), "Hash Join", None, None),
+                Plan::Hash { .. } => ("Hash".into(), "Hash", None, None),
+                Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
                 Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
                 Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
                 Plan::Unique { .. } => ("Unique".into(), "Unique", None, None),
@@ -876,7 +887,7 @@ impl<'a> Ex<'a> {
         }
         self.target_rel(p, lvl);
         match p {
-            Plan::NestLoop { jointype, .. } => {
+            Plan::NestLoop { jointype, .. } | Plan::HashJoin { jointype, .. } => {
                 let jt = match jointype {
                     JoinType::Inner => "Inner",
                     JoinType::Left => "Left",
@@ -925,6 +936,9 @@ impl<'a> Ex<'a> {
             Plan::IndexScan { .. } => !en.indexscan,
             Plan::BitmapHeapScan { .. } => !en.bitmapscan,
             Plan::Sort { .. } => !en.sort,
+            Plan::NestLoop { .. } => !en.nestloop,
+            Plan::HashJoin { .. } => !en.hashjoin,
+            Plan::Material { .. } => !en.material,
             _ => false,
         };
         if text {
@@ -952,6 +966,10 @@ impl<'a> Ex<'a> {
         }
         if self.opts.verbose {
             self.show_tlist(&sh);
+        }
+        // ponytail: inner_unique is never proven (innerrel_is_unique)
+        if !text && matches!(p, Plan::NestLoop { .. } | Plan::HashJoin { .. }) {
+            self.out.boolean("Inner Unique", false);
         }
         self.show_details(&sh);
         if let Plan::NestLoop { params, outer, .. } = p {
@@ -1167,6 +1185,24 @@ impl<'a> Ex<'a> {
                 self.show_qual("Join Filter", &jq, upper);
                 self.show_qual("Filter", &fq, upper);
             }
+            Plan::HashJoin {
+                jointype,
+                hashclauses,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let mut jq = own(joinqual);
+                let mut fq = own(qual);
+                if *jointype == JoinType::Inner {
+                    jq.extend(merged);
+                } else {
+                    fq.extend(merged);
+                }
+                self.show_qual_sorted("Hash Cond", &own(hashclauses), upper, false);
+                self.show_qual("Join Filter", &jq, upper);
+                self.show_qual("Filter", &fq, upper);
+            }
             Plan::Sort { keys, child } => {
                 let k = self.keys(child, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
@@ -1339,7 +1375,6 @@ impl<'a> Ex<'a> {
         b.pop();
         b
     }
-
 }
 
 impl<'a> Estimator<'a> {
@@ -1398,6 +1433,16 @@ impl<'a> Estimator<'a> {
                 own(joinqual, &mut v);
                 own(qual, &mut v);
             }
+            Plan::HashJoin {
+                hashclauses,
+                joinqual,
+                qual,
+                ..
+            } => {
+                own(hashclauses, &mut v);
+                own(joinqual, &mut v);
+                own(qual, &mut v);
+            }
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
             }
@@ -1412,7 +1457,7 @@ impl<'a> Estimator<'a> {
     fn children(&self, sh: &Shown<'a>) -> Vec<(&'a Plan, usize, &'static str)> {
         let (p, lvl) = (sh.p, sh.lvl);
         match p {
-            Plan::NestLoop { outer, inner, .. } => {
+            Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
                 vec![(outer, lvl, "Outer"), (inner, lvl, "Inner")]
             }
             Plan::SetOp { left, right, .. } => vec![(left, lvl, "Outer"), (right, lvl, "Inner")],
@@ -1667,26 +1712,47 @@ impl<'a> Estimator<'a> {
             } => {
                 let o = self.est(outer, lvl);
                 let i = self.est(inner, lvl);
-                let jq: Vec<&Expr> = joinqual.iter().collect();
+                let mut all_jq: Vec<&Expr> = joinqual.iter().collect();
                 let mut fq: Vec<&Expr> = qual.iter().collect();
-                let mut all_jq = jq.clone();
                 if *jointype == JoinType::Inner {
                     all_jq.extend(merged.iter().copied());
                 } else {
                     fq.extend(merged.iter().copied());
                 }
-                let base = o.rows * i.rows * self.selectivity(&all_jq, lvl);
-                let rows = match jointype {
-                    JoinType::Inner => base,
-                    JoinType::Left => base.max(o.rows),
-                    JoinType::Right => base.max(i.rows),
-                    JoinType::Full => base.max(o.rows).max(i.rows),
-                };
-                let rows = clamp_row_est(rows * self.selectivity(&fq, lvl));
+                let rows = self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, lvl);
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
                 let inner_shown = shown(inner, lvl);
                 cp.nestloop(o, i, cp.rescan(inner_shown.p, i), rows, qc)
             }
+            Plan::HashJoin {
+                jointype,
+                outer,
+                inner,
+                hashclauses,
+                joinqual,
+                qual,
+            } => {
+                let o = self.est(outer, lvl);
+                let i = self.est(inner, lvl);
+                let hc: Vec<&Expr> = hashclauses.iter().collect();
+                let mut jq: Vec<&Expr> = hc.iter().copied().chain(joinqual).collect();
+                let mut fq: Vec<&Expr> = qual.iter().collect();
+                if *jointype == JoinType::Inner {
+                    jq.extend(merged.iter().copied());
+                } else {
+                    fq.extend(merged.iter().copied());
+                }
+                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, lvl);
+                let others: Vec<&Expr> = jq[hc.len()..].iter().chain(&fq).copied().collect();
+                let keys: Vec<&Expr> = hc.iter().map(|c| inner_key(c)).collect();
+                self.hashjoin_est(o, i, &hc, &others, &keys, rows, lvl).0
+            }
+            Plan::Hash { child } => {
+                let mut e = self.est(child, lvl);
+                e.startup = e.total;
+                e
+            }
+            Plan::Material { child } => cp.material(self.est(child, lvl)),
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
             Plan::Limit {
                 offset,
@@ -1927,6 +1993,7 @@ impl<'a> Estimator<'a> {
                 | Plan::CteScan { .. }
                 | Plan::WorkTableScan { .. }
                 | Plan::NestLoop { .. }
+                | Plan::HashJoin { .. }
         );
         if !quals_done && !merged.is_empty() {
             let qc = self.qual_cost(merged.iter().copied());
@@ -1953,6 +2020,108 @@ impl<'a> Estimator<'a> {
             }
         }
         e
+    }
+
+    /// `calc_joinrel_size_estimate`: the rows of a join of `o` and `i`
+    /// rows with the join's own clauses `jquals` and those pushed down to
+    /// it `pquals`.
+    pub(crate) fn join_rows(
+        &self,
+        jointype: JoinType,
+        o: f64,
+        i: f64,
+        jquals: &[&Expr],
+        pquals: &[&Expr],
+        lvl: usize,
+    ) -> f64 {
+        let base = o * i * self.selectivity(jquals, lvl);
+        let n = match jointype {
+            JoinType::Inner => base,
+            JoinType::Left => base.max(o),
+            JoinType::Right => base.max(i),
+            JoinType::Full => base.max(o).max(i),
+        };
+        clamp_row_est(n * self.selectivity(pquals, lvl))
+    }
+
+    /// A hash join's estimate and batches: `hashclauses` with inner sides
+    /// `keys`, the other quals evaluated at the join `others`, `rows` the
+    /// join's rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hashjoin_est(
+        &self,
+        o: Est,
+        i: Est,
+        hashclauses: &[&'a Expr],
+        others: &[&'a Expr],
+        keys: &[&Expr],
+        rows: f64,
+        lvl: usize,
+    ) -> (Est, f64) {
+        let hqc = self.qual_cost(hashclauses.iter().copied());
+        let oqc = self.qual_cost(others.iter().copied());
+        // approx_tuple_count
+        let sel: f64 = hashclauses
+            .iter()
+            .map(|c| self.selectivity(&[c], lvl))
+            .product();
+        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        let bucket = |nb: f64| {
+            keys.iter()
+                .map(|k| self.bucketsize(k, nb, lvl))
+                .fold(1.0, f64::min)
+        };
+        self.cp
+            .hashjoin(o, i, hashclauses.len(), &bucket, hqc, oqc, tuples, rows)
+    }
+
+    /// `estimate_hash_bucket_stats` without statistics: the fraction of
+    /// the inner rows in the bucket of a value of `key`.
+    fn bucketsize(&self, key: &Expr, nbuckets: f64, lvl: usize) -> f64 {
+        let vs = key.vars();
+        let rels = self.rels.borrow();
+        let rel = vs
+            .first()
+            .filter(|v| vs.iter().all(|x| x.varno == v.varno))
+            .and_then(|v| rels.get(&(lvl, v.varno)));
+        let stat = |unique: bool| {
+            rel.map(|r| cost::ColStat {
+                tuples: r.0,
+                unique,
+            })
+        };
+        let (mut nd, isdefault) = match (cost::strip(key), vs.first()) {
+            (Expr::Var(v), _) => cost::numdistinct_ex(
+                v,
+                stat(cost::has_unique_index(
+                    self.cat,
+                    rel.map_or(0, |r| r.2),
+                    v.varattno,
+                )),
+            ),
+            (_, Some(v)) => {
+                let fake = Var {
+                    varattno: 1,
+                    vartype: key.typ(),
+                    ..(*v).clone()
+                };
+                cost::numdistinct_ex(&fake, stat(false))
+            }
+            _ => (cost::DEFAULT_NUM_DISTINCT, true),
+        };
+        if isdefault {
+            return 0.1;
+        }
+        if let Some(r) = rel
+            && r.0 > 0.0
+        {
+            nd = clamp_row_est(nd * r.1 / r.0);
+        }
+        if nd > nbuckets {
+            1.0 / nbuckets
+        } else {
+            1.0 / nd
+        }
     }
 
     /// `SS_charge_for_initplans`: the cost of the level's InitPlans.

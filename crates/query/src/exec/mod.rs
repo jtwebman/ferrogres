@@ -6,6 +6,7 @@ pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;
+pub(crate) mod hashjoin;
 mod indexscan;
 pub mod modify;
 pub mod rangefuncs;
@@ -163,6 +164,7 @@ pub enum Node<'a> {
         qual: Vec<ExprState>,
     },
     NestLoop(Box<NestLoop<'a>>),
+    HashJoin(Box<hashjoin::HashJoin<'a>>),
     Sort {
         child: Box<Node<'a>>,
         sort: sort::Tuplesort,
@@ -486,6 +488,9 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 tail: None,
             }))
         }
+        Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
+        // A nested loop keeps its inner rows anyway.
+        Plan::Hash { child } | Plan::Material { child } => init(cx, child)?,
         Plan::Sort { keys, child } => Node::Sort {
             child: Box::new(init(cx, child)?),
             sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
@@ -813,6 +818,7 @@ impl<'a> Node<'a> {
                 }
             },
             Node::NestLoop(n) => n.next(cx),
+            Node::HashJoin(n) => n.next(cx),
             Node::ProjectSet(p) => loop {
                 if p.cur.is_none() {
                     let Some(input) = p.input.next(cx)? else {

@@ -1,0 +1,227 @@
+//! Hash join (src/backend/executor/nodeHashjoin.c, nodeHash.c): the inner
+//! side is read into an in-memory hash table on the inner keys of the
+//! hash clauses, then each outer row probes it.
+//!
+//! The hash functions are the hash support procedures (`HASHSTANDARD_PROC`)
+//! of the join operators' hash opfamilies, combined like
+//! `ExecHashGetHashValue`. A bucket's rows come back newest first, as in
+//! stock's bucket chains, so one outer row's matches have stock's order.
+//!
+//! ponytail: one batch, whatever the size (no spilling to disk), and
+//! the hash operators are taken to be strict (NULL keys never match).
+//! RIGHT/FULL joins return the unmatched inner rows in input order, not
+//! stock's bucket order.
+
+use super::expr::{ExprState, Layout, Row, compile, layout_of, qual};
+use super::{ExecCx, Node, init};
+use crate::nodes::{Expr, Plan};
+use catalog::CatalogSnapshot;
+use errors::{Result, error, sqlstate};
+use parser::ast::JoinType;
+use std::collections::HashMap;
+use storage::Oid;
+use types::Builtin;
+
+const HASH_AM_OID: Oid = 405;
+/// `HTEqualStrategyNumber`, `HASHSTANDARD_PROC`.
+const HT_EQUAL: i16 = 1;
+const HASHSTANDARD_PROC: i16 = 1;
+
+/// The hash functions of hashable equality operator `opno` for its left
+/// and right input types (`get_op_hash_functions`).
+pub(crate) fn hash_procs(cat: &CatalogSnapshot, opno: Oid) -> Option<(Oid, Oid)> {
+    let op = cat.oper(opno)?;
+    if !op.oprcanhash {
+        return None;
+    }
+    cat.amops_of(opno)
+        .filter(|a| a.amopmethod == HASH_AM_OID && a.amopstrategy == HT_EQUAL)
+        .find_map(|a| {
+            let f = |t: Oid| {
+                cat.amproc(a.amopfamily, t, t, HASHSTANDARD_PROC)
+                    .map(|p| p.amproc)
+            };
+            Some((f(op.oprleft)?, f(op.oprright)?))
+        })
+}
+
+pub struct HashJoin<'a> {
+    jointype: JoinType,
+    outer: Node<'a>,
+    inner: Option<Node<'a>>,
+    /// Per hash clause: the outer key, the inner key, their hash functions.
+    outer_keys: Vec<(ExprState, Builtin)>,
+    inner_keys: Vec<(ExprState, Builtin)>,
+    hashclauses: Vec<ExprState>,
+    joinqual: Vec<ExprState>,
+    qual: Vec<ExprState>,
+    outer_width: usize,
+    inner_width: usize,
+    /// The inner rows; `table` maps a hash value to its rows (oldest
+    /// first). Rows with a NULL key are kept only to be returned unmatched.
+    rows: Vec<Row>,
+    table: HashMap<u32, Vec<usize>>,
+    matched: Vec<bool>,
+    /// The current outer row, its candidates left (popped from the end)
+    /// and whether it matched.
+    cur: Option<(Row, Vec<usize>, bool)>,
+    /// Returning unmatched inner rows (RIGHT/FULL), from this one on.
+    tail: Option<usize>,
+}
+
+/// `ExecHashGetHashValue`: the combined hash of `keys` over `row`, `None`
+/// if one is NULL.
+fn hash_value(
+    keys: &[(ExprState, Builtin)],
+    row: &[Option<types::Datum>],
+    cx: &ExecCx,
+) -> Result<Option<u32>> {
+    let mut h: u32 = 0;
+    for (e, f) in keys {
+        let Some(v) = e.eval(row, cx, None)? else {
+            return Ok(None);
+        };
+        h = h.rotate_left(1) ^ f(std::slice::from_ref(&v))?.as_i32() as u32;
+    }
+    Ok(Some(h))
+}
+
+impl<'a> HashJoin<'a> {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<HashJoin<'a>> {
+        let Plan::HashJoin {
+            jointype,
+            outer,
+            inner,
+            hashclauses,
+            joinqual,
+            qual,
+        } = plan
+        else {
+            unreachable!()
+        };
+        let cat = cx.io.cat;
+        let inner = match &**inner {
+            Plan::Hash { child } => child,
+            other => other,
+        };
+        let (ol, il) = (layout_of(&outer.layout()), layout_of(&inner.layout()));
+        let jl = layout_of(&plan.layout());
+        let quals = |q: &[Expr], l: &Layout| {
+            q.iter()
+                .map(|e| compile(cat, e, l))
+                .collect::<Result<Vec<_>>>()
+        };
+        let (mut outer_keys, mut inner_keys) = (Vec::new(), Vec::new());
+        for c in hashclauses {
+            let Expr::Op(op) = c else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "hash clause is not an operator"
+                ));
+            };
+            let (lf, rf) = hash_procs(cat, op.opno).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not find hash function for hash operator %u", op.opno
+                )
+            })?;
+            let f = |p: Oid| super::expr::function(cat, p).map(|f| f.0);
+            outer_keys.push((compile(cat, &op.args[0], &ol)?, f(lf)?));
+            inner_keys.push((compile(cat, &op.args[1], &il)?, f(rf)?));
+        }
+        Ok(HashJoin {
+            jointype: *jointype,
+            outer: init(cx, outer)?,
+            inner: Some(init(cx, inner)?),
+            outer_keys,
+            inner_keys,
+            hashclauses: quals(hashclauses, &jl)?,
+            joinqual: quals(joinqual, &jl)?,
+            qual: quals(qual, &jl)?,
+            outer_width: outer.layout().len(),
+            inner_width: inner.layout().len(),
+            rows: Vec::new(),
+            table: HashMap::new(),
+            matched: Vec::new(),
+            cur: None,
+            tail: None,
+        })
+    }
+
+    /// `MultiExecHash`: read the inner side into the table.
+    fn build(&mut self, mut inner: Node<'a>, cx: &ExecCx<'a>) -> Result<()> {
+        let keep_nulls = matches!(self.jointype, JoinType::Right | JoinType::Full);
+        while let Some(r) = inner.next(cx)? {
+            cx.check_cancel()?;
+            match hash_value(&self.inner_keys, &r, cx)? {
+                Some(h) => self.table.entry(h).or_default().push(self.rows.len()),
+                None if keep_nulls => {}
+                None => continue,
+            }
+            self.rows.push(r);
+        }
+        self.matched = vec![false; self.rows.len()];
+        Ok(())
+    }
+
+    pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let fill_inner = matches!(self.jointype, JoinType::Right | JoinType::Full);
+        let fill_outer = matches!(self.jointype, JoinType::Left | JoinType::Full);
+        if let Some(inner) = self.inner.take() {
+            self.build(inner, cx)?;
+            // An empty inner side: nothing to join unless outer rows are
+            // kept.
+            if self.rows.is_empty() && !fill_outer {
+                self.tail = Some(0);
+            }
+        }
+        loop {
+            if let Some(i) = &mut self.tail {
+                while *i < self.rows.len() {
+                    let j = *i;
+                    *i += 1;
+                    if fill_inner && !self.matched[j] {
+                        let mut row = vec![None; self.outer_width];
+                        row.extend(self.rows[j].iter().cloned());
+                        if qual(&self.qual, &row, cx)? {
+                            return Ok(Some(row));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if self.cur.is_none() {
+                let Some(r) = self.outer.next(cx)? else {
+                    self.tail = Some(0);
+                    continue;
+                };
+                let cands = match hash_value(&self.outer_keys, &r, cx)? {
+                    Some(h) => self.table.get(&h).cloned().unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                self.cur = Some((r, cands, false));
+            }
+            let (outer, cands, matched) = self.cur.as_mut().unwrap();
+            while let Some(j) = cands.pop() {
+                cx.check_cancel()?;
+                let mut row = outer.clone();
+                row.extend(self.rows[j].iter().cloned());
+                if qual(&self.hashclauses, &row, cx)? && qual(&self.joinqual, &row, cx)? {
+                    *matched = true;
+                    self.matched[j] = true;
+                    if qual(&self.qual, &row, cx)? {
+                        return Ok(Some(row));
+                    }
+                }
+            }
+            let (outer, _, matched) = self.cur.take().unwrap();
+            if fill_outer && !matched {
+                let mut row = outer;
+                row.extend(std::iter::repeat_n(None, self.inner_width));
+                if qual(&self.qual, &row, cx)? {
+                    return Ok(Some(row));
+                }
+            }
+        }
+    }
+}

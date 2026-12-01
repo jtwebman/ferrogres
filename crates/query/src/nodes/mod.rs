@@ -1361,6 +1361,28 @@ pub enum Plan {
         qual: Vec<Expr>,
         params: Vec<(usize, Expr)>,
     },
+    /// A hash join (nodeHashjoin.c): `inner` is a [`Plan::Hash`] of the
+    /// rows to hash on the inner sides of `hashclauses` (each
+    /// `outer_expr = inner_expr` by an operator with hash support); each
+    /// outer row probes it. `joinqual` and `qual` as for
+    /// [`Plan::NestLoop`] (the hash clauses are join quals too).
+    HashJoin {
+        jointype: JoinType,
+        outer: Box<Plan>,
+        inner: Box<Plan>,
+        hashclauses: Vec<Expr>,
+        joinqual: Vec<Expr>,
+        qual: Vec<Expr>,
+    },
+    /// The inner side of a [`Plan::HashJoin`] (nodeHash.c).
+    Hash {
+        child: Box<Plan>,
+    },
+    /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
+    /// reads its inner side once anyway, so this only shows in EXPLAIN.
+    Material {
+        child: Box<Plan>,
+    },
     /// Rows of `child` (sorted on `keys`) that differ from the previous
     /// one on `keys` (nodeUnique.c).
     Unique {
@@ -1556,11 +1578,12 @@ impl Plan {
             | Plan::WorkTableScan {
                 scanrelid, ncols, ..
             } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
-            Plan::NestLoop { outer, inner, .. } => {
+            Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
                 let mut l = outer.layout();
                 l.extend(inner.layout());
                 l
             }
+            Plan::Hash { child } | Plan::Material { child } => child.layout(),
             Plan::Agg { layout, .. } => layout.clone(),
             Plan::WindowAgg { layout, ids, .. } => {
                 let mut l = layout.clone();
