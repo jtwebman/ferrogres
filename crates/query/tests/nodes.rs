@@ -327,7 +327,7 @@ fn node_trees_match_stock() {
     let desc = snap.tuple_desc(2608);
     let mut deps = Vec::new();
     for t in xact.scan(loc, &xact.snapshot()).unwrap() {
-        let v = t.unwrap().deform(&desc).unwrap();
+        let v = t.unwrap().deform(xact.cluster(), &desc).unwrap();
         let g = |i: usize| v[i].as_ref().unwrap().word();
         let (classid, objid) = (g(0) as u32, g(1) as u32);
         if classid != 2604 {

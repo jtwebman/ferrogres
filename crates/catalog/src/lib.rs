@@ -162,12 +162,13 @@ fn row_columns<R: Row>(desc: &[Attr], relname: &str) -> Result<(Vec<usize>, usiz
 
 /// A tuple as `R`; `desc` = the prefix `row_columns` asked for.
 fn to_row<R: Row>(
+    c: &Cluster,
     t: &storage::HeapTuple,
     desc: &[Attr],
     idx: &[usize],
     relname: &str,
 ) -> Result<R> {
-    let vals = t.deform(desc)?;
+    let vals = t.deform(c, desc)?;
     let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
     R::from_values(&picked).map_err(|col| {
         error!(
@@ -183,7 +184,7 @@ fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) 
     let (idx, n) = row_columns::<R>(desc, relname)?;
     let mut out = Vec::new();
     for t in c.scan(loc)? {
-        out.push(to_row(&t?, &desc[..n], &idx, relname)?);
+        out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
     }
     Ok(out)
 }

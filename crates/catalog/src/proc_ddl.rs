@@ -175,18 +175,13 @@ pub(crate) fn read_sqlbodies(
     let mut out = HashMap::new();
     for t in c.scan(s.locator(c, PG_PROC)?)? {
         let t = t?;
-        let oid = t.deform(&desc[..1])?[0].as_ref().map_or(0, |d| d.as_oid());
-        // Compressed or TOASTed values fail to deform (only SQL functions
-        // with an empty prosrc look at this, so an earlier column failing
-        // instead does no harm).
-        match t.deform(&desc[..=i]) {
-            Ok(v) => {
-                if let Some(d) = &v[i] {
-                    let b = String::from_utf8_lossy(d.as_bytes()).into_owned();
-                    out.insert(oid, Some(b));
-                }
-            }
-            Err(_) => _ = out.insert(oid, None),
+        // Built-in bodies are often compressed or TOASTed; deform
+        // detoasts them.
+        let v = t.deform(c, &desc[..=i])?;
+        let oid = v[0].as_ref().map_or(0, |d| d.as_oid());
+        if let Some(d) = &v[i] {
+            let b = String::from_utf8_lossy(d.as_bytes()).into_owned();
+            out.insert(oid, Some(b));
         }
     }
     Ok(out)
@@ -293,8 +288,8 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_PROC)?, &snap)? {
             let t = t?;
-            if t.deform(&desc[..1])?[0].as_ref().map(|d| d.as_oid()) == Some(proc) {
-                return Ok((t.tid, t.deform(&desc)?));
+            if t.deform(x.cluster(), &desc[..1])?[0].as_ref().map(|d| d.as_oid()) == Some(proc) {
+                return Ok((t.tid, t.deform(x.cluster(), &desc)?));
             }
         }
         Err(cache_lookup_failed(proc))
@@ -391,7 +386,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
-            let v = t?.deform(&desc)?;
+            let v = t?.deform(x.cluster(), &desc)?;
             if o_(&v, 3) == PG_PROC && o_(&v, 4) == proc {
                 let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
                 out.push((
