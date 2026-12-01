@@ -524,6 +524,14 @@ pub(crate) fn add_inherit(
             "relation \"%s\" would be inherited from more than once", &p.relname
         ));
     }
+    merge_into_existing(cat, child, parent)?;
+    cat.add_inheritance(ctx.xact, child, parent)
+}
+
+/// `MergeAttributesIntoExisting` + `MergeConstraintsIntoExisting`: the
+/// checks that `child` can become a child of `parent`.
+pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid) -> Result<()> {
+    let c = cat.rel(child).unwrap();
     // MergeAttributesIntoExisting
     for pa in cat.columns(parent).iter().filter(|a| !a.attisdropped) {
         let name = pa.attname.as_str();
@@ -629,7 +637,7 @@ pub(crate) fn add_inherit(
             ));
         }
     }
-    cat.add_inheritance(ctx.xact, child, parent)
+    Ok(())
 }
 
 /// ALTER TABLE ... NO INHERIT (`ATExecDropInherit` + `RemoveInheritance`).

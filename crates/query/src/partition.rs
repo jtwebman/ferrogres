@@ -55,6 +55,22 @@ pub(crate) struct PartKey {
     pub cols: Vec<KeyCol>,
 }
 
+/// `has_partition_attrs` for one column: is it in `relid`'s partition key
+/// (as a column or inside an expression)?
+pub(crate) fn key_uses(cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> Result<bool> {
+    if cat.partitioned_table(relid).is_none() {
+        return Ok(false);
+    }
+    let key = part_key(cat, relid)?;
+    Ok(key.cols.iter().any(|k| {
+        k.attnum == attnum
+            || k
+                .expr
+                .as_ref()
+                .is_some_and(|e| e.vars().iter().any(|v| v.varattno == attnum))
+    }))
+}
+
 /// `RelationBuildPartitionKey`.
 pub(crate) fn part_key(cat: &CatalogSnapshot, relid: Oid) -> Result<PartKey> {
     let p = cat.partitioned_table(relid).ok_or_else(|| {

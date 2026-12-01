@@ -327,3 +327,196 @@ fn check_default_partition_contents(
     }
     Ok(())
 }
+
+/// The table an ATTACH/DETACH names (`table_openrv`).
+fn named_rel(cx: &Cx, cat: &CatalogSnapshot, rv: &ast::RangeVar) -> Result<Oid> {
+    Ok(cat
+        .range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            false,
+        )
+        ?.unwrap())
+}
+
+fn violation(cat: &CatalogSnapshot, leaf: Oid, default: bool) -> errors::PgError {
+    let r = cat.rel(leaf).unwrap();
+    let mut err = if default {
+        error!(
+            sqlstate::CHECK_VIOLATION,
+            "updated partition constraint for default partition \"%s\" would be violated by some row",
+            &r.relname
+        )
+    } else {
+        error!(
+            sqlstate::CHECK_VIOLATION,
+            "partition constraint of relation \"%s\" is violated by some row", &r.relname
+        )
+    };
+    err.schema = cat.namespace(r.relnamespace).map(|n| n.nspname.clone());
+    err.table = Some(r.relname.clone());
+    err
+}
+
+/// ALTER TABLE ... ATTACH PARTITION (`ATExecAttachPartition`).
+pub(crate) fn attach_partition(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    cmd: &ast::PartitionCmd,
+) -> Result<CatalogSnapshot> {
+    let pcx = sub_cx(cx, cat);
+    let mut ps = ParseState::new(&pcx);
+    let key = part::part_key(cat, parent)?;
+    let spec = part::transform_bound(&mut ps, ctx, parent, &key, cmd.bound.as_ref().unwrap())?;
+    let desc = part::part_desc(cat, &key, parent)?;
+    let child = named_rel(cx, cat, &cmd.name)?;
+    let p = cat.rel(parent).unwrap();
+    let c = cat.rel(child).unwrap();
+    if !matches!(c.relkind, b'r' | b'p' | b'f') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "ALTER action %s cannot be performed on relation \"%s\"", "ATTACH PARTITION", &c.relname
+        )
+        .detail(crate::tablecmds::relkind_detail(c.relkind), vec![]));
+    }
+    if !crate::aclchk::owns(ctx, c.relowner) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of table %s", &c.relname
+        ));
+    }
+    if c.relispartition {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is already a partition", &c.relname
+        ));
+    }
+    if c.reloftype != 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a typed table as partition"
+        ));
+    }
+    if !cat.inheritance_parents(child).is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach inheritance child as partition"
+        ));
+    }
+    if c.relkind == b'r' && !cat.inheritance_children(child).is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach inheritance parent as partition"
+        ));
+    }
+    if cat.find_all_inheritors(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::DUPLICATE_TABLE,
+            "circular inheritance not allowed"
+        )
+        .detail(
+            "\"%s\" is already a child of \"%s\".",
+            errors::args![&p.relname, &c.relname],
+        ));
+    }
+    if p.relpersistence != b't' && c.relpersistence == b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a temporary relation as partition of permanent relation \"%s\"",
+            &p.relname
+        ));
+    }
+    if p.relpersistence == b't' && c.relpersistence != b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a permanent relation as partition of temporary relation \"%s\"",
+            &p.relname
+        ));
+    }
+    for a in cat.columns(child).iter().filter(|a| !a.attisdropped) {
+        if a.attidentity != 0 {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "table \"%s\" being attached contains an identity column \"%s\"",
+                &c.relname,
+                &a.attname
+            )
+            .detail("The new partition may not contain an identity column.", vec![]));
+        }
+        if cat.attribute_by_name(parent, &a.attname).is_none() {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "table \"%s\" contains column \"%s\" not found in parent \"%s\"",
+                &c.relname,
+                &a.attname,
+                &p.relname
+            )
+            .detail(
+                "The new partition may contain only the columns present in parent.",
+                vec![],
+            ));
+        }
+    }
+    part::check_new_bound(&ps, ctx, &c.relname, &key, &desc, &spec)?;
+    crate::inherit::merge_into_existing(cat, child, parent)?;
+    let x = ctx.xact;
+    let snap = cat.attach_partition(
+        x,
+        child,
+        parent,
+        &partbound_to_string(&spec),
+        spec.is_default,
+    )?;
+    x.command_counter_increment()?;
+    // The new partition's rows must fit (QueuePartitionConstraintValidation),
+    // and the default partition's must not now belong here.
+    let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
+    let mut q = bound_qual.clone();
+    q.extend(part::partition_qual(&snap, parent)?);
+    if !q.is_empty() {
+        let e = part::ands_explicit(q);
+        for leaf in leaves(&snap, child) {
+            if violated(&snap, ctx, parent, leaf, &e)? {
+                return Err(violation(&snap, leaf, false));
+            }
+        }
+    }
+    if let Some(def) = desc.default_oid() {
+        let not = Expr::Bool(BoolExpr {
+            boolop: ast::BoolExprType::Not,
+            args: vec![part::ands_explicit(bound_qual)],
+            location: Loc(-1),
+        });
+        for leaf in leaves(&snap, def) {
+            if violated(&snap, ctx, parent, leaf, &not)? {
+                return Err(violation(&snap, leaf, true));
+            }
+        }
+    }
+    Ok(snap)
+}
+
+/// ALTER TABLE ... DETACH PARTITION (`ATExecDetachPartition`,
+/// `DetachPartitionFinalize`).
+pub(crate) fn detach_partition(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    cmd: &ast::PartitionCmd,
+) -> Result<CatalogSnapshot> {
+    let child = named_rel(cx, cat, &cmd.name)?;
+    if !cat.inheritance_parents(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"%s\" is not a partition of relation \"%s\"",
+            cat.rel(child).map_or("", |r| r.relname.as_str()),
+            cat.rel(parent).map_or("", |r| r.relname.as_str())
+        ));
+    }
+    cat.detach_partition(ctx.xact, child, parent)
+}

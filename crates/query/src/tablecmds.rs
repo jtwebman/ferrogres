@@ -332,6 +332,8 @@ enum Work<'a> {
         fires: u8,
         skip_system: bool,
     },
+    /// ATTACH PARTITION (`true`) or DETACH PARTITION.
+    Partition(&'a ast::PartitionCmd, bool),
 }
 
 /// ALTER TABLE's state across passes (`AlteredTableInfo`).
@@ -372,6 +374,9 @@ fn cmd_name(t: T) -> &'static str {
         T::ValidateConstraint => "VALIDATE CONSTRAINT",
         T::AddInherit => "INHERIT",
         T::DropInherit => "NO INHERIT",
+        T::AttachPartition => "ATTACH PARTITION",
+        T::DetachPartition => "DETACH PARTITION",
+        T::DetachPartitionFinalize => "DETACH PARTITION ... FINALIZE",
         T::EnableTrig => "ENABLE TRIGGER",
         T::EnableAlwaysTrig => "ENABLE ALWAYS TRIGGER",
         T::EnableReplicaTrig => "ENABLE REPLICA TRIGGER",
@@ -482,7 +487,34 @@ fn alter_table_rec(
     const MISC: usize = 11;
     let mut ps = ParseState::new(cx);
     for cmd in &stmt.cmds {
-        if rel.relkind != b'r' && cmd.subtype != T::ChangeOwner {
+        let part_cmd = matches!(
+            cmd.subtype,
+            T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize
+        );
+        // ATSimplePermissions: what partitioned tables take.
+        let partitioned_ok = rel.relkind == b'p'
+            && (part_cmd
+                || matches!(
+                    cmd.subtype,
+                    T::AddColumn
+                        | T::ColumnDefault
+                        | T::DropColumn
+                        | T::DropConstraint
+                        | T::ValidateConstraint
+                        | T::EnableTrig
+                        | T::EnableAlwaysTrig
+                        | T::EnableReplicaTrig
+                        | T::DisableTrig
+                        | T::EnableTrigAll
+                        | T::DisableTrigAll
+                        | T::EnableTrigUser
+                        | T::DisableTrigUser
+                )
+                || (cmd.subtype == T::AddConstraint
+                    && matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::Check)));
+        if (part_cmd && rel.relkind != b'p')
+            || (rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner)
+        {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "ALTER action %s cannot be performed on relation \"%s\"",
@@ -511,6 +543,12 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ADD COLUMN"));
                 };
+                if rel.relispartition && !recursing {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot add column to a partition"
+                    ));
+                }
                 (
                     ADD_COL,
                     Work::AddColumn {
@@ -620,6 +658,15 @@ fn alter_table_rec(
                     );
                     return Err(ps.pos(e, def.location));
                 }
+                if crate::partition::key_uses(cat, relid, attnum)? {
+                    let e = error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "cannot alter column \"%s\" because it is part of the partition key of relation \"%s\"",
+                        col,
+                        &rel.relname
+                    );
+                    return Err(ps.pos(e, def.location));
+                }
                 (
                     ALTER_TYPE,
                     Work::AlterType {
@@ -655,6 +702,13 @@ fn alter_table_rec(
             T::AddInherit | T::DropInherit => match &cmd.def {
                 Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
+            },
+            T::AttachPartition | T::DetachPartition => match &cmd.def {
+                Some(Node::PartitionCmd(pc)) if !pc.concurrent => (
+                    MISC,
+                    Work::Partition(pc, cmd.subtype == T::AttachPartition),
+                ),
+                _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
             },
             T::EnableTrig
             | T::EnableAlwaysTrig
@@ -1174,6 +1228,14 @@ fn exec_cmd<'a>(
                     "cannot drop inherited column \"%s\"", col
                 ));
             }
+            if crate::partition::key_uses(&tab.cur, relid, a.attnum)? {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop column \"%s\" because it is part of the partition key of relation \"%s\"",
+                    col,
+                    &relname
+                ));
+            }
             // The children's column goes too if this was its only source.
             for child in tab.cur.inheritance_children(relid) {
                 let Some(ca) = tab.cur.attribute_by_name(child, col).cloned() else {
@@ -1332,6 +1394,12 @@ fn exec_cmd<'a>(
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;
         }
+        Work::Partition(pc, attach) => {
+            tab.cur = match attach {
+                true => crate::partcmds::attach_partition(cx, ctx, &tab.cur, relid, pc)?,
+                false => crate::partcmds::detach_partition(cx, ctx, &tab.cur, relid, pc)?,
+            };
+        }
         Work::Inherit(rv, add) => {
             tab.cur = match add {
                 true => crate::inherit::add_inherit(cx, ctx, &tab.cur, relid, rv)?,
@@ -1448,6 +1516,11 @@ fn exec_cmd<'a>(
 fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     let relid = tab.relid;
     let x = ctx.xact;
+    // ATRewriteTables: a partitioned table has no rows of its own (its
+    // partitions were altered and checked themselves).
+    if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
+        return Ok(());
+    }
     if tab.rewrite {
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
             && others_temp(tab.old, ctx, relid)
