@@ -1926,7 +1926,9 @@ fn run_file(name: &str, only_fmt: bool) -> Stats {
         for (sql, _) in blocks(&upstream("src/test/regress/expected/test_setup.out")) {
             let l = sql.to_ascii_lowercase();
             if (l.starts_with("create table") || l.starts_with("insert into"))
-                && l.split_whitespace().nth(2).is_some_and(|t| t.contains("_tbl"))
+                && l.split_whitespace()
+                    .nth(2)
+                    .is_some_and(|t| t.contains("_tbl"))
             {
                 let _ = statement(&sql, &mut db);
             }
@@ -2009,7 +2011,8 @@ fn run_file(name: &str, only_fmt: bool) -> Stats {
                 // exact psql lines: to_char's padding is the point
                 st.run += 1;
                 let (widths, mut want) = raw_rows(&output);
-                let mut got: Vec<String> = rows.iter().map(|r| psql_line(r, &right, &widths)).collect();
+                let mut got: Vec<String> =
+                    rows.iter().map(|r| psql_line(r, &right, &widths)).collect();
                 if !ordered {
                     got.sort();
                     want.sort();

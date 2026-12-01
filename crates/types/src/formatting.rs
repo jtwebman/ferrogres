@@ -2599,6 +2599,16 @@ mod tests {
         lossy(&numeric_to_char(&crate::numeric_in(v, -1).unwrap(), f.as_bytes()).unwrap())
     }
 
+    /// numeric.sql's `bool_and(to_number(to_char(i, 'RN'), 'RN') = i)`.
+    #[test]
+    fn roman_round_trip() {
+        for i in 1..=3999 {
+            let r = int4_to_char(i, b"RN").unwrap();
+            let back = numeric_to_number(&r, b"RN").unwrap().unwrap();
+            assert_eq!(crate::numeric_out(&back), i.to_string());
+        }
+    }
+
     #[test]
     fn numbers() {
         assert_eq!(
