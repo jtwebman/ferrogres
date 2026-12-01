@@ -676,7 +676,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             && top_quals.iter().any(is_const_false)
         {
             let mut relids = BTreeSet::new();
-            q.jointree.fromlist.iter().for_each(|n| rels_of(n, &mut relids));
+            q.jointree
+                .fromlist
+                .iter()
+                .for_each(|n| rels_of(n, &mut relids));
             child = Some(dummy(c, relids));
             top_quals.clear();
         }

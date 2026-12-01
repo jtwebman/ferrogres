@@ -188,7 +188,10 @@ fn process_duplicate_ors(mut orlist: Vec<Expr>) -> Expr {
     match neworlist.len() {
         0 => {}
         1 => winners.extend(neworlist),
-        _ => winners.push(bool_expr(BoolExprType::Or, pull(BoolExprType::Or, neworlist))),
+        _ => winners.push(bool_expr(
+            BoolExprType::Or,
+            pull(BoolExprType::Or, neworlist),
+        )),
     }
     if winners.len() == 1 {
         return winners.pop().expect("one clause");
@@ -407,7 +410,14 @@ impl Ece<'_, '_> {
                         if o.args.iter().any(is_null_const) {
                             let tm = o.args[0].typmod();
                             let a = o.args.swap_remove(0);
-                            relabel(a, o.opresulttype, tm, o.opcollid, CoercionForm::ImplicitCast, Loc(-1))
+                            relabel(
+                                a,
+                                o.opresulttype,
+                                tm,
+                                o.opcollid,
+                                CoercionForm::ImplicitCast,
+                                Loc(-1),
+                            )
                         } else if o.args.iter().all(is_const) && self.immutable(o.opfuncid) {
                             self.evaluate(Expr::Op(o))?
                         } else {
@@ -434,7 +444,14 @@ impl Ece<'_, '_> {
             },
             Expr::Relabel(r) => {
                 let a = self.fold(*r.arg)?;
-                relabel(a, r.resulttype, r.resulttypmod, r.resultcollid, r.relabelformat, r.location)
+                relabel(
+                    a,
+                    r.resulttype,
+                    r.resulttypmod,
+                    r.resultcollid,
+                    r.relabelformat,
+                    r.location,
+                )
             }
             Expr::Collate(c) => {
                 let a = self.fold(*c.arg)?;
@@ -490,7 +507,14 @@ impl Ece<'_, '_> {
                     1 => {
                         let a = args.pop().expect("one argument");
                         let tm = a.typmod();
-                        relabel(a, c.coalescetype, tm, c.coalescecollid, CoercionForm::ImplicitCast, Loc(-1))
+                        relabel(
+                            a,
+                            c.coalescetype,
+                            tm,
+                            c.coalescecollid,
+                            CoercionForm::ImplicitCast,
+                            Loc(-1),
+                        )
                     }
                     _ => Expr::Coalesce(CoalesceExpr { args, ..c }),
                 }
@@ -536,9 +560,17 @@ impl Ece<'_, '_> {
             }
             Expr::CoerceToDomain(mut d) => {
                 *d.arg = self.fold(*d.arg)?;
-                let (notnull, checks) = crate::exec::expr::domain_constraints(self.cat(), d.resulttype)?;
+                let (notnull, checks) =
+                    crate::exec::expr::domain_constraints(self.cat(), d.resulttype)?;
                 if !notnull && checks.is_empty() {
-                    relabel(*d.arg, d.resulttype, d.resulttypmod, d.resultcollid, d.coercionformat, d.location)
+                    relabel(
+                        *d.arg,
+                        d.resulttype,
+                        d.resulttypmod,
+                        d.resultcollid,
+                        d.coercionformat,
+                        d.location,
+                    )
                 } else {
                     Expr::CoerceToDomain(d)
                 }
@@ -619,7 +651,11 @@ impl Ece<'_, '_> {
         }
         if nulls > 0 {
             let loc = o.location;
-            let arg = o.args.into_iter().find(|a| !is_const(a)).expect("a non-constant argument");
+            let arg = o
+                .args
+                .into_iter()
+                .find(|a| !is_const(a))
+                .expect("a non-constant argument");
             return self.fold(Expr::NullTest(NullTest {
                 arg: Box::new(arg),
                 nulltesttype: NullTestType::IsNotNull,
@@ -704,7 +740,14 @@ impl Ece<'_, '_> {
         };
         self.case_val = saved;
         Ok(if whens.is_empty() {
-            relabel(defresult, c.casetype, typmod, c.casecollid, CoercionForm::ImplicitCast, Loc(-1))
+            relabel(
+                defresult,
+                c.casetype,
+                typmod,
+                c.casecollid,
+                CoercionForm::ImplicitCast,
+                Loc(-1),
+            )
         } else {
             Expr::Case(CaseExpr {
                 arg,
