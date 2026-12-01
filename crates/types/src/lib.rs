@@ -50,6 +50,7 @@ pub mod digest;
 mod float;
 mod floatmath;
 pub mod formatting;
+pub mod geo;
 pub mod hashfn;
 mod int;
 mod like;
@@ -88,6 +89,13 @@ pub mod typoid {
     pub const OID: Oid = 26;
     pub const FLOAT4: Oid = 700;
     pub const FLOAT8: Oid = 701;
+    pub const POINT: Oid = 600;
+    pub const LSEG: Oid = 601;
+    pub const PATH: Oid = 602;
+    pub const BOX: Oid = 603;
+    pub const POLYGON: Oid = 604;
+    pub const LINE: Oid = 628;
+    pub const CIRCLE: Oid = 718;
     pub const BPCHAR: Oid = 1042;
     pub const VARCHAR: Oid = 1043;
     pub const DATE: Oid = 1082;
@@ -343,6 +351,7 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d| datetime::date::timetz_send(datetime::TimeTz::from_bytes(d.as_bytes()))
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
+        POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
         _ => return None,
     })
 }
@@ -388,6 +397,34 @@ fn datetime_io(typ: Oid) -> Option<TypeIo> {
             input_cx: Some(|s, m, c| interval_in(s, m, c).map(|i| i.datum())),
             output_cx: Some(|d, c| interval_out(&datetime::Interval::from_bytes(d.as_bytes()), c)),
         },
+        _ => return None,
+    })
+}
+
+/// Geometric types' I/O (geo.rs).
+fn geo_io(typ: Oid) -> Option<TypeIo> {
+    use geo::*;
+    use typoid::*;
+    macro_rules! g {
+        ($t:ident, $in:ident, $out:ident, $recv:ident, $send:ident) => {
+            TypeIo {
+                input: |s, _| $in(s).map(|v| v.datum()),
+                output: |d, c| $out(&$t::from_bytes(d.as_bytes()), c.extra_float_digits),
+                recv: |b, _| $recv(b).map(|v| v.datum()),
+                send: |d| $send(&$t::from_bytes(d.as_bytes())),
+                input_cx: None,
+                output_cx: None,
+            }
+        };
+    }
+    Some(match typ {
+        POINT => g!(Point, point_in, point_out, point_recv, point_send),
+        LSEG => g!(Lseg, lseg_in, lseg_out, lseg_recv, lseg_send),
+        PATH => g!(Path, path_in, path_out, path_recv, path_send),
+        BOX => g!(GeoBox, box_in, box_out, box_recv, box_send),
+        POLYGON => g!(Polygon, poly_in, poly_out, poly_recv, poly_send),
+        LINE => g!(Line, line_in, line_out, line_recv, line_send),
+        CIRCLE => g!(Circle, circle_in, circle_out, circle_recv, circle_send),
         _ => return None,
     })
 }

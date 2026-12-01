@@ -90,13 +90,42 @@ pub fn strtod_prefix(b: &[u8]) -> usize {
 
 /// `float8in_internal` / `float4in_internal`.
 fn float_in<T: Float>(orig: &str, typname: &str, out_of_range: fn(&str) -> PgError) -> Result<T> {
+    let (v, end) = float_in_prefix(orig, typname, orig, out_of_range)?;
+    if end != orig.len() {
+        return Err(error!(
+            sqlstate::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type %s: \"%s\"", typname, orig
+        ));
+    }
+    Ok(v)
+}
+
+/// `float8in_internal(num, &endptr, type_name, orig_string)`: the float8 at
+/// the start of `s` (after blanks) and the offset where it ends, trailing
+/// blanks skipped. Syntax errors name `typname` and quote `orig`.
+pub fn float8in_internal(s: &str, typname: &str, orig: &str) -> Result<(f64, usize)> {
+    float_in_prefix(s, typname, orig, |n| {
+        error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "\"%s\" is out of range for type double precision", n
+        )
+    })
+}
+
+fn float_in_prefix<T: Float>(
+    s: &str,
+    typname: &str,
+    orig: &str,
+    out_of_range: fn(&str) -> PgError,
+) -> Result<(T, usize)> {
     let invalid = || {
         error!(
             sqlstate::INVALID_TEXT_REPRESENTATION,
             "invalid input syntax for type %s: \"%s\"", typname, orig
         )
     };
-    let num = orig.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
+    let blank = |c: char| c.is_ascii() && is_space(c as u8);
+    let num = s.trim_start_matches(blank);
     let end = strtod_prefix(num.as_bytes());
     if end == 0 {
         return Err(invalid());
@@ -118,10 +147,8 @@ fn float_in<T: Float>(orig: &str, typname: &str, out_of_range: fn(&str) -> PgErr
         }
         v
     };
-    if !num[end..].bytes().all(is_space) {
-        return Err(invalid());
-    }
-    Ok(val)
+    let rest = num[end..].trim_start_matches(blank);
+    Ok((val, s.len() - rest.len()))
 }
 
 pub fn float4in(s: &str) -> Result<f32> {

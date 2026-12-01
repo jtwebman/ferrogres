@@ -106,6 +106,17 @@ impl<T: Ret> Ret for Option<T> {
         }
     }
 }
+macro_rules! geo_types {
+    ($($t:ident),*) => {$(
+        impl Arg<'_> for geo::$t {
+            fn get(d: &Datum) -> Self { geo::$t::from_bytes(d.as_bytes()) }
+        }
+        impl Ret for geo::$t {
+            fn ret(self) -> Result<Datum> { Ok(self.datum()) }
+        }
+    )*};
+}
+geo_types!(Point, Lseg, Line, GeoBox, Path, Polygon, Circle);
 impl Ret for Datum {
     fn ret(self) -> Result<Datum> {
         Ok(self)
@@ -821,6 +832,48 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "btnamecmp" => f2!(memcmp), // strncmp of NUL-padded names
     }
 
+    // geometric types: geo_ops.c (geo.rs); prosrc = Rust name. The
+    // NULL-returning ones are also in TABLE_FULL.
+    {
+        use geo::*;
+        macro_rules! geo {
+            ($f:ident; $($n:ident)*) => { $( m.insert(stringify!($n), $f!($n)); )* };
+        }
+        geo!(f1; box_area box_width box_height box_center box_diagonal line_vertical line_horizontal
+            path_area path_isclosed path_isopen path_npoints path_close path_open path_length
+            lseg_length lseg_vertical lseg_horizontal lseg_center poly_npoints poly_center poly_box
+            box_poly poly_path point_box path_poly circle_area circle_diameter circle_radius
+            circle_center circle_box box_circle circle_to_poly poly_circle);
+        geo!(f2; box_same box_overlap box_left box_overleft box_right box_overright box_below
+            box_overbelow box_above box_overabove box_contained box_contain box_below_eq box_above_eq
+            box_lt box_gt box_eq box_le box_ge box_distance box_intersect line_construct_pp
+            line_intersect line_parallel line_perp line_eq line_distance line_interpt path_n_lt
+            path_n_gt path_n_eq path_n_le path_n_ge path_inter path_distance point_left point_right
+            point_above point_below point_vert point_horiz point_eq point_ne point_distance
+            point_slope lseg_construct lseg_intersect lseg_parallel lseg_perp lseg_eq lseg_ne lseg_lt
+            lseg_le lseg_gt lseg_ge lseg_distance lseg_interpt dist_pl dist_lp dist_ps dist_sp
+            dist_ppath dist_pathp dist_pb dist_bp dist_sl dist_ls dist_sb dist_bs dist_cpoly
+            dist_polyc dist_ppoly dist_polyp close_pl close_ps close_lseg close_pb close_ls close_sb
+            on_pl on_ps on_pb box_contain_pt on_ppath on_sl on_sb inter_sl inter_sb inter_lb
+            poly_left poly_overleft poly_right poly_overright poly_below poly_overbelow poly_above
+            poly_overabove poly_same poly_overlap poly_contain poly_contained poly_contain_pt
+            pt_contained_poly poly_distance construct_point point_add point_sub point_mul point_div
+            points_box box_add box_sub box_mul box_div boxes_bound_box path_add path_add_pt
+            path_sub_pt path_mul_pt path_div_pt circle_same circle_overlap circle_overleft
+            circle_left circle_right circle_overright circle_contained circle_contain circle_below
+            circle_above circle_overbelow circle_overabove circle_eq circle_ne circle_lt circle_gt
+            circle_le circle_ge circle_add_pt circle_sub_pt circle_mul_pt circle_div_pt
+            circle_distance circle_contain_pt pt_contained_circle dist_pc dist_cpoint cr_circle
+            circle_poly);
+        // typsend functions, also callable from SQL
+        add! {
+            "point_send" => f1!(|v: Point| point_send(&v)), "lseg_send" => f1!(|v: Lseg| lseg_send(&v)),
+            "line_send" => f1!(|v: Line| line_send(&v)), "box_send" => f1!(|v: GeoBox| box_send(&v)),
+            "path_send" => f1!(|v: Path| path_send(&v)), "poly_send" => f1!(|v: Polygon| poly_send(&v)),
+            "circle_send" => f1!(|v: Circle| circle_send(&v)),
+        }
+    }
+
     // arrays (arrayfuncs.c), over the built-in element types
     {
         use array::*;
@@ -908,6 +961,20 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     );
     m.insert("timestamptz_time", s1!(timestamptz_time));
     m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
+    // geo_ops.c: NULL for no intersection / closest point, open paths
+    {
+        use geo::*;
+        fn ok<T>(v: Option<T>) -> Result<Option<T>> {
+            Ok(v)
+        }
+        m.insert("path_area", s1!(|p, _: C| path_area(p)));
+        m.insert("box_intersect", s2!(|a, b, _: C| ok(box_intersect(a, b))));
+        m.insert("path_add", s2!(|a, b, _: C| ok(path_add(a, b))));
+        macro_rules! geo_full {
+            ($($n:ident)*) => { $( m.insert(stringify!($n), s2!(|a, b, _: C| $n(a, b))); )* };
+        }
+        geo_full!(line_interpt lseg_interpt path_distance close_pl close_ps close_lseg close_pb close_ls close_sb);
+    }
     // regexp.c `similar_escape`: the pre-v13 SIMILAR TO expansion, non-strict
     // (a NULL escape means the default `\`).
     m.insert("similar_escape", |a, _| match &a[0] {
