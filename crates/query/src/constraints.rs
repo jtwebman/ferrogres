@@ -291,7 +291,8 @@ fn merge_existing(
             relname
         ));
     }
-    notices.push(report!(
+    // Sent also if the statement fails later.
+    ctx.session.notices.borrow_mut().push(report!(
         Notice,
         sqlstate::SUCCESSFUL_COMPLETION,
         "merging constraint \"%s\" with inherited definition",
@@ -822,7 +823,7 @@ pub(crate) fn constraint_using_index(
     let ind = cat.index(ixoid).unwrap().clone();
     let mut cur = CatalogSnapshot::new(cat.db, cat.rows.clone());
     if name != ixname {
-        notices.push(report!(
+        ctx.session.notices.borrow_mut().push(report!(
             Notice,
             sqlstate::SUCCESSFUL_COMPLETION,
             "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"%s\" to \"%s\"",
@@ -875,7 +876,7 @@ pub(crate) fn constraint_using_index(
 pub(crate) fn add_check_rec(
     cx: &Cx,
     ctx: &QueryCtx,
-    cat: CatalogSnapshot,
+    cat: &CatalogSnapshot,
     relid: Oid,
     c: &ast::Constraint,
     (recurse, recursing): (bool, bool),
@@ -883,26 +884,23 @@ pub(crate) fn add_check_rec(
     verify: &mut Vec<(Oid, String, Expr)>,
 ) -> Result<CatalogSnapshot> {
     let inner = Cx {
-        cat: &cat,
+        cat,
         sp: cx.sp,
         sql: cx.sql,
         params: None,
         dt: cx.dt,
     };
     let rows_before = cat.constraints_of(relid).count();
-    let mut cat = {
-        let (next, v) = add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing), notices)
-            .map_err(|mut e| {
-                if recursing {
-                    e.position = None;
-                }
-                e
-            })?;
-        for (n, e) in v {
-            verify.push((relid, n, e));
-        }
-        next
-    };
+    let (mut cat, v) = add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing), notices)
+        .map_err(|mut e| {
+            if recursing {
+                e.position = None;
+            }
+            e
+        })?;
+    for (n, e) in v {
+        verify.push((relid, n, e));
+    }
     // Merged into an existing constraint: nothing to propagate.
     if cat.constraints_of(relid).count() == rows_before || c.is_no_inherit {
         return Ok(cat);
@@ -927,7 +925,7 @@ pub(crate) fn add_check_rec(
         cat = add_check_rec(
             cx,
             ctx,
-            cat,
+            &cat,
             child,
             &named,
             (recurse, true),
@@ -943,13 +941,14 @@ pub(crate) fn add_check_rec(
 /// not there and `missing_ok` (the caller reports).
 pub(crate) fn drop_constraint_rec(
     ctx: &QueryCtx,
-    mut cat: CatalogSnapshot,
+    cat: &CatalogSnapshot,
     relid: Oid,
     name: &str,
     (recurse, recursing): (bool, bool),
     missing_ok: bool,
     notices: &mut Vec<PgError>,
 ) -> Result<CatalogSnapshot> {
+    let mut cat = CatalogSnapshot::new(cat.db, cat.rows.clone());
     let relname = cat
         .rel(relid)
         .map_or("", |r| r.relname.as_str())
@@ -1002,7 +1001,7 @@ pub(crate) fn drop_constraint_rec(
         }
         if recurse {
             if cc.coninhcount == 1 && !cc.conislocal {
-                cat = drop_constraint_rec(ctx, cat, child, name, (true, true), false, notices)?;
+                cat = drop_constraint_rec(ctx, &cat, child, name, (true, true), false, notices)?;
             } else {
                 cat = cat.set_constraint_state(
                     ctx.xact,
@@ -1041,11 +1040,12 @@ pub(crate) fn drop_constraint_rec(
 /// ALTER TABLE VALIDATE CONSTRAINT (`ATExecValidateConstraint`).
 pub(crate) fn validate_constraint(
     ctx: &QueryCtx,
-    mut cat: CatalogSnapshot,
+    cat: &CatalogSnapshot,
     relid: Oid,
     name: &str,
     (recurse, recursing): (bool, bool),
 ) -> Result<CatalogSnapshot> {
+    let mut cat = CatalogSnapshot::new(cat.db, cat.rows.clone());
     let relname = cat
         .rel(relid)
         .map_or("", |r| r.relname.as_str())
@@ -1095,7 +1095,7 @@ pub(crate) fn validate_constraint(
                     "constraint must be validated on child tables too"
                 ));
             }
-            cat = validate_constraint(ctx, cat, child, name, (false, true))?;
+            cat = validate_constraint(ctx, &cat, child, name, (false, true))?;
         }
     }
     let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;

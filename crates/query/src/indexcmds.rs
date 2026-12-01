@@ -428,10 +428,17 @@ pub(crate) fn define_index(
                 .find(|a| a.attname == *n && !a.attisdropped)
                 .ok_or_else(|| {
                     ps.pos(
-                        error!(
-                            sqlstate::UNDEFINED_COLUMN,
-                            "column \"%s\" does not exist", n
-                        ),
+                        if stmt.isconstraint {
+                            error!(
+                                sqlstate::UNDEFINED_COLUMN,
+                                "column \"%s\" named in key does not exist", n
+                            )
+                        } else {
+                            error!(
+                                sqlstate::UNDEFINED_COLUMN,
+                                "column \"%s\" does not exist", n
+                            )
+                        },
                         loc,
                     )
                 })?;

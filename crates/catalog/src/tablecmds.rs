@@ -734,6 +734,39 @@ impl CatalogSnapshot {
     /// marked dropped and renamed `........pg.dropped.N........`. Other
     /// dependents (indexes, views, ...) aren't supported yet.
     pub fn drop_column(&self, x: &Transaction, relid: Oid, attnum: i16) -> Result<CatalogSnapshot> {
+        // CHECK, PRIMARY KEY and UNIQUE constraints on the column, and the
+        // plain indexes using it, depend on it automatically.
+        let deps = self.column_dependents(x, relid, attnum)?;
+        let mut cons: Vec<Oid> = Vec::new();
+        let mut idxs: Vec<Oid> = Vec::new();
+        for &(class, obj, _) in &deps {
+            if class == PG_CONSTRAINT
+                && self.constraint(obj).is_some_and(|k| k.contype != b'n')
+                && !cons.contains(&obj)
+            {
+                cons.push(obj);
+            }
+            if class == PG_CLASS
+                && self.rel(obj).is_some_and(|r| r.relkind == b'i')
+                && !idxs.contains(&obj)
+            {
+                idxs.push(obj);
+            }
+        }
+        if !cons.is_empty() || !idxs.is_empty() {
+            let mut snap = CatalogSnapshot::new(self.db, self.rows.clone());
+            for con in cons {
+                snap = snap.drop_constraint(x, con)?;
+                x.command_counter_increment()?;
+            }
+            for ix in idxs {
+                if snap.rel(ix).is_some() {
+                    snap = snap.drop_index(x, ix)?;
+                    x.command_counter_increment()?;
+                }
+            }
+            return snap.drop_column(x, relid, attnum);
+        }
         let mut rows = self.rows.clone();
         for (class, obj, _) in self.column_dependents(x, relid, attnum)? {
             match class {
