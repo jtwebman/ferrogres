@@ -311,7 +311,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `window.sql` core cases match stock.
 
 ### P1-37 query — grouping sets, ordered-set aggregates, hashed agg
-- status: todo
+- status: doing (slice 1: HashAgg, agent p1-hashagg)
 - deps: P1-17
 - owns: crates/query
 - do: GROUPING SETS/ROLLUP/CUBE + `GROUPING()`, WITHIN GROUP ordered-set and hypothetical-set aggregates (`orderedsetaggs.c`), HashAgg (choice needs the Phase-3 cost model; until then a marked heuristic), grouping on hash-only types.
@@ -451,7 +451,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: built-in SQL functions with TOASTed `prosqlbody` run, and large values written by stock read back correctly.
 
 ### P1-57 text search — catalog, regconfig, DDL, executor wiring
-- status: doing (slice 1: catalog + regconfig + executor, agent p1-tsearch-wire; DDL later)
+- status: doing (slice 2: text search DDL, agent p1-tsearch-ddl)
 - deps: P1-47
 - owns: crates/catalog, crates/query, crates/types (regconfig I/O)
 - do: from P1-47's note: load pg_ts_* into `TsCatalogData` + shared `TsCache` (invalidate after DDL), share/tsearch_data path, regconfig/regdictionary I/O + casts, `builtin_ts(prosrc)` dispatch with `default_text_search_config` (+ its check hook), notices forwarded, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_debug, ts_stat, ts_rewrite(query, text)), CREATE/ALTER/DROP TEXT SEARCH DICTIONARY/CONFIGURATION/TEMPLATE/PARSER with stock-identical rows.
@@ -639,6 +639,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `textregexeq_support`/`regexp_fixed_prefix` + LIKE prefix → index range conds; evaluate SQL functions before inlining where stock does (CONTEXT `SQL function "substring" statement 1`); fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
 - done when: constfold-related explain blocks in the suite match.
 
+### P1-84 join planning leftovers
+- status: todo
+- deps: P1-26 (slice 1)
+- owns: crates/query (plan/joinpath.rs, exec join nodes)
+- do: Merge Join (+ FULL JOIN on merge-only clauses), multi-batch hash joins and stock's bucket order for unmatched inner rows, equivalence classes (derive `a = c`, push constants through `=`), outer-join reduction and reordering, semi/anti joins (with P1-67 sublink pull-up), LATERAL in the join search, parameterized inner index scans + Memoize, unique-inner costing (`Inner Unique`), hashing arrays/records/ranges, cost-based joins for SQL fns/SPI/CTAS, store planner row estimates for EXPLAIN, VERBOSE `Output:` column order.
+- done when: `join.sql` explain (costs off) blocks match for shapes we can produce.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -647,7 +654,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `select 1/0`, `select true::text::int4` and similar match stock in simple and extended mode via difftest.
 
 ### P1-26 exec — hash join, streaming results, stop on disconnect
-- status: doing (slice 1: hash join, agent p1-hashjoin)
+- status: todo (slice 1 hash join done; left: stream rows to the client, stop executing on disconnect; join leftovers → P1-84)
 - deps: P1-8c
 - owns: crates/query (exec), crates/server (result streaming)
 - do: HashJoin (and the planner choosing it for equijoins until the real cost model exists — note it as a temporary heuristic), stream rows to the client instead of collecting, and stop executing when the client goes away (today threads keep running after disconnect). `type_sanity`/`opr_sanity` currently time out (pg_proc × pg_proc nested loops).
@@ -750,6 +757,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-57 slice 1 text search wiring: pg_ts_* loaded into `TsCatalogData` + per-snapshot `TsCache`, regconfig/regdictionary I/O + casts, `default_text_search_config` (+ check in tcop `set_value`), all text search fns via `builtin_ts` with notices, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_stat), ts_rewrite(query,text), ts_debug. `Spi::from_io`. `tests/sql/tsearch.sql` ~900 lines 0 diffs = every runnable stmt of tstypes/tsearch. Left: DDL (slice 2), record SRFs in the target list, tsvectorin() as a fn, GIN/GiST.
+- P1-26 slice 1 hash join: Hash/HashJoin/Material nodes (`exec/hashjoin.rs`, one batch, opfamily hash fns, inner/left/right/full), join search in cheapest order like stock (`plan/joinpath.rs`), NestLoop vs Material vs HashJoin by stock's costs (`Estimator` shared with EXPLAIN), enable_hashjoin/nestloop/material. EXPLAIN with costs matches stock for 2–4 table equijoins on fresh/vacuumed tables. pg_proc×pg_proc from opr_sanity: 63 ms. `tests/sql/hashjoin.sql` ~90 stmts 0 diffs. Leftovers → P1-84 (merge join etc.), streaming → P1-26.
 - P1-41 regex in the executor: per-session `RegexCache` in `query::Session` (32 entries, stock eviction) used by all regex operators/functions (`types::builtins::regexp_call`), regexp_matches/regexp_split_to_table as SRFs, SIMILAR TO. `tests/sql/regex.sql` (regex.sql + 147 strings.sql stmts) 0 diffs.
 - P2-6 TOAST writes: `types::pglz::compress` / `types::lz4::compress_default` byte-identical to libpgcommon / liblz4 1.11.1 (4000 oracle rounds); `storage::toast` heap_toast_insert_or_update (threshold/target, p/e/m/x attempts, inline compression, external chunks via the TOAST btree), delete of old chunks on UPDATE/DELETE (`heapam::delete_toasted`, used by catalog deletes), per-column attcompression + session `default_toast_compression`. Oracle test: stock reads ours, TOAST chunk md5s match a stock twin. Large views (3-way UNION) now create. `tests/sql/toast.sql` 0 diffs. Leftovers → P2-6b.
 - P1-42 slice 1 composite values: record datums in stock layout (`exec/record.rs`, plus a trailer of column type OIDs stock ignores, so record_eq/cmp run catalog-free), record_in/out, ROW()/(a,b), casts to named composites, FieldSelect execution, `(x).*`, row IS NULL, row comparisons (RowCompare), whole-row `t`/`t.*`, composite columns; reader/writer ROWEXPR/ROWCOMPARE; `information_schema.columns` matches stock. `tests/sql/rows.sql` ~85 stmts 0 diffs. Slice 2 listed under P1-42.
