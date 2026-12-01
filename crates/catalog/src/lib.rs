@@ -27,10 +27,12 @@
 //! own (callers pass the session's, if any), no TOAST (a TOASTed column we
 //! read is an error, so we read only short columns).
 
+mod database;
 mod ddl;
 mod namespace;
 mod rows;
 
+pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use rows::*;
@@ -67,6 +69,7 @@ pub struct Rows {
     pub opfamily: Vec<PgOpfamily>,
     pub amop: Vec<PgAmop>,
     pub amproc: Vec<PgAmproc>,
+    pub db_role_setting: Vec<PgDbRoleSetting>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -130,9 +133,9 @@ fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
     m
 }
 
-/// Read every visible row of a catalog. `desc` is its full descriptor;
-/// tuples are deformed only up to the last column `R` uses.
-fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) -> Result<Vec<R>> {
+/// Where `R`'s columns are in `desc`, and how many leading columns to
+/// deform to get them all.
+fn row_columns<R: Row>(desc: &[Attr], relname: &str) -> Result<(Vec<usize>, usize)> {
     let idx = R::COLUMNS
         .iter()
         .map(|&col| {
@@ -144,17 +147,29 @@ fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) 
             })
         })
         .collect::<Result<Vec<usize>>>()?;
-    let prefix = &desc[..=idx.iter().copied().max().unwrap_or(0)];
+    let n = idx.iter().copied().max().unwrap_or(0) + 1;
+    Ok((idx, n))
+}
+
+/// A tuple as `R`; `desc` = the prefix `row_columns` asked for.
+fn to_row<R: Row>(t: &storage::HeapTuple, desc: &[Attr], idx: &[usize], relname: &str) -> Result<R> {
+    let vals = t.deform(desc)?;
+    let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
+    R::from_values(&picked).map_err(|col| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "unexpected null value in cached tuple for catalog %s column %s", relname, col
+        )
+    })
+}
+
+/// Read every visible row of a catalog. `desc` is its full descriptor;
+/// tuples are deformed only up to the last column `R` uses.
+fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) -> Result<Vec<R>> {
+    let (idx, n) = row_columns::<R>(desc, relname)?;
     let mut out = Vec::new();
     for t in c.scan(loc)? {
-        let vals = t?.deform(prefix)?;
-        let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
-        out.push(R::from_values(&picked).map_err(|col| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "unexpected null value in cached tuple for catalog %s column %s", relname, col
-            )
-        })?);
+        out.push(to_row(&t?, &desc[..n], &idx, relname)?);
     }
     Ok(out)
 }
@@ -222,6 +237,7 @@ impl CatalogSnapshot {
         rows.opfamily = get(c, &s)?;
         rows.amop = get(c, &s)?;
         rows.amproc = get(c, &s)?;
+        rows.db_role_setting = get(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
 
