@@ -1466,6 +1466,31 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
     Ok(())
 }
 
+/// A VALUES list as a table: columns typed like the first row (unknown →
+/// text), named `colnames` or `columnN`.
+fn values_table(db: &Db, q: &SelectStmt, colnames: &[String]) -> R<Table> {
+    let (_, rows) = select(db, q)?;
+    let mut cols = vec![];
+    for (i, v) in rows[0].iter().enumerate() {
+        let name = colnames
+            .get(i)
+            .cloned()
+            .unwrap_or(format!("column{}", i + 1));
+        let t = if v.typ == UNKNOWN { TEXT } else { v.typ };
+        cols.push((name, t, -1));
+    }
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .zip(&cols)
+                .map(|(v, c)| db.coerce(v, c.1, -1, Ctx::Implicit))
+                .collect::<R<Vec<_>>>()
+        })
+        .collect::<R<Vec<_>>>()?;
+    Ok(Table { cols, rows })
+}
+
 fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
     if s.op != SetOperation::None {
         return skip("set operation");
@@ -1488,52 +1513,44 @@ fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
     if s.limit_count.is_some() || s.limit_offset.is_some() {
         return skip("limit");
     }
+    // WITH: CTEs of VALUES only
+    let mut ctes: HashMap<String, Table> = HashMap::new();
+    for c in s.with_clause.iter().flat_map(|w| &w.ctes) {
+        match &*c.ctequery {
+            Stmt::Select(q) if !q.values_lists.is_empty() => {
+                let t = values_table(db, q, &c.aliascolnames)?;
+                ctes.insert(c.ctename.clone(), t);
+            }
+            _ => return skip("cte"),
+        }
+    }
     // FROM: cross product of plain tables.
     let mut sources: Vec<(String, std::borrow::Cow<Table>)> = vec![];
     for f in &s.from_clause {
         match f {
             TableRef::RangeVar(rv) => {
+                let alias = rv
+                    .alias
+                    .as_ref()
+                    .map_or(rv.relname.clone(), |a| a.aliasname.clone());
+                if let Some(t) = ctes.remove(&rv.relname) {
+                    sources.push((alias, std::borrow::Cow::Owned(t)));
+                    continue;
+                }
                 if db.tainted.contains(&rv.relname) {
                     return skip("tainted table");
                 }
                 let Some(t) = db.tables.get(&rv.relname) else {
                     return skip(format!("table {}", rv.relname));
                 };
-                let alias = rv
-                    .alias
-                    .as_ref()
-                    .map_or(rv.relname.clone(), |a| a.aliasname.clone());
                 sources.push((alias, std::borrow::Cow::Borrowed(t)));
             }
             TableRef::RangeSubselect(rs) if !rs.subquery.values_lists.is_empty() => {
-                let (_, rows) = select(db, &rs.subquery)?;
                 let Some(alias) = &rs.alias else {
                     return skip("values alias");
                 };
-                // VALUES columns: the first row's resolved type (unknown → text)
-                let mut cols = vec![];
-                for (i, v) in rows[0].iter().enumerate() {
-                    let name = alias
-                        .colnames
-                        .get(i)
-                        .cloned()
-                        .unwrap_or(format!("column{}", i + 1));
-                    let t = if v.typ == UNKNOWN { TEXT } else { v.typ };
-                    cols.push((name, t, -1));
-                }
-                let rows = rows
-                    .into_iter()
-                    .map(|r| {
-                        r.into_iter()
-                            .zip(&cols)
-                            .map(|(v, c)| db.coerce(v, c.1, -1, Ctx::Implicit))
-                            .collect::<R<Vec<_>>>()
-                    })
-                    .collect::<R<Vec<_>>>()?;
-                sources.push((
-                    alias.aliasname.clone(),
-                    std::borrow::Cow::Owned(Table { cols, rows }),
-                ));
+                let t = values_table(db, &rs.subquery, &alias.colnames)?;
+                sources.push((alias.aliasname.clone(), std::borrow::Cow::Owned(t)));
             }
             TableRef::RangeFunction(rf) if rf.functions.len() == 1 => {
                 let Node::FuncCall(fc) = &rf.functions[0] else {
