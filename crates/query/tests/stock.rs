@@ -389,6 +389,39 @@ const QUERIES: &[&str] = &[
     "select pg_backend_pid() > 0",
     "select pg_get_userbyid(10), pg_get_userbyid(1)",
     "select version() like 'PostgreSQL 19.0 on %'",
+    // arrays (P1-20)
+    "select '{1,2,3}'::int[], '{1,NULL,3}'::int4[], '{}'::text[], '[0:1]={a,b}'::text[]",
+    "select '{\"a b\", \"c\\\"d\", null, \"NULL\"}'::text[], '{{1.5,2},{3,4}}'::numeric[]",
+    "select '{1,2'::int[]",
+    "select '[1:]={1}'::int[]",
+    "select '{{1},{{2}}}'::text[]",
+    "select '{1,zed}'::int[]",
+    "select array[1,2], array[[1,2],[3,4]], array['a', null], array[1, 2.5]",
+    "select array[]",
+    "select array[1, 'x']",
+    "select ('{1,2,3}'::int[])[2], ('{1,2,3,4}'::int[])[2:3], ('{{1,2},{3,4}}'::int[])[2][:1]",
+    "select ('{1,2,3}'::int[])['x']",
+    "select (1)[1]",
+    "select array[1,2,3]::text[]::float8[], array['abcd']::varchar(2)[], null::int[]::text[]",
+    "select array['1','x']::int[]",
+    "select 2 = any('{1,2}'), 3 = all(array[3,3]), null::int = any('{}'), 1 = any('{2,null}')",
+    "select 1 * any('{1}')",
+    "select 1 = any(1)",
+    "select '{1,2}'::int[] < '{1,3}', array[1] = array[1], '{1,2}'::int[] @> '{2}', '{1}'::int[] && '{2}'",
+    "select array[1] || 2, 0 || array[1], array[1] || array[[2]], array[1.5] || array[2]",
+    "select array_length(array[[1,2]], 2), array_dims('[2:3]={1,2}'::int[]), cardinality(array[[1],[2]])",
+    "select array_position(array['a','b'], 'b'), array_positions(array[1,2,1], 1), array_remove(array[1,2,1], 1)",
+    "select array_to_string(array[1,null,3], ',', '*'), string_to_array('a,b,,c', ',', '')",
+    "select array_fill(0, array[2,2], array[0,0]), trim_array(array[1,2,3], 1), array_sort(array[3,1,2])",
+    "select array_fill(0, array[[1]])",
+    "select unnest(array[1,2,3]), unnest(array['a'])",
+    "select * from unnest(array[1,2], array['x','y','z']) with ordinality as u(a, b, n)",
+    "select array_agg(oid order by oid) from pg_am",
+    "select array_agg(array[oid, oid]) from pg_am where oid < 3",
+    "select relname, relacl[1] from pg_class where relname = 'pg_class'",
+    "select proname, proargtypes[0], array_length(proargtypes, 1) from pg_proc where oid = 177",
+    "select concat(variadic array[1, null, 2]), format('%s-%s', variadic array['a', 'b'])",
+    "select array_append(array[1], 'x')",
 ];
 
 /// Known differences, each a gap with a backlog item. They must still
@@ -400,7 +433,6 @@ const GAPS: &[&str] = &[
     "select 1 union select 2",            // set operations
     "select distinct relkind from pg_class order by 1", // DISTINCT
     "select 'x' || 1",                    // textanycat is a SQL function
-    "select 1 = any('{1,2}')",            // array input
 ];
 
 fn bin_dir() -> Option<PathBuf> {

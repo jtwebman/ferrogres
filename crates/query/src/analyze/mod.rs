@@ -551,14 +551,14 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 && sel.limit_offset.is_none() =>
         {
             if sel.values_lists.len() == 1 {
-                let l = ps.insert_values(&sel.values_lists[0], true, &icolumns, &attrs)?;
+                let l = ps.insert_values(&sel.values_lists[0], true, &icolumns, &stmt.cols, &attrs)?;
                 ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, false)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target
                 // columns, then read through a VALUES RTE.
                 let mut lists: Vec<Vec<Expr>> = Vec::new();
                 for sub in &sel.values_lists {
-                    let l = ps.insert_values(sub, false, &icolumns, &attrs)?;
+                    let l = ps.insert_values(sub, false, &icolumns, &stmt.cols, &attrs)?;
                     if let Some(first) = lists.first()
                         && first.len() != l.len()
                     {
@@ -690,12 +690,27 @@ impl ParseState<'_> {
         l: &[ast::Node],
         single: bool,
         icolumns: &[(String, i16, i32)],
+        cols: &[ast::ResTarget],
         attrs: &[catalog::PgAttribute],
     ) -> Result<Vec<Expr>> {
         let mut out = Vec::new();
         for (i, n) in l.iter().enumerate() {
             out.push(match n {
                 ast::Node::SetToDefault(_) => {
+                    if let Some(first) = cols.get(i).and_then(|c| c.indirection.first()) {
+                        let msg = if matches!(first, ast::IndirectionEl::AIndices(_)) {
+                            "cannot set an array element to DEFAULT"
+                        } else {
+                            "cannot set a subfield to DEFAULT"
+                        };
+                        let e = PgError::new(
+                            errors::Severity::Error,
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            msg,
+                            vec![],
+                        );
+                        return Err(self.pos(e, icolumns[i].2));
+                    }
                     let a = icolumns
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));

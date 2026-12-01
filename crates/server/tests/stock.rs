@@ -709,6 +709,38 @@ fn functions() {
     }
 }
 
+/// `sql/arrays.sql` (P1-20) through `difftest`, simple and extended
+/// protocol, each on fresh folders: zero differences.
+#[test]
+fn arrays() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut script = difftest::split::split(include_str!("sql/arrays.sql"));
+    // Stock folds these constants before RowDescription (P1-25).
+    script.statements.retain(|s| !s.sql.contains("/* folded */"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin, if extended { 'j' } else { 'i' });
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "arrays.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// Two sessions on each server: uncommitted changes are invisible to the
 /// other session until commit, REPEATABLE READ keeps its snapshot, and a
 /// concurrent update is a serialization failure. Same replies as stock.
@@ -801,6 +833,12 @@ fn stock_reads_our_folder() {
         "update t set b = 'zwei' where a = 2; delete from t where a = 3",
         "-c",
         "create table gone (x int); drop table gone",
+        "-c",
+        "create table arr (i int[], t text[], n numeric[])",
+        "-c",
+        "insert into arr values ('{1,NULL,3}', '{a,\"b c\"}', '{1.5,-2}'), ('[0:1][1:2]={{1,2},{3,4}}', '{}', null)",
+        "-c",
+        "update arr set i[4] = 4, t[2] = 'x' where n is not null",
     ]);
     assert!(!out.contains("ERROR"), "{out}");
     let mut child = ours.child.take().unwrap();
@@ -835,9 +873,16 @@ fn stock_reads_our_folder() {
         "select * from t order by a",
         "-c",
         "select relname from pg_class where relname in ('t', 'gone')",
+        "-c",
+        "select * from arr order by 1",
     ]);
     assert_eq!(
         out,
-        " a |  b   |  c  \n---+------+-----\n 1 | one  | 1.5\n 2 | zwei |    \n(2 rows)\n\n relname \n---------\n t\n(1 row)\n\n"
+        " a |  b   |  c  \n---+------+-----\n 1 | one  | 1.5\n 2 | zwei |    \n(2 rows)\n\n relname \n---------\n t\n(1 row)\n\n\
+         \x20           i             |   t   |    n     \n\
+         --------------------------+-------+----------\n\
+         \x20[0:1][1:2]={{1,2},{3,4}} | {}    | \n\
+         \x20{1,NULL,3,4}             | {a,x} | {1.5,-2}\n\
+         (2 rows)\n\n"
     );
 }
