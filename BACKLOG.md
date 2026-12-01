@@ -276,7 +276,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: selecting from `pg_tables`, `pg_views`, `pg_settings` matches stock.
 
 ### P1-32 regex — port Spencer's engine
-- status: doing (agent p1-regex)
+- status: done
 - deps: P1-6
 - owns: crates/regex (new), crates/types (regexp.c SQL functions)
 - do: faithful port of `src/backend/regex` (~9.9k C lines w/o comments): index-based NFA arenas, color map, lazy DFA cache, backtracking only for backrefs, ARE/ERE/BRE flavors, exact error texts; per-session compiled-regex cache (upstream keeps 32); then `regexp.c` (`~`, `~*`, `regexp_match/matches/replace/split_*`, `substring(... similar ...)`). Tests: `src/test/modules/test_regex` cases + random differential runs vs stock. Est. 6–8k Rust lines.
@@ -290,7 +290,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests for each family match.
 
 ### P1-34 types — to_char / to_number (formatting.c)
-- status: todo
+- status: doing (agent p1-formatting)
 - deps: P1-23, P1-28
 - owns: crates/types (formatting module)
 - do: `formatting.c` (~6k lines): numeric/int/float/timestamp/interval to_char, to_number, to_date, to_timestamp, exact errors.
@@ -337,6 +337,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (copy module), crates/server (CopyIn/CopyOut protocol)
 - do: `COPY t [(cols)] FROM/TO file|STDIN|STDOUT|PROGRAM` with text/csv/binary formats and all options (`copyfrom.c`, `copyto.c`, `copyfromparse.c`), exact errors with CONTEXT lines (`COPY %s, line %d, column %s: "%s"`), psql `\copy` compatibility (STDIN). Used by `test_setup.sql` to load onek/tenk1/etc.
 - done when: `copy.sql`/`copy2.sql` core cases and test_setup's COPY lines match stock.
+
+### P1-41 query — regex in the executor
+- status: todo
+- deps: P1-32, P1-38
+- owns: crates/query
+- do: per-session `types::regexp::RegexCache` passed to regex calls (today every call recompiles); register `regexp_matches` / `regexp_split_to_table` as SRFs (Rust fns ready in `types::regexp`); NULL-returning regex fns via `builtin_full` (wired in P1-38).
+- done when: regex-using lines of `strings.sql`/`regex.sql` match through the server.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -398,6 +405,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-32 `crates/regex`: our own port of Spencer's engine (6.5k lines, no deps) + `types::regexp` (regexp.c functions, `RegexCache`). test_regex 690/690 runnable cases, strings.out 137/137 and regex.out 95/95 regex stmts, ~1.8M random diff cases vs stock 0 diffs, "too complex" limits identical. Deep patterns run on a 256MB-stack scoped thread. ~2–3× slower than stock (DFA table allocation; Phase 5). Executor wiring → P1-41.
 - P1-20 arrays: `types::array` (stock layout, array_in/out with all error details, recv/send, comparisons/hash/containment), ARRAY[], casts with element coercion, subscripts/slices/assignment, ANY/ALL, `||`, ~25 array fns, unnest (multi-arg), array_agg, VARIADIC array. `arrays.sql` difftest ~230 stmts 0 diffs; stock reads our array table. Gaps: ARRAY(subquery) (P1-18), element compare only for built-in types, composites, numeric typmods.
 - P1-33 function calls: second registry for non-strict/NULL-returning fns (`exec/funcs.rs`), VARIADIC, GREATEST/LEAST, SRFs in FROM (aliases, ORDINALITY, ROWS FROM, OUT params) and target list (ProjectSet lockstep + errors), generate_series int4/int8/numeric, string_to_table, pg_input_is_valid/error_info, current_setting/set_config (`GucCell` in QueryCtx), random/setseed (stock's xoroshiro128**, identical sequences). 360 query stock tests + functions.sql 0 diffs. version() says "compiled by rustc". Named args → P1-39.
 - `ferro-direct.sh` now feeds psql via stdin with pg_regress's `-v HIDE_*` flags and scores against the best alternate expected file (`_N.out`).
