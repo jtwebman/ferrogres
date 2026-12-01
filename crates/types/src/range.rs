@@ -999,3 +999,123 @@ pub fn hash_range(info: &RangeInfo, r: &Range) -> Result<u32> {
     result ^= uh;
     Ok(result)
 }
+
+// --- catalog-free support for the built-in range types ------------------------
+
+/// The built-in range types: range OID, subtype, multirange OID.
+const BUILTIN_RANGES: [(Oid, Oid, Oid); 6] = [
+    (3904, 23, 4451),
+    (3906, 1700, 4532),
+    (3908, 1114, 4533),
+    (3910, 1184, 4534),
+    (3912, 1082, 4535),
+    (3926, 20, 4536),
+];
+
+/// Run `f` with the [`RangeInfo`] of built-in range type `typ` (or the
+/// built-in multirange type's range), which needs no catalog.
+fn with_builtin<R>(typ: Oid, f: impl FnOnce(&RangeInfo, Oid) -> Result<R>) -> Result<R> {
+    let (rng, sub, multi) = *BUILTIN_RANGES
+        .iter()
+        .find(|r| r.0 == typ || r.2 == typ)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "this operation on user-defined range types is not supported yet"
+            )
+        })?;
+    let ops = crate::array::elem_ops(sub).ok_or_else(|| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "this operation on range types of this subtype is not supported yet"
+        )
+    })?;
+    let cmp = |a: &Datum, b: &Datum| (ops.cmp)(&[a.clone(), b.clone()]).map(|d| d.as_i32());
+    let hash = |d: &Datum| {
+        let h = ops.hash.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "could not identify a hash function for type %u", sub
+            )
+        })?;
+        h(std::slice::from_ref(d)).map(|d| d.as_i32() as u32)
+    };
+    let info = RangeInfo {
+        typid: rng,
+        elem: ops.elem,
+        storage: match ops.elem.len {
+            -1 => b'x',
+            _ => b'p',
+        },
+        cmp: &cmp,
+        canonical: match rng {
+            3904 => Canonical::Int4,
+            3926 => Canonical::Int8,
+            3912 => Canonical::Date,
+            _ => Canonical::None,
+        },
+        hash: Some(&hash),
+    };
+    f(&info, multi)
+}
+
+/// The comparison, equality and hash functions of range, multirange and
+/// enum types as plain built-ins, for sort keys, hashing and the like,
+/// which call functions without a catalog. Ranges: the built-in types only.
+/// Enums compare by OID, which is right for labels made by CREATE TYPE and
+/// appended by ALTER TYPE ... ADD VALUE (even OIDs, see pg_enum.c).
+// ponytail: user-defined range types, and enum labels added BEFORE/AFTER
+// (odd OIDs), need a context-carrying function type in the executor.
+pub fn sort_builtin(prosrc: &str) -> Option<crate::Builtin> {
+    use crate::multirange as mr;
+    macro_rules! b {
+        ($($n:literal => $e:expr),* $(,)?) => {
+            match prosrc { $($n => Some($e as crate::Builtin),)* _ => None }
+        };
+    }
+    fn rng(a: &[Datum], f: impl Fn(&RangeInfo, &Range, &Range) -> Result<Datum>) -> Result<Datum> {
+        with_builtin(range_typid(a[0].as_bytes()), |i, _| {
+            f(i, &Range::decode(a[0].as_bytes(), i)?, &Range::decode(a[1].as_bytes(), i)?)
+        })
+    }
+    fn mrg(
+        a: &[Datum],
+        f: impl Fn(&RangeInfo, &[Range], &[Range]) -> Result<Datum>,
+    ) -> Result<Datum> {
+        with_builtin(mr::multirange_typid(a[0].as_bytes()), |i, _| {
+            f(i, &mr::decode(a[0].as_bytes(), i)?, &mr::decode(a[1].as_bytes(), i)?)
+        })
+    }
+    b! {
+        "range_cmp" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_i32(range_cmp(i, x, y)?))),
+        "range_eq" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_eq(i, x, y)?))),
+        "range_ne" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(!range_eq(i, x, y)?))),
+        "range_lt" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_cmp(i, x, y)? < 0))),
+        "range_le" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_cmp(i, x, y)? <= 0))),
+        "range_ge" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_cmp(i, x, y)? >= 0))),
+        "range_gt" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_cmp(i, x, y)? > 0))),
+        "hash_range" => |a: &[Datum]| with_builtin(range_typid(a[0].as_bytes()), |i, _| {
+            Ok(Datum::from_i32(hash_range(i, &Range::decode(a[0].as_bytes(), i)?)? as i32))
+        }),
+        "multirange_cmp" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_i32(mr::multirange_cmp(i, x, y)?))),
+        "multirange_eq" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(mr::multirange_eq(i, x, y)?))),
+        "multirange_ne" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(!mr::multirange_eq(i, x, y)?))),
+        "multirange_lt" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(mr::multirange_cmp(i, x, y)? < 0))),
+        "multirange_le" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(mr::multirange_cmp(i, x, y)? <= 0))),
+        "multirange_ge" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(mr::multirange_cmp(i, x, y)? >= 0))),
+        "multirange_gt" => |a: &[Datum]| mrg(a, |i, x, y| Ok(Datum::from_bool(mr::multirange_cmp(i, x, y)? > 0))),
+        "hash_multirange" => |a: &[Datum]| with_builtin(mr::multirange_typid(a[0].as_bytes()), |i, _| {
+            Ok(Datum::from_i32(mr::hash_multirange(i, &mr::decode(a[0].as_bytes(), i)?)? as i32))
+        }),
+        "enum_eq" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() == a[1].as_oid())),
+        "enum_ne" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() != a[1].as_oid())),
+        "enum_lt" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() < a[1].as_oid())),
+        "enum_le" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() <= a[1].as_oid())),
+        "enum_ge" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() >= a[1].as_oid())),
+        "enum_gt" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() > a[1].as_oid())),
+        "enum_cmp" => |a: &[Datum]| Ok(Datum::from_i32(a[0].as_oid().cmp(&a[1].as_oid()) as i32)),
+        "hashenum" => |a: &[Datum]| {
+            Ok(Datum::from_i32(hashfn::hash_bytes(&a[0].as_oid().to_le_bytes()) as i32))
+        },
+    }
+}

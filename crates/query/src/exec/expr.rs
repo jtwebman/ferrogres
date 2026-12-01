@@ -295,6 +295,10 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
 pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
     match implementation(cat, funcid)? {
         (Impl::Builtin(f), strict) => Ok((f, strict)),
+        // range and enum comparisons: the catalog-free versions
+        (_, strict) if cat.proc(funcid).is_some_and(|p| types::range::sort_builtin(&p.prosrc).is_some()) => {
+            Ok((types::range::sort_builtin(&cat.proc(funcid).unwrap().prosrc).unwrap(), strict))
+        }
         _ => Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "function %s is not implemented yet",
