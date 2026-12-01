@@ -735,6 +735,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Phase 6 — Threads, embedded library, WASM
 ## Phase 7 — Rust client, psql, pg_dump
 
+- P7-x Branding: list every user-visible "PostgreSQL" string (messages, `version()`, banners); change only what clients don't parse (keep `server_version`/ParameterStatus as stock for driver compatibility), each with a `DEVIATIONS.md` entry + `tests/overrides/` file. Do it once the suite mostly passes.
+
 ## Done log
 One line per finished task, newest first.
 
