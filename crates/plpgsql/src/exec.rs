@@ -828,10 +828,17 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.eval_processed = r.processed;
                 Rc_::Ok
             }
-            StmtKind::Call { expr, .. } => {
+            StmtKind::Call { expr, is_call } => {
+                let targets = if *is_call {
+                    let e = &self.func.exprs[*expr];
+                    let (mode, q) = (e.mode, e.query.clone());
+                    self.spi_call(mode, &q, true, |s| s.plan(*expr))?;
+                    self.call_targets(*expr)?
+                } else {
+                    Vec::new()
+                };
                 let (r, _) = self.run_expr(*expr, 0)?;
                 if let Some(row) = r.rows.first() {
-                    let targets = self.call_targets(*expr)?;
                     for (i, &d) in targets.iter().enumerate() {
                         let c = &r.columns[i];
                         self.assign_value(d, row.get(i).cloned().flatten(), c.typ, c.typmod)?;

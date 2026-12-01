@@ -952,10 +952,18 @@ impl Cx<'_> {
         let mut actual = actual;
         if ndargs > 0 {
             let n = fargs.len();
-            let params: Vec<usize> = match &argnumbers {
+            let mut params: Vec<usize> = match &argnumbers {
                 Some(a) => a[n..].to_vec(),
                 None => (n..n + ndargs).collect(),
             };
+            // A CALL numbers OUT parameters too; defaults count inputs.
+            if proc_call
+                && let Some(modes) = self.cat.proc(funcid).and_then(|p| p.proargmodes.as_ref())
+            {
+                for i in &mut params {
+                    *i = modes[..(*i).min(modes.len())].iter().filter(|&&m| m != b'o').count();
+                }
+            }
             let defaults = crate::exec::expr::function_defaults(self.cat, funcid, params)?;
             actual.extend(defaults.iter().map(Expr::typ));
         }

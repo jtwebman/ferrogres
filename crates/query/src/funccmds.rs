@@ -2174,18 +2174,23 @@ pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Opt
         sql,
         params: None,
     };
-    let (_, p) = analyze_call(&cx, fc)?;
-    Ok(out_columns(ctx.catalog, &p))
+    let (f, p) = analyze_call(&cx, fc)?;
+    out_columns(ctx.catalog, &p, &f)
 }
 
 /// The OUT/INOUT parameters as result columns, if it returns a record.
-pub(crate) fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
+pub(crate) fn out_columns(
+    cat: &CatalogSnapshot,
+    p: &PgProc,
+    f: &FuncExpr,
+) -> Result<Option<Vec<Column>>> {
     if p.prorettype != RECORD {
-        return None;
+        return Ok(None);
     }
     let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
-        return None;
+        return Ok(None);
     };
+    let types = resolve_out_types(cat, modes, types, f)?;
     let mut cols = Vec::new();
     for (i, m) in modes.iter().enumerate() {
         if matches!(m, b'o' | b'b') {
@@ -2207,7 +2212,60 @@ pub(crate) fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Colum
             });
         }
     }
-    Some(cols)
+    Ok(Some(cols))
+}
+
+/// The procedure's argument types with polymorphic ones resolved from
+/// the call's input arguments.
+// matches src/backend/utils/fmgr/funcapi.c resolve_polymorphic_argtypes
+// ponytail: element and array kinds only (no range catalog yet).
+fn resolve_out_types(cat: &CatalogSnapshot, modes: &[u8], types: &[Oid], f: &FuncExpr) -> Result<Vec<Oid>> {
+    // (family, is_array) of a polymorphic type.
+    let kind = |t: Oid| match t {
+        2283 | 2776 | 3500 => Some((0, false)),
+        2277 => Some((0, true)),
+        5077 | 5079 => Some((1, false)),
+        5078 => Some((1, true)),
+        _ => None,
+    };
+    if !types.iter().any(|&t| kind(t).is_some()) {
+        return Ok(types.to_vec());
+    }
+    let inputs: Vec<Oid> = crate::exec::expr::expand_function_arguments(cat, f)?
+        .iter()
+        .map(Expr::typ)
+        .collect();
+    let mut elem = [0 as Oid; 2];
+    let mut arr = [0 as Oid; 2];
+    let mut k = 0;
+    for (m, &t) in modes.iter().zip(types) {
+        if *m == b'o' {
+            continue;
+        }
+        let a = inputs.get(k).copied().unwrap_or(0);
+        k += 1;
+        match kind(t) {
+            Some((fam, false)) if elem[fam] == 0 => elem[fam] = a,
+            Some((fam, true)) if arr[fam] == 0 => arr[fam] = a,
+            _ => {}
+        }
+    }
+    for fam in 0..2 {
+        if elem[fam] == 0 && arr[fam] != 0 {
+            elem[fam] = cat.element_type(cat.base_type(arr[fam]));
+        }
+        if arr[fam] == 0 && elem[fam] != 0 {
+            arr[fam] = cat.typ(elem[fam]).map_or(0, |t| t.typarray);
+        }
+    }
+    Ok(types
+        .iter()
+        .map(|&t| match kind(t) {
+            Some((fam, false)) if elem[fam] != 0 => elem[fam],
+            Some((fam, true)) if arr[fam] != 0 => arr[fam],
+            _ => t,
+        })
+        .collect())
 }
 
 /// `transformCallStmt`: the procedure call with only its input arguments.
@@ -2308,7 +2366,7 @@ fn call(
     let (f, p) = analyze_call(cx, fc)?;
     let r = run_call(ctx, &f, &[])?;
     notices.extend(r.1);
-    let Some(cols) = out_columns(cat, &p) else {
+    let Some(cols) = out_columns(cat, &p, &f)? else {
         return Ok(None);
     };
     let io = crate::exec::typeio::IoCx {

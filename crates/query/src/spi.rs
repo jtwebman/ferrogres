@@ -288,7 +288,7 @@ impl<'a> Spi<'a> {
         };
         if let Stmt::Call(c) = &raw.stmt {
             let (func, p, outargs) = crate::funccmds::analyze_call_out(&cx, &c.funccall)?;
-            let columns = crate::funccmds::out_columns(cat, &p).map(|cols| {
+            let columns = crate::funccmds::out_columns(cat, &p, &func)?.map(|cols| {
                 cols.into_iter()
                     .map(|c| SpiColumn {
                         name: c.name,
