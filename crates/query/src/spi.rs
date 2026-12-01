@@ -43,6 +43,22 @@ pub trait ProcLanguage: std::fmt::Debug {
     -> Result<()>;
     /// DO: run `source`, the code block of statement `sql`.
     fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()>;
+    /// Call trigger function `t.trigger.tgfoid` (`ExecCallTriggerFunc`):
+    /// the row it returned (in `t.cols` order), `None` for NULL.
+    fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>>;
+}
+
+/// A trigger call (`TriggerData`). `event` has the `TRIGGER_TYPE_*` bits
+/// of this firing: row or statement, timing, and the one event. The rows
+/// hold the table's non-dropped columns, `cols`.
+pub struct TriggerCall<'a> {
+    pub trigger: &'a catalog::PgTrigger,
+    pub args: &'a [String],
+    pub event: i16,
+    pub rel: &'a catalog::PgClass,
+    pub cols: &'a [SpiColumn],
+    pub old: Option<Row>,
+    pub new: Option<Row>,
 }
 
 /// The call being made (`FmgrInfo` + `fcinfo` basics).

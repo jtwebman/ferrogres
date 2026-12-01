@@ -99,6 +99,7 @@ mod schemacmds;
 mod seqcmds;
 pub mod spi;
 mod tablecmds;
+pub(crate) mod trigger;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
@@ -172,6 +173,8 @@ pub struct Session {
     pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
+    /// How many trigger functions are running (`pg_trigger_depth()`).
+    pub(crate) trigger_depth: Cell<u32>,
     /// A stack address of the outermost function call (`stack_base_ptr`).
     pub(crate) stack_base: Cell<usize>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.

@@ -296,7 +296,7 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
 /// `format_type_with_typemod`: the type with its modifier, e.g.
 /// `character varying(3)`.
 // ponytail: only the char/varchar and numeric modifiers are spelled out.
-pub(crate) fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
+pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
     match (t, typmod) {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
         (_, m) if m < 0 => cx.format_type(t),
@@ -364,6 +364,7 @@ pub(crate) enum ExprKind {
     IndexExpression,
     IndexPredicate,
     CheckConstraint,
+    TriggerWhen,
 }
 
 impl ExprKind {
@@ -391,6 +392,7 @@ impl ExprKind {
             ExprKind::IndexExpression => "index expression",
             ExprKind::IndexPredicate => "index predicate",
             ExprKind::CheckConstraint => "CHECK",
+            ExprKind::TriggerWhen => "WHEN",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -494,6 +496,10 @@ impl ParseState<'_> {
             ExprKind::CheckConstraint => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in check constraints"
+            ),
+            ExprKind::TriggerWhen => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in trigger WHEN conditions"
             ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

@@ -22,7 +22,7 @@ use parser::ast::{self, ColumnField};
 use query::analyze::{Cx, ParamHooks};
 use query::exec::expr::{ExprState, Row};
 use query::nodes as qn;
-use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, SpiResult};
+use query::spi::{Spi, SpiColumn, SpiKind, SpiPlan, SpiResult, TriggerCall};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -90,6 +90,8 @@ struct Estate<'f, 'a> {
     rettype: Oid,
     /// RETURN of a row (composite results).
     rettuple: Option<Row>,
+    /// Its columns (checked against a trigger's table).
+    rettuple_cols: Option<Vec<SpiColumn>>,
     tuple_rows: Vec<Row>,
     /// The result row type of a set or composite result.
     result_cols: Option<Vec<(Oid, i32)>>,
@@ -111,34 +113,49 @@ struct Estate<'f, 'a> {
     dyn_params: Vec<(Option<Datum>, Oid)>,
 }
 
+impl<'f, 'a> Estate<'f, 'a> {
+    fn new(func: &'f Function, spi: Spi<'a>) -> Result<Self> {
+        let cat = spi.catalog()?;
+        let opts = crate::comp::Options::from_guc(spi.env.guc);
+        Ok(Estate {
+            func,
+            spi,
+            cat,
+            vals: Vec::new(),
+            retval: None,
+            rettype: 0,
+            rettuple: None,
+            rettuple_cols: None,
+            tuple_rows: Vec::new(),
+            result_cols: None,
+            err_stmt: None,
+            err_text: None,
+            err_var_lineno: None,
+            cur_error: None,
+            eval_processed: 0,
+            exitlabel: None,
+            annotated: false,
+            casts: HashMap::new(),
+            unnamed_bound: Vec::new(),
+            opts,
+            dyn_params: Vec::new(),
+        })
+    }
+}
+
 /// `plpgsql_exec_function` (and the inline handler's run): the result
 /// rows and whether they are whole rows.
 pub fn exec_function(func: &Function, spi: Spi, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
-    let cat = spi.catalog()?;
-    let opts = crate::comp::Options::from_guc(spi.env.guc);
-    let mut es = Estate {
-        func,
-        spi,
-        cat,
-        vals: Vec::new(),
-        retval: None,
-        rettype: 0,
-        rettuple: None,
-        tuple_rows: Vec::new(),
-        result_cols: None,
-        err_stmt: None,
-        err_text: None,
-        err_var_lineno: None,
-        cur_error: None,
-        eval_processed: 0,
-        exitlabel: None,
-        annotated: false,
-        casts: HashMap::new(),
-        unnamed_bound: Vec::new(),
-        opts,
-        dyn_params: Vec::new(),
-    };
+    let mut es = Estate::new(func, spi)?;
     let r = es.run(args, set);
+    r.map_err(|e| es.annotate(e))
+}
+
+/// `plpgsql_exec_trigger`: the row to use instead of the one the
+/// trigger fired for (`None`: NULL, skip it).
+pub fn exec_trigger(func: &Function, spi: Spi, t: &TriggerCall) -> Result<Option<Row>> {
+    let mut es = Estate::new(func, spi)?;
+    let r = es.run_trigger(t);
     r.map_err(|e| es.annotate(e))
 }
 
@@ -334,9 +351,9 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     // ---- setup ----
 
-    fn run(&mut self, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
+    /// `copy_plpgsql_datums`.
+    fn init_datums(&mut self) {
         let func = self.func;
-        self.err_text = Some("during initialization of execution state");
         let cat = self.cat.clone();
         for d in &func.datums {
             let v = match d {
@@ -351,7 +368,13 @@ impl<'f, 'a> Estate<'f, 'a> {
             };
             self.vals.push(v);
         }
-        self.result_cols = result_columns(&cat, func);
+    }
+
+    fn run(&mut self, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
+        let func = self.func;
+        self.err_text = Some("during initialization of execution state");
+        self.init_datums();
+        self.result_cols = result_columns(&self.cat.clone(), func);
         self.err_text = Some("while storing call arguments into local variables");
         for (i, &dno) in func.fn_argvarnos.iter().enumerate() {
             let v = args.get(i).cloned().flatten();
@@ -400,6 +423,114 @@ impl<'f, 'a> Estate<'f, 'a> {
         };
         self.err_text = Some("during function exit");
         Ok((vec![vec![v]], false))
+    }
+
+    fn run_trigger(&mut self, t: &TriggerCall) -> Result<Option<Row>> {
+        const ROW: i16 = 1;
+        let func = self.func;
+        self.err_text = Some("during initialization of execution state");
+        self.init_datums();
+        let ev = t.event;
+        let row_level = ev & ROW != 0;
+        let cols = Rc::new(t.cols.to_vec());
+        let rec = |values: Option<Row>| {
+            Val::Rec(Some(RecVal {
+                typid: t.rel.reltype,
+                cols: cols.clone(),
+                values: values.filter(|_| row_level),
+            }))
+        };
+        let v = &func.trig_varnos;
+        self.vals[v[0]] = rec(t.new.clone());
+        self.vals[v[1]] = rec(t.old.clone());
+        let name = |s: &str| Some(Datum::from_bytes(types::namein(s)));
+        let txt = |s: &str| Some(text_datum(s));
+        let nsp = (self.cat.namespace(t.rel.relnamespace))
+            .map_or("", |n| n.nspname.as_str())
+            .to_string();
+        let argv = (!t.args.is_empty()).then(|| {
+            let elems: Vec<Datum> = t.args.iter().map(|a| text_datum(a)).collect();
+            catalog::make_array(TEXT, 0, &elems, -1, b'i')
+        });
+        let values = [
+            name(&t.trigger.tgname),
+            txt(match ev & (2 | 64) {
+                2 => "BEFORE",
+                64 => "INSTEAD OF",
+                _ => "AFTER",
+            }),
+            txt(if row_level { "ROW" } else { "STATEMENT" }),
+            txt(match ev & (4 | 8 | 16 | 32) {
+                4 => "INSERT",
+                8 => "DELETE",
+                16 => "UPDATE",
+                _ => "TRUNCATE",
+            }),
+            Some(Datum::from_oid(t.rel.oid)),
+            name(&t.rel.relname),
+            name(&t.rel.relname),
+            name(&nsp),
+            Some(Datum::from_i32(t.args.len() as i32)),
+            argv,
+        ];
+        for (&dno, val) in v[2..].iter().zip(values) {
+            if let Val::Scalar { value, .. } = &mut self.vals[dno] {
+                *value = val;
+            }
+        }
+        self.err_text = Some("during function entry");
+        self.set_found(false);
+        self.err_text = None;
+        let rc = self.exec_toplevel_block()?;
+        if rc != Rc_::Return {
+            self.err_text = None;
+            self.err_stmt = None;
+            return Err(error!(
+                sqlstate::S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
+                "control reached end of trigger procedure without RETURN"
+            ));
+        }
+        self.err_text = Some("during function exit");
+        if func.fn_retset {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "trigger procedure cannot return a set"
+            ));
+        }
+        let (Some(row), true) = (self.rettuple.take(), row_level) else {
+            return Ok(None);
+        };
+        // convert_tuples_by_position
+        let got = self.rettuple_cols.take().unwrap_or_default();
+        let msg = "returned row structure does not match the structure of the triggering table";
+        for (i, want) in t.cols.iter().enumerate() {
+            let Some(g) = got.get(i) else { break };
+            if g.typ != want.typ || (g.typmod != want.typmod && want.typmod >= 0) {
+                let cx = Cx {
+                    cat: &self.cat,
+                    sp: self.spi.sp,
+                    dt: self.spi.dt,
+                    sql: "",
+                    params: None,
+                };
+                return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
+                    "Returned type %s does not match expected type %s in column \"%s\" (position %d).",
+                    args![
+                        query::analyze::format_type_with_typemod(&cx, g.typ, g.typmod),
+                        query::analyze::format_type_with_typemod(&cx, want.typ, want.typmod),
+                        want.name.as_str(),
+                        i as i32 + 1
+                    ],
+                ));
+            }
+        }
+        if got.len() != t.cols.len() {
+            return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
+                "Number of returned columns (%d) does not match expected column count (%d).",
+                args![got.len() as i32, t.cols.len() as i32],
+            ));
+        }
+        Ok(Some(row))
     }
 
     /// A record of type `typid`: NULL with that row type, or unassigned
@@ -536,8 +667,34 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             (_, Val::Rec(None)) => Ok(None),
             (_, Val::Rec(Some(r))) if r.values.is_none() => Ok(None),
+            (_, Val::Rec(Some(r))) => self.form_record(r),
             _ => Err(composite_not_supported()),
         }
+    }
+
+    /// A record's value as a composite datum (`expanded_record_get_tuple`).
+    fn form_record(&self, r: &RecVal) -> Result<Option<Datum>> {
+        use query::exec::record;
+        let cat = &self.cat;
+        let values = r.values.as_deref().unwrap_or_default();
+        if r.typid != RECORD && cat.typ(r.typid).is_some_and(|t| t.typrelid != 0) {
+            let desc = record::named_desc(cat, r.typid)?;
+            let mut it = values.iter();
+            let vals: Row = (desc.iter())
+                .map(|a| {
+                    if a.typid == 0 {
+                        None
+                    } else {
+                        it.next().cloned().flatten()
+                    }
+                })
+                .collect();
+            return record::form(r.typid, &desc, &record::trailer(cat, &desc), &vals).map(Some);
+        }
+        let desc: Vec<storage::Attr> = (r.cols.iter())
+            .map(|c| record::attr_of_type(cat, c.typ))
+            .collect();
+        record::form(RECORD, &desc, &record::trailer(cat, &desc), values).map(Some)
     }
 
     /// `exec_assign_value`: store `v` (of type `typ`) into `target`.
@@ -1525,6 +1682,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                         Some(v) => Some(self.coerce_row(&cols, v)?),
                         None => None,
                     };
+                    self.rettuple_cols = Some(cols);
                 }
             }
             return Ok(Rc_::Return);

@@ -1345,10 +1345,11 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
     }
 }
 
-fn relation_check_from(rel: &PgClass) -> Result<()> {
+fn relation_check_from(rel: &PgClass, instead: bool) -> Result<()> {
     let name = &rel.relname;
     match rel.relkind {
         b'r' | b'p' => Ok(()),
+        b'v' if instead => Ok(()),
         b'v' => Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
             "cannot copy to view \"%s\"", name
@@ -1395,9 +1396,15 @@ fn copy_from(
         unreachable!()
     };
     let rel = cat.rel(relid).unwrap();
-    relation_check_from(rel)?;
-    modify::check_writable(rel)?;
-    if rel.relkind != b'r' {
+    use crate::trigger::{BEFORE, INSERT, INSTEAD, ROW};
+    let ins = ROW | INSTEAD | INSERT;
+    let view = rel.relkind == b'v';
+    let instead = (cat.triggers(relid).iter()).any(|t| t.tgtype & ins == ins);
+    relation_check_from(rel, instead)?;
+    if !view {
+        modify::check_writable(rel)?;
+    }
+    if rel.relkind != b'r' && !view {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot write to table \"%s\": %s are not supported yet",
@@ -1503,8 +1510,15 @@ fn copy_from(
     let ecx = bare_cx(ctx);
     let checks = modify_checks(&ecx, rel, attrs)?;
     let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
-    let loc = cat.locator(ctx.xact.cluster(), relid)?;
-    let indexes = crate::indexcmds::open_indexes(cat, ctx.xact.cluster(), relid)?;
+    let (loc, indexes) = match view {
+        true => (None, Vec::new()),
+        false => (
+            Some(cat.locator(ctx.xact.cluster(), relid)?),
+            crate::indexcmds::open_indexes(cat, ctx.xact.cluster(), relid)?,
+        ),
+    };
+    let trigs = crate::trigger::RelTriggers::load(&ecx, relid)?;
+    let mut after = crate::trigger::AfterQueue::default();
 
     if stmt.filename.is_none() {
         fe.copy_in_start(false, attnums.len())?;
@@ -1527,6 +1541,9 @@ fn copy_from(
     };
     let mut processed = 0u64;
     let mut num_errors = 0u64;
+    if let Some(rt) = &trigs {
+        rt.before_statement(&ecx, INSERT, None)?;
+    }
     let result = (|| -> Result<()> {
         loop {
             cancel_check(ctx)?;
@@ -1713,6 +1730,17 @@ fn copy_from(
                     ));
                 }
             }
+            if let Some(rt) = &trigs {
+                if !rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut row), None)? {
+                    continue;
+                }
+                if view {
+                    rt.before_row(&ecx, INSTEAD, INSERT, None, Some(&mut row), None)?;
+                    processed += 1;
+                    continue;
+                }
+            }
+            let loc = loc.unwrap();
             modify::check_not_null(&ecx, rel, attrs, &row)?;
             modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
             let tid = heapam::insert(ctx.xact, loc, &desc, &row)?;
@@ -1721,6 +1749,9 @@ fn copy_from(
                 // buffer, where the line is no longer at hand.
                 wh.line = None;
                 crate::indexcmds::insert_entries(&ecx, loc, &indexes, &row, tid)?;
+            }
+            if let Some(rt) = &trigs {
+                after.add(&ecx, rt, ROW, INSERT, None, Some(&row), None)?;
             }
             processed += 1;
         }
@@ -1742,6 +1773,10 @@ fn copy_from(
     if let Some(st) = wait {
         return Err(program_failed(stmt.filename.as_deref().unwrap_or(""), st));
     }
+    if let Some(rt) = &trigs {
+        after.add(&ecx, rt, 0, INSERT, None, None, None)?;
+    }
+    after.fire(&ecx)?;
     if num_errors > 0 && o.log_verbosity >= 1 {
         notices.push(match (o.on_error, num_errors) {
             (OnError::Ignore, 1) => report!(

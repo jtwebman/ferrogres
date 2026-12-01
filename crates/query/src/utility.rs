@@ -56,6 +56,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::schemacmds::handles(stmt)
         || crate::comment::handles(stmt)
         || crate::seqcmds::handles(stmt)
+        || crate::trigger::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -167,6 +168,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::seqcmds::handles(stmt) {
         return crate::seqcmds::run(sql, stmt, ctx);
+    }
+    if crate::trigger::handles(stmt) {
+        return crate::trigger::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {

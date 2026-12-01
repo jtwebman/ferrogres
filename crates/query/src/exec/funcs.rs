@@ -203,6 +203,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_backend_pid" => {
             Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid))))
         }
+        "pg_trigger_depth" => Scalar(|cx, _| {
+            Ok(Some(Datum::from_i32(
+                cx.env()?.session.trigger_depth.get() as i32
+            )))
+        }),
         // namespace.c (the session checked the temp namespace at statement start)
         // misc.c
         "pg_relation_is_updatable" => Scalar(|cx, a| {

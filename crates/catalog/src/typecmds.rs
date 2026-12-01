@@ -1060,6 +1060,18 @@ impl CatalogSnapshot {
                 .map(|p| p.0.1)
                 .collect()
         };
+        // triggers (and constraint triggers' constraints) before their
+        // tables, columns and functions
+        let trigs: Vec<Oid> = ids(crate::PG_TRIGGER)
+            .into_iter()
+            .filter(|t| snap.trigger(*t).is_some())
+            .collect();
+        if !trigs.is_empty() {
+            let mut rows = snap.rows.clone();
+            snap.delete_triggers(x, &mut rows, &trigs, &ids(PG_CONSTRAINT))?;
+            snap = CatalogSnapshot::new(snap.db, rows);
+            x.command_counter_increment()?;
+        }
         // columns first (dependents go before what they depend on)
         for p in plan
             .objects
@@ -1087,6 +1099,7 @@ impl CatalogSnapshot {
                     | crate::PG_AMOP
                     | crate::PG_AMPROC
                     | 2618 // pg_rewrite
+                    | crate::PG_TRIGGER
                     | 2615 // pg_namespace
             ) {
                 return Err(error!(

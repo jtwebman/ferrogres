@@ -4,7 +4,7 @@
 //!
 //! Not here: comments on collations, conversions, operator classes and
 //! families, text search objects, extensions, foreign-data objects,
-//! publications, large objects, triggers, rules and policies (the catalogs
+//! publications, large objects, rules and policies (the catalogs
 //! or the DDL for them don't exist yet).
 
 use crate::QueryCtx;
@@ -404,6 +404,24 @@ fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
                 })?;
             not_owner(ctx, r.relowner, O::Tabconstraint, &r.relname)?;
             Ok((PG_CONSTRAINT, k.oid, 0))
+        }
+        O::Trigger => {
+            let mut ns = names(&c.object);
+            let name = ns.pop().unwrap_or("");
+            let relid = relation(cx, &ns)?;
+            let r = cat.rel(relid).unwrap();
+            let t = (cat.triggers(relid).into_iter())
+                .find(|t| t.tgname == name)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "trigger \"%s\" for table \"%s\" does not exist",
+                        name,
+                        r.relname.as_str()
+                    )
+                })?;
+            not_owner(ctx, r.relowner, O::Trigger, &r.relname)?;
+            Ok((catalog::PG_TRIGGER, t.oid, 0))
         }
         O::Domconstraint => {
             let Node::List(l) = &c.object else {

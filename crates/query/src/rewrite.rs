@@ -4,8 +4,11 @@
 //! `ApplyRetrieveRule`), then simple SQL functions are inlined
 //! ([`crate::inline`]; upstream does that in the planner).
 //!
-//! Not here yet: rules other than a view's `_RETURN` (`CREATE RULE`), and
-//! INSERT/UPDATE/DELETE on a view (`rewriteTargetView`).
+//! INSERT/UPDATE/DELETE on a view go to its base table
+//! (`rewriteTargetView`), or stay on the view when it has an INSTEAD OF
+//! trigger for the command (the old rows then come from the view's query).
+//!
+//! Not here yet: rules other than a view's `_RETURN` (`CREATE RULE`).
 
 use crate::analyze::Cx;
 use crate::nodes::*;
@@ -33,13 +36,26 @@ fn fire_rir_rules(
     active: &mut Vec<Oid>,
 ) -> Result<()> {
     // RewriteQuery's view targets, base views first.
+    let mut instead = false;
     while q.result_relation > 0
-        && let RteKind::Relation { relkind: b'v', .. } = q.rtable[q.result_relation - 1].kind
+        && let RteKind::Relation {
+            relkind: b'v',
+            relid,
+            ..
+        } = q.rtable[q.result_relation - 1].kind
     {
+        if view_has_instead_trigger(cat, relid, q.command_type) {
+            instead_target(cat, q);
+            instead = true;
+            break;
+        }
         let r = q.result_relation;
         rewrite_target_view(cat, sp, q, r)?;
     }
     for i in 0..q.rtable.len() {
+        if instead && i + 1 == q.result_relation {
+            continue;
+        }
         match &mut q.rtable[i].kind {
             RteKind::Subquery(sq) => fire_rir_rules(cat, sp, sq, active)?,
             RteKind::Relation {
@@ -213,6 +229,70 @@ fn setop_tlists(cx: &Cx, rtable: &[RangeTblEntry], op: &mut SetOperationStmt) ->
         }
     }
     Ok(())
+}
+
+/// `view_has_instead_trigger`.
+fn view_has_instead_trigger(cat: &CatalogSnapshot, view: Oid, cmd: CmdType) -> bool {
+    use parser::ast::{TRIGGER_TYPE_INSTEAD as I, TRIGGER_TYPE_ROW as R};
+    let ev = crate::trigger::event_of(cmd);
+    (cat.triggers(view).iter()).any(|t| t.tgtype & (R | I | ev) == R | I | ev)
+}
+
+/// The result relation stays a view with INSTEAD OF triggers
+/// (`ApplyRetrieveRule` for it): UPDATE and DELETE read the view through a
+/// new range table entry, and the old row's columns replace the ctid as
+/// the junk columns at the end of the target list.
+fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
+    use crate::nodes::read::map_query_vars;
+    if q.command_type == CmdType::Insert {
+        return;
+    }
+    let rti = q.result_relation;
+    let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
+        unreachable!()
+    };
+    let mut rte = q.rtable[rti - 1].clone();
+    rte.alias = None;
+    q.rtable.push(rte);
+    let new = q.rtable.len();
+    // RETURNING reads the row the trigger returned, as the view's.
+    let returning = std::mem::take(&mut q.returning_list);
+    map_query_vars(q, 0, &mut |v, d| {
+        (v.varno == rti && v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: new,
+                ..v.clone()
+            })
+        })
+    });
+    q.returning_list = returning;
+    fn retarget(n: &mut JoinNode, from: usize, to: usize) {
+        match n {
+            JoinNode::Rel(r) if *r == from => *r = to,
+            JoinNode::Join(j) => {
+                retarget(&mut j.larg, from, to);
+                retarget(&mut j.rarg, from, to);
+            }
+            _ => {}
+        }
+    }
+    for n in &mut q.jointree.fromlist {
+        retarget(n, rti, new);
+    }
+    q.target_list
+        .retain(|t| !(t.resjunk && t.resname.as_deref() == Some("ctid")));
+    for a in cat.columns(view) {
+        let resno = q.target_list.len() as i16 + 1;
+        q.target_list.push(TargetEntry {
+            expr: crate::analyze::var(new, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+            resno,
+            resname: Some("wholerow".into()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
+    }
 }
 
 /// `error_view_not_updatable`.

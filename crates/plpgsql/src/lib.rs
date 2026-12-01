@@ -7,9 +7,10 @@
 //! functions are cached per session (keyed by the call's types and
 //! checked against the current pg_proc row), and so are their plans.
 //!
-//! Not here yet: triggers (CREATE TRIGGER; the entry point would compile
-//! with NEW/OLD and the TG_ variables like `comp::compile` for a trigger
-//! function and run [`exec::exec_function`] with them set), COMMIT and
+//! Trigger functions run through [`ProcLanguage::call_trigger`]
+//! ([`exec::exec_trigger`]), compiled once per function and table.
+//!
+//! Not here yet: transition tables (REFERENCING), event triggers, COMMIT and
 //! ROLLBACK in procedures, composite values crossing into SQL (whole-row
 //! variables as query parameters, `RETURN` of a row expression), and
 //! exception blocks that need a subtransaction to undo writes (P2-7:
@@ -26,7 +27,7 @@ use errors::{Arg, Msg, PgError, Result, error, sqlstate};
 use query::QueryCtx;
 use query::exec::ExecCx;
 use query::exec::expr::Row;
-use query::spi::{FnCall, ProcLanguage, Spi};
+use query::spi::{FnCall, ProcLanguage, Spi, TriggerCall};
 use std::collections::HashMap;
 use std::rc::Rc;
 use storage::Oid;
@@ -102,7 +103,7 @@ impl ProcLanguage for Plpgsql {
                 "PL/pgSQL functions need a session"
             ));
         };
-        let func = compiled(&spi, cat, p, f)?;
+        let func = compiled(&spi, cat, p, f, false)?;
         exec::exec_function(&func, spi, args, set)
     }
 
@@ -138,6 +139,32 @@ impl ProcLanguage for Plpgsql {
         exec::exec_function(&func, spi, Vec::new(), false)?;
         Ok(())
     }
+
+    fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>> {
+        let cat = cx.io.cat;
+        let funcid = t.trigger.tgfoid;
+        let p = cat.proc(funcid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for function %u", funcid
+            )
+        })?;
+        let Some(spi) = Spi::from_exec(cx, p.provolatile != b'v') else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "PL/pgSQL functions need a session"
+            ));
+        };
+        // Stock keys trigger functions by table too (NEW/OLD's row type).
+        let call = FnCall {
+            funcid,
+            rettype: comp::TRIGGER,
+            inputcollid: 0,
+            argtypes: &[t.rel.oid],
+        };
+        let func = compiled(&spi, cat, p, &call, true)?;
+        exec::exec_trigger(&func, spi, t)
+    }
 }
 
 /// The compiled function for this call (`plpgsql_compile`), from the
@@ -147,6 +174,7 @@ fn compiled(
     cat: &CatalogSnapshot,
     p: &catalog::PgProc,
     f: &FnCall,
+    trigger: bool,
 ) -> Result<Rc<nodes::Function>> {
     let key = (f.funcid, f.argtypes.to_vec(), f.rettype, f.inputcollid);
     let hit = with_state(spi.session(), |st| {
@@ -163,7 +191,7 @@ fn compiled(
         cat,
         spi.sp,
         p,
-        Some(f),
+        (!trigger).then_some(f),
         None,
         &opts,
         spi.session(),

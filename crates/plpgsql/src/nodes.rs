@@ -484,6 +484,9 @@ pub struct Function {
     pub fn_argvarnos: Vec<Dno>,
     pub out_param_varno: Option<Dno>,
     pub found_varno: Dno,
+    /// A trigger function's NEW, OLD and TG_ variables, in that order
+    /// (`new_varno`, `old_varno`, then TG_NAME ... TG_ARGV).
+    pub trig_varnos: Vec<Dno>,
     pub resolve_option: Resolve,
     pub print_strict_params: bool,
     pub datums: Vec<Datum>,

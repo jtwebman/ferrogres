@@ -59,6 +59,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == ExprKind::TriggerWhen {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in trigger WHEN condition"
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::CopyWhere {
             return Err(self.pos(
                 error!(

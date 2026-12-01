@@ -1222,6 +1222,15 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
             reply(query::get_viewdef(cx.io, id, p, 0))
         }),
+        "pg_get_triggerdef" => Scalar(|cx, a| {
+            let Some(t) = &a[0] else { return Ok(None) };
+            reply(query::get_triggerdef(cx.io, t.as_oid(), false))
+        }),
+        "pg_get_triggerdef_ext" => Scalar(|cx, a| {
+            let Some(t) = &a[0] else { return Ok(None) };
+            let p = a[1].as_ref().is_some_and(|d| d.as_bool());
+            reply(query::get_triggerdef(cx.io, t.as_oid(), p))
+        }),
         "pg_get_ruledef" => Scalar(|cx, a| {
             let Some(r) = &a[0] else { return Ok(None) };
             reply(query::get_ruledef(cx.io, r.as_oid(), Pretty::flags(false)))

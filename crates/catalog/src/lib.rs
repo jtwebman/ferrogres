@@ -43,6 +43,7 @@ mod schema;
 mod sequence;
 mod tablecmds;
 mod tablespace;
+mod trigger;
 mod tsearch;
 mod typecmds;
 mod view;
@@ -63,6 +64,7 @@ pub use rows::*;
 pub use schema::object_is_pinned;
 pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
 pub use tablecmds::{ColumnType, NewStorage};
+pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
@@ -111,6 +113,7 @@ pub struct Rows {
     pub ts_config: Vec<PgTsConfig>,
     pub ts_config_map: Vec<PgTsConfigMap>,
     pub rewrite: Vec<PgRewrite>,
+    pub trigger: Vec<PgTrigger>,
     pub index: Vec<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
@@ -162,6 +165,8 @@ pub struct CatalogSnapshot {
     /// `enumtypid` → pg_enum positions in `enumsortorder` order.
     enum_type: Multi<Oid>,
     rule_rel: Multi<Oid>,
+    trig_oid: Ix<Oid>,
+    trig_rel: Multi<Oid>,
     ind_oid: Ix<Oid>,
     /// `indrelid` → the table's indexes, by OID (`RelationGetIndexList`).
     ind_rel: Multi<Oid>,
@@ -318,6 +323,7 @@ impl CatalogSnapshot {
         rows.ts_config = get(c, &s)?;
         rows.ts_config_map = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
+        rows.trigger = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
@@ -413,6 +419,8 @@ impl CatalogSnapshot {
                 m
             },
             rule_rel: multi(&r.rewrite, |w| w.ev_class),
+            trig_oid: ix(&r.trigger, |t| t.oid),
+            trig_rel: multi(&r.trigger, |t| t.tgrelid),
             ind_oid: ix(&r.index, |i| i.indexrelid),
             ind_rel: multi(&r.index, |i| i.indrelid),
             coll_oid: ix(&r.collation, |c| c.oid),
@@ -642,6 +650,16 @@ impl CatalogSnapshot {
         let mut v: Vec<&PgRewrite> = list(&self.rows.rewrite, &self.rule_rel, &relid).collect();
         v.sort_by(|a, b| a.rulename.cmp(&b.rulename));
         v
+    }
+    /// The triggers of relation `relid` (`RelationBuildTriggers`), by name
+    /// (the order they fire in).
+    pub fn triggers(&self, relid: Oid) -> Vec<&PgTrigger> {
+        let mut v: Vec<&PgTrigger> = list(&self.rows.trigger, &self.trig_rel, &relid).collect();
+        v.sort_by(|a, b| a.tgname.as_bytes().cmp(b.tgname.as_bytes()));
+        v
+    }
+    pub fn trigger(&self, oid: Oid) -> Option<&PgTrigger> {
+        get(&self.rows.trigger, &self.trig_oid, &oid)
     }
     /// The direct parents of `child`, by `inhseqno`.
     pub fn inheritance_parents(&self, child: Oid) -> Vec<Oid> {
