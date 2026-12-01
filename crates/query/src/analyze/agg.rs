@@ -244,6 +244,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in check constraints"
             ),
+            ExprKind::TriggerWhen => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in trigger WHEN conditions"
+            ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in transform expressions"
@@ -302,6 +306,9 @@ impl ParseState<'_> {
             }
             ExprKind::CheckConstraint => {
                 Some("window functions are not allowed in check constraints")
+            }
+            ExprKind::TriggerWhen => {
+                Some("window functions are not allowed in trigger WHEN conditions")
             }
             ExprKind::AlterColTransform => {
                 Some("window functions are not allowed in transform expressions")

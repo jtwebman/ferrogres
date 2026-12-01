@@ -1,0 +1,959 @@
+//! Triggers (src/backend/commands/trigger.c): CREATE [CONSTRAINT]
+//! TRIGGER (`CreateTriggerFiringOn`), DROP TRIGGER, ALTER TRIGGER ...
+//! RENAME (`renametrig`), ALTER TABLE ENABLE/DISABLE TRIGGER
+//! (`EnableDisableTrigger`), and firing them: [`RelTriggers`] is a
+//! table's `TriggerDesc`, [`AfterQueue`] the after-trigger event queue of
+//! one statement (`AfterTriggerSaveEvent` .. `AfterTriggerEndQuery`).
+//!
+//! Not here yet: transition tables (REFERENCING: the catalog rows are
+//! made, firing such a trigger is an error), deferred constraint triggers
+//! (an INITIALLY DEFERRED event is an error; SET CONSTRAINTS), row
+//! triggers on partitioned tables, FK (RI) triggers, event triggers.
+
+use crate::QueryCtx;
+use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
+use crate::exec::ExecCx;
+use crate::exec::expr::{ExprState, Layout, Row, compile};
+use crate::spi::{SpiColumn, TriggerCall};
+use crate::utility::UtilityResult;
+use catalog::{CatalogSnapshot, FuncOpts, NewTrigger, PG_TRIGGER, PgClass, PgTrigger};
+use errors::{PgError, Result, error, sqlstate};
+use parser::ast::{self, DropBehavior, Node, ObjectType, Stmt};
+use std::rc::Rc;
+use storage::Oid;
+
+pub(crate) const ROW: i16 = ast::TRIGGER_TYPE_ROW;
+pub(crate) const BEFORE: i16 = ast::TRIGGER_TYPE_BEFORE;
+pub(crate) const AFTER: i16 = ast::TRIGGER_TYPE_AFTER;
+pub(crate) const INSTEAD: i16 = ast::TRIGGER_TYPE_INSTEAD;
+pub(crate) const INSERT: i16 = ast::TRIGGER_TYPE_INSERT;
+pub(crate) const DELETE: i16 = ast::TRIGGER_TYPE_DELETE;
+pub(crate) const UPDATE: i16 = ast::TRIGGER_TYPE_UPDATE;
+pub(crate) const TRUNCATE: i16 = ast::TRIGGER_TYPE_TRUNCATE;
+const TRIGGER_TYPE: Oid = 2279;
+const PG_CLASS: Oid = 1259;
+
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::CreateTrig(_) => true,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Trigger,
+        Stmt::Rename(r) => r.rename_type == ObjectType::Trigger,
+        _ => false,
+    }
+}
+
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let tag = match stmt {
+        Stmt::CreateTrig(_) => "CREATE TRIGGER",
+        Stmt::Drop(_) => "DROP TRIGGER",
+        _ => "ALTER TRIGGER",
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag
+        ));
+    }
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+    };
+    let mut notices = Vec::new();
+    let catalog = match stmt {
+        Stmt::CreateTrig(s) => Some(create_trigger(&cx, ctx, s)?),
+        Stmt::Drop(d) => drop_triggers(&cx, ctx, d, &mut notices)?,
+        Stmt::Rename(r) => Some(rename_trigger(&cx, ctx, r)?),
+        _ => unreachable!(),
+    };
+    ctx.xact.command_counter_increment()?;
+    Ok(UtilityResult {
+        tag: tag.into(),
+        catalog,
+        notices,
+        rows: None,
+    })
+}
+
+fn relid_of(cx: &Cx, rv: &ast::RangeVar, missing_ok: bool) -> Result<Option<Oid>> {
+    cx.cat.range_var_get_relid(
+        cx.sp,
+        rv.catalogname.as_deref(),
+        rv.schemaname.as_deref(),
+        &rv.relname,
+        missing_ok,
+    )
+}
+
+/// An error whose msgid is picked at run time.
+fn err(code: errors::SqlState, id: &'static str, args: Vec<errors::Arg>) -> PgError {
+    PgError::new(errors::Severity::Error, code, id, args)
+}
+
+fn wrong_type(what: &'static str, name: &str, detail: &'static str) -> PgError {
+    err(sqlstate::WRONG_OBJECT_TYPE, what, errors::args![name]).detail(detail, vec![])
+}
+
+/// `CreateTriggerFiringOn` for a user's CREATE TRIGGER.
+fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let relid = relid_of(cx, &s.relation, false)?.unwrap();
+    let rel = cat.rel(relid).unwrap();
+    let rname = rel.relname.as_str();
+    let not_before_after = s.timing != BEFORE && s.timing != AFTER;
+    match rel.relkind {
+        b'r' | b'p' => {
+            if not_before_after {
+                return Err(wrong_type(
+                    "\"%s\" is a table",
+                    rname,
+                    "Tables cannot have INSTEAD OF triggers.",
+                ));
+            }
+            if rel.relkind == b'p' && s.row && !s.transition_rels.is_empty() {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "\"%s\" is a partitioned table", rname
+                )
+                .detail(
+                    "ROW triggers with transition tables are not supported on partitioned tables.",
+                    vec![],
+                ));
+            }
+        }
+        b'v' => {
+            if s.timing != INSTEAD && s.row {
+                return Err(wrong_type(
+                    "\"%s\" is a view",
+                    rname,
+                    "Views cannot have row-level BEFORE or AFTER triggers.",
+                ));
+            }
+            if s.events & TRUNCATE != 0 {
+                return Err(wrong_type(
+                    "\"%s\" is a view",
+                    rname,
+                    "Views cannot have TRUNCATE triggers.",
+                ));
+            }
+        }
+        b'f' => {
+            if not_before_after {
+                return Err(wrong_type(
+                    "\"%s\" is a foreign table",
+                    rname,
+                    "Foreign tables cannot have INSTEAD OF triggers.",
+                ));
+            }
+            if s.isconstraint {
+                return Err(wrong_type(
+                    "\"%s\" is a foreign table",
+                    rname,
+                    "Foreign tables cannot have constraint triggers.",
+                ));
+            }
+        }
+        k => {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "relation \"%s\" cannot have triggers", rname
+            )
+            .detail(crate::tablecmds::relkind_detail(k), vec![]));
+        }
+    }
+    if crate::tablecmds::is_system_class(cat, relid) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", rname
+        ));
+    }
+    let constrrelid = match (&s.constrrel, s.isconstraint) {
+        (Some(rv), true) => relid_of(cx, rv, false)?.unwrap(),
+        _ => 0,
+    };
+    crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRIGGER)?;
+    if constrrelid != 0 {
+        crate::aclchk::check_rel(ctx, constrrelid, catalog::ACL_TRIGGER)?;
+    }
+    if s.row && rel.relkind == b'p' {
+        return Err(not_supported("row triggers on partitioned tables"));
+    }
+    let tgtype = if s.row { ROW } else { 0 } | s.timing | s.events;
+    if tgtype & ROW != 0 && tgtype & TRUNCATE != 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "TRUNCATE FOR EACH ROW triggers are not supported"
+        ));
+    }
+    if tgtype & INSTEAD != 0 {
+        let m = if tgtype & ROW == 0 {
+            Some("INSTEAD OF triggers must be FOR EACH ROW")
+        } else if s.when_clause.is_some() {
+            Some("INSTEAD OF triggers cannot have WHEN conditions")
+        } else if !s.columns.is_empty() {
+            Some("INSTEAD OF triggers cannot have column lists")
+        } else {
+            None
+        };
+        if let Some(m) = m {
+            return Err(err(sqlstate::FEATURE_NOT_SUPPORTED, m, vec![]));
+        }
+    }
+    let (oldtable, newtable) = transition_tables(s, rel, tgtype, cat)?;
+    // The WHEN condition, over OLD (varno 1) and NEW (varno 2).
+    let (qual, qual_deps) = match &s.when_clause {
+        Some(raw) => {
+            let e = cook_when(cx, relid, raw, tgtype)?;
+            let deps = crate::indexcmds::deps_of(cat, relid, &e)?
+                .into_iter()
+                .filter(|d| !(d.0 == PG_CLASS && d.1 == relid && d.2 == 0))
+                .collect();
+            (Some(crate::nodes::out::node_to_string(&e)), deps)
+        }
+        None => (None, Vec::new()),
+    };
+    // LookupFuncName(funcname, 0, NULL, false)
+    let names: Vec<&str> = s.funcname.iter().map(String::as_str).collect();
+    let fname = s.funcname.join(".");
+    let (cands, _) = cat.func_candidates(cx.sp, &names, Some(0), FuncOpts::default())?;
+    let Some(funcoid) = cands.iter().find(|c| c.oid != 0).map(|c| c.oid) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "function %s does not exist",
+            format!("{fname}()")
+        ));
+    };
+    if !cat.object_aclcheck(catalog::PG_PROC_RELID, funcoid, ctx.role, catalog::ACL_EXECUTE) {
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Function, &fname));
+    }
+    if cat.proc(funcoid).map_or(0, |p| p.prorettype) != TRIGGER_TYPE {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "function %s must return type %s", fname, "trigger"
+        ));
+    }
+    let mut replace = None;
+    if let Some(old) = cat.triggers(relid).into_iter().find(|t| t.tgname == s.trigname) {
+        let dup = |m: &'static str| {
+            err(
+                sqlstate::DUPLICATE_OBJECT,
+                m,
+                errors::args![s.trigname.as_str(), rname],
+            )
+        };
+        if !s.replace {
+            return Err(dup("trigger \"%s\" for relation \"%s\" already exists"));
+        }
+        if old.tgisinternal || old.tgparentid != 0 {
+            return Err(dup("trigger \"%s\" for relation \"%s\" is an internal or a child trigger"));
+        }
+        if old.tgconstraint != 0 {
+            return Err(dup("trigger \"%s\" for relation \"%s\" is a constraint trigger"));
+        }
+        replace = Some(old.oid);
+    }
+    let mut attrs: Vec<i16> = Vec::new();
+    for c in &s.columns {
+        let a = cat
+            .columns(relid)
+            .iter()
+            .find(|a| !a.attisdropped && a.attname == *c)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_COLUMN,
+                    "column \"%s\" of relation \"%s\" does not exist",
+                    c.as_str(),
+                    rname
+                )
+            })?;
+        if attrs.contains(&a.attnum) {
+            return Err(error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column \"%s\" specified more than once",
+                c.as_str()
+            ));
+        }
+        attrs.push(a.attnum);
+    }
+    if s.args.len() > i16::MAX as usize {
+        return Err(error!(
+            sqlstate::TOO_MANY_ARGUMENTS,
+            "triggers cannot have more than %d arguments",
+            i16::MAX as i32
+        ));
+    }
+    let (_, snap) = cat.create_trigger(
+        ctx.xact,
+        &NewTrigger {
+            relid,
+            name: s.trigname.clone(),
+            funcoid,
+            tgtype,
+            constrrelid,
+            isconstraint: s.isconstraint,
+            deferrable: s.deferrable,
+            initdeferred: s.initdeferred,
+            args: s.args.clone(),
+            attrs,
+            qual,
+            qual_deps,
+            oldtable,
+            newtable,
+            replace,
+        },
+    )?;
+    Ok(snap)
+}
+
+/// The REFERENCING clause's checks: the OLD TABLE and NEW TABLE names.
+type Transition = (Option<String>, Option<String>);
+fn transition_tables(
+    s: &ast::CreateTrigStmt,
+    rel: &PgClass,
+    tgtype: i16,
+    cat: &CatalogSnapshot,
+) -> Result<Transition> {
+    let (mut old, mut new): Transition = (None, None);
+    let bad = |code, m: &'static str| Err(err(code, m, vec![]));
+    for tt in &s.transition_rels {
+        if !tt.is_table {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "ROW variable naming in the REFERENCING clause is not supported"
+            )
+            .hint(
+                "Use OLD TABLE or NEW TABLE for naming transition tables.",
+                vec![],
+            ));
+        }
+        let name = rel.relname.as_str();
+        if rel.relkind == b'f' {
+            return Err(wrong_type(
+                "\"%s\" is a foreign table",
+                name,
+                "Triggers on foreign tables cannot have transition tables.",
+            ));
+        }
+        if rel.relkind == b'v' {
+            return Err(wrong_type(
+                "\"%s\" is a view",
+                name,
+                "Triggers on views cannot have transition tables.",
+            ));
+        }
+        if tgtype & ROW != 0 && !cat.inheritance_parents(rel.oid).is_empty() {
+            return bad(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                if rel.relispartition {
+                    "ROW triggers with transition tables are not supported on partitions"
+                } else {
+                    "ROW triggers with transition tables are not supported on inheritance children"
+                },
+            );
+        }
+        if s.timing != AFTER {
+            return bad(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "transition table name can only be specified for an AFTER trigger",
+            );
+        }
+        if tgtype & TRUNCATE != 0 {
+            return bad(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "TRUNCATE triggers with transition tables are not supported",
+            );
+        }
+        if [INSERT, UPDATE, DELETE].iter().filter(|&&e| tgtype & e != 0).count() != 1 {
+            return bad(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "transition tables cannot be specified for triggers with more than one event",
+            );
+        }
+        if !s.columns.is_empty() {
+            return bad(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "transition tables cannot be specified for triggers with column lists",
+            );
+        }
+        if tt.is_new {
+            if tgtype & (INSERT | UPDATE) == 0 {
+                return bad(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "NEW TABLE can only be specified for an INSERT or UPDATE trigger",
+                );
+            }
+            if new.is_some() {
+                return bad(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "NEW TABLE cannot be specified multiple times",
+                );
+            }
+            new = Some(tt.name.clone());
+        } else {
+            if tgtype & (DELETE | UPDATE) == 0 {
+                return bad(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "OLD TABLE can only be specified for a DELETE or UPDATE trigger",
+                );
+            }
+            if old.is_some() {
+                return bad(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "OLD TABLE cannot be specified multiple times",
+                );
+            }
+            old = Some(tt.name.clone());
+        }
+    }
+    if old.is_some() && old == new {
+        return bad(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "OLD TABLE name and NEW TABLE name cannot be the same",
+        );
+    }
+    Ok((old, new))
+}
+
+/// The WHEN condition (`transformWhereClause` with OLD and NEW in
+/// range, then the checks on the Vars it uses).
+fn cook_when(cx: &Cx, relid: Oid, raw: &Node, tgtype: i16) -> Result<crate::nodes::Expr> {
+    let cat = cx.cat;
+    let mut ps = ParseState::new(cx);
+    for alias in ["old", "new"] {
+        let rv = ast::RangeVar {
+            alias: Some(ast::Alias {
+                aliasname: alias.into(),
+                colnames: Vec::new(),
+            }),
+            ..crate::constraints::rangevar_of(cat, relid)
+        };
+        let ns = ps.add_relation(&rv)?;
+        ps.namespace.push(ns);
+    }
+    let e = ps.with_kind(ExprKind::TriggerWhen, |ps| ps.transform_expr(raw))?;
+    let mut e = cx.coerce_to_boolean(e, "WHEN")?;
+    assign_expr_collations(cat, &mut e);
+    let row = tgtype & ROW != 0;
+    for v in e.vars() {
+        let m = match v.varno {
+            1 if !row => Some("statement trigger's WHEN condition cannot reference column values"),
+            1 if tgtype & INSERT != 0 => Some("INSERT trigger's WHEN condition cannot reference OLD values"),
+            2 if !row => Some("statement trigger's WHEN condition cannot reference column values"),
+            2 if tgtype & DELETE != 0 => Some("DELETE trigger's WHEN condition cannot reference NEW values"),
+            _ => None,
+        };
+        if let Some(m) = m {
+            return Err(ps.pos(err(sqlstate::INVALID_OBJECT_DEFINITION, m, vec![]), v.location.0));
+        }
+        if v.varno == 2 && v.varattno < 0 && tgtype & BEFORE != 0 {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "BEFORE trigger's WHEN condition cannot reference NEW system columns"
+                ),
+                v.location.0,
+            ));
+        }
+        if v.varno == 2 && tgtype & BEFORE != 0 {
+            let gen_col = cat.attribute(relid, v.varattno).filter(|a| a.attgenerated != 0);
+            let any_gen = cat.columns(relid).iter().any(|a| a.attgenerated != 0);
+            if v.varattno == 0 && any_gen {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        "BEFORE trigger's WHEN condition cannot reference NEW generated columns"
+                    )
+                    .detail(
+                        "A whole-row reference is used and the table contains generated columns.",
+                        vec![],
+                    ),
+                    v.location.0,
+                ));
+            }
+            if let Some(a) = gen_col.filter(|_| v.varattno > 0) {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        "BEFORE trigger's WHEN condition cannot reference NEW generated columns"
+                    )
+                    .detail(
+                        "Column \"%s\" is a generated column.",
+                        errors::args![a.attname.as_str()],
+                    ),
+                    v.location.0,
+                ));
+            }
+        }
+    }
+    Ok(e)
+}
+
+/// A name list's relation part as a RangeVar (`makeRangeVarFromNameList`).
+fn rangevar(names: &[String]) -> ast::RangeVar {
+    let (catalogname, schemaname, relname) = match names {
+        [r] => (None, None, r.clone()),
+        [s, r] => (None, Some(s.clone()), r.clone()),
+        [c, s, r, ..] => (Some(c.clone()), Some(s.clone()), r.clone()),
+        [] => (None, None, String::new()),
+    };
+    ast::RangeVar {
+        catalogname,
+        schemaname,
+        relname,
+        inh: true,
+        relpersistence: b'p',
+        alias: None,
+        location: -1,
+    }
+}
+
+/// DROP TRIGGER (`RemoveObjects` for OBJECT_TRIGGER).
+fn drop_triggers(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    d: &ast::DropStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut roots = Vec::new();
+    for obj in &d.objects {
+        let names: Vec<String> = match obj {
+            Node::List(l) => l
+                .iter()
+                .filter_map(|n| match n {
+                    Node::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => return Err(not_supported("this DROP TRIGGER target")),
+        };
+        let (trig, relnames) = names.split_last().unwrap();
+        let rv = rangevar(relnames);
+        let skip = |m: &'static str, args: Vec<errors::Arg>| {
+            PgError::new(errors::Severity::Notice, sqlstate::SUCCESSFUL_COMPLETION, m, args)
+        };
+        if d.missing_ok
+            && let Some(s) = &rv.schemaname
+            && cat.get_namespace_oid(s, true)?.is_none()
+        {
+            notices.push(skip(
+                "schema \"%s\" does not exist, skipping",
+                errors::args![s.as_str()],
+            ));
+            continue;
+        }
+        let Some(relid) = relid_of(cx, &rv, d.missing_ok)? else {
+            notices.push(skip(
+                "relation \"%s\" does not exist, skipping",
+                errors::args![relnames.join(".")],
+            ));
+            continue;
+        };
+        let rel = cat.rel(relid).unwrap();
+        let Some(t) = cat.triggers(relid).into_iter().find(|t| t.tgname == *trig) else {
+            if d.missing_ok {
+                notices.push(skip(
+                    "trigger \"%s\" for relation \"%s\" does not exist, skipping",
+                    errors::args![trig.as_str(), relnames.join(".")],
+                ));
+                continue;
+            }
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "trigger \"%s\" for table \"%s\" does not exist",
+                trig.as_str(),
+                rel.relname.as_str()
+            ));
+        };
+        if !crate::aclchk::owns(ctx, rel.relowner) {
+            return Err(crate::aclchk::not_owner_error(
+                crate::aclchk::relkind_objtype(rel.relkind),
+                &rel.relname,
+            ));
+        }
+        roots.push((PG_TRIGGER, t.oid, 0));
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let cascade = d.behavior == DropBehavior::Cascade;
+    crate::typecmds::perform_deletion(cx, ctx, &roots, cascade, notices).map(Some)
+}
+
+/// ALTER TRIGGER ... RENAME TO (`renametrig`).
+fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let rv = r.relation.as_ref().unwrap();
+    let relid = relid_of(cx, rv, false)?.unwrap();
+    let rel = cat.rel(relid).unwrap();
+    // RangeVarCallbackForRenameTrigger
+    if !matches!(rel.relkind, b'r' | b'v' | b'f' | b'p') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "relation \"%s\" cannot have triggers", rv.relname.as_str()
+        )
+        .detail(crate::tablecmds::relkind_detail(rel.relkind), vec![]));
+    }
+    if !crate::aclchk::owns(ctx, rel.relowner) {
+        return Err(crate::aclchk::not_owner_error(
+            crate::aclchk::relkind_objtype(rel.relkind),
+            &rv.relname,
+        ));
+    }
+    if crate::tablecmds::is_system_class(cat, relid) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", rv.relname.as_str()
+        ));
+    }
+    let sub = r.subname.as_deref().unwrap_or_default();
+    let trigs = cat.triggers(relid);
+    let Some(t) = trigs.iter().find(|t| t.tgname == sub) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "trigger \"%s\" for table \"%s\" does not exist",
+            sub,
+            rel.relname.as_str()
+        ));
+    };
+    if t.tgname == r.newname {
+        return Ok(CatalogSnapshot::new(cat.db, cat.rows.clone()));
+    }
+    if trigs.iter().any(|t| t.tgname == r.newname) {
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "trigger \"%s\" for relation \"%s\" already exists",
+            r.newname.as_str(),
+            rel.relname.as_str()
+        ));
+    }
+    cat.rename_trigger(ctx.xact, t.oid, &r.newname)
+}
+
+/// ALTER TABLE ENABLE/DISABLE TRIGGER (`EnableDisableTrigger`): `name`,
+/// or all (`None`; user triggers only with `skip_system`).
+pub(crate) fn enable_disable(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    name: Option<&str>,
+    fires: u8,
+    skip_system: bool,
+) -> Result<CatalogSnapshot> {
+    let mut hit = Vec::new();
+    for t in cat.triggers(relid) {
+        if name.is_some_and(|n| n != t.tgname) {
+            continue;
+        }
+        if t.tgisinternal {
+            if skip_system {
+                continue;
+            }
+            if !ctx.superuser {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: \"%s\" is a system trigger",
+                    t.tgname.as_str()
+                ));
+            }
+        }
+        hit.push(t.oid);
+    }
+    if let Some(n) = name
+        && hit.is_empty()
+    {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "trigger \"%s\" for table \"%s\" does not exist",
+            n,
+            cat.rel(relid).map_or("", |r| r.relname.as_str())
+        ));
+    }
+    cat.set_triggers_enabled(ctx.xact, &hit, fires)
+}
+
+// --- firing ---
+
+/// `TRIGGER_TYPE_MATCHES`.
+fn matches(tgtype: i16, level: i16, timing: i16, event: i16) -> bool {
+    tgtype & (ROW | BEFORE | INSTEAD | event) == level | timing | event
+}
+
+/// One trigger, ready to fire.
+struct Trig {
+    row: PgTrigger,
+    args: Vec<String>,
+    /// The WHEN condition over the old row then the new one.
+    when: Option<ExprState>,
+}
+
+/// A table's triggers (`TriggerDesc`), in firing (name) order.
+pub(crate) struct RelTriggers {
+    pub rel: PgClass,
+    natts: usize,
+    /// The positions of the columns that aren't dropped, and those
+    /// columns: the rows trigger functions see.
+    keep: Vec<usize>,
+    cols: Vec<SpiColumn>,
+    trigs: Vec<Trig>,
+}
+
+impl RelTriggers {
+    /// `RelationBuildTriggers`: `None` if the table has no triggers.
+    pub(crate) fn load(cx: &ExecCx, relid: Oid) -> Result<Option<Rc<RelTriggers>>> {
+        let cat = cx.io.cat;
+        let rows = cat.triggers(relid);
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let rel = cat.rel(relid).unwrap().clone();
+        let attrs = cat.columns(relid);
+        let natts = attrs.len();
+        let mut layout = Layout::new();
+        for (i, a) in attrs.iter().enumerate() {
+            layout.insert((1, a.attnum), i);
+            layout.insert((2, a.attnum), natts + i);
+        }
+        let mut trigs = Vec::new();
+        for t in rows {
+            let when = match &t.tgqual {
+                Some(q) => Some(compile(cat, &crate::nodes::read::string_to_node(q)?, &layout)?),
+                None => None,
+            };
+            trigs.push(Trig {
+                row: t.clone(),
+                args: t.args(),
+                when,
+            });
+        }
+        let keep: Vec<usize> = (0..natts).filter(|&i| !attrs[i].attisdropped).collect();
+        let cols = keep
+            .iter()
+            .map(|&i| SpiColumn {
+                name: attrs[i].attname.clone(),
+                typ: attrs[i].atttypid,
+                typmod: attrs[i].atttypmod,
+            })
+            .collect();
+        Ok(Some(Rc::new(RelTriggers {
+            rel,
+            natts,
+            keep,
+            cols,
+            trigs,
+        })))
+    }
+
+    /// Any row trigger for `event` (BEFORE, AFTER or INSTEAD OF)?
+    pub(crate) fn has_row(&self, event: i16) -> bool {
+        self.trigs
+            .iter()
+            .any(|t| t.row.tgtype & ROW != 0 && t.row.tgtype & event != 0)
+    }
+
+    /// `TriggerEnabled`: `tgenabled` against `session_replication_role`,
+    /// UPDATE OF columns against the updated ones, and the WHEN condition.
+    fn enabled(
+        &self,
+        cx: &ExecCx,
+        t: &Trig,
+        event: i16,
+        updated: Option<&[bool]>,
+        old: Option<&Row>,
+        new: Option<&Row>,
+    ) -> Result<bool> {
+        let replica = cx
+            .io
+            .env
+            .is_some_and(|e| e.guc.guc().get("session_replication_role").as_deref() == Some("replica"));
+        let fires = match t.row.tgenabled {
+            b'D' => false,
+            b'R' => replica,
+            b'A' => true,
+            _ => !replica,
+        };
+        if !fires {
+            return Ok(false);
+        }
+        if event & UPDATE != 0 && !t.row.tgattr.is_empty() {
+            let upd = updated.unwrap_or_default();
+            let any = (t.row.tgattr.iter())
+                .any(|&a| a > 0 && upd.get(a as usize - 1).copied().unwrap_or(false));
+            if !any {
+                return Ok(false);
+            }
+        }
+        if let Some(w) = &t.when {
+            let mut both = old.cloned().unwrap_or_else(|| vec![None; self.natts]);
+            both.extend(new.cloned().unwrap_or_else(|| vec![None; self.natts]));
+            if !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `ExecCallTriggerFunc`: the row the function returned, as a whole
+    /// row of the table.
+    fn call(
+        &self,
+        cx: &ExecCx,
+        t: &Trig,
+        event: i16,
+        old: Option<&Row>,
+        new: Option<&Row>,
+    ) -> Result<Option<Row>> {
+        if t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some() {
+            return Err(not_supported("triggers with transition tables"));
+        }
+        let cat = cx.io.cat;
+        let p = cat.proc(t.row.tgfoid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for function %u", t.row.tgfoid
+            )
+        })?;
+        let session = cx.io.env.map(|e| e.session);
+        let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "trigger functions in language %s are not supported yet",
+                cat.language(p.prolang).map_or("?", |l| l.lanname.as_str())
+            ));
+        };
+        let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
+        let call = TriggerCall {
+            trigger: &t.row,
+            args: &t.args,
+            event,
+            rel: &self.rel,
+            cols: &self.cols,
+            old: old.map(pick),
+            new: new.map(pick),
+        };
+        let depth = session.map(|s| &s.trigger_depth);
+        if let Some(d) = depth {
+            d.set(d.get() + 1);
+        }
+        let out = pl.call_trigger(cx, &call);
+        if let Some(d) = depth {
+            d.set(d.get() - 1);
+        }
+        Ok(out?.map(|v| {
+            let mut full = vec![None; self.natts];
+            for (k, &i) in self.keep.iter().enumerate() {
+                full[i] = v.get(k).cloned().flatten();
+            }
+            full
+        }))
+    }
+
+    /// `ExecBS*Triggers`: the BEFORE STATEMENT triggers of `event`.
+    pub(crate) fn before_statement(&self, cx: &ExecCx, event: i16, updated: Option<&[bool]>) -> Result<()> {
+        for t in &self.trigs {
+            if matches(t.row.tgtype, 0, BEFORE, event) && self.enabled(cx, t, event, updated, None, None)? {
+                self.call(cx, t, BEFORE | event, None, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `ExecBR*Triggers` (`timing` BEFORE) and `ExecIR*Triggers`
+    /// (INSTEAD): run the row triggers of `event` on `old` (UPDATE,
+    /// DELETE) and `new` (INSERT, UPDATE; each trigger may replace it).
+    /// `false`: a trigger returned NULL, skip the row.
+    pub(crate) fn before_row(
+        &self,
+        cx: &ExecCx,
+        timing: i16,
+        event: i16,
+        old: Option<&Row>,
+        mut new: Option<&mut Row>,
+        updated: Option<&[bool]>,
+    ) -> Result<bool> {
+        for t in &self.trigs {
+            if !matches(t.row.tgtype, ROW, timing, event)
+                || !self.enabled(cx, t, event, updated, old, new.as_deref())?
+            {
+                continue;
+            }
+            match self.call(cx, t, ROW | timing | event, old, new.as_deref())? {
+                None => return Ok(false),
+                Some(r) => {
+                    if let Some(n) = &mut new {
+                        **n = r;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One queued AFTER trigger call (`AfterTriggerEvent`).
+struct AfterEvent {
+    rt: Rc<RelTriggers>,
+    trig: usize,
+    event: i16,
+    old: Option<Row>,
+    new: Option<Row>,
+}
+
+/// The AFTER trigger events of one statement, fired when it ends
+/// (`AfterTriggerEndQuery`), in the order they were queued.
+#[derive(Default)]
+pub(crate) struct AfterQueue(Vec<AfterEvent>);
+
+impl AfterQueue {
+    /// `AfterTriggerSaveEvent`: queue the AFTER triggers of `level` (ROW
+    /// or 0) and `event` that are enabled for these rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add(
+        &mut self,
+        cx: &ExecCx,
+        rt: &Rc<RelTriggers>,
+        level: i16,
+        event: i16,
+        old: Option<&Row>,
+        new: Option<&Row>,
+        updated: Option<&[bool]>,
+    ) -> Result<()> {
+        for (i, t) in rt.trigs.iter().enumerate() {
+            if !matches(t.row.tgtype, level, AFTER, event) || !rt.enabled(cx, t, event, updated, old, new)? {
+                continue;
+            }
+            if t.row.tginitdeferred {
+                return Err(not_supported("deferred constraint triggers"));
+            }
+            self.0.push(AfterEvent {
+                rt: rt.clone(),
+                trig: i,
+                event: level | event,
+                old: old.cloned(),
+                new: new.cloned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `AfterTriggerEndQuery`: fire the queued events.
+    pub(crate) fn fire(self, cx: &ExecCx) -> Result<()> {
+        for e in self.0 {
+            e.rt
+                .call(cx, &e.rt.trigs[e.trig], e.event, e.old.as_ref(), e.new.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+/// The trigger event bit of a command.
+pub(crate) fn event_of(op: crate::nodes::CmdType) -> i16 {
+    match op {
+        crate::nodes::CmdType::Insert => INSERT,
+        crate::nodes::CmdType::Update => UPDATE,
+        crate::nodes::CmdType::Delete => DELETE,
+        crate::nodes::CmdType::Select => 0,
+    }
+}

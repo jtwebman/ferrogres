@@ -455,6 +455,29 @@ impl FromDatum for std::sync::Arc<str> {
     }
 }
 
+catalog_row!(/// `pg_trigger`. `tgargs` is the raw bytea (each argument NUL-terminated);
+/// `tgqual` is `nodeToString` text over OLD (varno 1) and NEW (varno 2).
+PgTrigger = 2620; {
+    oid: Oid, tgrelid: Oid, tgparentid: Oid, tgname: String, tgfoid: Oid, tgtype: i16,
+    tgenabled: u8, tgisinternal: bool, tgconstrrelid: Oid, tgconstrindid: Oid,
+    tgconstraint: Oid, tgdeferrable: bool, tginitdeferred: bool, tgnargs: i16,
+    tgattr: Vec<i16>, tgargs: Datum, tgqual: Option<std::sync::Arc<str>>,
+    tgoldtable: Option<String>, tgnewtable: Option<String>,
+});
+
+impl PgTrigger {
+    /// The arguments (`tgargs` split at the NULs).
+    pub fn args(&self) -> Vec<String> {
+        let b = self.tgargs.as_bytes();
+        let mut out: Vec<String> = b
+            .split(|&c| c == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        out.truncate(self.tgnargs.max(0) as usize);
+        out
+    }
+}
+
 catalog_row!(/// `pg_rewrite`. `ev_qual` and `ev_action` are `nodeToString` text.
 PgRewrite = 2618; {
     oid: Oid, rulename: String, ev_class: Oid, ev_type: u8, ev_enabled: u8, is_instead: bool,

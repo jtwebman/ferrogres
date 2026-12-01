@@ -4,8 +4,11 @@
 //!
 //! Indexes are maintained (`crate::indexcmds::insert_entries`; no HOT),
 //! except system catalogs' (P2-4b), whose tables are refused.
-//! Refused for now (clear errors, not silent wrong data): triggers or
-//! rules, relations other than plain tables, and values of
+//! Triggers fire here ([`crate::trigger`]): statement and row, BEFORE,
+//! AFTER (queued, fired when the statement ends) and INSTEAD OF on views.
+//! Refused for now (clear errors, not silent wrong data): rules,
+//! relations other than plain tables (and views with INSTEAD OF
+//! triggers), and values of
 //! types whose storage format we can't produce yet (numeric is kept as
 //! literal text until the types crate has it). A row being changed by a
 //! concurrent transaction is an error instead of a wait (no lock manager,
@@ -15,6 +18,9 @@
 use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
 use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan};
+use crate::trigger::{AfterQueue, BEFORE, INSTEAD, ROW, RelTriggers, UPDATE};
+use std::collections::HashSet;
+use std::rc::Rc;
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
 use storage::{Attr, Tid, TmFailure, heapam};
@@ -39,9 +45,6 @@ pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     // don't start writing entries into them from DML either.
     if rel.relhasindex && rel.oid < storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Err(cannot_write(rel, "indexes"));
-    }
-    if rel.relhastriggers {
-        return Err(cannot_write(rel, "triggers"));
     }
     if rel.relhasrules {
         return Err(cannot_write(rel, "rules"));
@@ -245,6 +248,7 @@ struct Target<'c> {
     /// statement's own table.
     map: Option<Vec<i16>>,
     indexes: Vec<crate::indexcmds::IndexInfo>,
+    trigs: Option<Rc<RelTriggers>>,
 }
 
 fn target<'c>(
@@ -276,7 +280,21 @@ fn target<'c>(
             CmdType::Delete => Vec::new(),
             _ => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
         },
+        trigs: RelTriggers::load(cx, relid)?,
     })
+}
+
+/// `GetTupleForTrigger`: the row at `tid` as the statement sees it.
+fn fetch_row(cx: &ExecCx, t: &Target, tid: Tid) -> Result<Option<Row>> {
+    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+        return Ok(None);
+    };
+    let natts = tup.natts();
+    let mut r = tup.deform(cx.cluster, &t.desc)?;
+    for (i, v) in r.iter_mut().enumerate().skip(natts) {
+        *v = t.attrs[i].missing_value();
+    }
+    Ok(Some(r))
 }
 
 /// INSERT ... ON CONFLICT, ready to run.
@@ -286,6 +304,8 @@ struct Conflict<'p> {
     arbiters: Vec<usize>,
     /// DO UPDATE SET: column position and value over `[old row, EXCLUDED row]`.
     set: Vec<(usize, ExprState)>,
+    /// The columns SET assigns (UPDATE OF triggers).
+    set_cols: Vec<bool>,
     where_clause: Option<ExprState>,
 }
 
@@ -323,6 +343,9 @@ fn conflict_target<'p>(
             .iter()
             .map(|(n, e)| Ok((*n as usize - 1, compile(cat, e, &layout)?)))
             .collect::<Result<_>>()?,
+        set_cols: (1..=attrs.len() as i16)
+            .map(|n| plan.set.iter().any(|s| s.0 == n))
+            .collect(),
         where_clause: plan
             .where_clause
             .as_ref()
@@ -364,6 +387,7 @@ fn on_conflict_update(
     c: &Conflict,
     tid: Tid,
     excluded: &Row,
+    after: &mut AfterQueue,
 ) -> Result<Option<(Row, Tid)>> {
     let select = c.plan.action == OnConflictKind::Select;
     let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
@@ -409,9 +433,15 @@ fn on_conflict_update(
     {
         return Ok(None);
     }
-    let mut new = old;
+    let mut new = old.clone();
     for (i, e) in &c.set {
         new[*i] = e.eval(&both, cx, None)?;
+    }
+    let upd = Some(&c.set_cols[..]);
+    if let Some(rt) = &t.trigs
+        && !rt.before_row(cx, BEFORE, UPDATE, Some(&old), Some(&mut new), upd)?
+    {
+        return Ok(None);
     }
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
@@ -420,6 +450,9 @@ fn on_conflict_update(
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
     };
     crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &new, newtid)?;
+    if let Some(rt) = &t.trigs {
+        after.add(cx, rt, ROW, UPDATE, Some(&old), Some(&new), upd)?;
+    }
     Ok(Some((new, newtid)))
 }
 
@@ -440,7 +473,6 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         unreachable!("not a ModifyTable")
     };
     let cat = cx.io.cat;
-    let main = target(cx, *relid, *operation, None)?;
     if cx.read_only {
         let what = match operation {
             CmdType::Insert => "INSERT",
@@ -452,6 +484,10 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             "cannot execute %s in a read-only transaction", what
         ));
     }
+    if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
+        return run_view(cx, plan);
+    }
+    let main = target(cx, *relid, *operation, None)?;
     // The inheritance children, by OID (ExecInitModifyTable).
     let mut others = Vec::new();
     for c in children.iter().filter(|c| c.relid != *relid) {
@@ -487,6 +523,22 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         Some(oc) if *operation == CmdType::Insert => Some(conflict_target(cx, oc, &main, *rti)?),
         _ => None,
     };
+    // fireBSTriggers
+    let event = crate::trigger::event_of(*operation);
+    let upd = Some(&assigned[..]);
+    let conflict_update = conflict
+        .as_ref()
+        .filter(|c| c.plan.action == OnConflictKind::Update);
+    if let Some(rt) = &main.trigs {
+        rt.before_statement(cx, event, upd)?;
+        if let Some(c) = conflict_update {
+            rt.before_statement(cx, UPDATE, Some(&c.set_cols))?;
+        }
+    }
+    let mut after = AfterQueue::default();
+    // The rows this statement changed (to tell those from rows its
+    // triggers changed).
+    let mut mine: HashSet<(storage::Oid, Tid)> = HashSet::new();
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
@@ -552,24 +604,52 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             }
             _ => None,
         };
-        let wrow = child_row.as_ref().unwrap_or(&row);
+        // The row to write and, writing into a child, the row in the
+        // statement's table's columns (for RETURNING).
+        let (mut wrow, mut prow) = match child_row {
+            Some(full) => (full, Some(row)),
+            None => (row, None),
+        };
+        // Row triggers see the old row (GetTupleForTrigger).
+        let trig = t.trigs.as_ref();
+        let oldrow = match (trig, old) {
+            (Some(rt), Some(tid)) if rt.has_row(event) => match fetch_row(cx, t, tid)? {
+                Some(r) => Some(r),
+                None => continue,
+            },
+            _ => None,
+        };
+        if let Some(rt) = trig {
+            let new = (*operation != CmdType::Delete).then_some(&mut wrow);
+            if !rt.before_row(cx, BEFORE, event, oldrow.as_ref(), new, upd)? {
+                continue;
+            }
+            if let (Some(p), Some(map)) = (&mut prow, &t.map) {
+                for (i, &m) in map.iter().enumerate() {
+                    if m > 0 {
+                        p[i] = wrow[m as usize - 1].clone();
+                    }
+                }
+            }
+        }
+        let wrow = wrow;
         if *operation != CmdType::Delete {
-            check_not_null(cx, t.rel, t.attrs, wrow)?;
-            check_checks(cx, t.rel, t.attrs, &t.checks, wrow)?;
+            check_not_null(cx, t.rel, t.attrs, &wrow)?;
+            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow)?;
         }
         // ExecCheckIndexConstraints: a live row with the same key in an
         // arbiter index means no insertion.
         if let Some(c) = &conflict {
             let mut hit = None;
             for &i in &c.arbiters {
-                if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], wrow)? {
+                if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {
                     hit = Some(h);
                     break;
                 }
             }
             if let Some(h) = hit {
                 if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, wrow)?
+                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, &mut after)?
                 {
                     count += 1;
                     if !ret.is_empty() {
@@ -587,8 +667,8 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             }
         }
         let done = match (operation, old) {
-            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, wrow)?),
-            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, t.loc, tid, &t.desc, wrow)?,
+            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
+            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, t.loc, tid, &t.desc, &wrow)?,
             (_, Some(tid)) => heapam::delete(cx.xact, t.loc, tid)?.map(|_| tid),
             _ => unreachable!(),
         };
@@ -596,7 +676,13 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             Ok(tid) => tid,
             // Already changed by this command (a join matched the row
             // twice), or deleted under READ COMMITTED: nothing to do.
-            Err(TmFailure::SelfModified { cmax }) if cmax == cx.xact.command_id(false) => continue,
+            // (With triggers running statements, the command id moves on.)
+            Err(TmFailure::SelfModified { cmax })
+                if mine.contains(&(t.rel.oid, old.unwrap()))
+                    || (t.trigs.is_none() && cmax == cx.xact.command_id(false)) =>
+            {
+                continue;
+            }
             Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => continue,
             Err(f) => {
                 return Err(concurrent(
@@ -606,12 +692,19 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 ));
             }
         };
+        if let Some(o) = old {
+            mine.insert((t.rel.oid, o));
+        }
         if *operation != CmdType::Delete {
-            crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, wrow, tid)?;
+            crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &wrow, tid)?;
+        }
+        if let Some(rt) = trig {
+            let new = (*operation != CmdType::Delete).then_some(&wrow);
+            after.add(cx, rt, ROW, event, oldrow.as_ref(), new, upd)?;
         }
         count += 1;
         if !ret.is_empty() {
-            let mut row = row;
+            let mut row = prow.unwrap_or(wrow);
             row.push(Some(tid_datum(tid)));
             row.push(Some(Datum::from_oid(tableoid)));
             out.push(
@@ -621,6 +714,90 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             );
         }
     }
+    // fireASTriggers, then AfterTriggerEndQuery
+    if let Some(rt) = &main.trigs {
+        if let Some(c) = conflict_update {
+            after.add(cx, rt, 0, UPDATE, None, None, Some(&c.set_cols))?;
+        }
+        after.add(cx, rt, 0, event, None, None, upd)?;
+    }
+    after.fire(cx)?;
+    Ok((count, out))
+}
+
+/// INSERT, UPDATE or DELETE on a view with INSTEAD OF triggers
+/// (`ExecIRInsertTriggers` and friends): the triggers do the writing.
+/// UPDATE and DELETE rows end with the old row (the rewriter's junk
+/// columns; `ExecModifyTable`'s wholerow attribute).
+fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
+    let Plan::ModifyTable {
+        operation,
+        relid,
+        rti,
+        attnums,
+        returning,
+        child,
+        ..
+    } = plan
+    else {
+        unreachable!("not a ModifyTable")
+    };
+    let cat = cx.io.cat;
+    let Some(rt) = RelTriggers::load(cx, *relid)? else {
+        let rel = cat.rel(*relid).unwrap();
+        return Err(cannot_write(rel, "relations other than plain tables"));
+    };
+    let attrs = cat.columns(*relid);
+    let n = attrs.len();
+    let mut layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((*rti, a.attnum), i))
+        .collect();
+    layout.insert((*rti, -1), n);
+    layout.insert((*rti, -6), n + 1);
+    let ret: Vec<ExprState> = returning
+        .iter()
+        .map(|e| compile(cat, e, &layout))
+        .collect::<Result<_>>()?;
+    let event = crate::trigger::event_of(*operation);
+    rt.before_statement(cx, event, None)?;
+    let mut node = init(cx, child)?;
+    let (mut count, mut out) = (0u64, Vec::new());
+    while let Some(input) = node.next(cx)? {
+        cx.check_cancel()?;
+        let (mut new, old) = match operation {
+            CmdType::Insert => {
+                let mut row: Row = vec![None; n];
+                for (v, &a) in input.into_iter().zip(attnums) {
+                    row[a as usize - 1] = v;
+                }
+                (Some(row), None)
+            }
+            CmdType::Update => (
+                Some(input[..n].to_vec()),
+                Some(input[input.len() - n..].to_vec()),
+            ),
+            _ => (None, Some(input[input.len() - n..].to_vec())),
+        };
+        if !rt.before_row(cx, INSTEAD, event, old.as_ref(), new.as_mut(), None)? {
+            continue;
+        }
+        count += 1;
+        if !ret.is_empty() {
+            let mut row = new.or(old).unwrap();
+            row.push(None);
+            row.push(Some(Datum::from_oid(*relid)));
+            out.push(
+                ret.iter()
+                    .map(|e| e.eval(&row, cx, None))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+    }
+    let mut after = AfterQueue::default();
+    after.add(cx, &rt, 0, event, None, None, None)?;
+    after.fire(cx)?;
     Ok((count, out))
 }
 

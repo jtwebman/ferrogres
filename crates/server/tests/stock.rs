@@ -1914,3 +1914,35 @@ fn rows() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 80, "{sum:?}");
 }
+
+/// `sql/triggers.sql` (P1-65 slice 1: trigger DDL, firing in INSERT,
+/// UPDATE, DELETE, COPY and TRUNCATE, INSTEAD OF on views, PL/pgSQL
+/// trigger functions) through `difftest`, simple and extended protocol:
+/// zero differences.
+#[test]
+fn triggers() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/triggers.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "triggers.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

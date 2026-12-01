@@ -1346,7 +1346,7 @@ impl CatalogSnapshot {
         }
         if let Some(&(c, _)) = doomed
             .iter()
-            .find(|d| ![PG_CLASS, PG_TYPE, PG_CONSTRAINT, PG_ATTRDEF, PG_REWRITE].contains(&d.0))
+            .find(|d| ![PG_CLASS, PG_TYPE, PG_CONSTRAINT, PG_ATTRDEF, PG_REWRITE, crate::PG_TRIGGER].contains(&d.0))
         {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1384,6 +1384,8 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_CONSTRAINT, 1, |v| cons.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRDEF, 1, |v| defs.contains(&o(v, 0)))?;
         self.delete_where(x, PG_REWRITE, 1, |v| rules.contains(&o(v, 0)))?;
+        let trigs = ids(crate::PG_TRIGGER);
+        self.delete_where(x, crate::PG_TRIGGER, 1, |v| trigs.contains(&o(v, 0)))?;
         self.delete_where(x, PG_DEPEND, 5, |v| {
             doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
         })?;
@@ -1404,6 +1406,7 @@ impl CatalogSnapshot {
         rows.constraint.retain(|c| !cons.contains(&c.oid));
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
         rows.rewrite.retain(|r| !rules.contains(&r.oid));
+        rows.trigger.retain(|t| !trigs.contains(&t.oid));
         rows.index.retain(|i| !rels.contains(&i.indexrelid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }

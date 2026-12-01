@@ -1087,6 +1087,7 @@ impl CatalogSnapshot {
                     | crate::PG_AMOP
                     | crate::PG_AMPROC
                     | 2618 // pg_rewrite
+                    | crate::PG_TRIGGER
                     | 2615 // pg_namespace
             ) {
                 return Err(error!(
@@ -1100,6 +1101,18 @@ impl CatalogSnapshot {
         let casts = ids(PG_CAST);
         let rels = ids(PG_CLASS);
         let mut cur = snap;
+        // triggers (and constraint triggers' constraints) before their
+        // tables and functions
+        let trigs: Vec<Oid> = ids(crate::PG_TRIGGER)
+            .into_iter()
+            .filter(|t| cur.trigger(*t).is_some())
+            .collect();
+        if !trigs.is_empty() {
+            let mut rows = cur.rows.clone();
+            cur.delete_triggers(x, &mut rows, &trigs, &ids(PG_CONSTRAINT))?;
+            cur = CatalogSnapshot::new(cur.db, rows);
+            x.command_counter_increment()?;
+        }
         // dependents first: a table or view that something else still
         // needs is retried after the rest
         // defaults that used a dropped object go (RemoveAttrDefaultById)

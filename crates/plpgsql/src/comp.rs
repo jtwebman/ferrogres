@@ -11,7 +11,7 @@ use query::QueryCtx;
 use query::spi::FnCall;
 use storage::Oid;
 
-const TRIGGER: Oid = 2279;
+pub const TRIGGER: Oid = 2279;
 const EVENT_TRIGGER: Oid = 3838;
 const NAME: Oid = 19;
 const OID: Oid = 26;
@@ -287,6 +287,7 @@ fn compile_body(
     let mut out_vars = Vec::new();
     let rettype;
     let mut retistuple = false;
+    let mut trig_varnos = Vec::new();
     if is_trigger || is_event_trigger {
         if !p.proargtypes.is_empty() {
             return Err(if is_trigger {
@@ -309,8 +310,8 @@ fn compile_body(
         if is_trigger {
             rettype = 0;
             retistuple = true;
-            c.build_record("new", 0, None, RECORD, true);
-            c.build_record("old", 0, None, RECORD, true);
+            trig_varnos.push(c.build_record("new", 0, None, RECORD, true));
+            trig_varnos.push(c.build_record("old", 0, None, RECORD, true));
             for (n, t) in [
                 ("tg_name", NAME),
                 ("tg_when", crate::gram::TEXT),
@@ -324,7 +325,7 @@ fn compile_body(
                 ("tg_argv", TEXTARRAY),
             ] {
                 let dt = c.build_datatype(t, -1, if t == OID || t == 23 { 0 } else { coll })?;
-                c.build_variable(n, 0, dt, true)?;
+                trig_varnos.push(c.build_variable(n, 0, dt, true)?);
             }
         } else {
             rettype = VOID;
@@ -454,6 +455,7 @@ fn compile_body(
         fn_argvarnos: argvarnos,
         out_param_varno: c.f.out_param_varno,
         found_varno,
+        trig_varnos,
         resolve_option: c.f.resolve_option,
         print_strict_params: c.f.print_strict_params,
         datums: std::mem::take(&mut c.datums),
@@ -561,6 +563,7 @@ pub fn compile_inline(
             fn_argvarnos: Vec::new(),
             out_param_varno: None,
             found_varno,
+            trig_varnos: Vec::new(),
             resolve_option: c.f.resolve_option,
             print_strict_params: c.f.print_strict_params,
             datums: std::mem::take(&mut c.datums),

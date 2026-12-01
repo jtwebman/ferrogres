@@ -546,6 +546,16 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
             id: "schema %s",
             args: args![cat.namespace(obj).map_or("", |n| n.nspname.as_str())],
         },
+        catalog::PG_TRIGGER => {
+            let t = cat.trigger(obj);
+            Msg {
+                id: "trigger %s on %s",
+                args: vec![
+                    Arg::from(t.map_or("", |t| t.tgname.as_str())),
+                    Arg::Msg(describe(cx, (PG_CLASS, t.map_or(0, |t| t.tgrelid), 0))),
+                ],
+            }
+        }
         PG_REWRITE => {
             let r = cat.rows.rewrite.iter().find(|r| r.oid == obj);
             Msg {

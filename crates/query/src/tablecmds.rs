@@ -60,7 +60,7 @@ fn not_owner(relkind: u8, name: &str) -> PgError {
 }
 
 /// `IsSystemClass`: catalogs and TOAST tables.
-fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
+pub(crate) fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
     let Some(r) = cat.rel(relid) else {
         return false;
     };
@@ -316,6 +316,13 @@ enum Work<'a> {
         defs: Vec<ast::DefElem>,
         reset: bool,
     },
+    /// ENABLE/DISABLE TRIGGER: one by name, or all (user ones only with
+    /// `skip_system`), to `tgenabled` `fires`.
+    Trigger {
+        name: Option<&'a str>,
+        fires: u8,
+        skip_system: bool,
+    },
 }
 
 /// ALTER TABLE's state across passes (`AlteredTableInfo`).
@@ -354,6 +361,14 @@ fn cmd_name(t: T) -> &'static str {
         T::ValidateConstraint => "VALIDATE CONSTRAINT",
         T::AddInherit => "INHERIT",
         T::DropInherit => "NO INHERIT",
+        T::EnableTrig => "ENABLE TRIGGER",
+        T::EnableAlwaysTrig => "ENABLE ALWAYS TRIGGER",
+        T::EnableReplicaTrig => "ENABLE REPLICA TRIGGER",
+        T::DisableTrig => "DISABLE TRIGGER",
+        T::EnableTrigAll => "ENABLE TRIGGER ALL",
+        T::DisableTrigAll => "DISABLE TRIGGER ALL",
+        T::EnableTrigUser => "ENABLE TRIGGER USER",
+        T::DisableTrigUser => "DISABLE TRIGGER USER",
         _ => "ALTER TABLE",
     }
 }
@@ -634,6 +649,33 @@ fn alter_table_rec(
                 Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
             },
+            T::EnableTrig
+            | T::EnableAlwaysTrig
+            | T::EnableReplicaTrig
+            | T::DisableTrig
+            | T::EnableTrigAll
+            | T::DisableTrigAll
+            | T::EnableTrigUser
+            | T::DisableTrigUser => {
+                let (fires, all, skip_system) = match cmd.subtype {
+                    T::EnableTrig => (b'O', false, false),
+                    T::EnableAlwaysTrig => (b'A', false, false),
+                    T::EnableReplicaTrig => (b'R', false, false),
+                    T::DisableTrig => (b'D', false, false),
+                    T::EnableTrigAll => (b'O', true, false),
+                    T::DisableTrigAll => (b'D', true, false),
+                    T::EnableTrigUser => (b'O', true, true),
+                    _ => (b'D', true, true),
+                };
+                (
+                    MISC,
+                    Work::Trigger {
+                        name: (!all).then_some(col),
+                        fires,
+                        skip_system,
+                    },
+                )
+            }
             _ => return Err(not_supported("this ALTER TABLE subcommand")),
         };
         passes[pass].push(w);
@@ -1283,6 +1325,13 @@ fn exec_cmd<'a>(
                 notices,
             )?;
         }
+        Work::Trigger {
+            name,
+            fires,
+            skip_system,
+        } => {
+            tab.cur = crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
+        }
         Work::ValidateConstraint(name) => {
             tab.cur = crate::constraints::validate_constraint(
                 ctx,
@@ -1669,6 +1718,18 @@ pub(crate) fn truncate(
             relids.push(relid);
         }
     }
+    // ExecBSTruncateTriggers, all before any truncation
+    use crate::trigger::{AfterQueue, RelTriggers, TRUNCATE};
+    let mut trigs = Vec::new();
+    {
+        let ecx = crate::copy::bare_cx(ctx);
+        for &relid in &relids {
+            if let Some(rt) = RelTriggers::load(&ecx, relid)? {
+                rt.before_statement(&ecx, TRUNCATE, None)?;
+                trigs.push(rt);
+            }
+        }
+    }
     let mut cur = copy(cat);
     for relid in relids {
         if files_are_new(ctx, relid) {
@@ -1678,6 +1739,18 @@ pub(crate) fn truncate(
             note_new_files(ctx, relid)?;
         }
         ctx.xact.command_counter_increment()?;
+    }
+    // ExecASTruncateTriggers and AfterTriggerEndQuery, over the
+    // truncated tables (procedural code reads the session's catalogs).
+    if !trigs.is_empty() {
+        *ctx.session.catalog.borrow_mut() = Some(std::sync::Arc::new(copy(&cur)));
+        let mut ecx = crate::copy::bare_cx(ctx);
+        ecx.io.cat = &cur;
+        let mut after = AfterQueue::default();
+        for rt in &trigs {
+            after.add(&ecx, rt, 0, TRUNCATE, None, None, None)?;
+        }
+        after.fire(&ecx)?;
     }
     Ok(Some(cur))
 }
