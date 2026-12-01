@@ -370,7 +370,7 @@ type RelStat = (f64, f64, storage::Oid);
 /// The cost estimates of plan nodes, as costsize.c computes them for the
 /// paths the nodes come from. EXPLAIN shows them; the planner's join
 /// search compares them (`plan::joinpath`).
-pub(crate) struct Estimator<'a> {
+pub struct Estimator<'a> {
     pub(crate) cat: &'a CatalogSnapshot,
     pub(crate) cluster: &'a storage::Cluster,
     pub(crate) cp: Params,
@@ -793,7 +793,7 @@ impl<'a> Ex<'a> {
                     ("WorkTable Scan".into(), "WorkTable Scan", None, None)
                 }
                 Plan::NestLoop { .. } => ("Nested Loop".into(), "Nested Loop", None, None),
-                Plan::HashJoin { .. } => ("Hash Join".into(), "Hash Join", None, None),
+                Plan::HashJoin { .. } => ("Hash".into(), "Hash Join", None, None),
                 Plan::Hash { .. } => ("Hash".into(), "Hash", None, None),
                 Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
                 Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
@@ -898,6 +898,8 @@ impl<'a> Ex<'a> {
                     self.out.text("Join Type", jt);
                 } else if *jointype != JoinType::Inner {
                     self.out.buf.push_str(&format!(" {jt} Join"));
+                } else if !matches!(p, Plan::NestLoop { .. }) {
+                    self.out.buf.push_str(" Join");
                 }
             }
             Plan::SetOp { op, all, .. } => {
@@ -1519,11 +1521,11 @@ impl<'a> Estimator<'a> {
         c
     }
 
-    fn qual_cost(&self, es: impl IntoIterator<Item = &'a Expr>) -> QualCost {
+    pub(crate) fn qual_cost(&self, es: impl IntoIterator<Item = &'a Expr>) -> QualCost {
         self.cp.qual_cost(self.cat, es, &|s| self.subplan_cost(s))
     }
 
-    fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
+    pub(crate) fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let rels = self.rels.borrow();
         let col = |v: &Var| {
             rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
@@ -1553,7 +1555,7 @@ impl<'a> Estimator<'a> {
     }
 
     /// The estimates of `raw` as shown (memoized).
-    fn est(&self, raw: &'a Plan, lvl: usize) -> Est {
+    pub(crate) fn est(&self, raw: &'a Plan, lvl: usize) -> Est {
         if let Some(e) = self.memo.borrow().get(&(raw as *const Plan)) {
             return *e;
         }
@@ -1721,8 +1723,7 @@ impl<'a> Estimator<'a> {
                 }
                 let rows = self.join_rows(*jointype, o.rows, i.rows, &all_jq, &fq, lvl);
                 let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
-                let inner_shown = shown(inner, lvl);
-                cp.nestloop(o, i, cp.rescan(inner_shown.p, i), rows, qc)
+                cp.nestloop(o, i, self.rescan(inner, i, lvl), rows, qc)
             }
             Plan::HashJoin {
                 jointype,
@@ -2020,6 +2021,11 @@ impl<'a> Estimator<'a> {
             }
         }
         e
+    }
+
+    /// `cost_rescan` of `p` (as shown), estimated `e`.
+    pub(crate) fn rescan(&self, p: &'a Plan, e: Est, lvl: usize) -> (f64, f64) {
+        self.cp.rescan(shown(p, lvl).p, e)
     }
 
     /// `calc_joinrel_size_estimate`: the rows of a join of `o` and `i`

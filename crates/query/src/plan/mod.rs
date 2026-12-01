@@ -51,6 +51,7 @@ pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 mod inherit;
+mod joinpath;
 
 use inherit::expand_inherited_tables;
 
@@ -606,7 +607,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     } else {
         p.collect_needed();
         let mut top_quals = Vec::new();
-        if let Some(w) = q.jointree.quals.clone() {
+        let search = p.join_search(&mut top_quals);
+        if search.is_none()
+            && let Some(w) = q.jointree.quals.clone()
+        {
             let mut cs = Vec::new();
             conjuncts(w, &mut cs);
             let mut nulls = BTreeSet::new();
@@ -626,7 +630,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         p.prepare_scans();
 
         let mut child: Option<Plan> = None;
-        for n in &q.jointree.fromlist {
+        let searched = search.is_some();
+        if let Some(s) = search {
+            child = Some(p.plan_join_search(s)?);
+        }
+        for n in q.jointree.fromlist.iter().filter(|_| !searched) {
             // A function reading earlier FROM items (LATERAL) runs per row of
             // the join so far.
             if let JoinNode::Rel(rti) = n
