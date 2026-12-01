@@ -271,8 +271,8 @@ fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oid, Oid, i32
         match e {
             Expr::Const(c) => {
                 typ_coll(c.consttype, c.constcollid);
-                if let Some(v) = &c.value {
-                    let o = v.as_oid();
+                if let Some(types::Datum::ByVal(w)) = &c.value {
+                    let o = *w as Oid;
                     let found = match c.consttype {
                         24 | 2202 => cat.proc(o).map(|_| PG_PROC),
                         2203 | 2204 => cat.oper(o).map(|_| PG_OPERATOR),
