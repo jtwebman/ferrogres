@@ -283,6 +283,11 @@ fn node(s: &mut Out, e: &Expr) {
                 r.relabelformat as i32
             );
         }
+        Expr::Collate(c) => {
+            s.push_str("{COLLATEEXPR :arg ");
+            node(s, &c.arg);
+            w!(" :collOid {} :location -1}}", c.coll_oid);
+        }
         Expr::CoerceViaIO(c) => {
             s.push_str("{COERCEVIAIO :arg ");
             node(s, &c.arg);

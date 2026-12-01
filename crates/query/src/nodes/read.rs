@@ -374,6 +374,11 @@ impl<'a> Reader<'a> {
                 relabelformat: self.coercion_form("relabelformat")?,
                 location: self.location()?,
             }),
+            "COLLATEEXPR" => Expr::Collate(CollateExpr {
+                arg: self.expr_field("arg")?,
+                coll_oid: self.oid("collOid")?,
+                location: self.location()?,
+            }),
             "COERCEVIAIO" => Expr::CoerceViaIO(CoerceViaIO {
                 arg: self.expr_field("arg")?,
                 resulttype: self.oid("resulttype")?,

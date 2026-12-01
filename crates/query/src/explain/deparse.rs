@@ -215,6 +215,11 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// `generate_collation_name`.
+    fn collation_name(&self, c: storage::Oid) -> String {
+        crate::ruleutils::generate_collation_name(self.cat, self.sp, c)
+    }
+
     fn func_name(&self, f: storage::Oid) -> String {
         self.cat
             .proc(f)
@@ -537,6 +542,12 @@ impl<'a> Ex<'a> {
                 } else {
                     self.coercion(buf, &r.arg, r.resulttype, r.resulttypmod, ctx, lvl, prefix);
                 }
+            }
+            Expr::Collate(c) => {
+                buf.push('(');
+                self.expr(buf, &c.arg, ctx, lvl, prefix, showimplicit);
+                let _ = write!(buf, " COLLATE {}", self.collation_name(c.coll_oid));
+                buf.push(')');
             }
             Expr::CoerceViaIO(c) => {
                 if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {

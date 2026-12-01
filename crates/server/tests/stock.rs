@@ -1793,3 +1793,26 @@ fn indexscan() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 120, "{sum:?}");
 }
+
+/// P1-73: `sql/ruleutils.sql` (`pg_get_expr`, `pg_get_indexdef`,
+/// `pg_get_constraintdef`, COLLATE, and psql's `\d` on tables, indexes and
+/// sequences) through psql on fresh stock and ferrogres folders: identical
+/// output.
+#[test]
+fn ruleutils() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "ruleutils.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "ruleutils.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("Check constraints:") && a.contains("Sequence \"public.sq\""),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "ruleutils.sql: {}", first_diff(&a, &b));
+}

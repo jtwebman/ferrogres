@@ -178,7 +178,30 @@ impl ParseState<'_> {
                     location: Loc(t.location),
                 }))
             }
-            Node::CollateClause(c) => Err(self.pos(not_supported("COLLATE"), c.location)),
+            Node::CollateClause(c) => {
+                // matches parse_expr.c transformCollateClause
+                let arg = self.transform_expr(c.arg.as_ref().unwrap())?;
+                let argtype = arg.typ();
+                if argtype != UNKNOWN
+                    && self.cx.cat.typ(argtype).is_none_or(|t| t.typcollation == 0)
+                {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "collations are not supported by type %s",
+                            self.cx.format_type(argtype)
+                        ),
+                        c.location,
+                    ));
+                }
+                let coll_oid = crate::indexcmds::collation_oid(self.cx.cat, &c.collname)
+                    .map_err(|e| self.pos(e, c.location))?;
+                Ok(Expr::Collate(CollateExpr {
+                    arg: Box::new(arg),
+                    coll_oid,
+                    location: Loc(c.location),
+                }))
+            }
             Node::SubLink(s) => self.transform_sub_link(s, None),
             Node::AArrayExpr(a) => self.transform_array_expr(a, 0, 0, -1),
             Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),

@@ -1,7 +1,7 @@
 //! Collation assignment: src/backend/parser/parse_collate.c. Leaves (Var,
 //! Const, CaseTestExpr) get their collation when they are made; this pass
 //! derives everything above them, bottom up. Only implicit collations
-//! exist (COLLATE isn't supported yet).
+//! exist (COLLATE gives Explicit).
 //!
 //! Not here: the "collation mismatch between implicit collations" error
 //! for ORDER BY of a conflicting expression (we leave the collation 0).
@@ -17,6 +17,8 @@ enum Strength {
     None,
     Implicit,
     Conflict,
+    /// COLLATE; two different explicit ones are an error upstream (not raised here).
+    Explicit,
 }
 
 /// `assign_collations_context`, minus locations (only used for errors).
@@ -72,6 +74,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::Func(f) => f.funccollid = c,
         Expr::Op(o) => o.opcollid = c,
         Expr::Relabel(r) => r.resultcollid = c,
+        Expr::Collate(_) => {}
         Expr::CoerceViaIO(r) => r.resultcollid = c,
         Expr::ArrayCoerce(r) => r.resultcollid = c,
         Expr::Case(k) => k.casecollid = c,
@@ -124,6 +127,13 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         _ => {}
     }
     let mut loc = NONE;
+    if let Expr::Collate(k) = e {
+        walk(cat, &mut k.arg);
+        return State {
+            collation: k.coll_oid,
+            strength: Strength::Explicit,
+        };
+    }
     if let Expr::Case(c) = e {
         // The test expression was done on its own (transformCaseExpr).
         if let Some(a) = &mut c.arg {

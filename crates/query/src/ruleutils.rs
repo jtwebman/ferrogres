@@ -1,0 +1,1128 @@
+//! Query-tree deparser: src/backend/utils/adt/ruleutils.c, the parts behind
+//! `pg_get_expr`, `pg_get_indexdef` and `pg_get_constraintdef` (what psql's
+//! `\d` calls). Expressions over one relation's columns only; no
+//! range-table namespaces, so no views/rules yet (`pg_get_viewdef` is a
+//! later slice). The plan-based printer EXPLAIN uses is `explain::deparse`.
+//!
+//! Not here: `get_func_sql_syntax` (COERCE_SQL_SYNTAX functions print as
+//! plain calls), sublinks, aggregates, window functions, foreign key and
+//! exclusion constraints, index reloptions/attoptions.
+
+use crate::exec::typeio::{self, IoCx, oid};
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use errors::Result;
+use parser::ast::{BoolExprType, BoolTestType, CoercionForm, MinMaxOp, NullTestType};
+use std::fmt::Write;
+use storage::Oid;
+use types::Datum;
+
+const PG_CATALOG_NSP: Oid = 11;
+const PRETTYINDENT_VAR: i32 = 4;
+const PRETTYINDENT_STD: i32 = 8;
+const PRETTYINDENT_LIMIT: i32 = 40;
+
+fn quote(s: &str) -> String {
+    guc::quote_identifier(s, false)
+}
+
+fn quote_qualified(nsp: Option<&str>, name: &str) -> String {
+    match nsp {
+        Some(n) => format!("{}.{}", quote(n), quote(name)),
+        None => quote(name),
+    }
+}
+
+/// `GET_PRETTY_FLAGS`: (PRETTYFLAG_PAREN, PRETTYFLAG_INDENT); the SCHEMA
+/// flag is the caller's.
+#[derive(Clone, Copy)]
+pub(crate) struct Pretty {
+    pub paren: bool,
+    pub indent: bool,
+}
+
+impl Pretty {
+    pub fn flags(pretty: bool) -> Pretty {
+        Pretty {
+            paren: pretty,
+            indent: true,
+        }
+    }
+}
+
+/// `deparse_context` over one relation (`deparse_context_for`).
+struct Dp<'a, 'b> {
+    io: &'a IoCx<'b>,
+    /// Var `varno` 1 is this relation (0 = none: `deparse_context_for` with NIL).
+    rel: Oid,
+    pretty: Pretty,
+    indent_level: i32,
+    buf: String,
+}
+
+/// `generate_collation_name`.
+pub(crate) fn generate_collation_name(
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    c: Oid,
+) -> String {
+    let Some(col) = cat.collation(c) else {
+        return "???".into();
+    };
+    let visible = col.collnamespace == PG_CATALOG_NSP || sp.path.contains(&col.collnamespace);
+    let nsp = (!visible)
+        .then(|| cat.namespace(col.collnamespace).map(|n| n.nspname.as_str()))
+        .flatten();
+    quote_qualified(nsp, &col.collname)
+}
+
+fn strip_implicit(e: &Expr) -> &Expr {
+    match e {
+        Expr::Relabel(r) if r.relabelformat == CoercionForm::ImplicitCast => strip_implicit(&r.arg),
+        Expr::Func(f) if f.funcformat == CoercionForm::ImplicitCast && !f.args.is_empty() => {
+            strip_implicit(&f.args[0])
+        }
+        Expr::CoerceViaIO(c) if c.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit(&c.arg)
+        }
+        Expr::CoerceToDomain(c) if c.coercionformat == CoercionForm::ImplicitCast => {
+            strip_implicit(&c.arg)
+        }
+        Expr::ArrayCoerce(c) if c.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit(&c.arg)
+        }
+        _ => e,
+    }
+}
+
+impl<'a, 'b> Dp<'a, 'b> {
+    fn cat(&self) -> &'a CatalogSnapshot {
+        self.io.cat
+    }
+
+    fn type_name(&self, t: Oid, typmod: i32) -> String {
+        let cx = crate::analyze::Cx {
+            cat: self.io.cat,
+            sp: self.io.sp,
+            dt: self.io.dt,
+            sql: "",
+            params: None,
+        };
+        crate::analyze::format_type_with_typemod(&cx, t, typmod)
+    }
+
+    fn visible(&self, nsp: Oid) -> bool {
+        // ponytail: namespace visibility instead of upstream's "would the
+        // parser pick this very function/operator"; differs only when an
+        // earlier schema hides it by an overloaded name.
+        nsp == PG_CATALOG_NSP || self.io.sp.path.contains(&nsp)
+    }
+
+    fn nsp_name(&self, nsp: Oid) -> &'a str {
+        self.cat()
+            .namespace(nsp)
+            .map_or("???", |n| n.nspname.as_str())
+    }
+
+    /// `generate_function_name`.
+    fn func_name(&self, f: Oid) -> String {
+        let Some(p) = self.cat().proc(f) else {
+            return "???".into();
+        };
+        let nsp = (!self.visible(p.pronamespace)).then(|| self.nsp_name(p.pronamespace));
+        quote_qualified(nsp, &p.proname)
+    }
+
+    /// `generate_operator_name`.
+    fn op_name(&self, opno: Oid) -> String {
+        let Some(o) = self.cat().oper(opno) else {
+            return "???".into();
+        };
+        if self.visible(o.oprnamespace) {
+            o.oprname.clone()
+        } else {
+            format!(
+                "OPERATOR({}.{})",
+                quote(self.nsp_name(o.oprnamespace)),
+                o.oprname
+            )
+        }
+    }
+
+    /// `appendContextKeyword`.
+    fn keyword(&mut self, s: &str, before: i32, after: i32, plus: i32) {
+        if !self.pretty.indent {
+            self.buf.push_str(s);
+            return;
+        }
+        self.indent_level += before;
+        while self.buf.ends_with(' ') {
+            self.buf.pop();
+        }
+        self.buf.push('\n');
+        let amount = if self.indent_level < PRETTYINDENT_LIMIT {
+            self.indent_level.max(0) + plus
+        } else {
+            let a = PRETTYINDENT_LIMIT
+                + (self.indent_level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
+            a % PRETTYINDENT_LIMIT + plus
+        };
+        for _ in 0..amount.max(0) {
+            self.buf.push(' ');
+        }
+        self.buf.push_str(s);
+        self.indent_level = (self.indent_level + after).max(0);
+    }
+
+    fn simple_binary_op(&self, e: &Expr) -> Option<String> {
+        if let Expr::Op(o) = e
+            && o.args.len() == 2
+        {
+            let op = self.op_name(o.opno);
+            if op.len() == 1 {
+                return Some(op);
+            }
+        }
+        None
+    }
+
+    /// `isSimpleNode`.
+    fn is_simple(&self, node: &Expr, parent: &Expr) -> bool {
+        use Expr::*;
+        let cast_parent = |p: &Expr| match p {
+            Func(f) => !matches!(
+                f.funcformat,
+                CoercionForm::ExplicitCast | CoercionForm::ImplicitCast | CoercionForm::SqlSyntax
+            ),
+            _ => false,
+        };
+        // The parents whose own punctuation delimits their arguments.
+        let delimiting = |p: &Expr| {
+            matches!(
+                p,
+                SubscriptingRef(_)
+                    | Array(_)
+                    | Coalesce(_)
+                    | MinMax(_)
+                    | Aggref(_)
+                    | WindowFunc(_)
+                    | Case(_)
+            ) || matches!(p, Op(o) if o.kind == OpKind::NullIf)
+        };
+        match node {
+            Var(_) | Const(_) | Param(_) | CoerceToDomainValue(_) => true,
+            SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | SqlValueFunction(_)
+            | NextValue(_) | Aggref(_) | WindowFunc(_) | Func(_) | Case(_) => true,
+            CoerceToDomain(c) => self.is_simple(&c.arg, node),
+            Relabel(c) => self.is_simple(&c.arg, node),
+            CoerceViaIO(c) => self.is_simple(&c.arg, node),
+            ArrayCoerce(c) => self.is_simple(&c.arg, node),
+            Collate(_) => false,
+            Op(o) if o.kind == OpKind::NullIf => true,
+            Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) => {
+                if self.pretty.paren
+                    && let Op(po) = parent
+                    && po.kind == OpKind::Op
+                    && matches!(node, Op(o) if o.kind == OpKind::Op)
+                {
+                    let Some(op) = self.simple_binary_op(node) else {
+                        return false;
+                    };
+                    let lo = |s: &str| s.starts_with(['+', '-']);
+                    let hi = |s: &str| s.starts_with(['*', '/', '%']);
+                    if !(lo(&op) || hi(&op)) {
+                        return false;
+                    }
+                    let Some(pop) = self.simple_binary_op(parent) else {
+                        return false;
+                    };
+                    if !(lo(&pop) || hi(&pop)) {
+                        return false;
+                    }
+                    if hi(&op) && lo(&pop) {
+                        return true;
+                    }
+                    if lo(&op) && hi(&pop) {
+                        return false;
+                    }
+                    // Same priority: parens only needed for a - (b - c).
+                    return std::ptr::eq(node, &po.args[0]);
+                }
+                match parent {
+                    Func(_) => cast_parent(parent),
+                    Bool(_) => true,
+                    p if delimiting(p) => true,
+                    _ => false,
+                }
+            }
+            Bool(b) => match parent {
+                Bool(pb) => {
+                    self.pretty.paren
+                        && match b.boolop {
+                            BoolExprType::Not | BoolExprType::And => true,
+                            BoolExprType::Or => pb.boolop == BoolExprType::Or,
+                        }
+                }
+                Func(_) => cast_parent(parent),
+                p => delimiting(p),
+            },
+            _ => false,
+        }
+    }
+
+    /// `get_rule_expr_paren`.
+    fn expr_paren(&mut self, node: &Expr, showimplicit: bool, parent: &Expr) {
+        let need = self.pretty.paren && !self.is_simple(node, parent);
+        if need {
+            self.buf.push('(');
+        }
+        self.expr(node, showimplicit);
+        if need {
+            self.buf.push(')');
+        }
+    }
+
+    fn list(&mut self, es: &[Expr]) {
+        for (i, e) in es.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.expr(e, true);
+        }
+    }
+
+    fn open(&mut self) {
+        if !self.pretty.paren {
+            self.buf.push('(');
+        }
+    }
+
+    fn close(&mut self) {
+        if !self.pretty.paren {
+            self.buf.push(')');
+        }
+    }
+
+    /// `get_coercion_expr`.
+    fn coercion(&mut self, arg: &Expr, t: Oid, typmod: i32, parent: &Expr) {
+        match arg {
+            Expr::Const(c) if c.consttype == t && c.consttypmod == -1 => self.constant(c, -1),
+            _ => {
+                self.open();
+                self.expr_paren(arg, false, parent);
+                self.close();
+            }
+        }
+        let _ = write!(self.buf, "::{}", self.type_name(t, typmod));
+    }
+
+    /// `get_const_expr`.
+    fn constant(&mut self, c: &Const, showtype: i32) {
+        let Some(d) = &c.value else {
+            self.buf.push_str("NULL");
+            if showtype >= 0 {
+                let t = self.type_name(c.consttype, c.consttypmod);
+                let _ = write!(self.buf, "::{t}");
+                self.const_collation(c);
+            }
+            return;
+        };
+        let ext = self.const_text(c, d);
+        let mut needlabel = false;
+        match c.consttype {
+            types::typoid::INT4 => {
+                if ext.starts_with('-') {
+                    let _ = write!(self.buf, "'{ext}'");
+                    needlabel = true;
+                } else {
+                    self.buf.push_str(&ext);
+                }
+            }
+            oid::NUMERIC => {
+                if ext.starts_with(|ch: char| ch.is_ascii_digit()) && ext.contains(['e', 'E', '.'])
+                {
+                    self.buf.push_str(&ext);
+                } else {
+                    let _ = write!(self.buf, "'{ext}'");
+                    needlabel = true;
+                }
+            }
+            types::typoid::BOOL => self.buf.push_str(if ext == "t" { "true" } else { "false" }),
+            _ => {
+                // simple_quote_literal
+                self.buf.push('\'');
+                for ch in ext.chars() {
+                    if ch == '\'' || ch == '\\' {
+                        self.buf.push(ch);
+                    }
+                    self.buf.push(ch);
+                }
+                self.buf.push('\'');
+            }
+        }
+        if showtype < 0 {
+            return;
+        }
+        match c.consttype {
+            types::typoid::BOOL | oid::UNKNOWN => needlabel = false,
+            types::typoid::INT4 => {}
+            oid::NUMERIC => needlabel |= c.consttypmod >= 0,
+            _ => needlabel = true,
+        }
+        if needlabel || showtype > 0 {
+            let t = self.type_name(c.consttype, c.consttypmod);
+            let _ = write!(self.buf, "::{t}");
+        }
+        self.const_collation(c);
+    }
+
+    fn const_text(&self, c: &Const, d: &Datum) -> String {
+        if c.consttype == oid::UNKNOWN {
+            String::from_utf8_lossy(d.as_bytes())
+                .trim_end_matches('\0')
+                .to_string()
+        } else {
+            typeio::output(self.io, c.consttype, d).unwrap_or_default()
+        }
+    }
+
+    fn const_collation(&mut self, c: &Const) {
+        if c.constcollid != 0
+            && c.constcollid != self.cat().typ(c.consttype).map_or(0, |t| t.typcollation)
+        {
+            let n = generate_collation_name(self.cat(), self.io.sp, c.constcollid);
+            let _ = write!(self.buf, " COLLATE {n}");
+        }
+    }
+
+    fn var(&mut self, v: &Var) {
+        let cat = self.cat();
+        if self.rel == 0 || v.varno != 1 {
+            self.buf.push_str("???");
+            return;
+        }
+        if v.varattno == 0 {
+            let n = cat.rel(self.rel).map_or("???", |r| r.relname.as_str());
+            self.buf.push_str(&quote(n));
+        } else {
+            let n = cat
+                .attribute(self.rel, v.varattno)
+                .map_or("???", |a| a.attname.as_str());
+            self.buf.push_str(&quote(n));
+        }
+    }
+
+    /// `get_func_expr`.
+    fn func(&mut self, e: &Expr, f: &FuncExpr, showimplicit: bool) {
+        use CoercionForm::*;
+        if f.funcformat == ImplicitCast && !showimplicit {
+            self.expr_paren(&f.args[0], false, e);
+            return;
+        }
+        if matches!(f.funcformat, ExplicitCast | ImplicitCast) {
+            // exprIsLengthCoercion: a typmod argument after the value.
+            let typmod = match f.args.get(1) {
+                Some(Expr::Const(Const {
+                    consttype: types::typoid::INT4,
+                    value: Some(d),
+                    ..
+                })) => d.as_i32(),
+                _ => -1,
+            };
+            self.coercion(&f.args[0], f.funcresulttype, typmod, e);
+            return;
+        }
+        let _ = write!(self.buf, "{}(", self.func_name(f.funcid));
+        let n = f.args.len();
+        for (i, a) in f.args.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            if f.funcvariadic && i + 1 == n {
+                self.buf.push_str("VARIADIC ");
+            }
+            self.expr(a, true);
+        }
+        self.buf.push(')');
+    }
+
+    /// `get_rule_expr`.
+    fn expr(&mut self, e: &Expr, showimplicit: bool) {
+        match e {
+            Expr::Var(v) => self.var(v),
+            Expr::Const(c) => self.constant(c, 0),
+            Expr::Func(f) => self.func(e, f, showimplicit),
+            Expr::NamedArg(n) => {
+                let _ = write!(self.buf, "{} => ", quote(&n.name));
+                self.expr(&n.arg, showimplicit);
+            }
+            Expr::Op(o) => match o.kind {
+                OpKind::Op => {
+                    self.open();
+                    if o.args.len() == 2 {
+                        self.expr_paren(&o.args[0], true, e);
+                        let _ = write!(self.buf, " {} ", self.op_name(o.opno));
+                        self.expr_paren(&o.args[1], true, e);
+                    } else {
+                        let _ = write!(self.buf, "{} ", self.op_name(o.opno));
+                        self.expr_paren(&o.args[0], true, e);
+                    }
+                    self.close();
+                }
+                OpKind::Distinct => {
+                    self.open();
+                    self.expr_paren(&o.args[0], true, e);
+                    self.buf.push_str(" IS DISTINCT FROM ");
+                    self.expr_paren(&o.args[1], true, e);
+                    self.close();
+                }
+                OpKind::NullIf => {
+                    self.buf.push_str("NULLIF(");
+                    self.list(&o.args);
+                    self.buf.push(')');
+                }
+            },
+            Expr::ScalarArrayOp(o) => {
+                self.open();
+                self.expr_paren(&o.args[0], true, e);
+                let _ = write!(
+                    self.buf,
+                    " {} {} (",
+                    self.op_name(o.opno),
+                    if o.use_or { "ANY" } else { "ALL" }
+                );
+                self.expr_paren(&o.args[1], true, e);
+                self.buf.push(')');
+                self.close();
+            }
+            Expr::Bool(b) => {
+                self.open();
+                match b.boolop {
+                    BoolExprType::Not => {
+                        self.buf.push_str("NOT ");
+                        self.expr_paren(&b.args[0], false, e);
+                    }
+                    op => {
+                        let sep = if op == BoolExprType::And {
+                            " AND "
+                        } else {
+                            " OR "
+                        };
+                        for (i, a) in b.args.iter().enumerate() {
+                            if i > 0 {
+                                self.buf.push_str(sep);
+                            }
+                            self.expr_paren(a, false, e);
+                        }
+                    }
+                }
+                self.close();
+            }
+            Expr::Relabel(r) => {
+                if r.relabelformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr_paren(&r.arg, false, e);
+                } else {
+                    self.coercion(&r.arg, r.resulttype, r.resulttypmod, e);
+                }
+            }
+            Expr::CoerceViaIO(c) => {
+                if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr_paren(&c.arg, false, e);
+                } else {
+                    self.coercion(&c.arg, c.resulttype, -1, e);
+                }
+            }
+            Expr::ArrayCoerce(c) => {
+                if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr_paren(&c.arg, false, e);
+                } else {
+                    self.coercion(&c.arg, c.resulttype, c.resulttypmod, e);
+                }
+            }
+            Expr::CoerceToDomain(c) => {
+                if c.coercionformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(&c.arg, false);
+                } else {
+                    self.coercion(&c.arg, c.resulttype, c.resulttypmod, e);
+                }
+            }
+            Expr::Collate(c) => {
+                self.open();
+                self.expr_paren(&c.arg, showimplicit, e);
+                let n = generate_collation_name(self.cat(), self.io.sp, c.coll_oid);
+                let _ = write!(self.buf, " COLLATE {n}");
+                self.close();
+            }
+            Expr::Case(c) => {
+                self.keyword("CASE", 0, PRETTYINDENT_VAR, 0);
+                if let Some(a) = &c.arg {
+                    self.buf.push(' ');
+                    self.expr(a, true);
+                }
+                for w in &c.args {
+                    let mut test = &w.expr;
+                    if c.arg.is_some()
+                        && let Expr::Op(o) = test
+                        && o.args.len() == 2
+                        && matches!(strip_implicit(&o.args[0]), Expr::CaseTest(_))
+                    {
+                        test = &o.args[1];
+                    }
+                    if !self.pretty.indent {
+                        self.buf.push(' ');
+                    }
+                    self.keyword("WHEN ", 0, 0, 0);
+                    self.expr(test, false);
+                    self.buf.push_str(" THEN ");
+                    self.expr(&w.result, true);
+                }
+                if !self.pretty.indent {
+                    self.buf.push(' ');
+                }
+                self.keyword("ELSE ", 0, 0, 0);
+                self.expr(&c.defresult, true);
+                if !self.pretty.indent {
+                    self.buf.push(' ');
+                }
+                self.keyword("END", -PRETTYINDENT_VAR, 0, 0);
+            }
+            Expr::CaseTest(_) => self.buf.push_str("CASE_TEST_EXPR"),
+            Expr::Array(a) => {
+                self.buf.push_str("ARRAY[");
+                self.list(&a.elements);
+                self.buf.push(']');
+                if a.elements.is_empty() {
+                    let _ = write!(self.buf, "::{}", self.type_name(a.array_typeid, -1));
+                }
+            }
+            Expr::Coalesce(c) => {
+                self.buf.push_str("COALESCE(");
+                self.list(&c.args);
+                self.buf.push(')');
+            }
+            Expr::MinMax(m) => {
+                self.buf.push_str(if m.op == MinMaxOp::IsGreatest {
+                    "GREATEST("
+                } else {
+                    "LEAST("
+                });
+                self.list(&m.args);
+                self.buf.push(')');
+            }
+            Expr::SubscriptingRef(s) => {
+                let need = !matches!(s.refexpr, Expr::Var(_));
+                if need {
+                    self.buf.push('(');
+                }
+                self.expr(&s.refexpr, showimplicit);
+                if need {
+                    self.buf.push(')');
+                }
+                for (i, u) in s.refupperindexpr.iter().enumerate() {
+                    self.buf.push('[');
+                    if let Some(Some(l)) = s.reflowerindexpr.get(i) {
+                        self.expr(l, false);
+                    }
+                    if !s.reflowerindexpr.is_empty() {
+                        self.buf.push(':');
+                    }
+                    if let Some(u) = u {
+                        self.expr(u, false);
+                    }
+                    self.buf.push(']');
+                }
+            }
+            Expr::NullTest(n) => {
+                self.open();
+                self.expr_paren(&n.arg, true, e);
+                self.buf.push_str(match n.nulltesttype {
+                    NullTestType::IsNull => " IS NULL",
+                    NullTestType::IsNotNull => " IS NOT NULL",
+                });
+                self.close();
+            }
+            Expr::BooleanTest(b) => {
+                self.open();
+                self.expr_paren(&b.arg, false, e);
+                self.buf.push_str(match b.booltesttype {
+                    BoolTestType::IsTrue => " IS TRUE",
+                    BoolTestType::IsNotTrue => " IS NOT TRUE",
+                    BoolTestType::IsFalse => " IS FALSE",
+                    BoolTestType::IsNotFalse => " IS NOT FALSE",
+                    BoolTestType::IsUnknown => " IS UNKNOWN",
+                    BoolTestType::IsNotUnknown => " IS NOT UNKNOWN",
+                });
+                self.close();
+            }
+            Expr::CoerceToDomainValue(_) => self.buf.push_str("VALUE"),
+            Expr::SqlValueFunction(s) => {
+                use parser::ast::SqlValueFunctionOp as S;
+                let m = s.typmod;
+                let _ = match s.op {
+                    S::CurrentDate => write!(self.buf, "CURRENT_DATE"),
+                    S::CurrentTime => write!(self.buf, "CURRENT_TIME"),
+                    S::CurrentTimeN => write!(self.buf, "CURRENT_TIME({m})"),
+                    S::CurrentTimestamp => write!(self.buf, "CURRENT_TIMESTAMP"),
+                    S::CurrentTimestampN => write!(self.buf, "CURRENT_TIMESTAMP({m})"),
+                    S::Localtime => write!(self.buf, "LOCALTIME"),
+                    S::LocaltimeN => write!(self.buf, "LOCALTIME({m})"),
+                    S::Localtimestamp => write!(self.buf, "LOCALTIMESTAMP"),
+                    S::LocaltimestampN => write!(self.buf, "LOCALTIMESTAMP({m})"),
+                    S::CurrentRole => write!(self.buf, "CURRENT_ROLE"),
+                    S::CurrentUser => write!(self.buf, "CURRENT_USER"),
+                    S::User => write!(self.buf, "USER"),
+                    S::SessionUser => write!(self.buf, "SESSION_USER"),
+                    S::CurrentCatalog => write!(self.buf, "CURRENT_CATALOG"),
+                    _ => write!(self.buf, "CURRENT_SCHEMA"),
+                };
+            }
+            Expr::NextValue(n) => {
+                let cat = self.cat();
+                let name = cat.rel(n.seqid).map_or_else(
+                    || "???".to_string(),
+                    |r| {
+                        let nsp = (!cat.relation_is_visible(self.io.sp, r.oid))
+                            .then(|| self.nsp_name(r.relnamespace));
+                        quote_qualified(nsp, &r.relname)
+                    },
+                );
+                self.buf.push_str("nextval(");
+                self.constant_text(&name);
+                self.buf.push(')');
+            }
+            // ponytail: no sublinks, aggregates, windows or params in the
+            // relation-level expressions this serves (views: next slice).
+            Expr::Param(_)
+            | Expr::Aggref(_)
+            | Expr::WindowFunc(_)
+            | Expr::SubLink(_)
+            | Expr::SubPlan(_) => self.buf.push_str("???"),
+        }
+    }
+
+    /// `simple_quote_literal`.
+    fn constant_text(&mut self, s: &str) {
+        self.buf.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' || ch == '\\' {
+                self.buf.push(ch);
+            }
+            self.buf.push(ch);
+        }
+        self.buf.push('\'');
+    }
+}
+
+/// `deparse_expression_pretty` over relation `rel` (0: none).
+pub(crate) fn deparse_expression(io: &IoCx, e: &Expr, rel: Oid, pretty: Pretty) -> String {
+    let mut d = Dp {
+        io,
+        rel,
+        pretty,
+        indent_level: 0,
+        buf: String::new(),
+    };
+    d.expr(e, false);
+    d.buf
+}
+
+/// `looks_like_function`.
+fn looks_like_function(e: &Expr) -> bool {
+    match e {
+        Expr::Func(f) => f.funcformat == CoercionForm::ExplicitCall,
+        Expr::Coalesce(_)
+        | Expr::MinMax(_)
+        | Expr::SqlValueFunction(_)
+        | Expr::NextValue(_)
+        | Expr::Aggref(_)
+        | Expr::WindowFunc(_) => true,
+        Expr::Op(o) => o.kind == OpKind::NullIf,
+        _ => false,
+    }
+}
+
+/// `pg_get_expr_worker`: the text is a stored node tree (an expression or
+/// a list of them).
+pub(crate) fn get_expr(
+    io: &IoCx,
+    text: &str,
+    relid: Oid,
+    pretty: Pretty,
+) -> Result<Option<String>> {
+    if relid != 0 && io.cat.rel(relid).is_none() {
+        return Ok(None);
+    }
+    let es = if text.trim_start().starts_with('(') {
+        crate::nodes::read::string_to_list(text)?
+    } else {
+        vec![crate::nodes::read::string_to_node(text)?]
+    };
+    Ok(Some(
+        es.iter()
+            .map(|e| deparse_expression(io, e, relid, pretty))
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
+}
+
+/// `pg_get_indexdef_worker`, without exclusion constraints, reloptions,
+/// tablespaces and attoptions. `colno` 0 = whole index; otherwise just
+/// that column (1-based).
+pub(crate) fn get_indexdef(
+    io: &IoCx,
+    indexrelid: Oid,
+    colno: i32,
+    attrs_only: bool,
+    pretty: Pretty,
+) -> Result<Option<String>> {
+    let cat = io.cat;
+    let (Some(idx), Some(idxrel)) = (cat.index(indexrelid), cat.rel(indexrelid)) else {
+        return Ok(None);
+    };
+    let Some(am) = cat.am(idxrel.relam) else {
+        return Ok(None);
+    };
+    let Some(tbl) = cat.rel(idx.indrelid) else {
+        return Ok(None);
+    };
+    let exprs = match &idx.indexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let mut exprs = exprs.iter();
+    let mut buf = String::new();
+    if !attrs_only {
+        let nsp = cat
+            .namespace(tbl.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
+        let _ = write!(
+            buf,
+            "CREATE {}INDEX {} ON {}{}.{} USING {} (",
+            if idx.indisunique { "UNIQUE " } else { "" },
+            quote(&idxrel.relname),
+            if idxrel.relkind == b'I' { "ONLY " } else { "" },
+            quote(nsp),
+            quote(&tbl.relname),
+            quote(&am.amname)
+        );
+    }
+    let mut sep = "";
+    for keyno in 0..idx.indnatts as usize {
+        let attnum = idx.indkey[keyno];
+        if colno == 0 && keyno == idx.indnkeyatts as usize {
+            buf.push_str(") INCLUDE (");
+            sep = "";
+        }
+        if colno == 0 {
+            buf.push_str(sep);
+        }
+        sep = ", ";
+        let show = colno == 0 || colno as usize == keyno + 1;
+        let (keytype, keycoll);
+        if attnum != 0 {
+            let Some(a) = cat.attribute(idx.indrelid, attnum) else {
+                return Ok(None);
+            };
+            if show {
+                buf.push_str(&quote(&a.attname));
+            }
+            keytype = a.atttypid;
+            keycoll = a.attcollation;
+        } else {
+            let Some(k) = exprs.next() else {
+                return Ok(None);
+            };
+            let s = deparse_expression(io, k, idx.indrelid, pretty);
+            if show {
+                if looks_like_function(k) {
+                    buf.push_str(&s);
+                } else {
+                    let _ = write!(buf, "({s})");
+                }
+            }
+            keytype = k.typ();
+            keycoll = k.collation();
+        }
+        if !attrs_only && keyno < idx.indnkeyatts as usize && show {
+            let opt = idx.indoption[keyno];
+            let indcoll = idx.indcollation[keyno];
+            if indcoll != 0 && indcoll != keycoll {
+                let _ = write!(
+                    buf,
+                    " COLLATE {}",
+                    generate_collation_name(cat, io.sp, indcoll)
+                );
+            }
+            // get_opclass_name
+            let opc = idx.indclass[keyno];
+            if let Some(oc) = cat.opclass(opc)
+                && cat.default_opclass(keytype, oc.opcmethod)? != Some(opc)
+            {
+                if oc.opcnamespace == PG_CATALOG_NSP || io.sp.path.contains(&oc.opcnamespace) {
+                    let _ = write!(buf, " {}", quote(&oc.opcname));
+                } else {
+                    let n = cat
+                        .namespace(oc.opcnamespace)
+                        .map_or("", |n| n.nspname.as_str());
+                    let _ = write!(buf, " {}.{}", quote(n), quote(&oc.opcname));
+                }
+            }
+            // amcanorder: btree only here
+            if am.amname == "btree" {
+                if opt & 1 != 0 {
+                    buf.push_str(" DESC");
+                    if opt & 2 == 0 {
+                        buf.push_str(" NULLS LAST");
+                    }
+                } else if opt & 2 != 0 {
+                    buf.push_str(" NULLS FIRST");
+                }
+            }
+        }
+    }
+    if !attrs_only {
+        buf.push(')');
+        if idx.indnullsnotdistinct {
+            buf.push_str(" NULLS NOT DISTINCT");
+        }
+        if let Some(opts) = &idxrel.reloptions {
+            let _ = write!(buf, " WITH ({})", flatten_reloptions(opts));
+        }
+        if let Some(p) = &idx.indpred {
+            let node = crate::nodes::read::string_to_node(p)?;
+            let _ = write!(
+                buf,
+                " WHERE {}",
+                deparse_expression(io, &node, idx.indrelid, pretty)
+            );
+        }
+    }
+    Ok(Some(buf))
+}
+
+/// `flatten_reloptions`: `name=value` pairs, the value quoted unless it is
+/// a plain identifier-like word.
+fn flatten_reloptions(opts: &[String]) -> String {
+    opts.iter()
+        .map(|o| {
+            let (k, v) = o.split_once('=').unwrap_or((o, ""));
+            let simple = !v.is_empty()
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+            let mut s = format!("{}=", quote(k));
+            if simple {
+                s.push_str(v);
+            } else {
+                s.push('\'');
+                for ch in v.chars() {
+                    if ch == '\'' || ch == '\\' {
+                        s.push(ch);
+                    }
+                    s.push(ch);
+                }
+                s.push('\'');
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `pg_get_constraintdef_worker` for CHECK, NOT NULL, PRIMARY KEY and
+/// UNIQUE.
+pub(crate) fn get_constraintdef(
+    io: &IoCx,
+    conoid: Oid,
+    full: bool,
+    pretty: Pretty,
+) -> Result<Option<String>> {
+    let cat = io.cat;
+    let Some(con) = cat.constraint(conoid) else {
+        return Ok(None);
+    };
+    let mut buf = String::new();
+    let relname = |relid: Oid| {
+        let r = cat.rel(relid);
+        quote_qualified(
+            r.and_then(|r| cat.namespace(r.relnamespace))
+                .map(|n| n.nspname.as_str()),
+            r.map_or("???", |r| r.relname.as_str()),
+        )
+    };
+    if full {
+        let _ = write!(
+            buf,
+            "ALTER TABLE {} ADD CONSTRAINT {} ",
+            relname(con.conrelid),
+            quote(&con.conname)
+        );
+    }
+    let cols = |keys: &[i16]| {
+        keys.iter()
+            .map(|&k| {
+                quote(
+                    cat.attribute(con.conrelid, k)
+                        .map_or("???", |a| a.attname.as_str()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    match con.contype {
+        b'p' | b'u' => {
+            buf.push_str(if con.contype == b'p' {
+                "PRIMARY KEY "
+            } else {
+                "UNIQUE "
+            });
+            let idx = cat.index(con.conindid);
+            if con.contype == b'u' && idx.is_some_and(|i| i.indnullsnotdistinct) {
+                buf.push_str("NULLS NOT DISTINCT ");
+            }
+            let keys = con.conkey.clone().unwrap_or_default();
+            let _ = write!(buf, "({})", cols(&keys).join(", "));
+            if let Some(i) = idx
+                && i.indnatts as usize > keys.len()
+            {
+                let _ = write!(
+                    buf,
+                    " INCLUDE ({})",
+                    cols(&i.indkey[keys.len()..]).join(", ")
+                );
+            }
+            if full
+                && let Some(r) = cat.rel(con.conindid)
+                && let Some(o) = &r.reloptions
+            {
+                let _ = write!(buf, " WITH ({})", flatten_reloptions(o));
+            }
+        }
+        b'c' => {
+            let e = crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or(""))?;
+            let s = deparse_expression(io, &e, con.conrelid, pretty);
+            let _ = write!(
+                buf,
+                "CHECK ({s}){}",
+                if con.connoinherit { " NO INHERIT" } else { "" }
+            );
+        }
+        b'n' => {
+            let keys = con.conkey.clone().unwrap_or_default();
+            let _ = write!(buf, "NOT NULL {}", cols(&keys).join(", "));
+            if con.connoinherit {
+                buf.push_str(" NO INHERIT");
+            }
+        }
+        // ponytail: foreign key (no pg_constraint columns for it yet) and
+        // exclusion constraints print as nothing.
+        _ => return Ok(None),
+    }
+    if con.condeferrable {
+        buf.push_str(" DEFERRABLE");
+    }
+    if con.condeferred {
+        buf.push_str(" INITIALLY DEFERRED");
+    }
+    if !con.conenforced {
+        buf.push_str(" NOT ENFORCED");
+    } else if !con.convalidated {
+        buf.push_str(" NOT VALID");
+    }
+    Ok(Some(buf))
+}
+
+fn text(d: &Option<Datum>) -> String {
+    String::from_utf8_lossy(d.as_ref().unwrap().as_bytes()).into_owned()
+}
+
+fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
+    Ok(r?.map(|s| Datum::from_bytes(s.as_bytes())))
+}
+
+pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
+    use crate::exec::funcs::Native::Scalar;
+    Some(match prosrc {
+        "pg_get_expr" => Scalar(|cx, a| {
+            if a[0].is_none() {
+                return Ok(None);
+            }
+            let rel = a[1].as_ref().map_or(0, |d| d.as_oid());
+            reply(get_expr(cx.io, &text(&a[0]), rel, Pretty::flags(false)))
+        }),
+        "pg_get_expr_ext" => Scalar(|cx, a| {
+            if a[0].is_none() {
+                return Ok(None);
+            }
+            let rel = a[1].as_ref().map_or(0, |d| d.as_oid());
+            let p = Pretty::flags(a[2].as_ref().is_some_and(|d| d.as_bool()));
+            reply(get_expr(cx.io, &text(&a[0]), rel, p))
+        }),
+        "pg_get_indexdef" => Scalar(|cx, a| {
+            let Some(i) = &a[0] else { return Ok(None) };
+            reply(get_indexdef(
+                cx.io,
+                i.as_oid(),
+                0,
+                false,
+                Pretty::flags(false),
+            ))
+        }),
+        "pg_get_indexdef_ext" => Scalar(move |cx, a| {
+            let Some(i) = &a[0] else { return Ok(None) };
+            let colno = a[1].as_ref().map_or(0, |d| d.as_i32());
+            let p = Pretty::flags(a[2].as_ref().is_some_and(|d| d.as_bool()));
+            reply(get_indexdef(cx.io, i.as_oid(), colno, colno != 0, p))
+        }),
+        "pg_get_constraintdef" => Scalar(|cx, a| {
+            let Some(c) = &a[0] else { return Ok(None) };
+            reply(get_constraintdef(
+                cx.io,
+                c.as_oid(),
+                false,
+                Pretty::flags(false),
+            ))
+        }),
+        "pg_get_constraintdef_ext" => Scalar(|cx, a| {
+            let Some(c) = &a[0] else { return Ok(None) };
+            let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
+            reply(get_constraintdef(cx.io, c.as_oid(), false, p))
+        }),
+        // namespace.c pg_table_is_visible: found by its unqualified name.
+        "pg_table_is_visible" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            let id = r.as_oid();
+            Ok(cx
+                .io
+                .cat
+                .rel(id)
+                .map(|_| Datum::from_bool(cx.io.cat.relation_is_visible(cx.io.sp, id))))
+        }),
+        // partition.c: no partitions yet, so a relation is its own only ancestor.
+        "pg_partition_ancestors" => crate::exec::funcs::Native::Set(|cx, a| {
+            let id = a[0].as_ref().map(|d| d.as_oid());
+            let ok = id.is_some_and(|i| {
+                cx.io
+                    .cat
+                    .rel(i)
+                    .is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I'))
+            });
+            let rows: Vec<Result<Vec<Option<Datum>>>> = if ok {
+                vec![Ok(vec![Some(Datum::from_oid(id.unwrap()))])]
+            } else {
+                vec![Ok(vec![None])]
+            };
+            Ok(Box::new(rows.into_iter()))
+        }),
+        // publicationcmds.c: there are no publications yet.
+        "pg_relation_is_publishable" => Scalar(|cx, a| {
+            Ok(a[0]
+                .as_ref()
+                .and_then(|d| cx.io.cat.rel(d.as_oid()))
+                .map(|_| Datum::from_bool(false)))
+        }),
+        // No extended statistics objects can exist yet (no CREATE STATISTICS).
+        "pg_get_statisticsobjdef_columns" => Scalar(|_, _| Ok(None)),
+        // partition.c: only a partition has a root.
+        "pg_partition_root" => Scalar(|_, _| Ok(None)),
+        _ => return None,
+    })
+}
