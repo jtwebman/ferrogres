@@ -269,7 +269,13 @@ impl Writer<'_> {
     }
 
     /// `_bt_sortaddtup`.
-    fn sortaddtup(p: &mut [u8], size: usize, t: &[u8], off: u16, newfirstdataitem: bool) -> Result<()> {
+    fn sortaddtup(
+        p: &mut [u8],
+        size: usize,
+        t: &[u8],
+        off: u16,
+        newfirstdataitem: bool,
+    ) -> Result<()> {
         let ok = if newfirstdataitem {
             let mut tt = t[..ITUP_HDR].to_vec();
             set_t_info(&mut tt, ITUP_HDR as u16);

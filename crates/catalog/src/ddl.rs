@@ -316,9 +316,13 @@ pub(crate) fn build_empty_btree(
     persistence: u8,
     allequalimage: bool,
 ) -> Result<()> {
-    heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, allequalimage))?;
+    heapam::init_block(c, loc, storage::Fork::Main, |p| {
+        btree_metapage(p, allequalimage)
+    })?;
     if persistence == b'u' {
-        heapam::init_block(c, loc, storage::Fork::Init, |p| btree_metapage(p, allequalimage))?;
+        heapam::init_block(c, loc, storage::Fork::Init, |p| {
+            btree_metapage(p, allequalimage)
+        })?;
     }
     Ok(())
 }
@@ -713,31 +717,29 @@ impl CatalogSnapshot {
             |typ| -> Result<Oid> { Ok(self.default_opclass(typ, BTREE_AM)?.unwrap_or(0)) };
         let int2v = |v: [i16; 2]| Some(make_array(21, 0, &v.map(Datum::from_i16), 2, b's'));
         let oidv = |v: [Oid; 2]| Some(make_array(26, 0, &v.map(Datum::from_oid), 4, b'i'));
-        rows.index.push(w.insert_row::<crate::PgIndex>(
-            vec![
-                ("indexrelid", oid(toast_index)),
-                ("indrelid", oid(toast_oid)),
-                ("indnatts", int2(2)),
-                ("indnkeyatts", int2(2)),
-                ("indisunique", boolean(true)),
-                ("indnullsnotdistinct", boolean(false)),
-                ("indisprimary", boolean(true)),
-                ("indisexclusion", boolean(false)),
-                ("indimmediate", boolean(true)),
-                ("indisclustered", boolean(false)),
-                ("indisvalid", boolean(true)),
-                ("indcheckxmin", boolean(false)),
-                ("indisready", boolean(true)),
-                ("indislive", boolean(true)),
-                ("indisreplident", boolean(false)),
-                ("indkey", int2v([1, 2])),
-                ("indcollation", oidv([0, 0])),
-                ("indclass", oidv([opclass(26)?, opclass(23)?])),
-                ("indoption", int2v([0, 0])),
-                ("indexprs", None),
-                ("indpred", None),
-            ],
-        )?);
+        rows.index.push(w.insert_row::<crate::PgIndex>(vec![
+            ("indexrelid", oid(toast_index)),
+            ("indrelid", oid(toast_oid)),
+            ("indnatts", int2(2)),
+            ("indnkeyatts", int2(2)),
+            ("indisunique", boolean(true)),
+            ("indnullsnotdistinct", boolean(false)),
+            ("indisprimary", boolean(true)),
+            ("indisexclusion", boolean(false)),
+            ("indimmediate", boolean(true)),
+            ("indisclustered", boolean(false)),
+            ("indisvalid", boolean(true)),
+            ("indcheckxmin", boolean(false)),
+            ("indisready", boolean(true)),
+            ("indislive", boolean(true)),
+            ("indisreplident", boolean(false)),
+            ("indkey", int2v([1, 2])),
+            ("indcollation", oidv([0, 0])),
+            ("indclass", oidv([opclass(26)?, opclass(23)?])),
+            ("indoption", int2v([0, 0])),
+            ("indexprs", None),
+            ("indpred", None),
+        ])?);
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 1), b'a')?;
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 2), b'a')?;
         w.depend((PG_CLASS, toast_oid, 0), (PG_CLASS, relid, 0), b'i')?;

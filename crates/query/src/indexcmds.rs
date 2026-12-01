@@ -14,6 +14,7 @@
 //! entries to every index. Index expressions in error details show the
 //! index column's name, not the deparsed expression.
 
+use crate::QueryCtx;
 use crate::analyze::collate::assign_expr_collations;
 use crate::analyze::{Cx, ExprKind, ParseState, not_supported};
 use crate::exec::expr::{ExprState, Layout, Row, compile};
@@ -21,7 +22,6 @@ use crate::exec::{ExecCx, typeio};
 use crate::nodes::Expr;
 use crate::nodes::out::{list_to_string, node_to_string};
 use crate::utility::{UtilityResult, reloptions_for};
-use crate::QueryCtx;
 use catalog::{CatalogSnapshot, CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 use errors::{Arg, PgError, Result, error, report, sqlstate};
 use parser::ast::{self, Node, ObjectType, ReindexObjectType, SortByDir, SortByNulls, Stmt};
@@ -90,7 +90,13 @@ fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
 
 /// indexcmds.c `makeObjectName`'s cousin `ChooseRelationName`: a name
 /// unused in `nsp`, with a number after `label` if needed.
-fn choose_relation_name(cat: &CatalogSnapshot, name1: &str, name2: &str, label: &str, nsp: Oid) -> String {
+fn choose_relation_name(
+    cat: &CatalogSnapshot,
+    name1: &str,
+    name2: &str,
+    label: &str,
+    nsp: Oid,
+) -> String {
     let mut pass = 0;
     let mut modlabel = label.to_string();
     loop {
@@ -111,15 +117,12 @@ fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
         }
         s[..n].to_string()
     };
-    let overhead = if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
+    let overhead =
+        if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
     let avail = NAMEDATALEN - 1 - overhead;
     let (mut n1, mut n2) = (name1.len(), name2.len());
     while n1 + n2 > avail {
-        if n1 > n2 {
-            n1 -= 1
-        } else {
-            n2 -= 1
-        }
+        if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }
     let mut s = clip(name1, n1);
     if !name2.is_empty() {
@@ -342,7 +345,13 @@ fn define_index(
     let colnames = index_column_names(&all);
     let name = match &stmt.idxname {
         Some(n) => n.clone(),
-        None => choose_relation_name(cat, &rel.relname, &index_name_addition(&colnames), "idx", namespace),
+        None => choose_relation_name(
+            cat,
+            &rel.relname,
+            &index_name_addition(&colnames),
+            "idx",
+            namespace,
+        ),
     };
     let am = stmt.access_method.as_deref().unwrap_or("btree");
     if cat.am_by_name(am).is_none() {
@@ -397,11 +406,20 @@ fn define_index(
                 .find(|a| a.attname == *n && !a.attisdropped)
                 .ok_or_else(|| {
                     ps.pos(
-                        error!(sqlstate::UNDEFINED_COLUMN, "column \"%s\" does not exist", n),
+                        error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" does not exist", n
+                        ),
                         loc,
                     )
                 })?;
-            (a.attnum, a.atttypid, a.attcollation, a.atttypmod, Some(a.clone()))
+            (
+                a.attnum,
+                a.atttypid,
+                a.attcollation,
+                a.atttypmod,
+                Some(a.clone()),
+            )
         } else {
             let raw = elem.expr.as_ref().unwrap();
             if !iskey {
@@ -472,7 +490,9 @@ fn define_index(
                 return Err(bad("including column does not support ASC/DESC options"));
             }
             if elem.nulls_ordering != SortByNulls::Default {
-                return Err(bad("including column does not support NULLS FIRST/LAST options"));
+                return Err(bad(
+                    "including column does not support NULLS FIRST/LAST options",
+                ));
             }
             collation = 0;
         } else {
@@ -486,7 +506,10 @@ fn define_index(
                             sqlstate::INDETERMINATE_COLLATION,
                             "could not determine which collation to use for index expression"
                         )
-                        .hint("Use the COLLATE clause to set the collation explicitly.", vec![]),
+                        .hint(
+                            "Use the COLLATE clause to set the collation explicitly.",
+                            vec![],
+                        ),
                         loc,
                     ));
                 }
@@ -636,7 +659,11 @@ fn heap_layout(cat: &CatalogSnapshot, relid: Oid) -> Layout {
 }
 
 /// `ExecOpenIndices`: the table's ready indexes, by OID.
-pub(crate) fn open_indexes(cat: &CatalogSnapshot, c: &storage::Cluster, relid: Oid) -> Result<Vec<IndexInfo>> {
+pub(crate) fn open_indexes(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    relid: Oid,
+) -> Result<Vec<IndexInfo>> {
     let rel = cat.rel(relid);
     if !rel.is_some_and(|r| r.relhasindex) {
         return Ok(Vec::new());
@@ -652,7 +679,12 @@ pub(crate) fn open_indexes(cat: &CatalogSnapshot, c: &storage::Cluster, relid: O
     Ok(out)
 }
 
-fn index_info(cat: &CatalogSnapshot, c: &storage::Cluster, index: Oid, layout: &Layout) -> Result<IndexInfo> {
+fn index_info(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+    layout: &Layout,
+) -> Result<IndexInfo> {
     let ind = cat.index(index).unwrap();
     let bt = cat.btree(c, index)?;
     let exprs = match &ind.indexprs {
@@ -660,7 +692,11 @@ fn index_info(cat: &CatalogSnapshot, c: &storage::Cluster, index: Oid, layout: &
         None => Vec::new(),
     };
     let pred = match &ind.indpred {
-        Some(s) => Some(compile(cat, &crate::nodes::read::string_to_node(s)?, layout)?),
+        Some(s) => Some(compile(
+            cat,
+            &crate::nodes::read::string_to_node(s)?,
+            layout,
+        )?),
         None => None,
     };
     let heap = ind.indrelid;
@@ -675,8 +711,17 @@ fn index_info(cat: &CatalogSnapshot, c: &storage::Cluster, index: Oid, layout: &
         })
         .collect();
     let key_types = (0..nkey)
-        .map(|i| cat.opclass(ind.indclass[i]).map_or(bt.atts[i].typid, |o| o.opcintype))
-        .map(|t| if cat.typ(t).is_some_and(|t| t.typtype == b'p') { 0 } else { t })
+        .map(|i| {
+            cat.opclass(ind.indclass[i])
+                .map_or(bt.atts[i].typid, |o| o.opcintype)
+        })
+        .map(|t| {
+            if cat.typ(t).is_some_and(|t| t.typtype == b'p') {
+                0
+            } else {
+                t
+            }
+        })
         .zip(&bt.atts)
         .map(|(t, a)| if t == 0 { a.typid } else { t })
         .collect();
@@ -686,7 +731,10 @@ fn index_info(cat: &CatalogSnapshot, c: &storage::Cluster, index: Oid, layout: &
         .map(|n| n.nspname.clone());
     Ok(IndexInfo {
         attnums: ind.indkey.clone(),
-        exprs: exprs.iter().map(|e| compile(cat, e, layout)).collect::<Result<_>>()?,
+        exprs: exprs
+            .iter()
+            .map(|e| compile(cat, e, layout))
+            .collect::<Result<_>>()?,
         pred,
         key_cols: cols.join(", "),
         key_types,
@@ -766,7 +814,12 @@ pub(crate) fn insert_entries(
 
 /// `index_build`: fill index `index` (empty, or a new file of REINDEX)
 /// from its table and update both relations' stats. Returns the catalogs.
-fn build_index(ctx: &QueryCtx, cat: &CatalogSnapshot, index: Oid, reindex: bool) -> Result<CatalogSnapshot> {
+fn build_index(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    index: Oid,
+    reindex: bool,
+) -> Result<CatalogSnapshot> {
     let x = ctx.xact;
     let c = x.cluster();
     let ind = cat.index(index).unwrap().clone();
@@ -948,11 +1001,17 @@ fn drop_index(
                 sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
                 "cannot drop %s because %s requires it",
                 m("index %s", errors::args![&relname]),
-                m("constraint %s on table %s", errors::args![&con.conname, table])
+                m(
+                    "constraint %s on table %s",
+                    errors::args![&con.conname, table]
+                )
             )
             .hint(
                 "You can drop %s instead.",
-                vec![m("constraint %s on table %s", errors::args![&con.conname, table])],
+                vec![m(
+                    "constraint %s on table %s",
+                    errors::args![&con.conname, table],
+                )],
             ));
         }
         targets.push(relid);
@@ -1057,4 +1116,3 @@ fn reindex(
     }
     Ok(snap)
 }
-

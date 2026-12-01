@@ -79,9 +79,9 @@ const BT_IS_POSTING: u16 = 0x2000;
 pub const INDEX_MAX_KEYS: usize = 32;
 
 /// `BTMaxItemSize` and `BTMaxItemSizeNoHeapTid` for 8 kB pages.
-pub const MAX_ITEM_SIZE: usize = maxalign_down(
-    (BLCKSZ - maxalign(page::HEADER_SIZE + 3 * ITEMID) - maxalign(OPAQUE)) / 3,
-) - TID_ALIGNED;
+pub const MAX_ITEM_SIZE: usize =
+    maxalign_down((BLCKSZ - maxalign(page::HEADER_SIZE + 3 * ITEMID) - maxalign(OPAQUE)) / 3)
+        - TID_ALIGNED;
 pub const MAX_ITEM_SIZE_NO_HEAP_TID: usize =
     maxalign_down((BLCKSZ - maxalign(page::HEADER_SIZE + 3 * ITEMID) - maxalign(OPAQUE)) / 3);
 
@@ -93,6 +93,9 @@ pub(crate) const fn maxalign_down(n: usize) -> usize {
 }
 
 pub type Page = Box<[u8; BLCKSZ]>;
+/// A leaf page reached by a descent: its block, a copy, and the path
+/// (parent block, downlink offset), root first.
+pub(crate) type Descent = (u32, Page, Vec<(u32, u16)>);
 
 pub(crate) fn new_page() -> Page {
     Box::new([0u8; BLCKSZ])
@@ -247,7 +250,10 @@ pub(crate) fn read_meta(p: &[u8], name: &str) -> Result<Meta> {
 }
 
 pub(crate) fn write_meta(p: &mut [u8], m: &Meta) {
-    for (i, w) in [m.root, m.level, m.fastroot, m.fastlevel].iter().enumerate() {
+    for (i, w) in [m.root, m.level, m.fastroot, m.fastlevel]
+        .iter()
+        .enumerate()
+    {
         let at = META + 8 + 4 * i;
         p[at..at + 4].copy_from_slice(&w.to_le_bytes());
     }
@@ -384,9 +390,7 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
     if size > INDEX_SIZE_MASK as usize {
         return Err(error!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "index row requires %zu bytes, maximum size is %zu",
-            size,
-            INDEX_SIZE_MASK as usize
+            "index row requires %zu bytes, maximum size is %zu", size, INDEX_SIZE_MASK as usize
         ));
     }
     let mut info = size as u16;
@@ -841,7 +845,13 @@ impl Rel<'_> {
         read_page(self.pool, self.c, self.ix, blk)
     }
     pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
-        let dst = (self.pool).page(&self.c.smgr, self.c.checksums(), self.ix.loc, Fork::Main, blk)?;
+        let dst = (self.pool).page(
+            &self.c.smgr,
+            self.c.checksums(),
+            self.ix.loc,
+            Fork::Main,
+            blk,
+        )?;
         dst.copy_from_slice(p);
         Ok(())
     }
@@ -886,7 +896,7 @@ impl Rel<'_> {
     /// `_bt_search` from the fast root: the leaf page for `key` and the
     /// path to it (parent block, downlink offset), root first. `None` for
     /// an empty index.
-    pub fn search(&self, key: &ScanInsert) -> Result<Option<(u32, Page, Vec<(u32, u16)>)>> {
+    pub fn search(&self, key: &ScanInsert) -> Result<Option<Descent>> {
         let (_, m) = self.meta()?;
         if m.root == P_NONE {
             return Ok(None);
@@ -936,5 +946,3 @@ pub(crate) fn read_page(pool: &Pool, c: &Cluster, ix: &BtIndex, blk: u32) -> Res
     }
     Ok(p)
 }
-
-

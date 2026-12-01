@@ -292,7 +292,8 @@ impl State<'_> {
         if perfect <= nkeyatts {
             return Ok((perfect, Strategy::Default));
         }
-        let perfect = keep_natts_fast(self.ix, self.lastleft(leftpage), self.firstright(rightpage))?;
+        let perfect =
+            keep_natts_fast(self.ix, self.lastleft(leftpage), self.firstright(rightpage))?;
         if perfect <= nkeyatts {
             return Ok((nkeyatts, Strategy::ManyDuplicates));
         }

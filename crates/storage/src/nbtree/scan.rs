@@ -245,7 +245,14 @@ impl<'a> BtScan<'a> {
                     false
                 }
                 (Some(arg), Some(v)) => {
-                    let c = call_cmp(&KeyCol { cmp: k.k.cmp, ..*col }, v, arg)?;
+                    let c = call_cmp(
+                        &KeyCol {
+                            cmp: k.k.cmp,
+                            ..*col
+                        },
+                        v,
+                        arg,
+                    )?;
                     match k.k.strategy {
                         BT_LESS => c < 0,
                         BT_LESS_EQUAL => c <= 0,

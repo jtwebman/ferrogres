@@ -293,7 +293,9 @@ impl ParseState<'_> {
             ExprKind::IndexExpression => {
                 Some("window functions are not allowed in index expressions")
             }
-            ExprKind::IndexPredicate => Some("window functions are not allowed in index predicates"),
+            ExprKind::IndexPredicate => {
+                Some("window functions are not allowed in index predicates")
+            }
             ExprKind::AlterColTransform => {
                 Some("window functions are not allowed in transform expressions")
             }

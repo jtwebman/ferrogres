@@ -159,7 +159,11 @@ fn describe(s: &Stock, db: u32, name: &str) -> Ix {
             keys,
             unique: f[3] == "t",
             nulls_not_distinct: false,
-            fillfactor: if f[5].contains("fillfactor=50") { 50 } else { 90 },
+            fillfactor: if f[5].contains("fillfactor=50") {
+                50
+            } else {
+                90
+            },
             deduplicate: !f[5].contains("deduplicate_items=off"),
         },
         heap_cols,
@@ -187,7 +191,9 @@ fn new_row(i: i64) -> Vec<Option<Datum>> {
     let d = (i % 11 != 0).then(|| Datum::from_i32((i % 13) as i32));
     vec![
         Some(Datum::from_i32(a)),
-        Some(Datum::from_bytes(format!("v{}", (i * 31) % 500).into_bytes())),
+        Some(Datum::from_bytes(
+            format!("v{}", (i * 31) % 500).into_bytes(),
+        )),
         Some(Datum::from_i64(100_000 + (i * 7919) % 30_000)),
         d,
     ]
@@ -239,7 +245,14 @@ fn builds_and_inserts_match_stock() {
         let _ = std::fs::remove_dir_all(d);
     }
     run(Command::new(bin.join("initdb"))
-        .args(["-U", "postgres", "--auth=trust", "--no-sync", "--no-instructions", "-D"])
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
         .arg(&ours));
     let s = Stock::at(&bin, ours.clone());
     s.start();
@@ -300,9 +313,15 @@ fn builds_and_inserts_match_stock() {
         let row = new_row(i);
         let tid = heapam::insert(&x, hloc, &hdesc, &row).unwrap();
         for ix in &ixs {
-            nbtree::insert::insert(&x, &ix.bt, hloc, &values(ix, &row), tid, ix.bt.unique, &|| {
-                panic!("unexpected duplicate in {}", ix.bt.name)
-            })
+            nbtree::insert::insert(
+                &x,
+                &ix.bt,
+                hloc,
+                &values(ix, &row),
+                tid,
+                ix.bt.unique,
+                &|| panic!("unexpected duplicate in {}", ix.bt.name),
+            )
             .unwrap();
         }
     }
@@ -311,7 +330,7 @@ fn builds_and_inserts_match_stock() {
     let all_a: Vec<i32> = rows
         .iter()
         .map(|r| r.1[0].as_ref().unwrap().as_i32())
-        .chain((1..=30000).map(|i| ((i * 7919) % 3000) as i32))
+        .chain((1..=30000).map(|i: i32| (i * 7919) % 3000))
         .collect();
     let want = all_a.iter().filter(|a| (100..=200).contains(*a)).count();
     use nbtree::scan::{BT_EQUAL, BT_GREATER_EQUAL, BT_LESS_EQUAL, BtScan, ScanKey};
@@ -329,13 +348,26 @@ fn builds_and_inserts_match_stock() {
         assert_eq!(got.len(), want, "t_a backward={backward}");
         let a: Vec<i32> = got
             .iter()
-            .map(|(_, t)| nbtree::deform(t, &ixs[0].bt.atts, 1).unwrap()[0].as_ref().unwrap().as_i32())
+            .map(|(_, t)| {
+                nbtree::deform(t, &ixs[0].bt.atts, 1).unwrap()[0]
+                    .as_ref()
+                    .unwrap()
+                    .as_i32()
+            })
             .collect();
-        assert!(a.windows(2).all(|w| if backward { w[0] >= w[1] } else { w[0] <= w[1] }));
+        assert!(
+            a.windows(2)
+                .all(|w| if backward { w[0] >= w[1] } else { w[0] <= w[1] })
+        );
         // t_ad (a, d desc nulls first): a = 5, in index order.
-        let got: Vec<Option<i32>> = BtScan::new(&c, &ixs[2].bt, vec![key(1, BT_EQUAL, 5)], backward)
-            .map(|r| nbtree::deform(&r.unwrap().1, &ixs[2].bt.atts, 2).unwrap()[1].as_ref().map(|d| d.as_i32()))
-            .collect();
+        let got: Vec<Option<i32>> =
+            BtScan::new(&c, &ixs[2].bt, vec![key(1, BT_EQUAL, 5)], backward)
+                .map(|r| {
+                    nbtree::deform(&r.unwrap().1, &ixs[2].bt.atts, 2).unwrap()[1]
+                        .as_ref()
+                        .map(|d| d.as_i32())
+                })
+                .collect();
         assert_eq!(got.len(), all_a.iter().filter(|&&a| a == 5).count());
         let mut sorted = got.clone();
         sorted.sort_by(|x, y| match (x, y) {

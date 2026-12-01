@@ -537,7 +537,11 @@ pub enum VacStatus {
 
 /// `HeapTupleSatisfiesVacuum` against `oldest_xmin` (no hint bits set,
 /// no multixacts).
-pub fn satisfies_vacuum(t: &HeapTuple, c: &Cluster, oldest_xmin: TransactionId) -> Result<VacStatus> {
+pub fn satisfies_vacuum(
+    t: &HeapTuple,
+    c: &Cluster,
+    oldest_xmin: TransactionId,
+) -> Result<VacStatus> {
     let m = t.infomask;
     let xmax_live = m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m);
     if !xmin_committed(m) {
@@ -627,7 +631,11 @@ pub fn satisfies_dirty(
 /// of a heap page holding a tuple, the line pointer of the root of its HOT
 /// chain (itself unless it's a heap-only tuple); 0 for the others.
 pub fn root_offsets(p: &[u8]) -> Vec<u16> {
-    let max = if page::is_new(p) { 0 } else { page::max_offset(p) };
+    let max = if page::is_new(p) {
+        0
+    } else {
+        page::max_offset(p)
+    };
     let mut root = vec![0u16; max as usize];
     let tuple = |n: u16| -> Option<&[u8]> {
         let lp = page::item_id(p, n);

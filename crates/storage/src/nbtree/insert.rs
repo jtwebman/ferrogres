@@ -81,15 +81,7 @@ pub fn insert(
         ..
     } = st;
     r.insertonpg(
-        blk,
-        page,
-        None,
-        &stack,
-        itup,
-        itemsz,
-        newitemoff,
-        postingoff,
-        false,
+        blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
     )
 }
 
@@ -164,7 +156,7 @@ fn pgaddtup(p: &mut [u8], size: usize, t: &[u8], off: u16, newfirstdataitem: boo
 
 impl Rel<'_> {
     /// `_bt_getroot` on an empty index for writing: a root leaf page.
-    fn new_root(&mut self) -> Result<(u32, Page, Vec<(u32, u16)>)> {
+    fn new_root(&mut self) -> Result<Descent> {
         let (mut mp, mut m) = self.meta()?;
         let (blk, mut p) = self.alloc()?;
         set_prev(&mut p[..], P_NONE);
@@ -211,13 +203,15 @@ impl Rel<'_> {
                     stricthigh = high;
                 }
             }
-            if result == 0 && st.key.scantid.is_some() {
+            if result == 0
+                && let Some(scantid) = st.key.scantid
+            {
                 if st.postingoff != 0 {
                     return Err(error!(
                         sqlstate::INDEX_CORRUPTED,
                         "table tid from new index tuple (%u,%u) cannot find insert offset between offsets %u and %u of block %u in index \"%s\"",
-                        st.key.scantid.unwrap().0,
-                        st.key.scantid.unwrap().1 as u32,
+                        scantid.0,
+                        scantid.1 as u32,
                         low as u32,
                         stricthigh as u32,
                         st.blk,
@@ -661,10 +655,8 @@ impl Rel<'_> {
             if i == newitemoff {
                 if newitemonleft {
                     if !pgaddtup(&mut left[..], newitemsz, newitem, afterleftoff, false) {
-                        return Err(self.split_failed(
-                            "failed to add new item to the left sibling",
-                            origblk,
-                        ));
+                        return Err(self
+                            .split_failed("failed to add new item to the left sibling", origblk));
                     }
                     afterleftoff += 1;
                 } else {
@@ -675,10 +667,8 @@ impl Rel<'_> {
                         afterrightoff,
                         afterrightoff == minusinfoff,
                     ) {
-                        return Err(self.split_failed(
-                            "failed to add new item to the right sibling",
-                            origblk,
-                        ));
+                        return Err(self
+                            .split_failed("failed to add new item to the right sibling", origblk));
                     }
                     afterrightoff += 1;
                 }
@@ -706,18 +696,16 @@ impl Rel<'_> {
             }
             i += 1;
         }
-        if i <= newitemoff {
-            if !pgaddtup(
+        if i <= newitemoff
+            && !pgaddtup(
                 &mut right[..],
                 newitemsz,
                 newitem,
                 afterrightoff,
                 afterrightoff == minusinfoff,
-            ) {
-                return Err(
-                    self.split_failed("failed to add new item to the right sibling", origblk)
-                );
-            }
+            )
+        {
+            return Err(self.split_failed("failed to add new item to the right sibling", origblk));
         }
         let mut sib = None;
         if !isrightmost {
@@ -830,7 +818,12 @@ impl Rel<'_> {
 
     /// `_bt_getstackbuf`: the parent page holding the downlink to `child`,
     /// near offset `start` of page `blk` or to its right.
-    fn getstackbuf(&self, mut blk: u32, mut start: u16, child: u32) -> Result<Option<(u32, u16, Page)>> {
+    fn getstackbuf(
+        &self,
+        mut blk: u32,
+        mut start: u16,
+        child: u32,
+    ) -> Result<Option<(u32, u16, Page)>> {
         loop {
             let p = self.read(blk)?;
             if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
@@ -1044,7 +1037,12 @@ fn dedup_pass(
     newpage[0..8].copy_from_slice(&page[0..8]);
     if !is_rightmost(page) {
         let id = page::item_id(page, P_HIKEY);
-        if !add_item(&mut newpage[..], item(page, P_HIKEY), id.len as usize, P_HIKEY) {
+        if !add_item(
+            &mut newpage[..],
+            item(page, P_HIKEY),
+            id.len as usize,
+            P_HIKEY,
+        ) {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
                 "deduplication failed to add highkey"

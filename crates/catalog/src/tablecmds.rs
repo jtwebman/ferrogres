@@ -1116,7 +1116,12 @@ impl CatalogSnapshot {
         self.create_rel_storage(x, new, rel.relpersistence)?;
         let index = rel.relkind == b'i';
         if index {
-            build_empty_btree(x.cluster(), new, rel.relpersistence, self.index_allequalimage(relid))?;
+            build_empty_btree(
+                x.cluster(),
+                new,
+                rel.relpersistence,
+                self.index_allequalimage(relid),
+            )?;
         }
         let (xmin, mxid) = if index {
             (0, 0)

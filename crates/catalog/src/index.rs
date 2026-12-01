@@ -80,7 +80,11 @@ impl CatalogSnapshot {
     /// `index_create` (no constraint): the pg_class, pg_attribute,
     /// pg_index and pg_depend rows and an empty file. The caller builds
     /// the index and then calls [`CatalogSnapshot::index_update_stats`].
-    pub fn create_index(&self, x: &Transaction, def: &CreateIndex) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn create_index(
+        &self,
+        x: &Transaction,
+        def: &CreateIndex,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let heap = self.rel_row(def.heap)?.clone();
         let backend = self.locator(x.cluster(), def.heap)?.backend;
         let ioid = self.new_relfilenode(x, backend)?;
@@ -153,8 +157,14 @@ impl CatalogSnapshot {
             ("indisready", boolean(true)),
             ("indislive", boolean(true)),
             ("indisreplident", boolean(false)),
-            ("indkey", int2v(def.columns.iter().map(|c| c.attnum).collect())),
-            ("indcollation", oidv(keys.iter().map(|c| c.collation).collect())),
+            (
+                "indkey",
+                int2v(def.columns.iter().map(|c| c.attnum).collect()),
+            ),
+            (
+                "indcollation",
+                oidv(keys.iter().map(|c| c.collation).collect()),
+            ),
             ("indclass", oidv(keys.iter().map(|c| c.opclass).collect())),
             ("indoption", int2v(keys.iter().map(|c| c.option).collect())),
             ("indexprs", def.exprs.as_deref().and_then(text)),
@@ -185,8 +195,9 @@ impl CatalogSnapshot {
         for deps in [&def.expr_deps, &def.pred_deps] {
             // recordDependencyOnSingleRelExpr: the table's columns (auto)
             // first, then the rest (normal).
-            let (mut own, mut other): (Vec<_>, Vec<_>) =
-                deps.iter().partition(|d| d.0 == PG_CLASS && d.1 == def.heap);
+            let (mut own, mut other): (Vec<_>, Vec<_>) = deps
+                .iter()
+                .partition(|d| d.0 == PG_CLASS && d.1 == def.heap);
             sort_deps(&mut own);
             sort_deps(&mut other);
             for d in own {
@@ -313,8 +324,7 @@ impl CatalogSnapshot {
                 "btequalimage" => true,
                 "btvarstrequalimage" => {
                     let coll = ind.indcollation.get(i).copied().unwrap_or(0);
-                    self.collation(coll)
-                        .is_some_and(|c| c.collisdeterministic)
+                    self.collation(coll).is_some_and(|c| c.collisdeterministic)
                 }
                 _ => false,
             }
@@ -324,7 +334,9 @@ impl CatalogSnapshot {
     /// The btree descriptor of index `index` (its relcache entry).
     pub fn btree(&self, c: &storage::Cluster, index: Oid) -> Result<BtIndex> {
         let rel = self.rel_row(index)?;
-        let ind = self.index(index).ok_or_else(|| crate::lookup_failed(index))?;
+        let ind = self
+            .index(index)
+            .ok_or_else(|| crate::lookup_failed(index))?;
         let heap = self.rel_row(ind.indrelid)?;
         let mut keys = Vec::new();
         for i in 0..ind.indnkeyatts as usize {
@@ -358,8 +370,12 @@ impl CatalogSnapshot {
         let fillfactor = opt("fillfactor")
             .and_then(|v| v.parse().ok())
             .unwrap_or(storage::nbtree::BTREE_DEFAULT_FILLFACTOR);
-        let deduplicate = opt("deduplicate_items")
-            .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1" | "t" | "y"));
+        let deduplicate = opt("deduplicate_items").is_none_or(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "1" | "t" | "y"
+            )
+        });
         Ok(BtIndex {
             loc: self.locator(c, index)?,
             name: rel.relname.clone(),
@@ -383,7 +399,9 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_INDEX, 1, |v| o(v, 0) == index)?;
         self.delete_where(x, PG_STATISTIC, 1, |v| o(v, 0) == index)?;
         self.delete_where(x, PG_DEPEND, 5, |v| me(v, 0) || me(v, 3))?;
-        self.delete_where(x, PG_DESCRIPTION, 2, |v| o(v, 0) == index && o(v, 1) == PG_CLASS)?;
+        self.delete_where(x, PG_DESCRIPTION, 2, |v| {
+            o(v, 0) == index && o(v, 1) == PG_CLASS
+        })?;
         let mut rows = self.rows.clone();
         rows.class.retain(|c| c.oid != index);
         rows.attribute.retain(|a| a.attrelid != index);
