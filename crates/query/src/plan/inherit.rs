@@ -35,9 +35,20 @@ pub(super) fn expand_inherited_tables(
         if !cat.rel(relid).is_some_and(|r| r.relhassubclass) {
             continue;
         }
+        let members = cat.find_all_inheritors(relid);
+        if members.len() == 1 {
+            // No children left: stock's single-member Append is removed
+            // (setrefs.c), so this is a plain scan; the unused member
+            // entry is kept for EXPLAIN (it qualifies column names when
+            // the range table has more than one entry).
+            let mut rte = q.rte(rti).clone();
+            rte.alias = None;
+            q.rtable.push(rte);
+            continue;
+        }
         let parent_name = q.rte(rti).eref.aliasname.clone();
         let mut kids = Vec::new();
-        for child in cat.find_all_inheritors(relid) {
+        for child in members {
             let crel = cat.rel(child).unwrap();
             // ponytail: other sessions' temp children are scanned too
             // (stock skips them); we don't track whose they are here.
@@ -73,15 +84,20 @@ pub(super) fn expand_inherited_tables(
         out.insert(rti, kids);
     }
     if q.command_type != CmdType::Select && out.contains_key(&q.result_relation) {
-        q.target_list.push(TargetEntry {
+        // Before the ctid, as preprocess_targetlist orders the row
+        // identity columns.
+        let at = q.target_list.len() - 1;
+        q.target_list.insert(at, TargetEntry {
             expr: var(q.result_relation, -6, OIDOID, -1, 0),
-            resno: q.target_list.len() as i16 + 1,
+            resno: at as i16 + 1,
             resname: Some("tableoid".into()),
             ressortgroupref: 0,
             resorigtbl: 0,
             resorigcol: 0,
             resjunk: true,
         });
+        let n = q.target_list.len() as i16;
+        q.target_list.last_mut().unwrap().resno = n;
     }
     Ok(out)
 }
@@ -157,33 +173,98 @@ fn translate(e: &mut Expr, rti: usize, c: &InhChild) {
 }
 
 impl Planner<'_, '_> {
+    /// The parent's columns the Append outputs, in the order stock's
+    /// reltarget has them (`build_base_rel_tlists`: target list first,
+    /// then the other expressions), without those only `qual` (pushed
+    /// into the scans) reads.
+    fn append_cols(&self, rti: usize, qual: &[Expr]) -> Vec<i16> {
+        let mut out: Vec<i16> = Vec::new();
+        let mut add = |e: &Expr| {
+            for v in e.vars() {
+                if v.varno == rti && v.varlevelsup == 0 && !out.contains(&v.varattno) {
+                    out.push(v.varattno);
+                }
+            }
+        };
+        let whr = self.q.jointree.quals.as_ref();
+        for e in self.q.exprs() {
+            if whr.is_some_and(|w| std::ptr::eq(w, e)) {
+                let mut cs = Vec::new();
+                super::conjuncts(e.clone(), &mut cs);
+                cs.iter().filter(|c| !qual.contains(c)).for_each(&mut add);
+            } else {
+                add(e);
+            }
+        }
+        let in_qual: Vec<i16> = qual
+            .iter()
+            .flat_map(|q| q.vars())
+            .filter(|v| v.varno == rti && v.varlevelsup == 0)
+            .map(|v| v.varattno)
+            .collect();
+        for &a in self.needed.get(&rti).into_iter().flatten() {
+            if !out.contains(&a) && !in_qual.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    }
+
     /// An inheritance parent's scan: an Append of its member tables'
     /// scans, each with the pushed-down quals translated
-    /// (`set_append_rel_size` + `create_append_plan`).
+    /// (`set_append_rel_size` + `create_append_plan`). A scan that reads
+    /// columns only for its quals projects them away (a `Result`).
     pub(super) fn inherited_scan(&self, rti: usize, qual: Vec<Expr>) -> Result<Plan> {
-        let cols: Vec<i16> = self
-            .needed
-            .get(&rti)
-            .map_or(Vec::new(), |s| s.iter().copied().collect());
-        if cols.contains(&0) {
+        let cols = self.append_cols(rti, &qual);
+        let mut read = cols.clone();
+        for &a in self.needed.get(&rti).into_iter().flatten() {
+            if !read.contains(&a) {
+                read.push(a);
+            }
+        }
+        if read.contains(&0) {
             return Err(crate::analyze::not_supported(
                 "whole-row references to an inheritance parent",
             ));
         }
         let children = self.inh[&rti]
             .iter()
-            .map(|c| Plan::SeqScan {
-                scanrelid: c.rti,
-                relid: c.relid,
-                cols: cols.iter().map(|&a| child_attno(c, a)).collect(),
-                qual: qual
+            .map(|c| {
+                let scan = Plan::SeqScan {
+                    scanrelid: c.rti,
+                    relid: c.relid,
+                    cols: read.iter().map(|&a| child_attno(c, a)).collect(),
+                    qual: qual
+                        .iter()
+                        .map(|q| {
+                            let mut q = q.clone();
+                            translate(&mut q, rti, c);
+                            q
+                        })
+                        .collect(),
+                };
+                if read.len() == cols.len() {
+                    return scan;
+                }
+                let tlist = cols
                     .iter()
-                    .map(|q| {
-                        let mut q = q.clone();
-                        translate(&mut q, rti, c);
-                        q
+                    .map(|&a| {
+                        let attno = child_attno(c, a);
+                        let att = self.cat.attribute(c.relid, attno);
+                        var(
+                            c.rti,
+                            attno,
+                            att.map_or(0, |a| a.atttypid),
+                            att.map_or(-1, |a| a.atttypmod),
+                            att.map_or(0, |a| a.attcollation),
+                        )
                     })
-                    .collect(),
+                    .collect();
+                Plan::Result {
+                    tlist,
+                    qual: Vec::new(),
+                    child: Some(Box::new(scan)),
+                }
             })
             .collect();
         Ok(Plan::Append {

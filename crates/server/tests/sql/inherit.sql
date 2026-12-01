@@ -76,6 +76,22 @@ create temp table tt (a int);
 create table tc () inherits (tt);
 create temp table tc () inherits (tt);
 drop table tc;
+-- EXPLAIN: an Append over the member tables, named after the parent
+explain select * from person;
+explain (costs off) select * from only person;
+explain (verbose, costs off) select name, tableoid::regclass from person where age > 30;
+explain (costs off) select * from person p where p.age > 10 and name = 'x';
+explain (verbose, costs off) select name from person order by age;
+explain (verbose, costs off) select count(*) from person;
+explain (verbose, costs off) delete from person where name = 'x';
+explain (costs off) update person set age = age + 1 where name = 'x';
+explain (costs off) delete from emp;
+explain (costs off) select * from person where name = (select max(name) from emp);
+explain (format json, costs off) delete from emp;
+create table lonely (a int);
+create table lonely_c () inherits (lonely);
+drop table lonely_c;
+explain (verbose, costs off) select * from lonely;
 -- DROP
 drop table person;
 drop table emp;

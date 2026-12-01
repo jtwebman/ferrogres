@@ -341,11 +341,11 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             }
             _ => {
                 let mut row = input;
+                let ctid = row.pop().flatten().expect("ctid");
                 let tableoid = match children.is_empty() {
                     true => *relid,
                     false => row.pop().flatten().expect("tableoid").as_oid(),
                 };
-                let ctid = row.pop().flatten().expect("ctid");
                 (row, Some(tid_of(&ctid)), tableoid)
             }
         };

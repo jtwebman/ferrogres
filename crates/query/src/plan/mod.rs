@@ -540,6 +540,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     for e in q.exprs_mut() {
         convert_sublinks(g, e)?;
     }
+    // DELETE reads the old row only for RETURNING.
+    if q.command_type == CmdType::Delete && q.returning_list.is_empty() {
+        q.target_list.retain(|t| t.resjunk);
+        for (i, t) in q.target_list.iter_mut().enumerate() {
+            t.resno = i as i16 + 1;
+        }
+    }
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
