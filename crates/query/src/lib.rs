@@ -562,7 +562,14 @@ pub fn alias_send(p: &Prepared, ctx: &QueryCtx, typ: Oid, text: &str) -> Result<
     use exec::typeio::oid::*;
     if !matches!(
         typ,
-        REGPROC | REGPROCEDURE | REGCLASS | REGROLE | REGNAMESPACE | REGTYPE | REGCONFIG | REGDICTIONARY
+        REGPROC
+            | REGPROCEDURE
+            | REGCLASS
+            | REGROLE
+            | REGNAMESPACE
+            | REGTYPE
+            | REGCONFIG
+            | REGDICTIONARY
     ) {
         return Ok(None);
     }

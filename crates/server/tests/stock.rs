@@ -2148,6 +2148,18 @@ fn stops_on_disconnect() {
             rows += 1;
         }
     }
+    // Flat memory: nothing like 100M rows of buffered result.
+    let rss = |pid: u32| {
+        let o = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
+    assert!(rss(pid) < 400_000, "rss {} kB", rss(pid));
     drop((s, r));
     std::thread::sleep(Duration::from_millis(1000));
     let a = cpu_time(pid);

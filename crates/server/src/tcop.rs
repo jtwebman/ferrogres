@@ -419,7 +419,8 @@ impl Session {
         let mut count = 0;
         let (tag, rest) = self.with_query_ctx(|ctx| {
             query::execute_with(p, ctx, &mut |row, notices| {
-                for n in notices {
+                // RAISE in PL code queues on the session.
+                for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
                         B::from_error(&n).encode(out);
                     }
@@ -436,7 +437,12 @@ impl Session {
                         if let Some(t) = v
                             && format(formats, i) == 1
                         {
-                            *t = match query::alias_send(p, ctx, c.type_oid, &String::from_utf8_lossy(t))? {
+                            *t = match query::alias_send(
+                                p,
+                                ctx,
+                                c.type_oid,
+                                &String::from_utf8_lossy(t),
+                            )? {
                                 Some(b) => b,
                                 None => to_binary(&cat, &dt, c.type_oid, t)?,
                             };
@@ -447,7 +453,10 @@ impl Session {
                 count += 1;
                 if out.len() >= 8192 {
                     io.flush_out(out).map_err(|_| {
-                        error!(sqlstate::CONNECTION_FAILURE, "could not send data to client")
+                        error!(
+                            sqlstate::CONNECTION_FAILURE,
+                            "could not send data to client"
+                        )
                     })?;
                 }
                 Ok(())
