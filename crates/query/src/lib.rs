@@ -11,8 +11,9 @@
 //! let role = cat.authid_by_name("postgres").unwrap().oid;
 //! let sp = cat.search_path(guc.str("search_path"), role, None)?;
 //! let cancel = AtomicBool::new(false);
-//! let mut guc = guc.clone();
-//! let guc = std::cell::RefCell::new(&mut guc);
+//! let output = query::output_config(guc);
+//! let mut gucs = guc.clone();
+//! let gucs = std::cell::RefCell::new(&mut gucs);
 //! let session = query::Session::new(1);
 //! let xact = storage::Transaction::start(cluster);
 //! let snapshot = xact.snapshot();
@@ -25,9 +26,9 @@
 //!     superuser: true,
 //!     catalog: cat,
 //!     search_path: &sp,
-//!     output: query::output_config(guc),
+//!     output,
 //!     cancel: &cancel,
-//!     guc: &guc,
+//!     guc: &gucs,
 //!     session: &session,
 //! };
 //! let sql = "select relname from pg_class order by 1";

@@ -363,6 +363,9 @@ const QUERIES: &[&str] = &[
     "select similar_escape('a%b', null), similar_escape(null, '#'), similar_escape('a#%b', '#')",
     "select concat(variadic 1)",
     "select format('%s', variadic 1)",
+    "select greatest(1, 3, 2), least(1, 3, 2), greatest(null, 2), least(null::int, null), greatest('a', 'b'), least(1.5, 2)",
+    "select greatest(1, 'x')",
+    "select greatest(relnatts, 30) from pg_class where oid = 1259",
     // session and catalog functions
     "select current_database(), current_schema(), current_schemas(true), current_schemas(false)",
     "select current_user, session_user, current_role, user, current_catalog, current_schema",

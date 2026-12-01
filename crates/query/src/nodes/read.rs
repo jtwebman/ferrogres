@@ -389,6 +389,17 @@ impl<'a> Reader<'a> {
                 args: self.list_field("args", Reader::expr)?,
                 location: self.location()?,
             }),
+            "MINMAXEXPR" => Expr::MinMax(MinMaxExpr {
+                minmaxtype: self.oid("minmaxtype")?,
+                minmaxcollid: self.oid("minmaxcollid")?,
+                inputcollid: self.oid("inputcollid")?,
+                op: match self.int("op")? {
+                    0 => parser::ast::MinMaxOp::IsGreatest,
+                    _ => parser::ast::MinMaxOp::IsLeast,
+                },
+                args: self.list_field("args", Reader::expr)?,
+                location: self.location()?,
+            }),
             "ARRAYEXPR" => {
                 let a = ArrayExpr {
                     array_typeid: self.oid("array_typeid")?,

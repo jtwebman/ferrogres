@@ -48,6 +48,12 @@ pub enum ExprState {
     },
     CaseTest,
     Coalesce(Vec<ExprState>),
+    /// GREATEST (`greatest`) or LEAST over the type's btree comparison.
+    MinMax {
+        cmp: Builtin,
+        greatest: bool,
+        args: Vec<ExprState>,
+    },
     NullTest(Box<ExprState>, bool),
     BoolTest(Box<ExprState>, BoolTestType),
 }
@@ -206,6 +212,23 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
     })
 }
 
+/// The default btree comparison function of `typ`
+/// (`TYPECACHE_CMP_PROC`).
+fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<Builtin> {
+    let opc = cat
+        .default_opclass(typ, crate::analyze::BTREE_AM_OID)?
+        .and_then(|o| cat.opclass(o));
+    let proc = opc.and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1));
+    match proc {
+        Some(p) => Ok(function(cat, p.amproc)?.0),
+        None => Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "could not identify a comparison function for type %s",
+            cat.typ(typ).map_or(String::new(), |t| t.typname.clone())
+        )),
+    }
+}
+
 /// The defaults for the arguments after the first `nargs` of function
 /// `funcid` (`add_function_defaults`, clauses.c).
 // ponytail: no recheck_cast_function_args, so a default of a polymorphic
@@ -329,6 +352,11 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         },
         Expr::CaseTest(_) => ExprState::CaseTest,
         Expr::Coalesce(k) => ExprState::Coalesce(all(&k.args)?),
+        Expr::MinMax(m) => ExprState::MinMax {
+            cmp: type_cmp(cat, m.minmaxtype)?,
+            greatest: m.op == parser::ast::MinMaxOp::IsGreatest,
+            args: all(&m.args)?,
+        },
         Expr::Array(_) | Expr::ArrayCoerce(_) => {
             return Err(crate::analyze::not_supported("array values"));
         }
@@ -487,6 +515,28 @@ impl ExprState {
                     }
                 }
                 None
+            }
+            ExprState::MinMax {
+                cmp,
+                greatest,
+                args,
+            } => {
+                let mut best: Option<Datum> = None;
+                for a in args {
+                    let Some(v) = ev(a)? else { continue };
+                    best = Some(match best {
+                        Some(b) => {
+                            let c = cmp(&[v.clone(), b.clone()])?.as_i32();
+                            if (*greatest && c > 0) || (!*greatest && c < 0) {
+                                v
+                            } else {
+                                b
+                            }
+                        }
+                        None => v,
+                    });
+                }
+                best
             }
             ExprState::NullTest(a, is_null) => Some(Datum::from_bool(ev(a)?.is_none() == *is_null)),
             ExprState::BoolTest(a, t) => {

@@ -76,6 +76,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::ArrayCoerce(r) => r.resultcollid = c,
         Expr::Case(k) => k.casecollid = c,
         Expr::Coalesce(k) => k.coalescecollid = c,
+        Expr::MinMax(m) => m.minmaxcollid = c,
         Expr::Array(a) => a.array_collid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
         Expr::Aggref(a) => a.aggcollid = c,
@@ -98,6 +99,7 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
         Expr::Op(o) => o.inputcollid = c,
         Expr::ScalarArrayOp(o) => o.inputcollid = c,
         Expr::Aggref(a) => a.inputcollid = c,
+        Expr::MinMax(m) => m.inputcollid = c,
         _ => {}
     }
 }

@@ -10,7 +10,8 @@ pub mod out;
 pub mod read;
 
 use parser::ast::{
-    BoolExprType, BoolTestType, CoercionForm, JoinType, NullTestType, SqlValueFunctionOp,
+    BoolExprType, BoolTestType, CoercionForm, JoinType, MinMaxOp, NullTestType,
+    SqlValueFunctionOp,
 };
 use storage::Oid;
 use types::Datum;
@@ -49,6 +50,7 @@ pub enum Expr {
     Case(CaseExpr),
     CaseTest(CaseTestExpr),
     Coalesce(CoalesceExpr),
+    MinMax(MinMaxExpr),
     Array(ArrayExpr),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
@@ -203,6 +205,18 @@ pub struct CoalesceExpr {
     pub location: Loc,
 }
 
+/// `GREATEST(...)` / `LEAST(...)`: NULLs are ignored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinMaxExpr {
+    pub minmaxtype: Oid,
+    pub minmaxcollid: Oid,
+    pub inputcollid: Oid,
+    /// `IS_GREATEST` (0) or `IS_LEAST` (1).
+    pub op: MinMaxOp,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayExpr {
     pub array_typeid: Oid,
@@ -302,6 +316,7 @@ impl Expr {
             Expr::Case(c) => c.casetype,
             Expr::CaseTest(c) => c.type_id,
             Expr::Coalesce(c) => c.coalescetype,
+            Expr::MinMax(m) => m.minmaxtype,
             Expr::Array(a) => a.array_typeid,
             Expr::CoerceToDomain(c) => c.resulttype,
             Expr::CoerceToDomainValue(c) => c.type_id,
@@ -343,9 +358,9 @@ impl Expr {
                     -1
                 }
             }
-            Expr::Coalesce(c) => {
-                let t = c.args[0].typmod();
-                if t >= 0 && c.args.iter().all(|a| a.typmod() == t) {
+            Expr::Coalesce(CoalesceExpr { args, .. }) | Expr::MinMax(MinMaxExpr { args, .. }) => {
+                let t = args[0].typmod();
+                if t >= 0 && args.iter().all(|a| a.typmod() == t) {
                     t
                 } else {
                     -1
@@ -376,6 +391,7 @@ impl Expr {
             Expr::Case(c) => c.casecollid,
             Expr::CaseTest(c) => c.collation,
             Expr::Coalesce(c) => c.coalescecollid,
+            Expr::MinMax(m) => m.minmaxcollid,
             Expr::Array(a) => a.array_collid,
             Expr::CoerceToDomain(c) => c.resultcollid,
             Expr::CoerceToDomainValue(c) => c.collation,
@@ -411,6 +427,7 @@ impl Expr {
             Expr::Case(c) => c.location.0,
             Expr::CaseTest(_) | Expr::NextValue(_) => -1,
             Expr::Coalesce(c) => c.location.0,
+            Expr::MinMax(m) => m.location.0,
             Expr::Array(a) => a.location.0,
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
@@ -447,6 +464,7 @@ impl Expr {
                 v
             }
             Expr::Coalesce(c) => c.args.iter().collect(),
+            Expr::MinMax(m) => m.args.iter().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
@@ -481,6 +499,7 @@ impl Expr {
                 v
             }
             Expr::Coalesce(c) => c.args.iter_mut().collect(),
+            Expr::MinMax(m) => m.args.iter_mut().collect(),
             Expr::Array(a) => a.elements.iter_mut().collect(),
             Expr::NullTest(n) => vec![&mut n.arg],
             Expr::BooleanTest(n) => vec![&mut n.arg],

@@ -132,7 +132,31 @@ impl ParseState<'_> {
             }
             Node::AArrayExpr(a) => Err(self.pos(not_supported("ARRAY constructors"), a.location)),
             Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
-            Node::MinMaxExpr(m) => Err(self.pos(not_supported("GREATEST/LEAST"), m.location)),
+            Node::MinMaxExpr(m) => {
+                // transformMinMaxExpr
+                let name = match m.op {
+                    ast::MinMaxOp::IsGreatest => "GREATEST",
+                    ast::MinMaxOp::IsLeast => "LEAST",
+                };
+                let mut args = Vec::new();
+                for a in &m.args {
+                    args.push(self.transform_expr(a)?);
+                }
+                let refs: Vec<&Expr> = args.iter().collect();
+                let t = self.cx.select_common_type(&refs, Some(name))?;
+                let args = args
+                    .into_iter()
+                    .map(|a| self.cx.coerce_to_common_type(a, t, name))
+                    .collect::<Result<_>>()?;
+                Ok(Expr::MinMax(MinMaxExpr {
+                    minmaxtype: t,
+                    minmaxcollid: 0,
+                    inputcollid: 0,
+                    op: m.op,
+                    args,
+                    location: Loc(m.location),
+                }))
+            }
             Node::SqlValueFunction(f) => {
                 // transformSQLValueFunction
                 use ast::SqlValueFunctionOp::*;

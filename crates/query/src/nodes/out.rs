@@ -268,6 +268,17 @@ fn node(s: &mut String, e: &Expr) {
             list(s, &c.args, node);
             s.push_str(" :location -1}");
         }
+        Expr::MinMax(m) => {
+            w!(
+                "{{MINMAXEXPR :minmaxtype {} :minmaxcollid {} :inputcollid {} :op {} :args ",
+                m.minmaxtype,
+                m.minmaxcollid,
+                m.inputcollid,
+                m.op as i32
+            );
+            list(s, &m.args, node);
+            s.push_str(" :location -1}");
+        }
         Expr::Array(a) => {
             w!(
                 "{{ARRAYEXPR :array_typeid {} :array_collid {} :element_typeid {} :elements ",
