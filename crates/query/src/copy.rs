@@ -824,7 +824,9 @@ impl Input<'_> {
 
     /// After `\.`: ignore anything the frontend still sends up to CopyDone.
     fn drain(&mut self) -> Result<()> {
-        if let Src::Fe(fe) = &mut self.src {
+        if !self.eof
+            && let Src::Fe(fe) = &mut self.src
+        {
             while fe.copy_in_read()?.is_some() {}
             self.eof = true;
         }
@@ -1334,6 +1336,7 @@ fn copy_from(
     let cat = ctx.catalog;
     let mut ps = ParseState::new(cx);
     let nsitem = ps.add_relation(rv)?;
+    ps.namespace.push(nsitem.clone());
     let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
         unreachable!()
     };
@@ -1479,6 +1482,7 @@ fn copy_from(
             wh.attval = None;
             wh.line = None;
             let done = inp.read_line(csv, o)?;
+            wh.lineno = inp.lineno;
             wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
             if done {
                 inp.drain()?;
