@@ -135,6 +135,7 @@ pub struct NativeCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    pub rettype: Oid,
     pub variadic: bool,
 }
 
@@ -145,6 +146,7 @@ pub struct SetCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    pub rettype: Oid,
     pub variadic: bool,
 }
 
@@ -171,6 +173,7 @@ impl SetCall {
         let cx = FnCx {
             io,
             argtypes: &self.argtypes,
+            rettype: self.rettype,
             variadic: self.variadic,
         };
         f(&cx, &vals)
@@ -336,6 +339,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 strict: false,
                 args: Vec::new(),
                 argtypes,
+                rettype: f.funcresulttype,
                 variadic: f.funcvariadic,
             });
         }
@@ -352,6 +356,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         strict,
         args,
         argtypes,
+        rettype: f.funcresulttype,
         variadic: f.funcvariadic,
     })
 }
@@ -475,6 +480,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args,
                     argtypes,
+                    rettype: f.funcresulttype,
                     variadic: f.funcvariadic,
                 })),
                 Impl::Native(Native::Set(_)) => {
@@ -508,6 +514,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args: all(&o.args)?,
                     argtypes: o.args.iter().map(Expr::typ).collect(),
+                    rettype: o.opresulttype,
                     variadic: false,
                 })));
             }
@@ -634,6 +641,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 strict: false,
                 args: Vec::new(),
                 argtypes: Vec::new(),
+                rettype: 0,
                 variadic: false,
             })),
             None => return Err(crate::analyze::not_supported("this SQL function")),
@@ -747,6 +755,7 @@ impl ExprState {
                 let cx = FnCx {
                     io,
                     argtypes: &n.argtypes,
+                    rettype: n.rettype,
                     variadic: n.variadic,
                 };
                 (n.f)(&cx, &vals)?

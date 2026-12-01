@@ -634,11 +634,12 @@ impl Cx<'_> {
         }
     }
 
-    /// `check_generic_type_consistency`. ponytail: no pg_range yet, so
-    /// any range/multirange argument fails to match.
+    /// `check_generic_type_consistency`. ponytail: the anycompatiblerange
+    /// family never matches.
     pub fn check_generic_type_consistency(&self, actual: &[Oid], declared: &[Oid]) -> bool {
         let mut elem: Oid = 0;
         let mut array: Oid = 0;
+        let (mut range, mut multirange): (Oid, Oid) = (0, 0);
         let (mut have_anynonarray, mut have_anyenum, mut have_anycompatible_nonarray) =
             (false, false, false);
         let mut anycompatible: Vec<Oid> = Vec::new();
@@ -665,7 +666,22 @@ impl Cx<'_> {
                     }
                     array = act;
                 }
-                ANYRANGE | ANYMULTIRANGE | ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
+                ANYRANGE | ANYMULTIRANGE => {
+                    if act == UNKNOWN {
+                        continue;
+                    }
+                    let act = self.cat.base_type(act);
+                    let slot = if decl == ANYRANGE {
+                        &mut range
+                    } else {
+                        &mut multirange
+                    };
+                    if *slot != 0 && act != *slot {
+                        return false;
+                    }
+                    *slot = act;
+                }
+                ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
                     if act == UNKNOWN {
                         continue;
                     }
@@ -702,6 +718,28 @@ impl Cx<'_> {
                 return false;
             }
         }
+        if multirange != 0 {
+            let r = self.cat.get_multirange_range(multirange);
+            if r == 0 {
+                return false;
+            }
+            if range == 0 {
+                range = r;
+            } else if r != range {
+                return false;
+            }
+        }
+        if range != 0 {
+            let e = self.cat.get_range_subtype(range);
+            if e == 0 {
+                return false;
+            }
+            if elem == 0 {
+                elem = e;
+            } else if e != elem {
+                return false;
+            }
+        }
         if have_anynonarray && self.is_array_domain(elem) {
             return false;
         }
@@ -724,8 +762,7 @@ impl Cx<'_> {
 
     /// `enforce_generic_type_consistency` with `allow_poly = false`:
     /// resolve polymorphic declared argument types (in place) and the
-    /// result type. ponytail: range/multirange families error out (no
-    /// pg_range).
+    /// result type. ponytail: the anycompatiblerange family errors out.
     pub fn enforce_generic_type_consistency(
         &self,
         actual: &[Oid],
@@ -737,6 +774,8 @@ impl Cx<'_> {
         let mut have_poly_unknowns = false;
         let mut elem: Oid = 0;
         let mut array: Oid = 0;
+        let (mut range, mut multirange): (Oid, Oid) = (0, 0);
+        let mut have_anymultirange = rettype == ANYMULTIRANGE;
         let mut anycompatible_t: Oid = 0;
         let mut anycompatible_array: Oid = 0;
         let mut have_anynonarray = rettype == ANYNONARRAY;
@@ -794,11 +833,27 @@ impl Cx<'_> {
                 }
                 ANYRANGE | ANYMULTIRANGE => {
                     n_poly += 1;
+                    have_anymultirange |= decl == ANYMULTIRANGE;
                     if act == UNKNOWN {
                         have_poly_unknowns = true;
                         continue;
                     }
-                    return Err(range_err("anyrange", act));
+                    let act = self.cat.base_type(act);
+                    let (slot, name) = if decl == ANYRANGE {
+                        (&mut range, "anyrange")
+                    } else {
+                        (&mut multirange, "anymultirange")
+                    };
+                    if *slot != 0 && act != *slot {
+                        return mismatch(
+                            error!(
+                                sqlstate::DATATYPE_MISMATCH,
+                                "arguments declared \"%s\" are not all alike", name
+                            )
+                            .detail("%s versus %s", errors::args![fmt(*slot), fmt(act)]),
+                        );
+                    }
+                    *slot = act;
                 }
                 ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => {
                     have_poly_anycompatible = true;
@@ -871,6 +926,52 @@ impl Cx<'_> {
                         "anyelement"
                     )
                     .detail("%s versus %s", errors::args![fmt(array), fmt(elem)]));
+                }
+            }
+            if multirange != 0 {
+                let r = self.cat.get_multirange_range(multirange);
+                if r == 0 {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "argument declared %s is not a multirange type but type %s",
+                        "anymultirange",
+                        fmt(multirange)
+                    ));
+                }
+                if range == 0 {
+                    range = r;
+                } else if r != range {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "argument declared %s is not consistent with argument declared %s",
+                        "anymultirange",
+                        "anyrange"
+                    )
+                    .detail("%s versus %s", errors::args![fmt(multirange), fmt(range)]));
+                }
+            } else if have_anymultirange && range != 0 {
+                multirange = self.cat.get_range_multirange(range);
+            }
+            if range != 0 {
+                let e = self.cat.get_range_subtype(range);
+                if e == 0 {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "argument declared %s is not a range type but type %s",
+                        "anyrange",
+                        fmt(range)
+                    ));
+                }
+                if elem == 0 {
+                    elem = e;
+                } else if e != elem {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "argument declared %s is not consistent with argument declared %s",
+                        "anyrange",
+                        "anyelement"
+                    )
+                    .detail("%s versus %s", errors::args![fmt(range), fmt(elem)]));
                 }
             }
             if elem == 0 {
@@ -956,18 +1057,42 @@ impl Cx<'_> {
                         *d = array;
                     }
                     ANYRANGE | ANYMULTIRANGE => {
-                        return Err(error!(
-                            sqlstate::DATATYPE_MISMATCH,
-                            "could not determine polymorphic type %s because input has type %s",
-                            "anyrange",
-                            "unknown"
-                        ));
+                        let (t, name) = if *d == ANYRANGE {
+                            (range, "anyrange")
+                        } else {
+                            (multirange, "anymultirange")
+                        };
+                        if t == 0 {
+                            return Err(error!(
+                                sqlstate::DATATYPE_MISMATCH,
+                                "could not determine polymorphic type %s because input has type %s",
+                                name,
+                                "unknown"
+                            ));
+                        }
+                        *d = t;
                     }
                     _ => {}
                 }
             }
         }
         Ok(match rettype {
+            ANYRANGE | ANYMULTIRANGE => {
+                let (t, name) = if rettype == ANYRANGE {
+                    (range, "anyrange")
+                } else {
+                    (multirange, "anymultirange")
+                };
+                if t == 0 {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "could not determine polymorphic type %s because input has type %s",
+                        name,
+                        "unknown"
+                    ));
+                }
+                t
+            }
             ANYELEMENT | ANYNONARRAY | ANYENUM => elem,
             ANYARRAY => {
                 if array == 0 {
@@ -984,7 +1109,7 @@ impl Cx<'_> {
             }
             ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => anycompatible_t,
             ANYCOMPATIBLEARRAY => anycompatible_array,
-            ANYRANGE | ANYMULTIRANGE | ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
+            ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
                 return Err(super::not_supported("range types"));
             }
             t => t,

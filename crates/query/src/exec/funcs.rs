@@ -20,6 +20,8 @@ pub struct FnCx<'a, 'b> {
     pub io: &'a IoCx<'b>,
     /// The argument types, defaults included (`get_fn_expr_argtype`).
     pub argtypes: &'a [Oid],
+    /// The call's result type (`get_fn_expr_rettype`).
+    pub rettype: Oid,
     /// Called with `VARIADIC`: the last argument is the variadic array.
     pub variadic: bool,
 }
@@ -170,7 +172,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             })?;
             Ok(Some(Datum::from_bytes(r?)))
         }),
-        _ => return super::arrayfuncs::native(prosrc),
+        _ => return super::arrayfuncs::native(prosrc).or_else(|| super::rangefuncs::native(prosrc)),
     })
 }
 

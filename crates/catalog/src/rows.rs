@@ -345,6 +345,15 @@ PgConstraint = 2606; {
     coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>, conbin: Option<String>,
 });
 
+catalog_row!(/// `pg_range`.
+PgRange = 3541; {
+    rngtypid: Oid, rngsubtype: Oid, rngmultitypid: Oid, rngcollation: Oid, rngsubopc: Oid,
+    rngcanonical: Oid, rngsubdiff: Oid,
+});
+
+catalog_row!(/// `pg_enum`.
+PgEnum = 3501; { oid: Oid, enumtypid: Oid, enumsortorder: f32, enumlabel: String });
+
 catalog_row!(/// `pg_inherits`.
 PgInherits = 2611; { inhrelid: Oid, inhparent: Oid, inhseqno: i32, inhdetachpending: bool });
 

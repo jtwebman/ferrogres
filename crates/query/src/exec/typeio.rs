@@ -105,6 +105,9 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         }
         PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),
         _ => match cx.cat.typ(typ) {
+            Some(t) if t.typtype == b'r' => super::rangefuncs::range_input(cx, typ, s),
+            Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_input(cx, typ, s),
+            Some(t) if t.typtype == b'e' => super::rangefuncs::enum_input(cx, typ, s),
             Some(t) if t.typelem != 0 && is_array_io(cx, t.typinput, "array_in") => {
                 array_input(cx, t.typelem, s, typmod)
             }
@@ -147,6 +150,9 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         ACLITEM => aclitemout(cx.cat, d.as_bytes()),
         NUMERIC => return Err(not_supported(cx.cat, "output", typ)),
         _ => match cx.cat.typ(typ) {
+            Some(t) if t.typtype == b'r' => super::rangefuncs::range_output(cx, typ, d)?,
+            Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_output(cx, typ, d)?,
+            Some(t) if t.typtype == b'e' => super::rangefuncs::enum_output(cx, d)?,
             Some(t) if t.typelem != 0 && is_array_io(cx, t.typoutput, "array_out") => {
                 array_out(cx, t.typelem, d)?
             }

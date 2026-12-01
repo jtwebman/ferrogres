@@ -5,6 +5,7 @@ pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;
+pub mod rangefuncs;
 pub mod modify;
 mod sort;
 pub mod sqlfunc;
