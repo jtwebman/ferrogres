@@ -1,0 +1,279 @@
+//! ModifyTable: INSERT, UPDATE and DELETE (src/backend/executor/
+//! nodeModifyTable.c `ExecInsert`/`ExecUpdate`/`ExecDelete`, execMain.c
+//! `ExecConstraints` for NOT NULL, `ExecBuildSlotValueDescription`).
+//!
+//! Refused for now (clear errors, not silent wrong data): tables with
+//! indexes (btree is P2-4), CHECK constraints, triggers or rules (need
+//! conbin/adbin, P1-15), relations other than plain tables, and values of
+//! types whose storage format we can't produce yet (numeric is kept as
+//! literal text until the types crate has it). A row being changed by a
+//! concurrent transaction is an error instead of a wait (no lock manager,
+//! P2-5), and so is one updated by a committed transaction under READ
+//! COMMITTED (EvalPlanQual, P2-5).
+
+use super::expr::{ExprState, Layout, Row, compile};
+use super::{ExecCx, init, typeio};
+use crate::nodes::{CmdType, Expr, Plan};
+use catalog::{PgAttribute, PgClass};
+use errors::{PgError, Result, error, sqlstate};
+use storage::{Attr, Tid, TmFailure, heapam};
+use types::Datum;
+
+/// Our own msgid for the tables we can't write yet.
+fn cannot_write(rel: &PgClass, why: &str) -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "cannot write to table \"%s\": %s are not supported yet",
+        &rel.relname,
+        why.to_string()
+    )
+}
+
+/// `CheckValidResultRel` and what we can't maintain yet.
+fn check_writable(rel: &PgClass) -> Result<()> {
+    if rel.relkind != b'r' {
+        return Err(cannot_write(rel, "relations other than plain tables"));
+    }
+    if rel.relhasindex {
+        return Err(cannot_write(rel, "indexes"));
+    }
+    if rel.relchecks > 0 {
+        return Err(cannot_write(rel, "CHECK constraints"));
+    }
+    if rel.relhastriggers {
+        return Err(cannot_write(rel, "triggers"));
+    }
+    if rel.relhasrules {
+        return Err(cannot_write(rel, "rules"));
+    }
+    Ok(())
+}
+
+/// The old row's tid from the ctid column (`ItemPointerData`).
+fn tid_of(d: &Datum) -> Tid {
+    let b = d.as_bytes();
+    let hi = u16::from_le_bytes([b[0], b[1]]) as u32;
+    let lo = u16::from_le_bytes([b[2], b[3]]) as u32;
+    ((hi << 16) | lo, u16::from_le_bytes([b[4], b[5]]))
+}
+
+/// A tid as the ctid column holds it.
+pub(crate) fn tid_datum((blk, off): Tid) -> Datum {
+    let mut b = Vec::with_capacity(6);
+    b.extend(((blk >> 16) as u16).to_le_bytes());
+    b.extend((blk as u16).to_le_bytes());
+    b.extend(off.to_le_bytes());
+    Datum::from_bytes(b)
+}
+
+/// `ExecConstraints`, NOT NULL part.
+fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<()> {
+    for (a, v) in attrs.iter().zip(row) {
+        if a.attnotnull && !a.attisdropped && v.is_none() {
+            let mut vals = Vec::new();
+            for (a, v) in attrs.iter().zip(row).filter(|(a, _)| !a.attisdropped) {
+                let s = match v {
+                    None => "null".to_string(),
+                    Some(d) => typeio::output(&cx.io, a.atttypid, d)?,
+                };
+                vals.push(clip(s, 64));
+            }
+            let mut e = error!(
+                sqlstate::NOT_NULL_VIOLATION,
+                "null value in column \"%s\" of relation \"%s\" violates not-null constraint",
+                &a.attname,
+                &rel.relname
+            )
+            .detail(
+                "Failing row contains %s.",
+                errors::args![format!("({})", vals.join(", "))],
+            );
+            // errtablecol
+            e.schema = cx
+                .io
+                .cat
+                .namespace(rel.relnamespace)
+                .map(|n| n.nspname.clone());
+            e.table = Some(rel.relname.clone());
+            e.column = Some(a.attname.clone());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// At most `max` bytes (on a character boundary), then `...`.
+fn clip(mut s: String, max: usize) -> String {
+    if s.len() <= max {
+        return s;
+    }
+    let mut n = max;
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    s.truncate(n);
+    s + "..."
+}
+
+fn concurrent(xact_snapshot: bool, update: bool, f: TmFailure) -> PgError {
+    match f {
+        TmFailure::Updated { .. } | TmFailure::Deleted { .. } if xact_snapshot => error!(
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent %s",
+            if matches!(f, TmFailure::Updated { .. }) {
+                "update"
+            } else {
+                "delete"
+            }
+        ),
+        TmFailure::SelfModified { .. } if update => error!(
+            sqlstate::TRIGGERED_DATA_CHANGE_VIOLATION,
+            "tuple to be updated was already modified by an operation triggered by the current command"
+        )
+        .hint(
+            "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+            vec![],
+        ),
+        TmFailure::SelfModified { .. } => error!(
+            sqlstate::TRIGGERED_DATA_CHANGE_VIOLATION,
+            "tuple to be deleted was already modified by an operation triggered by the current command"
+        )
+        .hint(
+            "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
+            vec![],
+        ),
+        // Our own msgids: stock waits (BeingModified) or rechecks the new
+        // version (EvalPlanQual) here.
+        TmFailure::BeingModified { .. } => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not change a row that a concurrent transaction is changing: waiting for it is not supported yet"
+        ),
+        TmFailure::Updated { .. } | TmFailure::Deleted { .. } => error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not change a row updated by a concurrent transaction: READ COMMITTED rechecks are not supported yet"
+        ),
+    }
+}
+
+/// Run a `Plan::ModifyTable`: the number of rows written and the
+/// RETURNING rows.
+pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
+    let Plan::ModifyTable {
+        operation,
+        relid,
+        rti,
+        attnums,
+        returning,
+        child,
+    } = plan
+    else {
+        unreachable!("not a ModifyTable")
+    };
+    let cat = cx.io.cat;
+    let rel = cat.rel(*relid).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_TABLE,
+            "could not open relation with OID %u", *relid
+        )
+    })?;
+    check_writable(rel)?;
+    if cx.read_only {
+        let what = match operation {
+            CmdType::Insert => "INSERT",
+            CmdType::Update => "UPDATE",
+            _ => "DELETE",
+        };
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", what
+        ));
+    }
+    let attrs = cat.columns(*relid);
+    let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
+    let loc = cat.locator(cx.cluster, *relid)?;
+    // RETURNING reads the row, then ctid and tableoid.
+    let mut layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((*rti, a.attnum), i))
+        .collect();
+    layout.insert((*rti, -1), attrs.len());
+    layout.insert((*rti, -6), attrs.len() + 1);
+    let ret: Vec<ExprState> = returning
+        .iter()
+        .map(|e| compile(cat, e, &layout))
+        .collect::<Result<_>>()?;
+    // Columns given new values, whose Datums must be in storage format.
+    let assigned: Vec<bool> = match (operation, &**child) {
+        (CmdType::Insert, _) => attrs.iter().map(|a| attnums.contains(&a.attnum)).collect(),
+        (CmdType::Update, Plan::Result { tlist, .. }) => attrs
+            .iter()
+            .zip(tlist)
+            .map(|(a, e)| !matches!(e, Expr::Var(v) if v.varno == *rti && v.varattno == a.attnum))
+            .collect(),
+        _ => vec![false; attrs.len()],
+    };
+    let mut node = init(cx, child)?;
+    let (mut count, mut out) = (0u64, Vec::new());
+    while let Some(input) = node.next(cx)? {
+        cx.check_cancel()?;
+        let (row, old) = match operation {
+            CmdType::Insert => {
+                let mut row: Row = vec![None; attrs.len()];
+                for (v, &n) in input.into_iter().zip(attnums) {
+                    row[n as usize - 1] = v;
+                }
+                (row, None)
+            }
+            _ => {
+                let mut row = input;
+                let ctid = row.pop().flatten().expect("ctid");
+                (row, Some(tid_of(&ctid)))
+            }
+        };
+        if *operation != CmdType::Delete {
+            for ((a, v), &new) in attrs.iter().zip(&row).zip(&assigned) {
+                if new && v.is_some() && !a.attbyval && cat.type_io(a.atttypid).is_none() {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "writing values of type %s is not supported yet",
+                        cat.typ(a.atttypid).map_or("?", |t| t.typname.as_str())
+                    ));
+                }
+            }
+            check_not_null(cx, rel, attrs, &row)?;
+        }
+        let done = match (operation, old) {
+            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, loc, &desc, &row)?),
+            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, loc, tid, &desc, &row)?,
+            (_, Some(tid)) => heapam::delete(cx.xact, loc, tid)?.map(|_| tid),
+            _ => unreachable!(),
+        };
+        let tid = match done {
+            Ok(tid) => tid,
+            // Already changed by this command (a join matched the row
+            // twice), or deleted under READ COMMITTED: nothing to do.
+            Err(TmFailure::SelfModified { cmax }) if cmax == cx.xact.command_id(false) => continue,
+            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => continue,
+            Err(f) => {
+                return Err(concurrent(
+                    cx.xact_snapshot,
+                    *operation == CmdType::Update,
+                    f,
+                ));
+            }
+        };
+        count += 1;
+        if !ret.is_empty() {
+            let mut row = row;
+            row.push(Some(tid_datum(tid)));
+            row.push(Some(Datum::from_oid(*relid)));
+            out.push(
+                ret.iter()
+                    .map(|e| e.eval(&row, &cx.io, None))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+    }
+    Ok((count, out))
+}

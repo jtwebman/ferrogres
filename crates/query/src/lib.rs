@@ -6,13 +6,20 @@
 //! # Entry point
 //!
 //! ```no_run
-//! use std::sync::atomic::AtomicBool;
-//! # fn demo(cluster: &storage::Cluster, cat: &catalog::CatalogSnapshot, guc: &guc::Guc) -> errors::Result<()> {
+//! use std::sync::{Arc, atomic::AtomicBool};
+//! # fn demo(cluster: &Arc<storage::Cluster>, cat: &catalog::CatalogSnapshot, guc: &guc::Guc) -> errors::Result<()> {
 //! let role = cat.authid_by_name("postgres").unwrap().oid;
 //! let sp = cat.search_path(guc.str("search_path"), role, None)?;
 //! let cancel = AtomicBool::new(false);
+//! let xact = storage::Transaction::start(cluster);
+//! let snapshot = xact.snapshot();
 //! let ctx = query::QueryCtx {
-//!     cluster,
+//!     xact: &xact,
+//!     snapshot: &snapshot,
+//!     xact_snapshot: false,
+//!     read_only: false,
+//!     role,
+//!     superuser: true,
 //!     catalog: cat,
 //!     search_path: &sp,
 //!     output: query::output_config(guc),
@@ -28,9 +35,14 @@
 //!     // RowDescription from r.columns (None: no rows to describe, e.g.
 //!     // INSERT), one DataRow per r.rows entry (text format), then
 //!     // CommandComplete(r.tag).
+//!     xact.command_counter_increment()?;
 //! }
+//! xact.commit()?;
 //! # Ok(()) }
 //! ```
+//!
+//! CREATE TABLE and DROP TABLE go through [`utility::utility`], which
+//! returns the changed catalog snapshot (see [`utility`]).
 //!
 //! For the extended protocol, [`prepare`] analyzes and plans once
 //! (Parse; [`Prepared::columns`] answers Describe) and [`execute`] runs it
@@ -47,13 +59,14 @@
 //!
 //! See [`analyze`] for unsupported SQL. Execution: only functions with a
 //! Rust implementation (`types::builtin`, see the catalog's
-//! `unimplemented_builtins`); numeric only as constants cast to float; no
-//! INSERT execution (P1-9); no MVCC snapshot (storage's "committed now").
+//! `unimplemented_builtins`); numeric only as constants cast to float.
+//! Writes: see [`exec::modify`] for what is refused.
 
 pub mod analyze;
 pub mod exec;
 pub mod nodes;
 pub mod plan;
+pub mod utility;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};
@@ -61,12 +74,23 @@ use exec::typeio::{self, IoCx};
 use nodes::{CmdType, Query};
 use parser::ast::{RawStmt, Stmt};
 use std::sync::atomic::AtomicBool;
-use storage::{Cluster, Oid};
+use storage::{Oid, Snapshot, Transaction};
 use types::OutputConfig;
 
 /// What running a query needs from the session.
 pub struct QueryCtx<'a> {
-    pub cluster: &'a Cluster,
+    /// The session's transaction: writes go to it, scans read through it.
+    pub xact: &'a Transaction,
+    /// The statement's snapshot (`GetTransactionSnapshot`).
+    pub snapshot: &'a Snapshot,
+    /// REPEATABLE READ or SERIALIZABLE: concurrent updates are
+    /// serialization failures.
+    pub xact_snapshot: bool,
+    /// `transaction_read_only`.
+    pub read_only: bool,
+    /// The current user (owner of new tables) and whether it's a superuser.
+    pub role: Oid,
+    pub superuser: bool,
     pub catalog: &'a CatalogSnapshot,
     pub search_path: &'a SearchPath,
     /// Output settings (`extra_float_digits`); see [`output_config`].
@@ -123,8 +147,8 @@ impl Prepared {
     }
 }
 
-/// Whether this crate runs `stmt` (SELECT, VALUES, INSERT, UPDATE, DELETE;
-/// the last two are analysis errors for now).
+/// Whether this crate runs `stmt` through [`prepare`]/[`execute`] (SELECT,
+/// VALUES, INSERT, UPDATE, DELETE).
 pub fn handles(stmt: &Stmt) -> bool {
     matches!(
         stmt,
@@ -141,10 +165,13 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     };
     let query = analyze::analyze(&cx, &stmt.stmt)?;
     let plan = plan::plan(ctx.catalog, &query)?;
-    let columns = (query.command_type == CmdType::Select).then(|| {
-        query
-            .target_list
-            .iter()
+    let tl = match query.command_type {
+        CmdType::Select => Some(&query.target_list),
+        _ if !query.returning_list.is_empty() => Some(&query.returning_list),
+        _ => None,
+    };
+    let columns = tl.map(|tl| {
+        tl.iter()
             .filter(|t| !t.resjunk)
             .map(|t| {
                 let typ = t.expr.typ();
@@ -169,7 +196,11 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
     let cx = exec::ExecCx {
-        cluster: ctx.cluster,
+        cluster: ctx.xact.cluster(),
+        xact: ctx.xact,
+        snapshot: ctx.snapshot,
+        xact_snapshot: ctx.xact_snapshot,
+        read_only: ctx.read_only,
         io: IoCx {
             cat: ctx.catalog,
             sp: ctx.search_path,
@@ -178,11 +209,20 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
         cancel: ctx.cancel,
         notices: Default::default(),
     };
-    let mut node = exec::init(&cx, &p.plan)?;
     let cols = p.columns.as_deref().unwrap_or_default();
-    let mut rows = Vec::new();
-    while let Some(r) = node.next(&cx)? {
-        cx.check_cancel()?;
+    let (count, datums) = if let nodes::Plan::ModifyTable { .. } = p.plan {
+        exec::modify::run(&cx, &p.plan)?
+    } else {
+        let mut node = exec::init(&cx, &p.plan)?;
+        let mut rows = Vec::new();
+        while let Some(r) = node.next(&cx)? {
+            cx.check_cancel()?;
+            rows.push(r);
+        }
+        (rows.len() as u64, rows)
+    };
+    let mut rows = Vec::with_capacity(datums.len());
+    for r in datums {
         let mut out = Vec::with_capacity(cols.len());
         for (c, v) in cols.iter().zip(r) {
             out.push(match v {
@@ -193,8 +233,10 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
         rows.push(out);
     }
     let tag = match p.query.command_type {
-        CmdType::Select => format!("SELECT {}", rows.len()),
-        CmdType::Insert => format!("INSERT 0 {}", rows.len()),
+        CmdType::Select => format!("SELECT {count}"),
+        CmdType::Insert => format!("INSERT 0 {count}"),
+        CmdType::Update => format!("UPDATE {count}"),
+        CmdType::Delete => format!("DELETE {count}"),
     };
     Ok(QueryResult {
         columns: p.columns.clone(),

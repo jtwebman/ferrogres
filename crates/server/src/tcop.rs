@@ -6,9 +6,11 @@
 //! statements match `tcop/utility.c` `standard_ProcessUtility` and
 //! `utils/misc/guc_funcs.c` (`ExecSetVariableStmt`, `GetPGVariable`).
 //!
-//! SELECT, VALUES and INSERT go to the `query` crate: analyzed and planned
-//! at Parse (simple query: right before running), run at Execute. Other
-//! statements that need the catalog or the executor (CREATE TABLE, ...)
+//! SELECT, VALUES, INSERT, UPDATE and DELETE go to the `query` crate:
+//! analyzed and planned at Parse (simple query: right before running), run
+//! at Execute. CREATE TABLE and DROP TABLE run through
+//! `query::utility::utility`; the session then sees the new catalogs (see
+//! [`crate::xact`]). Other statements that need the catalog or the executor
 //! are parsed and run inside the transaction machinery, then fail with
 //! [`not_implemented`].
 
@@ -23,6 +25,7 @@ use parser::{BackslashQuote, LexerOptions};
 use query::Column;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wire::{BackendMessage as B, FieldDescription, Target};
 
@@ -32,6 +35,8 @@ type Row = Vec<Option<Vec<u8>>>;
 /// A prepared statement (upstream's `CachedPlanSource`).
 #[derive(Clone)]
 pub struct Prepared {
+    /// The query string it came from (for error positions).
+    sql: Rc<str>,
     /// `None` for an empty query.
     stmt: Option<Rc<RawStmt>>,
     param_types: Vec<u32>,
@@ -105,7 +110,7 @@ fn needs_executor(stmt: &Stmt) -> bool {
     !matches!(
         stmt,
         Stmt::Transaction(_) | Stmt::VariableSet(_) | Stmt::VariableShow(_)
-    )
+    ) && !query::utility::handles_utility(stmt)
 }
 
 /// A result column of type text (SHOW's).
@@ -319,7 +324,7 @@ impl Session {
                 }
                 self.run_plan(&p)?
             } else {
-                self.execute(&raw.stmt)?
+                self.execute(sql, &raw.stmt)?
             };
             self.send_notices(out);
             if let Some((cols, rows)) = done.rows {
@@ -337,6 +342,8 @@ impl Session {
                 self.finish_xact_command()?;
             } else if matches!(raw.stmt, Stmt::Transaction(_)) {
                 self.finish_xact_command()?;
+            } else {
+                self.xact.command_counter_increment()?;
             }
             B::CommandComplete(done.tag.into_bytes()).encode(out);
         }
@@ -365,27 +372,58 @@ impl Session {
         }
     }
 
-    /// Runs `f` with what the query crate needs, the search path brought
-    /// up to date first (namespace.c `recomputeNamespacePath`).
+    /// Runs `f` with what the query crate needs: the latest catalogs, the
+    /// search path brought up to date (namespace.c
+    /// `recomputeNamespacePath`), and the statement's snapshot.
     fn with_query_ctx<R>(
         &mut self,
         f: impl FnOnce(&query::QueryCtx) -> Result<R, PgError>,
     ) -> Result<R, PgError> {
+        if let Some(c) = self.xact.catalog()?
+            && !Arc::ptr_eq(&c, &self.catalog)
+        {
+            self.catalog = c;
+            self.search_path = None;
+        }
         let setting = self.guc.str("search_path");
         let user = self.current_user();
+        let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
         if !matches!(&self.search_path, Some((s, u, _)) if s == setting && u == user) {
-            let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
             let sp = self.catalog.search_path(setting, role, None)?;
             self.search_path = Some((setting.into(), user.into(), sp));
         }
+        let xact_snapshot = matches!(
+            self.guc.get("transaction_isolation").as_deref(),
+            Some("repeatable read" | "serializable")
+        );
+        let snapshot = self.xact.statement_snapshot(xact_snapshot)?;
         let ctx = query::QueryCtx {
-            cluster: &self.cluster,
+            xact: self.xact.tx()?,
+            snapshot: &snapshot,
+            xact_snapshot,
+            read_only: self.guc.bool("transaction_read_only"),
+            role,
+            superuser: self.superuser,
             catalog: &self.catalog,
             search_path: &self.search_path.as_ref().unwrap().2,
             output: query::output_config(&self.guc),
             cancel: &self.flags.cancel,
         };
         f(&ctx)
+    }
+
+    /// CREATE TABLE, DROP TABLE: the session uses the new catalogs right
+    /// away; others see them after commit.
+    fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
+        let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))?;
+        self.notices.extend(r.notices);
+        if let Some(c) = r.catalog {
+            self.xact.set_catalog(self.catalog.clone(), c);
+            if let Some(c) = self.xact.catalog()? {
+                self.catalog = c;
+            }
+        }
+        Ok(Done::tag(&r.tag))
     }
 
     /// `PortalRun` of a planned statement.
@@ -404,7 +442,7 @@ impl Session {
     }
 
     /// Runs one utility statement (`ProcessUtility` for the ones we have).
-    fn execute(&mut self, stmt: &Stmt) -> Result<Done, PgError> {
+    fn execute(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
         match stmt {
             Stmt::Transaction(t) => self.transaction_stmt(t),
             Stmt::VariableSet(s) => {
@@ -429,6 +467,7 @@ impl Session {
                     rows: Some((self.show_columns(&s.name)?, rows)),
                 })
             }
+            s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             _ => Err(not_implemented()),
         }
     }
@@ -622,12 +661,8 @@ impl Session {
     /// The check hooks of `transaction_isolation`, `transaction_read_only`
     /// and `transaction_deferrable` (commands/variable.c), which need the
     /// transaction state the guc crate doesn't have.
-    // ponytail: no snapshots yet, so the "must be called before any query"
-    // errors (FirstSnapshotSet) can't happen; P1-8 adds them.
     fn check_transaction_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
-        if !self.xact.is_sub() {
-            return Ok(());
-        }
+        let (sub, snap) = (self.xact.is_sub(), self.xact.snapshot_set());
         let msg = match name.to_ascii_lowercase().as_str() {
             "transaction_isolation" => {
                 let v = v.to_ascii_lowercase();
@@ -637,14 +672,27 @@ impl Session {
                     "read committed",
                     "read uncommitted",
                 ];
-                (levels.contains(&v.as_str())
-                    && self.guc.get("transaction_isolation").as_deref() != Some(&v))
-                .then_some("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")
+                let change = levels.contains(&v.as_str())
+                    && self.guc.get("transaction_isolation").as_deref() != Some(&v);
+                if change && snap {
+                    Some("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+                } else if change && sub {
+                    Some("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")
+                } else {
+                    None
+                }
             }
-            "transaction_read_only" => (parse_bool(v) == Some(false)
-                && self.guc.bool("transaction_read_only"))
-            .then_some("cannot set transaction read-write mode inside a read-only transaction"),
-            "transaction_deferrable" => parse_bool(v).is_some().then_some(
+            "transaction_read_only" => {
+                let to_rw = parse_bool(v) == Some(false) && self.guc.bool("transaction_read_only");
+                if to_rw && sub {
+                    Some("cannot set transaction read-write mode inside a read-only transaction")
+                } else if to_rw && snap {
+                    Some("transaction read-write mode must be set before any query")
+                } else {
+                    None
+                }
+            }
+            "transaction_deferrable" => (sub && parse_bool(v).is_some()).then_some(
                 "SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction",
             ),
             _ => None,
@@ -731,6 +779,7 @@ impl Session {
         self.prepared.insert(
             name,
             Prepared {
+                sql: sql.into(),
                 stmt,
                 param_types,
                 result,
@@ -869,6 +918,7 @@ impl Session {
         };
         let (done, started) = (portal.done, portal.ran.is_some());
         let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
+        let sql = portal.stmt.sql.clone();
         self.start_xact_command();
         if self.xact.is_aborted() && !is_exit(&raw.stmt) {
             return Err(aborted());
@@ -884,7 +934,7 @@ impl Session {
             self.flags.cancel.store(false, Ordering::SeqCst);
             let d = match &plan {
                 Some(p) => self.run_plan(p)?,
-                None => self.execute(&raw.stmt)?,
+                None => self.execute(&sql, &raw.stmt)?,
             };
             self.send_notices(out);
             let mut rows: VecDeque<Row> = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
@@ -938,6 +988,7 @@ impl Session {
         if matches!(raw.stmt, Stmt::Transaction(_)) {
             self.finish_xact_command()?;
         } else {
+            self.xact.command_counter_increment()?;
             self.xact.pipelining = true;
         }
         B::CommandComplete(tag.into_bytes()).encode(out);

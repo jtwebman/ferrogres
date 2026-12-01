@@ -14,11 +14,13 @@ mod clause;
 mod coerce;
 mod expr;
 mod func;
+mod modify;
 mod relation;
 mod target;
 
 pub(crate) use clause::ordering_op_properties;
 pub use coerce::CoercionContext;
+pub(crate) use modify::default_not_supported;
 
 use crate::exec::typeio::{self, IoCx, oid::UNKNOWN};
 use crate::nodes::*;
@@ -192,13 +194,13 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
     match stmt {
         Stmt::Select(s) => transform_select_stmt(cx, s),
         Stmt::Insert(i) => transform_insert_stmt(cx, i),
-        Stmt::Update(_) => Err(not_supported("UPDATE")),
-        Stmt::Delete(_) => Err(not_supported("DELETE")),
+        Stmt::Update(u) => modify::transform_update_stmt(cx, u),
+        Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
         _ => Err(not_supported("this statement")),
     }
 }
 
-fn empty_query(command_type: CmdType) -> Query {
+pub(crate) fn empty_query(command_type: CmdType) -> Query {
     Query {
         command_type,
         rtable: Vec::new(),
@@ -208,6 +210,7 @@ fn empty_query(command_type: CmdType) -> Query {
         limit_offset: None,
         limit_count: None,
         result_relation: 0,
+        returning_list: Vec::new(),
     }
 }
 
@@ -333,11 +336,8 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
     Ok(q)
 }
 
-/// `transformInsertStmt`, minus ON CONFLICT and RETURNING.
+/// `transformInsertStmt`, minus ON CONFLICT.
 fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
-    if stmt.returning_clause.is_some() {
-        return Err(not_supported("RETURNING"));
-    }
     let mut ps = ParseState::new(cx);
     let mut q = empty_query(CmdType::Insert);
     let rel = &stmt.relation;
@@ -388,14 +388,14 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 && sel.limit_offset.is_none() =>
         {
             if sel.values_lists.len() == 1 {
-                let l = ps.transform_expression_list(&sel.values_lists[0])?;
+                let l = ps.insert_values(&sel.values_lists[0], &icolumns, &attrs)?;
                 ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target
                 // columns, then read through a VALUES RTE.
                 let mut lists: Vec<Vec<Expr>> = Vec::new();
                 for sub in &sel.values_lists {
-                    let l = ps.transform_expression_list(sub)?;
+                    let l = ps.insert_values(sub, &icolumns, &attrs)?;
                     if let Some(first) = lists.first()
                         && first.len() != l.len()
                     {
@@ -462,29 +462,10 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
             ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
         }
     };
-    let target_rti = ps.add_rte(RangeTblEntry {
-        kind: RteKind::Relation {
-            relid,
-            relkind: cx.cat.rel(relid).map_or(b'r', |r| r.relkind),
-        },
-        alias: rel.alias.clone().map(|a| Alias {
-            aliasname: a.aliasname,
-            colnames: a.colnames,
-        }),
-        eref: Alias {
-            aliasname: relname,
-            colnames: attrs
-                .iter()
-                .map(|a| {
-                    if a.attisdropped {
-                        String::new()
-                    } else {
-                        a.attname.clone()
-                    }
-                })
-                .collect(),
-        },
-    });
+    // The target is visible only to RETURNING.
+    let target = ps.add_relation(rel)?;
+    let target_rti = target.rtindex;
+    ps.namespace = vec![target];
     q.result_relation = target_rti;
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
         q.target_list.push(TargetEntry {
@@ -497,6 +478,13 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
             resjunk: false,
         });
     }
+    q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), target_rti)?;
+    // The rewriter fills in defaults for columns not given.
+    for a in attrs.iter().filter(|a| !a.attisdropped) {
+        if modify::has_default(a) && !icolumns.iter().any(|c| c.1 == a.attnum) {
+            return Err(modify::default_not_supported(&a.attname));
+        }
+    }
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -506,6 +494,32 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
 }
 
 impl ParseState<'_> {
+    /// One VALUES row of INSERT: `DEFAULT` is NULL for a column without a
+    /// default (rewriteValuesRTE), else unsupported.
+    fn insert_values(
+        &mut self,
+        l: &[ast::Node],
+        icolumns: &[(String, i16, i32)],
+        attrs: &[catalog::PgAttribute],
+    ) -> Result<Vec<Expr>> {
+        let mut out = Vec::new();
+        for (i, n) in l.iter().enumerate() {
+            out.push(match n {
+                ast::Node::SetToDefault(_) => {
+                    if let Some(c) = icolumns.get(i)
+                        && let Some(a) = attrs.iter().find(|a| a.attnum == c.1)
+                        && modify::has_default(a)
+                    {
+                        return Err(modify::default_not_supported(&a.attname));
+                    }
+                    null_const(UNKNOWN)
+                }
+                n => self.transform_expr(n)?,
+            });
+        }
+        Ok(out)
+    }
+
     /// `transformInsertRow` + `transformAssignedExpr`.
     fn transform_insert_row(
         &self,
@@ -535,32 +549,7 @@ impl ParseState<'_> {
         let mut out = Vec::new();
         for (e, (name, attnum, _)) in exprs.into_iter().zip(icolumns) {
             let a = attrs.iter().find(|a| a.attnum == *attnum).unwrap();
-            let t = e.typ();
-            let loc = e.location();
-            match self.cx.coerce_to_target_type(
-                e,
-                t,
-                a.atttypid,
-                a.atttypmod,
-                CoercionContext::Assignment,
-                ast::CoercionForm::ImplicitCast,
-                -1,
-            )? {
-                Some(e) => out.push(e),
-                None => {
-                    return Err(self.pos(
-                        error!(
-                            sqlstate::DATATYPE_MISMATCH,
-                            "column \"%s\" is of type %s but expression is of type %s",
-                            name,
-                            self.cx.format_type(a.atttypid),
-                            self.cx.format_type(t)
-                        )
-                        .hint("You will need to rewrite or cast the expression.", vec![]),
-                        loc,
-                    ));
-                }
-            }
+            out.push(self.transform_assigned_expr(e, name, a)?);
         }
         Ok(out)
     }

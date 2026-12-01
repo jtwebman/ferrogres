@@ -10,8 +10,8 @@ use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use storage::Cluster;
 use wire::{BackendMessage as B, FrontendMessage as F};
 
@@ -382,7 +382,7 @@ fn stock() -> Option<&'static Stock> {
 }
 
 struct Ours {
-    cluster: Cluster,
+    cluster: Arc<Cluster>,
     cat: CatalogSnapshot,
 }
 
@@ -390,7 +390,7 @@ fn ours() -> Option<(&'static Stock, &'static Ours)> {
     static O: OnceLock<Option<Ours>> = OnceLock::new();
     let s = stock()?;
     let o = O.get_or_init(|| {
-        let cluster = Cluster::open(&s.dir).unwrap();
+        let cluster = Arc::new(Cluster::open(&s.dir).unwrap());
         let cat = CatalogSnapshot::load(&cluster, "postgres").unwrap();
         Some(Ours { cluster, cat })
     });
@@ -402,8 +402,15 @@ fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
     let role = o.cat.authid_by_name("postgres").unwrap().oid;
     let sp = o.cat.search_path("\"$user\", public", role, None).unwrap();
     let flag = AtomicBool::new(cancel);
+    let xact = storage::Transaction::start(&o.cluster);
+    let snapshot = xact.snapshot();
     let ctx = query::QueryCtx {
-        cluster: &o.cluster,
+        xact: &xact,
+        snapshot: &snapshot,
+        xact_snapshot: false,
+        read_only: false,
+        role,
+        superuser: true,
         catalog: &o.cat,
         search_path: &sp,
         output: Default::default(),
@@ -480,7 +487,7 @@ fn cancel_and_insert() {
         false,
     );
     assert!(
-        r.contains("0A000") && r.contains("INSERT is not implemented yet"),
+        r.contains("0A000") && r.contains("indexes are not supported yet"),
         "{r}"
     );
     let r = answer(
@@ -488,7 +495,7 @@ fn cancel_and_insert() {
         "insert into pg_am (amname, amtype) values ('a', 'i'), ('b', 't')",
         false,
     );
-    assert!(r.contains("INSERT is not implemented yet"), "{r}");
+    assert!(r.contains("indexes are not supported yet"), "{r}");
     let r = answer(o, "insert into pg_am select * from pg_am", false);
-    assert!(r.contains("INSERT is not implemented yet"), "{r}");
+    assert!(r.contains("indexes are not supported yet"), "{r}");
 }

@@ -5,14 +5,26 @@
 //! ReleaseSavepoint, RollbackToSavepoint, ...), with the same WARNINGs and
 //! ERRORs.
 //!
-//! There is no storage transaction yet. The low-level transitions are the
-//! `HOOK` functions at the bottom (`start_transaction`, `commit_transaction`,
-//! `abort_transaction`, `cleanup_transaction`, `prepare_transaction` and the
-//! `*_subtransaction` ones): today they only do the GUC end-of-transaction
-//! work; P1-9 adds xid assignment, pg_xact writes and lock release there.
+//! The low-level transitions are the `HOOK` functions at the bottom
+//! (`start_transaction`, `commit_transaction`, `abort_transaction`, ...):
+//! they run the GUC end-of-transaction work and the storage transaction
+//! ([`storage::Transaction`]), and publish catalog changes at commit.
+//!
+//! Snapshots: READ COMMITTED takes one per statement, REPEATABLE READ and
+//! SERIALIZABLE one per transaction (SERIALIZABLE is REPEATABLE READ: no
+//! SSI yet). The command counter goes up between the statements of a
+//! block.
+//!
+//! Subtransactions don't exist yet (P2-7): a savepoint is only a GUC nest
+//! level. ROLLBACK TO works if nothing was written since the savepoint and
+//! is an error otherwise, rather than leaving the writes in place.
 
+use crate::Catalogs;
+use catalog::CatalogSnapshot;
 use errors::{PgError, error, report, sqlstate};
 use guc::{Action, Context, Guc, Source};
+use std::sync::Arc;
+use storage::{Cluster, CommandId, Oid, Snapshot, Transaction};
 use wire::TransactionStatus;
 
 /// `TBlockState`.
@@ -62,6 +74,16 @@ struct Level {
     name: Option<String>,
     /// `gucNestLevel`.
     guc_level: u32,
+    /// The command id when it started: a savepoint wrote if it moved.
+    cid: CommandId,
+}
+
+/// What a session's transactions run on.
+pub struct Storage {
+    pub cluster: Arc<Cluster>,
+    pub catalogs: Arc<Catalogs>,
+    pub db: Oid,
+    pub dbname: String,
 }
 
 /// The session's transaction state (upstream's `CurrentTransactionState`).
@@ -76,6 +98,15 @@ pub struct Xact {
     pub generation: u64,
     /// WARNINGs raised by the block functions, to send to the client.
     pub notices: Vec<PgError>,
+    /// `None` in unit tests: block states and GUCs only.
+    storage: Option<Storage>,
+    /// The open storage transaction.
+    tx: Option<Transaction>,
+    /// The current snapshot (`FirstSnapshotSet` if any).
+    snapshot: Option<Snapshot>,
+    /// DDL done in this transaction: the committed catalogs it started
+    /// from, and the catalogs with our changes.
+    ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
 }
 
 /// The transaction characteristics (`SavedTransactionCharacteristics`).
@@ -116,6 +147,10 @@ fn no_savepoint(name: &str) -> PgError {
     )
 }
 
+fn no_tx() -> PgError {
+    error!(sqlstate::INTERNAL_ERROR, "no storage transaction is open")
+}
+
 fn unexpected(func: &str, b: Block) -> ! {
     // elog(FATAL, "%s: unexpected state %s"): a bug, not a user error.
     panic!("{func}: unexpected state {b:?}")
@@ -123,21 +158,83 @@ fn unexpected(func: &str, b: Block) -> ! {
 
 impl std::default::Default for Xact {
     fn default() -> Self {
+        Xact::new(None)
+    }
+}
+
+impl Xact {
+    pub fn new(storage: Option<Storage>) -> Xact {
         Xact {
             stack: vec![Level {
                 block: Default,
                 name: None,
                 guc_level: 0,
+                cid: 0,
             }],
             chain: false,
             pipelining: false,
             generation: 0,
             notices: Vec::new(),
+            storage,
+            tx: None,
+            snapshot: None,
+            ddl: None,
         }
     }
-}
 
-impl Xact {
+    /// The open storage transaction.
+    pub fn tx(&self) -> Result<&Transaction, PgError> {
+        self.tx.as_ref().ok_or_else(no_tx)
+    }
+
+    /// `GetTransactionSnapshot`: a new snapshot for each statement, or the
+    /// transaction's first one (with the current command id) if
+    /// `xact_snapshot` (REPEATABLE READ, SERIALIZABLE).
+    pub fn statement_snapshot(&mut self, xact_snapshot: bool) -> Result<Snapshot, PgError> {
+        let tx = self.tx.as_ref().ok_or_else(no_tx)?;
+        let snap = match self.snapshot.take() {
+            Some(mut s) if xact_snapshot => {
+                s.curcid = tx.command_id(false);
+                s
+            }
+            _ => tx.snapshot(),
+        };
+        self.snapshot = Some(snap.clone());
+        Ok(snap)
+    }
+
+    /// `FirstSnapshotSet`.
+    pub fn snapshot_set(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    /// `CommandCounterIncrement`.
+    pub fn command_counter_increment(&self) -> Result<(), PgError> {
+        match &self.tx {
+            Some(tx) => tx.command_counter_increment(),
+            None => Ok(()),
+        }
+    }
+
+    /// The catalogs this transaction sees: its own after DDL, else the
+    /// latest committed ones.
+    pub fn catalog(&self) -> Result<Option<Arc<CatalogSnapshot>>, PgError> {
+        if let Some((_, ours)) = &self.ddl {
+            return Ok(Some(ours.clone()));
+        }
+        match &self.storage {
+            Some(s) => s.catalogs.get(s.db, &s.dbname).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// A DDL statement changed the catalogs from `base` (what it ran on)
+    /// to `ours`.
+    pub fn set_catalog(&mut self, base: Arc<CatalogSnapshot>, ours: CatalogSnapshot) {
+        let base = self.ddl.take().map_or(base, |(b, _)| b);
+        self.ddl = Some((base, Arc::new(ours)));
+    }
+
     fn cur(&self) -> &Level {
         self.stack.last().unwrap()
     }
@@ -197,14 +294,16 @@ impl Xact {
             match self.block() {
                 Default => unexpected("CommitTransactionCommand", Default),
                 Started => {
-                    self.commit_transaction(guc);
+                    self.commit_transaction(guc)?;
                     self.set(Default);
                 }
                 Begin => self.set(InProgress),
-                // CommandCounterIncrement.
-                InProgress | ImplicitInProgress | SubInProgress | Abort | SubAbort => {}
+                InProgress | ImplicitInProgress | SubInProgress => {
+                    self.command_counter_increment()?;
+                }
+                Abort | SubAbort => {}
                 End => {
-                    self.commit_transaction(guc);
+                    self.commit_transaction(guc)?;
                     self.end_chain(guc, saved);
                 }
                 AbortEnd => {
@@ -236,7 +335,7 @@ impl Xact {
                     match self.block() {
                         End => {
                             let saved = save_chars(guc);
-                            self.commit_transaction(guc);
+                            self.commit_transaction(guc)?;
                             self.end_chain(guc, saved);
                         }
                         Prepare => {
@@ -512,6 +611,19 @@ impl Xact {
             b => unexpected("RollbackToSavepoint", b),
         }
         let target = self.find_savepoint(name)?;
+        // ponytail: no subtransactions (P2-7), so writes since the
+        // savepoint can't be undone; refuse instead of keeping them.
+        if let Some(tx) = &self.tx {
+            // The failed statement may have written without a CCI yet.
+            tx.command_counter_increment()?;
+            if tx.command_id(false) != self.stack[target].cid {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot roll back to savepoint \"%s\": undoing changes made after a savepoint is not supported yet",
+                    name
+                ));
+            }
+        }
         for l in &mut self.stack[target + 1..] {
             l.block = match l.block {
                 SubInProgress => SubAbortPending,
@@ -529,7 +641,7 @@ impl Xact {
     }
 
     // HOOK: the low-level transitions (xact.c StartTransaction,
-    // CommitTransaction, ...). P1-9 hooks storage in here.
+    // CommitTransaction, ...).
 
     /// `StartTransaction`. `chars`: AND CHAIN's saved characteristics,
     /// else the `default_transaction_*` settings.
@@ -539,18 +651,44 @@ impl Xact {
             .unwrap_or_else(|| CHARS.map(|n| guc.get(&format!("default_{n}")).unwrap_or_default()));
         restore_chars(guc, &chars);
         guc.start_transaction();
+        self.tx = self
+            .storage
+            .as_ref()
+            .map(|s| Transaction::start(&s.cluster));
+        self.snapshot = None;
+        self.ddl = None;
     }
 
-    /// `CommitTransaction`.
-    fn commit_transaction(&mut self, guc: &mut Guc) {
+    /// `CommitTransaction`: commit the storage transaction and publish its
+    /// catalog changes.
+    fn commit_transaction(&mut self, guc: &mut Guc) -> Result<(), PgError> {
         guc.end_nest_level(true, 1);
         self.generation += 1;
+        self.snapshot = None;
+        let ddl = self.ddl.take();
+        if let Some(tx) = self.tx.take() {
+            match (ddl, &self.storage) {
+                (Some((base, ours)), Some(s)) => {
+                    s.catalogs.commit(tx, s.db, &s.dbname, &base, ours)?
+                }
+                _ => tx.commit()?,
+            }
+        }
+        Ok(())
     }
 
     /// `AbortTransaction`: undo, but keep the (failed) transaction until
-    /// [`Xact::cleanup_transaction`].
+    /// [`Xact::cleanup_transaction`]. The session goes back to the
+    /// committed catalogs.
     fn abort_transaction(&mut self, guc: &mut Guc) {
         guc.end_nest_level(false, 1);
+        self.snapshot = None;
+        self.ddl = None;
+        if let Some(tx) = self.tx.take()
+            && let Err(e) = tx.abort()
+        {
+            crate::session::log(&e);
+        }
     }
 
     /// `CleanupTransaction`.
@@ -575,10 +713,12 @@ impl Xact {
     /// `PushTransaction`: a new subtransaction level (SubBegin).
     fn push_transaction(&mut self, guc: &mut Guc, name: Option<String>) {
         let guc_level = guc.new_nest_level();
+        let cid = self.tx.as_ref().map_or(0, |t| t.command_id(false));
         self.stack.push(Level {
             block: SubBegin,
             name,
             guc_level,
+            cid,
         });
     }
 

@@ -23,7 +23,6 @@ pub struct Session {
     pub pid: i32,
     /// `pg_authid.rolsuper` of the login role.
     pub superuser: bool,
-    pub cluster: Arc<storage::Cluster>,
     pub catalog: Arc<CatalogSnapshot>,
     /// The search path and the (`search_path`, current user) it was
     /// computed for; recomputed when either changes.
@@ -265,7 +264,7 @@ fn run<S: Read + Write>(
     }
     let superuser = role.rolsuper;
     let encoding = encoding_name(db.encoding);
-    let catalog = match shared.catalog(db.oid, &database) {
+    let catalog = match shared.catalogs.get(db.oid, &database) {
         Ok(c) => c,
         Err(mut e) => {
             e.severity = Severity::Fatal;
@@ -282,11 +281,15 @@ fn run<S: Read + Write>(
     let mut sess = Session {
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         superuser,
-        cluster: shared.cluster.clone(),
         catalog,
         search_path: None,
         guc,
-        xact: Xact::default(),
+        xact: Xact::new(Some(crate::xact::Storage {
+            cluster: shared.cluster.clone(),
+            catalogs: shared.catalogs.clone(),
+            db: db.oid,
+            dbname: database.clone(),
+        })),
         xact_started: false,
         prepared: HashMap::new(),
         portals: HashMap::new(),
@@ -313,7 +316,11 @@ fn run<S: Read + Write>(
         });
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
-    command_loop(c, &mut sess)
+    let r = command_loop(c, &mut sess);
+    // Abort an open transaction before leaving the session list, so
+    // shutdown finds none running.
+    drop(sess);
+    r
 }
 
 /// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,

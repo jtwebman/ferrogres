@@ -2,6 +2,7 @@
 //! (src/backend/executor/node*.c). Each `next()` returns one row.
 
 pub mod expr;
+pub mod modify;
 pub mod typeio;
 
 use crate::nodes::{Plan, SortKey};
@@ -10,13 +11,20 @@ use expr::{ExprState, Layout, Row, compile, layout_of, qual};
 use parser::ast::JoinType;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
-use storage::{Attr, Cluster, HeapScan, Oid};
+use storage::{Attr, Cluster, HeapScan, Oid, Snapshot, Transaction};
 use typeio::IoCx;
 use types::{Builtin, Datum};
 
 /// What a running plan reads.
 pub struct ExecCx<'a> {
     pub cluster: &'a Cluster,
+    pub xact: &'a Transaction,
+    /// What scans see (`es_snapshot`).
+    pub snapshot: &'a Snapshot,
+    /// REPEATABLE READ or SERIALIZABLE (`IsolationUsesXactSnapshot`).
+    pub xact_snapshot: bool,
+    /// `transaction_read_only`.
+    pub read_only: bool,
     pub io: IoCx<'a>,
     pub cancel: &'a AtomicBool,
     /// WARNINGs raised while running (page checksum failures).
@@ -127,7 +135,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             Node::SeqScan {
-                scan: cx.cluster.scan(loc)?,
+                scan: cx.xact.scan(loc, cx.snapshot)?,
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
@@ -202,12 +210,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 .transpose()?,
             left: None,
         },
-        Plan::ModifyTable { .. } => {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "INSERT is not implemented yet"
-            ));
-        }
+        Plan::ModifyTable { .. } => unreachable!("ModifyTable runs through modify::run"),
     })
 }
 
@@ -268,14 +271,7 @@ impl<'a> Node<'a> {
                                 vals[i].clone()
                             }
                         }
-                        -1 => {
-                            let (blk, off) = t.tid;
-                            let mut b = Vec::with_capacity(6);
-                            b.extend(((blk >> 16) as u16).to_le_bytes());
-                            b.extend((blk as u16).to_le_bytes());
-                            b.extend(off.to_le_bytes());
-                            Some(Datum::from_bytes(b))
-                        }
+                        -1 => Some(modify::tid_datum(t.tid)),
                         -2 => Some(Datum::from_oid(t.xmin)),
                         -3 | -5 => Some(Datum::from_oid(t.cid)),
                         -4 => Some(Datum::from_oid(t.xmax)),

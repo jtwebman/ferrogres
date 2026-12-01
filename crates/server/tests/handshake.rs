@@ -204,11 +204,11 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: Parse and Bind work, Execute fails (no CREATE TABLE).
+    // Extended protocol: Parse and Bind work, Execute fails (no DROP VIEW).
     for m in [
         F::Parse {
             name: vec![],
-            query: b("create table t (a int)"),
+            query: b("drop view v"),
             param_types: vec![],
         },
         F::Bind {

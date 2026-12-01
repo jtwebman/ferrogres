@@ -319,6 +319,8 @@ impl Expr {
 pub enum CmdType {
     Select,
     Insert,
+    Update,
+    Delete,
 }
 
 /// A table alias with optional column aliases (`Alias`).
@@ -417,8 +419,11 @@ pub struct Query {
     pub sort_clause: Vec<SortGroupClause>,
     pub limit_offset: Option<Expr>,
     pub limit_count: Option<Expr>,
-    /// rtindex of the INSERT target, else 0.
+    /// rtindex of the INSERT/UPDATE/DELETE target, else 0.
     pub result_relation: usize,
+    /// RETURNING: expressions over the target relation's columns (Vars
+    /// with `varno == result_relation`; system columns `ctid`, `tableoid`).
+    pub returning_list: Vec<TargetEntry>,
 }
 
 impl Query {
@@ -484,11 +489,17 @@ pub enum Plan {
         count: Option<Expr>,
         child: Box<Plan>,
     },
-    /// INSERT into `relid`, one row per child row (target list = the
-    /// table's columns by attnum, `None` = not given).
+    /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
+    /// the child row holds the columns `attnums` (others are NULL).
+    /// UPDATE/DELETE: the child row is the whole new (UPDATE) or old
+    /// (DELETE) row, one value per attribute, then the old row's ctid.
+    /// `returning` reads the written row as range table entry `rti`.
     ModifyTable {
+        operation: CmdType,
         relid: Oid,
+        rti: usize,
         attnums: Vec<i16>,
+        returning: Vec<Expr>,
         child: Box<Plan>,
     },
 }

@@ -58,22 +58,56 @@ pub struct Shared {
     // ponytail: shared catalogs are read once; CREATE ROLE/DATABASE (P1-16)
     // must swap in fresh snapshots.
     pub shared_catalog: Arc<CatalogSnapshot>,
-    /// Catalog snapshots by database OID, loaded on first connect.
-    pub catalogs: Mutex<HashMap<Oid, Arc<CatalogSnapshot>>>,
+    /// Each database's committed catalog snapshot.
+    pub catalogs: Arc<Catalogs>,
 }
 
-impl Shared {
+/// The latest committed catalog snapshot of each database, loaded on first
+/// connect and replaced when a transaction that did DDL commits.
+pub struct Catalogs {
+    cluster: Arc<Cluster>,
+    map: Mutex<HashMap<Oid, Arc<CatalogSnapshot>>>,
+}
+
+impl Catalogs {
     /// The catalog snapshot of database `db`, loaded on first use.
-    pub fn catalog(&self, db: Oid, name: &str) -> Result<Arc<CatalogSnapshot>, PgError> {
+    pub fn get(&self, db: Oid, name: &str) -> Result<Arc<CatalogSnapshot>, PgError> {
         // ponytail: one lock around loading; per-database once-cells if
         // many first connections at once ever matter.
-        let mut m = self.catalogs.lock().unwrap();
+        let mut m = self.map.lock().unwrap();
         if let Some(c) = m.get(&db) {
             return Ok(c.clone());
         }
         let c = Arc::new(CatalogSnapshot::load(&self.cluster, name)?);
         m.insert(db, c.clone());
         Ok(c)
+    }
+
+    /// Commit `tx`, which changed the catalogs from `base` to `ours`, and
+    /// make the result what new statements see. If someone else's DDL
+    /// committed since `base`, ours doesn't have it: reload from disk,
+    /// which now has both. Holding the lock across the commit keeps two
+    /// committers from both thinking they're first.
+    // ponytail: no catalog locks, so concurrent DDL on the same names can
+    // conflict (stock blocks on the unique indexes; P2-4/P2-5).
+    pub fn commit(
+        &self,
+        tx: storage::Transaction,
+        db: Oid,
+        name: &str,
+        base: &Arc<CatalogSnapshot>,
+        ours: Arc<CatalogSnapshot>,
+    ) -> Result<(), PgError> {
+        let mut m = self.map.lock().unwrap();
+        tx.commit()?;
+        let next = match m.get(&db) {
+            Some(cur) if !Arc::ptr_eq(cur, base) => {
+                Arc::new(CatalogSnapshot::load(&self.cluster, name)?)
+            }
+            _ => ours,
+        };
+        m.insert(db, next);
+        Ok(())
     }
 }
 
@@ -111,10 +145,13 @@ fn start() -> Result<(), PgError> {
         guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
-        catalogs: Mutex::new(HashMap::from([(
-            shared_catalog.db.oid,
-            shared_catalog.clone(),
-        )])),
+        catalogs: Arc::new(Catalogs {
+            cluster: cluster.clone(),
+            map: Mutex::new(HashMap::from([(
+                shared_catalog.db.oid,
+                shared_catalog.clone(),
+            )])),
+        }),
         cluster,
         shared_catalog,
     });
@@ -212,6 +249,11 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
     }
     for f in socket_files {
         let _ = std::fs::remove_file(f);
+    }
+    // The shutdown checkpoint, so stock can open the folder.
+    if let Err(mut e) = shared.cluster.shutdown() {
+        e.severity = Severity::Log;
+        log(&e);
     }
     log(&report!(
         Log,

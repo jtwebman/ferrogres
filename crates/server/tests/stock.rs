@@ -3,9 +3,11 @@
 //! sessions; the output must match byte for byte.
 //!
 //! What can't match yet is left out of `sql/session.sql`: statements that
-//! need an executor we don't have (CREATE TABLE, ...) give "query execution
+//! need an executor we don't have (CREATE VIEW, ...) give "query execution
 //! is not implemented yet" here; [`executor_statements`] checks that they
-//! still go through the transaction machinery. In SHOW ALL, paths and ports
+//! still go through the transaction machinery. Writes: [`writes`] (one
+//! session, `sql/writes.sql`), [`two_sessions`] (visibility across
+//! sessions), [`stock_reads_our_folder`] (shutdown, then stock opens it). In SHOW ALL, paths and ports
 //! are masked, and `num_os_semaphores` and `shared_memory_size` (sized from
 //! shared memory we don't have). `sql/catalog.sql` (queries over the
 //! catalogs) goes through `difftest` in both protocols: [`catalog_queries`].
@@ -544,11 +546,11 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(q("CREATE TABLE t (a int)"), (Some("0A000".into()), Failed));
+    assert_eq!(q("DROP VIEW v"), (Some("0A000".into()), Failed));
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
-        q("SET work_mem = '1MB'; CREATE TABLE t (a int)"),
+        q("SET work_mem = '1MB'; DROP VIEW v"),
         (Some("0A000".into()), Idle)
     );
     // The failed implicit block took the SET with it.
@@ -560,6 +562,26 @@ fn executor_statements() {
     );
 }
 
+fn config(s: &Server) -> difftest::client::Config {
+    difftest::client::Config {
+        host: s.dir.display().to_string(),
+        port: s.port,
+        user: "postgres".into(),
+        dbname: "postgres".into(),
+        params: vec![],
+        timeout: Some(Duration::from_secs(30)),
+    }
+}
+
+/// Stock and ours, started side by side.
+fn both(bin: &Path, tag: char) -> (Server, Server) {
+    std::thread::scope(|s| {
+        let st = s.spawn(|| Server::start(bin, true, tag));
+        let ou = s.spawn(|| Server::start(bin, false, tag));
+        (st.join().unwrap(), ou.join().unwrap())
+    })
+}
+
 /// `sql/catalog.sql` through `difftest`, simple and extended protocol:
 /// zero differences.
 #[test]
@@ -568,19 +590,7 @@ fn catalog_queries() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = std::thread::scope(|s| {
-        let st = s.spawn(|| Server::start(&bin, true, 'c'));
-        let ou = s.spawn(|| Server::start(&bin, false, 'c'));
-        (st.join().unwrap(), ou.join().unwrap())
-    });
-    let config = |s: &Server| difftest::client::Config {
-        host: s.dir.display().to_string(),
-        port: s.port,
-        user: "postgres".into(),
-        dbname: "postgres".into(),
-        params: vec![],
-        timeout: Some(Duration::from_secs(30)),
-    };
+    let (stock, ours) = both(&bin, 'c');
     let script = difftest::split::split(include_str!("sql/catalog.sql"));
     for extended in [false, true] {
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
@@ -600,4 +610,173 @@ fn catalog_queries() {
             String::from_utf8_lossy(&out)
         );
     }
+}
+
+/// `sql/writes.sql` through `difftest`, simple and extended protocol, each
+/// on fresh folders: zero differences.
+#[test]
+fn writes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut script = difftest::split::split(include_str!("sql/writes.sql"));
+    for extended in [false, true] {
+        if extended {
+            // Stock folds these constants at Bind (P1-25): not yet.
+            script
+                .statements
+                .retain(|s| !s.sql.contains("toolong") && !s.sql.contains("100000"));
+        }
+        let (stock, ours) = both(&bin, if extended { 'x' } else { 'w' });
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "writes.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// Two sessions on each server: uncommitted changes are invisible to the
+/// other session until commit, REPEATABLE READ keeps its snapshot, and a
+/// concurrent update is a serialization failure. Same replies as stock.
+#[test]
+fn two_sessions() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin, 't');
+    // (session, statement). Nothing here makes stock wait for a lock.
+    let steps: &[(usize, &str)] = &[
+        (0, "create table ts (a int, b text)"),
+        (1, "select * from ts"),
+        (0, "begin"),
+        (0, "insert into ts values (1, 'one')"),
+        (0, "select * from ts"),
+        (1, "select * from ts"),
+        (0, "commit"),
+        (1, "select * from ts"),
+        (1, "begin isolation level repeatable read"),
+        (1, "select * from ts"),
+        (0, "insert into ts values (2, 'two')"),
+        (1, "select * from ts"),
+        (0, "update ts set b = 'uno' where a = 1"),
+        (1, "update ts set b = 'eins' where a = 1"),
+        (1, "rollback"),
+        (1, "select * from ts order by a"),
+        (1, "begin"),
+        (1, "select * from ts order by a"),
+        (0, "delete from ts where a = 2"),
+        (1, "delete from ts where a = 2"),
+        (1, "update ts set b = 'one again' where a = 1 returning *"),
+        (0, "select * from ts"),
+        (1, "commit"),
+        (0, "select * from ts"),
+        (0, "begin"),
+        (0, "create table ts2 (x int)"),
+        (0, "insert into ts2 values (1)"),
+        (1, "select * from ts2"),
+        (0, "commit"),
+        (1, "select * from ts2"),
+        (1, "begin"),
+        (1, "create table ts3 (x int)"),
+        (0, "create table ts4 (y int)"),
+        (1, "commit"),
+        (0, "select * from ts3"),
+        (1, "select * from ts4"),
+        (0, "begin"),
+        (0, "drop table ts2"),
+        (0, "rollback"),
+        (1, "select * from ts2"),
+    ];
+    let run = |srv: &Server| {
+        let mut s = [
+            difftest::Session::connect(config(srv)).unwrap(),
+            difftest::Session::connect(config(srv)).unwrap(),
+        ];
+        let mut out = Vec::new();
+        for (i, sql) in steps {
+            let o = s[*i].run(sql, None, false);
+            let ordered = difftest::diff::ordered(sql);
+            out.push(format!("{i}: {sql}"));
+            out.extend(difftest::diff::render(&o, ordered, &Default::default()));
+        }
+        out
+    };
+    let (a, b) = (run(&stock), run(&ours));
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// Writes through ferrogres, a fast shutdown (SIGTERM), then stock opens the
+/// same folder (with `ignore_system_indexes`, as our catalog rows have no
+/// index entries yet) and reads the committed rows.
+#[test]
+fn stock_reads_our_folder() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, 'r');
+    let out = ours.psql(&[
+        "-c",
+        "create table t (a int not null, b text, c float8)",
+        "-c",
+        "insert into t values (1, 'one', 1.5), (2, 'two', null), (3, 'three', 3)",
+        "-c",
+        "begin; insert into t values (99, 'rolled back'); rollback",
+        "-c",
+        "update t set b = 'zwei' where a = 2; delete from t where a = 3",
+        "-c",
+        "create table gone (x int); drop table gone",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let mut child = ours.child.take().unwrap();
+    let st = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(child.wait().unwrap().success());
+    // Ours is gone; stock (`Drop` stops it) runs on the same folder.
+    let opts = format!(
+        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        ours.port,
+        ours.dir.display()
+    );
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(ours.dir.join("data"))
+        .args(["-w", "-o", &opts, "-l"])
+        .arg(ours.dir.join("log"))
+        .arg("start")
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "pg_ctl: {}{}",
+        String::from_utf8_lossy(&st.stderr),
+        std::fs::read_to_string(ours.dir.join("log")).unwrap_or_default()
+    );
+    let out = ours.psql(&[
+        "-c",
+        "select * from t order by a",
+        "-c",
+        "select relname from pg_class where relname in ('t', 'gone')",
+    ]);
+    assert_eq!(
+        out,
+        " a |  b   |  c  \n---+------+-----\n 1 | one  | 1.5\n 2 | zwei |    \n(2 rows)\n\n relname \n---------\n t\n(1 row)\n\n"
+    );
 }

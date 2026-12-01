@@ -167,13 +167,16 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
             child: Box::new(plan),
         };
     }
-    if q.command_type == CmdType::Insert {
+    if q.command_type != CmdType::Select {
         let RteKind::Relation { relid, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
         };
         plan = Plan::ModifyTable {
+            operation: q.command_type,
             relid,
+            rti: q.result_relation,
             attnums: q.target_list.iter().map(|t| t.resno).collect(),
+            returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
         };
     }
