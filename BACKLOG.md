@@ -269,7 +269,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: CHECK cases from `constraints.sql` match stock.
 
 ### P1-31 views
-- status: doing (agent p1-views)
+- status: done (pg_get_viewdef → P1-73, rest → P1-74)
 - deps: P1-15
 - owns: crates/query (Query/RTE node read/write, rewriter), crates/catalog
 - do: CREATE VIEW storing `pg_rewrite.ev_action` identical to stock, view expansion in the rewriter (`rewriteHandler.c`), so system views (pg_tables, pg_settings, pg_stats…) work.
@@ -374,7 +374,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: json/jsonb/jsonpath .out cases match.
 
 ### P1-46 types — ranges and multiranges
-- status: doing (agent p1-types-ranges, with P1-62)
+- status: done (leftovers → P1-77)
 - deps: P1-20, P1-28
 - owns: crates/types, crates/catalog (pg_range)
 - do: range/multirange I/O, operators, functions, canonicalization, for built-in range types (and user range types once CREATE TYPE exists).
@@ -409,7 +409,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_function_sql.sql` core cases match stock.
 
 ### P1-51 roles and authorization
-- status: doing (agent p1-roles)
+- status: done (leftovers → P1-75)
 - deps: P1-24
 - owns: crates/catalog (pg_authid, pg_auth_members), crates/server, crates/query (ACL checks)
 - do: CREATE/ALTER/DROP ROLE/USER/GROUP, GRANT/REVOKE role membership, SET [SESSION] ROLE / SET SESSION AUTHORIZATION, `current_user`/`session_user` semantics, ACL checks on tables/schemas/functions (`aclchk.c`, `acl.c`: aclitem, `has_*_privilege`), GRANT/REVOKE on objects with pg_class.relacl etc., `permission denied for table %s`.
@@ -458,7 +458,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tstypes/tsearch/tsdicts pass through pg_regress (or remaining diffs are other features).
 
 ### P1-58 query — stored Query trees with sublinks (readfuncs)
-- status: todo
+- status: todo (reader now handles sublinks/joins/CTEs/setops via P1-31; re-survey built-in prosqlbody calls)
 - deps: P1-15, P1-18
 - owns: crates/query (nodes read, sqlfunc inlining)
 - do: read/execute stored prosqlbody/ev_action trees with `hasSubLinks` true (SubLink nodes inside stored Query), so built-in SQL functions like `obj_description`, `information_schema._pg_char_octet_length` run (today: `node field hasSubLinks other than false is not supported yet`). Survey other `not supported yet` node fields hit by built-in prosqlbody trees and fix those too.
@@ -486,14 +486,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: test_setup's INHERITS lines match and `inherit.sql` core cases (non-partitioned) match stock.
 
 ### P1-62 CREATE TYPE (enum, composite, shell, range) and ranges
-- status: doing (agent p1-types-ranges, with P1-46)
+- status: done (leftovers → P1-77)
 - deps: P1-46
 - owns: crates/catalog (pg_type/pg_enum/pg_range writes), crates/query (typecmds)
 - do: CREATE TYPE AS ENUM (+ ALTER TYPE ADD/RENAME VALUE, enum I/O and ordering), AS (composite), shell types, AS RANGE (with multirange, subtype_diff); DROP TYPE. Catalog rows identical to stock. Do P1-46 first or together.
 - done when: test_setup's CREATE TYPE lines and `enum.sql` core cases match stock.
 
 ### P1-63 CREATE OPERATOR / OPERATOR CLASS / FAMILY
-- status: todo
+- status: doing (agent p1-opclass)
 - deps: P1-50
 - owns: crates/catalog, crates/query
 - do: CREATE/ALTER/DROP OPERATOR, OPERATOR CLASS, OPERATOR FAMILY (pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc rows identical to stock, `opclasscmds.c` checks).
@@ -545,7 +545,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-38
 - owns: crates/query, crates/plpgsql (comp.rs dt), crates/difftest
-- do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); `Impl::Cx` support in `function()` so config-needing comparison/sort/agg support fns (timestamp vs timestamptz) work; the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
+- do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
 - done when: timestamp/timestamptz/timetz regress diffs have no date/time-caused hunks left.
 
 ### P1-71 VACUUM FULL, ALTER TABLESPACE, tablespace dependencies
@@ -561,6 +561,48 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (tablecmds, plan, exec/modify), crates/catalog
 - do: inherited CHECK constraints + NO INHERIT (after P1-30), ALTER COLUMN TYPE and SET/DROP NOT NULL recursing to children, whole-row references to a parent (`p.*` as a value), skip other sessions' temp children, UPDATE plans that compute only changed columns + row id like stock (fixes EXPLAIN VERBOSE UPDATE widths), EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN", today NoData).
 - done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
+
+### P1-73 ruleutils — pg_get_viewdef and friends
+- status: todo
+- deps: P1-31
+- owns: crates/query (new ruleutils module)
+- do: query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
+- done when: `select * from pg_views` and `pg_get_viewdef` over every system view match stock.
+
+### P1-74 views leftovers and rules
+- status: todo
+- deps: P1-31, P1-51
+- owns: crates/query (rewrite, view), crates/catalog
+- do: WITH [LOCAL|CASCADED] CHECK OPTION enforcement, security_barrier/security_invoker, permission checks on base tables as the view owner (`checkAsUser`), DROP view-with-dependents DETAIL, CREATE RULE + rule firing (DO INSTEAD/ALSO, pg_settings update rule), keep USING/NATURAL/LATERAL/CTE-alias info in the analyzer so `ev_action` matches stock there.
+- done when: `updatable_views.sql`/`rules.sql` core cases match stock.
+
+### P1-75 roles/ACL leftovers
+- status: todo
+- deps: P1-51
+- owns: crates/catalog, crates/query, crates/server
+- do: ALTER DEFAULT PRIVILEGES + pg_default_acl applied at CREATE; ACL checks for queries run via SPI/SQL functions and for sequence functions; ALTER … OWNER for schemas/types/databases; DROP OWNED / REASSIGN OWNED for all object kinds; ACLs on tablespaces, FDWs/servers, large objects, parameters; SCRAM-SHA-256 password storage (+ auth later); `UPDATE t SET a = a` counts `a`; `createrole_self_grant`.
+- done when: `privileges.sql` hunks left are other features.
+
+### P1-76 executor support functions that need context
+- status: todo
+- deps: P1-38, P1-62
+- owns: crates/query (exec: sort/group/hash/agg key functions)
+- do: sort/group/hash/aggregate keys accept config-needing (`builtin_cx`) and catalog-needing support fns, not only plain `Builtin`: timestamp vs timestamptz comparisons, ORDER BY/GROUP BY/DISTINCT on user-defined range types (textrange) and enums (enum order by enumsortorder, not OID), range_agg over user ranges.
+- done when: those queries match stock (add to the typecmds/datetime stock tests).
+
+### P1-77 types/CREATE TYPE leftovers
+- status: todo
+- deps: P1-62
+- owns: crates/types, crates/catalog, crates/query (typecmds), crates/server (binary I/O)
+- do: `unsafe use of new value of enum type` check; binary protocol for ranges/multiranges/enums through `type_io`; CREATE TYPE base types (INPUT/OUTPUT …) and CREATE DOMAIN (domain cast execution exists since P1-31); `anycompatiblerange`/`anycompatiblemultirange` resolution; ALTER TYPE rename/owner/schema/attributes; catalog lookups in index order where stock relies on it (pg_enum by (typid, sortorder)).
+- done when: `enum.sql`/`rangetypes.sql`/`domain.sql` hunks left are other features.
+
+### P1-78 CREATE/ALTER/DROP SCHEMA, COMMENT ON
+- status: doing (agent p1-schema)
+- deps: P1-51
+- owns: crates/catalog (pg_namespace, pg_description), crates/query (schemacmds, comment)
+- do: CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION] with schema elements, ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] (stock DETAIL/NOTICE order), COMMENT ON every object kind with pg_description/pg_shdescription rows identical to stock, obj_description/col_description/shobj_description (needs the built-in SQL fns from P1-58 or Rust impls).
+- done when: `namespace.sql` core cases and COMMENT lines across create_role/privileges match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -594,7 +636,30 @@ Test for the phase: data folders swap both ways with stock.
 - P2-1 Buffer manager: shared buffers with clock-sweep eviction, pins, content locks, background writer; replaces the P1-9 page cache in `storage::bufmgr` (one global lock today).
 - P2-2 WAL: same record format as stock (`xlogrecord.h`, rmgrs heap/heap2/xact/smgr/btree/…), WAL insert, flush on commit, full-page writes; replaces the shutdown-only checkpoint record from P1-9.
 - P2-3 Checkpoints and crash recovery (redo of our and stock's WAL); kill -9 tests.
-- P2-4 btree (`nbtree`): insert/search/unique checks/vacuum; then catalog index maintenance so stock can open our DDL without `ignore_system_indexes`, and the unique-OID check across catalogs.
+- P2-4 btree — split:
+
+### P2-4a btree access method + CREATE INDEX
+- status: doing (agent p2-btree)
+- deps: P1-24, P1-56
+- owns: crates/storage (nbtree module), crates/catalog (pg_index rows, index DDL), crates/query (CREATE/DROP INDEX utility, index maintenance in ModifyTable)
+- do: `nbtree` with stock's on-disk format (metapage, page special, IndexTuple, posting lists/dedup, suffix truncation, high keys, `nbtsort.c` bulk build, `nbtinsert.c` incl. page splits and unique checks with stock's `duplicate key value violates unique constraint` + DETAIL, `nbtsearch.c` scan API for later planner use); CREATE [UNIQUE] INDEX [CONCURRENTLY parse] (expression/partial/INCLUDE/opclass/collation/DESC/NULLS), DROP INDEX, REINDEX; pg_class/pg_index/pg_depend rows identical to stock; drop P1-24's `relhasindex` refusal: INSERT/UPDATE maintain user-table indexes. Catalog indexes and index scans are separate (P2-4b/c).
+- done when: stock opens an index we built and returns the same rows via index scans (and we read stock-built indexes back — fuzz/oracle tests); unique violations match stock.
+
+### P2-4b planner — index scans
+- status: todo
+- deps: P2-4a, P1-52
+- owns: crates/query (plan, exec index scan nodes)
+- do: IndexScan/IndexOnlyScan/BitmapHeapScan+BitmapIndexScan paths with costsize.c/selfuncs.c costs (btcostestimate, default selectivities until P2-9 stats), ORDER BY via index, `enable_*` GUCs, EXPLAIN output.
+- done when: `explain (costs off)` index blocks in create_index.sql/select.sql match stock for btree.
+
+### P2-4c catalog index maintenance + constraints on btree
+- status: todo
+- deps: P2-4a
+- owns: crates/catalog, crates/query
+- do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`), unique-OID check across catalogs; PRIMARY KEY/UNIQUE constraints (pg_constraint + index), FOREIGN KEY with RI triggers after P1-65 (or a built-in RI path), ON CONFLICT.
+- done when: stock reads a folder after our DDL with system indexes on; constraints.sql PK/UNIQUE cases match.
+
+- P2-4d btree vacuum/page deletion (with P2-9).
 - P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
 - P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout.
 - P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
@@ -617,6 +682,9 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-31 views: stored `ev_action` read + view expansion (`query/rewrite.rs`); node reader handles joins/subqueries/function RTEs/VALUES/CTEs/setops/sublinks/aggs/windows; pg_tables/pg_roles/pg_user/pg_shadow/pg_group match stock, pg_settings via `pg_show_all_settings()`; domain casts execute with constraints; CREATE [OR REPLACE] [TEMP] VIEW (ev_action byte-identical on fresh folders), DROP/ALTER VIEW RENAME, DROP TABLE sees dependent views, auto-updatable views (+RETURNING). `tests/sql/views.sql` 0 diffs. Gaps: pg_get_viewdef (→ P1-73), CHECK OPTION/rules/checkAsUser (→ P1-74), information_schema needs FieldSelect (P1-42).
+- P1-51 roles/ACLs: aclitem + ACL arrays + grant/revoke merge (cascading, best grantor), pg_authid/pg_auth_members identical, CREATE/ALTER/DROP ROLE/USER/GROUP, membership with INHERIT/SET/ADMIN, SET ROLE / SET SESSION AUTHORIZATION, GRANT/REVOKE on all main object kinds incl. ALL IN SCHEMA, pg_shdepend ACL rows, DROP/REASSIGN OWNED (partial), permission checks on DML (column-level)/EXECUTE/TRUNCATE/COPY/schema USAGE+CREATE/MAINTAIN, has_*_privilege & co. `tests/sql/roles.sql` 0 diffs. **pg_regress 31/243.** Leftovers → P1-75; CREATE SCHEMA/COMMENT → P1-78.
+- P1-46 + P1-62: range/multirange types (stock bytes, all rangetypes.c/multirangetypes.c fns, range_agg for built-ins, anyrange resolution; `range_diff` vs stock); CREATE TYPE enum/composite/shell/range (+multirange, arrays, constructors, casts), ALTER TYPE ADD/RENAME VALUE, DROP TYPE [CASCADE]; regtypein. `tests/sql/typecmds.sql` 0 diffs. `CreateTable.kind` (`r`/`c`/`v`). Leftovers → P1-76 (sorting user ranges/enums), P1-77.
 - P1-61 INHERITS: MergeAttributes notices/errors, pg_inherits/attinhcount/attislocal/inherited NOT NULL/relhassubclass/pg_depend identical to stock; parent scans/UPDATE/DELETE/TRUNCATE include children (`ONLY`, `tableoid`, `person*`), EXPLAIN Append with stock naming/costs, ALTER TABLE INHERIT/NO INHERIT, ADD/DROP/RENAME COLUMN and SET DEFAULT recurse, DROP parent DETAIL + CASCADE. DELETE now fetches only ctid. `tests/sql/inherit.sql` 166 stmts 0 diffs. **pg_regress 28/243.** Leftovers → P1-72.
 - P1-60 VACUUM/ANALYZE (all options + vacuum_rel/analyze_rel warnings, not-in-xact-block/function checks) writes relpages/reltuples/relallvisible/relallfrozen identical to stock for test_setup's tables (no real pruning/VM/pg_statistic → P2-9); CREATE/DROP TABLESPACE incl. in-place, `CREATE TABLE … TABLESPACE`, `default_tablespace`, smgr tablespace dirs. `tests/sql/vacuum.sql` 0 diffs. **pg_regress 27/243.** Leftovers → P1-71. Note: stock's ANALYZE of wide text columns uses a TOAST OID for pg_statistic, so OIDs drift until P2-9.
 - P1-38 date/time wired in: per-statement `DateTimeConfig` (`QueryCtx.dt`/`IoCx.dt`/`analyze::Cx.dt`/`Spi.dt`), shared `TzDb` from `Guc::set_share_dir`, per-session abbrev cache, xact/stmt start times from storage, I/O via `input_with`/`output_with` (DateStyle bug fixed), lookup order builtin_full → builtin → builtin_cx, TimeZone/timezone_abbreviations check hooks, `SET TIME ZONE INTERVAL`, date/time typmods, interval sum/avg, timestamp generate_series. `crates/server/tests/sql/datetime.sql` 0 diffs (simple+extended). date/time/horology now pass; **pg_regress 26/243**. Leftovers (pg_sleep, dt in inlining/PL/pgSQL, Cx comparisons) → P1-70.
