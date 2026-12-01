@@ -246,6 +246,20 @@ fn node_trees_match_stock() {
         bad.join("\n")
     );
 
+    // Function defaults: the trailing ones a call leaves out.
+    let fd = cat.procs_named("fd").next().unwrap().oid;
+    let types = |n| {
+        query::exec::expr::function_defaults(&cat, fd, n)
+            .unwrap()
+            .iter()
+            .map(|e| e.typ())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(types(1), [23, 25, 701]);
+    assert_eq!(types(3), [701]);
+    assert_eq!(types(4), [0u32; 0]);
+    assert!(query::exec::expr::function_defaults(&cat, fd, 0).is_err());
+
     // Our CREATE TABLE stores the same defaults.
     let role = cat.authid_by_name("postgres").unwrap().oid;
     let public = cat.namespace_by_name("public").unwrap().oid;
