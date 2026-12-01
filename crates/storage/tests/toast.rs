@@ -16,7 +16,10 @@ fn bin_dir() -> Option<PathBuf> {
         .output()
         .ok()?;
     let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    let bin = Path::new(here).join(common).parent()?.join("build/pg-install/bin");
+    let bin = Path::new(here)
+        .join(common)
+        .parent()?
+        .join("build/pg-install/bin");
     bin.join("initdb").exists().then_some(bin)
 }
 
@@ -33,7 +36,9 @@ fn run(cmd: &mut Command) -> String {
 
 /// 375 pseudo-random hex words (~3 kB), as the SQL below builds them.
 fn block() -> String {
-    (1..=375u64).map(|k| format!("{:x}", k * 2654435761 % 4294967296)).collect()
+    (1..=375u64)
+        .map(|k| format!("{:x}", k * 2654435761 % 4294967296))
+        .collect()
 }
 const BLOCK_SQL: &str = "(select string_agg(to_hex(k * 2654435761 % 4294967296), '') from generate_series(1, 375::bigint) k)";
 
@@ -58,7 +63,14 @@ fn compressed_and_external_values_read_plain() {
     let dir = tmp.join(format!("storage-toast-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     run(Command::new(bin.join("initdb"))
-        .args(["-U", "postgres", "--auth=trust", "--no-sync", "--no-instructions", "-D"])
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
         .arg(&dir));
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -103,7 +115,9 @@ fn compressed_and_external_values_read_plain() {
         );
         assert_eq!(forms.trim(), "pglz|lz4||pglz|lz4|t|t|t|t");
         psql("checkpoint");
-        psql("select oid || ',' || relfilenode || ',' || reltoastrelid from pg_class where relname = 'tt'")
+        psql(
+            "select oid || ',' || relfilenode || ',' || reltoastrelid from pg_class where relname = 'tt'",
+        )
     }));
     let _ = Command::new(bin.join("pg_ctl"))
         .args(["stop", "-w", "-m", "fast", "-D"])
@@ -114,7 +128,10 @@ fn compressed_and_external_values_read_plain() {
     assert_ne!(ids[2], 0, "no TOAST table");
 
     let c = Cluster::open(&dir).unwrap();
-    let db = Db { oid: 5, tablespace: 1663 }; // postgres, as initdb creates it
+    let db = Db {
+        oid: 5,
+        tablespace: 1663,
+    }; // postgres, as initdb creates it
     let a = |name: &str, typid, len, byval| Attr {
         name: name.into(),
         typid,
@@ -132,7 +149,13 @@ fn compressed_and_external_values_read_plain() {
         let v = t.unwrap().deform(&c, &desc).unwrap();
         for (i, w) in want.iter().enumerate() {
             let got = v[i + 1].as_ref().unwrap().as_bytes();
-            assert!(got == w.as_bytes(), "column {} differs ({} vs {} bytes)", i + 1, got.len(), w.len());
+            assert!(
+                got == w.as_bytes(),
+                "column {} differs ({} vs {} bytes)",
+                i + 1,
+                got.len(),
+                w.len()
+            );
         }
         n += 1;
     }

@@ -751,6 +751,9 @@ mod tests {
             .collect();
         let raw = form_tuple(&d, &vals).unwrap();
         assert_eq!(raw[22], 32); // 23 + 3 bitmap bytes, MAXALIGNed
-        assert_eq!(tuple(raw).deform_with(&d, &mut |_| unreachable!()).unwrap(), vals);
+        assert_eq!(
+            tuple(raw).deform_with(&d, &mut |_| unreachable!()).unwrap(),
+            vals
+        );
     }
 }

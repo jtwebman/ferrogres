@@ -288,7 +288,11 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_PROC)?, &snap)? {
             let t = t?;
-            if t.deform(x.cluster(), &desc[..1])?[0].as_ref().map(|d| d.as_oid()) == Some(proc) {
+            if t.deform(x.cluster(), &desc[..1])?[0]
+                .as_ref()
+                .map(|d| d.as_oid())
+                == Some(proc)
+            {
                 return Ok((t.tid, t.deform(x.cluster(), &desc)?));
             }
         }

@@ -13,7 +13,7 @@
 //! pointer, so readers only ever see plain values. Writes (creating TOAST
 //! values) are P2-6.
 
-use crate::heap::{HEAP_HASNULL, HEADER_LEN, HeapScan, Vis};
+use crate::heap::{HEADER_LEN, HEAP_HASNULL, HeapScan, Vis};
 use crate::smgr::DEFAULT_TABLESPACE;
 use crate::{Cluster, Db, Oid, RelFileLocator, bootstrap};
 use errors::{PgError, Result, error, sqlstate};
@@ -51,7 +51,11 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
         col("relisshared"),
         col("relpersistence"),
     );
-    let n = [name_i, node_i, spc_i, shared_i, pers_i].into_iter().max().unwrap() + 1;
+    let n = [name_i, node_i, spc_i, shared_i, pers_i]
+        .into_iter()
+        .max()
+        .unwrap()
+        + 1;
     let loc = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
     for t in c.scan(loc)? {
         let t = t?;
@@ -186,7 +190,11 @@ fn fetch_slice(
                 name
             ));
         }
-        let start = if cur == startchunk { sliceoffset % max } else { 0 };
+        let start = if cur == startchunk {
+            sliceoffset % max
+        } else {
+            0
+        };
         let end = if cur == endchunk {
             (sliceoffset + slicelength - 1) % max
         } else {
@@ -198,10 +206,7 @@ fn fetch_slice(
     if expected != endchunk + 1 {
         return Err(error!(
             sqlstate::DATA_CORRUPTED,
-            "missing chunk number %d for toast value %u in %s",
-            expected,
-            valueid,
-            name
+            "missing chunk number %d for toast value %u in %s", expected, valueid, name
         ));
     }
     Ok(result)
@@ -241,14 +246,7 @@ pub fn fetch_datum_slice(
         return Ok(Vec::new());
     }
     let rel = open(c, heap, ptr.toastrelid)?;
-    fetch_slice(
-        c,
-        &rel,
-        ptr.valueid,
-        attrsize,
-        sliceoffset,
-        slicelength,
-    )
+    fetch_slice(c, &rel, ptr.valueid, attrsize, sliceoffset, slicelength)
 }
 
 /// `detoast_attr` of an external pointer found in relation `heap`: the
