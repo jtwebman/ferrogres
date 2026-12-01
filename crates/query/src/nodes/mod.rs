@@ -56,6 +56,7 @@ pub enum Expr {
     CoerceToDomainValue(CoerceToDomainValue),
     SqlValueFunction(SqlValueFunction),
     NextValue(NextValueExpr),
+    Aggref(Box<Aggref>),
 }
 
 /// A column of a range table entry. `varattno` < 0 is a system column.
@@ -262,6 +263,26 @@ pub struct NextValueExpr {
     pub type_id: Oid,
 }
 
+/// An aggregate call (`Aggref`). `args` are the aggregated arguments as
+/// a target list (resno 1..); ORDER BY expressions that aren't arguments
+/// follow as junk entries. Always of the current query level (no outer
+/// references yet).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aggref {
+    pub aggfnoid: Oid,
+    pub aggtype: Oid,
+    pub aggcollid: Oid,
+    pub inputcollid: Oid,
+    /// Types of the non-junk `args`.
+    pub aggargtypes: Vec<Oid>,
+    pub args: Vec<TargetEntry>,
+    pub aggorder: Vec<SortGroupClause>,
+    pub aggdistinct: Vec<SortGroupClause>,
+    pub aggstar: bool,
+    pub aggkind: u8,
+    pub location: Loc,
+}
+
 impl Expr {
     /// `exprType` (nodeFuncs.c).
     pub fn typ(&self) -> Oid {
@@ -284,6 +305,7 @@ impl Expr {
             Expr::CoerceToDomainValue(c) => c.type_id,
             Expr::SqlValueFunction(f) => f.typ,
             Expr::NextValue(n) => n.type_id,
+            Expr::Aggref(a) => a.aggtype,
         }
     }
 
@@ -358,6 +380,7 @@ impl Expr {
             // Only the `name` ones have a collation.
             Expr::SqlValueFunction(f) if f.typ == types::typoid::NAME => C_COLLATION_OID,
             Expr::SqlValueFunction(_) => 0,
+            Expr::Aggref(a) => a.aggcollid,
         }
     }
 
@@ -392,6 +415,7 @@ impl Expr {
             Expr::CoerceToDomain(c) => leftmost(c.location.0, c.arg.location()),
             Expr::CoerceToDomainValue(c) => c.location.0,
             Expr::SqlValueFunction(f) => f.location.0,
+            Expr::Aggref(a) => a.location.0,
         }
     }
 
@@ -425,7 +449,16 @@ impl Expr {
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
             Expr::CoerceToDomain(c) => vec![&c.arg],
+            Expr::Aggref(a) => a.args.iter().map(|t| &t.expr).collect(),
         }
+    }
+
+    /// The first aggregate call in the tree, depth first (`locate_agg_of_level`).
+    pub fn first_agg(&self) -> Option<&Aggref> {
+        if let Expr::Aggref(a) = self {
+            return Some(a);
+        }
+        self.children().into_iter().find_map(Expr::first_agg)
     }
 
     /// Every `Var` in the tree, depth first, left to right.
@@ -519,7 +552,7 @@ pub struct TargetEntry {
     /// 1-based position (the target column's attnum for INSERT).
     pub resno: i16,
     pub resname: Option<String>,
-    /// Nonzero if referenced by a sort clause.
+    /// Nonzero if referenced by a sort or group clause.
     pub ressortgroupref: u32,
     /// The table and column a plain column reference comes from (for
     /// RowDescription), else 0.
@@ -529,7 +562,8 @@ pub struct TargetEntry {
     pub resjunk: bool,
 }
 
-/// An ORDER BY item (`SortGroupClause`).
+/// An ORDER BY, GROUP BY or DISTINCT item (`SortGroupClause`). GROUP BY
+/// and DISTINCT items sort by `<` (0 if the type has no ordering).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortGroupClause {
     pub tle_sort_group_ref: u32,
@@ -547,6 +581,10 @@ pub struct Query {
     pub jointree: FromExpr,
     pub target_list: Vec<TargetEntry>,
     pub sort_clause: Vec<SortGroupClause>,
+    pub group_clause: Vec<SortGroupClause>,
+    pub having_qual: Option<Expr>,
+    /// The target list or HAVING has aggregate calls.
+    pub has_aggs: bool,
     pub limit_offset: Option<Expr>,
     pub limit_count: Option<Expr>,
     /// rtindex of the INSERT/UPDATE/DELETE target, else 0.

@@ -210,6 +210,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             return Err(crate::analyze::not_supported("this SQL function"));
         }
         Expr::NextValue(_) => return Err(crate::analyze::not_supported("sequences")),
+        Expr::Aggref(_) => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "Aggref found in non-Agg plan node"
+            ));
+        }
         Expr::NullTest(n) => {
             ExprState::NullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }

@@ -6,12 +6,14 @@
 //! (parse_collate.c). Column defaults are filled in here (the rewriter's
 //! job upstream, rewriteHandler.c).
 //!
-//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): aggregates, GROUP
-//! BY/HAVING, DISTINCT, set operations, sublinks, window functions, CTEs,
+//! Aggregates, GROUP BY and HAVING are in `agg` (parse_agg.c).
+//!
+//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): DISTINCT, set operations, sublinks, window functions, CTEs,
 //! parameters, named arguments, set-returning functions, whole-row
 //! references, LATERAL, functions in FROM, COLLATE (collations are derived,
 //! but execution compares in C order), domains.
 
+mod agg;
 mod clause;
 mod coerce;
 pub(crate) mod collate;
@@ -166,14 +168,56 @@ pub(crate) struct NsItem {
     pub cols_visible: bool,
 }
 
+/// Where an expression is (`ParseExprKind`): what aggregates (and column
+/// references, in a DEFAULT) may appear there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExprKind {
+    Other,
+    SelectTarget,
+    Where,
+    JoinOn,
+    Having,
+    GroupBy,
+    OrderBy,
+    Limit,
+    Offset,
+    Values,
+    UpdateSource,
+    Returning,
+    ColumnDefault,
+}
+
+impl ExprKind {
+    /// `ParseExprKindName`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ExprKind::Other => "unrecognized",
+            ExprKind::SelectTarget => "SELECT",
+            ExprKind::Where => "WHERE",
+            ExprKind::JoinOn => "JOIN/ON",
+            ExprKind::Having => "HAVING",
+            ExprKind::GroupBy => "GROUP BY",
+            ExprKind::OrderBy => "ORDER BY",
+            ExprKind::Limit => "LIMIT",
+            ExprKind::Offset => "OFFSET",
+            ExprKind::Values => "VALUES",
+            ExprKind::UpdateSource => "UPDATE",
+            ExprKind::Returning => "RETURNING",
+            ExprKind::ColumnDefault => "DEFAULT",
+        }
+    }
+}
+
 /// Per-query analysis state (`ParseState`).
 pub(crate) struct ParseState<'a> {
     pub cx: &'a Cx<'a>,
     pub rtable: Vec<RangeTblEntry>,
     pub joinlist: Vec<JoinNode>,
     pub namespace: Vec<NsItem>,
-    /// Analyzing a column default (`EXPR_KIND_COLUMN_DEFAULT`).
-    pub default_expr: bool,
+    /// What is being analyzed (`p_expr_kind`).
+    pub expr_kind: ExprKind,
+    /// An aggregate call was seen (`p_hasAggs`).
+    pub has_aggs: bool,
 }
 
 pub(crate) fn not_supported(what: &'static str) -> PgError {
@@ -190,12 +234,21 @@ impl<'a> ParseState<'a> {
             rtable: Vec::new(),
             joinlist: Vec::new(),
             namespace: Vec::new(),
-            default_expr: false,
+            expr_kind: ExprKind::Other,
+            has_aggs: false,
         }
     }
 
     pub fn pos(&self, e: PgError, loc: i32) -> PgError {
         self.cx.pos(e, loc)
+    }
+
+    /// Run `f` with `p_expr_kind` set to `k`.
+    pub fn with_kind<T>(&mut self, k: ExprKind, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = std::mem::replace(&mut self.expr_kind, k);
+        let r = f(self);
+        self.expr_kind = saved;
+        r
     }
 }
 
@@ -217,6 +270,9 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         jointree: FromExpr::default(),
         target_list: Vec::new(),
         sort_clause: Vec::new(),
+        group_clause: Vec::new(),
+        having_qual: None,
+        has_aggs: false,
         limit_offset: None,
         limit_count: None,
         result_relation: 0,
@@ -235,27 +291,32 @@ pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Quer
     let mut ps = ParseState::new(cx);
     let mut q = empty_query(CmdType::Select);
     ps.transform_from_clause(&s.from_clause)?;
-    q.target_list = ps.transform_target_list(&s.target_list)?;
+    q.target_list = ps.with_kind(ExprKind::SelectTarget, |ps| {
+        ps.transform_target_list(&s.target_list)
+    })?;
     ps.mark_target_list_origins(&mut q.target_list);
     let quals = ps.transform_where_clause(s.where_clause.as_ref(), "WHERE")?;
-    if s.having_clause.is_some() {
-        return Err(not_supported("HAVING"));
-    }
-    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list)?;
-    if !s.group_clause.is_empty() {
-        return Err(not_supported("GROUP BY"));
-    }
+    q.having_qual = ps.transform_where_clause(s.having_clause.as_ref(), "HAVING")?;
+    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;
+    // GROUP BY DISTINCT only matters for grouping sets, which the parser
+    // doesn't have.
+    q.group_clause =
+        ps.transform_group_clause(&s.group_clause, &mut q.target_list, &q.sort_clause)?;
     if s.distinct_clause.is_some() {
         return Err(not_supported("DISTINCT"));
     }
     ps.transform_limits(s, &mut q)?;
     ps.resolve_target_list_unknowns(&mut q.target_list)?;
+    q.has_aggs = ps.has_aggs;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
         quals,
     };
     collate::assign_query_collations(cx.cat, &mut q);
+    if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+        agg::parse_check_aggregates(cx, &q)?;
+    }
     Ok(q)
 }
 
@@ -265,7 +326,7 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
     let mut q = empty_query(CmdType::Select);
     let mut lists: Vec<Vec<Expr>> = Vec::new();
     for sub in &s.values_lists {
-        let l = ps.transform_expression_list(sub)?;
+        let l = ps.with_kind(ExprKind::Values, |ps| ps.transform_expression_list(sub))?;
         if let Some(first) = lists.first()
             && first.len() != l.len()
         {
@@ -346,7 +407,7 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
             resjunk: false,
         });
     }
-    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list)?;
+    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;
     ps.transform_limits(s, &mut q)?;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
@@ -556,7 +617,7 @@ impl ParseState<'_> {
                     }
                     .unwrap_or_else(|| null_const(UNKNOWN))
                 }
-                n => self.transform_expr(n)?,
+                n => self.with_kind(ExprKind::Values, |ps| ps.transform_expr(n))?,
             });
         }
         Ok(out)

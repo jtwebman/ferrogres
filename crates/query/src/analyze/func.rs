@@ -607,7 +607,9 @@ impl Cx<'_> {
         })
     }
 
-    /// `ParseFuncOrColumn` for function-call syntax (`fargs` analyzed).
+    /// `ParseFuncOrColumn` for function-call syntax (`fargs` analyzed). An
+    /// aggregate comes back as an `Aggref` with its arguments in `args` and
+    /// nothing else of `transformAggregateCall` done.
     pub fn parse_func(&self, fc: &ast::FuncCall, mut fargs: Vec<Expr>) -> Result<Expr> {
         let location = fc.location;
         let funcname = &fc.funcname;
@@ -661,7 +663,7 @@ impl Cx<'_> {
                 )));
             }
         }
-        let (funcid, rettype, retset, nvargs, ndargs, vatype, mut declared) = match detail {
+        let (kind, funcid, rettype, retset, nvargs, ndargs, vatype, mut declared) = match detail {
             FuncDetail::Coercion(target) => {
                 let a = fargs.pop().unwrap();
                 return self.coerce_type(
@@ -706,9 +708,6 @@ impl Cx<'_> {
                 );
                 return Err(pos(func_lookup_failure_details(e, flags)));
             }
-            FuncDetail::Found { kind: b'a', .. } => {
-                return Err(pos(not_supported("aggregate functions")));
-            }
             FuncDetail::Found { kind: b'w', .. } => {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
@@ -717,6 +716,7 @@ impl Cx<'_> {
                 )));
             }
             FuncDetail::Found {
+                kind,
                 funcid,
                 rettype,
                 retset,
@@ -724,8 +724,8 @@ impl Cx<'_> {
                 ndargs,
                 vatype,
                 true_typeids,
-                ..
             } => (
+                kind,
                 funcid,
                 rettype,
                 retset,
@@ -735,6 +735,24 @@ impl Cx<'_> {
                 true_typeids,
             ),
         };
+        let mut aggkind = 0;
+        if kind == b'a' {
+            let a = self.cat.aggregate(funcid).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for aggregate %u", funcid
+                )
+            })?;
+            aggkind = a.aggkind;
+            if aggkind != b'n' {
+                // ponytail: the parser has no WITHIN GROUP yet.
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "WITHIN GROUP is required for ordered-set aggregate %s",
+                    nl()
+                )));
+            }
+        }
         // The defaults' types count for polymorphism; the defaults
         // themselves are added at execution (expand_function_arguments).
         let mut actual = actual;
@@ -766,6 +784,47 @@ impl Cx<'_> {
                 multidims: false,
                 location: Loc(loc),
             }));
+        }
+        if kind == b'a' {
+            if fargs.is_empty() && !fc.agg_star {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "%s(*) must be used to call a parameterless aggregate function",
+                    nl()
+                )));
+            }
+            if retset {
+                return Err(pos(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "aggregates cannot return sets"
+                )));
+            }
+            let args = fargs
+                .into_iter()
+                .enumerate()
+                .map(|(i, expr)| TargetEntry {
+                    expr,
+                    resno: i as i16 + 1,
+                    resname: None,
+                    ressortgroupref: 0,
+                    resorigtbl: 0,
+                    resorigcol: 0,
+                    resjunk: false,
+                })
+                .collect();
+            return Ok(Expr::Aggref(Box::new(Aggref {
+                aggfnoid: funcid,
+                aggtype: rettype,
+                aggcollid: 0,
+                inputcollid: 0,
+                aggargtypes: Vec::new(),
+                args,
+                aggorder: Vec::new(),
+                aggdistinct: Vec::new(),
+                aggstar: fc.agg_star,
+                aggkind,
+                location: Loc(location),
+            })));
         }
         if retset {
             return Err(pos(not_supported("set-returning functions")));

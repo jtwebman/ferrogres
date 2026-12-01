@@ -217,10 +217,9 @@ fn cook_default(
     typid: u32,
     typmod: i32,
 ) -> Result<Option<Expr>> {
-    ps.default_expr = true;
-    let e = ps.transform_expr(raw);
-    ps.default_expr = false;
-    let e = e?;
+    let e = ps.with_kind(crate::analyze::ExprKind::ColumnDefault, |ps| {
+        ps.transform_expr(raw)
+    })?;
     let t = e.typ();
     let cooked = ps.cx.coerce_to_target_type(
         e,

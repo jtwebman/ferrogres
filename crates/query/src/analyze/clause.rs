@@ -1,7 +1,7 @@
-//! FROM, WHERE, ORDER BY and LIMIT: src/backend/parser/parse_clause.c.
+//! FROM, WHERE, ORDER BY, GROUP BY and LIMIT: src/backend/parser/parse_clause.c.
 
 use super::coerce::{CoercionContext, strip_implicit_coercions};
-use super::{BTREE_AM_OID, NsItem, ParseState, not_supported};
+use super::{BTREE_AM_OID, ExprKind, NsItem, ParseState, not_supported};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
@@ -193,7 +193,7 @@ impl ParseState<'_> {
             // transformJoinOnClause: only this join's items are visible.
             let saved = std::mem::replace(&mut self.namespace, my_namespace.clone());
             let r = self
-                .transform_expr(q)
+                .with_kind(ExprKind::JoinOn, |ps| ps.transform_expr(q))
                 .and_then(|e| self.cx.coerce_to_boolean(e, "JOIN/ON"));
             self.namespace = saved;
             Some(r?)
@@ -328,7 +328,12 @@ impl ParseState<'_> {
         let Some(c) = clause else {
             return Ok(None);
         };
-        let e = self.transform_expr(c)?;
+        let kind = if construct == "HAVING" {
+            ExprKind::Having
+        } else {
+            ExprKind::Where
+        };
+        let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;
         Ok(Some(self.cx.coerce_to_boolean(e, construct)?))
     }
 
@@ -337,12 +342,12 @@ impl ParseState<'_> {
         if s.limit_option == ast::LimitOption::WithTies {
             return Err(not_supported("WITH TIES"));
         }
-        for (clause, name, dst) in [
-            (&s.limit_offset, "OFFSET", &mut q.limit_offset),
-            (&s.limit_count, "LIMIT", &mut q.limit_count),
+        for (clause, name, kind, dst) in [
+            (&s.limit_offset, "OFFSET", ExprKind::Offset, &mut q.limit_offset),
+            (&s.limit_count, "LIMIT", ExprKind::Limit, &mut q.limit_count),
         ] {
             let Some(c) = clause else { continue };
-            let e = self.transform_expr(c)?;
+            let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;
             let e = self.cx.coerce_to_specific_type(e, INT8, name)?;
             if let Some(v) = e.vars().first() {
                 return Err(self.pos(
@@ -358,22 +363,85 @@ impl ParseState<'_> {
         Ok(())
     }
 
-    /// `transformSortClause` (SQL92 rules, as for SELECT).
+    /// `transformSortClause`: SQL92 rules (output names and positions,
+    /// as for SELECT) unless `sql99` (inside an aggregate call).
     pub fn transform_sort_clause(
         &mut self,
         order: &[ast::SortBy],
         tlist: &mut Vec<TargetEntry>,
+        sql99: bool,
     ) -> Result<Vec<SortGroupClause>> {
-        let mut out = Vec::new();
-        for sb in order {
-            let i = self.find_target_list_entry_sql92(&sb.node, tlist, "ORDER BY")?;
-            self.add_target_to_sort_list(i, &mut out, tlist, sb)?;
+        self.with_kind(ExprKind::OrderBy, |ps| {
+            let mut out = Vec::new();
+            for sb in order {
+                let i = if sql99 {
+                    ps.find_target_list_entry_sql99(&sb.node, tlist)?
+                } else {
+                    ps.find_target_list_entry_sql92(&sb.node, tlist, "ORDER BY")?
+                };
+                ps.add_target_to_sort_list(i, &mut out, tlist, sb)?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// `transformGroupClause` (no grouping sets: the parser has none).
+    pub fn transform_group_clause(
+        &mut self,
+        items: &[ast::Node],
+        tlist: &mut Vec<TargetEntry>,
+        sort: &[SortGroupClause],
+    ) -> Result<Vec<SortGroupClause>> {
+        self.with_kind(ExprKind::GroupBy, |ps| {
+            let mut out: Vec<SortGroupClause> = Vec::new();
+            let mut seen = Vec::new();
+            for g in items {
+                // transformGroupClauseExpr
+                let i = ps.find_target_list_entry_sql92(g, tlist, "GROUP BY")?;
+                let r = tlist[i].ressortgroupref;
+                if r > 0 && seen.contains(&r) {
+                    continue;
+                }
+                let mut found = false;
+                if r > 0 {
+                    if out.iter().any(|s| s.tle_sort_group_ref == r) {
+                        found = true;
+                    } else if let Some(sc) = sort.iter().find(|s| s.tle_sort_group_ref == r) {
+                        // Take on the ORDER BY's operators.
+                        out.push(sc.clone());
+                        found = true;
+                    }
+                }
+                if !found {
+                    ps.add_target_to_group_list(i, &mut out, tlist, g.location())?;
+                }
+                seen.push(tlist[i].ressortgroupref);
+            }
+            Ok(out)
+        })
+    }
+
+    /// `checkTargetlistEntrySQL92`: GROUP BY an output column that is an
+    /// aggregate.
+    fn check_target_list_entry_sql92(&self, te: &TargetEntry, kind: &str) -> Result<()> {
+        if kind == "GROUP BY"
+            && self.has_aggs
+            && let Some(a) = te.expr.first_agg()
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::GROUPING_ERROR,
+                    "aggregate functions are not allowed in %s", kind
+                ),
+                a.location.0,
+            ));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// `findTargetlistEntrySQL92`: an output column name, a position, or
-    /// an expression (added as a junk column if not in the list).
+    /// an expression (added as a junk column if not in the list). A GROUP
+    /// BY name prefers a FROM column to an output column.
     fn find_target_list_entry_sql92(
         &mut self,
         node: &ast::Node,
@@ -382,6 +450,7 @@ impl ParseState<'_> {
     ) -> Result<usize> {
         if let ast::Node::ColumnRef(c) = node
             && let [ast::ColumnField::String(name)] = c.fields.as_slice()
+            && !(kind == "GROUP BY" && self.col_name_to_var(name, c.location)?.is_some())
         {
             let mut found: Option<usize> = None;
             for (i, te) in tlist.iter().enumerate() {
@@ -402,6 +471,7 @@ impl ParseState<'_> {
                 }
             }
             if let Some(f) = found {
+                self.check_target_list_entry_sql92(&tlist[f], kind)?;
                 return Ok(f);
             }
         }
@@ -417,6 +487,7 @@ impl ParseState<'_> {
                 if !te.resjunk {
                     n += 1;
                     if n == pos {
+                        self.check_target_list_entry_sql92(te, kind)?;
                         return Ok(i);
                     }
                 }
@@ -429,7 +500,16 @@ impl ParseState<'_> {
                 c.location,
             ));
         }
-        // findTargetlistEntrySQL99
+        self.find_target_list_entry_sql99(node, tlist)
+    }
+
+    /// `findTargetlistEntrySQL99`: an expression, matched against the
+    /// list ignoring implicit casts, else added as a junk column.
+    fn find_target_list_entry_sql99(
+        &mut self,
+        node: &ast::Node,
+        tlist: &mut Vec<TargetEntry>,
+    ) -> Result<usize> {
         let expr = self.transform_expr(node)?;
         if let Some(i) = tlist
             .iter()
@@ -449,6 +529,49 @@ impl ParseState<'_> {
         Ok(tlist.len() - 1)
     }
 
+    /// An `unknown` literal in the list becomes `text`; the entry's type.
+    fn resolve_unknown(&self, te: &mut TargetEntry) -> Result<Oid> {
+        let restype = te.expr.typ();
+        if restype != UNKNOWN {
+            return Ok(restype);
+        }
+        let e = std::mem::replace(&mut te.expr, super::null_const(UNKNOWN));
+        te.expr = self.cx.coerce_type(
+            e,
+            restype,
+            TEXT,
+            -1,
+            CoercionContext::Implicit,
+            CoercionForm::ImplicitCast,
+            -1,
+        )?;
+        Ok(TEXT)
+    }
+
+    /// `addTargetToGroupList`: group (or DISTINCT) by entry `i` with its
+    /// type's default equality and, if it has one, ordering.
+    pub(super) fn add_target_to_group_list(
+        &self,
+        i: usize,
+        grouplist: &mut Vec<SortGroupClause>,
+        tlist: &mut [TargetEntry],
+        location: i32,
+    ) -> Result<()> {
+        let restype = self.resolve_unknown(&mut tlist[i])?;
+        let r = tlist[i].ressortgroupref;
+        if r != 0 && grouplist.iter().any(|s| s.tle_sort_group_ref == r) {
+            return Ok(());
+        }
+        let (lt, eq, _) = self.sort_group_operators(restype, false, false, location)?;
+        grouplist.push(SortGroupClause {
+            tle_sort_group_ref: assign_sort_group_ref(i, tlist),
+            eqop: eq,
+            sortop: lt,
+            nulls_first: false,
+        });
+        Ok(())
+    }
+
     /// `addTargetToSortList`.
     fn add_target_to_sort_list(
         &self,
@@ -457,20 +580,7 @@ impl ParseState<'_> {
         tlist: &mut [TargetEntry],
         sb: &ast::SortBy,
     ) -> Result<()> {
-        let mut restype = tlist[i].expr.typ();
-        if restype == UNKNOWN {
-            let e = std::mem::replace(&mut tlist[i].expr, super::null_const(UNKNOWN));
-            tlist[i].expr = self.cx.coerce_type(
-                e,
-                restype,
-                TEXT,
-                -1,
-                CoercionContext::Implicit,
-                CoercionForm::ImplicitCast,
-                -1,
-            )?;
-            restype = TEXT;
-        }
+        let restype = self.resolve_unknown(&mut tlist[i])?;
         let location = if sb.location >= 0 {
             sb.location
         } else {
@@ -526,15 +636,8 @@ impl ParseState<'_> {
         {
             return Ok(());
         }
-        let r = if r != 0 {
-            r
-        } else {
-            let next = tlist.iter().map(|t| t.ressortgroupref).max().unwrap_or(0) + 1;
-            tlist[i].ressortgroupref = next;
-            next
-        };
         sortlist.push(SortGroupClause {
-            tle_sort_group_ref: r,
+            tle_sort_group_ref: assign_sort_group_ref(i, tlist),
             eqop,
             sortop,
             nulls_first,
@@ -595,6 +698,14 @@ impl ParseState<'_> {
     pub fn ordering_op_properties(&self, op: Oid) -> Option<(Oid, Oid, i16)> {
         ordering_op_properties(self.cx.cat, op)
     }
+}
+
+/// `assignSortGroupRef`: entry `i`'s ressortgroupref, set if it has none.
+fn assign_sort_group_ref(i: usize, tlist: &mut [TargetEntry]) -> u32 {
+    if tlist[i].ressortgroupref == 0 {
+        tlist[i].ressortgroupref = tlist.iter().map(|t| t.ressortgroupref).max().unwrap_or(0) + 1;
+    }
+    tlist[i].ressortgroupref
 }
 
 /// `get_ordering_op_properties` (lsyscache.c).

@@ -78,6 +78,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::Coalesce(k) => k.coalescecollid = c,
         Expr::Array(a) => a.array_collid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
+        Expr::Aggref(a) => a.aggcollid = c,
         // Boolean results, or a collation fixed by the node itself.
         Expr::ScalarArrayOp(_)
         | Expr::Bool(_)
@@ -96,6 +97,7 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
         Expr::Func(f) => f.inputcollid = c,
         Expr::Op(o) => o.inputcollid = c,
         Expr::ScalarArrayOp(o) => o.inputcollid = c,
+        Expr::Aggref(a) => a.inputcollid = c,
         _ => {}
     }
 }
@@ -108,7 +110,8 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
         | Expr::CoerceToDomainValue(_)
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)
-        | Expr::Case(_) => vec![],
+        | Expr::Case(_)
+        | Expr::Aggref(_) => vec![],
         Expr::Func(f) => f.args.iter_mut().collect(),
         Expr::Op(o) => o.args.iter_mut().collect(),
         Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
@@ -143,6 +146,14 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             loc.merge(walk(cat, &mut w.result));
         }
         loc.merge(walk(cat, &mut c.defresult));
+    } else if let Expr::Aggref(a) = e {
+        // assign_aggregate_collations: junk (ORDER BY) entries on their own.
+        for t in &mut a.args {
+            let st = walk(cat, &mut t.expr);
+            if !t.resjunk {
+                loc.merge(st);
+            }
+        }
     } else {
         for c in children_mut(e) {
             loc.merge(walk(cat, c));
@@ -215,6 +226,7 @@ pub(crate) fn assign_query_collations(cat: &CatalogSnapshot, q: &mut Query) {
     }
     for e in [
         &mut q.jointree.quals,
+        &mut q.having_qual,
         &mut q.limit_offset,
         &mut q.limit_count,
     ]

@@ -53,7 +53,10 @@ impl ParseState<'_> {
                     }
                     args.push(self.transform_expr(a)?);
                 }
-                self.cx.parse_func(fc, args)
+                match self.cx.parse_func(fc, args)? {
+                    Expr::Aggref(a) => self.transform_aggregate_call(*a, fc),
+                    e => Ok(e),
+                }
             }
             Node::CaseExpr(c) => self.transform_case(c),
             Node::CoalesceExpr(c) => {

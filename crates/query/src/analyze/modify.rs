@@ -118,7 +118,8 @@ impl ParseState<'_> {
         let Some(rc) = rc else {
             return Ok(Vec::new());
         };
-        let mut list = self.transform_target_list(&rc.exprs)?;
+        let mut list =
+            self.with_kind(super::ExprKind::Returning, |ps| ps.transform_target_list(&rc.exprs))?;
         if list.is_empty() {
             let loc = rc
                 .exprs
@@ -217,7 +218,7 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
     for t in &stmt.target_list {
         exprs.push(match t.val.as_ref().expect("SET without a value") {
             Node::SetToDefault(_) => None,
-            n => Some(ps.transform_expr(n)?),
+            n => Some(ps.with_kind(super::ExprKind::UpdateSource, |ps| ps.transform_expr(n))?),
         });
     }
     let mut set: Vec<(i16, Expr)> = Vec::new();

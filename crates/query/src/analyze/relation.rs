@@ -472,7 +472,7 @@ impl ParseState<'_> {
     /// `transformColumnRef`.
     pub fn transform_column_ref(&self, cref: &ast::ColumnRef) -> Result<Expr> {
         let loc = cref.location;
-        if self.default_expr {
+        if self.expr_kind == super::ExprKind::ColumnDefault {
             return Err(self.pos(
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,

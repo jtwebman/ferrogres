@@ -325,5 +325,7 @@ fn node(s: &mut String, e: &Expr) {
         Expr::NextValue(n) => {
             w!("{{NEXTVALUEEXPR :seqid {} :typeId {}}}", n.seqid, n.type_id);
         }
+        // Rejected wherever an expression is stored (DEFAULT, CHECK).
+        Expr::Aggref(_) => unreachable!("aggregates are not stored yet"),
     }
 }
