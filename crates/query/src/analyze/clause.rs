@@ -407,7 +407,19 @@ impl ParseState<'_> {
         tlist: &mut Vec<TargetEntry>,
         sql99: bool,
     ) -> Result<Vec<SortGroupClause>> {
-        self.with_kind(ExprKind::OrderBy, |ps| {
+        self.transform_sort_clause_kind(order, tlist, sql99, ExprKind::OrderBy)
+    }
+
+    /// [`transform_sort_clause`](Self::transform_sort_clause) as
+    /// expression kind `kind` (a window's ORDER BY).
+    pub fn transform_sort_clause_kind(
+        &mut self,
+        order: &[ast::SortBy],
+        tlist: &mut Vec<TargetEntry>,
+        sql99: bool,
+        kind: ExprKind,
+    ) -> Result<Vec<SortGroupClause>> {
+        self.with_kind(kind, |ps| {
             let mut out = Vec::new();
             for sb in order {
                 let i = if sql99 {
@@ -428,7 +440,20 @@ impl ParseState<'_> {
         tlist: &mut Vec<TargetEntry>,
         sort: &[SortGroupClause],
     ) -> Result<Vec<SortGroupClause>> {
-        self.with_kind(ExprKind::GroupBy, |ps| {
+        self.transform_group_clause_kind(items, tlist, sort, ExprKind::GroupBy)
+    }
+
+    /// [`transform_group_clause`](Self::transform_group_clause) as
+    /// expression kind `kind`; a window's PARTITION BY uses SQL99 rules.
+    pub fn transform_group_clause_kind(
+        &mut self,
+        items: &[ast::Node],
+        tlist: &mut Vec<TargetEntry>,
+        sort: &[SortGroupClause],
+        kind: ExprKind,
+    ) -> Result<Vec<SortGroupClause>> {
+        let sql99 = kind != ExprKind::GroupBy;
+        self.with_kind(kind, |ps| {
             let mut out: Vec<SortGroupClause> = Vec::new();
             let mut seen = Vec::new();
             for g in items {
@@ -436,7 +461,11 @@ impl ParseState<'_> {
                     return Err(ps.pos(not_supported("grouping sets"), s.location));
                 }
                 // transformGroupClauseExpr
-                let i = ps.find_target_list_entry_sql92(g, tlist, "GROUP BY")?;
+                let i = if sql99 {
+                    ps.find_target_list_entry_sql99(g, tlist)?
+                } else {
+                    ps.find_target_list_entry_sql92(g, tlist, "GROUP BY")?
+                };
                 let r = tlist[i].ressortgroupref;
                 if r > 0 && seen.contains(&r) {
                     continue;
@@ -1170,5 +1199,268 @@ impl ParseState<'_> {
             _ => funcname.to_string(),
         };
         Ok(vec![(name, rettype, e.typmod(), e.collation())])
+    }
+}
+
+const BTINRANGE_PROC: i16 = 3;
+
+impl ParseState<'_> {
+    /// `transformWindowDefinitions`: each WINDOW clause entry and OVER
+    /// specification, with the SQL:2008 rules for windows built on a
+    /// named one (`refname`).
+    pub fn transform_window_definitions(
+        &mut self,
+        tlist: &mut Vec<TargetEntry>,
+    ) -> Result<Vec<WindowClause>> {
+        use ast::{
+            FRAMEOPTION_DEFAULTS, FRAMEOPTION_END_OFFSET_FOLLOWING, FRAMEOPTION_END_OFFSET_PRECEDING,
+            FRAMEOPTION_GROUPS, FRAMEOPTION_RANGE, FRAMEOPTION_START_OFFSET_FOLLOWING,
+            FRAMEOPTION_START_OFFSET_PRECEDING,
+        };
+        let defs = std::mem::take(&mut self.windowdefs);
+        let mut out: Vec<WindowClause> = Vec::new();
+        for (i, d) in defs.iter().enumerate() {
+            let err = |ps: &Self, e: errors::PgError| ps.pos(e, d.location);
+            if let Some(name) = &d.name
+                && out.iter().any(|w| w.name.as_ref() == Some(name))
+            {
+                return Err(err(
+                    self,
+                    error!(
+                        sqlstate::WINDOWING_ERROR,
+                        "window \"%s\" is already defined", name
+                    ),
+                ));
+            }
+            let refwc = match &d.refname {
+                Some(r) => match out.iter().find(|w| w.name.as_ref() == Some(r)) {
+                    Some(w) => Some(w.clone()),
+                    None => {
+                        return Err(err(
+                            self,
+                            error!(sqlstate::UNDEFINED_OBJECT, "window \"%s\" does not exist", r),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let order =
+                self.transform_sort_clause_kind(&d.order_clause, tlist, true, ExprKind::WindowOrder)?;
+            let partition = self.transform_group_clause_kind(
+                &d.partition_clause,
+                tlist,
+                &order,
+                ExprKind::WindowPartition,
+            )?;
+            let refname = d.refname.clone().unwrap_or_default();
+            let (partition_clause, order_clause, copied_order) = match &refwc {
+                Some(r) => {
+                    if !partition.is_empty() {
+                        return Err(err(
+                            self,
+                            error!(
+                                sqlstate::WINDOWING_ERROR,
+                                "cannot override PARTITION BY clause of window \"%s\"", &refname
+                            ),
+                        ));
+                    }
+                    if !order.is_empty() && !r.order_clause.is_empty() {
+                        return Err(err(
+                            self,
+                            error!(
+                                sqlstate::WINDOWING_ERROR,
+                                "cannot override ORDER BY clause of window \"%s\"", &refname
+                            ),
+                        ));
+                    }
+                    if order.is_empty() {
+                        (r.partition_clause.clone(), r.order_clause.clone(), true)
+                    } else {
+                        (r.partition_clause.clone(), order, false)
+                    }
+                }
+                None => (partition, order, false),
+            };
+            if let Some(r) = &refwc
+                && r.frame_options != FRAMEOPTION_DEFAULTS
+            {
+                let mut e = error!(
+                    sqlstate::WINDOWING_ERROR,
+                    "cannot copy window \"%s\" because it has a frame clause", &refname
+                );
+                // Just OVER (w): say how to fix it.
+                if d.name.is_none()
+                    && d.order_clause.is_empty()
+                    && d.frame_options == FRAMEOPTION_DEFAULTS
+                {
+                    e = e.hint("Omit the parentheses in this OVER clause.", vec![]);
+                }
+                return Err(err(self, e));
+            }
+            let opts = d.frame_options;
+            let mut wc = WindowClause {
+                name: d.name.clone(),
+                refname: d.refname.clone(),
+                partition_clause,
+                order_clause,
+                frame_options: opts,
+                start_offset: None,
+                end_offset: None,
+                start_in_range_func: 0,
+                end_in_range_func: 0,
+                in_range_coll: 0,
+                in_range_asc: true,
+                in_range_nulls_first: false,
+                winref: i as u32 + 1,
+                copied_order,
+            };
+            let offsets = FRAMEOPTION_START_OFFSET_PRECEDING
+                | FRAMEOPTION_START_OFFSET_FOLLOWING
+                | FRAMEOPTION_END_OFFSET_PRECEDING
+                | FRAMEOPTION_END_OFFSET_FOLLOWING;
+            let mut range_type = None;
+            if opts & FRAMEOPTION_RANGE != 0 && opts & offsets != 0 {
+                if wc.order_clause.len() != 1 {
+                    return Err(err(
+                        self,
+                        error!(
+                            sqlstate::WINDOWING_ERROR,
+                            "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+                        ),
+                    ));
+                }
+                let sc = &wc.order_clause[0];
+                let key = &tlist[crate::plan::sort_group_col(tlist, sc)].expr;
+                let (family, intype, strategy) =
+                    self.ordering_op_properties(sc.sortop).ok_or_else(|| {
+                        error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "operator %u is not a valid ordering operator", sc.sortop
+                        )
+                    })?;
+                wc.in_range_coll = key.collation();
+                wc.in_range_asc = strategy != BT_GREATER;
+                wc.in_range_nulls_first = sc.nulls_first;
+                range_type = Some((family, intype));
+            }
+            if opts & FRAMEOPTION_GROUPS != 0 && wc.order_clause.is_empty() {
+                return Err(err(
+                    self,
+                    error!(
+                        sqlstate::WINDOWING_ERROR,
+                        "GROUPS mode requires an ORDER BY clause"
+                    ),
+                ));
+            }
+            if let Some(n) = &d.start_offset {
+                let (e, f) = self.transform_frame_offset(opts, range_type, n)?;
+                wc.start_offset = Some(e);
+                wc.start_in_range_func = f;
+            }
+            if let Some(n) = &d.end_offset {
+                let (e, f) = self.transform_frame_offset(opts, range_type, n)?;
+                wc.end_offset = Some(e);
+                wc.end_in_range_func = f;
+            }
+            out.push(wc);
+        }
+        Ok(out)
+    }
+
+    /// `transformFrameOffset`: ROWS and GROUPS offsets are bigint; a RANGE
+    /// offset takes the type of the `in_range` function chosen for the
+    /// ORDER BY column's opfamily (returned too).
+    fn transform_frame_offset(
+        &mut self,
+        opts: i32,
+        range_type: Option<(Oid, Oid)>,
+        n: &ast::Node,
+    ) -> Result<(Expr, Oid)> {
+        let (e, construct, func) = if opts & ast::FRAMEOPTION_ROWS != 0 {
+            let e = self.with_kind(ExprKind::WindowFrameRows, |ps| ps.transform_expr(n))?;
+            (self.cx.coerce_to_specific_type(e, INT8, "ROWS")?, "ROWS", 0)
+        } else if opts & ast::FRAMEOPTION_RANGE != 0 {
+            let (family, intype) = range_type.expect("RANGE offset needs its ORDER BY column");
+            let e = self.with_kind(ExprKind::WindowFrameRange, |ps| ps.transform_expr(n))?;
+            let t = e.typ();
+            let preferred = if t != UNKNOWN { t } else { intype };
+            let mut procs: Vec<&catalog::PgAmproc> = self
+                .cx
+                .cat
+                .rows
+                .amproc
+                .iter()
+                .filter(|a| {
+                    a.amprocfamily == family
+                        && a.amproclefttype == intype
+                        && a.amprocnum == BTINRANGE_PROC
+                })
+                .collect();
+            procs.sort_by_key(|a| a.amprocrighttype);
+            let (mut nmatches, mut selected) = (0, None::<(Oid, Oid)>);
+            for a in &procs {
+                if !self
+                    .cx
+                    .can_coerce_type(&[t], &[a.amprocrighttype], CoercionContext::Implicit)
+                {
+                    continue;
+                }
+                nmatches += 1;
+                if selected.is_none_or(|(st, _)| st != preferred) {
+                    selected = Some((a.amprocrighttype, a.amproc));
+                }
+            }
+            let loc = e.location();
+            let col = self.cx.format_type(intype);
+            if procs.is_empty() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s",
+                        col
+                    ),
+                    loc,
+                ));
+            }
+            let Some((st, f)) = selected else {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s and offset type %s",
+                        col,
+                        self.cx.format_type(t)
+                    )
+                    .hint("Cast the offset value to an appropriate type.", vec![]),
+                    loc,
+                ));
+            };
+            if nmatches != 1 && st != preferred {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "RANGE with offset PRECEDING/FOLLOWING has multiple interpretations for column type %s and offset type %s",
+                        col,
+                        self.cx.format_type(t)
+                    )
+                    .hint("Cast the offset value to the exact intended type.", vec![]),
+                    loc,
+                ));
+            }
+            (self.cx.coerce_to_specific_type(e, st, "RANGE")?, "RANGE", f)
+        } else {
+            let e = self.with_kind(ExprKind::WindowFrameGroups, |ps| ps.transform_expr(n))?;
+            (self.cx.coerce_to_specific_type(e, INT8, "GROUPS")?, "GROUPS", 0)
+        };
+        // checkExprIsVarFree
+        if let Some(loc) = locate_var_of_level(&e, 0) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "argument of %s must not contain variables", construct
+                ),
+                loc,
+            ));
+        }
+        Ok((e, func))
     }
 }

@@ -90,7 +90,9 @@ impl ParseState<'_> {
         let loc = agg.location.0;
         let mut min_var: Option<u32> = None;
         let mut min_agg: Option<u32> = None;
-        let mut srf: Option<i32> = None;
+        // The first set-returning or window function call at this level
+        // (`check_agg_arguments_walker` stops at whichever comes first).
+        let mut srf: Option<(bool, i32)> = None;
         let exprs: Vec<&Expr> = agg
             .args
             .iter()
@@ -109,17 +111,29 @@ impl ParseState<'_> {
                         min_agg = Some(min_agg.map_or(l, |m| m.min(l)));
                     }
                     Expr::Func(f) if f.funcretset && depth == 0 && srf.is_none() => {
-                        srf = Some(n.location())
+                        srf = Some((true, n.location()))
                     }
                     Expr::Op(o) if o.opretset && depth == 0 && srf.is_none() => {
-                        srf = Some(n.location())
+                        srf = Some((true, n.location()))
+                    }
+                    Expr::WindowFunc(w) if depth == 0 && srf.is_none() => {
+                        srf = Some((false, w.location.0))
                     }
                     _ => {}
                 }
                 true
             });
         }
-        if let Some(l) = srf {
+        if let Some((false, l)) = srf {
+            return Err(self.pos(
+                error!(
+                    sqlstate::GROUPING_ERROR,
+                    "aggregate function calls cannot contain window function calls"
+                ),
+                l,
+            ));
+        }
+        if let Some((_, l)) = srf {
             return Err(self.pos(
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -187,9 +201,23 @@ impl ParseState<'_> {
             | ExprKind::SelectTarget
             | ExprKind::Having
             | ExprKind::OrderBy
-            | ExprKind::DistinctOn => {
+            | ExprKind::DistinctOn
+            | ExprKind::WindowPartition
+            | ExprKind::WindowOrder => {
                 return Ok(());
             }
+            ExprKind::WindowFrameRange => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in window RANGE"
+            ),
+            ExprKind::WindowFrameRows => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in window ROWS"
+            ),
+            ExprKind::WindowFrameGroups => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in window GROUPS"
+            ),
             ExprKind::JoinOn => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in JOIN conditions"
@@ -210,6 +238,146 @@ impl ParseState<'_> {
         };
         Err(self.pos(e, loc))
     }
+}
+
+impl ParseState<'_> {
+    /// `transformWindowFuncCall`: placement checks, then the window it
+    /// uses (a WINDOW clause entry by name, an equal earlier
+    /// specification, or a new one) as `winref`.
+    pub(super) fn transform_window_func_call(
+        &mut self,
+        mut w: WindowFunc,
+        windef: &ast::WindowDef,
+    ) -> Result<Expr> {
+        if self.has_window_funcs
+            && let Some(l) = w.args.iter().find_map(locate_windowfunc)
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WINDOWING_ERROR,
+                    "window function calls cannot be nested"
+                ),
+                l,
+            ));
+        }
+        let msg = match self.expr_kind {
+            ExprKind::Other
+            | ExprKind::SelectTarget
+            | ExprKind::OrderBy
+            | ExprKind::DistinctOn => None,
+            ExprKind::JoinOn => Some("window functions are not allowed in JOIN conditions"),
+            ExprKind::FromFunction => {
+                Some("window functions are not allowed in functions in FROM")
+            }
+            ExprKind::WindowPartition
+            | ExprKind::WindowOrder
+            | ExprKind::WindowFrameRange
+            | ExprKind::WindowFrameRows
+            | ExprKind::WindowFrameGroups => {
+                Some("window functions are not allowed in window definitions")
+            }
+            ExprKind::ColumnDefault => {
+                Some("window functions are not allowed in DEFAULT expressions")
+            }
+            k => {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::WINDOWING_ERROR,
+                        "window functions are not allowed in %s",
+                        k.name()
+                    ),
+                    w.location.0,
+                ));
+            }
+        };
+        if let Some(m) = msg {
+            let e = errors::PgError::new(
+                errors::Severity::Error,
+                sqlstate::WINDOWING_ERROR,
+                m,
+                vec![],
+            );
+            return Err(self.pos(e, w.location.0));
+        }
+        if let Some(name) = &windef.name {
+            // OVER w: a WINDOW clause entry.
+            let Some(i) = self
+                .windowdefs
+                .iter()
+                .position(|d| d.name.as_ref() == Some(name))
+            else {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "window \"%s\" does not exist", name
+                    ),
+                    windef.location,
+                ));
+            };
+            w.winref = i as u32 + 1;
+        } else {
+            // A duplicate of an earlier specification (same refname, or
+            // neither has one) is shared.
+            let key = |d: &ast::WindowDef| {
+                loc_free(&(
+                    &d.partition_clause,
+                    &d.order_clause,
+                    d.frame_options,
+                    &d.start_offset,
+                    &d.end_offset,
+                ))
+            };
+            let k = key(windef);
+            let found = self
+                .windowdefs
+                .iter()
+                .position(|d| d.refname == windef.refname && key(d) == k);
+            w.winref = match found {
+                Some(i) => i as u32 + 1,
+                None => {
+                    self.windowdefs.push(windef.clone());
+                    self.windowdefs.len() as u32
+                }
+            };
+        }
+        self.has_window_funcs = true;
+        Ok(Expr::WindowFunc(Box::new(w)))
+    }
+}
+
+/// A raw parse tree as text without its locations, so trees compare the
+/// way upstream's `equal()` does (location fields ignored).
+// ponytail: Debug text; a location-blind PartialEq on the AST would be
+// faster if this shows up in profiles.
+fn loc_free(t: &impl std::fmt::Debug) -> String {
+    let s = format!("{t:?}");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find(": ") {
+        let name_start = rest[..i]
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |j| j + 1);
+        let name = &rest[name_start..i];
+        out.push_str(&rest[..i + 2]);
+        rest = &rest[i + 2..];
+        if matches!(
+            name,
+            "location" | "list_start" | "list_end" | "rexpr_list_start" | "rexpr_list_end"
+        ) {
+            rest = rest.trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `locate_windowfunc`: where the first window function call of this
+/// level is (not inside subqueries).
+pub(super) fn locate_windowfunc(e: &Expr) -> Option<i32> {
+    if let Expr::WindowFunc(w) = e {
+        return Some(w.location.0);
+    }
+    e.children().into_iter().find_map(locate_windowfunc)
 }
 
 /// The lowest level (relative to `e`) of a WITH query referenced inside

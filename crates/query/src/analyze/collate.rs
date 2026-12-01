@@ -81,6 +81,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::SubscriptingRef(r) => r.refcollid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
         Expr::Aggref(a) => a.aggcollid = c,
+        Expr::WindowFunc(w) => w.wincollid = c,
         // Boolean results, or a collation fixed by the node itself.
         Expr::ScalarArrayOp(_)
         | Expr::Bool(_)
@@ -103,6 +104,7 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
         Expr::Op(o) => o.inputcollid = c,
         Expr::ScalarArrayOp(o) => o.inputcollid = c,
         Expr::Aggref(a) => a.inputcollid = c,
+        Expr::WindowFunc(w) => w.inputcollid = c,
         Expr::MinMax(m) => m.inputcollid = c,
         _ => {}
     }
@@ -167,6 +169,14 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             }
         }
         if let Some(f) = &mut a.aggfilter {
+            walk(cat, f);
+        }
+    } else if let Expr::WindowFunc(w) = e {
+        // Only the arguments count; the filter is done on its own.
+        for a in &mut w.args {
+            loc.merge(walk(cat, a));
+        }
+        if let Some(f) = &mut w.aggfilter {
             walk(cat, f);
         }
     } else {

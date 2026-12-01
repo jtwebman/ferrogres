@@ -356,7 +356,7 @@ fn node(s: &mut String, e: &Expr) {
             w!("{{NEXTVALUEEXPR :seqid {} :typeId {}}}", n.seqid, n.type_id);
         }
         // Rejected wherever an expression is stored (DEFAULT, CHECK).
-        Expr::Aggref(_) | Expr::Param(_) | Expr::SubLink(_) | Expr::SubPlan(_) => {
+        Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::Param(_) | Expr::SubLink(_) | Expr::SubPlan(_) => {
             unreachable!("aggregates and subqueries are not stored yet")
         }
     }

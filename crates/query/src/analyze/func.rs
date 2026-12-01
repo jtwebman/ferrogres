@@ -739,7 +739,9 @@ impl Cx<'_> {
                 );
                 return Err(pos(func_lookup_failure_details(e, flags)));
             }
-            FuncDetail::Found { kind: b'w', .. } => {
+            FuncDetail::Found { kind: b'w', .. }
+                if fc.over.is_none() || fc.agg_within_group =>
+            {
                 if fc.over.is_none() {
                     return Err(pos(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
@@ -754,7 +756,7 @@ impl Cx<'_> {
                         nl()
                     )));
                 }
-                return Err(pos(not_supported("window functions")));
+                unreachable!()
             }
             FuncDetail::Found {
                 kind,
@@ -863,10 +865,50 @@ impl Cx<'_> {
                 fargs.last().unwrap().location(),
             ));
         }
-        if kind == b'a' {
-            if fc.over.is_some() {
-                return Err(pos(not_supported("window functions")));
+        if kind == b'w' || (kind == b'a' && fc.over.is_some()) {
+            let winagg = kind == b'a';
+            if fc.agg_distinct {
+                return Err(pos(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "DISTINCT is not implemented for window functions"
+                )));
             }
+            if winagg && fargs.is_empty() && !fc.agg_star {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "%s(*) must be used to call a parameterless aggregate function",
+                    nl()
+                )));
+            }
+            if !fc.agg_order.is_empty() {
+                return Err(pos(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "aggregate ORDER BY is not implemented for window functions"
+                )));
+            }
+            if !winagg && fc.agg_filter.is_some() {
+                return Err(pos(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "FILTER is not implemented for non-aggregate window functions"
+                )));
+            }
+            // The SRF and placement checks are transformWindowFuncCall's
+            // (analyze::agg), which knows the parse state.
+            return Ok(Expr::WindowFunc(Box::new(WindowFunc {
+                winfnoid: funcid,
+                wintype: rettype,
+                wincollid: 0,
+                inputcollid: 0,
+                args: fargs,
+                aggfilter: None,
+                winref: 0,
+                winstar: fc.agg_star,
+                winagg,
+                ignore_nulls: fc.ignore_nulls,
+                location: Loc(location),
+            })));
+        }
+        if kind == b'a' {
             if fargs.is_empty() && !fc.agg_star {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,

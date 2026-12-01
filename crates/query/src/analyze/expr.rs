@@ -71,6 +71,24 @@ impl ParseState<'_> {
                         a.aggfilter = filter;
                         self.transform_aggregate_call(*a, fc)
                     }
+                    Expr::WindowFunc(mut w) => {
+                        if self.srf_count != before {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::FEATURE_NOT_SUPPORTED,
+                                    "window function calls cannot contain set-returning function calls"
+                                )
+                                .hint(
+                                    "You might be able to move the set-returning function into a LATERAL FROM item.",
+                                    vec![],
+                                ),
+                                self.last_srf,
+                            ));
+                        }
+                        w.aggfilter = filter;
+                        let over = fc.over.as_deref().expect("OVER");
+                        self.transform_window_func_call(*w, over)
+                    }
                     e @ Expr::Func(FuncExpr {
                         funcretset: true, ..
                     }) => {

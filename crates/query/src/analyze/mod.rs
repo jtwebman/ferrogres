@@ -10,8 +10,7 @@
 //! Column defaults are filled in here (the rewriter's job upstream,
 //! rewriteHandler.c).
 //!
-//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): window
-//! functions, parameters, named arguments, whole-row references, row
+//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): parameters, named arguments, whole-row references, row
 //! constructors (except `(a, b) IN/= (subquery)`), data-modifying WITH,
 //! SEARCH/CYCLE, column definition lists, COLLATE
 //! (collations are derived, but execution compares in C order), domains,
@@ -225,6 +224,11 @@ pub(crate) enum ExprKind {
     UpdateSource,
     Returning,
     ColumnDefault,
+    WindowPartition,
+    WindowOrder,
+    WindowFrameRange,
+    WindowFrameRows,
+    WindowFrameGroups,
 }
 
 impl ExprKind {
@@ -248,6 +252,11 @@ impl ExprKind {
             ExprKind::UpdateSource => "UPDATE",
             ExprKind::Returning => "RETURNING",
             ExprKind::ColumnDefault => "DEFAULT",
+            ExprKind::WindowPartition => "window PARTITION BY",
+            ExprKind::WindowOrder => "window ORDER BY",
+            ExprKind::WindowFrameRange => "window RANGE",
+            ExprKind::WindowFrameRows => "window ROWS",
+            ExprKind::WindowFrameGroups => "window GROUPS",
         }
     }
 }
@@ -280,6 +289,11 @@ pub(crate) struct ParseState<'a> {
     pub parent_cte: Option<std::rc::Rc<cte::CteItem>>,
     /// Unknown-type outputs become text (`p_resolve_unknowns`).
     pub resolve_unknowns: bool,
+    /// The WINDOW clause, then each new OVER specification
+    /// (`p_windowdefs`; a window function's `winref` is 1 + its index).
+    pub windowdefs: Vec<ast::WindowDef>,
+    /// A window function call of this level was seen (`p_hasWindowFuncs`).
+    pub has_window_funcs: bool,
 }
 
 impl ParseState<'_> {
@@ -329,6 +343,14 @@ impl ParseState<'_> {
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in DEFAULT expressions"
             ),
+            ExprKind::WindowPartition
+            | ExprKind::WindowOrder
+            | ExprKind::WindowFrameRange
+            | ExprKind::WindowFrameRows
+            | ExprKind::WindowFrameGroups => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in window definitions"
+            ),
             k => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in %s",
@@ -363,6 +385,8 @@ impl<'a> ParseState<'a> {
             future_ctes: Vec::new(),
             parent_cte: None,
             resolve_unknowns: true,
+            windowdefs: Vec::new(),
+            has_window_funcs: false,
         }
     }
 
@@ -429,6 +453,8 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         has_distinct_on: false,
         set_operations: None,
         cte_list: Vec::new(),
+        has_window_funcs: false,
+        window_clause: Vec::new(),
     }
 }
 
@@ -465,6 +491,7 @@ fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Quer
         ps.transform_with_clause(w)?;
     }
     ps.transform_from_clause(&s.from_clause)?;
+    ps.windowdefs = s.window_clause.clone();
     q.target_list = ps.with_kind(ExprKind::SelectTarget, |ps| {
         ps.transform_target_list(&s.target_list)
     })?;
@@ -488,13 +515,12 @@ fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Quer
         }
     }
     ps.transform_limits(s, &mut q)?;
-    if !s.window_clause.is_empty() {
-        return Err(not_supported("WINDOW"));
-    }
+    q.window_clause = ps.transform_window_definitions(&mut q.target_list)?;
     if ps.resolve_unknowns {
         ps.resolve_target_list_unknowns(&mut q.target_list)?;
     }
     q.has_aggs = ps.has_aggs.get();
+    q.has_window_funcs = ps.has_window_funcs;
     q.cte_list = ps.take_cte_list();
     q.rtable = ps.rtable;
     q.jointree = FromExpr {

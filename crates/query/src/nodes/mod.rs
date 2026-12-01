@@ -59,6 +59,7 @@ pub enum Expr {
     SqlValueFunction(SqlValueFunction),
     NextValue(NextValueExpr),
     Aggref(Box<Aggref>),
+    WindowFunc(Box<WindowFunc>),
     Param(Param),
     /// A subquery in an expression, as analysis leaves it.
     SubLink(Box<SubLink>),
@@ -324,6 +325,48 @@ pub struct Aggref {
     pub location: Loc,
 }
 
+/// A window function call (`WindowFunc`): a real window function or an
+/// aggregate (`winagg`) over window `winref` of its query's
+/// `window_clause`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowFunc {
+    pub winfnoid: Oid,
+    pub wintype: Oid,
+    pub wincollid: Oid,
+    pub inputcollid: Oid,
+    pub args: Vec<Expr>,
+    pub aggfilter: Option<Expr>,
+    pub winref: u32,
+    pub winstar: bool,
+    pub winagg: bool,
+    /// `NO_NULLTREATMENT`, `PARSER_IGNORE_NULLS` or `PARSER_RESPECT_NULLS`.
+    pub ignore_nulls: i32,
+    pub location: Loc,
+}
+
+/// An analyzed window definition (`WindowClause`). Partition and order
+/// items point at target list entries like GROUP BY / ORDER BY ones.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowClause {
+    pub name: Option<String>,
+    pub refname: Option<String>,
+    pub partition_clause: Vec<SortGroupClause>,
+    pub order_clause: Vec<SortGroupClause>,
+    /// `FRAMEOPTION_*` bits.
+    pub frame_options: i32,
+    pub start_offset: Option<Expr>,
+    pub end_offset: Option<Expr>,
+    /// RANGE offset: the `in_range` support functions, and the order
+    /// column's collation and direction.
+    pub start_in_range_func: Oid,
+    pub end_in_range_func: Oid,
+    pub in_range_coll: Oid,
+    pub in_range_asc: bool,
+    pub in_range_nulls_first: bool,
+    pub winref: u32,
+    pub copied_order: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamKind {
     /// A value set while the plan runs (`PARAM_EXEC`): an outer reference
@@ -417,6 +460,7 @@ impl Expr {
             Expr::SqlValueFunction(f) => f.typ,
             Expr::NextValue(n) => n.type_id,
             Expr::Aggref(a) => a.aggtype,
+            Expr::WindowFunc(w) => w.wintype,
             Expr::Param(p) => p.paramtype,
             Expr::SubLink(s) => s.typ,
             Expr::SubPlan(s) => s.typ,
@@ -501,6 +545,7 @@ impl Expr {
             Expr::SqlValueFunction(f) if f.typ == types::typoid::NAME => C_COLLATION_OID,
             Expr::SqlValueFunction(_) => 0,
             Expr::Aggref(a) => a.aggcollid,
+            Expr::WindowFunc(w) => w.wincollid,
             Expr::Param(p) => p.paramcollid,
             Expr::SubLink(s) => s.collid,
             Expr::SubPlan(s) => s.collid,
@@ -541,6 +586,7 @@ impl Expr {
             Expr::CoerceToDomainValue(c) => c.location.0,
             Expr::SqlValueFunction(f) => f.location.0,
             Expr::Aggref(a) => a.location.0,
+            Expr::WindowFunc(w) => w.location.0,
             Expr::Param(p) => p.location.0,
             // exprLocation of a SubLink: the leftmost of it and its testexpr.
             Expr::SubLink(s) => {
@@ -593,6 +639,7 @@ impl Expr {
             Expr::BooleanTest(n) => vec![&n.arg],
             Expr::CoerceToDomain(c) => vec![&c.arg],
             Expr::Aggref(a) => a.args.iter().map(|t| &t.expr).chain(&a.aggfilter).collect(),
+            Expr::WindowFunc(w) => w.args.iter().chain(&w.aggfilter).collect(),
         }
     }
 
@@ -650,6 +697,10 @@ impl Expr {
                     .map(|t| &mut t.expr)
                     .chain(&mut a.aggfilter)
                     .collect()
+            }
+            Expr::WindowFunc(w) => {
+                let w = &mut **w;
+                w.args.iter_mut().chain(&mut w.aggfilter).collect()
             }
         }
     }
@@ -881,6 +932,10 @@ pub struct Query {
     pub set_operations: Option<Box<SetOperationStmt>>,
     /// WITH items.
     pub cte_list: Vec<CommonTableExpr>,
+    /// The target list has window function calls.
+    pub has_window_funcs: bool,
+    /// The windows they use (and those of the WINDOW clause).
+    pub window_clause: Vec<WindowClause>,
 }
 
 impl Query {
@@ -911,6 +966,9 @@ impl Query {
         out.extend(&self.having_qual);
         out.extend(&self.limit_offset);
         out.extend(&self.limit_count);
+        for w in &self.window_clause {
+            out.extend(w.start_offset.iter().chain(&w.end_offset));
+        }
         for rte in &self.rtable {
             match &rte.kind {
                 RteKind::Function { functions, .. } => {
@@ -946,6 +1004,9 @@ impl Query {
         out.extend(&mut self.having_qual);
         out.extend(&mut self.limit_offset);
         out.extend(&mut self.limit_count);
+        for w in &mut self.window_clause {
+            out.extend(w.start_offset.iter_mut().chain(&mut w.end_offset));
+        }
         for rte in &mut self.rtable {
             match &mut rte.kind {
                 RteKind::Function { functions, .. } => {
