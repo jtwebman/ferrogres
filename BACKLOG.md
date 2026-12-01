@@ -682,11 +682,12 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `foreign_key.sql` non-partition hunks left are other features.
 
 ### P1-90 declarative partitioning, slice 1
-- status: doing (agent p1-partitions)
+- status: doing (slice 1 done; slice 2: partition pruning, agent p1-pruning)
 - deps: P1-61, P2-4a, P1-30
 - owns: crates/catalog (pg_partitioned_table, relpartbound, pg_inherits), crates/query (partition DDL, tuple routing, partition expansion in the planner)
 - do: CREATE TABLE … PARTITION BY RANGE/LIST/HASH (keys incl. expressions, opclass), CREATE TABLE … PARTITION OF … FOR VALUES … / DEFAULT, ATTACH/DETACH PARTITION, partition bound validation and overlap errors (`partbounds.c`), relpartbound stored like stock, tuple routing on INSERT/COPY (`execPartition.c`) with stock's errors (`no partition of relation "%s" found for row`), UPDATE moving rows across partitions, scans of the parent expand to partitions (Append like inheritance), indexes on partitioned tables cascading to partitions, psql `\d` for partitioned tables. Pruning (plan-time/runtime) is slice 2. ~1,560 regress errors are "partitioned tables is not supported yet".
 - done when: core non-pruning cases of `create_table.sql`/`insert.sql`/`partition_info.sql` partition sections match stock.
+- slice 2 (pruning): plan-time pruning (`partprune.c` gen_partprune_steps / get_matching_partitions for RANGE/LIST/HASH, default partitions, multi-level, IS NULL, ScalarArrayOp), run-time pruning for params/initplans (`Subplans Removed`), `enable_partition_pruning`, EXPLAIN like stock; then partitionwise join/agg, FKs/row triggers on partitioned tables (trigger cloning), NOT NULL recursing for ADD PRIMARY KEY, ON CONFLICT DO UPDATE with differing column order, DETACH CONCURRENTLY, index scans on partitions, TOASTed relpartbound.
 
 ### P1-91 CREATE DOMAIN
 - status: doing (agent p1-domains, with P1-87)
@@ -813,6 +814,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-90 slice 1 partitioning: PARTITION BY RANGE/LIST/HASH (expr keys, opclass, collate), PARTITION OF … FOR VALUES / DEFAULT, multi-level, stock bound/overlap errors; pg_partitioned_table + relpartbound (node text identical) + pg_inherits/pg_depend; routing for INSERT/COPY with stock errors, partition constraint checks, cross-partition UPDATE, ON CONFLICT; parent scans → Append in bound order; ATTACH/DETACH with validation; ALTER TABLE on partitioned tables; partitioned indexes (relkind I, cascade/attach/ON ONLY); pg_get_partkeydef/partition_constraintdef, pg_partition_tree & co; psql \d/\d+. `tests/sql/partition.sql` (incl. upstream partition_info.sql) 0 diffs. Pruning → slice 2.
 - P1-85 CREATE/ALTER/DROP EXTENSION (stock share/extension control files + scripts, update paths, `@extschema@`, `MODULE_PATHNAME`, CASCADE, trusted rules, pg_extension + 'e' deps, availability fns), new `crates/contrib` (C symbols → Rust; citext done), plus CREATE TYPE base types, CREATE CAST, CREATE AGGREGATE (plain), bit(n) typmods, convert_from (UTF8/ASCII/LATIN1), amvalidate stub. `contrib/citext/sql/citext.sql` matches stock (`extension_citext` stock test). Server stock tests now initdb with `-E UTF8 --locale=C`. Leftovers → P1-92; pg_trgm (P1-86) can reuse `contrib::lookup`.
 - **pg_regress 39/243** (full `check.sh --regress` after 10 merges).
 - P2-4c FK part: REFERENCES/FOREIGN KEY (MATCH SIMPLE/FULL, all actions incl. SET NULL/DEFAULT column lists, NOT VALID/VALIDATE, NOT ENFORCED), pg_constraint + RI_FKey_* triggers + pg_depend identical, `ri_triggers.rs` runs stock's RI SQL as the table owner, deferred trigger queue fired at COMMIT + SET CONSTRAINTS (also user CONSTRAINT TRIGGERs), TRUNCATE CASCADE, DROP of referenced keys. `tests/sql/fkeys.sql` ~290 stmts 0 diffs; upstream foreign_key.sql (pre-partition) 610/675. Leftovers → P1-89.
