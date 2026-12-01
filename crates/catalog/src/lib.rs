@@ -78,6 +78,7 @@ pub struct Rows {
     pub db_role_setting: Vec<PgDbRoleSetting>,
     pub language: Vec<PgLanguage>,
     pub inherits: Vec<PgInherits>,
+    pub rewrite: Vec<PgRewrite>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -118,6 +119,7 @@ pub struct CatalogSnapshot {
     con_rel: Multi<Oid>,
     inh_parent: Multi<Oid>,
     inh_rel: Multi<Oid>,
+    rule_rel: Multi<Oid>,
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -259,6 +261,7 @@ impl CatalogSnapshot {
         rows.db_role_setting = get(c, &s)?;
         rows.language = get(c, &s)?;
         rows.inherits = get(c, &s)?;
+        rows.rewrite = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
@@ -332,6 +335,7 @@ impl CatalogSnapshot {
             con_rel: multi(&r.constraint, |c| c.conrelid),
             inh_parent: multi(&r.inherits, |i| i.inhparent),
             inh_rel: multi(&r.inherits, |i| i.inhrelid),
+            rule_rel: multi(&r.rewrite, |w| w.ev_class),
             coll_oid: ix(&r.collation, |c| c.oid),
             coll_key: ix(&r.collation, |c| {
                 (c.collname.clone(), c.collencoding, c.collnamespace)
@@ -513,6 +517,12 @@ impl CatalogSnapshot {
             .map(|i| i.inhrelid)
             .collect();
         v.sort_unstable();
+        v
+    }
+    /// The rules of relation `relid` (`RelationBuildRuleLock`), by name.
+    pub fn rules(&self, relid: Oid) -> Vec<&PgRewrite> {
+        let mut v: Vec<&PgRewrite> = list(&self.rows.rewrite, &self.rule_rel, &relid).collect();
+        v.sort_by(|a, b| a.rulename.cmp(&b.rulename));
         v
     }
     /// The direct parents of `child`, by `inhseqno`.

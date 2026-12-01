@@ -314,7 +314,7 @@ impl<'a> Spi<'a> {
         }
         let mut query = crate::analyze::analyze(&cx, &raw.stmt)?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::inline::inline_query(cat, self.sp, &mut query)?;
+        crate::rewrite::rewrite(cat, self.sp, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),

@@ -84,6 +84,7 @@ pub mod explain;
 pub mod funccmds;
 mod inherit;
 mod inline;
+mod rewrite;
 pub mod nodes;
 pub mod plan;
 pub mod spi;
@@ -332,7 +333,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         params: None,
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
-    inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
+    rewrite::rewrite(ctx.catalog, ctx.search_path, &mut query)?;
     let plan = plan::plan(ctx.catalog, &query)?;
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),

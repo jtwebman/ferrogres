@@ -1556,7 +1556,8 @@ pub(crate) fn create_table_as(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<(String, Option<CatalogSnapshot>)> {
-    let query = analyze_query(cx, query)?;
+    let mut query = analyze_query(cx, query)?;
+    crate::rewrite::rewrite(cx.cat, cx.sp, &mut query)?;
     // CreateTableAsRelExists
     let mut made = None;
     let rv = &into.rel;

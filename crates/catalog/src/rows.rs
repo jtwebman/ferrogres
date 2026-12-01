@@ -422,3 +422,17 @@ mod tests {
         assert_eq!(e, [Some(Datum::from_bytes(&b"pg_attver=24771256"[..]))]);
     }
 }
+
+/// `text` shared between snapshots (big node trees).
+impl FromDatum for std::sync::Arc<str> {
+    fn from_datum(d: Option<&Datum>) -> Option<Self> {
+        let Datum::ByRef(b) = d? else { return None };
+        Some(String::from_utf8_lossy(b).into())
+    }
+}
+
+catalog_row!(/// `pg_rewrite`. `ev_qual` and `ev_action` are `nodeToString` text.
+PgRewrite = 2618; {
+    oid: Oid, rulename: String, ev_class: Oid, ev_type: u8, ev_enabled: u8, is_instead: bool,
+    ev_qual: std::sync::Arc<str>, ev_action: std::sync::Arc<str>,
+});
