@@ -277,6 +277,7 @@ fn compile_body(
     let cx = query::analyze::Cx {
         cat,
         sp: c.sp,
+        dt: query::exec::typeio::default_dt(),
         sql: "",
         params: None,
     };
@@ -583,6 +584,7 @@ pub fn validate(ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, p: &PgProc) ->
     let cx = query::analyze::Cx {
         cat,
         sp,
+        dt: query::exec::typeio::default_dt(),
         sql: "",
         params: None,
     };

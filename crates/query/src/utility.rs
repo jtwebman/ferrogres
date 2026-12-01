@@ -71,6 +71,7 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };
@@ -108,6 +109,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };

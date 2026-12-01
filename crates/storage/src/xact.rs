@@ -229,6 +229,8 @@ pub struct Transaction {
     /// Files to remove: (what, at commit?) (`PendingRelDelete`).
     pending_deletes: RefCell<Vec<(Pending, bool)>>,
     done: Cell<bool>,
+    /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
+    start_time: i64,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -243,6 +245,17 @@ impl std::fmt::Debug for Transaction {
 impl Transaction {
     /// `StartTransaction`: no xid until the first write.
     pub fn start(cluster: &Arc<Cluster>) -> Transaction {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        // Unix epoch to 2000-01-01 is 946684800 s.
+        let now = (d.as_secs() as i64 - 946_684_800) * 1_000_000 + d.subsec_micros() as i64;
+        Self::start_at(cluster, now)
+    }
+
+    /// `StartTransaction` with `xactStartTimestamp` = `start_time`, a
+    /// timestamptz (an implicit transaction starts when its statement did).
+    pub fn start_at(cluster: &Arc<Cluster>, start_time: i64) -> Transaction {
         Transaction {
             cluster: cluster.clone(),
             xid: Cell::new(None),
@@ -251,7 +264,13 @@ impl Transaction {
             combos: RefCell::default(),
             pending_deletes: RefCell::default(),
             done: Cell::new(false),
+            start_time,
         }
+    }
+
+    /// `GetCurrentTransactionStartTimestamp`: a timestamptz.
+    pub fn start_timestamp(&self) -> i64 {
+        self.start_time
     }
 
     pub fn cluster(&self) -> &Arc<Cluster> {

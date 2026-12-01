@@ -392,6 +392,7 @@ impl<'a> Ex<'a> {
                 cat: ctx.catalog,
                 sp: ctx.search_path,
                 cfg: ctx.output,
+                dt: ctx.dt,
                 env: None,
             },
             cluster: ctx.xact.cluster(),

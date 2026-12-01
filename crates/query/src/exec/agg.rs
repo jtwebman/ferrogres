@@ -28,6 +28,8 @@ enum Trans {
     Numeric { x2: bool },
     /// `float4_accum` / `float8_accum`: (N, Sx, Sxx), Youngs-Cramer.
     Float,
+    /// `interval_avg_accum`.
+    IntervalAgg,
     /// `string_agg_transfn` / `bytea_string_agg_transfn`.
     StringAgg,
     /// `array_agg_transfn` (`elem`: the input type) or, with `arrays`,
@@ -50,6 +52,8 @@ enum Final {
     },
     Int8Avg,
     FloatAvg,
+    IntervalAvg,
+    IntervalSum,
     FloatVar {
         samp: bool,
         sqrt: bool,
@@ -72,6 +76,7 @@ pub(super) enum State {
     },
     Numeric(NumericAggState),
     Float([f64; 3]),
+    Interval(types::datetime::timestamp::IntervalAggState),
     Str(Option<Vec<u8>>),
     Arr(ArrayBuild),
 }
@@ -205,6 +210,7 @@ impl AggRun {
                 Trans::Numeric { x2: true }
             }
             "float4_accum" | "float8_accum" => Trans::Float,
+            "interval_avg_accum" => Trans::IntervalAgg,
             "string_agg_transfn" | "bytea_string_agg_transfn" => Trans::StringAgg,
             src @ ("array_agg_transfn" | "array_agg_array_transfn") => {
                 let t = a.aggargtypes.first().copied().unwrap_or(0);
@@ -240,6 +246,8 @@ impl AggRun {
             (_, "numeric_avg" | "numeric_poly_avg") => Final::NumAvg,
             (_, "int8_avg") => Final::Int8Avg,
             (_, "float8_avg") => Final::FloatAvg,
+            (_, "interval_avg") => Final::IntervalAvg,
+            (_, "interval_sum") => Final::IntervalSum,
             (_, "string_agg_finalfn" | "bytea_string_agg_finalfn") => Final::StringAgg,
             (_, "array_agg_finalfn" | "array_agg_array_finalfn") => Final::ArrayAgg,
             (_, "numeric_var_pop" | "numeric_poly_var_pop") => Final::NumVar {
@@ -289,6 +297,7 @@ impl AggRun {
                 matches!(fin, Final::NumSum | Final::NumAvg | Final::NumVar { .. })
             }
             Trans::Float => matches!(fin, Final::FloatAvg | Final::FloatVar { .. }),
+            Trans::IntervalAgg => matches!(fin, Final::IntervalAvg | Final::IntervalSum),
             Trans::StringAgg => matches!(fin, Final::StringAgg),
             Trans::ArrayAgg { .. } => matches!(fin, Final::ArrayAgg),
         };
@@ -345,6 +354,7 @@ impl AggRun {
             Trans::IntAvg => State::IntAvg { count: 0, sum: 0 },
             Trans::Numeric { x2 } => State::Numeric(NumericAggState::new(x2)),
             Trans::Float => State::Float([0.0; 3]),
+            Trans::IntervalAgg => State::Interval(Default::default()),
             Trans::StringAgg => State::Str(None),
             Trans::ArrayAgg { .. } => State::Arr(ArrayBuild::default()),
         }
@@ -435,6 +445,11 @@ impl AggRun {
                     *t = [n, sx, sxx];
                 }
             }
+            (Trans::IntervalAgg, State::Interval(s)) => {
+                if let Some(x) = &a[0] {
+                    s.accum(&types::datetime::Interval::from_bytes(x.as_bytes()))?;
+                }
+            }
             (Trans::StringAgg, State::Str(s)) => {
                 if let Some(x) = &a[0] {
                     match s {
@@ -485,6 +500,8 @@ impl AggRun {
                     Datum::from_f64(if *sqrt { v.sqrt() } else { v })
                 })
             }
+            (Final::IntervalAvg, State::Interval(s)) => s.avg()?.map(|i| i.datum()),
+            (Final::IntervalSum, State::Interval(s)) => s.sum()?.map(|i| i.datum()),
             (Final::StringAgg, State::Str(s)) => bytes(s),
             (Final::ArrayAgg, State::Arr(b)) => {
                 let Trans::ArrayAgg { elem, .. } = &self.trans else {

@@ -44,6 +44,8 @@ pub struct Session {
     pub shared: Arc<Shared>,
     /// The armed `statement_timeout`: set the flag to disarm it.
     pub timer: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    /// The loaded `timezone_abbreviations` set and its name.
+    pub abbrevs: Option<(String, Arc<types::datetime::AbbrevTable>)>,
 }
 
 struct Conn<S> {
@@ -340,6 +342,7 @@ fn run<S: Read + Write>(
         query,
         shared: shared.clone(),
         timer: None,
+        abbrevs: None,
     };
     sess.query.pl = Some(&plpgsql::HANDLER);
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.

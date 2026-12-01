@@ -53,6 +53,8 @@ pub struct Cx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub sp: &'a SearchPath,
     pub sql: &'a str,
+    /// DateStyle, TimeZone etc. for evaluating literals.
+    pub dt: &'a types::DateTimeConfig,
     /// Name resolution hooks (a SQL function's parameters, PL/pgSQL
     /// variables): `p_pre_columnref_hook` and friends.
     pub params: Option<&'a dyn ParamHooks>,
@@ -178,6 +180,7 @@ impl<'a> Cx<'a> {
             cat: self.cat,
             sp: self.sp,
             cfg: Default::default(),
+            dt: self.dt,
             env: None,
         }
     }

@@ -163,6 +163,21 @@ pub(crate) fn canonicalize_path(p: &str) -> String {
     }
 }
 
+/// The GUC_check_errdetail texts of `check_timezone`.
+fn tz_detail(d: &str) -> Msg {
+    for id in [
+        "Cannot specify months in time zone interval.",
+        "Cannot specify days in time zone interval.",
+        "PostgreSQL does not support leap seconds.",
+        "UTC timezone offset is out of range.",
+    ] {
+        if d == id {
+            return msg(id, vec![]);
+        }
+    }
+    msg("UTC timezone offset is out of range.", vec![])
+}
+
 /// `check_datestyle`: canonical "Style, Order".
 fn datestyle(g: &Guc, s: &str) -> Result<String, HookErr> {
     let cur = g.str("DateStyle");
@@ -342,6 +357,29 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result
     match (name, v) {
         ("application_name" | "cluster_name", Val::Str(Some(s))) => *s = clean_ascii(s),
         ("DateStyle", Val::Str(Some(s))) => *s = datestyle(g, s)?,
+        ("TimeZone", Val::Str(Some(s))) => {
+            if let Some(db) = g.tzdb() {
+                types::datetime::check_timezone(s, db).map_err(|(m, d)| HookErr {
+                    code: sqlstate::INVALID_PARAMETER_VALUE,
+                    msg: m.map(|_| {
+                        msg("time zone \"%s\" appears to use leap seconds", args![s.as_str()])
+                    }),
+                    detail: d.map(|d| tz_detail(&d)),
+                    hint: None,
+                })?;
+            }
+        }
+        ("timezone_abbreviations", Val::Str(Some(s))) => {
+            let dir = g.share_dir().map(|d| d.join("timezonesets"));
+            // Only a real share directory has the files; without one, only
+            // the built-in "Default" set exists.
+            types::datetime::AbbrevTable::load(s, dir.as_deref()).map_err(|e| HookErr {
+                code: e.code,
+                msg: Some(e.message),
+                detail: e.detail,
+                hint: e.hint,
+            })?;
+        }
         ("client_encoding", Val::Str(Some(s))) => {
             *s = client_encoding(s).ok_or(HookErr {
                 code: sqlstate::INVALID_PARAMETER_VALUE,
@@ -485,6 +523,14 @@ pub(crate) fn show(g: &Guc, name: &str) -> Option<String> {
             s => s.into(),
         },
         "role" if g.str("role").is_empty() => "none".into(),
+        // show_timezone: the canonical zone name.
+        "TimeZone" => {
+            let db = g.tzdb()?;
+            types::datetime::check_timezone(g.str("TimeZone"), db)
+                .ok()?
+                .name()
+                .to_string()
+        }
         _ => return None,
     })
 }

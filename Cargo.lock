@@ -82,6 +82,7 @@ dependencies = [
  "plpgsql",
  "query",
  "storage",
+ "types",
  "wire",
 ]
 

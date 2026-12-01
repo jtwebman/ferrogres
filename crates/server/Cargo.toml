@@ -17,6 +17,7 @@ parser = { path = "../parser" }
 plpgsql = { path = "../plpgsql" }
 query = { path = "../query" }
 storage = { path = "../storage" }
+types = { path = "../types" }
 wire = { path = "../wire" }
 
 [dev-dependencies]

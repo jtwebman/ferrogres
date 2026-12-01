@@ -268,6 +268,7 @@ impl Body {
         let cx = Cx {
             cat,
             sp: io.sp,
+            dt: io.dt,
             sql,
             params: Some(&self.params),
         };
@@ -458,6 +459,7 @@ impl SqlFnCall {
             let cx = Cx {
                 cat,
                 sp: io.sp,
+                dt: io.dt,
                 sql: "",
                 params: None,
             };
@@ -586,6 +588,7 @@ impl SqlFnCall {
                     cat: cx.io.cat,
                     sp: cx.io.sp,
                     cfg: cx.io.cfg,
+                    dt: cx.io.dt,
                     env: cx.io.env,
                 };
                 let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.planned);
@@ -617,6 +620,7 @@ impl SqlFnCall {
             cat: cx.io.cat,
             sp: cx.io.sp,
             cfg: cx.io.cfg,
+            dt: cx.io.dt,
             env: cx.io.env,
         };
         let mut ecx = ExecCx::new(cx.cluster, cx.xact, snap, io, cx.cancel, &p.planned);

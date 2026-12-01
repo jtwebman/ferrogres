@@ -268,6 +268,11 @@ pub struct Guc {
     backend: bool,
     /// Last [`Var::nondef`] handed out.
     nondef_seq: u64,
+    /// The `share/postgresql` directory (`timezone/`, `timezonesets/`),
+    /// once the server has found it; TimeZone and timezone_abbreviations
+    /// are only validated against it when set.
+    share_dir: Option<PathBuf>,
+    tzdb: Option<std::sync::Arc<types::datetime::TzDb>>,
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -376,6 +381,8 @@ impl Guc {
             data_dir: None,
             backend: false,
             nondef_seq: 0,
+            share_dir: None,
+            tzdb: None,
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),
@@ -394,6 +401,23 @@ impl Guc {
             Source::DynamicDefault,
         );
         g
+    }
+
+    /// Where the time zone files are (`PGSHAREDIR`); clones of this
+    /// `Guc` share the zone cache.
+    pub fn set_share_dir(&mut self, dir: PathBuf) {
+        self.tzdb = Some(std::sync::Arc::new(types::datetime::TzDb::new(
+            dir.join("timezone"),
+        )));
+        self.share_dir = Some(dir);
+    }
+
+    pub fn tzdb(&self) -> Option<&std::sync::Arc<types::datetime::TzDb>> {
+        self.tzdb.as_ref()
+    }
+
+    pub fn share_dir(&self) -> Option<&std::path::Path> {
+        self.share_dir.as_deref()
     }
 
     /// The environment part of `InitializeGUCOptionsFromEnvironment`

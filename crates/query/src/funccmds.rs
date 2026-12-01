@@ -149,6 +149,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };
@@ -1201,6 +1202,7 @@ fn create_function(
         let bcx = Cx {
             cat,
             sp: cx.sp,
+            dt: cx.dt,
             sql: cx.sql,
             params: Some(&fparams),
         };
@@ -1564,6 +1566,7 @@ fn sql_validator(
     let vcx = Cx {
         cat,
         sp: cx.sp,
+        dt: cx.dt,
         sql: cx.sql,
         params: None,
     };
@@ -1635,6 +1638,7 @@ fn sql_validator(
             let bcx = Cx {
                 cat,
                 sp: cx.sp,
+                dt: cx.dt,
                 sql: src,
                 params: Some(&fparams),
             };
@@ -2169,6 +2173,7 @@ pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Opt
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };
@@ -2376,6 +2381,7 @@ fn call(
         cat,
         sp: cx.sp,
         cfg: ctx.output,
+        dt: ctx.dt,
         env: None,
     };
     let row = r.0.unwrap_or_else(|| vec![None; cols.len()]);
@@ -2432,6 +2438,7 @@ pub(crate) fn run_call(
         cat,
         sp: ctx.search_path,
         cfg: ctx.output,
+        dt: ctx.dt,
         env: Some(Env {
             guc: ctx.guc,
             session: ctx.session,

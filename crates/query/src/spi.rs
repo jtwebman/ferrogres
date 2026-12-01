@@ -175,6 +175,7 @@ pub struct Spi<'a> {
     pub readonly_func: bool,
     pub sp: &'a SearchPath,
     pub cfg: OutputConfig,
+    pub dt: &'a types::DateTimeConfig,
     pub env: Env<'a>,
     pub cancel: &'a AtomicBool,
     snapshot: RefCell<Snapshot>,
@@ -191,6 +192,7 @@ impl<'a> Spi<'a> {
             readonly_func,
             sp: cx.io.sp,
             cfg: cx.io.cfg,
+            dt: cx.io.dt,
             env: cx.io.env?,
             cancel: cx.cancel,
             snapshot: RefCell::new(cx.snapshot.clone()),
@@ -207,6 +209,7 @@ impl<'a> Spi<'a> {
             readonly_func: false,
             sp: ctx.search_path,
             cfg: ctx.output,
+            dt: ctx.dt,
             env: Env {
                 guc: ctx.guc,
                 session: ctx.session,
@@ -238,6 +241,7 @@ impl<'a> Spi<'a> {
             cat,
             sp: self.sp,
             cfg: self.cfg,
+            dt: self.dt,
             env: Some(self.env),
         }
     }
@@ -284,6 +288,7 @@ impl<'a> Spi<'a> {
         let cx = Cx {
             cat,
             sp: self.sp,
+            dt: self.dt,
             sql,
             params: hooks,
         };
@@ -488,6 +493,7 @@ impl<'a> Spi<'a> {
             cancel: self.cancel,
             guc: self.env.guc,
             session: self.env.session,
+            dt: self.dt,
         };
         f(&ctx)
     }
@@ -532,6 +538,7 @@ impl<'a> Spi<'a> {
         let cx = Cx {
             cat,
             sp: self.sp,
+            dt: self.dt,
             sql: "",
             params: None,
         };
