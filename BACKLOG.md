@@ -130,7 +130,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: through stock psql: `select 1+1`, `select relname from pg_class where relkind = 'r' order by 1`, `show server_version` match stock output.
 
 ### P1-8c server — run queries through `crates/query`
-- status: doing (agent p1-glue)
+- status: done
 - deps: P1-8, P1-8a
 - owns: crates/server
 - do: call the query crate from the session loop (simple + extended protocol), send RowDescription/DataRow/CommandComplete, per-session catalog snapshot + search path.
@@ -240,8 +240,22 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `numeric.c` in full fidelity: arbitrary precision, typmod (precision/scale), NaN/±Infinity, in/out/send/recv, arithmetic incl. division/sqrt/exp/ln/power with upstream's exact rounding and scale rules, casts to/from ints/floats, the error texts. Used by a huge share of regression files (`select 1.5`).
 - done when: `numeric.sql` cases (values and errors) match stock.
 
-### P1-24 writes end to end — INSERT/UPDATE/DELETE, CREATE/DROP TABLE through the server
+### P1-25 query — analyze/plan split and constant folding
 - status: todo
+- deps: P1-8
+- owns: crates/query
+- do: separate analyze → plan → execute like upstream so planner-time errors happen at plan time (stock folds constants in `eval_const_expressions`: `select 1/0` fails before RowDescription, at Bind in extended protocol); constant folding of immutable functions with stock's rules (`clauses.c`).
+- done when: `select 1/0`, `select true::text::int4` and similar match stock in simple and extended mode via difftest.
+
+### P1-26 exec — hash join, streaming results, stop on disconnect
+- status: todo
+- deps: P1-8c
+- owns: crates/query (exec), crates/server (result streaming)
+- do: HashJoin (and the planner choosing it for equijoins until the real cost model exists — note it as a temporary heuristic), stream rows to the client instead of collecting, and stop executing when the client goes away (today threads keep running after disconnect). `type_sanity`/`opr_sanity` currently time out (pg_proc × pg_proc nested loops).
+- done when: `type_sanity.sql` and `opr_sanity.sql` run directly in under 10 s each.
+
+### P1-24 writes end to end — INSERT/UPDATE/DELETE, CREATE/DROP TABLE through the server
+- status: doing (agent p1-writes)
 - deps: P1-8c, P1-9
 - owns: crates/server (xact HOOKs), crates/query (ModifyTable exec, utility dispatch)
 - do: call `storage::xact::Transaction` from the server's xact HOOK functions (start/commit/abort; per-statement snapshot for READ COMMITTED; command counter); execute INSERT/UPDATE/DELETE via `storage::heapam` (refuse tables with `relhasindex` until btree exists — clear error), RETURNING; CREATE TABLE / DROP TABLE via `catalog` DDL, swapping the session's and shared catalog snapshot (other sessions see it after commit); `Cluster::shutdown()` on server shutdown. Tuple-concurrent-update conflicts → stock's error texts (`could not serialize access…` only under RR; READ COMMITTED needs EvalPlanQual later — error for now, note it).
@@ -286,6 +300,8 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-8c server runs queries via `crates/query`; difftest 0/160 diffs on `crates/server/tests/sql/catalog.sql` (simple + extended). Login checks (role/db/template0) match stock. Gap: constant-folding errors (→ P1-25), pg_proc×pg_proc joins time out (→ P1-26).
+- Secondary metric `scripts/ferro-direct.sh [--save]` (~4 min, not in check.sh): runs each regress file directly via psql vs upstream expected. Now: **1/243 files match fully (`comments`), 5,742/296,290 leading lines** (`tests/directcount.txt`).
 - P1-9 storage writes: `storage::xact::Transaction` (start/commit/abort, lazy xid, command ids, snapshots, MVCC scan/fetch), `storage::heapam::{insert,delete,update}` (conflicts → `TmFailure`, no waiting), `catalog` `create_table`/`drop_table` return a new snapshot (rows identical to stock's after OID mapping, incl. pg_depend/pg_shdepend/TOAST table+index). `Cluster::shutdown()` appends a shutdown-checkpoint WAL record (stock reads nextXid/nextOid from WAL, not pg_control). No catalog index entries → stock sees our DDL only with `ignore_system_indexes=on`. Not crash-safe: everything is in memory until shutdown. Refuses to write unless stock left the folder cleanly shut down. 19 writes `pg_attver=<LSN>` attoptions on user columns.
 - P1-8 `crates/query`: `query::run(sql, &RawStmt, &QueryCtx)`, `prepare`/`execute`/`Prepared::columns()`, `handles(stmt)`; results are collected (not streamed). 150 stock-comparison queries match (rows, RowDescription, tags, errors with position/hints). Planner: Result/SeqScan/Values/SubqueryScan/NestLoop/Sort/Limit/ModifyTable, no costs. Gaps → P1-17..P1-23 (aggregates, DISTINCT/setops/sublinks, params, arrays, LIKE+builtins, SQL functions, numeric). Functions without Rust impl fail at executor start.
 - P1-8a server on `crates/guc`; `src/xact.rs` = full TBlockState machine (HOOK fns at bottom for P1-9: start/commit/abort/cleanup + subxact); `src/tcop.rs` = postgres.c flow, SET/SHOW/RESET, extended protocol with real statements/portals. psql session script output byte-identical to stock. Executor hook: `Session::execute` `_ => Err(not_implemented())` arm and `describe_message`. Server now requires `postgresql.conf` in the data dir (ferro-regress.sh runs stock initdb). pg_regress now stops at `DROP DATABASE IF EXISTS` (syntax error) → P1-4b + P1-16.

@@ -55,3 +55,5 @@ At most three agents work at once.
   socket dir `build/sock`, user `postgres`, trust auth).
 - `scripts/regress.sh [--check|--save] [port]` — upstream regression suite against a
   running server; prints `passed/total`. Stock passes 243/243.
+- `scripts/ferro-direct.sh [--save]` — secondary metric: each regression file run directly
+  through psql against ferrogres vs upstream's expected output (full matches + leading lines).
