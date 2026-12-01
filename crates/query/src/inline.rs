@@ -82,7 +82,8 @@ fn inline_expr(
     if active.contains(&funcid) {
         return Ok(());
     }
-    if let Some(mut new) = inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args)?
+    if let Some(mut new) =
+        inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args)?
     {
         active.push(funcid);
         let r = inline_expr(cat, sp, dt, &mut new, active);
