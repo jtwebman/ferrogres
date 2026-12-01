@@ -1,1 +1,1 @@
-5/243 full (boolean, comments, dbsize, md5, prepared_xacts), 6692/295990 leading lines (2026-11-30, after P1-33, pg_regress-style psql invocation)
+6/243 full, 7124/295990 leading lines (2026-11-30, after P1-20 arrays)
