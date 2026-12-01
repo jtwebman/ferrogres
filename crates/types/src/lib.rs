@@ -53,10 +53,10 @@ mod floatmath;
 pub mod formatting;
 pub mod geo;
 pub mod hashfn;
+mod int;
 pub mod json;
 pub mod jsonb;
 pub mod jsonpath;
-mod int;
 mod like;
 pub mod mac;
 pub mod network;
@@ -446,11 +446,15 @@ fn json_io(typ: Oid) -> Option<TypeIo> {
             output_cx: None,
         },
         JSONB => TypeIo {
-            input: |s, _| jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes),
+            input: |s, _| {
+                jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes)
+            },
             output: |d, _| jsonb::jsonb_out(d.as_bytes()),
             recv: |b, _| jsonb::jsonb_recv(b).map(Datum::from_bytes),
             send: |d| jsonb::jsonb_send(d.as_bytes()),
-            input_cx: Some(|s, _, c| jsonb::jsonb_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)),
+            input_cx: Some(|s, _, c| {
+                jsonb::jsonb_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)
+            }),
             output_cx: None,
         },
         _ => return jsonpath::type_io(),

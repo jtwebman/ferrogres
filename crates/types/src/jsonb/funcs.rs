@@ -47,8 +47,14 @@ pub fn object_field_text(v: &Jv, key: &str) -> Option<String> {
     v.get_key(key).and_then(as_text)
 }
 
+/// Element `element` of an array (a raw scalar is a one-element array,
+/// as `JB_ROOT_IS_ARRAY` says).
 fn nth(v: &Jv, element: i32) -> Option<&Jv> {
-    let Jv::Array(a) = v else { return None };
+    let a = match v {
+        Jv::Array(a) => &a[..],
+        Jv::Object(_) => return None,
+        s => std::slice::from_ref(s),
+    };
     let n = a.len() as i64;
     let mut e = element as i64;
     if e < 0 {
@@ -154,10 +160,7 @@ pub fn array_elements(v: &Jv) -> Result<Vec<Jv>> {
 
 /// `jsonb_array_elements_text` rows.
 pub fn array_elements_text(v: &Jv) -> Result<Vec<Option<String>>> {
-    Ok(array_elements(v)?
-        .iter()
-        .map(as_text)
-        .collect())
+    Ok(array_elements(v)?.iter().map(as_text).collect())
 }
 
 /// `jsonb_object_keys` rows.
@@ -304,7 +307,11 @@ pub const JB_PATH_FILL_GAPS: u32 = 0x0020;
 pub const JB_PATH_CONSISTENT_POSITION: u32 = 0x0040;
 
 fn scalar_key() -> PgError {
-    error!(sqlstate::INVALID_PARAMETER_VALUE, "cannot replace existing key").detail(
+    error!(
+        sqlstate::INVALID_PARAMETER_VALUE,
+        "cannot replace existing key"
+    )
+    .detail(
         "The path assumes key is a composite object, but it is a scalar value.",
         vec![],
     )
@@ -371,7 +378,10 @@ fn set_path_object(
                         sqlstate::INVALID_PARAMETER_VALUE,
                         "cannot replace existing key"
                     )
-                    .hint("Try using the function jsonb_set to replace key value.", vec![]));
+                    .hint(
+                        "Try using the function jsonb_set to replace key value.",
+                        vec![],
+                    ));
                 }
                 if op & JB_PATH_DELETE == 0 {
                     out.push((k.clone(), nv()));
@@ -553,7 +563,9 @@ pub fn set_lax_null(
     treatment: Option<&str>,
 ) -> Result<Jv> {
     let bad = || {
-        param("null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"")
+        param(
+            "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"",
+        )
     };
     match treatment.ok_or_else(bad)? {
         "raise_exception" => Err(error!(
@@ -585,7 +597,13 @@ pub fn delete_path(v: &Jv, path: &[Option<String>], ndim: usize) -> Result<Jv> {
 }
 
 /// `jsonb_insert(target, path, new_value, insert_after)`.
-pub fn insert(v: &Jv, path: &[Option<String>], ndim: usize, newval: &Jv, after: bool) -> Result<Jv> {
+pub fn insert(
+    v: &Jv,
+    path: &[Option<String>],
+    ndim: usize,
+    newval: &Jv,
+    after: bool,
+) -> Result<Jv> {
     set_checks(v, ndim, "cannot set path in scalar")?;
     if path.is_empty() {
         return Ok(v.clone());

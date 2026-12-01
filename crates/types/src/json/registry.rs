@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::array::{Array, Elem};
 use crate::jsonb::{self, Jv, funcs as jf};
-use crate::{Builtin, BuiltinCx, BuiltinFull, Datum, DateTimeConfig, Result, typoid};
+use crate::{Builtin, BuiltinCx, BuiltinFull, DateTimeConfig, Datum, Result, typoid};
 
 use super::funcs as tf;
 
@@ -90,7 +90,7 @@ strict_fns! {
     "jsonb_le" => |a: &[Datum]| Ok(Datum::from_bool(cmp(a)?.is_le())),
     "jsonb_gt" => |a: &[Datum]| Ok(Datum::from_bool(cmp(a)?.is_gt())),
     "jsonb_ge" => |a: &[Datum]| Ok(Datum::from_bool(cmp(a)?.is_ge())),
-    "jsonb_cmp" => |a: &[Datum]| Ok(Datum::from_i32(cmp(a)? as i32)),
+    "jsonb_cmp" => |a: &[Datum]| Ok(Datum::from_i32(jsonb::compare_int(&jv(&a[0])?, &jv(&a[1])?))),
     "jsonb_hash" => |a: &[Datum]| Ok(Datum::from_i32(jsonb::jsonb_hash(&jv(&a[0])?))),
     "jsonb_hash_extended" => |a: &[Datum]| {
         Ok(Datum::from_i64(jsonb::jsonb_hash_extended(&jv(&a[0])?, a[1].as_i64())))
@@ -188,11 +188,7 @@ fn opt_jv(v: Option<&Jv>) -> Result<Option<Datum>> {
 fn opt_text(v: Option<String>) -> Result<Option<Datum>> {
     Ok(v.map(text))
 }
-fn num_cast(
-    d: &Datum,
-    sqltype: &str,
-    f: impl Fn(&[u8]) -> Result<Datum>,
-) -> Result<Option<Datum>> {
+fn num_cast(d: &Datum, sqltype: &str, f: impl Fn(&[u8]) -> Result<Datum>) -> Result<Option<Datum>> {
     let v = jv(d)?;
     match jsonb::jsonb_num(&v, sqltype)? {
         None => Ok(None),
@@ -211,51 +207,116 @@ fn null_result(r: Option<Datum>) -> Result<Datum> {
 }
 
 const FULL: &[(&str, Full)] = &[
-    ("jsonb_object_field", s2!(|a, b| opt_jv(jf::object_field(&jv(a)?, txt(b))))),
-    ("jsonb_object_field_text", s2!(|a, b| opt_text(jf::object_field_text(&jv(a)?, txt(b))))),
-    ("jsonb_array_element", s2!(|a, b| opt_jv(jf::array_element(&jv(a)?, b.as_i32())))),
-    ("jsonb_array_element_text", s2!(|a, b| opt_text(jf::array_element_text(&jv(a)?, b.as_i32())))),
-    ("jsonb_extract_path", s2!(|a, b| match path(b)? {
-        None => Ok(None),
-        Some(p) => opt_jv(jf::get_path(&jv(a)?, &p).as_ref()),
-    })),
-    ("jsonb_extract_path_text", s2!(|a, b| match path(b)? {
-        None => Ok(None),
-        Some(p) => opt_text(jf::get_path_text(&jv(a)?, &p)),
-    })),
-    ("json_object_field", s2!(|a, b| opt_text(tf::object_field(txt(a), txt(b), false)?))),
-    ("json_object_field_text", s2!(|a, b| opt_text(tf::object_field(txt(a), txt(b), true)?))),
-    ("json_array_element", s2!(|a, b| opt_text(tf::array_element(txt(a), b.as_i32(), false)?))),
-    ("json_array_element_text", s2!(|a, b| opt_text(tf::array_element(txt(a), b.as_i32(), true)?))),
-    ("json_extract_path", s2!(|a, b| match path(b)? {
-        None => Ok(None),
-        Some(p) => opt_text(tf::extract_path(txt(a), &p, false)?),
-    })),
-    ("json_extract_path_text", s2!(|a, b| match path(b)? {
-        None => Ok(None),
-        Some(p) => opt_text(tf::extract_path(txt(a), &p, true)?),
-    })),
-    ("jsonb_bool", s1!(|a| Ok(jsonb::jsonb_bool(&jv(a)?)?.map(Datum::from_bool)))),
-    ("jsonb_numeric", s1!(|a| num_cast(a, "numeric", |n| Ok(Datum::from_bytes(n.to_vec()))))),
-    ("jsonb_int2", s1!(|a| num_cast(a, "smallint", |n| crate::numeric_int2(n).map(Datum::from_i16)))),
-    ("jsonb_int4", s1!(|a| num_cast(a, "integer", |n| crate::numeric_int4(n).map(Datum::from_i32)))),
-    ("jsonb_int8", s1!(|a| num_cast(a, "bigint", |n| crate::numeric_int8(n).map(Datum::from_i64)))),
-    ("jsonb_float4", s1!(|a| num_cast(a, "real", |n| crate::numeric_float4(n).map(Datum::from_f32)))),
-    ("jsonb_float8", s1!(|a| num_cast(a, "double precision", |n| crate::numeric_float8(n).map(Datum::from_f64)))),
-    ("jsonb_set_lax", |v: &[Option<Datum>], _: &DateTimeConfig| {
-        let (Some(a), Some(b), Some(c)) = (&v[0], &v[1], &v[3]) else {
-            return Ok(None);
-        };
-        let (p, nd) = strings(b)?;
-        let t = v[4].as_ref().map(txt);
-        if t.is_none() {
-            jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), None)?;
-        }
-        match &v[2] {
-            Some(n) => out(&jf::set(&jv(a)?, &p, nd, &jv(n)?, c.as_bool())?).map(Some),
-            None => out(&jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), t)?).map(Some),
-        }
-    }),
+    (
+        "jsonb_object_field",
+        s2!(|a, b| opt_jv(jf::object_field(&jv(a)?, txt(b)))),
+    ),
+    (
+        "jsonb_object_field_text",
+        s2!(|a, b| opt_text(jf::object_field_text(&jv(a)?, txt(b)))),
+    ),
+    (
+        "jsonb_array_element",
+        s2!(|a, b| opt_jv(jf::array_element(&jv(a)?, b.as_i32()))),
+    ),
+    (
+        "jsonb_array_element_text",
+        s2!(|a, b| opt_text(jf::array_element_text(&jv(a)?, b.as_i32()))),
+    ),
+    (
+        "jsonb_extract_path",
+        s2!(|a, b| match path(b)? {
+            None => Ok(None),
+            Some(p) => opt_jv(jf::get_path(&jv(a)?, &p).as_ref()),
+        }),
+    ),
+    (
+        "jsonb_extract_path_text",
+        s2!(|a, b| match path(b)? {
+            None => Ok(None),
+            Some(p) => opt_text(jf::get_path_text(&jv(a)?, &p)),
+        }),
+    ),
+    (
+        "json_object_field",
+        s2!(|a, b| opt_text(tf::object_field(txt(a), txt(b), false)?)),
+    ),
+    (
+        "json_object_field_text",
+        s2!(|a, b| opt_text(tf::object_field(txt(a), txt(b), true)?)),
+    ),
+    (
+        "json_array_element",
+        s2!(|a, b| opt_text(tf::array_element(txt(a), b.as_i32(), false)?)),
+    ),
+    (
+        "json_array_element_text",
+        s2!(|a, b| opt_text(tf::array_element(txt(a), b.as_i32(), true)?)),
+    ),
+    (
+        "json_extract_path",
+        s2!(|a, b| match path(b)? {
+            None => Ok(None),
+            Some(p) => opt_text(tf::extract_path(txt(a), &p, false)?),
+        }),
+    ),
+    (
+        "json_extract_path_text",
+        s2!(|a, b| match path(b)? {
+            None => Ok(None),
+            Some(p) => opt_text(tf::extract_path(txt(a), &p, true)?),
+        }),
+    ),
+    (
+        "jsonb_bool",
+        s1!(|a| Ok(jsonb::jsonb_bool(&jv(a)?)?.map(Datum::from_bool))),
+    ),
+    (
+        "jsonb_numeric",
+        s1!(|a| num_cast(a, "numeric", |n| Ok(Datum::from_bytes(n.to_vec())))),
+    ),
+    (
+        "jsonb_int2",
+        s1!(|a| num_cast(a, "smallint", |n| crate::numeric_int2(n)
+            .map(Datum::from_i16))),
+    ),
+    (
+        "jsonb_int4",
+        s1!(|a| num_cast(a, "integer", |n| crate::numeric_int4(n)
+            .map(Datum::from_i32))),
+    ),
+    (
+        "jsonb_int8",
+        s1!(|a| num_cast(a, "bigint", |n| crate::numeric_int8(n).map(Datum::from_i64))),
+    ),
+    (
+        "jsonb_float4",
+        s1!(|a| num_cast(a, "real", |n| crate::numeric_float4(n).map(Datum::from_f32))),
+    ),
+    (
+        "jsonb_float8",
+        s1!(
+            |a| num_cast(a, "double precision", |n| crate::numeric_float8(n)
+                .map(Datum::from_f64))
+        ),
+    ),
+    (
+        "jsonb_set_lax",
+        |v: &[Option<Datum>], _: &DateTimeConfig| {
+            let (Some(a), Some(b), Some(c)) = (&v[0], &v[1], &v[3]) else {
+                return Ok(None);
+            };
+            let (p, nd) = strings(b)?;
+            let t = v[4].as_ref().map(txt);
+            if t.is_none() {
+                jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), None)?;
+            }
+            match &v[2] {
+                Some(n) => out(&jf::set(&jv(a)?, &p, nd, &jv(n)?, c.as_bool())?).map(Some),
+                None => out(&jf::set_lax_null(&jv(a)?, &p, nd, c.as_bool(), t)?).map(Some),
+            }
+        },
+    ),
 ];
 
 /// json built-ins for [`crate::builtin_full`].
@@ -278,7 +339,9 @@ pub(crate) fn strict_of_full(m: &mut HashMap<&'static str, Builtin>) {
             }) as Builtin);
         )*};
     }
-    wrap!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18);
+    wrap!(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+    );
     let _ = FULL[19]; // jsonb_set_lax is not strict: builtin_full only
 }
 

@@ -421,9 +421,10 @@ impl<'a> Lexer<'a> {
     /// `json_errdetail`.
     pub fn errdetail(&self, e: LexErr) -> Msg {
         let st = self.token_start.unwrap_or(self.token_terminator);
-        let tok =
-            String::from_utf8_lossy(&self.input[st.min(self.token_terminator)..self.token_terminator])
-                .into_owned();
+        let tok = String::from_utf8_lossy(
+            &self.input[st.min(self.token_terminator)..self.token_terminator],
+        )
+        .into_owned();
         macro_rules! m {
             ($id:literal) => {
                 Msg::new($id)

@@ -117,7 +117,9 @@ impl Jv {
 
 /// `lengthCompareJsonbString`: the storage order of keys.
 pub fn key_cmp(a: &str, b: &str) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
 /// `uniqueifyJsonbObject`: sort the pairs by key, keep the last of each
@@ -517,9 +519,9 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
         }
         let v = match je & JENTRY_TYPEMASK {
             JENTRY_ISNULL => Jv::Null,
-            JENTRY_ISSTRING => Jv::String(
-                String::from_utf8(b[start..stop].to_vec()).map_err(|_| corrupt())?,
-            ),
+            JENTRY_ISSTRING => {
+                Jv::String(String::from_utf8(b[start..stop].to_vec()).map_err(|_| corrupt())?)
+            }
             JENTRY_ISNUMERIC => {
                 let a = data + off.next_multiple_of(4);
                 let len = (rd_u32(b, a)? >> 2) as usize;
@@ -741,60 +743,61 @@ pub fn to_string_indent(v: &Jv) -> String {
 
 // ---- comparison and hashing ----------------------------------------------
 
-/// `compareJsonbScalarValue` (C collation for strings).
-fn cmp_scalar(a: &Jv, b: &Jv) -> Ordering {
+/// `compareJsonbScalarValue` (C collation: strings give the raw `memcmp`
+/// difference, like stock on macOS).
+fn cmp_scalar(a: &Jv, b: &Jv) -> i32 {
     match (a, b) {
-        (Jv::String(x), Jv::String(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (Jv::Numeric(x), Jv::Numeric(y)) => crate::numeric_cmp(x, y),
-        (Jv::Bool(x), Jv::Bool(y)) => x.cmp(y),
-        _ => Ordering::Equal,
+        (Jv::String(x), Jv::String(y)) => crate::memcmp(x.as_bytes(), y.as_bytes()),
+        (Jv::Numeric(x), Jv::Numeric(y)) => crate::numeric_cmp(x, y) as i32,
+        (Jv::Bool(x), Jv::Bool(y)) => x.cmp(y) as i32,
+        _ => 0,
     }
 }
 
-fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> Ordering {
+fn sign(a: usize, b: usize) -> i32 {
+    if a > b { 1 } else { -1 }
+}
+
+fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> i32 {
     let (ta, tb) = (a.type_code(), b.type_code());
     if ta != tb {
-        return ta.cmp(&tb);
+        return if ta > tb { 1 } else { -1 };
     }
     match (a, b) {
         (Jv::Array(x), Jv::Array(y)) => {
-            let mut res = Ordering::Equal;
+            let mut res = 0;
             if araw != braw {
-                res = if araw {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
+                res = if araw { -1 } else { 1 };
             }
             if x.len() != y.len() {
-                res = x.len().cmp(&y.len());
+                res = sign(x.len(), y.len());
             }
-            if res != Ordering::Equal {
+            if res != 0 {
                 return res;
             }
             for (e, f) in x.iter().zip(y) {
                 let r = cmp_value(e, false, f, false);
-                if r != Ordering::Equal {
+                if r != 0 {
                     return r;
                 }
             }
-            Ordering::Equal
+            0
         }
         (Jv::Object(x), Jv::Object(y)) => {
             if x.len() != y.len() {
-                return x.len().cmp(&y.len());
+                return sign(x.len(), y.len());
             }
             for ((k1, v1), (k2, v2)) in x.iter().zip(y) {
-                let r = k1.as_bytes().cmp(k2.as_bytes());
-                if r != Ordering::Equal {
+                let r = crate::memcmp(k1.as_bytes(), k2.as_bytes());
+                if r != 0 {
                     return r;
                 }
                 let r = cmp_value(v1, false, v2, false);
-                if r != Ordering::Equal {
+                if r != 0 {
                     return r;
                 }
             }
-            Ordering::Equal
+            0
         }
         _ => cmp_scalar(a, b),
     }
@@ -808,11 +811,16 @@ fn wrap_raw(v: &Jv) -> (std::borrow::Cow<'_, Jv>, bool) {
     }
 }
 
-/// `compareJsonbContainers` of two root values.
-pub fn compare(a: &Jv, b: &Jv) -> Ordering {
+/// `compareJsonbContainers` of two root values (`jsonb_cmp`'s result).
+pub fn compare_int(a: &Jv, b: &Jv) -> i32 {
     let (a, ar) = wrap_raw(a);
     let (b, br) = wrap_raw(b);
     cmp_value(&a, ar, &b, br)
+}
+
+/// [`compare_int`] as an ordering.
+pub fn compare(a: &Jv, b: &Jv) -> Ordering {
+    compare_int(a, b).cmp(&0)
 }
 
 /// `equalsJsonbScalarValue`.
