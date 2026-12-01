@@ -290,6 +290,7 @@ fn node_trees_match_stock() {
             cancel: &flag,
             guc: &guc,
             session: &session,
+            dt: query::exec::typeio::default_dt(),
         };
         let stmt = parser::raw_parser(&sql, Default::default(), &mut Vec::new())
             .unwrap()
@@ -369,6 +370,7 @@ fn node_trees_match_stock() {
             cancel: &flag,
             guc: &guc,
             session: &session,
+            dt: query::exec::typeio::default_dt(),
         };
         let stmt = parser::raw_parser(w, Default::default(), &mut Vec::new())
             .unwrap()

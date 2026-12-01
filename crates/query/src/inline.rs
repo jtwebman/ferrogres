@@ -221,6 +221,7 @@ fn inline_function(
             let cx = Cx {
                 cat,
                 sp,
+                dt: crate::exec::typeio::default_dt(),
                 sql: &p.prosrc,
                 params: Some(&params),
             };
@@ -267,6 +268,7 @@ fn inline_function(
     let cx = Cx {
         cat,
         sp,
+        dt: crate::exec::typeio::default_dt(),
         sql: "",
         params: None,
     };

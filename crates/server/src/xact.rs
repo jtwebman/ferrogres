@@ -110,6 +110,9 @@ pub struct Xact {
     /// This transaction changed shared catalogs (pg_database,
     /// pg_db_role_setting): every database's catalogs reload after commit.
     shared_ddl: bool,
+    /// `stmtStartTimestamp` (a timestamptz): set by the caller before
+    /// each command; an implicit transaction starts at it.
+    pub stmt_start: i64,
 }
 
 /// The transaction characteristics (`SavedTransactionCharacteristics`).
@@ -183,6 +186,7 @@ impl Xact {
             snapshot: None,
             ddl: None,
             shared_ddl: false,
+            stmt_start: 0,
         }
     }
 
@@ -686,7 +690,7 @@ impl Xact {
         self.tx = self
             .storage
             .as_ref()
-            .map(|s| Transaction::start(&s.cluster));
+            .map(|s| Transaction::start_at(&s.cluster, self.stmt_start));
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;

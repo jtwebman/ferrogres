@@ -12,7 +12,7 @@ use parser::ast::{BoolExprType, BoolTestType, NullTestType};
 use std::collections::HashMap;
 use storage::Oid;
 use types::array::{Array, Elem};
-use types::{Builtin, Datum};
+use types::{Builtin, BuiltinCx, BuiltinFull, Datum};
 
 pub type Row = Vec<Option<Datum>>;
 
@@ -25,6 +25,21 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
+    /// A function that reads DateStyle/TimeZone/the statement clock.
+    FuncCx {
+        f: BuiltinCx,
+        strict: bool,
+        args: Vec<ExprState>,
+    },
+    /// A function that sees its NULL arguments and may return NULL
+    /// (`types::builtin_full`).
+    FuncFull {
+        f: BuiltinFull,
+        strict: bool,
+        args: Vec<ExprState>,
+    },
+    /// CURRENT_DATE, LOCALTIMESTAMP(p), ...
+    DateTimeValue(parser::ast::SqlValueFunctionOp, i32),
     /// A function from [`super::funcs`].
     Native(Box<NativeCall>),
     Distinct(Builtin, Box<[ExprState; 2]>),
@@ -183,6 +198,8 @@ pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
 /// How a function runs.
 pub enum Impl {
     Builtin(Builtin),
+    Cx(BuiltinCx),
+    Full(BuiltinFull),
     Native(Native),
     /// LANGUAGE sql ([`super::sqlfunc`]), or a procedural language
     /// (its [`crate::spi::ProcLanguage`] handler).
@@ -251,8 +268,12 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
             "functions in language \"%s\" are not supported yet", lang
         ));
     }
-    let f = match cat.builtin(funcid).or_else(|| local_builtin(&p.prosrc)) {
-        Some(f) => Impl::Builtin(f),
+    let f = match (types::builtin_full(&p.prosrc).map(Impl::Full))
+        .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
+        .or_else(|| local_builtin(&p.prosrc).map(Impl::Builtin))
+        .or_else(|| types::builtin_cx(&p.prosrc).map(Impl::Cx))
+    {
+        Some(f) => f,
         None => match super::funcs::native(&p.prosrc) {
             Some(n) if p.prolang == catalog::INTERNAL_LANGUAGE_ID => Impl::Native(n),
             _ => {
@@ -447,6 +468,8 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args,
                 },
+                Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
+                Impl::Full(f) => ExprState::FuncFull { f, strict, args },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
                     f: func,
                     strict,
@@ -487,6 +510,25 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     argtypes: o.args.iter().map(Expr::typ).collect(),
                     variadic: false,
                 })));
+            }
+            if o.kind == OpKind::Op {
+                match implementation(cat, o.opfuncid)? {
+                    (Impl::Cx(f), strict) => {
+                        return Ok(ExprState::FuncCx {
+                            f,
+                            strict,
+                            args: all(&o.args)?,
+                        });
+                    }
+                    (Impl::Full(f), strict) => {
+                        return Ok(ExprState::FuncFull {
+                            f,
+                            strict,
+                            args: all(&o.args)?,
+                        });
+                    }
+                    _ => {}
+                }
             }
             let (func, strict) = function(cat, o.opfuncid)?;
             let args = all(&o.args)?;
@@ -581,6 +623,11 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
             return Err(crate::analyze::not_supported("domains"));
         }
+        Expr::SqlValueFunction(f)
+            if types::datetime::sql_value_function(f.op, -1, typeio::default_dt()).is_some() =>
+        {
+            ExprState::DateTimeValue(f.op, f.typmod)
+        }
         Expr::SqlValueFunction(f) => match super::funcs::sql_value_function(f.op) {
             Some(func) => ExprState::Native(Box::new(NativeCall {
                 f: func,
@@ -659,6 +706,34 @@ impl ExprState {
                     }
                 }
                 Some(f(&vals)?)
+            }
+            ExprState::FuncCx { f, strict, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    match ev(a)? {
+                        Some(v) => vals.push(v),
+                        None if *strict => return Ok(None),
+                        None => return Err(crate::analyze::not_supported("non-strict functions")),
+                    }
+                }
+                Some(f(&vals, io.dt)?)
+            }
+            ExprState::FuncFull { f, strict, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    let v = ev(a)?;
+                    if v.is_none() && *strict {
+                        return Ok(None);
+                    }
+                    vals.push(v);
+                }
+                f(&vals, io.dt)?
+            }
+            ExprState::DateTimeValue(op, typmod) => {
+                // ExecEvalSQLValueFunction
+                let r = types::datetime::sql_value_function(*op, *typmod, io.dt)
+                    .expect("checked at compile time");
+                Some(r?.1)
             }
             ExprState::Native(n) => {
                 let mut vals = Vec::with_capacity(n.args.len());

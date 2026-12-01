@@ -156,6 +156,7 @@ fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec
         cat,
         sp: ctx.search_path,
         cfg: ctx.output,
+        dt: ctx.dt,
         env: Some(Env {
             guc: ctx.guc,
             session: ctx.session,
@@ -702,6 +703,7 @@ fn exec_cmd<'a>(
             let pcx = Cx {
                 cat: &tab.cur,
                 sp: cx.sp,
+                dt: cx.dt,
                 sql: cx.sql,
                 params: None,
             };
@@ -785,6 +787,7 @@ fn exec_cmd<'a>(
                     let pcx = Cx {
                         cat: &tab.cur,
                         sp: cx.sp,
+                        dt: cx.dt,
                         sql: cx.sql,
                         params: None,
                     };
@@ -862,6 +865,7 @@ fn exec_cmd<'a>(
                     let pcx = Cx {
                         cat: &tab.cur,
                         sp: cx.sp,
+                        dt: cx.dt,
                         sql: cx.sql,
                         params: None,
                     };

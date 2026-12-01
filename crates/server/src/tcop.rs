@@ -273,7 +273,12 @@ fn row_description(cols: &[Column], formats: &[i16]) -> B {
 /// A text-format value in binary format: through the type's input and send
 /// functions, as the executor's results are text (printtup.c uses typsend).
 // ponytail: text round trip; send the Datum itself once results carry Datums.
-fn to_binary(cat: &catalog::CatalogSnapshot, typ: u32, text: &[u8]) -> Result<Vec<u8>, PgError> {
+fn to_binary(
+    cat: &catalog::CatalogSnapshot,
+    dt: &types::DateTimeConfig,
+    typ: u32,
+    text: &[u8],
+) -> Result<Vec<u8>, PgError> {
     let Some(io) = cat.type_io(typ) else {
         let name = cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
         return Err(error!(
@@ -281,7 +286,11 @@ fn to_binary(cat: &catalog::CatalogSnapshot, typ: u32, text: &[u8]) -> Result<Ve
             "no binary output function available for type %s", name
         ));
     };
-    Ok((io.send)(&(io.input)(&String::from_utf8_lossy(text), -1)?))
+    Ok((io.send)(&io.input_with(
+        &String::from_utf8_lossy(text),
+        -1,
+        dt,
+    )?))
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -334,7 +343,37 @@ pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
             Some(Value::String(s) | Value::BitString(s)) => SetArg::Str(s.clone()),
             Some(Value::Boolean(b)) => SetArg::Str(b.to_string()),
         },
-        // ponytail: SET TIME ZONE INTERVAL '...' needs interval_in/out.
+        // SET TIME ZONE INTERVAL '...' [fields]: through interval_in and
+        // back to normalize, as flatten_set_variable_args does.
+        Node::TypeCast(tc) => {
+            let Node::AConst(AConst {
+                val: Some(Value::String(s)),
+                ..
+            }) = &tc.arg
+            else {
+                return Err(not_implemented());
+            };
+            let mods = tc
+                .type_name
+                .typmods
+                .iter()
+                .map(|m| match m {
+                    Node::AConst(AConst {
+                        val: Some(Value::Integer(i)),
+                        ..
+                    }) => Ok(*i),
+                    _ => Err(not_implemented()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let typmod = if mods.is_empty() {
+                -1
+            } else {
+                types::datetime::timestamp::intervaltypmodin(&mods)?
+            };
+            let cfg = types::DateTimeConfig::default();
+            let iv = types::datetime::timestamp::interval_in(s, typmod, &cfg)?;
+            SetArg::Interval(types::datetime::timestamp::interval_out(&iv, &cfg))
+        }
         _ => return Err(not_implemented()),
     })
 }
@@ -418,6 +457,7 @@ impl Session {
 
     /// `start_xact_command`.
     fn start_xact_command(&mut self) {
+        self.xact.stmt_start = types::datetime::current_timestamp();
         self.arm_timeout();
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);
@@ -549,6 +589,42 @@ impl Session {
         }
     }
 
+    /// The date/time settings for the next statement: DateStyle,
+    /// IntervalStyle, TimeZone and timezone_abbreviations as set now, and
+    /// the transaction and statement clocks.
+    fn datetime_config(&mut self) -> types::DateTimeConfig {
+        let tzdb = match self.guc.tzdb() {
+            Some(d) => d.clone(),
+            None => Arc::new(types::datetime::TzDb::builtin_only()),
+        };
+        let name = self.guc.str("timezone_abbreviations");
+        let abbrevs = match &self.abbrevs {
+            Some((n, a)) if n == name => a.clone(),
+            _ => {
+                let dir = self.guc.share_dir().map(|d| d.join("timezonesets"));
+                let a = types::datetime::AbbrevTable::load(name, dir.as_deref())
+                    .map(Arc::new)
+                    .unwrap_or_else(|_| types::datetime::AbbrevTable::default_set());
+                self.abbrevs = Some((name.to_string(), a.clone()));
+                a
+            }
+        };
+        let mut dt = types::DateTimeConfig::from_gucs(
+            tzdb,
+            abbrevs,
+            self.guc.str("DateStyle"),
+            self.guc.enum_str("IntervalStyle"),
+            self.guc.str("TimeZone"),
+        );
+        dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
+        dt.stmt_start = self.xact.stmt_start;
+        dt.xact_start = self
+            .xact
+            .tx()
+            .map_or(dt.stmt_start, |t| t.start_timestamp());
+        dt
+    }
+
     /// Runs `f` with what the query crate needs: the latest catalogs, the
     /// search path brought up to date (namespace.c
     /// `recomputeNamespacePath`), and the statement's snapshot.
@@ -578,6 +654,7 @@ impl Session {
         let snapshot = self.xact.statement_snapshot(xact_snapshot)?;
         let read_only = self.guc.bool("transaction_read_only");
         let output = query::output_config(&self.guc);
+        let dt = self.datetime_config();
         let guc = std::cell::RefCell::new(&mut self.guc);
         let ctx = query::QueryCtx {
             xact: self.xact.tx()?,
@@ -592,6 +669,7 @@ impl Session {
             cancel: &self.flags.cancel,
             guc: &guc,
             session: &self.query,
+            dt: &dt,
         };
         *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
         let r = f(&ctx);
@@ -1195,12 +1273,13 @@ impl Session {
             if let Some(cols) = plan.as_ref().and_then(|p| p.columns())
                 && formats.contains(&1)
             {
+                let dt = self.datetime_config();
                 for r in &mut rows {
                     for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
                         if let Some(t) = v
                             && format(&formats, i) == 1
                         {
-                            *t = to_binary(&self.catalog, c.type_oid, t)?;
+                            *t = to_binary(&self.catalog, &dt, c.type_oid, t)?;
                         }
                     }
                 }

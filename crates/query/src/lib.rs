@@ -30,6 +30,7 @@
 //!     cancel: &cancel,
 //!     guc: &gucs,
 //!     session: &session,
+//!     dt: query::exec::typeio::default_dt(),
 //! };
 //! let sql = "select relname from pg_class order by 1";
 //! let mut notices = Vec::new();
@@ -123,6 +124,9 @@ pub struct QueryCtx<'a> {
     /// `&RefCell<&mut guc::Guc>`.
     pub guc: &'a dyn GucCell,
     pub session: &'a Session,
+    /// DateStyle, IntervalStyle, TimeZone and the transaction/statement
+    /// start times for this statement.
+    pub dt: &'a types::DateTimeConfig,
 }
 
 /// Mutable access to the session's settings while a query runs. (A trait
@@ -321,6 +325,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };
@@ -361,6 +366,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
         cat: ctx.catalog,
         sp: ctx.search_path,
         cfg: ctx.output,
+        dt: ctx.dt,
         env: Some(Env {
             guc: ctx.guc,
             session: ctx.session,

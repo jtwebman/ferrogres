@@ -220,6 +220,7 @@ impl<'a> Ex<'a> {
         let cx = crate::analyze::Cx {
             cat: self.cat,
             sp: self.sp,
+            dt: self.io.dt,
             sql: "",
             params: None,
         };

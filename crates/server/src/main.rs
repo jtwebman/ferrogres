@@ -154,6 +154,9 @@ fn start() -> Result<(), PgError> {
         )
     })?;
     let (data_dir, mut guc) = parse_args(std::env::args().skip(1))?;
+    if let Some(d) = types::datetime::TzDb::find_share_dir() {
+        guc.set_share_dir(d);
+    }
     guc.select_config_files(&data_dir, "ferrogres")?;
     for m in guc.take_messages() {
         log(&m);

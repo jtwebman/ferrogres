@@ -40,7 +40,16 @@ pub struct IoCx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub sp: &'a SearchPath,
     pub cfg: OutputConfig,
+    /// DateStyle, TimeZone, statement start time.
+    pub dt: &'a types::DateTimeConfig,
     pub env: Option<Env<'a>>,
+}
+
+/// A `DateTimeConfig` with the defaults, for callers with no session.
+pub fn default_dt() -> &'static types::DateTimeConfig {
+    static D: std::sync::LazyLock<types::DateTimeConfig> =
+        std::sync::LazyLock::new(types::DateTimeConfig::default);
+    &D
 }
 
 /// The session behind a running query.
@@ -71,7 +80,7 @@ fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors:
 pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     use oid::*;
     if let Some(io) = cx.cat.type_io(typ) {
-        return (io.input)(s, typmod);
+        return io.input_with(s, typmod, cx.dt);
     }
     match typ {
         // ponytail: numeric is kept as its literal text; only casts to
@@ -108,7 +117,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
 pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
     use oid::*;
     if let Some(io) = cx.cat.type_io(typ) {
-        return Ok((io.output)(d, &cx.cfg));
+        return Ok(io.output_with(d, &cx.cfg, cx.dt));
     }
     Ok(match typ {
         XID | CID => d.as_oid().to_string(),

@@ -98,6 +98,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "generate_series_int4" | "generate_series_step_int4" => Set(generate_series_int4),
         "generate_series_int8" | "generate_series_step_int8" => Set(generate_series_int8),
         "generate_series_numeric" | "generate_series_step_numeric" => Set(generate_series_numeric),
+        "generate_series_timestamp" => Set(|cx, a| generate_series_ts(cx, a, false)),
+        "generate_series_timestamptz" | "generate_series_timestamptz_at_zone" => {
+            Set(|cx, a| generate_series_ts(cx, a, true))
+        }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         // session and catalog (guc_funcs.c, misc.c, name.c, version.c)
         "show_config_by_name" => Scalar(|cx, a| current_setting(cx, a, false)),
@@ -318,6 +322,53 @@ fn generate_series_int8(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         }
     });
     Ok(one_col(it, Datum::from_i64))
+}
+
+/// `generate_series_timestamp`, `generate_series_timestamptz[_at_zone]`
+/// (timestamp.c): `tz`: timestamptz arithmetic in the session zone or the
+/// fourth argument's.
+fn generate_series_ts(cx: &FnCx, a: &[Option<Datum>], tz: bool) -> Result<Rows> {
+    use types::datetime::{Interval, timestamp as ts};
+    let (mut cur, fin) = (
+        a[0].as_ref().unwrap().as_i64(),
+        a[1].as_ref().unwrap().as_i64(),
+    );
+    let step = Interval::from_bytes(bytes(&a[2]));
+    let zone = match a.get(3) {
+        Some(z) => ts::lookup_timezone(&String::from_utf8_lossy(bytes(z)), cx.io.dt)?,
+        None => cx.io.dt.timezone.clone(),
+    };
+    let sign = ts::interval_cmp(step, Interval::default());
+    if sign.is_eq() {
+        return Err(step_zero());
+    }
+    if step.not_finite() {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "step size cannot be infinite"
+        ));
+    }
+    let up = sign.is_gt();
+    let mut done = false;
+    Ok(Box::new(std::iter::from_fn(move || {
+        if done || (if up { cur > fin } else { cur < fin }) {
+            return None;
+        }
+        let v = cur;
+        let next = if tz {
+            ts::timestamptz_pl_interval_internal(cur, &step, &zone)
+        } else {
+            ts::timestamp_pl_interval(cur, step)
+        };
+        match next {
+            Ok(n) => cur = n,
+            Err(e) => {
+                done = true;
+                return Some(Err(e));
+            }
+        }
+        Some(Ok(vec![Some(Datum::from_i64(v))]))
+    })))
 }
 
 fn step_zero() -> PgError {

@@ -1317,6 +1317,7 @@ fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         cat: ctx.catalog,
         sp: ctx.search_path,
         cfg: ctx.output,
+        dt: ctx.dt,
         env: Some(typeio::Env {
             guc: ctx.guc,
             session: ctx.session,
@@ -2240,6 +2241,7 @@ pub fn run(
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
+        dt: ctx.dt,
         sql,
         params: None,
     };
