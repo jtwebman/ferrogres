@@ -103,6 +103,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Set(|cx, a| generate_series_ts(cx, a, true))
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
+        "show_all_settings" => Set(show_all_settings),
         // session and catalog (guc_funcs.c, misc.c, name.c, version.c)
         "show_config_by_name" => Scalar(|cx, a| current_setting(cx, a, false)),
         "show_config_by_name_missing_ok" => {
@@ -382,6 +383,34 @@ fn generate_series_numeric(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let step = a.get(2).map(bytes);
     let it = types::generate_series_numeric(bytes(&a[0]), bytes(&a[1]), step)?;
     Ok(one_col(it, Datum::from_bytes))
+}
+
+/// `show_all_settings` (guc_funcs.c): the rows of `pg_settings`.
+fn show_all_settings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
+    let env = cx.env()?;
+    // ponytail: pg_read_all_settings membership is superuser for now.
+    let rows = env.guc.guc().settings(env.superuser);
+    let rows: Vec<Result<Row>> = rows
+        .into_iter()
+        .map(|r| {
+            let out = r.into_iter().enumerate().map(|(i, v)| {
+                v.map(|v| match i {
+                    11 => {
+                        let items: Vec<Datum> = (v.trim_start_matches("{\"").trim_end_matches("\"}"))
+                            .split("\",\"")
+                            .map(|s| text(s.as_bytes().to_vec()))
+                            .collect();
+                        catalog::make_array(types::typoid::TEXT, 1, &items, -1, b'i')
+                    }
+                    15 => Datum::from_i32(v.parse().unwrap_or(0)),
+                    16 => Datum::from_bool(v == "t"),
+                    _ => text(v.into_bytes()),
+                })
+            });
+            Ok(out.collect())
+        })
+        .collect();
+    Ok(Box::new(rows.into_iter()))
 }
 
 /// `string_to_table(str, sep [, null_str])` (varlena.c `split_text`): a

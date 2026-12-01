@@ -45,6 +45,17 @@ fn main() {
     .map(|p| read(p))
     .collect();
 
+    // config_group_names (pg_settings.category).
+    let groups: HashMap<&str, String> = {
+        let start = csrc.find("config_group_names[] =").expect("config_group_names");
+        let body = &csrc[start..start + csrc[start..].find("};").unwrap()];
+        body.lines()
+            .filter_map(|l| {
+                let (k, v) = l.trim().strip_prefix('[')?.split_once("] = gettext_noop(\"")?;
+                Some((k, c_unescape(v.rsplit_once("\")")?.0)))
+            })
+            .collect()
+    };
     let mut out = String::new();
     let mut opts_done = HashMap::new();
     let mut defs = String::new();
@@ -113,9 +124,11 @@ fn main() {
         };
         let flags = e.get("flags").map_or("0", |s| s.as_str());
         defs += &format!(
-            "    Def {{ name: {name:?}, context: Context::{}, flags: {flags}, short_desc: {:?}, kind: {kind} }},\n",
+            "    Def {{ name: {name:?}, context: Context::{}, flags: {flags}, short_desc: {:?}, long_desc: {:?}, group: {:?}, kind: {kind} }},\n",
             context(&e["context"]),
             c_unescape(&e["short_desc"]),
+            e.get("long_desc").map(|s| c_unescape(s)),
+            groups[e["group"].as_str()],
         );
     }
     let mut keys: Vec<_> = opts_done.keys().cloned().collect();
