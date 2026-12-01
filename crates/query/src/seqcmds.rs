@@ -414,15 +414,13 @@ pub(crate) fn range_var_from_names(names: &[String]) -> Result<ast::RangeVar> {
 
 /// `RangeVarGetRelid` with the "does not exist" error.
 fn lookup_rel(cx: &Cx, rv: &ast::RangeVar, missing_ok: bool) -> Result<Option<Oid>> {
-    cx.cat
-        .range_var_get_relid(
-            cx.sp,
-            rv.catalogname.as_deref(),
-            rv.schemaname.as_deref(),
-            &rv.relname,
-            missing_ok,
-        )
-        .map_err(|e| cx.pos(e, rv.location))
+    cx.cat.range_var_get_relid(
+        cx.sp,
+        rv.catalogname.as_deref(),
+        rv.schemaname.as_deref(),
+        &rv.relname,
+        missing_ok,
+    )
 }
 
 /// `process_owned_by`: `OWNED BY table.column` or `NONE`.
@@ -996,9 +994,28 @@ fn transform_column(
         });
     }
     let (mut saw_default, mut saw_identity) = (false, false);
+    // serial and identity columns need NOT NULL: a NULL conflicts at its own position
+    let (mut saw_nullable, mut need_notnull) = (false, !items.is_empty());
+    let conflict = |loc: i32| {
+        cx.pos(
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "conflicting NULL/NOT NULL declarations for column \"%s\" of table \"%s\"",
+                &col.colname,
+                t.relname
+            ),
+            loc,
+        )
+    };
     for i in 0..col.constraints.len() {
         let c = col.constraints[i].clone();
         match c.contype {
+            ast::ConstrType::Null => {
+                if need_notnull {
+                    return Err(conflict(c.location));
+                }
+                saw_nullable = true;
+            }
             ast::ConstrType::Default => saw_default = true,
             ast::ConstrType::Identity => {
                 let (typid, _) = ps.typename_type_id_and_mod(&col.type_name)?;
@@ -1027,7 +1044,11 @@ fn transform_column(
                     identity: c.generated_when,
                 });
                 saw_identity = true;
-                // always NOT NULL; a NULL contradicts it
+                if saw_nullable {
+                    return Err(conflict(c.location));
+                }
+                need_notnull = true;
+                // always NOT NULL
                 col.constraints[i] = not_null_constraint();
             }
             _ => {}
@@ -1238,11 +1259,14 @@ fn alter_sequence_cmds(
                     b'u'
                 };
                 if rel.relpersistence == b't' {
-                    return Err(error!(
+                    let mut e = error!(
                         sqlstate::INVALID_TABLE_DEFINITION,
                         "cannot change logged status of table \"%s\" because it is temporary",
                         &rel.relname
-                    ));
+                    );
+                    e.schema = c.namespace(rel.relnamespace).map(|n| n.nspname.clone());
+                    e.table = Some(rel.relname.clone());
+                    return Err(e);
                 }
                 if rel.relpersistence == to {
                     None
