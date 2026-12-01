@@ -332,7 +332,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: named-argument cases in `polymorphism.sql`/`create_function_sql.sql` that don't need other features match stock.
 
 ### P1-40 COPY
-- status: todo
+- status: doing (agent p1-copy)
 - deps: P1-24
 - owns: crates/query (copy module), crates/server (CopyIn/CopyOut protocol)
 - do: `COPY t [(cols)] FROM/TO file|STDIN|STDOUT|PROGRAM` with text/csv/binary formats and all options (`copyfrom.c`, `copyto.c`, `copyfromparse.c`), exact errors with CONTEXT lines (`COPY %s, line %d, column %s: "%s"`), psql `\copy` compatibility (STDIN). Used by `test_setup.sql` to load onek/tenk1/etc.
@@ -444,7 +444,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `plpgsql.sql` core sections match stock.
 
 ### P1-56 storage — TOAST reads (and compressed values)
-- status: doing (agent p1-toastread)
+- status: done
 - deps: P1-5
 - owns: crates/storage (toast module), crates/types (pglz/lz4 decompression)
 - do: detoast external values via the TOAST table (chunk_id/chunk_seq, `toast_fetch_datum`, slices), decompress pglz (port `common/pg_lzcompress.c`) and lz4 (port the decompressor — no dependency), wire into tuple deforming so every reader gets plain values. Writes stay in P2-6.
@@ -456,6 +456,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog, crates/query, crates/types (regconfig I/O)
 - do: from P1-47's note: load pg_ts_* into `TsCatalogData` + shared `TsCache` (invalidate after DDL), share/tsearch_data path, regconfig/regdictionary I/O + casts, `builtin_ts(prosrc)` dispatch with `default_text_search_config` (+ its check hook), notices forwarded, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_debug, ts_stat, ts_rewrite(query, text)), CREATE/ALTER/DROP TEXT SEARCH DICTIONARY/CONFIGURATION/TEMPLATE/PARSER with stock-identical rows.
 - done when: tstypes/tsearch/tsdicts pass through pg_regress (or remaining diffs are other features).
+
+### P1-58 query — stored Query trees with sublinks (readfuncs)
+- status: todo
+- deps: P1-15, P1-18
+- owns: crates/query (nodes read, sqlfunc inlining)
+- do: read/execute stored prosqlbody/ev_action trees with `hasSubLinks` true (SubLink nodes inside stored Query), so built-in SQL functions like `obj_description`, `information_schema._pg_char_octet_length` run (today: `node field hasSubLinks other than false is not supported yet`). Survey other `not supported yet` node fields hit by built-in prosqlbody trees and fix those too.
+- done when: every built-in pg_proc row with prosqlbody whose features we support can be called through the server (list the rest).
+
+### P1-59 storage — TOAST lookup speed
+- status: todo
+- deps: P1-56, P2-4
+- owns: crates/storage (toast module)
+- do: fetch chunks via the `(chunk_id, chunk_seq)` btree instead of a seq scan of the TOAST table; a relcache so opening the TOAST rel doesn't scan pg_class per value; compressed slices in `fetch_datum_slice` (pglz/lz4 partial decompression) for substr.
+- done when: reading a table with many external values is O(values), not O(values × toast size).
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -512,6 +526,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-56 TOAST reads: `HeapTuple::deform(&Cluster, &desc)` returns plain values (inline pglz/lz4 decompression, external fetch from the TOAST table; `deform_with` takes a callback when there's no cluster); scans record tuple provenance. pglz/lz4 ports match liblz4 + libpgcommon on 900k oracle cases; stock-written inline/external pglz/lz4 values read back byte-exact. TOASTed built-in prosqlbody now loads (`_pg_numeric_precision` runs); many others then hit `hasSubLinks` → P1-58. Chunk fetch = seq scan of the TOAST table (`ponytail:`) → P1-59. pg_regress still 21/243.
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
 - P1-11 `difftest --a /sockdir:port --b host:port [--extended] [--ignore-*] FILE...` diffs two servers statement by statement (rows, types, tags, errors, notices, ParameterStatus); exit 1 on diff. Stock vs stock over all 243 regress files: 54,441 stmts, 35 differ (timestamps/stats/OIDs — expected noise, 29 in stats.sql). Trust auth only; psql `:vars` not interpolated.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
