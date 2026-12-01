@@ -205,7 +205,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
             return super::aclfuncs::native(prosrc)
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
-                .or_else(|| super::seqfuncs::native(prosrc));
+                .or_else(|| super::seqfuncs::native(prosrc))
+                .or_else(|| crate::ruleutils::native(prosrc));
         }
     })
 }

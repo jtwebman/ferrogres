@@ -94,6 +94,7 @@ pub mod opcmds;
 pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;
+pub mod ruleutils;
 mod schemacmds;
 mod seqcmds;
 pub mod spi;

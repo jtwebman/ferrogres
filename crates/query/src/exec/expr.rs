@@ -620,6 +620,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::Relabel(r) => c(&r.arg)?,
+        Expr::Collate(r) => c(&r.arg)?,
         Expr::CoerceViaIO(io) => ExprState::CoerceViaIO {
             arg: Box::new(c(&io.arg)?),
             from: io.arg.typ(),

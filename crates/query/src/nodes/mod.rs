@@ -46,6 +46,8 @@ pub enum Expr {
     ScalarArrayOp(ScalarArrayOpExpr),
     Bool(BoolExpr),
     Relabel(RelabelType),
+    /// `expr COLLATE name`.
+    Collate(CollateExpr),
     CoerceViaIO(CoerceViaIO),
     ArrayCoerce(ArrayCoerceExpr),
     Case(CaseExpr),
@@ -169,6 +171,13 @@ pub struct RelabelType {
     pub resulttypmod: i32,
     pub resultcollid: Oid,
     pub relabelformat: CoercionForm,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollateExpr {
+    pub arg: Box<Expr>,
+    pub coll_oid: Oid,
     pub location: Loc,
 }
 
@@ -470,6 +479,7 @@ impl Expr {
                 types::typoid::BOOL
             }
             Expr::Relabel(r) => r.resulttype,
+            Expr::Collate(c) => c.arg.typ(),
             Expr::CoerceViaIO(c) => c.resulttype,
             Expr::ArrayCoerce(c) => c.resulttype,
             Expr::Case(c) => c.casetype,
@@ -510,6 +520,7 @@ impl Expr {
             },
             Expr::NamedArg(n) => n.arg.typmod(),
             Expr::Relabel(r) => r.resulttypmod,
+            Expr::Collate(c) => c.arg.typmod(),
             Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::SubscriptingRef(r) => r.reftypmod,
             Expr::CaseTest(c) => c.type_mod,
@@ -556,6 +567,7 @@ impl Expr {
             | Expr::BooleanTest(_)
             | Expr::NextValue(_) => 0,
             Expr::Relabel(r) => r.resultcollid,
+            Expr::Collate(c) => c.coll_oid,
             Expr::CoerceViaIO(c) => c.resultcollid,
             Expr::ArrayCoerce(c) => c.resultcollid,
             Expr::Case(c) => c.casecollid,
@@ -598,6 +610,7 @@ impl Expr {
             Expr::ScalarArrayOp(o) => leftmost(o.location.0, list(&o.args)),
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
             Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
+            Expr::Collate(c) => leftmost(c.location.0, c.arg.location()),
             Expr::CoerceViaIO(c) => leftmost(c.location.0, c.arg.location()),
             Expr::ArrayCoerce(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Case(c) => c.location.0,
@@ -640,6 +653,7 @@ impl Expr {
             Expr::ScalarArrayOp(o) => o.args.iter().collect(),
             Expr::Bool(b) => b.args.iter().collect(),
             Expr::Relabel(r) => vec![&r.arg],
+            Expr::Collate(c) => vec![&c.arg],
             Expr::CoerceViaIO(c) => vec![&c.arg],
             Expr::ArrayCoerce(c) => vec![&c.arg, &c.elemexpr],
             Expr::Case(c) => {
@@ -691,6 +705,7 @@ impl Expr {
             Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
             Expr::Bool(b) => b.args.iter_mut().collect(),
             Expr::Relabel(r) => vec![&mut r.arg],
+            Expr::Collate(c) => vec![&mut c.arg],
             Expr::CoerceViaIO(c) => vec![&mut c.arg],
             Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
             Expr::Case(c) => {
