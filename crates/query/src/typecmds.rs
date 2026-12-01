@@ -87,7 +87,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 
 /// `QualifiedNameGetCreationNamespace`: the schema a new object named by
 /// `names` goes in, and its name.
-fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
+pub(crate) fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (schema, name) = cx.cat.deconstruct_qualified_name(&names)?;
     let ns = match schema {

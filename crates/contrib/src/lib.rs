@@ -19,3 +19,14 @@ pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
 pub fn is_module(module: &str) -> bool {
     matches!(module, "citext")
 }
+
+/// The library's file name without directory and extension.
+pub fn library_stem(lib: &str) -> &str {
+    let file = lib.rsplit('/').next().unwrap_or(lib);
+    file.split('.').next().unwrap_or(file)
+}
+
+/// [`lookup`] by `pg_proc.probin` (`$libdir/citext`) and `prosrc`.
+pub fn lookup_probin(probin: &str, symbol: &str) -> Option<Builtin> {
+    lookup(library_stem(probin), symbol)
+}

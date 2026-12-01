@@ -4,8 +4,8 @@
 //!
 //! Membership is recorded in one go at the end of a script
 //! ([`CatalogSnapshot::adopt_extension_members`]) instead of by each
-//! object-creating command: everything the script created has an OID at or
-//! above the counter's value when the script started.
+//! object-creating command: everything the script created is an object
+//! that was not a dependent in `pg_depend` (or a schema) when it started.
 
 use crate::ddl::{PG_DEPEND, PG_NAMESPACE, Vals, Writer, boolean, name, oid, text};
 use crate::opcmds::{owner_dep, replace};
@@ -169,11 +169,34 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// The objects that exist before a script runs: all dependents in
+    /// `pg_depend` and all schemas (see [`Self::adopt_extension_members`]).
+    pub fn extension_baseline(&self, x: &Transaction) -> Result<HashSet<ObjAddr>> {
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        let mut out: HashSet<ObjAddr> = self
+            .rows
+            .namespace
+            .iter()
+            .map(|n| (PG_NAMESPACE, n.oid, 0))
+            .collect();
+        for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            out.insert((o(&v, 0), o(&v, 1), 0));
+        }
+        Ok(out)
+    }
+
     /// `recordDependencyOnCurrentExtension` for everything a script made:
-    /// objects with an OID of `start` or more, of the classes the creating
-    /// commands record membership for (pg_type.c, heap.c, pg_proc.c,
-    /// pg_operator.c, opclasscmds.c, pg_cast.c, tsearchcmds.c, ...).
-    pub fn adopt_extension_members(&self, x: &Transaction, ext: Oid, start: Oid) -> Result<()> {
+    /// the objects not in `before`, of the classes the creating commands
+    /// record membership for (pg_type.c, heap.c, pg_proc.c, pg_operator.c,
+    /// opclasscmds.c, pg_cast.c, tsearchcmds.c, ...).
+    pub fn adopt_extension_members(
+        &self,
+        x: &Transaction,
+        ext: Oid,
+        before: &HashSet<ObjAddr>,
+    ) -> Result<()> {
         const PG_CONVERSION: Oid = 2607;
         const PG_AM: Oid = 2601;
         let eligible = |class: Oid, id: Oid| match class {
@@ -192,13 +215,18 @@ impl CatalogSnapshot {
             let v = t?.deform(x.cluster(), &desc)?;
             let (class, id) = (o(&v, 0), o(&v, 1));
             let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
-            if sub == 0 && id >= start && eligible(class, id) && seen.insert((class, id, 0)) {
+            if sub == 0
+                && eligible(class, id)
+                && !before.contains(&(class, id, 0))
+                && seen.insert((class, id, 0))
+            {
                 found.push((class, id, 0));
             }
         }
         // schemas record no pg_depend row of their own
         for n in &self.rows.namespace {
-            if n.oid >= start && seen.insert((PG_NAMESPACE, n.oid, 0)) {
+            if !before.contains(&(PG_NAMESPACE, n.oid, 0)) && seen.insert((PG_NAMESPACE, n.oid, 0))
+            {
                 found.push((PG_NAMESPACE, n.oid, 0));
             }
         }

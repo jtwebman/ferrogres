@@ -80,6 +80,7 @@
 pub mod aclchk;
 pub mod analyze;
 mod basetype;
+mod castagg;
 mod comment;
 mod constraints;
 pub mod copy;

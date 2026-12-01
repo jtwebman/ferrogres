@@ -919,7 +919,7 @@ impl Run<'_, '_> {
         } else {
             (ctx.role, ctx.superuser)
         };
-        let start = ctx.xact.cluster().new_oid()?;
+        let before = self.cat().extension_baseline(ctx.xact)?;
         let nnotices = ctx.session.notices.borrow().len();
         ctx.session.creating_extension.set(ext);
         let r = self.run_statements(&text, &path, role, superuser, &file);
@@ -938,7 +938,7 @@ impl Run<'_, '_> {
             }
         }
         r?;
-        self.cat().adopt_extension_members(ctx.xact, ext, start)?;
+        self.cat().adopt_extension_members(ctx.xact, ext, &before)?;
         self.cci()?;
         Ok(())
     }

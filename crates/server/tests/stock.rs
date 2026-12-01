@@ -94,7 +94,7 @@ impl Server {
         let st = Command::new(bin.join("initdb"))
             .arg("-D")
             .arg(&data)
-            .args(["-U", "postgres", "-A", "trust", "--no-instructions"])
+            .args(["-U", "postgres", "-A", "trust", "--no-instructions", "-E", "UTF8", "--locale=C"])
             .output()
             .unwrap();
         assert!(
