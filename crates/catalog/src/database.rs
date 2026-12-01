@@ -241,6 +241,23 @@ fn collation_actual_version(provider: u8, locale: &str) -> Option<String> {
     }
 }
 
+/// pg_locale.c `check_locale`: does the OS have this locale?
+// ponytail: looks in /usr/share/locale (macOS's layout) instead of asking
+// newlocale(); other systems accept every name.
+fn locale_exists(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("C") || name.eq_ignore_ascii_case("POSIX") {
+        return true;
+    }
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    !name.is_empty()
+        && !name.contains('/')
+        && std::path::Path::new("/usr/share/locale")
+            .join(name)
+            .is_dir()
+}
+
 /// pg_collation.c `collprovider_name`.
 fn provider_name(p: u8) -> &'static str {
     match p {
@@ -410,6 +427,32 @@ impl CatalogSnapshot {
                 sqlstate::WRONG_OBJECT_TYPE,
                 "invalid server encoding %d", encoding
             ));
+        }
+        for (category, l) in [("LC_COLLATE", &collate), ("LC_CTYPE", &ctype)] {
+            if locale_exists(l) {
+                continue;
+            }
+            let e = errors::PgError::new(
+                errors::Severity::Error,
+                sqlstate::WRONG_OBJECT_TYPE,
+                if category == "LC_COLLATE" {
+                    "invalid LC_COLLATE locale name: \"%s\""
+                } else {
+                    "invalid LC_CTYPE locale name: \"%s\""
+                },
+                args![l.as_str()],
+            );
+            return Err(match provider {
+                b'b' => e.hint(
+                    "If the locale name is specific to the builtin provider, use BUILTIN_LOCALE.",
+                    args![],
+                ),
+                b'i' => e.hint(
+                    "If the locale name is specific to the ICU provider, use ICU_LOCALE.",
+                    args![],
+                ),
+                _ => e,
+            });
         }
         check_encoding_locale_matches(encoding, &collate, &ctype, superuser)?;
         if provider != b'b' && d.builtin_locale_given {

@@ -36,7 +36,7 @@ CREATE DATABASE regression_p16b OID 100;
 CREATE DATABASE "regression
 p16";
 BEGIN; CREATE DATABASE regression_p16b; ROLLBACK;
-CREATE DATABASE regression_p16b; SELECT 1;
+CREATE DATABASE regression_p16b \; SELECT 1;
 SET default_transaction_read_only = on;
 CREATE DATABASE regression_p16b;
 RESET default_transaction_read_only;
@@ -82,8 +82,6 @@ SHOW my.custom;
 DROP DATABASE regression_p16;
 DROP DATABASE regression_p16x;
 CREATE DATABASE regression_p16e TEMPLATE regression_p16;
-\c postgres
-\c regression_p16b
 \c postgres
 ALTER ROLE postgres RESET ALL;
 ALTER ROLE ALL RESET ALL;

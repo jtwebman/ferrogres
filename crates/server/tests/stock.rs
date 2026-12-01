@@ -189,11 +189,18 @@ impl Server {
     }
 
     fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {
+        self.connect_to("postgres")
+    }
+
+    fn connect_to(&self, db: &str) -> (UnixStream, BufReader<UnixStream>) {
         let mut s = UnixStream::connect(self.socket()).unwrap();
         let r = BufReader::new(s.try_clone().unwrap());
         Startup::Message {
             version: wire::PROTOCOL_3_0,
-            params: vec![(b"user".to_vec(), b"postgres".to_vec())],
+            params: vec![
+                (b"user".to_vec(), b"postgres".to_vec()),
+                (b"database".to_vec(), db.as_bytes().to_vec()),
+            ],
         }
         .write(&mut s)
         .unwrap();
@@ -814,6 +821,61 @@ fn two_sessions() {
     assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
 }
 
+/// CREATE/DROP/ALTER DATABASE and ALTER ROLE SET: `sql/databases.sql`
+/// (rows, settings applied at connection start, errors) gives the same
+/// psql output.
+#[test]
+fn databases() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin, 'd');
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "databases.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "databases.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("regression_p16e"), "stock output looks wrong:\n{a}");
+    assert!(a == b, "databases.sql: {}", first_diff(&a, &b));
+}
+
+/// Other sessions in the database: CREATE DATABASE from it and DROP
+/// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
+#[test]
+fn databases_in_use() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin, 'u');
+    let run = |srv: &Server| {
+        let mut out = srv.psql(&["-c", "create database p16busy"]);
+        let (_s, mut r) = srv.connect_to("p16busy");
+        until_ready(&mut r);
+        out += &srv.psql(&["-c", "create database p16copy template p16busy"]);
+        out += &srv.psql(&["-c", "drop database p16busy"]);
+        out += &srv.psql(&["-c", "drop database p16busy with (force)"]);
+        let m = comparable(wire::read_backend(&mut r).unwrap());
+        out += &format!("{m:?}\n");
+        out += &srv.psql(&["-c", "select datname from pg_database order by 1"]);
+        out += &srv.psql(&["-c", "create database p16closed allow_connections false"]);
+        out += &srv.psql(&["-d", "p16closed", "-c", "select 1"]);
+        out += &srv.psql(&["-d", "p16nosuch", "-c", "select 1"]);
+        out
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&stock));
+        let b = s.spawn(|| run(&ours));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("There is 1 other session using the database."),
+        "{a}"
+    );
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// Writes through ferrogres, a fast shutdown (SIGTERM), then stock opens the
 /// same folder (with `ignore_system_indexes`, as our catalog rows have no
 /// index entries yet) and reads the committed rows.
@@ -841,6 +903,23 @@ fn stock_reads_our_folder() {
         "insert into arr values ('{1,NULL,3}', '{a,\"b c\"}', '{1.5,-2}'), ('[0:1][1:2]={{1,2},{3,4}}', '{}', null)",
         "-c",
         "update arr set i[4] = 4, t[2] = 'x' where n is not null",
+        "-c",
+        "create database p16db",
+        "-c",
+        "alter database p16db set work_mem = '3MB'",
+        "-c",
+        "create database p16gone",
+        "-c",
+        "drop database p16gone",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    let out = ours.psql(&[
+        "-d",
+        "p16db",
+        "-c",
+        "create table indb (x int)",
+        "-c",
+        "insert into indb values (7)",
     ]);
     assert!(!out.contains("ERROR"), "{out}");
     let mut child = ours.child.take().unwrap();
@@ -886,5 +965,19 @@ fn stock_reads_our_folder() {
          \x20[0:1][1:2]={{1,2},{3,4}} | {}    | \n\
          \x20{1,NULL,3,4}             | {a,x} | {1.5,-2}\n\
          (2 rows)\n\n"
+    );
+    let out = ours.psql(&[
+        "-d",
+        "p16db",
+        "-c",
+        "select * from indb",
+        "-c",
+        "show work_mem",
+        "-c",
+        "select datname from pg_database order by 1",
+    ]);
+    assert_eq!(
+        out,
+        " x \n---\n 7\n(1 row)\n\n work_mem \n----------\n 3MB\n(1 row)\n\n  datname  \n-----------\n p16db\n postgres\n template0\n template1\n(4 rows)\n\n"
     );
 }
