@@ -78,6 +78,33 @@ impl Pool {
         }
     }
 
+    /// Copy a block into `buf` without caching it: our modified copy, or
+    /// the disk block (checked like a scan checks it).
+    pub fn get(
+        &self,
+        smgr: &Smgr,
+        checksums: bool,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        buf: &mut [u8; BLCKSZ],
+    ) -> Result<()> {
+        if let Some(p) = self.pages.get(&(rel, fork, blk)) {
+            buf.copy_from_slice(&p[..]);
+            return Ok(());
+        }
+        smgr.read_block(&rel, fork, blk, buf)?;
+        if page::verify(&buf[..], blk, checksums).is_err() {
+            return Err(errors::error!(
+                errors::sqlstate::DATA_CORRUPTED,
+                "invalid page in block %u of relation \"%s\"",
+                blk,
+                rel.path(fork)
+            ));
+        }
+        Ok(())
+    }
+
     /// Add a new block initialized by `init` (`ExtendBufferedRel`).
     pub fn extend(
         &mut self,

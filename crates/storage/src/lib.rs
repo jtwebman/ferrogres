@@ -57,6 +57,7 @@ pub mod clog;
 pub mod control;
 pub mod heap;
 pub mod heapam;
+pub mod nbtree;
 pub mod page;
 pub mod relmap;
 pub mod smgr;

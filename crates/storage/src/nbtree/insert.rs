@@ -1,0 +1,1097 @@
+//! Inserting one index entry (src/backend/access/nbtree/nbtinsert.c
+//! `_bt_doinsert` and what it calls; nbtdedup.c `_bt_dedup_pass`).
+
+use super::splitloc::findsplitloc;
+use super::*;
+use crate::heap::{self, HEAP_HOT_UPDATED, HEAP_ONLY_TUPLE, HeapTuple};
+use crate::{Transaction, TransactionId};
+use errors::PgError;
+
+/// `BTInsertStateData`.
+struct InsertState {
+    itup: Vec<u8>,
+    itemsz: usize,
+    key: ScanInsert,
+    blk: u32,
+    page: Page,
+    bounds_valid: bool,
+    low: u16,
+    stricthigh: u16,
+    /// 0, the posting list position to split, or -1 (an LP_DEAD posting
+    /// list is in the way).
+    postingoff: i32,
+}
+
+/// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
+/// With `check_unique` (a unique index), a live conflicting entry is the
+/// error `dup` makes, and nothing is inserted.
+pub fn insert(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    htid: Tid,
+    check_unique: bool,
+    dup: &dyn Fn() -> PgError,
+) -> Result<()> {
+    let c = x.cluster();
+    let itup = form_tuple(&ix.atts, values, htid)?;
+    let mut pool = c.buffers.lock();
+    let mut r = Rel {
+        pool: &mut pool,
+        c,
+        ix,
+    };
+    let (_, meta) = r.meta()?;
+    let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
+    let mut checkingunique = check_unique;
+    if checkingunique {
+        if key.anynullkeys {
+            checkingunique = false;
+        } else {
+            key.scantid = None;
+        }
+    }
+    let (blk, page, stack) = match r.search(&key)? {
+        Some(v) => v,
+        None => r.new_root()?,
+    };
+    let mut st = InsertState {
+        itemsz: maxalign(tuple_size(&itup)),
+        itup,
+        key,
+        blk,
+        page,
+        bounds_valid: false,
+        low: 0,
+        stricthigh: 0,
+        postingoff: 0,
+    };
+    if checkingunique {
+        r.check_unique(&mut st, x, heap, dup)?;
+        st.key.scantid = Some(htid);
+    }
+    let newitemoff = r.findinsertloc(&mut st, checkingunique)?;
+    let InsertState {
+        blk,
+        page,
+        itup,
+        itemsz,
+        postingoff,
+        ..
+    } = st;
+    r.insertonpg(
+        blk,
+        page,
+        None,
+        &stack,
+        itup,
+        itemsz,
+        newitemoff,
+        postingoff,
+        false,
+    )
+}
+
+/// `_bt_check_third_page`.
+pub(crate) fn check_third_page(ix: &BtIndex, leaf: bool, t: &[u8]) -> Result<()> {
+    let itemsz = maxalign(tuple_size(t));
+    if itemsz <= MAX_ITEM_SIZE {
+        return Ok(());
+    }
+    if !leaf {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "cannot insert oversized tuple of size %zu on internal page of index \"%s\"",
+            itemsz,
+            &ix.name
+        ));
+    }
+    let tid = heap_tid(t).unwrap_or((0, 0));
+    let mut e = error!(
+        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+        "index row size %zu exceeds btree version %u maximum %zu for index \"%s\"",
+        itemsz,
+        BTREE_VERSION,
+        MAX_ITEM_SIZE,
+        &ix.name
+    )
+    .detail(
+        "Index row references tuple (%u,%u) in relation \"%s\".",
+        errors::args![tid.0, tid.1 as u32, &ix.heap_name],
+    )
+    .hint(
+        "Values larger than 1/3 of a buffer page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing.",
+        vec![],
+    );
+    e.table = Some(ix.heap_name.clone());
+    e.constraint = Some(ix.name.clone());
+    Err(e)
+}
+
+/// `_bt_swap_posting`: `newitem` takes `oposting`'s place at `postingoff`
+/// and gets its max TID; returns the new posting list tuple.
+fn swap_posting(newitem: &mut [u8], oposting: &[u8], postingoff: usize) -> Result<Vec<u8>> {
+    let n = nposting(oposting);
+    if !(postingoff > 0 && postingoff < n) {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "posting list tuple with %d items cannot be split at offset %d",
+            n as i32,
+            postingoff as i32
+        ));
+    }
+    let mut np = oposting[..tuple_size(oposting)].to_vec();
+    let base = posting_offset(&np);
+    let at = base + postingoff * TID_SIZE;
+    np.copy_within(at..base + (n - 1) * TID_SIZE, at + TID_SIZE);
+    write_tid(&mut np, at, read_tid(newitem, 0));
+    write_tid(newitem, 0, max_heap_tid(oposting));
+    Ok(np)
+}
+
+/// `_bt_pgaddtup`: a downlink-only "minus infinity" item if
+/// `newfirstdataitem`.
+fn pgaddtup(p: &mut [u8], size: usize, t: &[u8], off: u16, newfirstdataitem: bool) -> bool {
+    if newfirstdataitem {
+        let mut tt = t[..ITUP_HDR].to_vec();
+        set_t_info(&mut tt, ITUP_HDR as u16);
+        set_natts(&mut tt, 0, false);
+        return add_item(p, &tt, ITUP_HDR, off);
+    }
+    add_item(p, t, size, off)
+}
+
+impl Rel<'_> {
+    /// `_bt_getroot` on an empty index for writing: a root leaf page.
+    fn new_root(&mut self) -> Result<(u32, Page, Vec<(u32, u16)>)> {
+        let (mut mp, mut m) = self.meta()?;
+        let (blk, mut p) = self.alloc()?;
+        set_prev(&mut p[..], P_NONE);
+        set_next(&mut p[..], P_NONE);
+        set_flags(&mut p[..], BTP_LEAF | BTP_ROOT);
+        set_level(&mut p[..], 0);
+        set_cycleid(&mut p[..], 0);
+        (m.root, m.level, m.fastroot, m.fastlevel) = (blk, 0, blk, 0);
+        write_meta(&mut mp[..], &m);
+        mp[META + 24..META + 28].copy_from_slice(&0u32.to_le_bytes());
+        mp[META + 32..META + 40].copy_from_slice(&(-1.0f64).to_le_bytes());
+        self.write(blk, &p[..])?;
+        self.write(BTREE_METAPAGE, &mp[..])?;
+        Ok((blk, p, Vec::new()))
+    }
+
+    /// `_bt_binsrch_insert`: where on the leaf the new item goes, also
+    /// saving the bounds of the equal keys for reuse.
+    fn binsrch_insert(&self, st: &mut InsertState) -> Result<u16> {
+        let p = &st.page[..];
+        let (mut low, mut high) = if st.bounds_valid {
+            (st.low, st.stricthigh)
+        } else {
+            (first_data_key(p), page::max_offset(p))
+        };
+        if high < low {
+            st.low = 0;
+            st.stricthigh = 0;
+            st.bounds_valid = false;
+            return Ok(low);
+        }
+        if !st.bounds_valid {
+            high += 1;
+        }
+        let mut stricthigh = high;
+        while high > low {
+            let mid = low + (high - low) / 2;
+            let result = compare(self.ix, &st.key, p, mid)?;
+            if result >= 1 {
+                low = mid + 1;
+            } else {
+                high = mid;
+                if result != 0 {
+                    stricthigh = high;
+                }
+            }
+            if result == 0 && st.key.scantid.is_some() {
+                if st.postingoff != 0 {
+                    return Err(error!(
+                        sqlstate::INDEX_CORRUPTED,
+                        "table tid from new index tuple (%u,%u) cannot find insert offset between offsets %u and %u of block %u in index \"%s\"",
+                        st.key.scantid.unwrap().0,
+                        st.key.scantid.unwrap().1 as u32,
+                        low as u32,
+                        stricthigh as u32,
+                        st.blk,
+                        &self.ix.name
+                    ));
+                }
+                st.postingoff = binsrch_posting(&st.key, p, mid);
+            }
+        }
+        st.low = low;
+        st.stricthigh = stricthigh;
+        st.bounds_valid = true;
+        Ok(low)
+    }
+
+    /// The heap tuple at `tid` (or in its HOT chain) visible to a dirty
+    /// snapshot (`table_index_fetch_tuple_check` with `SnapshotDirty`).
+    fn fetch_dirty(
+        &mut self,
+        x: &Transaction,
+        heap: RelFileLocator,
+        (blk, off): Tid,
+    ) -> Result<Option<(Option<TransactionId>, Option<TransactionId>)>> {
+        let c = self.c;
+        if blk >= self.pool.nblocks(&c.smgr, heap, Fork::Main)? {
+            return Ok(None);
+        }
+        let mut p = new_page();
+        self.pool
+            .get(&c.smgr, c.checksums(), heap, Fork::Main, blk, &mut p)?;
+        let max = if page::is_new(&p[..]) {
+            0
+        } else {
+            page::max_offset(&p[..])
+        };
+        let mut off = off;
+        if off == 0 || off > max {
+            return Ok(None);
+        }
+        let lp = page::item_id(&p[..], off);
+        if lp.flags == page::LP_REDIRECT {
+            off = lp.off;
+        }
+        let mut prev_xmax: Option<TransactionId> = None;
+        for _ in 0..=max {
+            if off == 0 || off > max {
+                break;
+            }
+            let lp = page::item_id(&p[..], off);
+            let (s, l) = (lp.off as usize, lp.len as usize);
+            if lp.flags != page::LP_NORMAL || s + l > BLCKSZ || l < heap::HEADER_LEN {
+                break;
+            }
+            let t = HeapTuple::parse(p[s..s + l].to_vec(), (blk, off), lp.off)?;
+            if let Some(px) = prev_xmax
+                && (t.infomask2 & HEAP_ONLY_TUPLE == 0 || t.xmin != px)
+            {
+                break;
+            }
+            if let Some(v) = heap::satisfies_dirty(&t, x)? {
+                return Ok(Some(v));
+            }
+            if t.infomask2 & HEAP_HOT_UPDATED == 0 || t.ctid.0 != blk {
+                break;
+            }
+            prev_xmax = Some(t.xmax);
+            off = t.ctid.1;
+        }
+        Ok(None)
+    }
+
+    /// `_bt_check_unique` (`UNIQUE_CHECK_YES`): look at every entry with
+    /// an equal key, on this page and to the right, for a live heap tuple.
+    fn check_unique(
+        &mut self,
+        st: &mut InsertState,
+        x: &Transaction,
+        heap: RelFileLocator,
+        dup: &dyn Fn() -> PgError,
+    ) -> Result<()> {
+        let mut offset = self.binsrch_insert(st)?;
+        // The page being looked at: the insertion page, or one to its right.
+        let mut nbuf: Option<Page> = None;
+        let mut maxoff = page::max_offset(&st.page[..]);
+        let mut inposting = false;
+        let mut curposti = 0usize;
+        let mut curitup: Vec<u8> = Vec::new();
+        loop {
+            let p: &[u8] = match &nbuf {
+                Some(n) => &n[..],
+                None => &st.page[..],
+            };
+            if offset <= maxoff {
+                if nbuf.is_none() && offset == st.stricthigh {
+                    break;
+                }
+                if inposting || !item_is_dead(p, offset) {
+                    if !inposting {
+                        if compare(self.ix, &st.key, p, offset)? != 0 {
+                            break;
+                        }
+                        curitup = item(p, offset).to_vec();
+                    }
+                    let htid = if !is_posting(&curitup) {
+                        read_tid(&curitup, 0)
+                    } else if !inposting {
+                        inposting = true;
+                        curposti = 0;
+                        posting_tid(&curitup, 0)
+                    } else {
+                        posting_tid(&curitup, curposti)
+                    };
+                    if let Some((xmin, xmax)) = self.fetch_dirty(x, heap, htid)? {
+                        if xmin.or(xmax).is_some() {
+                            // Stock waits for that transaction (XactLockTableWait).
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
+                            ));
+                        }
+                        // ponytail: no SnapshotSelf recheck of our own new
+                        // row (only a trigger could have deleted it).
+                        return Err(dup());
+                    }
+                    // ponytail: dead entries aren't marked LP_DEAD.
+                }
+            }
+            if inposting && curposti + 1 < nposting(&curitup) {
+                curposti += 1;
+                continue;
+            } else if offset < maxoff {
+                curposti = 0;
+                inposting = false;
+                offset += 1;
+            } else {
+                if is_rightmost(p) || compare(self.ix, &st.key, p, P_HIKEY)? != 0 {
+                    break;
+                }
+                let mut nblk = opaque_next(p);
+                let mut np;
+                loop {
+                    np = self.read(nblk)?;
+                    if !ignore(&np[..]) {
+                        break;
+                    }
+                    if is_rightmost(&np[..]) {
+                        return Err(error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "fell off the end of index \"%s\"", &self.ix.name
+                        ));
+                    }
+                    nblk = opaque_next(&np[..]);
+                }
+                curposti = 0;
+                inposting = false;
+                maxoff = page::max_offset(&np[..]);
+                offset = first_data_key(&np[..]);
+                nbuf = Some(np);
+            }
+        }
+        Ok(())
+    }
+
+    /// `_bt_stepright`.
+    fn stepright(&self, st: &mut InsertState) -> Result<()> {
+        let mut rblk = opaque_next(&st.page[..]);
+        loop {
+            let p = self.read(rblk)?;
+            if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+                // ponytail: _bt_finish_split (only after a crash mid-split).
+                return Err(not_finishing_splits(self.ix));
+            }
+            if !ignore(&p[..]) {
+                st.blk = rblk;
+                st.page = p;
+                st.bounds_valid = false;
+                return Ok(());
+            }
+            if is_rightmost(&p[..]) {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "fell off the end of index \"%s\"", &self.ix.name
+                ));
+            }
+            rblk = opaque_next(&p[..]);
+        }
+    }
+
+    /// `_bt_findinsertloc`.
+    fn findinsertloc(&mut self, st: &mut InsertState, checkingunique: bool) -> Result<u16> {
+        if st.itemsz > MAX_ITEM_SIZE {
+            check_third_page(self.ix, true, &st.itup)?;
+        }
+        let mut uniquedup = false;
+        if checkingunique {
+            if st.low < st.stricthigh {
+                uniquedup = true;
+            }
+            loop {
+                if st.bounds_valid
+                    && st.low <= st.stricthigh
+                    && st.stricthigh <= page::max_offset(&st.page[..])
+                {
+                    break;
+                }
+                if is_rightmost(&st.page[..])
+                    || compare(self.ix, &st.key, &st.page[..], P_HIKEY)? <= 0
+                {
+                    break;
+                }
+                self.stepright(st)?;
+                uniquedup = true;
+            }
+        }
+        if free_space(&st.page[..]) < st.itemsz {
+            self.delete_or_dedup(st, false, checkingunique, uniquedup)?;
+        }
+        let mut newitemoff = self.binsrch_insert(st)?;
+        if st.postingoff == -1 {
+            self.delete_or_dedup(st, true, false, false)?;
+            st.postingoff = 0;
+            newitemoff = self.binsrch_insert(st)?;
+        }
+        Ok(newitemoff)
+    }
+
+    /// `_bt_delete_or_dedup_one_page`, without the heap-checking parts:
+    /// LP_DEAD items go, then deduplication.
+    fn delete_or_dedup(
+        &mut self,
+        st: &mut InsertState,
+        simpleonly: bool,
+        checkingunique: bool,
+        mut uniquedup: bool,
+    ) -> Result<()> {
+        let p = &mut st.page[..];
+        let dead: Vec<u16> = (first_data_key(p)..=page::max_offset(p))
+            .filter(|&o| item_is_dead(p, o))
+            .collect();
+        if !dead.is_empty() {
+            delete_items(p, &dead);
+            self.write(st.blk, &st.page[..])?;
+            st.bounds_valid = false;
+            if free_space(&st.page[..]) >= st.itemsz {
+                return Ok(());
+            }
+            uniquedup = true;
+        }
+        if simpleonly || (checkingunique && !uniquedup) {
+            return Ok(());
+        }
+        st.bounds_valid = false;
+        // ponytail: no _bt_bottomupdel_pass (it asks the heap which
+        // versions are dead); stock would try it first when `uniquedup`.
+        if self.ix.deduplicate
+            && st.key.allequalimage
+            && dedup_pass(self.ix, &mut st.page[..], &st.itup, st.itemsz, uniquedup)?
+        {
+            self.write(st.blk, &st.page[..])?;
+        }
+        Ok(())
+    }
+
+    /// `_bt_insertonpg`: put `itup` at `newitemoff` on page `blk`,
+    /// splitting it if it doesn't fit. Above the leaves, `cbuf` is the
+    /// child whose split this finishes.
+    #[allow(clippy::too_many_arguments)]
+    fn insertonpg(
+        &mut self,
+        blk: u32,
+        mut page: Page,
+        cbuf: Option<u32>,
+        stack: &[(u32, u16)],
+        mut itup: Vec<u8>,
+        itemsz: usize,
+        mut newitemoff: u16,
+        postingoff: i32,
+        split_only_page: bool,
+    ) -> Result<()> {
+        let p = &page[..];
+        let isroot = opaque_flags(p) & BTP_ROOT != 0;
+        let isonly = is_leftmost(p) && is_rightmost(p);
+        let mut origitup = None;
+        let mut nposting = None;
+        if postingoff != 0 {
+            let oposting = item(p, newitemoff);
+            if !is_posting(oposting) || item_is_dead(p, newitemoff) {
+                let t = read_tid(&itup, 0);
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "table tid from new index tuple (%u,%u) overlaps with invalid duplicate tuple at offset %u of block %u in index \"%s\"",
+                    t.0,
+                    t.1 as u32,
+                    newitemoff as u32,
+                    blk,
+                    &self.ix.name
+                ));
+            }
+            origitup = Some(itup.clone());
+            nposting = Some(swap_posting(&mut itup, oposting, postingoff as usize)?);
+            newitemoff += 1;
+        }
+        if free_space(&page[..]) < itemsz {
+            let rblk = self.split(
+                blk,
+                &page[..],
+                cbuf,
+                newitemoff,
+                itemsz,
+                &itup,
+                origitup.is_some(),
+                nposting.as_deref(),
+            )?;
+            return self.insert_parent(blk, rblk, stack, isroot, isonly);
+        }
+        if split_only_page {
+            let (mut mp, mut m) = self.meta()?;
+            let level = opaque_level(&page[..]);
+            if m.fastlevel < level {
+                m.fastroot = blk;
+                m.fastlevel = level;
+                write_meta(&mut mp[..], &m);
+                self.write(BTREE_METAPAGE, &mp[..])?;
+            }
+        }
+        if let Some(np) = &nposting {
+            let id = page::item_id(&page[..], newitemoff - 1);
+            let at = id.off as usize;
+            page[at..at + np.len()].copy_from_slice(np);
+        }
+        if !add_item(&mut page[..], &itup, itemsz, newitemoff) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "failed to add new item to block %u in index \"%s\"", blk, &self.ix.name
+            ));
+        }
+        self.write(blk, &page[..])?;
+        if let Some(c) = cbuf {
+            self.clear_incomplete_split(c)?;
+        }
+        Ok(())
+    }
+
+    fn clear_incomplete_split(&mut self, blk: u32) -> Result<()> {
+        let mut cp = self.read(blk)?;
+        let f = opaque_flags(&cp[..]);
+        set_flags(&mut cp[..], f & !BTP_INCOMPLETE_SPLIT);
+        self.write(blk, &cp[..])
+    }
+
+    /// `_bt_split`: move the upper part of page `blk` (with the new item)
+    /// to a new right sibling; returns the new page's block.
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &mut self,
+        origblk: u32,
+        origpage: &[u8],
+        cbuf: Option<u32>,
+        newitemoff: u16,
+        newitemsz: usize,
+        newitem: &[u8],
+        posting_split: bool,
+        nposting: Option<&[u8]>,
+    ) -> Result<u32> {
+        let ix = self.ix;
+        let isleaf = is_leaf(origpage);
+        let isrightmost = is_rightmost(origpage);
+        let maxoff = page::max_offset(origpage);
+        let oflags = opaque_flags(origpage);
+        let (firstrightoff, newitemonleft) =
+            findsplitloc(ix, origpage, newitemoff, newitemsz, newitem)?;
+        let mut left = new_page();
+        pageinit(&mut left[..]);
+        set_flags(
+            &mut left[..],
+            oflags & !(BTP_ROOT | BTP_SPLIT_END | BTP_HAS_GARBAGE) | BTP_INCOMPLETE_SPLIT,
+        );
+        set_prev(&mut left[..], opaque_prev(origpage));
+        set_level(&mut left[..], opaque_level(origpage));
+        left[0..8].copy_from_slice(&origpage[0..8]); // PageSetLSN
+        let origpagepostingoff = if posting_split { newitemoff - 1 } else { 0 };
+        let orig_item = |off: u16| -> &[u8] {
+            match nposting {
+                Some(np) if off == origpagepostingoff => np,
+                _ => item(origpage, off),
+            }
+        };
+        let (firstright, frsz) = if !newitemonleft && newitemoff == firstrightoff {
+            (newitem, newitemsz)
+        } else {
+            let len = page::item_id(origpage, firstrightoff).len as usize;
+            (orig_item(firstrightoff), len)
+        };
+        let (hikey, hisz) = if isleaf {
+            let lastleft = if newitemonleft && newitemoff == firstrightoff {
+                newitem
+            } else {
+                orig_item(firstrightoff - 1)
+            };
+            let h = truncate(ix, lastleft, firstright)?;
+            let n = tuple_size(&h);
+            (h, n)
+        } else {
+            (firstright.to_vec(), frsz)
+        };
+        if !add_item(&mut left[..], &hikey, hisz, P_HIKEY) {
+            return Err(self.split_failed("failed to add high key to the left sibling", origblk));
+        }
+        let mut afterleftoff = P_FIRSTKEY;
+        let (rblk, mut right) = self.alloc()?;
+        set_next(&mut left[..], rblk);
+        set_cycleid(&mut left[..], 0); // _bt_vacuum_cycleid: no VACUUM running
+        set_flags(
+            &mut right[..],
+            oflags & !(BTP_ROOT | BTP_SPLIT_END | BTP_HAS_GARBAGE),
+        );
+        set_prev(&mut right[..], origblk);
+        set_next(&mut right[..], opaque_next(origpage));
+        set_level(&mut right[..], opaque_level(origpage));
+        set_cycleid(&mut right[..], 0);
+        let mut afterrightoff = P_HIKEY;
+        if !isrightmost {
+            let id = page::item_id(origpage, P_HIKEY);
+            if !add_item(
+                &mut right[..],
+                item(origpage, P_HIKEY),
+                id.len as usize,
+                afterrightoff,
+            ) {
+                return Err(
+                    self.split_failed("failed to add high key to the right sibling", origblk)
+                );
+            }
+            afterrightoff += 1;
+        }
+        let minusinfoff = if isleaf { 0 } else { afterrightoff };
+        let mut i = first_data_key(origpage);
+        while i <= maxoff {
+            let itemsz = page::item_id(origpage, i).len as usize;
+            let dataitem = orig_item(i);
+            if i == newitemoff {
+                if newitemonleft {
+                    if !pgaddtup(&mut left[..], newitemsz, newitem, afterleftoff, false) {
+                        return Err(self.split_failed(
+                            "failed to add new item to the left sibling",
+                            origblk,
+                        ));
+                    }
+                    afterleftoff += 1;
+                } else {
+                    if !pgaddtup(
+                        &mut right[..],
+                        newitemsz,
+                        newitem,
+                        afterrightoff,
+                        afterrightoff == minusinfoff,
+                    ) {
+                        return Err(self.split_failed(
+                            "failed to add new item to the right sibling",
+                            origblk,
+                        ));
+                    }
+                    afterrightoff += 1;
+                }
+            }
+            if i < firstrightoff {
+                if !pgaddtup(&mut left[..], itemsz, dataitem, afterleftoff, false) {
+                    return Err(
+                        self.split_failed("failed to add old item to the left sibling", origblk)
+                    );
+                }
+                afterleftoff += 1;
+            } else {
+                if !pgaddtup(
+                    &mut right[..],
+                    itemsz,
+                    dataitem,
+                    afterrightoff,
+                    afterrightoff == minusinfoff,
+                ) {
+                    return Err(
+                        self.split_failed("failed to add old item to the right sibling", origblk)
+                    );
+                }
+                afterrightoff += 1;
+            }
+            i += 1;
+        }
+        if i <= newitemoff {
+            if !pgaddtup(
+                &mut right[..],
+                newitemsz,
+                newitem,
+                afterrightoff,
+                afterrightoff == minusinfoff,
+            ) {
+                return Err(
+                    self.split_failed("failed to add new item to the right sibling", origblk)
+                );
+            }
+        }
+        let mut sib = None;
+        if !isrightmost {
+            let sblk = opaque_next(origpage);
+            let sp = self.read(sblk)?;
+            if opaque_prev(&sp[..]) != origblk {
+                return Err(error!(
+                    sqlstate::INDEX_CORRUPTED,
+                    "right sibling's left-link doesn't match: block %u links to %u instead of expected %u in index \"%s\"",
+                    sblk,
+                    opaque_prev(&sp[..]),
+                    origblk,
+                    &ix.name
+                ));
+            }
+            // Cycle ids are all 0 without VACUUM, so no BTP_SPLIT_END.
+            sib = Some((sblk, sp));
+        }
+        self.write(origblk, &left[..])?;
+        self.write(rblk, &right[..])?;
+        if let Some((sblk, mut sp)) = sib {
+            set_prev(&mut sp[..], rblk);
+            self.write(sblk, &sp[..])?;
+        }
+        if let Some(c) = cbuf {
+            self.clear_incomplete_split(c)?;
+        }
+        Ok(rblk)
+    }
+
+    fn split_failed(&self, what: &'static str, blk: u32) -> PgError {
+        let _ = what;
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "failed to add item to the index page while splitting block %u of index \"%s\"",
+            blk,
+            &self.ix.name
+        )
+    }
+
+    /// `_bt_insert_parent`: the downlink to the new right page `rblk`.
+    fn insert_parent(
+        &mut self,
+        lblk: u32,
+        rblk: u32,
+        stack: &[(u32, u16)],
+        isroot: bool,
+        isonly: bool,
+    ) -> Result<()> {
+        if isroot {
+            return self.newlevel(lblk, rblk);
+        }
+        let lp = self.read(lblk)?;
+        let fake;
+        let stack = if stack.is_empty() {
+            // The fast root split, and it's not the true root.
+            fake = [(self.get_endpoint(opaque_level(&lp[..]) + 1)?, 0)];
+            &fake[..]
+        } else {
+            stack
+        };
+        let mut new_item = item(&lp[..], P_HIKEY).to_vec();
+        set_downlink(&mut new_item, rblk);
+        let (pblk, poff) = *stack.last().unwrap();
+        let Some((pblk, poff, pp)) = self.getstackbuf(pblk, poff, lblk)? else {
+            return Err(error!(
+                sqlstate::INDEX_CORRUPTED,
+                "failed to re-find parent key in index \"%s\" for split pages %u/%u",
+                &self.ix.name,
+                lblk,
+                rblk
+            ));
+        };
+        let sz = maxalign(tuple_size(&new_item));
+        self.insertonpg(
+            pblk,
+            pp,
+            Some(lblk),
+            &stack[..stack.len() - 1],
+            new_item,
+            sz,
+            poff + 1,
+            0,
+            isonly,
+        )
+    }
+
+    /// `_bt_get_endpoint(rel, level, false)`: the leftmost page on `level`.
+    fn get_endpoint(&self, level: u32) -> Result<u32> {
+        let (_, m) = self.meta()?;
+        let mut blk = m.root;
+        loop {
+            let mut p = self.read(blk)?;
+            while ignore(&p[..]) && !is_rightmost(&p[..]) {
+                blk = opaque_next(&p[..]);
+                p = self.read(blk)?;
+            }
+            if opaque_level(&p[..]) == level {
+                return Ok(blk);
+            }
+            if is_leaf(&p[..]) || opaque_level(&p[..]) < level {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "btree level %u not found in index \"%s\"", level, &self.ix.name
+                ));
+            }
+            blk = downlink(item(&p[..], first_data_key(&p[..])));
+        }
+    }
+
+    /// `_bt_getstackbuf`: the parent page holding the downlink to `child`,
+    /// near offset `start` of page `blk` or to its right.
+    fn getstackbuf(&self, mut blk: u32, mut start: u16, child: u32) -> Result<Option<(u32, u16, Page)>> {
+        loop {
+            let p = self.read(blk)?;
+            if opaque_flags(&p[..]) & BTP_INCOMPLETE_SPLIT != 0 {
+                return Err(not_finishing_splits(self.ix));
+            }
+            if !ignore(&p[..]) {
+                let minoff = first_data_key(&p[..]);
+                let maxoff = page::max_offset(&p[..]);
+                if start < minoff {
+                    start = minoff;
+                }
+                if start > maxoff {
+                    start = maxoff + 1;
+                }
+                for off in start..=maxoff {
+                    if downlink(item(&p[..], off)) == child {
+                        return Ok(Some((blk, off, p)));
+                    }
+                }
+                let mut off = start;
+                while off > minoff {
+                    off -= 1;
+                    if downlink(item(&p[..], off)) == child {
+                        return Ok(Some((blk, off, p)));
+                    }
+                }
+            }
+            if is_rightmost(&p[..]) {
+                return Ok(None);
+            }
+            blk = opaque_next(&p[..]);
+            start = 0;
+        }
+    }
+
+    /// `_bt_newlevel`: a new root above the split pages.
+    fn newlevel(&mut self, lblk: u32, rblk: u32) -> Result<()> {
+        let mut lp = self.read(lblk)?;
+        let (rootblk, mut root) = self.alloc()?;
+        let (mut mp, mut m) = self.meta()?;
+        let mut left_item = vec![0u8; ITUP_HDR];
+        set_t_info(&mut left_item, ITUP_HDR as u16);
+        set_downlink(&mut left_item, lblk);
+        set_natts(&mut left_item, 0, false);
+        let hid = page::item_id(&lp[..], P_HIKEY);
+        let mut right_item = item(&lp[..], P_HIKEY).to_vec();
+        set_downlink(&mut right_item, rblk);
+        let level = opaque_level(&lp[..]) + 1;
+        set_prev(&mut root[..], P_NONE);
+        set_next(&mut root[..], P_NONE);
+        set_flags(&mut root[..], BTP_ROOT);
+        set_level(&mut root[..], level);
+        set_cycleid(&mut root[..], 0);
+        (m.root, m.level, m.fastroot, m.fastlevel) = (rootblk, level, rootblk, level);
+        write_meta(&mut mp[..], &m);
+        if !add_item(&mut root[..], &left_item, ITUP_HDR, P_HIKEY)
+            || !add_item(&mut root[..], &right_item, hid.len as usize, P_FIRSTKEY)
+        {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "failed to add leftkey to new root page while splitting block %u of index \"%s\"",
+                lblk,
+                &self.ix.name
+            ));
+        }
+        let f = opaque_flags(&lp[..]);
+        set_flags(&mut lp[..], f & !BTP_INCOMPLETE_SPLIT);
+        self.write(lblk, &lp[..])?;
+        self.write(rootblk, &root[..])?;
+        self.write(BTREE_METAPAGE, &mp[..])
+    }
+}
+
+fn not_finishing_splits(ix: &BtIndex) -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "index \"%s\" has an incomplete page split; REINDEX it with stock postgres", &ix.name
+    )
+}
+
+/// `_bt_binsrch_posting`: where `scantid` goes in the posting list at
+/// `off` (0 if it isn't one, -1 if it's LP_DEAD).
+fn binsrch_posting(key: &ScanInsert, p: &[u8], off: u16) -> i32 {
+    let t = item(p, off);
+    if !is_posting(t) {
+        return 0;
+    }
+    if item_is_dead(p, off) {
+        return -1;
+    }
+    let scantid = key.scantid.unwrap();
+    let (mut low, mut high) = (0usize, nposting(t));
+    while high > low {
+        let mid = low + (high - low) / 2;
+        match scantid.cmp(&posting_tid(t, mid)) {
+            std::cmp::Ordering::Greater => low = mid + 1,
+            std::cmp::Ordering::Less => high = mid,
+            std::cmp::Ordering::Equal => return mid as i32,
+        }
+    }
+    low as i32
+}
+
+/// `BTDedupStateData`.
+pub(crate) struct Dedup {
+    pub deduplicate: bool,
+    pub nmaxitems: usize,
+    pub maxpostingsize: usize,
+    pub base: Vec<u8>,
+    pub basetupsize: usize,
+    pub htids: Vec<Tid>,
+    pub nitems: usize,
+    pub phystupsize: usize,
+    pub nintervals: usize,
+}
+
+impl Dedup {
+    pub fn new(maxpostingsize: usize) -> Dedup {
+        Dedup {
+            deduplicate: true,
+            nmaxitems: 0,
+            maxpostingsize,
+            base: Vec::new(),
+            basetupsize: 0,
+            htids: Vec::new(),
+            nitems: 0,
+            phystupsize: 0,
+            nintervals: 0,
+        }
+    }
+
+    /// `_bt_dedup_start_pending`.
+    pub fn start_pending(&mut self, base: &[u8]) {
+        self.htids = heap_tids(base);
+        self.basetupsize = if is_posting(base) {
+            posting_offset(base)
+        } else {
+            tuple_size(base)
+        };
+        self.nitems = 1;
+        self.base = base[..tuple_size(base)].to_vec();
+        self.phystupsize = maxalign(tuple_size(base)) + ITEMID;
+    }
+
+    /// `_bt_dedup_save_htid`.
+    pub fn save_htid(&mut self, t: &[u8]) -> bool {
+        let tids = heap_tids(t);
+        let merged = maxalign(self.basetupsize + (self.htids.len() + tids.len()) * TID_SIZE);
+        if merged > self.maxpostingsize {
+            if self.htids.len() > 50 {
+                self.nmaxitems += 1;
+            }
+            return false;
+        }
+        self.nitems += 1;
+        self.htids.extend(tids);
+        self.phystupsize += maxalign(tuple_size(t)) + ITEMID;
+        true
+    }
+
+    /// `_bt_dedup_finish_pending`: add the pending item to `newpage`.
+    fn finish_pending(&mut self, newpage: &mut [u8]) -> Result<usize> {
+        let off = page::max_offset(newpage) + 1;
+        let saving = if self.nitems == 1 {
+            let n = tuple_size(&self.base);
+            if !add_item(newpage, &self.base, n, off) {
+                return Err(dedup_failed());
+            }
+            0
+        } else {
+            let fin = form_posting(&self.base, &self.htids);
+            let n = tuple_size(&fin);
+            if !add_item(newpage, &fin, n, off) {
+                return Err(dedup_failed());
+            }
+            self.nintervals += 1;
+            self.phystupsize - (n + ITEMID)
+        };
+        self.htids.clear();
+        self.nitems = 0;
+        self.phystupsize = 0;
+        Ok(saving)
+    }
+}
+
+fn dedup_failed() -> PgError {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "deduplication failed to add tuple to page"
+    )
+}
+
+/// `_bt_dedup_pass`: merge duplicates on a full leaf page into posting
+/// lists. `true` if the page changed.
+fn dedup_pass(
+    ix: &BtIndex,
+    page: &mut [u8],
+    newitem: &[u8],
+    newitemsz: usize,
+    bottomupdedup: bool,
+) -> Result<bool> {
+    let newitemsz = newitemsz + ITEMID;
+    let nkeyatts = ix.nkeyatts();
+    let mut st = Dedup::new((MAX_ITEM_SIZE / 2).min(INDEX_SIZE_MASK as usize));
+    let minoff = first_data_key(page);
+    let maxoff = page::max_offset(page);
+    let mut singlevalstrat = !bottomupdedup && do_singleval(ix, page, minoff, newitem)?;
+    let mut newpage = new_page();
+    pageinit(&mut newpage[..]);
+    newpage[SPECIAL..].copy_from_slice(&page[SPECIAL..]);
+    newpage[0..8].copy_from_slice(&page[0..8]);
+    if !is_rightmost(page) {
+        let id = page::item_id(page, P_HIKEY);
+        if !add_item(&mut newpage[..], item(page, P_HIKEY), id.len as usize, P_HIKEY) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "deduplication failed to add highkey"
+            ));
+        }
+    }
+    for off in minoff..=maxoff {
+        let t = item(page, off);
+        if off == minoff {
+            st.start_pending(t);
+        } else if st.deduplicate && keep_natts_fast(ix, &st.base, t)? > nkeyatts && st.save_htid(t)
+        {
+        } else {
+            st.finish_pending(&mut newpage[..])?;
+            if singlevalstrat {
+                if st.nmaxitems == 5 {
+                    singleval_fillfactor(&mut st, newitemsz);
+                } else if st.nmaxitems == 6 {
+                    st.deduplicate = false;
+                    singlevalstrat = false;
+                }
+            }
+            st.start_pending(t);
+        }
+    }
+    st.finish_pending(&mut newpage[..])?;
+    if st.nintervals == 0 {
+        return Ok(false);
+    }
+    let f = opaque_flags(&newpage[..]);
+    set_flags(&mut newpage[..], f & !BTP_HAS_GARBAGE);
+    page.copy_from_slice(&newpage[..]);
+    Ok(true)
+}
+
+/// `_bt_do_singleval`.
+fn do_singleval(ix: &BtIndex, page: &[u8], minoff: u16, newitem: &[u8]) -> Result<bool> {
+    let n = ix.nkeyatts();
+    Ok(keep_natts_fast(ix, newitem, item(page, minoff))? > n
+        && keep_natts_fast(ix, newitem, item(page, page::max_offset(page)))? > n)
+}
+
+/// `_bt_singleval_fillfactor`.
+fn singleval_fillfactor(st: &mut Dedup, newitemsz: usize) {
+    let mut leftfree = BLCKSZ - page::HEADER_SIZE - maxalign(OPAQUE);
+    leftfree -= newitemsz + TID_ALIGNED;
+    let reduction =
+        (leftfree as f64 * ((100 - BTREE_SINGLEVAL_FILLFACTOR) as f64 / 100.0)) as usize;
+    st.maxpostingsize = st.maxpostingsize.saturating_sub(reduction);
+}

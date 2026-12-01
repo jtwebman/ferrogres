@@ -520,17 +520,7 @@ fn type_vals(
 /// The empty btree an index build on an empty heap writes: just the
 /// metapage (nbtpage.c `_bt_initmetapage`, root `P_NONE`).
 pub(crate) fn btree_metapage(p: &mut [u8], allequalimage: bool) {
-    const BTP_META: u16 = 1 << 3;
-    storage::page::init(p, 16); // BTPageOpaqueData
-    let m = storage::page::HEADER_SIZE;
-    for (i, w) in [0x053162u32, 4, 0, 0, 0, 0, 0].iter().enumerate() {
-        p[m + 4 * i..m + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    p[m + 32..m + 40].copy_from_slice(&(-1.0f64).to_le_bytes()); // last_cleanup_num_heap_tuples
-    p[m + 40] = allequalimage as u8;
-    storage::page::set_lower(p, (m + 48) as u16);
-    let special = storage::BLCKSZ - 16;
-    p[special + 12..special + 14].copy_from_slice(&BTP_META.to_le_bytes());
+    storage::nbtree::init_metapage(p, 0, 0, allequalimage);
 }
 
 impl CatalogSnapshot {
