@@ -430,7 +430,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
 
 ### P1-54 query — SQL/JSON and json functions needing the executor
-- status: todo
+- status: doing (slice 1: json SRFs/builders/aggregates/subscripting, agent p1-json-exec; SQL/JSON constructors+JSON_TABLE later)
 - deps: P1-45, P1-42
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
