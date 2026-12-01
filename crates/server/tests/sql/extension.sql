@@ -78,3 +78,54 @@ SELECT extname FROM pg_extension ORDER BY 1;
 -- an extension with a fixed schema and requirements
 CREATE EXTENSION plpgsql;
 CREATE EXTENSION IF NOT EXISTS plpgsql;
+
+-- rollback undoes the extension
+BEGIN;
+CREATE EXTENSION citext;
+SELECT 'a'::citext = 'A';
+ROLLBACK;
+SELECT extname FROM pg_extension ORDER BY 1;
+SELECT count(*) FROM pg_type WHERE typname = 'citext';
+
+-- an older version, updated step by step
+CREATE EXTENSION citext VERSION '1.4';
+SELECT extversion FROM pg_extension WHERE extname = 'citext';
+ALTER EXTENSION citext UPDATE TO '1.6';
+SELECT extversion FROM pg_extension WHERE extname = 'citext';
+SELECT proname, proparallel FROM pg_proc WHERE proname IN ('citext_eq', 'citext_cmp') ORDER BY 1;
+ALTER EXTENSION citext UPDATE;
+SELECT extversion FROM pg_extension WHERE extname = 'citext';
+ALTER EXTENSION citext UPDATE;
+ALTER EXTENSION citext UPDATE TO '1.9';
+DROP EXTENSION citext;
+
+-- permissions: citext is trusted, so CREATE on the database is enough
+CREATE ROLE ext_user;
+SET ROLE ext_user;
+CREATE EXTENSION citext;
+RESET ROLE;
+GRANT CREATE ON DATABASE postgres TO ext_user;
+SET ROLE ext_user;
+CREATE EXTENSION citext;
+SELECT extname, extowner::regrole FROM pg_extension WHERE extname = 'citext';
+SELECT proname, proowner::regrole FROM pg_proc WHERE proname = 'citext_eq';
+SELECT typname, typowner::regrole FROM pg_type WHERE typname = 'citext';
+DROP EXTENSION citext;
+RESET ROLE;
+CREATE EXTENSION citext;
+SET ROLE ext_user;
+DROP EXTENSION citext;
+ALTER EXTENSION citext UPDATE;
+RESET ROLE;
+DROP EXTENSION citext;
+DROP ROLE ext_user;
+
+-- available extensions
+SELECT name, default_version, installed_version, comment FROM pg_available_extensions WHERE name IN ('citext', 'plpgsql') ORDER BY 1;
+SELECT name, version, installed, superuser, trusted, relocatable, schema, requires, comment FROM pg_available_extension_versions WHERE name IN ('citext', 'plpgsql') ORDER BY 1, 2;
+CREATE EXTENSION citext;
+SELECT name, default_version, installed_version FROM pg_available_extensions WHERE name = 'citext';
+SELECT name, version, installed FROM pg_available_extension_versions WHERE name = 'citext';
+SELECT * FROM pg_extension_update_paths('citext') WHERE source = '1.4' ORDER BY 1, 2, 3;
+SELECT pg_extension_config_dump('pg_class'::regclass, '');
+DROP EXTENSION citext;

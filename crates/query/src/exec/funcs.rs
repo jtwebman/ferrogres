@@ -249,6 +249,40 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
         "pg_sleep" => Scalar(pg_sleep),
+        // commands/extension.c
+        "pg_available_extensions" => Set(|cx, _| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let rows = crate::extension::available_extensions(&dir)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_available_extension_versions" => Set(|cx, _| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let rows = crate::extension::available_extension_versions(&dir)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_extension_update_paths" => Set(|cx, a| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let n = String::from_utf8_lossy(bytes(&a[0])).trim_end_matches('\0').to_string();
+            let rows = crate::extension::extension_update_paths(&dir, &n)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_extension_config_dump" => Scalar(|cx, a| {
+            let env = cx.env()?;
+            let cond = a[1].as_ref().map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned());
+            let cat = env
+                .session
+                .catalog
+                .borrow()
+                .clone()
+                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "no session catalogs"))?;
+            crate::extension::config_dump(
+                &cat,
+                &env,
+                a[0].as_ref().unwrap().as_oid(),
+                cond.as_deref().filter(|c| !c.is_empty()),
+            )?;
+            Ok(Some(Datum::ByVal(0)))
+        }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_from
         // ponytail: only UTF8/SQL_ASCII (no conversion) and LATIN1.
         "pg_convert_from" => Scalar(|_, a| {

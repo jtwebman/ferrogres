@@ -243,3 +243,68 @@ impl CatalogSnapshot {
         Ok(())
     }
 }
+
+impl CatalogSnapshot {
+    /// `pg_extension_config_dump`: add `table` (or, if it is there, change
+    /// its condition) to the extension's `extconfig` and `extcondition`.
+    pub fn extension_config_dump(
+        &self,
+        x: &Transaction,
+        ext: Oid,
+        table: Oid,
+        condition: Option<&str>,
+    ) -> Result<()> {
+        let desc = self.tuple_desc(PG_EXTENSION);
+        let (ci, ki) = (
+            desc.iter().position(|a| a.name == "extconfig").unwrap(),
+            desc.iter().position(|a| a.name == "extcondition").unwrap(),
+        );
+        let loc = self.locator(x.cluster(), PG_EXTENSION)?;
+        let snap = x.snapshot();
+        let mut cur: Option<(Vec<Oid>, Vec<Option<Datum>>)> = None;
+        for t in x.scan(loc, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            if o(&v, 0) != ext {
+                continue;
+            }
+            let oids = v[ci]
+                .as_ref()
+                .and_then(|d| crate::array_elems(d.as_bytes(), 4, b'i'))
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.as_ref().map_or(0, |d| d.as_oid()))
+                .collect();
+            let conds = v[ki]
+                .as_ref()
+                .and_then(|d| crate::array_elems(d.as_bytes(), -1, b'i'))
+                .unwrap_or_default();
+            cur = Some((oids, conds));
+        }
+        let Some((mut oids, mut conds)) = cur else {
+            return Err(errors::error!(
+                errors::sqlstate::INTERNAL_ERROR,
+                "could not find tuple for extension %u",
+                ext
+            ));
+        };
+        let cond = Datum::from_bytes(condition.unwrap_or("").as_bytes());
+        match oids.iter().position(|&t| t == table) {
+            Some(i) => conds[i] = Some(cond),
+            None => {
+                oids.push(table);
+                conds.push(Some(cond));
+            }
+        }
+        let oidd: Vec<Datum> = oids.iter().map(|&t| Datum::from_oid(t)).collect();
+        let condd: Vec<Datum> = conds.into_iter().flatten().collect();
+        let vals: Vals = vec![
+            ("extconfig", Some(crate::make_array(26, 1, &oidd, 4, b'i'))),
+            (
+                "extcondition",
+                Some(crate::make_array(25, 1, &condd, -1, b'i')),
+            ),
+        ];
+        let _row: PgExtension = self.update_catalog_row(x, PG_EXTENSION, ext, &vals)?;
+        Ok(())
+    }
+}

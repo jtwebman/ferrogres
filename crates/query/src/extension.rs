@@ -40,6 +40,10 @@ pub fn handles(stmt: &Stmt) -> bool {
 /// The share directory's `extension` directory.
 fn extension_dir(ctx: &QueryCtx) -> PathBuf {
     let share = ctx.guc.guc().share_dir().map(Path::to_path_buf);
+    extension_dir_from(share)
+}
+
+fn extension_dir_from(share: Option<PathBuf>) -> PathBuf {
     share
         .or_else(|| {
             // a build tree's stock install (tests without a configured server)
@@ -1243,4 +1247,140 @@ impl Run<'_, '_> {
         self.set_cat(snap);
         Ok(())
     }
+}
+
+// --- the SQL-callable functions ---
+
+type Row = Vec<Option<types::Datum>>;
+
+fn text_d(s: &str) -> Option<types::Datum> {
+    Some(types::Datum::from_bytes(s.as_bytes()))
+}
+
+fn name_d(s: &str) -> Option<types::Datum> {
+    Some(types::Datum::from_bytes(types::namein(s)))
+}
+
+/// The names of the extensions with a control file in `dir`, sorted.
+fn control_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|f| f.strip_suffix(".control").map(str::to_string))
+        .filter(|n| !n.contains("--"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// `pg_available_extensions()`: (name, default_version, comment).
+pub(crate) fn available_extensions(dir: &Path) -> Result<Vec<Row>> {
+    let mut out = Vec::new();
+    for n in control_names(dir) {
+        let c = Control::read(dir.to_path_buf(), &n)?;
+        out.push(vec![
+            name_d(&n),
+            c.default_version.as_deref().and_then(text_d),
+            text_d("$system"),
+            c.comment.as_deref().and_then(text_d),
+        ]);
+    }
+    Ok(out)
+}
+
+/// `pg_available_extension_versions()`: (name, version, superuser, trusted,
+/// relocatable, schema, requires, comment), one row per installable version.
+pub(crate) fn available_extension_versions(dir: &Path) -> Result<Vec<Row>> {
+    let mut out = Vec::new();
+    for n in control_names(dir) {
+        let p = Control::read(dir.to_path_buf(), &n)?;
+        let vs = Versions::read(&p);
+        // the versions that can be installed, directly or by updating
+        for (i, v) in vs.0.iter().enumerate() {
+            if !v.installable && vs.install_path(i).is_none() {
+                continue;
+            }
+            let c = p.aux(&v.name)?;
+            let requires = (!c.requires.is_empty()).then(|| {
+                let e: Vec<types::Datum> = c
+                    .requires
+                    .iter()
+                    .map(|r| types::Datum::from_bytes(types::namein(r)))
+                    .collect();
+                catalog::make_array(19, 1, &e, 64, b'c')
+            });
+            out.push(vec![
+                name_d(&n),
+                text_d(&v.name),
+                Some(types::Datum::from_bool(c.superuser)),
+                Some(types::Datum::from_bool(c.trusted)),
+                Some(types::Datum::from_bool(c.relocatable)),
+                c.schema.as_deref().and_then(name_d),
+                requires,
+                text_d("$system"),
+                c.comment.as_deref().and_then(text_d),
+            ]);
+        }
+    }
+    Ok(out)
+}
+
+/// `pg_extension_update_paths(name)`: (source, target, path).
+pub(crate) fn extension_update_paths(dir: &Path, name: &str) -> Result<Vec<Row>> {
+    let c = Control::read(dir.to_path_buf(), name)?;
+    let vs = Versions::read(&c);
+    let mut out = Vec::new();
+    for (i, a) in vs.0.iter().enumerate() {
+        for (j, b) in vs.0.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let path = vs.update_path(i, j, false).map(|p| {
+                let mut s = a.name.clone();
+                for v in p {
+                    s.push_str("--");
+                    s.push_str(&v);
+                }
+                s
+            });
+            out.push(vec![
+                text_d(&a.name),
+                text_d(&b.name),
+                path.as_deref().and_then(text_d),
+            ]);
+        }
+    }
+    Ok(out)
+}
+
+/// `pg_extension_config_dump(table, condition)`.
+pub(crate) fn config_dump(
+    cat: &CatalogSnapshot,
+    env: &crate::exec::typeio::Env,
+    table: Oid,
+    condition: Option<&str>,
+) -> Result<()> {
+    let ext = env.session.creating_extension.get();
+    if ext == 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "pg_extension_config_dump() can only be called from an SQL script executed by CREATE EXTENSION"
+        ));
+    }
+    if cat.rel(table).is_none() {
+        return Err(error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation with OID %u does not exist", table
+        ));
+    }
+    // ponytail: no check that the table is a member of the extension being
+    // created (membership is recorded when the script ends).
+    cat.extension_config_dump(env.xact, ext, table, condition)
+}
+
+/// The share directory's `extension` directory for a session's settings.
+pub(crate) fn dir_of(g: &guc::Guc) -> PathBuf {
+    extension_dir_from(g.share_dir().map(Path::to_path_buf))
 }
