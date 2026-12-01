@@ -220,7 +220,8 @@ macro_rules! args {
 
 /// C printf subset used by upstream messages: `%%`, `%N$` positions, flags
 /// `-0+ #`, width and precision (incl. `*`), length modifiers (ignored), and
-/// conversions `s d i u ld lld zu x X o c f g e`.
+/// conversions `s d i u ld lld zu x X o c f g e`. `%m` (strerror) takes its text
+/// as the next argument, like `%s`.
 pub fn printf(fmt: &str, args: &[Arg]) -> String {
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut next = 0usize;
@@ -321,7 +322,7 @@ pub fn printf(fmt: &str, args: &[Arg]) -> String {
             }
         };
         let mut s = match conv {
-            b's' => {
+            b's' | b'm' => {
                 let mut s = match arg {
                     Some(Arg::Str(s)) => s.clone(),
                     Some(Arg::Int(v)) => v.to_string(),

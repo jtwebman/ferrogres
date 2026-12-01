@@ -22,6 +22,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "storage"
+version = "0.1.0"
+dependencies = [
+ "errors",
+ "types",
+]
+
+[[package]]
 name = "types"
 version = "0.1.0"
 dependencies = [
