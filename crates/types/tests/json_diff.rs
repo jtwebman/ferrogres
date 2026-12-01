@@ -668,3 +668,106 @@ fn random_against_stock() {
     eprintln!("json diff: {checked} cases, {} differ", fails.len());
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// Every jsonpath-looking literal of the upstream jsonpath test files:
+/// text output or error, and on-disk bytes.
+#[test]
+fn jsonpath_io_against_stock() {
+    let Some(mut c) = stock() else {
+        eprintln!("skipping: stock server not running");
+        return;
+    };
+    let mut lits: Vec<String> = vec![];
+    for f in [
+        "jsonpath",
+        "jsonb_jsonpath",
+        "jsonpath_encoding",
+        "sqljson_queryfuncs",
+    ] {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../upstream/src/test/regress/sql/{f}.sql"));
+        let b = std::fs::read(p).unwrap();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != b'\'' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut s = vec![];
+            while j < b.len() {
+                if b[j] == b'\'' {
+                    if b.get(j + 1) == Some(&b'\'') {
+                        s.push(b'\'');
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                s.push(b[j]);
+                j += 1;
+            }
+            let s = String::from_utf8(s).unwrap_or_default();
+            if s.contains('$') || s.contains('@') || s.starts_with("strict") || s.starts_with("lax")
+            {
+                lits.push(s);
+            }
+            i = j + 1;
+        }
+    }
+    lits.sort();
+    lits.dedup();
+    query(
+        &mut c,
+        "drop table if exists tp; create table tp(p jsonpath storage plain)",
+    );
+    let mut fails = vec![];
+    let mut good = vec![];
+    for l in &lits {
+        let sql = format!("select {}::jsonpath", quote(l));
+        let ours = match (type_io(typoid::JSONPATH).unwrap().input)(l, -1) {
+            Ok(d) => {
+                good.push((l.clone(), d.clone()));
+                jsonpath::jsonpath_out(d.as_bytes())
+            }
+            Err(e) => ours_err(&e),
+        };
+        let st = query(&mut c, &sql);
+        if st != ours {
+            fails.push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
+        }
+    }
+    for (l, _) in &good {
+        query(&mut c, &format!("insert into tp values ({}::jsonpath)", quote(l)));
+    }
+    let rows = query(
+        &mut c,
+        "select lp, encode(t_data, 'hex') from generate_series(0, (pg_relation_size('tp') / 8192)::int - 1) b, \
+         heap_page_items(get_raw_page('tp', b)) order by b, lp",
+    );
+    for (line, (l, d)) in rows.lines().zip(&good) {
+        let hex = line.split('|').nth(1).unwrap_or("");
+        let bytes: Vec<u8> = (0..hex.len() / 2)
+            .map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap())
+            .collect();
+        let data = if bytes[0] & 1 == 1 {
+            &bytes[1..(bytes[0] >> 1) as usize]
+        } else {
+            let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize >> 2;
+            &bytes[4..len]
+        };
+        if data != d.as_bytes() {
+            fails.push(format!(
+                "on-disk bytes of {l}\n  stock: {data:?}\n  ours:  {:?}",
+                d.as_bytes()
+            ));
+        }
+    }
+    eprintln!(
+        "jsonpath io: {} literals ({} valid), {} differ",
+        lits.len(),
+        good.len(),
+        fails.len()
+    );
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
