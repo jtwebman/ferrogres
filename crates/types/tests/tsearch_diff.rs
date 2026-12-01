@@ -113,7 +113,10 @@ fn err(e: &PgError) -> String {
 }
 
 fn hex(b: &[u8]) -> String {
-    format!("\\x{}", b.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!(
+        "\\x{}",
+        b.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
 }
 
 fn txt(b: &[u8]) -> String {
@@ -145,11 +148,16 @@ impl Checker {
             eprintln!("{sql}\n  stock: {st}\n  ours:  {ours}");
         }
         if st != ours && self.fails.len() < 60 {
-            self.fails.push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
+            self.fails
+                .push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
         }
     }
     fn finish(self, what: &str) {
-        eprintln!("{what}: {} cases, {} differ", self.checked, self.fails.len());
+        eprintln!(
+            "{what}: {} cases, {} differ",
+            self.checked,
+            self.fails.len()
+        );
         assert!(
             self.fails.is_empty(),
             "{} differences:\n{}",
@@ -174,28 +182,161 @@ fn rng(salt: u64) -> Rng {
 }
 
 const WORDS: &[&str] = &[
-    "the", "a", "and", "of", "running", "runs", "ran", "quickly", "jumped", "foxes", "fox",
-    "skies", "sky", "generously", "consignment", "abilities", "national", "nationalities",
-    "postgresql", "postgres", "database", "databases", "indexing", "indexes", "indices",
-    "connection", "connected", "connecting", "happiness", "happy", "happily", "hopeful",
-    "relational", "conditional", "rational", "valency", "hesitancy", "digitizer",
-    "conformability", "radically", "differently", "vilely", "analogousli", "sensitiviti",
-    "triplicate", "formative", "formalize", "electricity", "electrical", "hopefulness",
-    "goodness", "revival", "allowance", "inference", "airliner", "gyroscopic", "adjustable",
-    "defensible", "irritant", "replacement", "adjustment", "dependent", "adoption", "homologou",
-    "communism", "activate", "angulariti", "homologous", "effective", "bowdlerize", "probate",
-    "rate", "cease", "controll", "roll", "generalizations", "oscillators", "news", "dying",
-    "lying", "tying", "skis", "bias", "atlas", "cosmos", "andes", "howe", "early", "only",
-    "singly", "gently", "ugly", "idly", "proceed", "exceed", "succeed", "inning", "outing",
-    "canning", "herring", "earring", "arsenal", "communal", "generate", "universal", "past",
-    "it's", "dog's", "o'neil", "wow", "qwerty", "sea", "foo", "bar", "supernovae", "star",
-    "booking", "tickets", "rebookings", "footballklubber", "Moscow", "Hotel", "York", "new",
-    "YES", "No", "The", "Seahorse", "ocean", "water", "drink", "every", "where", "shrink",
+    "the",
+    "a",
+    "and",
+    "of",
+    "running",
+    "runs",
+    "ran",
+    "quickly",
+    "jumped",
+    "foxes",
+    "fox",
+    "skies",
+    "sky",
+    "generously",
+    "consignment",
+    "abilities",
+    "national",
+    "nationalities",
+    "postgresql",
+    "postgres",
+    "database",
+    "databases",
+    "indexing",
+    "indexes",
+    "indices",
+    "connection",
+    "connected",
+    "connecting",
+    "happiness",
+    "happy",
+    "happily",
+    "hopeful",
+    "relational",
+    "conditional",
+    "rational",
+    "valency",
+    "hesitancy",
+    "digitizer",
+    "conformability",
+    "radically",
+    "differently",
+    "vilely",
+    "analogousli",
+    "sensitiviti",
+    "triplicate",
+    "formative",
+    "formalize",
+    "electricity",
+    "electrical",
+    "hopefulness",
+    "goodness",
+    "revival",
+    "allowance",
+    "inference",
+    "airliner",
+    "gyroscopic",
+    "adjustable",
+    "defensible",
+    "irritant",
+    "replacement",
+    "adjustment",
+    "dependent",
+    "adoption",
+    "homologou",
+    "communism",
+    "activate",
+    "angulariti",
+    "homologous",
+    "effective",
+    "bowdlerize",
+    "probate",
+    "rate",
+    "cease",
+    "controll",
+    "roll",
+    "generalizations",
+    "oscillators",
+    "news",
+    "dying",
+    "lying",
+    "tying",
+    "skis",
+    "bias",
+    "atlas",
+    "cosmos",
+    "andes",
+    "howe",
+    "early",
+    "only",
+    "singly",
+    "gently",
+    "ugly",
+    "idly",
+    "proceed",
+    "exceed",
+    "succeed",
+    "inning",
+    "outing",
+    "canning",
+    "herring",
+    "earring",
+    "arsenal",
+    "communal",
+    "generate",
+    "universal",
+    "past",
+    "it's",
+    "dog's",
+    "o'neil",
+    "wow",
+    "qwerty",
+    "sea",
+    "foo",
+    "bar",
+    "supernovae",
+    "star",
+    "booking",
+    "tickets",
+    "rebookings",
+    "footballklubber",
+    "Moscow",
+    "Hotel",
+    "York",
+    "new",
+    "YES",
+    "No",
+    "The",
+    "Seahorse",
+    "ocean",
+    "water",
+    "drink",
+    "every",
+    "where",
+    "shrink",
 ];
 
 const NONASCII: &[&str] = &[
-    "café", "naïve", "über", "größe", "straße", "привет", "мир", "日本語", "χαίρετε", "élève",
-    "ñandú", "fiancée", "résumé", "Ærø", "çà", "स्टार", "ﬁne", "z\u{301}",
+    "café",
+    "naïve",
+    "über",
+    "größe",
+    "straße",
+    "привет",
+    "мир",
+    "日本語",
+    "χαίρετε",
+    "élève",
+    "ñandú",
+    "fiancée",
+    "résumé",
+    "Ærø",
+    "çà",
+    "स्टार",
+    "ﬁne",
+    "z\u{301}",
 ];
 
 fn token(r: &mut Rng) -> String {
@@ -206,7 +347,8 @@ fn token(r: &mut Rng) -> String {
                 0 => w.to_uppercase(),
                 1 => {
                     let mut c = w.chars();
-                    c.next().map_or(w.clone(), |f| f.to_uppercase().chain(c).collect())
+                    c.next()
+                        .map_or(w.clone(), |f| f.to_uppercase().chain(c).collect())
                 }
                 _ => w,
             }
@@ -216,15 +358,29 @@ fn token(r: &mut Rng) -> String {
         17 => format!("{}.{}", r.below(1000), r.below(1000)),
         18 => format!("{}-{}", r.pick(WORDS), r.pick(WORDS)),
         19 => format!("{}@{}.com", r.pick(WORDS), r.pick(WORDS)),
-        20 => format!("http://www.{}.org/{}/{}.html", r.pick(WORDS), r.pick(WORDS), r.below(99)),
-        21 => format!("<{} href=\"x\">", r.pick(&["a", "b", "i", "br/", "p", "/b", "script", "/script"])),
-        22 => r.pick(&["&amp;", "&nbsp;", "&#123;", "&#x4F;", "&foo;"]).to_string(),
+        20 => format!(
+            "http://www.{}.org/{}/{}.html",
+            r.pick(WORDS),
+            r.pick(WORDS),
+            r.below(99)
+        ),
+        21 => format!(
+            "<{} href=\"x\">",
+            r.pick(&["a", "b", "i", "br/", "p", "/b", "script", "/script"])
+        ),
+        22 => r
+            .pick(&["&amp;", "&nbsp;", "&#123;", "&#x4F;", "&foo;"])
+            .to_string(),
         23 => format!("{}.{}.{}", r.below(10), r.below(10), r.below(10)),
         24 => format!("/usr/{}/{}.h", r.pick(WORDS), r.pick(WORDS)),
         25 => format!("-{}e{}", r.below(100), r.below(20)),
         26 => format!("{}{}", r.pick(WORDS), r.below(100)),
         27 => format!("{}-{}-{}", r.pick(WORDS), r.below(10), r.pick(NONASCII)),
-        28 => r.pick(&[",", ".", "!", "?", ";", " - ", "--", "(", ")", "'", "\"", ":", "/", "&", "|"]).to_string(),
+        28 => r
+            .pick(&[
+                ",", ".", "!", "?", ";", " - ", "--", "(", ")", "'", "\"", ":", "/", "&", "|",
+            ])
+            .to_string(),
         _ => "x".repeat(r.below(5) as usize + 1),
     }
 }
@@ -244,7 +400,12 @@ fn doc(r: &mut Rng) -> String {
 fn weight(r: &mut Rng) -> String {
     let mut s = String::new();
     for _ in 0..r.below(3) {
-        s.push(r.pick(&["A", "B", "C", "D", "a", "b", "*", "x"]).chars().next().unwrap());
+        let c = if r.chance(16) {
+            "x"
+        } else {
+            r.pick(&["A", "B", "C", "D", "a", "b", "*"])
+        };
+        s.push_str(c);
     }
     s
 }
@@ -257,7 +418,11 @@ fn tsvector_lit(r: &mut Rng) -> String {
         if i > 0 {
             s.push_str(r.pick(&[" ", "  ", "\t", ""]));
         }
-        let w = if r.chance(3) { r.pick(NONASCII).to_string() } else { r.pick(WORDS).to_lowercase() };
+        let w = if r.chance(3) {
+            r.pick(NONASCII).to_string()
+        } else {
+            r.pick(WORDS).to_lowercase()
+        };
         match r.below(5) {
             0 => s.push_str(&format!("'{}'", w.replace('\'', "''"))),
             1 => s.push_str(&w.replace('\'', "\\'")),
@@ -292,7 +457,11 @@ fn tsvector_lit(r: &mut Rng) -> String {
 }
 
 fn qword(r: &mut Rng) -> String {
-    let w = if r.chance(4) { r.pick(NONASCII).to_string() } else { r.pick(WORDS).to_lowercase() };
+    let w = if r.chance(4) {
+        r.pick(NONASCII).to_string()
+    } else {
+        r.pick(WORDS).to_lowercase()
+    };
     let w = w.replace('\'', "");
     let mut s = if r.chance(6) { format!("'{w}'") } else { w };
     if r.chance(3) {
@@ -310,11 +479,32 @@ fn tsquery_lit(r: &mut Rng, depth: u32) -> String {
     match r.below(7) {
         0 => format!("!{}", tsquery_lit(r, depth - 1)),
         1 => format!("( {} )", tsquery_lit(r, depth - 1)),
-        2 => format!("{} & {}", tsquery_lit(r, depth - 1), tsquery_lit(r, depth - 1)),
-        3 => format!("{} | {}", tsquery_lit(r, depth - 1), tsquery_lit(r, depth - 1)),
-        4 => format!("{} <-> {}", tsquery_lit(r, depth - 1), tsquery_lit(r, depth - 1)),
-        5 => format!("{} <{}> {}", tsquery_lit(r, depth - 1), r.below(4), tsquery_lit(r, depth - 1)),
-        _ => format!("{}&!{}", tsquery_lit(r, depth - 1), tsquery_lit(r, depth - 1)),
+        2 => format!(
+            "{} & {}",
+            tsquery_lit(r, depth - 1),
+            tsquery_lit(r, depth - 1)
+        ),
+        3 => format!(
+            "{} | {}",
+            tsquery_lit(r, depth - 1),
+            tsquery_lit(r, depth - 1)
+        ),
+        4 => format!(
+            "{} <-> {}",
+            tsquery_lit(r, depth - 1),
+            tsquery_lit(r, depth - 1)
+        ),
+        5 => format!(
+            "{} <{}> {}",
+            tsquery_lit(r, depth - 1),
+            r.below(4),
+            tsquery_lit(r, depth - 1)
+        ),
+        _ => format!(
+            "{}&!{}",
+            tsquery_lit(r, depth - 1),
+            tsquery_lit(r, depth - 1)
+        ),
     }
 }
 
@@ -324,7 +514,9 @@ fn mangle(r: &mut Rng, s: &str) -> String {
     }
     let mut b = s.as_bytes().to_vec();
     let at = r.below(b.len() as u64 + 1) as usize;
-    let junk = r.pick(&["(", ")", "&", "|", "!", "<", "<->", "<x>", ":", "''", "\\", "<99999>", "<-1>", "&&"]);
+    let junk = r.pick(&[
+        "(", ")", "&", "|", "!", "<", "<->", "<x>", ":", "''", "\\", "<99999>", "<-1>", "&&",
+    ]);
     for (i, c) in junk.bytes().enumerate() {
         b.insert((at + i).min(b.len()), c);
     }
@@ -360,7 +552,9 @@ impl Ts {
         })
     }
     fn cfg(&self, name: &str) -> TsConfig {
-        self.cache.config(self.cache.data.config_oid(name).unwrap()).unwrap()
+        self.cache
+            .config(self.cache.data.config_oid(name).unwrap())
+            .unwrap()
     }
 }
 
@@ -394,7 +588,11 @@ fn literals_against_stock() {
         for _ in 0..30 {
             let lit = tsvector_lit(&mut r);
             let ours = v::tsvectorin(&lit);
-            ck.check(&mut c, &format!("select {}::tsvector", quote(&lit)), vout(ours.clone()));
+            ck.check(
+                &mut c,
+                &format!("select {}::tsvector", quote(&lit)),
+                vout(ours.clone()),
+            );
             if let Ok(b) = ours {
                 ck.check(
                     &mut c,
@@ -403,15 +601,26 @@ fn literals_against_stock() {
                 );
                 ck.check(
                     &mut c,
-                    &format!("select length({0}::tsvector), strip({0}::tsvector)", quote(&lit)),
-                    format!("{}|{}", v::length(&b), v::tsvectorout(&v::strip(&b).unwrap())),
+                    &format!(
+                        "select length({0}::tsvector), strip({0}::tsvector)",
+                        quote(&lit)
+                    ),
+                    format!(
+                        "{}|{}",
+                        v::length(&b),
+                        v::tsvectorout(&v::strip(&b).unwrap())
+                    ),
                 );
                 good_v.push((lit, b));
             }
             let ql = tsquery_lit(&mut r, 4);
             let ql = mangle(&mut r, &ql);
             let ours = q::tsqueryin(&ql);
-            ck.check(&mut c, &format!("select {}::tsquery", quote(&ql)), qout(ours.clone()));
+            ck.check(
+                &mut c,
+                &format!("select {}::tsquery", quote(&ql)),
+                qout(ours.clone()),
+            );
             if let Ok(b) = ours {
                 ck.check(
                     &mut c,
@@ -422,7 +631,10 @@ fn literals_against_stock() {
             }
         }
         // binary receive of stock's bytes is our recv; on-disk bytes
-        query(&mut c, "drop table if exists tv; create table tv(i int, v tsvector storage plain, q tsquery storage plain)");
+        query(
+            &mut c,
+            "drop table if exists tv; create table tv(i int, v tsvector storage plain, q tsquery storage plain)",
+        );
         let mut want = vec![];
         for (i, ((vl, vb), (ql, qb))) in good_v.iter().zip(&good_q).enumerate() {
             if vb.len() + qb.len() > 3000 {
@@ -430,7 +642,11 @@ fn literals_against_stock() {
             }
             query(
                 &mut c,
-                &format!("insert into tv values ({i}, {}::tsvector, {}::tsquery)", quote(vl), quote(ql)),
+                &format!(
+                    "insert into tv values ({i}, {}::tsvector, {}::tsquery)",
+                    quote(vl),
+                    quote(ql)
+                ),
             );
             want.push((vb.clone(), qb.clone()));
             let mut sb = &v::tsvectorsend(vb)[..];
@@ -458,7 +674,11 @@ fn literals_against_stock() {
                     rest = &rest[n..];
                     d
                 } else {
-                    let skip = if align { (4 - (bytes.len() - rest.len()) % 4) % 4 } else { 0 };
+                    let skip = if align {
+                        (4 - (bytes.len() - rest.len()) % 4) % 4
+                    } else {
+                        0
+                    };
                     let r2 = &rest[skip..];
                     let n = u32::from_le_bytes(r2[..4].try_into().unwrap()) as usize >> 2;
                     let d = r2[4..n].to_vec();
@@ -493,10 +713,16 @@ fn configs_against_stock() {
     };
     let mut ck = Checker::new();
     let mut r = rng(2);
-    let cfgs = ["english", "simple", "german", "russian", "french", "spanish"];
+    let cfgs = [
+        "english", "simple", "german", "russian", "french", "spanish",
+    ];
     for _ in 0..rounds() {
         for _ in 0..20 {
-            let cname = if r.chance(2) { "english" } else { r.pick(&cfgs) };
+            let cname = if r.chance(2) {
+                "english"
+            } else {
+                r.pick(&cfgs)
+            };
             let cfg = ts.cfg(cname);
             let d = doc(&mut r);
             let mut n = vec![];
@@ -518,8 +744,12 @@ fn configs_against_stock() {
             for (f, s) in qs {
                 let ours = match f {
                     "to_tsquery" => types::tsearch::config::to_tsquery(&cfg, s.as_bytes(), &mut n),
-                    "plainto_tsquery" => types::tsearch::config::plainto_tsquery(&cfg, s.as_bytes(), &mut n),
-                    "phraseto_tsquery" => types::tsearch::config::phraseto_tsquery(&cfg, s.as_bytes(), &mut n),
+                    "plainto_tsquery" => {
+                        types::tsearch::config::plainto_tsquery(&cfg, s.as_bytes(), &mut n)
+                    }
+                    "phraseto_tsquery" => {
+                        types::tsearch::config::phraseto_tsquery(&cfg, s.as_bytes(), &mut n)
+                    }
                     _ => types::tsearch::config::websearch_to_tsquery(&cfg, s.as_bytes(), &mut n),
                 };
                 let call = format!("{f}('{cname}', {})", quote(&s));
@@ -556,7 +786,11 @@ fn configs_against_stock() {
                     let sql = if o.is_empty() {
                         format!("select ts_headline('{cname}', {}, {call})", quote(&d))
                     } else {
-                        format!("select ts_headline('{cname}', {}, {call}, {})", quote(&d), quote(o))
+                        format!(
+                            "select ts_headline('{cname}', {}, {call}, {})",
+                            quote(&d),
+                            quote(o)
+                        )
                     };
                     ck.check(&mut c, &sql, ours.map_or_else(|e| err(&e), |b| txt(&b)));
                 }
@@ -604,22 +838,28 @@ fn ops_against_stock() {
     let mut ck = Checker::new();
     let mut r = rng(3);
     for _ in 0..rounds() * 4 {
-        let mut good_v = |r: &mut Rng| loop {
+        let good_v = |r: &mut Rng| loop {
             let l = tsvector_lit(r);
             if let Ok(b) = v::tsvectorin(&l) {
                 return (l, b);
             }
         };
         let ((a, va), (b, vb)) = (good_v(&mut r), good_v(&mut r));
-        let mut good_q = |r: &mut Rng| loop {
+        let good_q = |r: &mut Rng| loop {
             let l = tsquery_lit(r, 3);
             if let Ok(b) = q::tsqueryin(&l) {
                 return (l, b);
             }
         };
         let ((qa, xa), (qb, xb)) = (good_q(&mut r), good_q(&mut r));
-        let (sa, sb) = (format!("{}::tsvector", quote(&a)), format!("{}::tsvector", quote(&b)));
-        let (sqa, sqb) = (format!("{}::tsquery", quote(&qa)), format!("{}::tsquery", quote(&qb)));
+        let (sa, sb) = (
+            format!("{}::tsvector", quote(&a)),
+            format!("{}::tsvector", quote(&b)),
+        );
+        let (sqa, sqb) = (
+            format!("{}::tsquery", quote(&qa)),
+            format!("{}::tsquery", quote(&qb)),
+        );
         let bo = |x: bool| if x { "t" } else { "f" };
         ck.check(
             &mut c,
@@ -666,25 +906,58 @@ fn ops_against_stock() {
             let ours = q::tsquery_rewrite(&q::tsquery_and(&xa, &xt).unwrap(), &xt, &xs);
             ck.check(
                 &mut c,
-                &format!("select ts_rewrite({sqa} && {0}::tsquery, {0}::tsquery, {1}::tsquery)", quote(&tgt), quote(&sub)),
+                &format!(
+                    "select ts_rewrite({sqa} && {0}::tsquery, {0}::tsquery, {1}::tsquery)",
+                    quote(&tgt),
+                    quote(&sub)
+                ),
                 qout(ours),
             );
         }
         let w = r.pick(&["A", "B", "C", "D", "a", "x"]).to_string();
-        let lex: Vec<String> = a.split_whitespace().take(3).map(|s| s.trim_matches('\'').to_string()).collect();
+        let lex: Vec<String> = a
+            .split_whitespace()
+            .take(3)
+            .map(|s| s.trim_matches('\'').to_string())
+            .collect();
         let arr = format!(
             "ARRAY[{}]::text[]",
             lex.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",")
         );
         let arr_d = types::array::Array::from_items(
             25,
-            lex.iter().map(|x| Some(Datum::from_bytes(x.as_bytes().to_vec()))).collect(),
+            lex.iter()
+                .map(|x| Some(Datum::from_bytes(x.as_bytes().to_vec())))
+                .collect(),
         )
         .encode(&types::json::builtin_elem(25).unwrap());
         let wd = w.as_bytes()[0];
-        let filt = types::array::Array::from_items(18, vec![Some(Datum::from_char(b"ab"[r.below(2) as usize]))])
-            .encode(&types::array::Elem { typ: 18, len: 1, byval: true, align: b'c', delim: b',' });
-        let fc = types::array::Array::decode(filt.as_bytes(), &types::array::Elem { typ: 18, len: 1, byval: true, align: b'c', delim: b',' }).unwrap().items[0].clone().unwrap().as_char() as char;
+        let filt = types::array::Array::from_items(
+            18,
+            vec![Some(Datum::from_char(b"ab"[r.below(2) as usize]))],
+        )
+        .encode(&types::array::Elem {
+            typ: 18,
+            len: 1,
+            byval: true,
+            align: b'c',
+            delim: b',',
+        });
+        let fc = types::array::Array::decode(
+            filt.as_bytes(),
+            &types::array::Elem {
+                typ: 18,
+                len: 1,
+                byval: true,
+                align: b'c',
+                delim: b',',
+            },
+        )
+        .unwrap()
+        .items[0]
+            .clone()
+            .unwrap()
+            .as_char() as char;
         ck.check(
             &mut c,
             &format!("select setweight({sa}, {0}), setweight({sa}, {0}, {arr}), ts_delete({sa}, {arr}), ts_filter({sa}, '{{{fc}}}'), tsvector_to_array({sa}), array_to_tsvector(tsvector_to_array({sa}))", quote(&w)),
@@ -716,15 +989,47 @@ fn stemmers_against_stock() {
     let mut r = rng(4);
     let letters: &[&str] = &[
         "a", "e", "i", "o", "u", "y", "s", "t", "n", "r", "l", "d", "m", "k", "g", "h", "v", "j",
-        "ä", "ö", "ü", "ß", "é", "è", "ê", "à", "ç", "ñ", "ı", "ş", "ğ", "å", "ø", "æ", "õ",
-        "а", "е", "и", "о", "у", "я", "ь", "ы", "н", "т", "с", "в", "к", "л", "ов", "ами",
-        "ά", "ο", "ς", "ι", "α", "ε", "ν", "ب", "ا", "ل", "ت", "ي", "ն", "ի", "ա", "ு", "க",
-        "ि", "क", "ा", "ן", "ער", "ā", "ī", "ą", "ę", "ł", "ż", "ő", "ű", "č", "š", "ž", "ș", "ț",
+        "ä", "ö", "ü", "ß", "é", "è", "ê", "à", "ç", "ñ", "ı", "ş", "ğ", "å", "ø", "æ", "õ", "а",
+        "е", "и", "о", "у", "я", "ь", "ы", "н", "т", "с", "в", "к", "л", "ов", "ами", "ά", "ο",
+        "ς", "ι", "α", "ε", "ν", "ب", "ا", "ل", "ت", "ي", "ն", "ի", "ա", "ு", "க", "ि", "क", "ा",
+        "ן", "ער", "ā", "ī", "ą", "ę", "ł", "ż", "ő", "ű", "č", "š", "ž", "ș", "ț",
     ];
     let suffixes: &[&str] = &[
-        "ing", "ed", "ly", "ness", "ation", "ement", "ungen", "heit", "lich", "ment", "ait",
-        "aient", "ción", "mente", "ovat", "ssa", "ista", "lar", "ler", "ları", "ости", "ами",
-        "ость", "ями", "ения", "ών", "ية", "ات", "ում", "கள்", "ाओं", "ane", "ene", "het", "ende",
+        "ing",
+        "ed",
+        "ly",
+        "ness",
+        "ation",
+        "ement",
+        "ungen",
+        "heit",
+        "lich",
+        "ment",
+        "ait",
+        "aient",
+        "ción",
+        "mente",
+        "ovat",
+        "ssa",
+        "ista",
+        "lar",
+        "ler",
+        "ları",
+        "ости",
+        "ами",
+        "ость",
+        "ями",
+        "ения",
+        "ών",
+        "ية",
+        "ات",
+        "ում",
+        "கள்",
+        "ाओं",
+        "ane",
+        "ene",
+        "het",
+        "ende",
     ];
     for &(lang, _) in types::tsearch::config::SNOWBALL_CONFIGS {
         let oid = ts.cache.data.dict_oid(&format!("{lang}_stem")).unwrap();
@@ -750,12 +1055,128 @@ fn stemmers_against_stock() {
                         l.into_iter().map(|x| Some(Datum::from_bytes(x))).collect(),
                     )
                     .encode(&e);
-                    types::array::array_out(a.as_bytes(), &e, &mut |x| Ok(txt(x.as_bytes()))).unwrap()
+                    types::array::array_out(a.as_bytes(), &e, &mut |x| Ok(txt(x.as_bytes())))
+                        .unwrap()
                 }
                 Err(e) => err(&e),
             };
-            ck.check(&mut c, &format!("select ts_lexize('{lang}_stem', {})", quote(&w)), ours);
+            ck.check(
+                &mut c,
+                &format!("select ts_lexize('{lang}_stem', {})", quote(&w)),
+                ours,
+            );
         }
     }
     ck.finish("stemmers");
+}
+
+/// json/jsonb documents through to_tsvector, jsonb_to_tsvector with
+/// flags, and ts_headline.
+#[test]
+fn json_against_stock() {
+    let (Some(mut c), Some(ts)) = (stock(), Ts::new()) else {
+        eprintln!("skipping: stock server or tsearch_data not found");
+        return;
+    };
+    use types::tsearch::config as tc;
+    let mut ck = Checker::new();
+    let mut r = rng(5);
+    fn jdoc(r: &mut Rng, depth: u32) -> String {
+        let s = |r: &mut Rng| {
+            let d = doc(r);
+            let mut out = String::new();
+            types::json::lex::escape_json(&mut out, &d);
+            out
+        };
+        if depth == 0 || r.chance(3) {
+            return match r.below(5) {
+                0 => format!("{}", r.below(1000)),
+                1 => r.pick(&["true", "false", "null", "1.5e3"]).to_string(),
+                _ => s(r),
+            };
+        }
+        if r.chance(2) {
+            let n = r.below(4);
+            let items: Vec<String> = (0..n).map(|_| jdoc(r, depth - 1)).collect();
+            format!("[{}]", items.join(", "))
+        } else {
+            let n = r.below(4);
+            let items: Vec<String> = (0..n)
+                .map(|_| format!("{}: {}", s(r), jdoc(r, depth - 1)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+    }
+    let flagsets = [
+        "\"all\"",
+        "\"key\"",
+        "\"string\"",
+        "[\"numeric\", \"boolean\"]",
+        "[\"string\", \"key\"]",
+        "\"bogus\"",
+        "[1]",
+        "{}",
+    ];
+    for _ in 0..rounds() * 3 {
+        let cname = r.pick(&["english", "simple"]);
+        let cfg = ts.cfg(cname);
+        let j = jdoc(&mut r, 3);
+        let Ok(jb) = types::jsonb::jsonb_in(&j, 2048) else {
+            continue;
+        };
+        let jv = |x: Result<Vec<Vec<u8>>>| {
+            x.and_then(|v| tc::values_to_tsvector(&cfg, &v, &mut Vec::new()))
+        };
+        ck.check(
+            &mut c,
+            &format!(
+                "select to_tsvector('{cname}', {0}::jsonb), to_tsvector('{cname}', {0}::json)",
+                quote(&j)
+            ),
+            format!(
+                "{}|{}",
+                vout(jv(tc::jsonb_values(&jb, tc::JTI_STRING))),
+                vout(jv(tc::json_values(j.as_bytes(), tc::JTI_STRING)))
+            ),
+        );
+        let fl = r.pick(&flagsets);
+        let flb = types::jsonb::jsonb_in(fl, 2048).unwrap();
+        let ours = tc::jsonb_index_flags(&flb).and_then(|f| {
+            Ok((
+                v::tsvectorout(&jv(tc::jsonb_values(&jb, f))?),
+                v::tsvectorout(&jv(tc::json_values(j.as_bytes(), f))?),
+            ))
+        });
+        ck.check(
+            &mut c,
+            &format!("select jsonb_to_tsvector('{cname}', {0}::jsonb, {1}), json_to_tsvector('{cname}', {0}::json, {1})", quote(&j), quote(fl)),
+            ours.map_or_else(|e| err(&e), |(a, b)| format!("{a}|{b}")),
+        );
+        let ql = tsquery_lit(&mut r, 2);
+        if let Ok(qb) = q::tsqueryin(&ql) {
+            let o = r.pick(&[
+                "",
+                "MaxWords=4, MinWords=2",
+                "HighlightAll=1",
+                "MaxFragments=1",
+            ]);
+            let ob = (!o.is_empty()).then_some(o.as_bytes());
+            let hj = tc::jsonb_headline(&cfg, &jb, &qb, ob).map(|b| types::jsonb::jsonb_out(&b));
+            let hjt = tc::json_headline(&cfg, j.as_bytes(), &qb, ob).map(|b| txt(&b));
+            let tail = if o.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", quote(o))
+            };
+            ck.check(
+                &mut c,
+                &format!("select ts_headline('{cname}', {0}::jsonb, {1}::tsquery{tail}), ts_headline('{cname}', {0}::json, {1}::tsquery{tail})", quote(&j), quote(&ql)),
+                match (hj, hjt) {
+                    (Ok(a), Ok(b)) => format!("{a}|{b}"),
+                    (Err(e), _) | (_, Err(e)) => err(&e),
+                },
+            );
+        }
+    }
+    ck.finish("json");
 }

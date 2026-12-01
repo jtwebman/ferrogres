@@ -171,9 +171,12 @@ fn internal(msg: &'static str) -> PgError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PState {
-    WaitOperand,
-    WaitOperator,
-    WaitFirstOperand,
+    /// `WAITOPERAND`
+    Operand,
+    /// `WAITOPERATOR`
+    Operator,
+    /// `WAITFIRSTOPERAND`
+    FirstOperand,
 }
 
 enum Tok {
@@ -421,15 +424,15 @@ impl<'a> QueryParser<'a> {
     fn gettoken_standard(&mut self) -> Result<Tok> {
         loop {
             match self.state {
-                PState::WaitFirstOperand | PState::WaitOperand => {
+                PState::FirstOperand | PState::Operand => {
                     let c = self.cur();
                     if c == b'!' {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_NOT, 0));
                     } else if c == b'(' {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         self.count += 1;
                         return Ok(Tok::Open);
                     } else if c == b':' {
@@ -438,10 +441,10 @@ impl<'a> QueryParser<'a> {
                         match self.value_token()? {
                             Some(w) => {
                                 let (weight, prefix) = self.get_modifiers();
-                                self.state = PState::WaitOperator;
+                                self.state = PState::Operator;
                                 return Ok(Tok::Val(w, weight, prefix));
                             }
-                            None if self.state == PState::WaitFirstOperand => {
+                            None if self.state == PState::FirstOperand => {
                                 return Ok(Tok::End);
                             }
                             None => {
@@ -454,18 +457,18 @@ impl<'a> QueryParser<'a> {
                         }
                     }
                 }
-                PState::WaitOperator => {
+                PState::Operator => {
                     let c = self.cur();
                     if c == b'&' {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_AND, 0));
                     } else if c == b'|' {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_OR, 0));
                     } else if let Some(d) = self.parse_phrase_operator()? {
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_PHRASE, d));
                     } else if c == b')' {
                         self.buf += 1;
@@ -485,11 +488,11 @@ impl<'a> QueryParser<'a> {
     fn gettoken_websearch(&mut self) -> Result<Tok> {
         loop {
             match self.state {
-                PState::WaitFirstOperand | PState::WaitOperand => {
+                PState::FirstOperand | PState::Operand => {
                     let c = self.cur();
                     if c == b'-' {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_NOT, 0));
                     } else if c == b'"' {
                         self.buf += 1;
@@ -501,20 +504,20 @@ impl<'a> QueryParser<'a> {
                         if self.cur() != 0 {
                             self.buf += 1;
                         }
-                        self.state = PState::WaitOperator;
+                        self.state = PState::Operator;
                         self.count += 1;
                         return Ok(Tok::Val(w, 0, false));
                     } else if is_operator(c) {
                         self.buf += 1;
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         continue;
                     } else if !crate::is_space(c) {
                         match self.value_token()? {
                             Some(w) => {
-                                self.state = PState::WaitOperator;
+                                self.state = PState::Operator;
                                 return Ok(Tok::Val(w, 0, false));
                             }
-                            None if self.state == PState::WaitFirstOperand => {
+                            None if self.state == PState::FirstOperand => {
                                 return Ok(Tok::End);
                             }
                             None => {
@@ -524,18 +527,18 @@ impl<'a> QueryParser<'a> {
                         }
                     }
                 }
-                PState::WaitOperator => {
+                PState::Operator => {
                     let c = self.cur();
                     if c == 0 {
                         return Ok(Tok::End);
                     } else if self.parse_or_operator() {
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_OR, 0));
                     } else if is_operator(c) {
                         self.buf += 1;
                         continue;
                     } else if !crate::is_space(c) {
-                        self.state = PState::WaitOperand;
+                        self.state = PState::Operand;
                         return Ok(Tok::Opr(OP_AND, 0));
                     }
                 }
@@ -678,7 +681,7 @@ pub fn parse_tsquery(
         buffer: buf,
         buf: 0,
         count: 0,
-        state: PState::WaitFirstOperand,
+        state: PState::FirstOperand,
         polstr: Vec::new(),
         op: Vec::new(),
         mode,
@@ -945,6 +948,7 @@ struct Node {
 }
 
 /// `maketree`.
+#[allow(clippy::unnecessary_box_returns, clippy::boxed_local)]
 fn maketree(items: &[Item], i: usize) -> Box<Node> {
     let item = items[i];
     let mut n = Box::new(Node {
@@ -962,6 +966,7 @@ fn maketree(items: &[Item], i: usize) -> Box<Node> {
 }
 
 /// `plaintree`.
+#[allow(clippy::boxed_local)]
 fn plaintree(root: Option<Box<Node>>) -> Vec<Item> {
     fn plainnode(out: &mut Vec<Item>, n: Box<Node>) {
         let cur = out.len();

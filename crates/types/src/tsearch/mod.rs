@@ -63,13 +63,7 @@ pub fn limitpos(x: i32) -> i32 {
 /// `a` is a prefix of `b`. Matches tsvector_op.c.
 pub fn ts_compare_string(a: &[u8], b: &[u8], prefix: bool) -> i32 {
     if a.is_empty() {
-        if prefix {
-            0
-        } else if b.is_empty() {
-            0
-        } else {
-            -1
-        }
+        if prefix || b.is_empty() { 0 } else { -1 }
     } else if b.is_empty() {
         1
     } else {

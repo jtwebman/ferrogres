@@ -131,8 +131,8 @@ fn calc_rank_and(w: &[f32; 4], t: &TsVectorRef, q: &TsQuery) -> f32 {
                 PosRef::Null
             };
             pos[i] = Some(cur);
-            for k in 0..i {
-                let Some(ct) = pos[k] else { continue };
+            for ct in pos[..i].iter().flatten() {
+                let ct = *ct;
                 for l in 0..cur.len() {
                     for p in 0..ct.len() {
                         let mut dist =

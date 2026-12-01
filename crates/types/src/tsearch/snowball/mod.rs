@@ -128,7 +128,7 @@ pub fn skip_utf8(p: &[u8], mut c: i32, limit: i32, mut n: i32) -> i32 {
         if b >= 0xC0 {
             while c < limit {
                 let b = p[c as usize];
-                if b >= 0xC0 || b < 0x80 {
+                if !(0x80..0xC0).contains(&b) {
                     break;
                 }
                 c += 1;
@@ -496,7 +496,7 @@ pub fn slice_to<L>(z: &mut Env<L>, p: &mut Vec<u8>) -> i32 {
 }
 
 pub fn len_utf8(p: &[u8]) -> i32 {
-    p.iter().filter(|&&b| b >= 0xC0 || b < 0x80).count() as i32
+    p.iter().filter(|&&b| !(0x80..0xC0).contains(&b)).count() as i32
 }
 
 #[cfg(test)]

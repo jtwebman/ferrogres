@@ -28,9 +28,8 @@ impl<'a> Positions<'a> {
         u16::from_le_bytes([self.0[2 * j], self.0[2 * j + 1]])
     }
     pub fn iter(&self) -> impl Iterator<Item = u16> + 'a {
-        self.0
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        let b = self.0;
+        (0..b.len() / 2).map(move |j| u16::from_le_bytes([b[2 * j], b[2 * j + 1]]))
     }
     pub fn to_vec(&self) -> Vec<u16> {
         self.iter().collect()
@@ -683,7 +682,7 @@ pub fn tsvector_cmp(a: &[u8], b: &[u8]) -> i32 {
     for i in 0..a.size() {
         let (ea, eb) = (a.entry(i), b.entry(i));
         if ea.haspos != eb.haspos {
-            return if ea.haspos > eb.haspos { -1 } else { 1 };
+            return if ea.haspos { -1 } else { 1 };
         }
         let r = ts_compare_string(a.lexeme(i), b.lexeme(i), false);
         if r != 0 {

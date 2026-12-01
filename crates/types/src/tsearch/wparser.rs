@@ -438,23 +438,10 @@ fn p_isspecial(p: &mut TParser) -> bool {
 fn SpecialTags(p: &mut TParser) {
     let tok = &p.s[p.token..];
     match p.top().lenchartoken {
-        8 => {
-            if starts_with_ci(tok, "</script") {
-                p.ignore = false;
-            }
-        }
-        7 => {
-            if starts_with_ci(tok, "</style") {
-                p.ignore = false;
-            } else if starts_with_ci(tok, "<script") {
-                p.ignore = true;
-            }
-        }
-        6 => {
-            if starts_with_ci(tok, "<style") {
-                p.ignore = true;
-            }
-        }
+        8 if starts_with_ci(tok, "</script") => p.ignore = false,
+        7 if starts_with_ci(tok, "</style") => p.ignore = false,
+        7 if starts_with_ci(tok, "<script") => p.ignore = true,
+        6 if starts_with_ci(tok, "<style") => p.ignore = true,
         _ => {}
     }
 }
@@ -590,8 +577,7 @@ fn hl_cover(
         let mut pose = -1;
         for pd in locs {
             let first = pd.pos.iter().map(|&p| p as i32).find(|&e| e >= pos);
-            let Some(first) = first else { return None };
-            pose = pose.max(first);
+            pose = pose.max(first?);
         }
         if pose < 0 {
             return None;
@@ -682,7 +668,6 @@ fn get_next_fragment(h: &Hl, startpos: &mut i64, endpos: &mut i64, max_words: i3
     }
     if *endpos > i {
         *endpos = i;
-        i = *endpos;
         while i >= *startpos {
             *endpos = i;
             if h.interesting(i as usize) {
@@ -707,6 +692,7 @@ struct CoverPos {
 }
 
 /// `mark_hl_fragments`.
+#[allow(clippy::too_many_arguments)]
 fn mark_hl_fragments(
     prs: &mut HeadlineParsedText,
     q: &TsQuery,
@@ -1113,16 +1099,6 @@ pub fn generate_headline(prs: &HeadlineParsedText) -> Vec<u8> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn tokens() {
-        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow");
-        let ty: Vec<i32> = t.iter().map(|x| x.0).collect();
-        assert_eq!(ty, vec![22, 12, 1, 12, 19, 12, 14, 6, 12, 1]);
-    }
 }
 
 // ---------- tables ----------
@@ -4952,3 +4928,13 @@ static NONSPACING: &[(u32, u32)] = &[
     (0x1E944, 0x1E94A),
     (0xE0001, 0xE01EF),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tokens() {
+        let t = super::parse(b"345 qwe@efd.r ' http://www.com/ wow");
+        let ty: Vec<i32> = t.iter().map(|x| x.0).collect();
+        assert_eq!(ty, vec![22, 12, 1, 12, 19, 12, 14, 6, 12, 1]);
+    }
+}

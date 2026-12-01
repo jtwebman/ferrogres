@@ -817,11 +817,7 @@ pub struct Thesaurus {
 }
 
 fn thesaurus_init(opts: &[DefElem], env: &DictEnv) -> Result<Dictionary> {
-    let mut file: Option<(
-        Vec<(Vec<u8>, u32, u16)>,
-        Vec<TheSubstitute>,
-        Vec<Vec<(Vec<u8>, bool)>>,
-    )> = None;
+    let mut file: Option<ThesaurusFile> = None;
     let mut subdictname = None;
     for d in opts {
         match d.name.as_str() {
@@ -864,17 +860,18 @@ fn thesaurus_init(opts: &[DefElem], env: &DictEnv) -> Result<Dictionary> {
     Ok(Dictionary::Thesaurus(Box::new(t)))
 }
 
-/// `thesaurusRead`: (sample words (lexeme, idsubst, posinsubst),
-/// substitutes, substitute words (word, useasis) per rule).
-#[allow(clippy::type_complexity)]
-fn thesaurus_read(
-    filename: &str,
-    env: &DictEnv,
-) -> Result<(
+/// A thesaurus file: sample words (lexeme, idsubst, posinsubst),
+/// substitutes, substitute words (word, useasis) per rule.
+type ThesaurusFile = (
     Vec<(Vec<u8>, u32, u16)>,
     Vec<TheSubstitute>,
     Vec<Vec<(Vec<u8>, bool)>>,
-)> {
+);
+
+/// `thesaurusRead`: (sample words (lexeme, idsubst, posinsubst),
+/// substitutes, substitute words (word, useasis) per rule).
+#[allow(clippy::type_complexity)]
+fn thesaurus_read(filename: &str, env: &DictEnv) -> Result<ThesaurusFile> {
     const WAITLEX: u8 = 1;
     const INLEX: u8 = 2;
     const WAITSUBS: u8 = 3;

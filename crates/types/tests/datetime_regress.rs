@@ -1213,7 +1213,10 @@ impl Db {
             // jsonb || unknown is jsonb_concat
             let jsonb = lv.typ == 3802 || r.typ == 3802;
             // tsvector || unknown, tsquery || unknown
-            let jsonb = jsonb || [TSVECTOR, TSQUERY].iter().any(|t| *t == lv.typ || *t == r.typ);
+            let jsonb = jsonb
+                || [TSVECTOR, TSQUERY]
+                    .iter()
+                    .any(|t| *t == lv.typ || *t == r.typ);
             if texty(lv.typ) != texty(r.typ) && !jsonb {
                 // textanycat / anytextcat (polymorphic): `$1 || $2::text`
                 let (Some(_), Some(_)) = (&lv.d, &r.d) else {
@@ -2699,7 +2702,6 @@ fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
             sql.push_str(l);
             sql.push('\n');
             i += 1;
-            let start_q = q;
             let mut code_end = l.len();
             for (k, ch) in l.char_indices() {
                 if ch == '\'' {
@@ -2710,7 +2712,6 @@ fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
                 }
             }
             let code = &l[..code_end];
-            let _ = start_q;
             if (!q && code.trim_end().ends_with(';')) || l.starts_with('\\') || i >= lines.len() {
                 break;
             }
@@ -2725,19 +2726,6 @@ fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
         out.push((sql, output));
     }
     out
-}
-
-fn strip_comment(l: &str) -> &str {
-    let mut q = false;
-    let b = l.as_bytes();
-    for i in 0..b.len() {
-        match b[i] {
-            b'\'' => q = !q,
-            b'-' if !q && b.get(i + 1) == Some(&b'-') => return &l[..i],
-            _ => {}
-        }
-    }
-    l
 }
 
 fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
@@ -2784,7 +2772,11 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
             // before a column's end marks a value continued on the next line
             if output[d].contains('+') && l.is_ascii() {
                 let h = &output[d];
-                let bounds: Vec<usize> = h.char_indices().filter(|c| c.1 == '+').map(|c| c.0).collect();
+                let bounds: Vec<usize> = h
+                    .char_indices()
+                    .filter(|c| c.1 == '+')
+                    .map(|c| c.0)
+                    .collect();
                 let mut cells = vec![];
                 let mut marks = vec![];
                 let mut st = 0;
@@ -2797,7 +2789,13 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
                     marks.push(mark);
                     st = end + 1;
                 }
-                let norm = |c: &str| c.trim().split('\n').map(str::trim).collect::<Vec<_>>().join("\n");
+                let norm = |c: &str| {
+                    c.trim()
+                        .split('\n')
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
                 let (row, pending) = match mcont.take() {
                     Some((mut prev, pm)) => {
                         for j in 0..prev.len().min(cells.len()) {
@@ -3429,9 +3427,19 @@ impl Db {
 
     fn ts_name(&self, typ: u32, oid: u32) -> String {
         let n = if typ == REGCONFIG {
-            self.ts.data.configs.iter().find(|c| c.oid == oid).map(|c| c.name.clone())
+            self.ts
+                .data
+                .configs
+                .iter()
+                .find(|c| c.oid == oid)
+                .map(|c| c.name.clone())
         } else {
-            self.ts.data.dicts.iter().find(|c| c.oid == oid).map(|c| c.name.clone())
+            self.ts
+                .data
+                .dicts
+                .iter()
+                .find(|c| c.oid == oid)
+                .map(|c| c.name.clone())
         };
         n.map_or_else(
             || oid.to_string(),
@@ -3472,7 +3480,10 @@ impl Db {
             d: Some(
                 types::array::Array::from_items(
                     TEXT,
-                    items.into_iter().map(|w| Some(Datum::from_bytes(w))).collect(),
+                    items
+                        .into_iter()
+                        .map(|w| Some(Datum::from_bytes(w)))
+                        .collect(),
                 )
                 .encode(&types::json::builtin_elem(TEXT).unwrap()),
             ),
@@ -3516,7 +3527,8 @@ impl Db {
                     return null(ret);
                 }
                 let dict = self.ts.dictionary(args[0].d.as_ref().unwrap().as_oid())?;
-                let r = types::tsearch::dict::ts_lexize(&dict, args[1].d.as_ref().unwrap().as_bytes())?;
+                let r =
+                    types::tsearch::dict::ts_lexize(&dict, args[1].d.as_ref().unwrap().as_bytes())?;
                 Ok(Some(match r {
                     None => V::null(ret),
                     Some(l) => Self::text_array(l),
@@ -3536,7 +3548,10 @@ impl Db {
                     return Ok(Some(args[0].clone()));
                 }
                 let rows = self.ts_subquery(args[1].d.as_ref().unwrap().as_bytes())?;
-                if rows.first().is_some_and(|r| r.len() != 2 || r.iter().any(|v| v.typ != TSQUERY)) {
+                if rows
+                    .first()
+                    .is_some_and(|r| r.len() != 2 || r.iter().any(|v| v.typ != TSQUERY))
+                {
                     return Err(errors::error!(
                         errors::sqlstate::INVALID_PARAMETER_VALUE,
                         "ts_rewrite query must return two tsquery columns"
@@ -3562,7 +3577,12 @@ impl Db {
 
     /// Text search set-returning functions.
     #[allow(clippy::type_complexity)]
-    fn ts_srf(&self, f: &FuncCall, row: &Row, params: &[V]) -> R<Option<(Vec<String>, Vec<u32>, Vec<Vec<V>>)>> {
+    fn ts_srf(
+        &self,
+        f: &FuncCall,
+        row: &Row,
+        params: &[V],
+    ) -> R<Option<(Vec<String>, Vec<u32>, Vec<Vec<V>>)>> {
         let name = f.funcname.last().unwrap().as_str();
         if !["unnest", "ts_parse", "ts_token_type", "ts_debug", "ts_stat"].contains(&name) {
             return Ok(None);
@@ -3622,7 +3642,11 @@ impl Db {
                         vec![t(&w), p, q]
                     })
                     .collect();
-                (cols(&["lexeme", "positions", "weights"]), vec![TEXT, 1005, 1009], rows)
+                (
+                    cols(&["lexeme", "positions", "weights"]),
+                    vec![TEXT, 1005, 1009],
+                    rows,
+                )
             }
             "ts_parse_byname" | "ts_parse_byid" => {
                 check_parser(0)?;
@@ -3637,12 +3661,19 @@ impl Db {
                 let rows = types::tsearch::wparser::token_types()
                     .map(|(i, a, ds)| vec![int4(i), t(a.as_bytes()), t(ds.as_bytes())])
                     .collect();
-                (cols(&["tokid", "alias", "description"]), vec![23, TEXT, TEXT], rows)
+                (
+                    cols(&["tokid", "alias", "description"]),
+                    vec![23, TEXT, TEXT],
+                    rows,
+                )
             }
             "ts_stat1" | "ts_stat2" => {
                 let rows = self.ts_subquery(d(0).as_bytes())?;
                 let mut st = types::tsearch::tsvector::TsStat::new(
-                    (args.len() > 1).then(|| d(1)).as_ref().map(|x| x.as_bytes()),
+                    (args.len() > 1)
+                        .then(|| d(1))
+                        .as_ref()
+                        .map(|x| x.as_bytes()),
                 );
                 for r in rows {
                     if let Some(x) = &r[0].d {
@@ -3692,7 +3723,9 @@ impl Db {
                                 Some(n) => V {
                                     typ: REGDICTIONARY,
                                     typmod: -1,
-                                    d: Some(Datum::from_oid(self.ts.data.dict_oid(&n).unwrap_or(0))),
+                                    d: Some(Datum::from_oid(
+                                        self.ts.data.dict_oid(&n).unwrap_or(0),
+                                    )),
                                 },
                                 None => V::null(REGDICTIONARY),
                             },
@@ -3704,7 +3737,14 @@ impl Db {
                     })
                     .collect();
                 (
-                    cols(&["alias", "description", "token", "dictionaries", "dictionary", "lexemes"]),
+                    cols(&[
+                        "alias",
+                        "description",
+                        "token",
+                        "dictionaries",
+                        "dictionary",
+                        "lexemes",
+                    ]),
                     vec![TEXT, TEXT, TEXT, 3770, REGDICTIONARY, 1009],
                     rows,
                 )
@@ -3753,7 +3793,13 @@ impl Db {
                     let e = ts_defelem(e)?;
                     if e.name == "template" {
                         let n = qualified_name(&e.get_string()?);
-                        let t = self.ts.data.templates.iter().find(|t| t.name == n).map(|t| t.oid);
+                        let t = self
+                            .ts
+                            .data
+                            .templates
+                            .iter()
+                            .find(|t| t.name == n)
+                            .map(|t| t.oid);
                         tmpl = Some(t.map_or_else(
                             || {
                                 Err(errors::error!(
@@ -3825,7 +3871,14 @@ impl Db {
             }
             Stmt::AlterTSDictionary(a) => {
                 let oid = self.ts_dict_oid(&names_str(&a.dictname))?;
-                let row = self.ts.data.dicts.iter().find(|d| d.oid == oid).unwrap().clone();
+                let row = self
+                    .ts
+                    .data
+                    .dicts
+                    .iter()
+                    .find(|d| d.oid == oid)
+                    .unwrap()
+                    .clone();
                 let mut opts = match &row.options {
                     Some(o) => types::tsearch::dict::deserialize_deflist(o.as_bytes())?,
                     None => vec![],
@@ -3843,7 +3896,13 @@ impl Db {
                 } else {
                     Some(types::tsearch::dict::serialize_deflist(&opts)?)
                 };
-                self.ts.data.dicts.iter_mut().find(|d| d.oid == oid).unwrap().options = options;
+                self.ts
+                    .data
+                    .dicts
+                    .iter_mut()
+                    .find(|d| d.oid == oid)
+                    .unwrap()
+                    .options = options;
                 self.ts.invalidate();
                 Ok(Some(Res::Nothing))
             }
@@ -3856,7 +3915,10 @@ impl Db {
                     if tokens.iter().any(|x| &x.1 == t) {
                         continue;
                     }
-                    let Some(i) = types::tsearch::wparser::TOK_ALIAS.iter().position(|x| x == t).filter(|&i| i > 0)
+                    let Some(i) = types::tsearch::wparser::TOK_ALIAS
+                        .iter()
+                        .position(|x| x == t)
+                        .filter(|&i| i > 0)
                     else {
                         return Err(errors::error!(
                             errors::sqlstate::INVALID_PARAMETER_VALUE,
@@ -3870,7 +3932,10 @@ impl Db {
                 if a.kind == DropMapping {
                     for (num, tname) in &tokens {
                         let before = self.ts.data.maps.len();
-                        self.ts.data.maps.retain(|m| !(m.cfg == cfg && m.tokentype == *num));
+                        self.ts
+                            .data
+                            .maps
+                            .retain(|m| !(m.cfg == cfg && m.tokentype == *num));
                         if before == self.ts.data.maps.len() && !a.missing_ok {
                             return Err(errors::error!(
                                 errors::sqlstate::UNDEFINED_OBJECT,
@@ -3884,7 +3949,10 @@ impl Db {
                 }
                 if a.override_ {
                     for (num, _) in &tokens {
-                        self.ts.data.maps.retain(|m| !(m.cfg == cfg && m.tokentype == *num));
+                        self.ts
+                            .data
+                            .maps
+                            .retain(|m| !(m.cfg == cfg && m.tokentype == *num));
                     }
                 }
                 let dicts = a
@@ -3917,7 +3985,10 @@ impl Db {
                 Ok(Some(Res::Nothing))
             }
             Stmt::Drop(d)
-                if matches!(d.remove_type, ObjectType::TsConfiguration | ObjectType::TsDictionary) =>
+                if matches!(
+                    d.remove_type,
+                    ObjectType::TsConfiguration | ObjectType::TsDictionary
+                ) =>
             {
                 Ok(Some(Res::Nothing))
             }

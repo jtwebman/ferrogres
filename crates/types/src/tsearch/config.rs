@@ -965,7 +965,11 @@ pub fn jsonb_index_flags(jb: &[u8]) -> Result<u32> {
     let mut flags = 0;
     for e in elems {
         let Jv::String(s) = e else {
-            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "flag array element is not a string").hint(hint, vec![]));
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "flag array element is not a string"
+            )
+            .hint(hint, vec![]));
         };
         flags |= match s.to_ascii_lowercase().as_str() {
             "all" => JTI_ALL,
@@ -992,10 +996,14 @@ pub fn jsonb_values(jb: &[u8], flags: u32) -> Result<Vec<Vec<u8>>> {
     fn walk(v: &Jv, flags: u32, out: &mut Vec<Vec<u8>>) {
         match v {
             Jv::String(s) if flags & JTI_STRING != 0 => out.push(s.as_bytes().to_vec()),
-            Jv::Numeric(n) if flags & JTI_NUMERIC != 0 => out.push(crate::numeric_out(n).into_bytes()),
-            Jv::Bool(b) if flags & JTI_BOOL != 0 => {
-                out.push(if *b { b"true".to_vec() } else { b"false".to_vec() })
+            Jv::Numeric(n) if flags & JTI_NUMERIC != 0 => {
+                out.push(crate::numeric_out(n).into_bytes())
             }
+            Jv::Bool(b) if flags & JTI_BOOL != 0 => out.push(if *b {
+                b"true".to_vec()
+            } else {
+                b"false".to_vec()
+            }),
             Jv::Array(a) => a.iter().for_each(|x| walk(x, flags, out)),
             Jv::Object(p) => {
                 for (k, x) in p {
@@ -1050,7 +1058,11 @@ pub fn json_values(json: &[u8], flags: u32) -> Result<Vec<Vec<u8>>> {
 }
 
 /// `json[b]_to_tsvector`: the indexed values through the configuration.
-pub fn values_to_tsvector(cfg: &TsConfig, values: &[Vec<u8>], notices: &mut Vec<PgError>) -> Result<Vec<u8>> {
+pub fn values_to_tsvector(
+    cfg: &TsConfig,
+    values: &[Vec<u8>],
+    notices: &mut Vec<PgError>,
+) -> Result<Vec<u8>> {
     to_tsvector_values(cfg, values.iter().map(|v| v.as_slice()), notices)
 }
 
@@ -1087,7 +1099,12 @@ impl<'a> HeadlineState<'a> {
 }
 
 /// `ts_headline(jsonb)`: string values replaced by their headlines.
-pub fn jsonb_headline(cfg: &TsConfig, jb: &[u8], query: &[u8], opts: Option<&[u8]>) -> Result<Vec<u8>> {
+pub fn jsonb_headline(
+    cfg: &TsConfig,
+    jb: &[u8],
+    query: &[u8],
+    opts: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use crate::jsonb::Jv;
     fn walk(v: &mut Jv, st: &mut HeadlineState) -> Result<()> {
         match v {
@@ -1116,7 +1133,12 @@ pub fn jsonb_headline(cfg: &TsConfig, jb: &[u8], query: &[u8], opts: Option<&[u8
 }
 
 /// `ts_headline(json)`: the text rebuilt (`transform_json_string_values`).
-pub fn json_headline(cfg: &TsConfig, json: &[u8], query: &[u8], opts: Option<&[u8]>) -> Result<Vec<u8>> {
+pub fn json_headline(
+    cfg: &TsConfig,
+    json: &[u8],
+    query: &[u8],
+    opts: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use crate::json::lex::{Lexer, Sem, Tok, escape_json, parse_or_error};
     struct Tr<'a> {
         st: HeadlineState<'a>,

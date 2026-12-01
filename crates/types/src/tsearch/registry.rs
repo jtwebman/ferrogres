@@ -142,9 +142,23 @@ pub fn builtin_ts(prosrc: &str) -> Option<(BuiltinTs, bool)> {
         out(config::values_to_tsvector(c, &v, n)?)
     };
     let hl_jb: BuiltinTs = |c, a, _| out(config::jsonb_headline(c, b(&a[0]), b(&a[1]), None)?);
-    let hl_jb_opt: BuiltinTs = |c, a, _| out(config::jsonb_headline(c, b(&a[0]), b(&a[1]), Some(b(&a[2])))?);
+    let hl_jb_opt: BuiltinTs = |c, a, _| {
+        out(config::jsonb_headline(
+            c,
+            b(&a[0]),
+            b(&a[1]),
+            Some(b(&a[2])),
+        )?)
+    };
     let hl_j: BuiltinTs = |c, a, _| out(config::json_headline(c, b(&a[0]), b(&a[1]), None)?);
-    let hl_j_opt: BuiltinTs = |c, a, _| out(config::json_headline(c, b(&a[0]), b(&a[1]), Some(b(&a[2])))?);
+    let hl_j_opt: BuiltinTs = |c, a, _| {
+        out(config::json_headline(
+            c,
+            b(&a[0]),
+            b(&a[1]),
+            Some(b(&a[2])),
+        )?)
+    };
     Some(match prosrc {
         "to_tsvector_byid" => (t!(config::to_tsvector), true),
         "to_tsvector" => (t!(config::to_tsvector), false),

@@ -385,8 +385,11 @@ fn parse_ooaffentry(s: &[u8]) -> (usize, [Vec<u8>; 5]) {
     (n, f)
 }
 
+/// An ispell affix entry: (mask, find, repl).
+type AffEntry = (Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// `parse_affentry` (ispell format): (mask, find, repl) if valid.
-fn parse_affentry(s: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
+fn parse_affentry(s: &[u8]) -> Result<Option<AffEntry>> {
     const WAIT_MASK: u8 = 0;
     const INMASK: u8 = 1;
     const WAIT_FIND: u8 = 2;
@@ -1629,7 +1632,7 @@ impl IspellDict {
         let mut chain: Vec<Vec<Vec<u8>>> = Vec::new();
         while level < wordlen {
             let mut caff = 0usize;
-            while level > startpos {
+            while level > startpos && caff <= self.compound_affix.as_ref().map_or(0, Vec::len) {
                 let la = self.check_compound_affixes(&mut caff, &word[level..], node.is_some());
                 if la < 0 {
                     break;
