@@ -2,13 +2,15 @@
 //! src/backend/parser/analyze.c (statements) and the parse_*.c files, one
 //! module each: `clause` (parse_clause.c), `coerce` (parse_coerce.c),
 //! `expr` (parse_expr.c), `func` (parse_func.c, parse_oper.c), `relation`
-//! (parse_relation.c), `target` (parse_target.c).
+//! (parse_relation.c), `target` (parse_target.c), `collate`
+//! (parse_collate.c). Column defaults are filled in here (the rewriter's
+//! job upstream, rewriteHandler.c).
 //!
 //! Not here yet (each is a FEATURE_NOT_SUPPORTED error): aggregates, GROUP
 //! BY/HAVING, DISTINCT, set operations, sublinks, window functions, CTEs,
 //! parameters, named arguments, set-returning functions, whole-row
-//! references, LATERAL, functions in FROM, collations (C order for all),
-//! domains, DEFAULT in INSERT VALUES, UPDATE/DELETE.
+//! references, LATERAL, functions in FROM, COLLATE (collations are derived,
+//! but execution compares in C order), domains.
 
 mod clause;
 mod coerce;
@@ -514,7 +516,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     // rewriteTargetListIU: defaults for the columns not given, and the
     // target list in attribute order.
     for a in attrs.iter().filter(|a| !a.attisdropped) {
-        if !icolumns.iter().any(|c| c.1 == a.attnum)
+        if !q.target_list.iter().any(|t| t.resno == a.attnum)
             && let Some(e) = cx.column_default(a)?
         {
             q.target_list.push(TargetEntry {

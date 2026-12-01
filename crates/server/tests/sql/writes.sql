@@ -1,8 +1,8 @@
 -- Writes (P1-24): CREATE/DROP TABLE, INSERT/UPDATE/DELETE with RETURNING,
--- assignment coercion, NOT NULL, transactions. Must match stock in simple
--- and extended protocol. Left out (not supported yet, errors instead):
--- defaults other than NULL, aggregates, indexes/constraints, rolling back
--- to a savepoint after writing in it.
+-- assignment coercion, NOT NULL, transactions, defaults (P1-15). Must match
+-- stock in simple and extended protocol. Left out (not supported yet,
+-- errors instead): aggregates, indexes/constraints, rolling back to a
+-- savepoint after writing in it, defaults we can't evaluate (now()).
 create table w (a int4 not null, b text, c float8, d int2, e varchar(5));
 create table w (x int);
 create table if not exists w (x int);
@@ -137,3 +137,21 @@ drop table pg_class;
 drop table pg_class_oid_index;
 drop table w;
 select * from w;
+-- defaults
+create table wd (a int default 1+2, b text default 'x', c int8 default 7,
+  d varchar(5) default 'ab', e int2 default -3, f bool default true, h int);
+insert into wd default values;
+insert into wd (h) values (1) returning *;
+insert into wd values (default, default, 1, default, 2, false, 3) returning *;
+insert into wd (a, h) values (10, 4), (default, 5) returning *;
+insert into wd (h) select 6 returning a, b, h;
+update wd set a = default, b = 'changed' where h = 4 returning *;
+update wd set h = default where h = 6 returning *;
+select * from wd order by h;
+create table wd2 (a int default x);
+create table wd2 (a int default 'abc'::text);
+create table wd2 (a int default nosuchfunc());
+create table wd2 (a int default 1, a2 int default 2 default 3);
+create table wd2 (c timestamptz default now(), d text default current_user, e date default current_date);
+drop table wd2;
+drop table wd;

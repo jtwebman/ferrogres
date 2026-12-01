@@ -219,7 +219,6 @@ fn cook_default(
     ps.default_expr = false;
     let e = e?;
     let t = e.typ();
-    let loc = e.location();
     let cooked = ps.cx.coerce_to_target_type(
         e,
         t,
@@ -230,17 +229,15 @@ fn cook_default(
         -1,
     )?;
     match cooked {
-        None => Err(ps.pos(
-            error!(
-                sqlstate::DATATYPE_MISMATCH,
-                "column \"%s\" is of type %s but default expression is of type %s",
-                col,
-                ps.cx.format_type(typid),
-                ps.cx.format_type(if t == 0 { UNKNOWN } else { t })
-            )
-            .hint("You will need to rewrite or cast the expression.", vec![]),
-            loc,
-        )),
+        // No position: cookDefault reports it without one.
+        None => Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "column \"%s\" is of type %s but default expression is of type %s",
+            col,
+            ps.cx.format_type(typid),
+            ps.cx.format_type(if t == 0 { UNKNOWN } else { t })
+        )
+        .hint("You will need to rewrite or cast the expression.", vec![])),
         Some(Expr::Const(c)) if c.value.is_none() => Ok(None),
         Some(mut e) => {
             assign_expr_collations(ps.cx.cat, &mut e);
