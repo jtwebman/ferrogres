@@ -174,6 +174,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// `uuidv7()`'s previous timestamp (uuid.c `previous_ns`).
+    pub(crate) uuid_clock: RefCell<types::uuid::UuidV7Clock>,
     /// Compiled regular expressions (`RE_compile_and_cache`).
     pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).

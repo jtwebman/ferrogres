@@ -1048,6 +1048,34 @@ fn domain() {
     assert!(sum.statements > 250, "{sum:?}");
 }
 
+/// `sql/uuid.sql` (P1-87: uuidv4/uuidv7 with the session's monotonic clock,
+/// `uuid_extract_*`; random values are only compared through counts,
+/// versions and ordering) through `difftest`, simple protocol (EXPLAIN's
+/// extended-protocol description differs): zero differences.
+#[test]
+fn uuid() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/uuid.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "uuid.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 50, "{sum:?}");
+}
+
 /// `sql/schemas.sql` (P1-78: CREATE/ALTER/DROP SCHEMA, COMMENT ON) through
 /// `difftest`, simple and extended protocol, each on fresh folders: zero
 /// differences.
