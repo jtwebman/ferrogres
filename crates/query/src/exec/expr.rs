@@ -135,6 +135,7 @@ pub struct NativeCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    pub rettype: Oid,
     pub variadic: bool,
 }
 
@@ -145,6 +146,7 @@ pub struct SetCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    pub rettype: Oid,
     pub variadic: bool,
 }
 
@@ -171,6 +173,7 @@ impl SetCall {
         let cx = FnCx {
             io,
             argtypes: &self.argtypes,
+            rettype: self.rettype,
             variadic: self.variadic,
         };
         f(&cx, &vals)
@@ -292,6 +295,17 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
 pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
     match implementation(cat, funcid)? {
         (Impl::Builtin(f), strict) => Ok((f, strict)),
+        // range and enum comparisons: the catalog-free versions
+        (_, strict)
+            if cat
+                .proc(funcid)
+                .is_some_and(|p| types::range::sort_builtin(&p.prosrc).is_some()) =>
+        {
+            Ok((
+                types::range::sort_builtin(&cat.proc(funcid).unwrap().prosrc).unwrap(),
+                strict,
+            ))
+        }
         _ => Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "function %s is not implemented yet",
@@ -336,6 +350,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 strict: false,
                 args: Vec::new(),
                 argtypes,
+                rettype: f.funcresulttype,
                 variadic: f.funcvariadic,
             });
         }
@@ -352,6 +367,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         strict,
         args,
         argtypes,
+        rettype: f.funcresulttype,
         variadic: f.funcvariadic,
     })
 }
@@ -475,6 +491,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args,
                     argtypes,
+                    rettype: f.funcresulttype,
                     variadic: f.funcvariadic,
                 })),
                 Impl::Native(Native::Set(_)) => {
@@ -508,6 +525,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     strict,
                     args: all(&o.args)?,
                     argtypes: o.args.iter().map(Expr::typ).collect(),
+                    rettype: o.opresulttype,
                     variadic: false,
                 })));
             }
@@ -634,6 +652,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 strict: false,
                 args: Vec::new(),
                 argtypes: Vec::new(),
+                rettype: 0,
                 variadic: false,
             })),
             None => return Err(crate::analyze::not_supported("this SQL function")),
@@ -747,6 +766,7 @@ impl ExprState {
                 let cx = FnCx {
                     io,
                     argtypes: &n.argtypes,
+                    rettype: n.rettype,
                     variadic: n.variadic,
                 };
                 (n.f)(&cx, &vals)?

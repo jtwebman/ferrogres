@@ -1698,6 +1698,7 @@ fn copy_from(
                     && !a.attbyval
                     && cat.type_io(a.atttypid).is_none()
                     && cat.element_type(a.atttypid) == 0
+                    && !modify::is_range_type(cat, a.atttypid)
                     && attnums.contains(&i)
                 {
                     return Err(error!(

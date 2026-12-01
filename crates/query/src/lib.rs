@@ -88,6 +88,7 @@ pub mod nodes;
 pub mod plan;
 pub mod spi;
 mod tablecmds;
+pub mod typecmds;
 pub mod utility;
 mod vacuum;
 

@@ -35,6 +35,7 @@ mod proc_ddl;
 mod rows;
 mod tablecmds;
 mod tablespace;
+mod typecmds;
 
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
@@ -42,6 +43,7 @@ pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use rows::*;
 pub use tablecmds::{ColumnType, NewStorage};
+pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
@@ -78,6 +80,8 @@ pub struct Rows {
     pub db_role_setting: Vec<PgDbRoleSetting>,
     pub language: Vec<PgLanguage>,
     pub inherits: Vec<PgInherits>,
+    pub range: Vec<PgRange>,
+    pub enums: Vec<PgEnum>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -118,6 +122,11 @@ pub struct CatalogSnapshot {
     con_rel: Multi<Oid>,
     inh_parent: Multi<Oid>,
     inh_rel: Multi<Oid>,
+    rng_type: Ix<Oid>,
+    rng_multi: Ix<Oid>,
+    enum_oid: Ix<Oid>,
+    /// `enumtypid` → pg_enum positions in `enumsortorder` order.
+    enum_type: Multi<Oid>,
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -259,6 +268,8 @@ impl CatalogSnapshot {
         rows.db_role_setting = get(c, &s)?;
         rows.language = get(c, &s)?;
         rows.inherits = get(c, &s)?;
+        rows.range = get(c, &s)?;
+        rows.enums = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
@@ -332,6 +343,20 @@ impl CatalogSnapshot {
             con_rel: multi(&r.constraint, |c| c.conrelid),
             inh_parent: multi(&r.inherits, |i| i.inhparent),
             inh_rel: multi(&r.inherits, |i| i.inhrelid),
+            rng_type: ix(&r.range, |g| g.rngtypid),
+            rng_multi: ix(&r.range, |g| g.rngmultitypid),
+            enum_oid: ix(&r.enums, |e| e.oid),
+            enum_type: {
+                let mut m = multi(&r.enums, |e| e.enumtypid);
+                for v in m.values_mut() {
+                    v.sort_by(|&a, &b| {
+                        r.enums[a]
+                            .enumsortorder
+                            .total_cmp(&r.enums[b].enumsortorder)
+                    });
+                }
+                m
+            },
             coll_oid: ix(&r.collation, |c| c.oid),
             coll_key: ix(&r.collation, |c| {
                 (c.collname.clone(), c.collencoding, c.collnamespace)
@@ -465,6 +490,34 @@ impl CatalogSnapshot {
     /// TYPENAMENSP
     pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
         get(&self.rows.typ, &self.type_name_nsp, &(name.to_owned(), nsp))
+    }
+    /// RANGETYPE
+    pub fn range(&self, rngtypid: Oid) -> Option<&PgRange> {
+        get(&self.rows.range, &self.rng_type, &rngtypid)
+    }
+    /// RANGEMULTIRANGE
+    pub fn range_by_multirange(&self, multitypid: Oid) -> Option<&PgRange> {
+        get(&self.rows.range, &self.rng_multi, &multitypid)
+    }
+    /// `get_range_subtype`: 0 if not a range type.
+    pub fn get_range_subtype(&self, rngtypid: Oid) -> Oid {
+        self.range(rngtypid).map_or(0, |r| r.rngsubtype)
+    }
+    /// `get_range_multirange`: 0 if none.
+    pub fn get_range_multirange(&self, rngtypid: Oid) -> Oid {
+        self.range(rngtypid).map_or(0, |r| r.rngmultitypid)
+    }
+    /// `get_multirange_range`: 0 if not a multirange type.
+    pub fn get_multirange_range(&self, multi: Oid) -> Oid {
+        self.range_by_multirange(multi).map_or(0, |r| r.rngtypid)
+    }
+    /// ENUMOID
+    pub fn enum_by_oid(&self, oid: Oid) -> Option<&PgEnum> {
+        get(&self.rows.enums, &self.enum_oid, &oid)
+    }
+    /// ENUMTYPOIDNAME list by type, in sort order.
+    pub fn enums_of(&self, typ: Oid) -> impl Iterator<Item = &PgEnum> {
+        list(&self.rows.enums, &self.enum_type, &typ)
     }
     /// PROCOID
     pub fn proc(&self, oid: Oid) -> Option<&PgProc> {

@@ -48,6 +48,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_))
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
+        || crate::typecmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -110,6 +111,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
+    }
+    if crate::typecmds::handles(stmt) {
+        return crate::typecmds::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {
@@ -509,6 +513,76 @@ fn create_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    create_relation(cx, stmt, ctx, notices, b'r')
+}
+
+/// `DefineCompositeType`.
+pub(crate) fn create_composite(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    c: &ast::CompositeTypeStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let mut made = None;
+    let (ns, _) = creation_namespace(cx, ctx, &c.typevar, &mut made)
+        .map_err(|e| cx.pos(e, c.typevar.location))?;
+    if let Some(t) = cx.cat.typ_by_name(&c.typevar.relname, ns) {
+        let _ = t;
+        // an automatic array type of that name is renamed instead
+        if let Some(moved) = crate::typecmds::make_room(cx.cat, ctx, &c.typevar.relname, ns)? {
+            let cx2 = Cx {
+                cat: &moved,
+                sp: cx.sp,
+                dt: cx.dt,
+                sql: cx.sql,
+                params: None,
+            };
+            let stmt = composite_stmt(c);
+            let r = create_relation(&cx2, &stmt, ctx, notices, b'c')?;
+            return Ok(r);
+        }
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "type \"%s\" already exists", &c.typevar.relname
+        ));
+    }
+    create_relation(cx, &composite_stmt(c), ctx, notices, b'c')
+}
+
+/// The CREATE TABLE `DefineCompositeType` makes of `c`.
+fn composite_stmt(c: &ast::CompositeTypeStmt) -> ast::CreateStmt {
+    ast::CreateStmt {
+        relation: c.typevar.clone(),
+        // stock reports errors in a composite type's columns without a position
+        table_elts: c
+            .coldeflist
+            .iter()
+            .cloned()
+            .map(|mut col| {
+                col.type_name.location = -1;
+                TableElt::ColumnDef(col)
+            })
+            .collect(),
+        inh_relations: Vec::new(),
+        if_not_exists: false,
+        partbound: None,
+        partspec: None,
+        of_typename: None,
+        options: Vec::new(),
+        oncommit: OnCommitAction::Noop,
+        tablespacename: None,
+        access_method: None,
+    }
+}
+
+/// `DefineRelation` for relkind `kind`: `r`, or `c` (a composite type).
+pub(crate) fn create_relation(
+    cx: &Cx,
+    stmt: &ast::CreateStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+    kind: u8,
+) -> Result<Option<CatalogSnapshot>> {
     let rv = &stmt.relation;
     // transformCreateStmt: the namespace (perhaps making the temp one),
     // then IF NOT EXISTS.
@@ -563,10 +637,13 @@ fn create_table(
         tablespace,
         parents: m.parents,
         inherited_not_nulls: m.not_nulls,
+        kind,
     };
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;
     register_on_commit(ctx, relid, stmt.oncommit)?;
-    tablecmds::note_created(ctx, relid)?;
+    if kind != b'c' {
+        tablecmds::note_created(ctx, relid)?;
+    }
     Ok(Some(snap))
 }
 

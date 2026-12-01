@@ -363,6 +363,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                     && !a.attbyval
                     && cat.type_io(a.atttypid).is_none()
                     && cat.element_type(a.atttypid) == 0
+                    && !is_range_type(cat, a.atttypid)
                 {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -431,4 +432,10 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         }
     }
     Ok((count, out))
+}
+
+/// Range and multirange values are plain varlenas we can store.
+pub(crate) fn is_range_type(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> bool {
+    cat.typ(typ)
+        .is_some_and(|t| matches!(t.typtype, b'r' | b'm'))
 }
