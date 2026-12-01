@@ -745,6 +745,12 @@ pub(crate) fn create_relation(
     // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
     let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
     let kind = if stmt.partspec.is_some() { b'p' } else { kind };
+    if kind == b'p' && !stmt.inh_relations.is_empty() && stmt.partbound.is_none() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot create partitioned table as inheritance child"
+        ));
+    }
     if kind == b'p' && rv.relpersistence == b'u' {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -784,6 +790,17 @@ pub(crate) fn create_relation(
     // DefineRelation
     check_on_commit(stmt.oncommit, persistence)?;
     let options = reloptions(&[], &stmt.options, false)?;
+    // partitioned_table_reloptions
+    if kind == b'p' && !options.is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot specify storage parameters for a partitioned table"
+        )
+        .hint(
+            "Specify storage parameters for its leaf partitions instead.",
+            vec![],
+        ));
+    }
     let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
     let mut m = crate::inherit::merge_attributes(
         cx,
@@ -794,6 +811,14 @@ pub(crate) fn create_relation(
         stmt.partbound.is_some(),
     )?;
     // MergeAttributes: a partition's column options.
+    for (i, o) in part_opts.iter().enumerate() {
+        if part_opts[i + 1..].iter().any(|r| r.colname == o.colname) {
+            return Err(error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column \"%s\" specified more than once", &o.colname
+            ));
+        }
+    }
     for o in part_opts {
         let Some(c) = m.columns.iter_mut().find(|c| c.name == o.colname) else {
             return Err(error!(

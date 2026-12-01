@@ -165,7 +165,13 @@ pub(crate) fn in_root(cx: &ExecCx, e: PgError, attrs: &[PgAttribute], row: &Row)
 /// parent's columns.
 pub(crate) fn to_root(map: &[i16], row: &Row) -> Row {
     map.iter()
-        .map(|&m| if m > 0 { row[m as usize - 1].clone() } else { None })
+        .map(|&m| {
+            if m > 0 {
+                row[m as usize - 1].clone()
+            } else {
+                None
+            }
+        })
         .collect()
 }
 

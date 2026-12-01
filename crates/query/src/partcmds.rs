@@ -117,8 +117,13 @@ fn compute_partition_attrs(
     for p in &spec.part_params {
         cooked.push(match &p.expr {
             Some(raw) => {
-                let mut e =
-                    ps.with_kind(ExprKind::PartitionExpression, |ps| ps.transform_expr(raw))?;
+                let mut e = ps
+                    .with_kind(ExprKind::PartitionExpression, |ps| ps.transform_expr(raw))
+                    .map_err(|mut e| {
+                        // transformPartitionSpec has no query text.
+                        e.position = None;
+                        e
+                    })?;
                 assign_expr_collations(cat, &mut e);
                 Some(e)
             }
@@ -199,7 +204,10 @@ fn compute_partition_attrs(
                     Expr::Var(v) if v.varattno > 0 => attnum = v.varattno,
                     _ => {
                         attnum = 0;
-                        if crate::indexcmds::is_mutable(cat, &e) {
+                        // expression_planner first: SQL functions inlined.
+                        let mut planned = e.clone();
+                        crate::inline::inline_one(cat, cx.sp, cx.dt, &mut planned)?;
+                        if crate::indexcmds::is_mutable(cat, &planned) {
                             return Err(error!(
                                 sqlstate::INVALID_OBJECT_DEFINITION,
                                 "functions in partition key expression must be marked IMMUTABLE"

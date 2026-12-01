@@ -1661,7 +1661,12 @@ fn no_partition(cx: &crate::exec::ExecCx, d: &Dispatch, vals: &[Option<Datum>]) 
             cat.pg_class_aclmask(d.relid, env.role, catalog::ACL_SELECT, any) != 0
                 || d.key.cols.iter().all(|k| {
                     k.attnum != 0
-                        && cat.pg_attribute_aclcheck(d.relid, k.attnum, env.role, catalog::ACL_SELECT)
+                        && cat.pg_attribute_aclcheck(
+                            d.relid,
+                            k.attnum,
+                            env.role,
+                            catalog::ACL_SELECT,
+                        )
                 })
         }
         _ => true,
