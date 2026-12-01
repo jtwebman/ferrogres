@@ -1,0 +1,663 @@
+//! Transaction blocks: the `TBlockState` machine of
+//! `src/backend/access/transam/xact.c` (StartTransactionCommand,
+//! CommitTransactionCommand, AbortCurrentTransaction, BeginTransactionBlock,
+//! EndTransactionBlock, UserAbortTransactionBlock, DefineSavepoint,
+//! ReleaseSavepoint, RollbackToSavepoint, ...), with the same WARNINGs and
+//! ERRORs.
+//!
+//! There is no storage transaction yet. The low-level transitions are the
+//! `HOOK` functions at the bottom (`start_transaction`, `commit_transaction`,
+//! `abort_transaction`, `cleanup_transaction`, `prepare_transaction` and the
+//! `*_subtransaction` ones): today they only do the GUC end-of-transaction
+//! work; P1-9 adds xid assignment, pg_xact writes and lock release there.
+
+use errors::{PgError, error, report, sqlstate};
+use guc::{Action, Context, Guc, Source};
+use wire::TransactionStatus;
+
+/// `TBlockState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// Idle.
+    Default,
+    /// Running a single-query transaction.
+    Started,
+    /// BEGIN received.
+    Begin,
+    InProgress,
+    /// Live transaction after an implicit BEGIN (multi-statement query).
+    ImplicitInProgress,
+    /// COMMIT received.
+    End,
+    /// Failed, awaiting ROLLBACK.
+    Abort,
+    /// Failed, ROLLBACK received.
+    AbortEnd,
+    /// Live, ROLLBACK received.
+    AbortPending,
+    /// Live, PREPARE received.
+    Prepare,
+    SubBegin,
+    SubInProgress,
+    /// RELEASE received.
+    SubRelease,
+    /// COMMIT received while in a subtransaction.
+    SubCommit,
+    SubAbort,
+    SubAbortEnd,
+    SubAbortPending,
+    /// Live, ROLLBACK TO received.
+    SubRestart,
+    /// Failed, ROLLBACK TO received.
+    SubAbortRestart,
+}
+
+use Block::*;
+
+/// One level of `TransactionStateData`: the top transaction, then each
+/// open subtransaction.
+struct Level {
+    block: Block,
+    /// Savepoint name.
+    name: Option<String>,
+    /// `gucNestLevel`.
+    guc_level: u32,
+}
+
+/// The session's transaction state (upstream's `CurrentTransactionState`).
+pub struct Xact {
+    stack: Vec<Level>,
+    /// AND CHAIN was given to COMMIT/ROLLBACK.
+    chain: bool,
+    /// `XACT_FLAGS_PIPELINING`: an Execute completed in this transaction.
+    pub pipelining: bool,
+    /// Counts ended top-level transactions; a portal from an earlier one is
+    /// gone (AtCommit_Portals / AtCleanup_Portals).
+    pub generation: u64,
+    /// WARNINGs raised by the block functions, to send to the client.
+    pub notices: Vec<PgError>,
+}
+
+/// The transaction characteristics (`SavedTransactionCharacteristics`).
+type Chars = [String; 3];
+
+const CHARS: [&str; 3] = [
+    "transaction_isolation",
+    "transaction_read_only",
+    "transaction_deferrable",
+];
+
+fn save_chars(guc: &Guc) -> Chars {
+    CHARS.map(|n| guc.get(n).unwrap_or_default())
+}
+
+/// Assigns the characteristics directly, as xact.c assigns `XactIsoLevel`
+/// etc. Done at GUC nest level 0 so nothing is stacked.
+// ponytail: goes through `set` with Source::Session (pg_settings.source
+// says "session" where stock says "override"); a raw assign in guc if that
+// ever shows.
+fn restore_chars(guc: &mut Guc, c: &Chars) {
+    for (n, v) in CHARS.iter().zip(c) {
+        let _ = guc.set(n, Some(v), Context::Suset, Source::Session, Action::Set);
+    }
+}
+
+fn not_in_block(stmt: &str) -> PgError {
+    error!(
+        sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+        "%s can only be used in transaction blocks", stmt
+    )
+}
+
+fn no_savepoint(name: &str) -> PgError {
+    error!(
+        sqlstate::S_E_INVALID_SPECIFICATION,
+        "savepoint \"%s\" does not exist", name
+    )
+}
+
+fn unexpected(func: &str, b: Block) -> ! {
+    // elog(FATAL, "%s: unexpected state %s"): a bug, not a user error.
+    panic!("{func}: unexpected state {b:?}")
+}
+
+impl std::default::Default for Xact {
+    fn default() -> Self {
+        Xact {
+            stack: vec![Level {
+                block: Default,
+                name: None,
+                guc_level: 0,
+            }],
+            chain: false,
+            pipelining: false,
+            generation: 0,
+            notices: Vec::new(),
+        }
+    }
+}
+
+impl Xact {
+    fn cur(&self) -> &Level {
+        self.stack.last().unwrap()
+    }
+    fn set(&mut self, b: Block) {
+        self.stack.last_mut().unwrap().block = b;
+    }
+    fn top(&mut self) -> &mut Block {
+        &mut self.stack[0].block
+    }
+    pub fn block(&self) -> Block {
+        self.cur().block
+    }
+
+    /// `IsAbortedTransactionBlockState`.
+    pub fn is_aborted(&self) -> bool {
+        matches!(self.block(), Abort | SubAbort)
+    }
+
+    /// `IsTransactionBlock`: inside BEGIN ... COMMIT (or an implicit block).
+    pub fn is_block(&self) -> bool {
+        !matches!(self.block(), Default | Started)
+    }
+
+    /// `IsSubTransaction`.
+    pub fn is_sub(&self) -> bool {
+        self.stack.len() >= 2
+    }
+
+    /// `TransactionBlockStatusCode`, for ReadyForQuery.
+    pub fn status(&self) -> TransactionStatus {
+        match self.block() {
+            Default | Started => TransactionStatus::Idle,
+            Begin | SubBegin | InProgress | ImplicitInProgress | SubInProgress | End
+            | SubRelease | SubCommit | Prepare => TransactionStatus::InBlock,
+            Abort | SubAbort | AbortEnd | SubAbortEnd | AbortPending | SubAbortPending
+            | SubRestart | SubAbortRestart => TransactionStatus::Failed,
+        }
+    }
+
+    /// `StartTransactionCommand`.
+    pub fn start_command(&mut self, guc: &mut Guc) {
+        match self.block() {
+            Default => {
+                self.start_transaction(guc, None);
+                self.set(Started);
+            }
+            InProgress | ImplicitInProgress | SubInProgress | Abort | SubAbort => {}
+            b => unexpected("StartTransactionCommand", b),
+        }
+    }
+
+    /// `CommitTransactionCommand`. Only PREPARE TRANSACTION can fail; the
+    /// caller then aborts as for any error.
+    pub fn commit_command(&mut self, guc: &mut Guc) -> Result<(), PgError> {
+        loop {
+            let saved = save_chars(guc);
+            match self.block() {
+                Default => unexpected("CommitTransactionCommand", Default),
+                Started => {
+                    self.commit_transaction(guc);
+                    self.set(Default);
+                }
+                Begin => self.set(InProgress),
+                // CommandCounterIncrement.
+                InProgress | ImplicitInProgress | SubInProgress | Abort | SubAbort => {}
+                End => {
+                    self.commit_transaction(guc);
+                    self.end_chain(guc, saved);
+                }
+                AbortEnd => {
+                    self.cleanup_transaction();
+                    self.end_chain(guc, saved);
+                }
+                AbortPending => {
+                    self.abort_transaction(guc);
+                    self.cleanup_transaction();
+                    self.end_chain(guc, saved);
+                }
+                Prepare => {
+                    self.prepare_transaction(guc)?;
+                    self.set(Default);
+                }
+                SubBegin => {
+                    self.start_subtransaction();
+                    self.set(SubInProgress);
+                }
+                SubRelease => {
+                    while self.block() == SubRelease {
+                        self.commit_subtransaction(guc);
+                    }
+                }
+                SubCommit => {
+                    while self.block() == SubCommit {
+                        self.commit_subtransaction(guc);
+                    }
+                    match self.block() {
+                        End => {
+                            let saved = save_chars(guc);
+                            self.commit_transaction(guc);
+                            self.end_chain(guc, saved);
+                        }
+                        Prepare => {
+                            self.prepare_transaction(guc)?;
+                            self.set(Default);
+                        }
+                        b => unexpected("CommitTransactionCommand", b),
+                    }
+                }
+                SubAbortEnd => {
+                    self.cleanup_subtransaction();
+                    continue;
+                }
+                SubAbortPending => {
+                    self.abort_subtransaction(guc);
+                    self.cleanup_subtransaction();
+                    continue;
+                }
+                b @ (SubRestart | SubAbortRestart) => {
+                    // Roll back the savepoint's subtransaction and start a
+                    // new one with the same name.
+                    let name = self.stack.last_mut().unwrap().name.take();
+                    if b == SubRestart {
+                        self.abort_subtransaction(guc);
+                    }
+                    self.cleanup_subtransaction();
+                    self.push_transaction(guc, name);
+                    self.start_subtransaction();
+                    self.set(SubInProgress);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    /// The end of a top-level transaction: idle, or AND CHAIN's new
+    /// transaction with the same characteristics.
+    fn end_chain(&mut self, guc: &mut Guc, saved: Chars) {
+        self.set(Default);
+        if self.chain {
+            self.start_transaction(guc, Some(saved));
+            self.set(InProgress);
+            self.chain = false;
+        }
+    }
+
+    /// `AbortCurrentTransaction`: the error path.
+    pub fn abort_current(&mut self, guc: &mut Guc) {
+        loop {
+            let saved = save_chars(guc);
+            match self.block() {
+                Default | Abort | SubAbort => {}
+                Started | ImplicitInProgress | Begin | End | AbortPending | Prepare => {
+                    self.abort_transaction(guc);
+                    self.cleanup_transaction();
+                    self.set(Default);
+                }
+                InProgress => {
+                    self.abort_transaction(guc);
+                    restore_chars(guc, &saved);
+                    self.set(Abort);
+                }
+                AbortEnd => {
+                    self.cleanup_transaction();
+                    self.set(Default);
+                }
+                SubInProgress => {
+                    self.abort_subtransaction(guc);
+                    self.set(SubAbort);
+                }
+                SubBegin | SubRelease | SubCommit | SubAbortPending | SubRestart => {
+                    self.abort_subtransaction(guc);
+                    self.cleanup_subtransaction();
+                    continue;
+                }
+                SubAbortEnd | SubAbortRestart => {
+                    self.cleanup_subtransaction();
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+
+    /// `BeginTransactionBlock` (BEGIN, START TRANSACTION).
+    pub fn begin_block(&mut self) {
+        match self.block() {
+            Started | ImplicitInProgress => self.set(Begin),
+            InProgress | SubInProgress | Abort | SubAbort => self.notices.push(report!(
+                Warning,
+                sqlstate::ACTIVE_SQL_TRANSACTION,
+                "there is already a transaction in progress"
+            )),
+            b => unexpected("BeginTransactionBlock", b),
+        }
+    }
+
+    /// `EndTransactionBlock` (COMMIT). `Ok(false)`: it will roll back.
+    pub fn end_block(&mut self, chain: bool) -> Result<bool, PgError> {
+        let mut result = false;
+        match self.block() {
+            InProgress => {
+                self.set(End);
+                result = true;
+            }
+            b @ (ImplicitInProgress | Started) => {
+                if chain {
+                    return Err(not_in_block("COMMIT AND CHAIN"));
+                }
+                self.no_transaction_warning();
+                if b == ImplicitInProgress {
+                    self.set(End);
+                }
+                result = true;
+            }
+            Abort => self.set(AbortEnd),
+            SubInProgress => {
+                for l in self.stack[1..].iter_mut() {
+                    match l.block {
+                        SubInProgress => l.block = SubCommit,
+                        b => unexpected("EndTransactionBlock", b),
+                    }
+                }
+                match *self.top() {
+                    InProgress => *self.top() = End,
+                    b => unexpected("EndTransactionBlock", b),
+                }
+                result = true;
+            }
+            SubAbort => self.abort_subs("EndTransactionBlock"),
+            b => unexpected("EndTransactionBlock", b),
+        }
+        self.chain = chain;
+        Ok(result)
+    }
+
+    /// `UserAbortTransactionBlock` (ROLLBACK).
+    pub fn user_abort_block(&mut self, chain: bool) -> Result<(), PgError> {
+        match self.block() {
+            InProgress => self.set(AbortPending),
+            Abort => self.set(AbortEnd),
+            SubInProgress | SubAbort => self.abort_subs("UserAbortTransactionBlock"),
+            Started | ImplicitInProgress => {
+                if chain {
+                    return Err(not_in_block("ROLLBACK AND CHAIN"));
+                }
+                self.no_transaction_warning();
+                self.set(AbortPending);
+            }
+            b => unexpected("UserAbortTransactionBlock", b),
+        }
+        self.chain = chain;
+        Ok(())
+    }
+
+    /// Marks every subtransaction and the top one to be rolled back.
+    fn abort_subs(&mut self, func: &str) {
+        for l in self.stack[1..].iter_mut() {
+            l.block = match l.block {
+                SubInProgress => SubAbortPending,
+                SubAbort => SubAbortEnd,
+                b => unexpected(func, b),
+            };
+        }
+        *self.top() = match *self.top() {
+            InProgress => AbortPending,
+            Abort => AbortEnd,
+            b => unexpected(func, b),
+        };
+    }
+
+    fn no_transaction_warning(&mut self) {
+        self.notices.push(report!(
+            Warning,
+            sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+            "there is no transaction in progress"
+        ));
+    }
+
+    /// `PrepareTransactionBlock`. `Ok(false)`: nothing to prepare (or it
+    /// will roll back).
+    pub fn prepare_block(&mut self) -> Result<bool, PgError> {
+        if !self.end_block(false)? {
+            return Ok(false);
+        }
+        if *self.top() == End {
+            *self.top() = Prepare;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `BeginImplicitTransactionBlock`.
+    pub fn begin_implicit(&mut self) {
+        if self.block() == Started {
+            self.set(ImplicitInProgress);
+        }
+    }
+
+    /// `EndImplicitTransactionBlock`.
+    pub fn end_implicit(&mut self) {
+        if self.block() == ImplicitInProgress {
+            self.set(Started);
+        }
+    }
+
+    /// `RequireTransactionBlock` / `WarnNoTransactionBlock` (top level):
+    /// false outside a block.
+    pub fn in_block(&self) -> bool {
+        self.is_block() || self.is_sub()
+    }
+
+    /// `PreventInTransactionBlock` (top level).
+    pub fn prevent_in_block(&self, stmt: &str) -> Result<(), PgError> {
+        if self.is_block() {
+            return Err(error!(
+                sqlstate::ACTIVE_SQL_TRANSACTION,
+                "%s cannot run inside a transaction block", stmt
+            ));
+        }
+        if self.is_sub() {
+            return Err(error!(
+                sqlstate::ACTIVE_SQL_TRANSACTION,
+                "%s cannot run inside a subtransaction", stmt
+            ));
+        }
+        Ok(())
+    }
+
+    /// `DefineSavepoint` (SAVEPOINT).
+    pub fn define_savepoint(&mut self, guc: &mut Guc, name: &str) -> Result<(), PgError> {
+        match self.block() {
+            InProgress | SubInProgress => {
+                self.push_transaction(guc, Some(name.to_string()));
+                Ok(())
+            }
+            ImplicitInProgress => Err(not_in_block("SAVEPOINT")),
+            b => unexpected("DefineSavepoint", b),
+        }
+    }
+
+    /// The savepoint to release or roll back to: its index in the stack.
+    fn find_savepoint(&self, name: &str) -> Result<usize, PgError> {
+        // ponytail: one savepoint level; "does not exist within current
+        // savepoint level" needs procedures.
+        (1..self.stack.len())
+            .rev()
+            .find(|&i| self.stack[i].name.as_deref() == Some(name))
+            .ok_or_else(|| no_savepoint(name))
+    }
+
+    /// `ReleaseSavepoint` (RELEASE).
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        match self.block() {
+            InProgress => return Err(no_savepoint(name)),
+            ImplicitInProgress => return Err(not_in_block("RELEASE SAVEPOINT")),
+            SubInProgress => {}
+            b => unexpected("ReleaseSavepoint", b),
+        }
+        let target = self.find_savepoint(name)?;
+        for l in &mut self.stack[target..] {
+            l.block = SubRelease;
+        }
+        Ok(())
+    }
+
+    /// `RollbackToSavepoint` (ROLLBACK TO).
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        match self.block() {
+            InProgress | Abort => return Err(no_savepoint(name)),
+            ImplicitInProgress => return Err(not_in_block("ROLLBACK TO SAVEPOINT")),
+            SubInProgress | SubAbort => {}
+            b => unexpected("RollbackToSavepoint", b),
+        }
+        let target = self.find_savepoint(name)?;
+        for l in &mut self.stack[target + 1..] {
+            l.block = match l.block {
+                SubInProgress => SubAbortPending,
+                SubAbort => SubAbortEnd,
+                b => unexpected("RollbackToSavepoint", b),
+            };
+        }
+        let t = &mut self.stack[target];
+        t.block = match t.block {
+            SubInProgress => SubRestart,
+            SubAbort => SubAbortRestart,
+            b => unexpected("RollbackToSavepoint", b),
+        };
+        Ok(())
+    }
+
+    // HOOK: the low-level transitions (xact.c StartTransaction,
+    // CommitTransaction, ...). P1-9 hooks storage in here.
+
+    /// `StartTransaction`. `chars`: AND CHAIN's saved characteristics,
+    /// else the `default_transaction_*` settings.
+    fn start_transaction(&mut self, guc: &mut Guc, chars: Option<Chars>) {
+        self.pipelining = false;
+        let chars = chars
+            .unwrap_or_else(|| CHARS.map(|n| guc.get(&format!("default_{n}")).unwrap_or_default()));
+        restore_chars(guc, &chars);
+        guc.start_transaction();
+    }
+
+    /// `CommitTransaction`.
+    fn commit_transaction(&mut self, guc: &mut Guc) {
+        guc.end_nest_level(true, 1);
+        self.generation += 1;
+    }
+
+    /// `AbortTransaction`: undo, but keep the (failed) transaction until
+    /// [`Xact::cleanup_transaction`].
+    fn abort_transaction(&mut self, guc: &mut Guc) {
+        guc.end_nest_level(false, 1);
+    }
+
+    /// `CleanupTransaction`.
+    fn cleanup_transaction(&mut self) {
+        self.generation += 1;
+    }
+
+    /// `PrepareTransaction`: two-phase commit isn't supported, and stock
+    /// with `max_prepared_transactions = 0` (the default) says the same.
+    // ponytail: 2PC needs the storage transaction (P2).
+    fn prepare_transaction(&mut self, _guc: &mut Guc) -> Result<(), PgError> {
+        Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "prepared transactions are disabled"
+        )
+        .hint(
+            "Set \"%s\" to a nonzero value.",
+            errors::args!["max_prepared_transactions"],
+        ))
+    }
+
+    /// `PushTransaction`: a new subtransaction level (SubBegin).
+    fn push_transaction(&mut self, guc: &mut Guc, name: Option<String>) {
+        let guc_level = guc.new_nest_level();
+        self.stack.push(Level {
+            block: SubBegin,
+            name,
+            guc_level,
+        });
+    }
+
+    /// `StartSubTransaction`.
+    fn start_subtransaction(&mut self) {}
+
+    /// `CommitSubTransaction`: merge into the parent and pop.
+    fn commit_subtransaction(&mut self, guc: &mut Guc) {
+        guc.end_nest_level(true, self.cur().guc_level);
+        self.stack.pop();
+    }
+
+    /// `AbortSubTransaction`: undo, keep the level until cleanup.
+    fn abort_subtransaction(&mut self, guc: &mut Guc) {
+        guc.end_nest_level(false, self.cur().guc_level);
+    }
+
+    /// `CleanupSubTransaction`: pop.
+    fn cleanup_subtransaction(&mut self) {
+        self.stack.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One statement, run like postgres.c does: start, `f`, commit (or
+    /// abort on error).
+    fn stmt(x: &mut Xact, g: &mut Guc, f: impl FnOnce(&mut Xact, &mut Guc) -> Result<(), PgError>) {
+        x.start_command(g);
+        match f(x, g).and_then(|_| x.commit_command(g)) {
+            Ok(()) => {}
+            Err(_) => x.abort_current(g),
+        }
+    }
+
+    fn set(g: &mut Guc, v: &str) -> Result<(), PgError> {
+        g.set(
+            "work_mem",
+            Some(v),
+            Context::Userset,
+            Source::Session,
+            Action::Set,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn blocks_savepoints_and_settings() {
+        let (mut x, mut g) = (Xact::default(), Guc::new());
+        stmt(&mut x, &mut g, |x, _| {
+            x.begin_block();
+            Ok(())
+        });
+        assert_eq!(x.status(), TransactionStatus::InBlock);
+        stmt(&mut x, &mut g, |x, g| x.define_savepoint(g, "a"));
+        stmt(&mut x, &mut g, |_, g| set(g, "1MB"));
+        stmt(&mut x, &mut g, |x, g| x.define_savepoint(g, "b"));
+        stmt(&mut x, &mut g, |_, g| set(g, "2MB"));
+        // An error aborts the subtransaction; ROLLBACK TO a undoes both SETs.
+        stmt(&mut x, &mut g, |_, g| set(g, "lots"));
+        assert_eq!(x.status(), TransactionStatus::Failed);
+        stmt(&mut x, &mut g, |x, _| x.rollback_to_savepoint("a"));
+        assert_eq!(
+            (x.block(), g.show("work_mem").unwrap().1),
+            (SubInProgress, "4MB".into())
+        );
+        stmt(&mut x, &mut g, |_, g| set(g, "3MB"));
+        stmt(&mut x, &mut g, |x, _| x.release_savepoint("a"));
+        assert!(x.release_savepoint("a").is_err());
+        stmt(&mut x, &mut g, |x, _| x.end_block(false).map(|_| ()));
+        assert_eq!(
+            (x.block(), g.show("work_mem").unwrap().1),
+            (Default, "3MB".into())
+        );
+        // COMMIT outside a block warns and commits.
+        stmt(&mut x, &mut g, |x, _| x.end_block(false).map(|_| ()));
+        assert_eq!(x.notices.len(), 1);
+        assert_eq!(x.status(), TransactionStatus::Idle);
+    }
+}

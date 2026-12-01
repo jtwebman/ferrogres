@@ -563,6 +563,7 @@ impl Guc {
                     error = true;
                     continue;
                 }
+                let old = self.var(id).source;
                 let var = self.var_mut(id);
                 var.reset_source = Source::Default;
                 if var.source == Source::File {
@@ -571,6 +572,7 @@ impl Guc {
                 for st in var.stack.iter_mut().filter(|s| s.source == Source::File) {
                     st.source = Source::Default;
                 }
+                self.track_nondef(id, old);
                 let r = self.set_ext(
                     &name,
                     None,

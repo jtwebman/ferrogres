@@ -4,114 +4,37 @@
 //! `ProcessStartupPacket`), `libpq/auth.c` (trust only) and `InitPostgres`;
 //! the loop matches `src/backend/tcop/postgres.c` `PostgresMain`.
 
-use crate::{Flags, Handle, Shared};
+use crate::xact::Xact;
+use crate::{Flags, Handle, Shared, tcop};
 use errors::{PgError, Severity, report, sqlstate};
+use guc::Guc;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wire::{
     Authentication, BackendMessage as B, FrontendMessage as F, PROTOCOL_3_2, PROTOCOL_LATEST,
-    Startup, TransactionStatus,
+    Startup,
 };
 
-/// Who may set a parameter (a subset of upstream's `GucContext`).
-#[derive(Clone, Copy, PartialEq)]
-pub enum Ctx {
-    /// PGC_INTERNAL: nobody.
-    Internal,
-    /// PGC_POSTMASTER: only the server command line.
-    Postmaster,
-    /// Anyone (PGC_USERSET and friends).
-    User,
-}
-
-/// The parameters we know so far, with boot values for a UTF8 database
-/// (`guc_parameters.dat`). The first [`REPORTED`] entries are the GUC_REPORT
-/// ones, in the order stock Postgres 20 sends them at startup (its GUC hash
-/// order, checked against a stock server).
-pub const GUCS: &[(&str, &str, Ctx)] = &[
-    ("IntervalStyle", "postgres", Ctx::User),
-    ("search_path", "\"$user\", public", Ctx::User),
-    ("is_superuser", "on", Ctx::Internal),
-    ("standard_conforming_strings", "on", Ctx::User),
-    ("session_authorization", "", Ctx::User),
-    ("client_encoding", "UTF8", Ctx::User),
-    ("server_version", env!("PG_VERSION"), Ctx::Internal),
-    ("server_encoding", "UTF8", Ctx::Internal),
-    ("in_hot_standby", "off", Ctx::Internal),
-    ("integer_datetimes", "on", Ctx::Internal),
-    // Boot value. initdb writes the host's zone into postgresql.conf, which
-    // we don't read yet: pass `-c TimeZone=...` to match a stock cluster.
-    ("TimeZone", "GMT", Ctx::User),
-    ("application_name", "", Ctx::User),
-    ("default_transaction_read_only", "off", Ctx::User),
-    ("scram_iterations", "4096", Ctx::User),
-    ("DateStyle", "ISO, MDY", Ctx::User),
-    // Not reported.
-    ("port", "5432", Ctx::Postmaster),
-    ("listen_addresses", "localhost", Ctx::Postmaster),
-    ("unix_socket_directories", "/tmp", Ctx::Postmaster),
-];
-pub const REPORTED: usize = 15;
-
-/// GUC values by lower-cased name: (name as spelled in [`GUCS`], value).
-pub type Gucs = HashMap<String, (String, String)>;
-
-pub fn boot_gucs() -> Gucs {
-    GUCS.iter()
-        .map(|&(n, v, _)| (n.to_ascii_lowercase(), (n.into(), v.into())))
-        .collect()
-}
-
-/// Sets a parameter (guc.c `set_config_with_handle`, value checks aside).
-/// `client`: from a startup packet rather than the server command line.
-pub fn set_guc(gucs: &mut Gucs, name: &str, value: &str, client: bool) -> Result<(), PgError> {
-    let known = GUCS.iter().find(|g| g.0.eq_ignore_ascii_case(name));
-    match known.map(|g| g.2) {
-        Some(Ctx::Internal) => {
-            return Err(report!(
-                Fatal,
-                sqlstate::CANT_CHANGE_RUNTIME_PARAM,
-                "parameter \"%s\" cannot be changed",
-                name
-            ));
-        }
-        Some(Ctx::Postmaster) if client => {
-            return Err(report!(
-                Fatal,
-                sqlstate::CANT_CHANGE_RUNTIME_PARAM,
-                "parameter \"%s\" cannot be changed without restarting the server",
-                name
-            ));
-        }
-        _ => {}
-    }
-    // ponytail: unknown names and bad values are accepted (upstream:
-    // "unrecognized configuration parameter", check hooks that canonicalize
-    // e.g. DateStyle). The real GUC table comes with SET/SHOW (P1-8).
-    let canon = known.map_or(name, |g| g.0);
-    gucs.insert(name.to_ascii_lowercase(), (canon.into(), value.into()));
-    Ok(())
-}
-
 /// Per-connection state.
-#[allow(dead_code)] // user and database are for the query glue (P1-8)
 pub struct Session {
     pub pid: i32,
+    #[allow(dead_code)] // for the catalog glue (P1-8)
     pub user: String,
+    #[allow(dead_code)]
     pub database: String,
-    pub gucs: Gucs,
+    pub guc: Guc,
+    pub xact: Xact,
+    /// `xact_started` in postgres.c: a transaction command is open.
+    pub xact_started: bool,
+    /// Prepared statements by name (the unnamed one under `b""`).
+    pub prepared: HashMap<Vec<u8>, tcop::Prepared>,
+    pub portals: HashMap<Vec<u8>, tcop::Portal>,
+    /// NOTICEs and WARNINGs not sent yet.
+    pub notices: Vec<PgError>,
     /// Set by a cancel request; whoever runs a query checks it.
     pub flags: Arc<Flags>,
-}
-
-impl Session {
-    pub fn guc(&self, name: &str) -> &str {
-        self.gucs
-            .get(&name.to_ascii_lowercase())
-            .map_or("", |(_, v)| v)
-    }
 }
 
 struct Conn<S> {
@@ -303,22 +226,23 @@ fn run<S: Read + Write>(
     // database exists, until there's a catalog and pg_hba.conf.
     c.send(B::Authentication(Authentication::Ok));
 
-    let mut gucs = shared.gucs.clone();
-    gucs.insert(
-        "session_authorization".into(),
-        ("session_authorization".into(), user.clone()),
-    );
-    for (k, v) in &options {
-        if let Err(e) = set_guc(&mut gucs, k, v, true) {
-            return c.report(&e);
-        }
+    let mut guc = shared.guc.clone();
+    // ponytail: every database is UTF8 until pg_database is read (P1-8).
+    if let Err(mut e) = guc.start_backend(&user, true, &options, "UTF8") {
+        e.severity = Severity::Fatal;
+        return c.report(&e);
     }
     let flags = Arc::new(Flags::default());
-    let sess = Session {
+    let mut sess = Session {
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
         user,
         database,
-        gucs,
+        guc,
+        xact: Xact::default(),
+        xact_started: false,
+        prepared: HashMap::new(),
+        portals: HashMap::new(),
+        notices: Vec::new(),
         flags: flags.clone(),
     };
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
@@ -333,14 +257,15 @@ fn run<S: Read + Write>(
     );
     let _registered = Registered(shared, sess.pid);
 
-    for &(name, ..) in &GUCS[..REPORTED] {
+    sess.send_notices(&mut c.out);
+    for (name, value) in sess.guc.begin_reporting() {
         c.send(B::ParameterStatus {
             name: name.into(),
-            value: sess.guc(name).into(),
+            value: value.into(),
         });
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
-    command_loop(c, &sess)
+    command_loop(c, &mut sess)
 }
 
 /// NAMEDATALEN - 1 bytes, as upstream truncates user and database names.
@@ -359,24 +284,20 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// The not-implemented-yet answer to every query.
-fn not_implemented() -> PgError {
-    // Our own msgid: nothing upstream says this.
-    report!(
-        Error,
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "query execution is not implemented yet"
-    )
-}
-
 /// `PostgresMain`'s loop.
-fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<()> {
+fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Result<()> {
     let mut send_ready = true;
     // After an error in an extended-protocol message, skip until Sync.
     let mut ignore_till_sync = false;
     loop {
         if send_ready {
-            c.send(B::ReadyForQuery(TransactionStatus::Idle));
+            for (name, value) in sess.guc.take_reports() {
+                c.send(B::ParameterStatus {
+                    name: name.into(),
+                    value: value.into(),
+                });
+            }
+            c.send(B::ReadyForQuery(sess.xact.status()));
             c.flush()?;
             send_ready = false;
         }
@@ -390,7 +311,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<
             Ok(m) => m,
             Err(wire::Error::Report(e)) if e.severity < Severity::Fatal => {
                 if !ignore_till_sync {
-                    c.report(&e)?;
+                    sess.error(&mut c.out, e);
                     if extended {
                         ignore_till_sync = true;
                     } else {
@@ -414,36 +335,56 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<
         if ignore_till_sync && !matches!(msg, F::Sync | F::Terminate) {
             continue;
         }
-        match msg {
+        let out = &mut c.out;
+        let r = match msg {
             F::Query(q) => {
                 sess.flags.cancel.store(false, Ordering::SeqCst);
-                // ponytail: comment-only strings are empty too; the parser
-                // decides that once it exists (P1-8).
-                if q.iter().all(|b| b.is_ascii_whitespace() || *b == b';') {
-                    c.send(B::EmptyQueryResponse);
-                } else {
-                    c.report(&not_implemented())?;
-                }
                 send_ready = true;
+                sess.simple_query(out, &q)
             }
             F::FunctionCall { .. } => {
-                c.report(&not_implemented())?;
                 send_ready = true;
+                sess.function_call()
             }
-            F::Parse { .. } | F::Bind { .. } | F::Describe(..) | F::Execute { .. } => {
-                c.report(&not_implemented())?;
-                ignore_till_sync = true;
-            }
+            F::Parse {
+                name,
+                query,
+                param_types,
+            } => sess.parse_message(out, name, &query, param_types),
+            F::Bind {
+                portal,
+                statement,
+                param_formats,
+                params,
+                result_formats,
+            } => sess.bind_message(
+                out,
+                portal,
+                &statement,
+                &param_formats,
+                params.len(),
+                result_formats,
+            ),
+            F::Describe(t, name) => sess.describe_message(out, t, &name),
+            F::Execute { portal, max_rows } => sess.execute_message(out, &portal, max_rows),
             // Closing something that doesn't exist is not an error.
-            F::Close(..) => c.send(B::CloseComplete),
-            F::Flush => c.flush()?,
+            F::Close(t, name) => {
+                sess.close_message(t, &name);
+                B::CloseComplete.encode(out);
+                Ok(())
+            }
+            F::Flush => {
+                c.flush()?;
+                Ok(())
+            }
             F::Sync => {
                 ignore_till_sync = false;
                 send_ready = true;
+                sess.sync_message()
             }
             F::Terminate => return Ok(()),
             // Leftovers from a failed COPY: ignored, per protocol.
-            F::CopyData(_) | F::CopyDone | F::CopyFail(_) => {}
+            F::CopyData(_) | F::CopyDone | F::CopyFail(_) => Ok(()),
             F::AuthResponse(_) => {
                 return c.report(&report!(
                     Fatal,
@@ -451,6 +392,12 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &Session) -> io::Result<
                     "invalid frontend message type %d",
                     b'p'
                 ));
+            }
+        };
+        if let Err(e) = r {
+            sess.error(&mut c.out, e);
+            if extended {
+                ignore_till_sync = true;
             }
         }
     }

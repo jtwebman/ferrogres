@@ -247,6 +247,8 @@ struct Var {
     pending_restart: bool,
     needs_report: bool,
     last_reported: Option<String>,
+    /// Position in upstream's `guc_nondef_list` (0: source is default).
+    nondef: u64,
 }
 
 /// One session's (or the postmaster's) parameter state.
@@ -264,6 +266,8 @@ pub struct Guc {
     pub(crate) data_dir: Option<PathBuf>,
     /// A backend (set by [`Guc::start_backend`]), not the postmaster.
     backend: bool,
+    /// Last [`Var::nondef`] handed out.
+    nondef_seq: u64,
 }
 
 /// `guc_name_compare`: ASCII-only case folding.
@@ -296,6 +300,7 @@ fn new_var(val: Val) -> Var {
         pending_restart: false,
         needs_report: false,
         last_reported: None,
+        nondef: 0,
     }
 }
 
@@ -370,6 +375,7 @@ impl Guc {
             messages: Vec::new(),
             data_dir: None,
             backend: false,
+            nondef_seq: 0,
         };
         for (n, v) in [
             ("transaction_isolation", "read committed"),
@@ -913,10 +919,12 @@ impl Guc {
             if !make_default {
                 self.push_old_value(id, action);
             }
+            let old = self.var(id).source;
             let var = self.var_mut(id);
             var.val = newval.clone();
             var.source = source;
             var.scontext = context;
+            self.track_nondef(id, old);
             // SET SESSION AUTHORIZATION also does SET ROLE NONE (RESET ROLE
             // for a reset), with the same lifespan.
             if !is_reload && rname == "session_authorization" {
@@ -1033,6 +1041,7 @@ impl Guc {
         for id in 0..self.vars.len() + self.custom.len() {
             let mut changed = false;
             loop {
+                let old = self.var(id).source;
                 let var = self.var_mut(id);
                 let Some(st) = var.stack.last().cloned() else {
                     break;
@@ -1089,6 +1098,7 @@ impl Guc {
                     var.scontext = ctx;
                 }
                 var.stack.pop();
+                self.track_nondef(id, old);
             }
             if changed {
                 self.mark_report(id);
@@ -1097,9 +1107,27 @@ impl Guc {
         self.nest_level = level.saturating_sub(1);
     }
 
-    /// `ResetAllOptions` (RESET ALL).
+    /// `set_guc_source`'s list upkeep: remember when a variable leaves its
+    /// default source, so RESET ALL can follow upstream's `guc_nondef_list`
+    /// order (which decides the order of the ParameterStatus it causes).
+    fn track_nondef(&mut self, id: usize, old: Source) {
+        let new = self.var(id).source;
+        if old == Source::Default && new != Source::Default {
+            self.nondef_seq += 1;
+            let seq = self.nondef_seq;
+            self.var_mut(id).nondef = seq;
+        } else if new == Source::Default {
+            self.var_mut(id).nondef = 0;
+        }
+    }
+
+    /// `ResetAllOptions` (RESET ALL), in `guc_nondef_list` order.
     pub fn reset_all(&mut self) {
-        for id in 0..self.vars.len() + self.custom.len() {
+        let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
+            .filter(|&id| self.var(id).nondef != 0)
+            .collect();
+        ids.sort_by_key(|&id| self.var(id).nondef);
+        for id in ids {
             let def = self.def(id);
             if !matches!(def.context, Context::Suset | Context::Userset)
                 || def.flags & GUC_NO_RESET_ALL != 0
@@ -1108,10 +1136,12 @@ impl Guc {
                 continue;
             }
             self.push_old_value(id, Action::Set);
+            let old = self.var(id).source;
             let var = self.var_mut(id);
             var.val = var.reset.clone();
             var.source = var.reset_source;
             var.scontext = var.reset_scontext;
+            self.track_nondef(id, old);
             self.mark_report(id);
         }
     }

@@ -7,7 +7,9 @@ build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 mode=${1:-}; port=${2:-55432}
 cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
-rm -rf "$data" && mkdir -p "$data" "$sock"
+# A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).
+rm -rf "$data" && mkdir -p "$sock"
+"$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
 "$root/target/release/ferrogres" -D "$data" -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
 pid=$!
 trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT

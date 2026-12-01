@@ -7,12 +7,16 @@
 
 mod session;
 mod signals;
+mod tcop;
+mod xact;
 
-use errors::{PgError, report, sqlstate};
-use session::{Gucs, log, set_guc};
+use errors::{PgError, Severity, report, sqlstate};
+use guc::{Action, Context, Guc, Source};
+use session::log;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, TcpListener, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -39,8 +43,9 @@ pub struct Handle {
 
 /// State shared by all connections.
 pub struct Shared {
-    /// Boot values plus the command line's `-c` settings.
-    pub gucs: Gucs,
+    /// Settings after the command line and config files; each session
+    /// starts from a clone.
+    pub guc: Guc,
     pub sessions: Mutex<HashMap<i32, Handle>>,
     /// Session ids double as the "process id" in BackendKeyData.
     pub next_pid: AtomicI32,
@@ -63,33 +68,21 @@ fn start() -> Result<(), PgError> {
             e.to_string()
         )
     })?;
-    let (data_dir, gucs) = parse_args(std::env::args().skip(1))?;
-    if !data_dir.is_dir() {
-        return Err(report!(
-            Fatal,
-            sqlstate::UNDEFINED_FILE,
-            "data directory \"%s\" does not exist",
-            data_dir.display().to_string()
-        ));
+    let (data_dir, mut guc) = parse_args(std::env::args().skip(1))?;
+    guc.select_config_files(&data_dir, "ferrogres")?;
+    for m in guc.take_messages() {
+        log(&m);
     }
-    let guc = |n: &str| gucs[n].1.clone();
-    let port: u16 = guc("port").parse().map_err(|_| {
-        report!(
-            Fatal,
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "invalid value for parameter \"%s\": \"%s\"",
-            "port",
-            guc("port")
-        )
-    })?;
+    runtime_gucs(&mut guc, &data_dir);
+    let port = guc.int("port") as u16;
     let shared = Arc::new(Shared {
-        gucs,
+        guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
     });
 
     let mut threads = Vec::new();
-    for addr in list(&shared.gucs["listen_addresses"].1) {
+    for addr in list(shared.guc.str("listen_addresses")) {
         // "*" means every IPv4 and IPv6 address.
         let hosts = if addr == "*" {
             vec!["0.0.0.0", "::"]
@@ -123,7 +116,7 @@ fn start() -> Result<(), PgError> {
         }
     }
     let mut socket_files = Vec::new();
-    for dir in list(&shared.gucs["unix_socket_directories"].1) {
+    for dir in list(shared.guc.str("unix_socket_directories")) {
         let path = Path::new(dir).join(format!(".s.PGSQL.{port}"));
         match bind_unix(&path) {
             Ok(l) => {
@@ -235,12 +228,27 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
 /// Command line (postmaster.c `PostmasterMain` getopt subset). Values may
 /// be attached (`-p5432`) or separate (`-p 5432`). `-D` falls back to
 /// `$PGDATA`.
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Gucs), PgError> {
-    let mut gucs = session::boot_gucs();
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), PgError> {
+    let mut guc = Guc::new();
+    guc.apply_environment(|v| std::env::var(v).ok());
+    let mut set = |name: &str, v: &str| {
+        guc.set(
+            name,
+            Some(v),
+            Context::Postmaster,
+            Source::Argv,
+            Action::Set,
+        )
+        .map(|_| ())
+        .map_err(|mut e| {
+            e.severity = Severity::Fatal;
+            e
+        })
+    };
     let mut data_dir = std::env::var_os("PGDATA").map(PathBuf::from);
     let bad = |msg: &'static str, arg: String| {
         PgError::new(
-            errors::Severity::Fatal,
+            Severity::Fatal,
             sqlstate::SYNTAX_ERROR,
             msg,
             errors::args![arg],
@@ -252,7 +260,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Gucs),
             let Some((name, value)) = long.split_once('=') else {
                 return Err(bad("--%s requires a value", long.into()));
             };
-            set_guc(&mut gucs, &name.replace('-', "_"), value, false)?;
+            set(&name.replace('-', "_"), value)?;
             continue;
         }
         let Some(opt) = arg
@@ -270,14 +278,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Gucs),
         };
         match opt {
             'D' => data_dir = Some(value.into()),
-            'p' => set_guc(&mut gucs, "port", &value, false)?,
-            'k' => set_guc(&mut gucs, "unix_socket_directories", &value, false)?,
-            'h' => set_guc(&mut gucs, "listen_addresses", &value, false)?,
+            'p' => set("port", &value)?,
+            'k' => set("unix_socket_directories", &value)?,
+            'h' => set("listen_addresses", &value)?,
             _ => {
                 let Some((name, v)) = value.split_once('=') else {
                     return Err(bad("-c %s requires a value", value));
                 };
-                set_guc(&mut gucs, &name.replace('-', "_"), v, false)?;
+                set(&name.replace('-', "_"), v)?;
             }
         }
     }
@@ -289,5 +297,67 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Gucs),
             "ferrogres"
         )
     })?;
-    Ok((data_dir, gucs))
+    Ok((data_dir, guc))
+}
+
+/// Settings computed at startup, set as upstream does with
+/// `PGC_S_DYNAMIC_DEFAULT` (xlog.c XLOGChooseNumBuffers, slru.c
+/// SimpleLruAutotuneBuffers, aio_init.c AioChooseMaxConcurrency, ...), so a
+/// value from the command line or a config file wins.
+// ponytail: wal_segment_size stays 16MB (storage doesn't expose
+// pg_control's xlog_seg_size yet); shared_memory_size and
+// num_os_semaphores aren't computed (no shared memory); no huge pages.
+fn runtime_gucs(g: &mut Guc, data_dir: &Path) {
+    let set = |g: &mut Guc, name: &str, v: String| {
+        let ctx = Guc::definition(name).map_or(Context::Internal, |d| d.context);
+        let _ = g.set(name, Some(&v), ctx, Source::DynamicDefault, Action::Set);
+    };
+    if let Ok(c) = storage::Cluster::open(data_dir) {
+        set(
+            g,
+            "data_checksums",
+            (if c.checksums() { "on" } else { "off" }).into(),
+        );
+    }
+    if let Ok(m) = std::fs::metadata(data_dir) {
+        set(
+            g,
+            "data_directory_mode",
+            (m.permissions().mode() & 0o777).to_string(),
+        );
+    }
+    let nbuffers = g.int("shared_buffers");
+    let slru = (nbuffers / 512 - nbuffers / 512 % 16).clamp(16, 1024);
+    for n in [
+        "commit_timestamp_buffers",
+        "subtransaction_buffers",
+        "transaction_buffers",
+    ] {
+        if g.int(n) == 0 {
+            set(g, n, slru.to_string());
+        }
+    }
+    if g.int("wal_buffers") == -1 {
+        let max = g.int("wal_segment_size") / 8192;
+        set(
+            g,
+            "wal_buffers",
+            (nbuffers / 32).min(max).max(8).to_string(),
+        );
+    }
+    if g.int("io_max_concurrency") == -1 {
+        // MaxBackends + NUM_AUXILIARY_PROCS (6 + MAX_IO_WORKERS).
+        let backends = g.int("max_connections")
+            + g.int("autovacuum_worker_slots")
+            + g.int("max_worker_processes")
+            + g.int("max_wal_senders")
+            + 2
+            + 38;
+        set(
+            g,
+            "io_max_concurrency",
+            (nbuffers / backends).clamp(1, 64).to_string(),
+        );
+    }
+    set(g, "huge_pages_status", "off".into());
 }

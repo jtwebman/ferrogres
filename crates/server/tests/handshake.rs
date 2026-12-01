@@ -20,6 +20,7 @@ impl Server {
         let dir = std::env::temp_dir().join(format!("fg{}{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("postgresql.conf"), "").unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -159,7 +160,7 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: one error, the rest skipped until Sync.
+    // Extended protocol: Parse and Bind work, Execute fails (no executor).
     for m in [
         F::Parse {
             name: vec![],
@@ -182,8 +183,9 @@ fn handshake_query_terminate() {
         m.write(&mut s).unwrap();
     }
     let msgs = until_ready(&mut r);
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(error_code(&msgs[0]), Some(&b"0A000"[..]));
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[..2], [B::ParseComplete, B::BindComplete]);
+    assert_eq!(error_code(&msgs[2]), Some(&b"0A000"[..]));
 
     F::Terminate.write(&mut s).unwrap();
     assert!(matches!(wire::read_backend(&mut r), Err(wire::Error::Eof)));

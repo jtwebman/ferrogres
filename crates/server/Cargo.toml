@@ -11,6 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 errors = { path = "../errors" }
+guc = { path = "../guc" }
+parser = { path = "../parser" }
+storage = { path = "../storage" }
 wire = { path = "../wire" }
 
 [lints]
