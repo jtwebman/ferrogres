@@ -55,6 +55,7 @@ pub struct Enable {
     pub hashjoin: bool,
     pub hashagg: bool,
     pub material: bool,
+    pub partition_pruning: bool,
 }
 
 impl Default for Enable {
@@ -69,6 +70,7 @@ impl Default for Enable {
             hashjoin: true,
             hashagg: true,
             material: true,
+            partition_pruning: true,
         }
     }
 }
@@ -95,6 +97,7 @@ impl<'a> Env<'a> {
                 hashjoin: g.bool("enable_hashjoin"),
                 hashagg: g.bool("enable_hashagg"),
                 material: g.bool("enable_material"),
+                partition_pruning: g.bool("enable_partition_pruning"),
             },
         }
     }

@@ -59,6 +59,7 @@ pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 pub(crate) mod inherit;
+mod partprune;
 mod joinpath;
 
 use inherit::expand_inherited_tables;
@@ -1955,6 +1956,31 @@ impl Planner<'_, '_> {
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
+        if let RteKind::Relation {
+            relid,
+            relkind: b'p',
+            ..
+        } = self.q.rte(rti).kind
+            && self.inh.contains_key(&rti)
+            && !qual.is_empty()
+            && self.g.env.is_none_or(|e| e.enable.partition_pruning)
+        {
+            // prune_append_rel_partitions
+            let p = partprune::prune(
+                self.cat,
+                relid,
+                rti,
+                &qual,
+                partprune::Target::Planner,
+                &mut |_| unreachable!("the planner prunes with constants only"),
+            )?;
+            let kids = self.inh.get_mut(&rti).unwrap();
+            kids.retain(|c| p.leaves.contains(&c.relid));
+            if kids.is_empty() {
+                let scan = self.inherited_scan(rti, qual)?;
+                return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+            }
+        }
         Ok((
             match &self.q.rte(rti).kind {
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
