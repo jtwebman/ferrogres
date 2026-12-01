@@ -76,7 +76,10 @@ pub fn read_tuple(c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<Option<H
     }
     let mut buf = Box::new([0u8; BLCKSZ]);
     c.buffers.read(&c.smgr, rel, Fork::Main, tid.0, &mut buf)?;
-    Ok(tuple_on(&buf[..], tid).ok())
+    Ok(tuple_on(&buf[..], tid).ok().map(|mut t| {
+        t.rel = Some(rel);
+        t
+    }))
 }
 
 /// Write back the header fields a delete/update changes.

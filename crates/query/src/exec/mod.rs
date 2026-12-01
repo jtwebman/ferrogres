@@ -736,7 +736,7 @@ impl<'a> Node<'a> {
                 let Some(t) = t? else {
                     return Ok(None);
                 };
-                let vals = t.deform(desc)?;
+                let vals = t.deform(cx.cluster, desc)?;
                 let natts = t.natts();
                 let row: Row = cols
                     .iter()

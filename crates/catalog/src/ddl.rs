@@ -1052,7 +1052,7 @@ impl CatalogSnapshot {
         let mut hits = Vec::new();
         for t in x.scan(loc, &snap)? {
             let t = t?;
-            let vals = t.deform(&desc[..ncols])?;
+            let vals = t.deform(x.cluster(), &desc[..ncols])?;
             if pred(&vals) {
                 hits.push((t.tid, vals));
             }
@@ -1101,7 +1101,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut deps = Vec::new();
         for t in x.scan(depend_loc, &snap)? {
-            let v = t?.deform(&ddesc)?;
+            let v = t?.deform(x.cluster(), &ddesc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             deps.push((
                 g(0),

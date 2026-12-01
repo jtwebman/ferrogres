@@ -522,7 +522,7 @@ impl CatalogSnapshot {
         let snap = x.snapshot();
         let mut out = Vec::new();
         for t in x.scan(loc, &snap)? {
-            let v = t?.deform(&desc)?;
+            let v = t?.deform(x.cluster(), &desc)?;
             let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
             let sub = v[5].as_ref().map_or(0, |d| d.as_i32());
             if (g(3), g(4), sub) == (PG_CLASS, relid, attnum as i32) {

@@ -16,7 +16,7 @@
 //! let desc = bootstrap::desc(bootstrap::PG_DATABASE).unwrap();
 //! let mut scan = c.scan(loc)?;
 //! for tup in &mut scan {
-//!     let values = tup?.deform(&desc)?; // Vec<Option<types::Datum>>
+//!     let values = tup?.deform(&c, &desc)?; // Vec<Option<types::Datum>>, detoasted
 //! }
 //! # Ok::<(), errors::PgError>(())
 //! ```
@@ -28,9 +28,11 @@
 //! multixacts (a non-lock-only multi xmax is an error), subtransactions
 //! (`SUB_COMMITTED` counts as not committed), or pre-9.0 `HEAP_MOVED`.
 //! Missing trailing attributes deform as NULL (`atthasmissing` defaults are
-//! the catalog's job). TOASTed or compressed values are an error (see
-//! `types::varlena`); writers store every value inline (no TOAST), up to
-//! `MaxHeapTupleSize`. Writers don't maintain indexes, the FSM, or hint bits.
+//! the catalog's job). `HeapTuple::deform` returns plain values: compressed
+//! (pglz/lz4) ones are decompressed and external ones read from the TOAST
+//! table ([`toast`], a heap scan per value, no index yet). Writers store
+//! every value inline (no TOAST, P2-6), up to `MaxHeapTupleSize`. Writers
+//! don't maintain indexes, the FSM, or hint bits.
 //!
 //! # Crash safety (none yet)
 //!
@@ -58,6 +60,7 @@ pub mod heapam;
 pub mod page;
 pub mod relmap;
 pub mod smgr;
+pub mod toast;
 pub mod xact;
 pub mod xlog;
 

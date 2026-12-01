@@ -206,7 +206,7 @@ fn scan(x: &Transaction, t: &Table) -> Vec<(Tid, Vec<Option<Datum>>)> {
     x.scan(t.loc, &snap)
         .unwrap()
         .map(|r| r.unwrap())
-        .map(|r| (r.tid, r.deform(&t.desc).unwrap()))
+        .map(|r| (r.tid, r.deform(x.cluster(), &t.desc).unwrap()))
         .collect()
 }
 
@@ -432,7 +432,7 @@ fn mvcc_rules() {
         let mut v: Vec<i32> = x
             .scan(t.loc, snap)
             .unwrap()
-            .map(|r| id_of(&t, &r.unwrap().deform(&t.desc).unwrap()))
+            .map(|r| id_of(&t, &r.unwrap().deform(x.cluster(), &t.desc).unwrap()))
             .collect();
         v.sort();
         v
@@ -471,7 +471,7 @@ fn mvcc_rules() {
         .scan(t.loc, &before)
         .unwrap()
         .map(|r| r.unwrap())
-        .find(|r| id_of(&t, &r.deform(&t.desc).unwrap()) == 1)
+        .find(|r| id_of(&t, &r.deform(b.cluster(), &t.desc).unwrap()) == 1)
         .unwrap()
         .tid;
     heapam::delete(&a, t.loc, row1).unwrap().unwrap();

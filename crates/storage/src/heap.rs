@@ -86,6 +86,9 @@ pub struct HeapTuple {
     pub data: Vec<u8>,
     /// `lp_off`, for error messages.
     lp_off: u16,
+    /// The relation it was read from (set by scans and fetches): where
+    /// `deform` finds the database whose TOAST tables it reads.
+    pub rel: Option<RelFileLocator>,
 }
 
 /// `heap_form_tuple`: a tuple for `desc` from `values` (`None` = NULL),
@@ -196,6 +199,7 @@ impl HeapTuple {
             hoff,
             data,
             lp_off,
+            rel: None,
         })
     }
 
@@ -211,9 +215,32 @@ impl HeapTuple {
 
     /// `heap_deform_tuple`: one value per `desc` entry, `None` for NULL.
     /// `desc` may be a prefix of the relation's columns (later ones are
-    /// never touched, so e.g. a TOASTed `relacl` doesn't matter if you stop
-    /// before it). Columns past the tuple's `natts` read as NULL.
-    pub fn deform(&self, desc: &[Attr]) -> Result<Vec<Option<Datum>>> {
+    /// never touched). Columns past the tuple's `natts` read as NULL.
+    ///
+    /// Values come out plain, like `heap_deform_tuple` + `detoast_attr` on
+    /// every varlena: compressed ones are decompressed and external ones
+    /// fetched from their TOAST table through `c` (see [`crate::toast`]).
+    /// That needs to know where the tuple came from (`self.rel`, set by
+    /// scans and fetches); a tuple without it errors on external values.
+    pub fn deform(&self, c: &Cluster, desc: &[Attr]) -> Result<Vec<Option<Datum>>> {
+        let rel = self.rel;
+        self.deform_with(desc, &mut |ptr| match rel {
+            Some(rel) => crate::toast::detoast(c, rel, ptr),
+            None => Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "out-of-line TOAST values are not supported here"
+            )),
+        })
+    }
+
+    /// [`HeapTuple::deform`] with external TOAST pointers handed to
+    /// `detoast` (which returns the plain value).
+    pub fn deform_with(
+        &self,
+        desc: &[Attr],
+        detoast: &mut dyn FnMut(&types::varlena::External) -> Result<Vec<u8>>,
+    ) -> Result<Vec<Option<Datum>>> {
+        use types::varlena::Varlena;
         let corrupt = || corrupted(self.lp_off, self.data.len());
         let tp = &self.data[self.hoff as usize..];
         let mut off = 0usize;
@@ -245,9 +272,15 @@ impl HeapTuple {
                 }
                 let rest = tp.get(off..).ok_or_else(corrupt)?;
                 let n = types::varlena::total_size(rest).ok_or_else(corrupt)?;
-                let (payload, _) = types::varlena::decode(rest)?;
+                let (v, _) = types::varlena::parse(rest)?;
                 off += n;
-                Datum::from_bytes(payload)
+                match v {
+                    Varlena::Plain(p) => Datum::from_bytes(p),
+                    Varlena::Compressed { tcinfo, data } => {
+                        Datum::from_bytes(types::varlena::decompress(tcinfo, data)?)
+                    }
+                    Varlena::External(ptr) => Datum::from_bytes(detoast(&ptr)?),
+                }
             } else if a.len == -2 {
                 off = off.next_multiple_of(alignby(a.align));
                 let rest = tp.get(off..).ok_or_else(corrupt)?;
@@ -483,6 +516,10 @@ pub enum Vis<'a> {
     Latest,
     /// [`satisfies_mvcc`].
     Mvcc(&'a Transaction, Snapshot),
+    /// `HeapTupleSatisfiesToast` (TOAST chunks): every tuple whose
+    /// inserter isn't known aborted; xmax is ignored, since the value's
+    /// pointer is what decides whether a chunk is still wanted.
+    Toast,
 }
 
 /// Sequential scan over a heap's main fork, yielding visible tuples in
@@ -574,14 +611,20 @@ impl<'a> HeapScan<'a> {
             if start < HEADER_SIZE || start + len > BLCKSZ || len < HEADER_LEN {
                 return Err(corrupted(lp.off, len));
             }
-            let t = HeapTuple::parse(
+            let mut t = HeapTuple::parse(
                 self.page[start..start + len].to_vec(),
                 (self.next_block - 1, self.off),
                 lp.off,
             )?;
+            t.rel = Some(self.rel);
             let ok = match &self.vis {
                 Vis::Latest => visible(&t, self.cluster)?,
                 Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
+                // matches heapam_visibility.c HeapTupleSatisfiesToast
+                Vis::Toast => {
+                    t.infomask & HEAP_XMIN_COMMITTED != 0
+                        || t.infomask & HEAP_XMIN_INVALID == 0 && t.xmin != INVALID_XID
+                }
             };
             if ok {
                 return Ok(Some(t));
@@ -666,7 +709,7 @@ mod tests {
             vec![None; 7],
         ] {
             let t = tuple(form_tuple(&d, &vals).unwrap());
-            assert_eq!(t.deform(&d).unwrap(), vals);
+            assert_eq!(t.deform_with(&d, &mut |_| unreachable!()).unwrap(), vals);
             assert_eq!(t.natts(), 7);
             assert_eq!(t.hoff, 24); // 7 atts: the bitmap fits in byte 23
             assert_eq!(
@@ -708,6 +751,9 @@ mod tests {
             .collect();
         let raw = form_tuple(&d, &vals).unwrap();
         assert_eq!(raw[22], 32); // 23 + 3 bitmap bytes, MAXALIGNed
-        assert_eq!(tuple(raw).deform(&d).unwrap(), vals);
+        assert_eq!(
+            tuple(raw).deform_with(&d, &mut |_| unreachable!()).unwrap(),
+            vals
+        );
     }
 }
