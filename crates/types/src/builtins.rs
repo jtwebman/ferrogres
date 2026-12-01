@@ -865,6 +865,13 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     m.insert("timestamp_time", s1!(|t, _: C| timestamp_time(t)));
     m.insert("timestamptz_time", s1!(timestamptz_time));
     m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
+    // regexp.c `similar_escape`: the pre-v13 SIMILAR TO expansion, non-strict
+    // (a NULL escape means the default `\`).
+    m.insert("similar_escape", |a, _| match &a[0] {
+        None => Ok(None),
+        Some(p) => similar_escape(p.as_bytes(), a[1].as_ref().map(Datum::as_bytes))
+            .map(|r| Some(Datum::from_bytes(r))),
+    });
     // regexp.c: substring(x from pat) and regexp_substr return NULL for
     // "no match".
     m.insert(
