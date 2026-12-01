@@ -443,6 +443,10 @@ struct Db {
     /// `\set filename :abs_srcdir '/data/x'`: the file `COPY ... FROM
     /// :'filename'` reads.
     copy_file: Option<String>,
+    /// Text search catalogs and dictionaries.
+    ts: TsCache,
+    /// `default_text_search_config`.
+    ts_config: String,
 }
 
 type Row<'a> = Vec<(&'a str, &'a [(String, u32, i32)], &'a [V])>;
@@ -471,6 +475,8 @@ impl Db {
             unique: Default::default(),
             copy_file: None,
             out: OutputConfig::default(),
+            ts: new_ts_cache(),
+            ts_config: "pg_catalog.english".into(),
         }
     }
 
@@ -487,6 +493,9 @@ impl Db {
         }
         if v.typ == BOOL {
             return Ok(if d.as_bool() { "t" } else { "f" }.into());
+        }
+        if let Some(s) = self.ts_output(v) {
+            return Ok(s);
         }
         if let Some(&et) = self.cat.elem_of.get(&v.typ) {
             let Some(e) = types::json::builtin_elem(et) else {
@@ -512,6 +521,9 @@ impl Db {
     }
 
     fn input(&self, s: &str, typ: u32, typmod: i32) -> R<V> {
+        if let Some(v) = self.ts_input(s, typ)? {
+            return Ok(v);
+        }
         if let Some(&et) = self.cat.elem_of.get(&typ) {
             let Some(e) = types::json::builtin_elem(et) else {
                 return skip("array of this type");
@@ -543,6 +555,9 @@ impl Db {
         let pr = &self.cat.procs[p];
         if pr.retset || pr.agg {
             return skip(format!("set/agg function {}", pr.name));
+        }
+        if let Some(v) = self.ts_call(&pr.src, pr.ret, pr.strict, &args)? {
+            return Ok(v);
         }
         if let Some(f) = builtin_full(&pr.src) {
             let ds: Vec<Option<Datum>> = args.iter().map(|a| a.d.clone()).collect();
@@ -1194,6 +1209,8 @@ impl Db {
             let texty = |t: u32| t == TEXT || t == UNKNOWN;
             // jsonb || unknown is jsonb_concat
             let jsonb = lv.typ == 3802 || r.typ == 3802;
+            // tsvector || unknown, tsquery || unknown
+            let jsonb = jsonb || [TSVECTOR, TSQUERY].iter().any(|t| *t == lv.typ || *t == r.typ);
             if texty(lv.typ) != texty(r.typ) && !jsonb {
                 // textanycat / anytextcat (polymorphic): `$1 || $2::text`
                 let (Some(_), Some(_)) = (&lv.d, &r.d) else {
@@ -1587,6 +1604,9 @@ impl Db {
     ) -> R<Option<(Vec<String>, Vec<u32>, Vec<Vec<V>>)>> {
         use types::json::funcs as tf;
         use types::jsonb::{self, funcs as jf};
+        if let Some(r) = self.ts_srf(f, row, params)? {
+            return Ok(Some(r));
+        }
         let name = f.funcname.last().unwrap().as_str();
         let srfs = [
             "json_each",
@@ -1894,6 +1914,9 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
     let Some(raw) = stmts.into_iter().next() else {
         return Ok(Res::Nothing);
     };
+    if let Some(r) = db.ts_ddl(&raw.stmt)? {
+        return Ok(r);
+    }
     match raw.stmt {
         Stmt::Transaction(t) => {
             use TransactionStmtKind::*;
@@ -2197,6 +2220,7 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
         }
         // planner switches: results are the same
         n if n.starts_with("enable_") => {}
+        "default_text_search_config" => db.ts_config = value,
         _ => return skip(format!("set {name}")),
     }
     Ok(())
@@ -2638,6 +2662,7 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
         .position(|l| l.starts_with("---") || l.starts_with("-+"))
     {
         let mut cont: Option<String> = None;
+        let mut mcont: Option<(Vec<String>, Vec<bool>)> = None;
         for l in &output[d + 1..] {
             if l.starts_with('(') && l.ends_with(')') && l.contains(" row") {
                 break;
@@ -2658,6 +2683,42 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
             }
             if output[d].find('+').is_none() && l.trim_end().ends_with('+') {
                 cont = Some(l.trim_end().trim_end_matches('+').trim().to_string());
+                continue;
+            }
+            // several columns, some with multi-line values: a '+' just
+            // before a column's end marks a value continued on the next line
+            if output[d].contains('+') && l.is_ascii() {
+                let h = &output[d];
+                let bounds: Vec<usize> = h.char_indices().filter(|c| c.1 == '+').map(|c| c.0).collect();
+                let mut cells = vec![];
+                let mut marks = vec![];
+                let mut st = 0;
+                for j in 0..=bounds.len() {
+                    let end = bounds.get(j).copied().unwrap_or(l.len().max(st));
+                    let raw = l.get(st..end).unwrap_or("");
+                    let mark = raw.ends_with('+') && (j < bounds.len() || l.len() >= h.len());
+                    let txt = if mark { &raw[..raw.len() - 1] } else { raw };
+                    cells.push(txt.trim().to_string());
+                    marks.push(mark);
+                    st = end + 1;
+                }
+                let norm = |c: &str| c.trim().split('\n').map(str::trim).collect::<Vec<_>>().join("\n");
+                let (row, pending) = match mcont.take() {
+                    Some((mut prev, pm)) => {
+                        for j in 0..prev.len().min(cells.len()) {
+                            if pm[j] {
+                                prev[j] = format!("{}\n{}", prev[j], cells[j]);
+                            }
+                        }
+                        (prev, marks)
+                    }
+                    None => (cells, marks),
+                };
+                if pending.iter().any(|m| *m) {
+                    mcont = Some((row, pending));
+                } else {
+                    rows.push(row.iter().map(|c| norm(c)).collect());
+                }
                 continue;
             }
             // split at the column boundaries of the --+-- line (values
@@ -2818,7 +2879,11 @@ fn taint(sql: &str, db: &mut Db) {
     let target = match w.first().map(String::as_str) {
         Some("insert") => w.get(2).cloned(),
         Some("update") | Some("delete") => w.get(1).cloned(),
-        // a skipped CREATE TABLE
+        // a skipped CREATE TABLE; a trigger changes later writes
+        Some("create") if w.get(1).map(String::as_str) == Some("trigger") => {
+            let k = w.iter().position(|x| x == "on");
+            k.and_then(|k| w.get(k + 1).cloned())
+        }
         Some("create") => {
             let k = w.iter().position(|x| x == "table");
             k.and_then(|k| w.get(k + 1).cloned())
@@ -3130,6 +3195,639 @@ fn json_expected() {
         "jsonb_jsonpath",
         "json_encoding",
     ] {
+        failures.extend(run_file_after(name, false, &["test_setup"]).failures);
+    }
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// ---------- text search ----------
+
+use types::tsearch::config::{ConfigRow, DictRow, MapRow, TsCache, TsCatalogData};
+use types::tsearch::dict::{DefArg, DefElem as TsDefElem, DictEnv, Dictionary};
+
+const REGCONFIG: u32 = 3734;
+const REGDICTIONARY: u32 = 3769;
+const TSVECTOR: u32 = 3614;
+const TSQUERY: u32 = 3615;
+
+fn new_ts_cache() -> TsCache {
+    let dir = DictEnv::find_stock_dir().unwrap_or_default();
+    TsCache::new(TsCatalogData::stock(), dir)
+}
+
+/// `stringToQualifiedNameList`, roughly: dot-separated, unquoted parts
+/// lower-cased.
+fn qualified_name(s: &str) -> String {
+    s.split('.')
+        .map(|p| {
+            if p.starts_with('"') && p.ends_with('"') && p.len() >= 2 {
+                p[1..p.len() - 1].replace("\"\"", "\"")
+            } else {
+                p.to_ascii_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn ts_defelem(d: &DefElem) -> R<TsDefElem> {
+    let arg = match &d.arg {
+        None => None,
+        Some(Node::Integer(i)) => Some(DefArg::Int(*i)),
+        Some(Node::Float(s)) => Some(DefArg::Float(s.clone())),
+        Some(Node::Boolean(b)) => Some(DefArg::Bool(*b)),
+        Some(Node::String(s)) => Some(DefArg::Str(s.clone())),
+        Some(Node::TypeName(t)) => Some(DefArg::Str(t.names.join("."))),
+        Some(Node::List(l)) => Some(DefArg::Str(
+            l.iter()
+                .map(|n| match n {
+                    Node::String(s) => Ok(s.clone()),
+                    _ => skip("defelem list"),
+                })
+                .collect::<R<Vec<_>>>()?
+                .join("."),
+        )),
+        _ => return skip("defelem arg"),
+    };
+    Ok(TsDefElem {
+        name: d.defname.clone(),
+        arg,
+    })
+}
+
+fn names_str(n: &[String]) -> String {
+    n.join(".")
+}
+
+impl Db {
+    fn ts_dict_oid(&self, name: &str) -> R<u32> {
+        self.ts.data.dict_oid(name).map_or_else(
+            || {
+                Err(errors::error!(
+                    errors::sqlstate::UNDEFINED_OBJECT,
+                    "text search dictionary \"%s\" does not exist",
+                    name
+                )
+                .into())
+            },
+            Ok,
+        )
+    }
+    fn ts_config_oid(&self, name: &str) -> R<u32> {
+        self.ts.data.config_oid(name).map_or_else(
+            || {
+                Err(errors::error!(
+                    errors::sqlstate::UNDEFINED_OBJECT,
+                    "text search configuration \"%s\" does not exist",
+                    name
+                )
+                .into())
+            },
+            Ok,
+        )
+    }
+
+    /// regconfig / regdictionary input.
+    fn ts_input(&self, s: &str, typ: u32) -> R<Option<V>> {
+        if typ != REGCONFIG && typ != REGDICTIONARY {
+            return Ok(None);
+        }
+        let oid = if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().unwrap_or(0)
+        } else {
+            let n = qualified_name(s.trim());
+            if typ == REGCONFIG {
+                self.ts_config_oid(&n)?
+            } else {
+                self.ts_dict_oid(&n)?
+            }
+        };
+        Ok(Some(V {
+            typ,
+            typmod: -1,
+            d: Some(Datum::from_oid(oid)),
+        }))
+    }
+
+    fn ts_name(&self, typ: u32, oid: u32) -> String {
+        let n = if typ == REGCONFIG {
+            self.ts.data.configs.iter().find(|c| c.oid == oid).map(|c| c.name.clone())
+        } else {
+            self.ts.data.dicts.iter().find(|c| c.oid == oid).map(|c| c.name.clone())
+        };
+        n.map_or_else(
+            || oid.to_string(),
+            |n| String::from_utf8_lossy(&types::quote_identifier(n.as_bytes())).into_owned(),
+        )
+    }
+
+    fn ts_output(&self, v: &V) -> Option<String> {
+        let d = v.d.as_ref()?;
+        match v.typ {
+            REGCONFIG | REGDICTIONARY => Some(self.ts_name(v.typ, d.as_oid())),
+            3770 => {
+                // regdictionary[]
+                let e = types::array::Elem {
+                    typ: REGDICTIONARY,
+                    len: 4,
+                    byval: true,
+                    align: b'i',
+                    delim: b',',
+                };
+                types::array::array_out(d.as_bytes(), &e, &mut |x| {
+                    Ok(self.ts_name(REGDICTIONARY, x.as_oid()))
+                })
+                .ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn ts_default_config(&self) -> R<u32> {
+        self.ts_config_oid(&qualified_name(&self.ts_config))
+    }
+
+    fn text_array(items: Vec<Vec<u8>>) -> V {
+        V {
+            typ: 1009,
+            typmod: -1,
+            d: Some(
+                types::array::Array::from_items(
+                    TEXT,
+                    items.into_iter().map(|w| Some(Datum::from_bytes(w))).collect(),
+                )
+                .encode(&types::json::builtin_elem(TEXT).unwrap()),
+            ),
+        }
+    }
+
+    /// Runs `sql` (a SELECT) for ts_stat / ts_rewrite.
+    fn ts_subquery(&self, sql: &[u8]) -> R<Vec<Vec<V>>> {
+        let sql = String::from_utf8_lossy(sql).into_owned();
+        let stmts = parse(&sql)?;
+        let Some(Stmt::Select(s)) = stmts.into_iter().next().map(|r| r.stmt) else {
+            return skip("ts subquery");
+        };
+        Ok(select(self, &s)?.1)
+    }
+
+    /// Text search built-ins needing configurations or dictionaries.
+    fn ts_call(&self, src: &str, ret: u32, strict: bool, args: &[V]) -> R<Option<V>> {
+        let null = |t| Ok(Some(V::null(t)));
+        if let Some((f, has_cfg)) = types::tsearch::registry::builtin_ts(src) {
+            if strict && args.iter().any(|a| a.d.is_none()) {
+                return null(ret);
+            }
+            let (oid, rest) = if has_cfg {
+                (args[0].d.as_ref().unwrap().as_oid(), &args[1..])
+            } else {
+                (self.ts_default_config()?, args)
+            };
+            let cfg = self.ts.config(oid)?;
+            let ds: Vec<Datum> = rest.iter().map(|a| a.d.clone().unwrap()).collect();
+            let d = f(&cfg, &ds, &mut Vec::new())?;
+            return Ok(Some(V {
+                typ: ret,
+                typmod: -1,
+                d: Some(d),
+            }));
+        }
+        match src {
+            "ts_lexize" => {
+                if args.iter().any(|a| a.d.is_none()) {
+                    return null(ret);
+                }
+                let dict = self.ts.dictionary(args[0].d.as_ref().unwrap().as_oid())?;
+                let r = types::tsearch::dict::ts_lexize(&dict, args[1].d.as_ref().unwrap().as_bytes())?;
+                Ok(Some(match r {
+                    None => V::null(ret),
+                    Some(l) => Self::text_array(l),
+                }))
+            }
+            "get_current_ts_config" => Ok(Some(V {
+                typ: REGCONFIG,
+                typmod: -1,
+                d: Some(Datum::from_oid(self.ts_default_config()?)),
+            })),
+            "tsquery_rewrite_query" => {
+                if args.iter().any(|a| a.d.is_none()) {
+                    return null(ret);
+                }
+                let q = args[0].d.as_ref().unwrap().as_bytes().to_vec();
+                if types::tsearch::tsquery::numnode(&q) == 0 {
+                    return Ok(Some(args[0].clone()));
+                }
+                let rows = self.ts_subquery(args[1].d.as_ref().unwrap().as_bytes())?;
+                if rows.first().is_some_and(|r| r.len() != 2 || r.iter().any(|v| v.typ != TSQUERY)) {
+                    return Err(errors::error!(
+                        errors::sqlstate::INVALID_PARAMETER_VALUE,
+                        "ts_rewrite query must return two tsquery columns"
+                    )
+                    .into());
+                }
+                let pairs = rows.into_iter().map(|r| {
+                    (
+                        r[0].d.as_ref().map(|d| d.as_bytes().to_vec()),
+                        r[1].d.as_ref().map(|d| d.as_bytes().to_vec()),
+                    )
+                });
+                let out = types::tsearch::tsquery::tsquery_rewrite_rows(&q, pairs)?;
+                Ok(Some(V {
+                    typ: TSQUERY,
+                    typmod: -1,
+                    d: Some(Datum::from_bytes(out)),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Text search set-returning functions.
+    #[allow(clippy::type_complexity)]
+    fn ts_srf(&self, f: &FuncCall, row: &Row, params: &[V]) -> R<Option<(Vec<String>, Vec<u32>, Vec<Vec<V>>)>> {
+        let name = f.funcname.last().unwrap().as_str();
+        if !["unnest", "ts_parse", "ts_token_type", "ts_debug", "ts_stat"].contains(&name) {
+            return Ok(None);
+        }
+        let args = self.eval_args(name, f, row, params)?;
+        if name == "unnest" && args.first().map(|a| a.typ) != Some(TSVECTOR) {
+            return Ok(None);
+        }
+        let (p, args) = self.resolve_and_coerce(name, args, f.func_variadic)?;
+        let src = self.cat.procs[p].src.clone();
+        let t = |b: &[u8]| V {
+            typ: TEXT,
+            typmod: -1,
+            d: Some(Datum::from_bytes(b.to_vec())),
+        };
+        let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        if args.iter().any(|a| a.d.is_none()) {
+            return Ok(Some((vec!["x".into()], vec![TEXT], vec![])));
+        }
+        let d = |i: usize| args[i].d.clone().unwrap();
+        let check_parser = |i: usize| -> R<()> {
+            let a = &args[i];
+            let ok = if a.typ == 26 {
+                d(i).as_oid() == 3722
+            } else {
+                let n = qualified_name(&String::from_utf8_lossy(d(i).as_bytes()));
+                n == "default" || n == "pg_catalog.default"
+            };
+            if ok {
+                Ok(())
+            } else {
+                skip("text search parser")
+            }
+        };
+        Ok(Some(match src.as_str() {
+            "tsvector_unnest" => {
+                let rows = types::tsearch::tsvector::unnest(d(0).as_bytes())
+                    .map(|(w, pos, wt)| {
+                        let (p, q) = match (pos, wt) {
+                            (Some(p), Some(w)) => {
+                                let (a, b) = types::tsearch::tsvector::unnest_arrays(&p, &w);
+                                (
+                                    V {
+                                        typ: 1005,
+                                        typmod: -1,
+                                        d: Some(a),
+                                    },
+                                    V {
+                                        typ: 1009,
+                                        typmod: -1,
+                                        d: Some(b),
+                                    },
+                                )
+                            }
+                            _ => (V::null(1005), V::null(1009)),
+                        };
+                        vec![t(&w), p, q]
+                    })
+                    .collect();
+                (cols(&["lexeme", "positions", "weights"]), vec![TEXT, 1005, 1009], rows)
+            }
+            "ts_parse_byname" | "ts_parse_byid" => {
+                check_parser(0)?;
+                let rows = types::tsearch::wparser::parse(d(1).as_bytes())
+                    .into_iter()
+                    .map(|(ty, tok)| vec![int4(ty), t(tok)])
+                    .collect();
+                (cols(&["tokid", "token"]), vec![23, TEXT], rows)
+            }
+            "ts_token_type_byname" | "ts_token_type_byid" => {
+                check_parser(0)?;
+                let rows = types::tsearch::wparser::token_types()
+                    .map(|(i, a, ds)| vec![int4(i), t(a.as_bytes()), t(ds.as_bytes())])
+                    .collect();
+                (cols(&["tokid", "alias", "description"]), vec![23, TEXT, TEXT], rows)
+            }
+            "ts_stat1" | "ts_stat2" => {
+                let rows = self.ts_subquery(d(0).as_bytes())?;
+                let mut st = types::tsearch::tsvector::TsStat::new(
+                    (args.len() > 1).then(|| d(1)).as_ref().map(|x| x.as_bytes()),
+                );
+                for r in rows {
+                    if let Some(x) = &r[0].d {
+                        st.accum(x.as_bytes());
+                    }
+                }
+                let rows = st
+                    .rows()
+                    .map(|(w, nd, ne)| vec![t(w), int4(nd), int4(ne)])
+                    .collect();
+                (cols(&["word", "ndoc", "nentry"]), vec![TEXT, 23, 23], rows)
+            }
+            _ => {
+                // ts_debug: a SQL function in stock
+                let (cfg_oid, text) = if args.len() == 2 {
+                    (d(0).as_oid(), d(1))
+                } else {
+                    (self.ts_default_config()?, d(0))
+                };
+                let cfg = self.ts.config(cfg_oid)?;
+                let name_of = |oid: u32| self.ts_name(REGDICTIONARY, oid);
+                let rows = types::tsearch::config::ts_debug(&cfg, text.as_bytes(), &name_of)?
+                    .into_iter()
+                    .map(|(alias, descr, tok, dicts, dict, lex)| {
+                        let e = types::array::Elem {
+                            typ: REGDICTIONARY,
+                            len: 4,
+                            byval: true,
+                            align: b'i',
+                            delim: b',',
+                        };
+                        let oids: Vec<Option<Datum>> = dicts
+                            .iter()
+                            .map(|n| Some(Datum::from_oid(self.ts.data.dict_oid(n).unwrap_or(0))))
+                            .collect();
+                        let da = types::array::Array::from_items(REGDICTIONARY, oids).encode(&e);
+                        vec![
+                            t(alias.as_bytes()),
+                            t(descr.as_bytes()),
+                            t(&tok),
+                            V {
+                                typ: 3770,
+                                typmod: -1,
+                                d: Some(da),
+                            },
+                            match dict {
+                                Some(n) => V {
+                                    typ: REGDICTIONARY,
+                                    typmod: -1,
+                                    d: Some(Datum::from_oid(self.ts.data.dict_oid(&n).unwrap_or(0))),
+                                },
+                                None => V::null(REGDICTIONARY),
+                            },
+                            match lex {
+                                Some(l) => Self::text_array(l),
+                                None => V::null(1009),
+                            },
+                        ]
+                    })
+                    .collect();
+                (
+                    cols(&["alias", "description", "token", "dictionaries", "dictionary", "lexemes"]),
+                    vec![TEXT, TEXT, TEXT, 3770, REGDICTIONARY, 1009],
+                    rows,
+                )
+            }
+        }))
+    }
+
+    fn ts_verify(&self, tmpl: u32, opts: &[TsDefElem]) -> R<()> {
+        let Some(t) = self.ts.data.templates.iter().find(|t| t.oid == tmpl) else {
+            return skip("template");
+        };
+        if let Some(init) = &t.init {
+            let lookup = |n: &str| -> types::Result<std::sync::Arc<Dictionary>> {
+                let oid = self.ts.data.dict_oid(n).ok_or_else(|| {
+                    errors::error!(
+                        errors::sqlstate::UNDEFINED_OBJECT,
+                        "text search dictionary \"%s\" does not exist",
+                        n
+                    )
+                })?;
+                self.ts.dictionary(oid)
+            };
+            let env = DictEnv {
+                tsearch_data: self.ts.tsearch_data.clone(),
+                lookup_dict: &lookup,
+            };
+            Dictionary::init(init, opts, &env)?;
+        }
+        Ok(())
+    }
+
+    fn ts_next_oid(&self) -> u32 {
+        let d = self.ts.data.dicts.iter().map(|x| x.oid);
+        let c = self.ts.data.configs.iter().map(|x| x.oid);
+        d.chain(c).max().unwrap_or(30000).max(30000) + 1
+    }
+
+    /// CREATE/ALTER/DROP TEXT SEARCH ... (tsearchcmds.c).
+    fn ts_ddl(&mut self, stmt: &Stmt) -> R<Option<Res>> {
+        match stmt {
+            Stmt::Define(d) if d.kind == ObjectType::TsDictionary => {
+                let name = d.defnames.last().unwrap().clone();
+                let mut tmpl = None;
+                let mut opts = vec![];
+                for e in &d.definition {
+                    let e = ts_defelem(e)?;
+                    if e.name == "template" {
+                        let n = qualified_name(&e.get_string()?);
+                        let t = self.ts.data.templates.iter().find(|t| t.name == n).map(|t| t.oid);
+                        tmpl = Some(t.map_or_else(
+                            || {
+                                Err(errors::error!(
+                                    errors::sqlstate::UNDEFINED_OBJECT,
+                                    "text search template \"%s\" does not exist",
+                                    n
+                                ))
+                            },
+                            Ok,
+                        )?);
+                    } else {
+                        opts.push(e);
+                    }
+                }
+                let Some(tmpl) = tmpl else {
+                    return Err(errors::error!(
+                        errors::sqlstate::INVALID_OBJECT_DEFINITION,
+                        "text search template is required"
+                    )
+                    .into());
+                };
+                self.ts_verify(tmpl, &opts)?;
+                let oid = self.ts_next_oid();
+                let options = if opts.is_empty() {
+                    None
+                } else {
+                    Some(types::tsearch::dict::serialize_deflist(&opts)?)
+                };
+                self.ts.data.dicts.push(DictRow {
+                    oid,
+                    name,
+                    schema: "public".into(),
+                    template: tmpl,
+                    options,
+                });
+                self.ts.invalidate();
+                Ok(Some(Res::Nothing))
+            }
+            Stmt::Define(d) if d.kind == ObjectType::TsConfiguration => {
+                let name = d.defnames.last().unwrap().clone();
+                let oid = self.ts_next_oid();
+                let mut maps = vec![];
+                for e in &d.definition {
+                    let e = ts_defelem(e)?;
+                    match e.name.as_str() {
+                        "copy" => {
+                            let src = self.ts_config_oid(&qualified_name(&e.get_string()?))?;
+                            maps = self
+                                .ts
+                                .data
+                                .maps
+                                .iter()
+                                .filter(|m| m.cfg == src)
+                                .map(|m| MapRow { cfg: oid, ..*m })
+                                .collect();
+                        }
+                        "parser" => {}
+                        _ => return skip("ts config option"),
+                    }
+                }
+                self.ts.data.configs.push(ConfigRow {
+                    oid,
+                    name,
+                    schema: "public".into(),
+                    parser: 3722,
+                });
+                self.ts.data.maps.extend(maps);
+                Ok(Some(Res::Nothing))
+            }
+            Stmt::AlterTSDictionary(a) => {
+                let oid = self.ts_dict_oid(&names_str(&a.dictname))?;
+                let row = self.ts.data.dicts.iter().find(|d| d.oid == oid).unwrap().clone();
+                let mut opts = match &row.options {
+                    Some(o) => types::tsearch::dict::deserialize_deflist(o.as_bytes())?,
+                    None => vec![],
+                };
+                for e in &a.options {
+                    let e = ts_defelem(e)?;
+                    opts.retain(|o| o.name != e.name);
+                    if e.arg.is_some() {
+                        opts.push(e);
+                    }
+                }
+                self.ts_verify(row.template, &opts)?;
+                let options = if opts.is_empty() {
+                    None
+                } else {
+                    Some(types::tsearch::dict::serialize_deflist(&opts)?)
+                };
+                self.ts.data.dicts.iter_mut().find(|d| d.oid == oid).unwrap().options = options;
+                self.ts.invalidate();
+                Ok(Some(Res::Nothing))
+            }
+            Stmt::AlterTSConfiguration(a) => {
+                use AlterTSConfigType::*;
+                let cfg = self.ts_config_oid(&names_str(&a.cfgname))?;
+                // getTokenTypes
+                let mut tokens: Vec<(i32, String)> = vec![];
+                for t in &a.tokentype {
+                    if tokens.iter().any(|x| &x.1 == t) {
+                        continue;
+                    }
+                    let Some(i) = types::tsearch::wparser::TOK_ALIAS.iter().position(|x| x == t).filter(|&i| i > 0)
+                    else {
+                        return Err(errors::error!(
+                            errors::sqlstate::INVALID_PARAMETER_VALUE,
+                            "token type \"%s\" does not exist",
+                            t.clone()
+                        )
+                        .into());
+                    };
+                    tokens.push((i as i32, t.clone()));
+                }
+                if a.kind == DropMapping {
+                    for (num, tname) in &tokens {
+                        let before = self.ts.data.maps.len();
+                        self.ts.data.maps.retain(|m| !(m.cfg == cfg && m.tokentype == *num));
+                        if before == self.ts.data.maps.len() && !a.missing_ok {
+                            return Err(errors::error!(
+                                errors::sqlstate::UNDEFINED_OBJECT,
+                                "mapping for token type \"%s\" does not exist",
+                                tname.clone()
+                            )
+                            .into());
+                        }
+                    }
+                    return Ok(Some(Res::Nothing));
+                }
+                if a.override_ {
+                    for (num, _) in &tokens {
+                        self.ts.data.maps.retain(|m| !(m.cfg == cfg && m.tokentype == *num));
+                    }
+                }
+                let dicts = a
+                    .dicts
+                    .iter()
+                    .map(|n| self.ts_dict_oid(&names_str(n)))
+                    .collect::<R<Vec<_>>>()?;
+                if a.replace {
+                    let (old, new) = (dicts[0], dicts[1]);
+                    for m in self.ts.data.maps.iter_mut() {
+                        if m.cfg == cfg
+                            && (tokens.is_empty() || tokens.iter().any(|t| t.0 == m.tokentype))
+                            && m.dict == old
+                        {
+                            m.dict = new;
+                        }
+                    }
+                } else {
+                    for (num, _) in &tokens {
+                        for (j, &dict) in dicts.iter().enumerate() {
+                            self.ts.data.maps.push(MapRow {
+                                cfg,
+                                tokentype: *num,
+                                seqno: j as i32 + 1,
+                                dict,
+                            });
+                        }
+                    }
+                }
+                Ok(Some(Res::Nothing))
+            }
+            Stmt::Drop(d)
+                if matches!(d.remove_type, ObjectType::TsConfiguration | ObjectType::TsDictionary) =>
+            {
+                Ok(Some(Res::Nothing))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The text search files.
+#[test]
+fn tsearch_expected() {
+    if DictEnv::find_stock_dir().is_none() {
+        eprintln!("skipping: stock tsearch_data (build/pg-install) not found");
+        return;
+    }
+    let mut failures = vec![];
+    for name in ["tstypes", "tsearch", "tsdicts"] {
         failures.extend(run_file_after(name, false, &["test_setup"]).failures);
     }
     if std::env::var("SHOW_FAILS").is_ok() {
