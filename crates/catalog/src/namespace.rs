@@ -32,6 +32,11 @@ pub mod fgc {
     pub const NAME_EXISTS: u32 = 0x0004;
     pub const NAME_VISIBLE: u32 = 0x0008;
     pub const ARGCOUNT_MATCH: u32 = 0x0010;
+    pub const ARGNAMES_MATCH: u32 = 0x0020;
+    pub const ARGNAMES_NONDUP: u32 = 0x0040;
+    pub const ARGNAMES_ALL: u32 = 0x0080;
+    pub const ARGNAMES_VALID: u32 = 0x0100;
+    pub const VARIADIC_FAIL: u32 = 0x0200;
 }
 
 /// One candidate function or operator (`struct _FuncCandidateList`).
@@ -49,6 +54,9 @@ pub struct FuncCandidate {
     pub nvargs: usize,
     /// How many trailing args come from defaults.
     pub ndargs: usize,
+    /// Named-notation calls: the parameter index of each call argument
+    /// (positional, named, then defaulted); `args` is in this order.
+    pub argnumbers: Option<Vec<usize>>,
 }
 
 /// Options of `FuncnameGetCandidates`.
@@ -266,7 +274,7 @@ impl CatalogSnapshot {
     /// `FuncnameGetCandidates` for positional calls: the functions a call
     /// `names(nargs args)` could mean, earlier namespaces hiding identical
     /// signatures in later ones. `nargs: None` = any argument count. Also
-    /// returns the `fgc` flags. Named-argument calls aren't supported yet.
+    /// returns the `fgc` flags.
     pub fn func_candidates(
         &self,
         sp: &SearchPath,
@@ -274,7 +282,20 @@ impl CatalogSnapshot {
         nargs: Option<usize>,
         opts: FuncOpts,
     ) -> Result<(Vec<FuncCandidate>, u32)> {
-        // ponytail: no argnames (MatchNamedCall); needs pg_proc.proargnames.
+        self.func_candidates_named(sp, names, nargs, &[], opts)
+    }
+
+    /// `FuncnameGetCandidates` with `argnames`, the names of the last
+    /// `argnames.len()` of the `nargs` call arguments (distinct; empty for
+    /// a positional call).
+    pub fn func_candidates_named(
+        &self,
+        sp: &SearchPath,
+        names: &[&str],
+        nargs: Option<usize>,
+        argnames: &[&str],
+        opts: FuncOpts,
+    ) -> Result<(Vec<FuncCandidate>, u32)> {
         let mut flags = 0;
         let (schema, name) = self.deconstruct_qualified_name(names)?;
         let nsp = match schema {
@@ -314,22 +335,51 @@ impl CatalogSnapshot {
                 _ => &p.proargtypes,
             };
             let pronargs = argtypes.len();
-            let variadic =
-                nargs.is_some_and(|n| pronargs <= n) && opts.expand_variadic && p.provariadic != 0;
-            any_special |= variadic;
-            let use_defaults = nargs.is_some_and(|n| pronargs > n) && opts.expand_defaults;
-            if use_defaults {
-                if n + (p.pronargdefaults as usize) < pronargs {
+            let mut argnumbers = None;
+            let (variadic, use_defaults);
+            if !argnames.is_empty() {
+                // Named or mixed notation.
+                use_defaults = pronargs > n && opts.expand_defaults;
+                if use_defaults && n + (p.pronargdefaults as usize) < pronargs {
                     continue;
                 }
+                if pronargs != n && !use_defaults {
+                    continue;
+                }
+                flags |= fgc::ARGCOUNT_MATCH;
+                let Some(a) = match_named_call(p, n, argnames, opts, pronargs, &mut flags) else {
+                    continue;
+                };
+                // Checked after the name match, for the VARIADIC hint.
+                if p.provariadic != 0 && opts.expand_variadic {
+                    continue;
+                }
+                argnumbers = Some(a);
+                variadic = false;
+                flags |= fgc::ARGNAMES_VALID;
                 any_special = true;
+            } else {
+                variadic = nargs.is_some_and(|n| pronargs <= n)
+                    && opts.expand_variadic
+                    && p.provariadic != 0;
+                any_special |= variadic;
+                use_defaults = nargs.is_some_and(|n| pronargs > n) && opts.expand_defaults;
+                if use_defaults {
+                    if n + (p.pronargdefaults as usize) < pronargs {
+                        continue;
+                    }
+                    any_special = true;
+                }
+                if nargs.is_some_and(|n| pronargs != n) && !variadic && !use_defaults {
+                    continue;
+                }
+                flags |= fgc::ARGCOUNT_MATCH;
             }
-            if nargs.is_some_and(|n| pronargs != n) && !variadic && !use_defaults {
-                continue;
-            }
-            flags |= fgc::ARGCOUNT_MATCH;
             let effective = pronargs.max(n);
-            let mut args = argtypes.clone();
+            let mut args = match &argnumbers {
+                Some(a) => a.iter().map(|&i| argtypes[i]).collect(),
+                None => argtypes.clone(),
+            };
             let nvargs = if variadic {
                 args.truncate(pronargs - 1);
                 args.resize(effective, p.provariadic);
@@ -344,6 +394,7 @@ impl CatalogSnapshot {
                 args,
                 nvargs,
                 ndargs: if use_defaults { pronargs - n } else { 0 },
+                argnumbers,
             };
             if !out.is_empty() && (any_special || nsp.is_none()) {
                 // Conflicts adjoin in index order unless a special match
@@ -470,9 +521,71 @@ impl CatalogSnapshot {
                 args: vec![o.oprleft, o.oprright],
                 nvargs: 0,
                 ndargs: 0,
+                argnumbers: None,
             });
         }
         out.reverse();
         Ok((out, flags))
     }
+}
+
+/// `MatchNamedCall`: does `p` have all of `argnames` (the last of `nargs`
+/// call arguments), none of them also given positionally, and defaults
+/// for the rest? Returns the parameter index of each call argument,
+/// defaulted ones appended in order.
+fn match_named_call(
+    p: &crate::PgProc,
+    nargs: usize,
+    argnames: &[&str],
+    opts: FuncOpts,
+    pronargs: usize,
+    flags: &mut u32,
+) -> Option<Vec<usize>> {
+    let names = p.proargnames.as_ref()?;
+    let numpos = nargs - argnames.len();
+    let mut argnumbers: Vec<usize> = (0..numpos).collect();
+    let mut given = vec![false; names.len().max(pronargs)];
+    given[..numpos].fill(true);
+    let mut twice = false;
+    for &name in argnames {
+        let mut pp = 0;
+        let mut found = false;
+        for (i, n) in names.iter().enumerate() {
+            // Input parameters only, unless OUT ones are included.
+            if !opts.include_out_arguments
+                && let Some(m) = &p.proargmodes
+                && !matches!(m.get(i), Some(b'i' | b'b' | b'v'))
+            {
+                continue;
+            }
+            if n == name {
+                twice |= given[pp];
+                given[pp] = true;
+                argnumbers.push(pp);
+                found = true;
+                break;
+            }
+            pp += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+    *flags |= fgc::ARGNAMES_MATCH;
+    if twice {
+        return None;
+    }
+    *flags |= fgc::ARGNAMES_NONDUP;
+    let first_default = pronargs - p.pronargdefaults as usize;
+    for pp in numpos..pronargs {
+        if given[pp] {
+            continue;
+        }
+        if pp < first_default {
+            return None;
+        }
+        argnumbers.push(pp);
+    }
+    *flags |= fgc::ARGNAMES_ALL;
+    Some(argnumbers)
 }
