@@ -13,6 +13,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "difftest"
+version = "0.1.0"
+dependencies = [
+ "parser",
+ "wire",
+]
+
+[[package]]
 name = "errors"
 version = "0.1.0"
 
