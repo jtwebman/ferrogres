@@ -98,6 +98,7 @@ fn parse_format<I>(
     s: &[u8],
     kws: &'static [Kw<I>],
     dch: bool,
+    std: bool,
     mut on_kw: impl FnMut(&I) -> Result<()>,
 ) -> Result<Vec<Node<I>>> {
     let mut out = vec![];
@@ -128,7 +129,24 @@ fn parse_format<I>(
             }
             out.push(Node::Action(kw, suffix));
         } else if i < s.len() {
-            if s[i] == b'"' {
+            if std && s[i] != b'"' {
+                // standard mode: only these separators
+                if !b"-./,':; ".contains(&s[i]) {
+                    let n = mblen(s, i);
+                    return Err(error!(
+                        fmt_err(),
+                        "invalid datetime format separator: \"%s\"",
+                        lossy(&s[i..i + n])
+                    ));
+                }
+                let kind = if s[i] == b' ' {
+                    Kind::Space
+                } else {
+                    Kind::Separator
+                };
+                out.push(Node::Text(kind, vec![s[i]]));
+                i += 1;
+            } else if s[i] == b'"' {
                 i += 1;
                 while i < s.len() {
                     if s[i] == b'"' {
@@ -286,7 +304,33 @@ static DCH: &[Kw<Dk>] = dch_keywords![
 ];
 
 fn dch_parse(fmt: &[u8]) -> Vec<Node<Dk>> {
-    parse_format(fmt, DCH, true, |_| Ok(())).expect("date/time pictures always parse")
+    parse_format(fmt, DCH, true, false, |_| Ok(())).expect("date/time pictures always parse")
+}
+
+/// `DCH_datetime_type` flags.
+const DCH_DATED: u32 = 0x01;
+const DCH_TIMED: u32 = 0x02;
+const DCH_ZONED: u32 = 0x04;
+
+/// `DCH_datetime_type`: which kinds of fields a picture has.
+fn dch_datetime_type(nodes: &[Node<Dk>]) -> u32 {
+    use Dk::*;
+    let mut flags = 0;
+    for n in nodes {
+        let Node::Action(k, _) = n else { continue };
+        flags |= match k.id {
+            A_M | P_M | a_m | p_m | AM | PM | am | pm | HH | HH12 | HH24 | MI | SS | MS | US
+            | FF1 | FF2 | FF3 | FF4 | FF5 | FF6 | SSSS => DCH_TIMED,
+            tz | TZ | OF | TZH | TZM => DCH_ZONED,
+            A_D | B_C | a_d | b_c | AD | BC | ad | bc | MONTH | Month | month | MON | Mon
+            | mon | MM | DAY | Day | day | DY | Dy | dy | DDD | IDDD | DD | D | ID | WW | Q
+            | CC | Y_YYY | YYYY | IYYY | YYY | IYY | YY | IY | Y | I | RM | rm | W | J => {
+                DCH_DATED
+            }
+            _ => 0,
+        };
+    }
+    flags
 }
 
 const MONTHS_FULL: [&str; 12] = [
@@ -952,8 +996,9 @@ fn dch_from_char(
     inp: &[u8],
     out: &mut TmFromChar,
     cfg: &DateTimeConfig,
+    std: bool,
 ) -> Result<()> {
-    let mut fx_mode = false;
+    let mut fx_mode = std;
     let mut extra_skip: i32 = 0;
     let mut f = FromChar { inp, s: 0, nodes };
     let mut n = 0;
@@ -966,8 +1011,19 @@ fn dch_from_char(
             }
         }
         let (kw, sfx) = match &nodes[n] {
-            Node::Text(Kind::Space | Kind::Separator, _) => {
-                if !fx_mode {
+            Node::Text(Kind::Space | Kind::Separator, ch) => {
+                if std {
+                    // standard mode: separators must match exactly
+                    if f.at(f.s) == ch[0] {
+                        f.s += 1;
+                    } else {
+                        return Err(error!(
+                            fmt_err(),
+                            "unmatched format separator \"%c\"",
+                            ch[0] as char
+                        ));
+                    }
+                } else if !fx_mode {
                     extra_skip -= 1;
                     let c = f.at(f.s);
                     if is_space(c) || is_separator_char(c) {
@@ -980,11 +1036,22 @@ fn dch_from_char(
                 n += 1;
                 continue;
             }
-            Node::Text(Kind::Char, _) => {
+            Node::Text(Kind::Char, ch) => {
                 if !fx_mode && extra_skip > 0 {
                     extra_skip -= 1;
                 } else if f.s < inp.len() {
-                    f.s += mblen(inp, f.s);
+                    let len = mblen(inp, f.s);
+                    // strncmp(s, n->character, chlen)
+                    let a = &inp[f.s..(f.s + len).min(inp.len())];
+                    let b = &ch[..len.min(ch.len())];
+                    if std && (a != b || (ch.len() < len && a.len() > ch.len())) {
+                        return Err(error!(
+                            fmt_err(),
+                            "unmatched format character \"%s\"",
+                            lossy(ch)
+                        ));
+                    }
+                    f.s += len;
                 }
                 n += 1;
                 continue;
@@ -1237,6 +1304,24 @@ fn dch_from_char(
         }
         n += 1;
     }
+    // standard mode: no unmatched pattern, no trailing characters
+    if std {
+        if n < nodes.len() {
+            return Err(error!(
+                fmt_err(),
+                "input string is too short for datetime format"
+            ));
+        }
+        while f.s < inp.len() && is_space(inp[f.s]) {
+            f.s += 1;
+        }
+        if f.s < inp.len() {
+            return Err(error!(
+                fmt_err(),
+                "trailing characters remain in input string after datetime format"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1280,6 +1365,18 @@ fn do_to_timestamp(
     fmt: &[u8],
     cfg: &DateTimeConfig,
 ) -> Result<(Tm, Fsec, Option<i32>, i32)> {
+    do_to_timestamp_std(date_txt, fmt, cfg, false).map(|r| (r.0, r.1, r.2, r.3))
+}
+
+/// [`do_to_timestamp`] with standard mode, also returning the picture's
+/// `DCH_datetime_type` flags.
+fn do_to_timestamp_std(
+    date_txt: &[u8],
+    fmt: &[u8],
+    cfg: &DateTimeConfig,
+    std: bool,
+) -> Result<(Tm, Fsec, Option<i32>, i32, u32)> {
+    let mut flags = 0;
     let date_str = lossy(date_txt);
     let mut tm = Tm {
         mday: 1,
@@ -1290,7 +1387,13 @@ fn do_to_timestamp(
     let mut fmask = 0;
     let mut tmfc = TmFromChar::default();
     if !fmt.is_empty() {
-        dch_from_char(&dch_parse(fmt), date_txt, &mut tmfc, cfg)?;
+        let nodes = if std {
+            parse_format(fmt, DCH, true, true, |_| Ok(()))?
+        } else {
+            dch_parse(fmt)
+        };
+        dch_from_char(&nodes, date_txt, &mut tmfc, cfg, std)?;
+        flags = dch_datetime_type(&nodes);
     }
     let overflow = || date_time_parse_error(&DtErr::FieldOverflow, &date_str, "timestamp");
 
@@ -1486,7 +1589,7 @@ fn do_to_timestamp(
             Some(z) => determine_timezone_abbrev_offset(&mut tm, &tmfc.abbrev, z),
         });
     }
-    Ok((tm, fsec, tz, tmfc.ff))
+    Ok((tm, fsec, tz, tmfc.ff, flags))
 }
 
 /// `to_timestamp(text, text)`.
@@ -1758,7 +1861,7 @@ fn num_prepare(num: &mut NumDesc, id: Nk) -> Result<()> {
 /// `NUM_cache`: the parsed picture and its description.
 fn num_parse(fmt: &[u8]) -> Result<(Vec<Node<Nk>>, NumDesc)> {
     let mut num = NumDesc::default();
-    let nodes = parse_format(fmt, NUM, false, |id| num_prepare(&mut num, *id))?;
+    let nodes = parse_format(fmt, NUM, false, false, |id| num_prepare(&mut num, *id))?;
     Ok((nodes, num))
 }
 
@@ -2664,16 +2767,84 @@ mod tests {
     }
 }
 
-/// `parse_datetime` (standard mode for jsonpath `.datetime()`): the value,
-/// its type, typmod and zone offset.
+/// `parse_datetime` (jsonpath `.datetime()`; `strict` = standard mode):
+/// the value, its type, typmod and zone offset (seconds west).
 pub fn parse_datetime(
-    _date_txt: &str,
-    _fmt: &str,
-    _strict: bool,
-    _cfg: &DateTimeConfig,
+    date_txt: &str,
+    fmt: &str,
+    strict: bool,
+    cfg: &DateTimeConfig,
 ) -> Result<(crate::Datum, crate::Oid, i32, i32)> {
-    Err(error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "jsonpath datetime templates are not supported yet"
-    ))
+    use crate::Datum;
+    use crate::datetime::date::{adjust_time_for_typmod, tm2time, tm2timetz};
+    use crate::typoid;
+    let (tm, fsec, ftz, fprec, flags) =
+        do_to_timestamp_std(date_txt.as_bytes(), fmt.as_bytes(), cfg, strict)?;
+    let typmod = if fprec != 0 { fprec } else { -1 };
+    let mut tz = 0;
+    let fmt_e = |m: &'static str| PgError::new(errors::Severity::Error, fmt_err(), m, vec![]);
+    if flags & DCH_DATED != 0 {
+        if flags & DCH_TIMED != 0 {
+            if flags & DCH_ZONED != 0 {
+                let Some(z) = ftz else {
+                    return Err(fmt_e(
+                        "missing time zone in input string for type timestamptz",
+                    ));
+                };
+                tz = z;
+                let mut r = tm2timestamp(&tm, fsec, Some(tz)).map_err(|_| {
+                    error!(
+                        sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
+                        "timestamptz out of range"
+                    )
+                })?;
+                adjust_timestamp_for_typmod(&mut r, typmod)?;
+                return Ok((Datum::from_i64(r), typoid::TIMESTAMPTZ, typmod, tz));
+            }
+            let mut r = tm2timestamp(&tm, fsec, None).map_err(|_| {
+                error!(
+                    sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
+                    "timestamp out of range"
+                )
+            })?;
+            adjust_timestamp_for_typmod(&mut r, typmod)?;
+            return Ok((Datum::from_i64(r), typoid::TIMESTAMP, typmod, tz));
+        }
+        if flags & DCH_ZONED != 0 {
+            return Err(fmt_e("datetime format is zoned but not timed"));
+        }
+        let range = || {
+            error!(
+                sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
+                "date out of range: \"%s\"", date_txt
+            )
+        };
+        if !is_valid_julian(tm.year, tm.mon, tm.mday) {
+            return Err(range());
+        }
+        let result = date2j(tm.year, tm.mon, tm.mday) - POSTGRES_EPOCH_JDATE;
+        if !is_valid_date(result as i64) {
+            return Err(range());
+        }
+        return Ok((Datum::from_i32(result), typoid::DATE, typmod, tz));
+    }
+    if flags & DCH_TIMED != 0 {
+        if flags & DCH_ZONED != 0 {
+            let Some(z) = ftz else {
+                return Err(fmt_e("missing time zone in input string for type timetz"));
+            };
+            tz = z;
+            let mut r = tm2timetz(&tm, fsec, tz);
+            r.time = adjust_time_for_typmod(r.time, typmod);
+            return Ok((r.datum(), typoid::TIMETZ, typmod, tz));
+        }
+        let r = tm2time(&tm, fsec);
+        return Ok((
+            Datum::from_i64(adjust_time_for_typmod(r, typmod)),
+            typoid::TIME,
+            typmod,
+            tz,
+        ));
+    }
+    Err(fmt_e("datetime format is not dated and not timed"))
 }
