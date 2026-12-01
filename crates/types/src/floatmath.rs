@@ -223,16 +223,18 @@ fn cot_45(d: &Deg) -> f64 {
     cosd_q1(d, 45.0) / sind_q1(d, 45.0)
 }
 
+// `90.0 - q * k` is one fused multiply-subtract in stock's build (clang
+// contracts it on arm64), hence mul_add.
 fn asind_q1(d: &Deg, x: f64) -> f64 {
     if x <= 0.5 {
         (x.asin() / d.asin_0_5) * 30.0
     } else {
-        90.0 - (x.acos() / d.acos_0_5) * 60.0
+        (-(x.acos() / d.acos_0_5)).mul_add(60.0, 90.0)
     }
 }
 fn acosd_q1(d: &Deg, x: f64) -> f64 {
     if x <= 0.5 {
-        90.0 - (x.asin() / d.asin_0_5) * 30.0
+        (-(x.asin() / d.asin_0_5)).mul_add(30.0, 90.0)
     } else {
         (x.acos() / d.acos_0_5) * 60.0
     }
@@ -380,17 +382,45 @@ pub fn dcosh(x: f64) -> Result<f64> {
 pub fn dtanh(x: f64) -> Result<f64> {
     check_inf(x.tanh())
 }
+// Rust's std computes asinh/acosh/atanh itself rather than calling libm.
+// These are fdlibm's formulas (on log/log1p, which do come from libm); the
+// reference platform's libm still differs in the last ulp for a few
+// percent of inputs.
+// ponytail: last-ulp differences vs Apple libm; port its algorithm if a
+// regression test ever prints them at full precision.
+
 pub fn dasinh(x: f64) -> f64 {
-    x.asinh()
+    let ax = x.abs();
+    if !ax.is_finite() || ax < 2f64.powi(-28) {
+        return x;
+    }
+    let w = if ax > 2f64.powi(28) {
+        ax.ln() + std::f64::consts::LN_2
+    } else if ax > 2.0 {
+        (2.0 * ax + 1.0 / ((x * x + 1.0).sqrt() + ax)).ln()
+    } else {
+        let t = x * x;
+        (ax + t / (1.0 + (1.0 + t).sqrt())).ln_1p()
+    };
+    w.copysign(x)
 }
 pub fn dacosh(x: f64) -> Result<f64> {
     if x < 1.0 {
         return Err(out_of_range());
     }
-    Ok(x.acosh())
+    Ok(if x >= 2f64.powi(28) {
+        x.ln() + std::f64::consts::LN_2
+    } else if x == 1.0 {
+        0.0
+    } else if x > 2.0 {
+        (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln()
+    } else {
+        let t = x - 1.0;
+        (t + (2.0 * t + t * t).sqrt()).ln_1p()
+    })
 }
 pub fn datanh(x: f64) -> Result<f64> {
-    if !(-1.0..=1.0).contains(&x) {
+    if x < -1.0 || x > 1.0 {
         return Err(out_of_range());
     }
     Ok(if x == -1.0 {
@@ -398,7 +428,14 @@ pub fn datanh(x: f64) -> Result<f64> {
     } else if x == 1.0 {
         f64::INFINITY
     } else {
-        x.atanh()
+        let ax = x.abs();
+        let t = if ax < 0.5 {
+            let t = ax + ax;
+            0.5 * (t + t * ax / (1.0 - ax)).ln_1p()
+        } else {
+            0.5 * ((ax + ax) / (1.0 - ax)).ln_1p()
+        };
+        t.copysign(x)
     })
 }
 

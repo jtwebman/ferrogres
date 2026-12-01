@@ -398,6 +398,16 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "hashbpchar" => f1!(|t: &[u8]| hashfn::hash_bytes(&t[..bpchartruelen(t)]) as i32),
         "hashbpcharextended" => f2!(|t: &[u8], s: i64| hashfn::hash_bytes_extended(&t[..bpchartruelen(t)], s as u64) as i64),
     }
+
+    // btree support for byte-ordered types returns memcmp's value (on the
+    // reference platform, the first differing bytes' difference), like
+    // varstr_cmp/namecmp/byteacmp under the C collation.
+    add! {
+        "bttextcmp" => f2!(memcmp), "bttext_pattern_cmp" => f2!(memcmp), "byteacmp" => f2!(memcmp),
+        "bpcharcmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
+        "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
+        "btnamecmp" => f2!(memcmp), // strncmp of NUL-padded names
+    }
     m
 });
 

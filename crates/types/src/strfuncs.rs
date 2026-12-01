@@ -451,6 +451,15 @@ pub fn quote_literal(s: &[u8]) -> Vec<u8> {
 // pattern (C-collation) comparisons: plain byte order, bpchar without
 // trailing blanks.
 
+/// `memcmp` over the common prefix, then shorter-is-less, as an int the way
+/// macOS libc reports it (difference of the first differing bytes).
+pub fn memcmp(a: &[u8], b: &[u8]) -> i32 {
+    match a.iter().zip(b).find(|(x, y)| x != y) {
+        Some((&x, &y)) => x as i32 - y as i32,
+        None => (a.len() as i32 - b.len() as i32).signum(),
+    }
+}
+
 pub fn text_pattern_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.cmp(b)
 }
