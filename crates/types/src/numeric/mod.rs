@@ -1641,3 +1641,93 @@ pub fn numeric_float4(n: &[u8]) -> Result<f32> {
 
 #[cfg(test)]
 mod tests;
+
+/// `random_numeric` / `random_var`: a uniform value in `[rmin, rmax]` with
+/// the larger of their scales. `uint64_range(lo, hi)` is the caller's PRNG
+/// (`pg_prng_uint64_range`), so a seeded session gets stock's values.
+pub fn random_numeric(
+    rmin: &[u8],
+    rmax: &[u8],
+    uint64_range: &mut dyn FnMut(u64, u64) -> u64,
+) -> Result<Vec<u8>> {
+    let bad = |m: &'static str| {
+        errors::PgError::new(
+            errors::Severity::Error,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            m,
+            vec![],
+        )
+    };
+    for (n, nan, inf) in [
+        (rmin, "lower bound cannot be NaN", "lower bound cannot be infinity"),
+        (rmax, "upper bound cannot be NaN", "upper bound cannot be infinity"),
+    ] {
+        let n = num(n);
+        if n.is_special() {
+            return Err(bad(if n.is_nan() { nan } else { inf }));
+        }
+    }
+    let (rmin, rmax) = (num(rmin).var(), num(rmax).var());
+    let rscale = rmin.dscale.max(rmax.dscale);
+    let rlen = sub_var(&rmax, &rmin);
+    if rlen.sign == NUMERIC_NEG {
+        return Err(bad("lower bound must be less than or equal to upper bound"));
+    }
+    if rlen.digits.is_empty() {
+        let mut r = rmin.clone();
+        r.dscale = rscale;
+        return make_result(&r);
+    }
+    let res_ndigits = (rlen.weight + 1 + (rscale + DEC_DIGITS - 1) / DEC_DIGITS) as usize;
+    let n = ((rscale + DEC_DIGITS - 1) / DEC_DIGITS) * DEC_DIGITS - rscale;
+    let pow10 = 10u64.pow(n as u32);
+    let nbase = NBASE as u64;
+    let mut rlen64 = rlen.digits[0] as u64;
+    let mut rlen64_ndigits = 1;
+    while rlen64_ndigits < res_ndigits && rlen64_ndigits < 4 {
+        rlen64 *= nbase;
+        if rlen64_ndigits < rlen.digits.len() {
+            rlen64 += rlen.digits[rlen64_ndigits] as u64;
+        }
+        rlen64_ndigits += 1;
+    }
+    loop {
+        let mut digits = vec![0i16; res_ndigits];
+        let mut rand = if rlen64_ndigits == res_ndigits && pow10 != 1 {
+            uint64_range(0, rlen64 / pow10) * pow10
+        } else {
+            uint64_range(0, rlen64)
+        };
+        for i in (0..rlen64_ndigits).rev() {
+            digits[i] = (rand % nbase) as i16;
+            rand /= nbase;
+        }
+        let whole = if pow10 != 1 { res_ndigits - 1 } else { res_ndigits };
+        let mut i = rlen64_ndigits;
+        while i + 3 < whole {
+            let mut rand = uint64_range(0, nbase.pow(4) - 1);
+            for _ in 0..4 {
+                digits[i] = (rand % nbase) as i16;
+                rand /= nbase;
+                i += 1;
+            }
+        }
+        while i < whole {
+            digits[i] = uint64_range(0, nbase - 1) as i16;
+            i += 1;
+        }
+        if i < res_ndigits {
+            digits[i] = (uint64_range(0, nbase / pow10 - 1) * pow10) as i16;
+        }
+        let mut result = Var {
+            weight: rlen.weight,
+            sign: NUMERIC_POS,
+            dscale: rscale,
+            digits,
+        };
+        strip_var(&mut result);
+        if cmp_var(&result, &rlen) <= 0 {
+            return make_result(&add_var(&result, &rmin));
+        }
+    }
+}

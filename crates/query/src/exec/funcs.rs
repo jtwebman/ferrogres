@@ -147,6 +147,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
             check_bounds(lo <= hi)?;
             Ok(Some(Datum::from_i64(prng(cx, |s| s.int64_range(lo, hi))?)))
         }),
+        "numeric_random" => Scalar(|cx, a| {
+            let (lo, hi) = (bytes(&a[0]), bytes(&a[1]));
+            let r = prng(cx, |s| types::random_numeric(lo, hi, &mut |l, h| s.uint64_range(l, h)))?;
+            Ok(Some(Datum::from_bytes(r?)))
+        }),
         _ => return None,
     })
 }

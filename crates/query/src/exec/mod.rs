@@ -119,7 +119,7 @@ impl SetRun {
 
 /// The input of ProjectSet and FunctionScan: a child, or one empty row.
 enum Input<'a> {
-    Child(Node<'a>),
+    Child(Box<Node<'a>>),
     Once(bool),
 }
 
@@ -362,7 +362,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
 
 fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input<'a>> {
     Ok(match child {
-        Some(c) => Input::Child(init(cx, c)?),
+        Some(c) => Input::Child(Box::new(init(cx, c)?)),
         None => Input::Once(false),
     })
 }

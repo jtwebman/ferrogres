@@ -495,6 +495,17 @@ impl Planner<'_> {
                 child: Box::new(plan(self.cat, sub)?),
                 qual,
             },
+            RteKind::Function { functions, .. }
+                if functions
+                    .iter()
+                    .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != rti)) =>
+            {
+                // ponytail: only a FROM-list item can read the items before
+                // it; inside JOIN ... ON that needs parameterized nested loops.
+                return Err(crate::analyze::not_supported(
+                    "LATERAL references to other FROM items inside a JOIN",
+                ));
+            }
             RteKind::Function {
                 functions,
                 ordinality,
