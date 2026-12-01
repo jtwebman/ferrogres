@@ -91,9 +91,6 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         return io.input_with(s, typmod, cx.dt);
     }
     match typ {
-        // ponytail: numeric is kept as its literal text; only casts to
-        // float4/float8 work (see exec::expr). Real numeric is Phase 3.
-        NUMERIC => Ok(Datum::from_bytes(s.as_bytes())),
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
         REGTYPE => regtypein(cx, s).map(Datum::from_oid),
         REGROLE | REGNAMESPACE => {
@@ -206,7 +203,6 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
             Some(a) => catalog::aclitem_out(cx.cat, &a),
             None => return Err(not_supported(cx.cat, "output", typ)),
         },
-        NUMERIC => return Err(not_supported(cx.cat, "output", typ)),
         _ => match cx.cat.typ(typ) {
             Some(t) if t.typtype == b'r' => super::rangefuncs::range_output(cx, typ, d)?,
             Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_output(cx, typ, d)?,

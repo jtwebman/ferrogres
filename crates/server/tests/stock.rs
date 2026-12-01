@@ -810,6 +810,33 @@ fn aggregates() {
     }
 }
 
+/// `sql/numeric_cols.sql` (numeric columns, P1-27) through `difftest`,
+/// simple protocol (out-of-range literals fail at Parse here, at Execute in
+/// stock, until constant folding moves to the planner): zero differences.
+#[test]
+fn numeric_cols() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/numeric_cols.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "numeric_cols.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 60, "{sum:?}");
+}
+
 /// `sql/datetime.sql` (P1-38: date/time types under DateStyle,
 /// IntervalStyle and TimeZone settings) through `difftest`, simple and
 /// extended protocol, each on fresh folders: zero differences.
