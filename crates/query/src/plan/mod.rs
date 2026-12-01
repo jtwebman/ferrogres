@@ -2,9 +2,13 @@
 //! directory upstream, `planner.c`/`createplan.c`/`setrefs.c`,
 //! `subselect.c`, `prepunion.c`).
 //!
-//! FROM items become a left-deep tree of nested loops in FROM order; a WHERE
-//! conjunct that names one relation (not on the nullable side of an outer
-//! join) is pushed into that scan; the rest filters the top. Then a
+//! FROM items are joined in the order and by the methods (nested loop,
+//! hash join) that cost least (`joinpath`); a WHERE conjunct that names
+//! one relation (not on the nullable side of an outer join) is pushed
+//! into that scan, one naming several into the lowest join that has
+//! them. Without costs (no `env`), or with LATERAL references, they
+//! become a left-deep tree of nested loops in FROM order and the WHERE
+//! conjuncts that name several relations filter the top. Then a
 //! projection (`Result`) computing the target list, DISTINCT (`Sort` +
 //! `Unique`), `Sort`, `Limit`.
 //!
@@ -41,9 +45,9 @@
 //! index paths (`indxpath`), including ORDER BY / LIMIT through index
 //! order when the table is the whole FROM list.
 //!
-//! ponytail: costs drive only that scan choice; no join order search, no
-//! hash/merge joins, no parameterized index scans. EXPLAIN computes the
-//! other nodes' costs. Constant folding (`clauses`) runs before planning
+//! ponytail: costs drive only scan and join choices; no merge joins, no
+//! parameterized index scans. EXPLAIN computes the nodes' costs again
+//! (the same [`crate::explain::Estimator`]). Constant folding (`clauses`) runs before planning
 //! in [`crate::prepare`]; plans made by [`plan`] alone (SQL functions, SPI,
 //! CREATE TABLE AS) only get [`fold_consts`] on scan quals.
 
@@ -51,6 +55,7 @@ pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 mod inherit;
+mod joinpath;
 
 use inherit::expand_inherited_tables;
 
@@ -606,7 +611,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     } else {
         p.collect_needed();
         let mut top_quals = Vec::new();
-        if let Some(w) = q.jointree.quals.clone() {
+        let search = p.join_search(&mut top_quals);
+        if search.is_none()
+            && let Some(w) = q.jointree.quals.clone()
+        {
             let mut cs = Vec::new();
             conjuncts(w, &mut cs);
             let mut nulls = BTreeSet::new();
@@ -626,7 +634,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         p.prepare_scans();
 
         let mut child: Option<Plan> = None;
-        for n in &q.jointree.fromlist {
+        let searched = search.is_some();
+        if let Some(s) = search {
+            child = Some(p.plan_join_search(s)?);
+        }
+        for n in q.jointree.fromlist.iter().filter(|_| !searched) {
             // A function reading earlier FROM items (LATERAL) runs per row of
             // the join so far.
             if let JoinNode::Rel(rti) = n

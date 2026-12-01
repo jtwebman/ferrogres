@@ -53,7 +53,10 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
         | Plan::FunctionScan { child, .. } => child.iter().map(|c| &**c).collect(),
-        Plan::NestLoop { outer, inner, .. } => vec![outer, inner],
+        Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
+            vec![outer, inner]
+        }
+        Plan::Hash { child } | Plan::Material { child } => vec![child],
         Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }

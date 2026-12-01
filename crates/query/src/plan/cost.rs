@@ -4,7 +4,7 @@
 //! estimate is the one stock makes for a never-analyzed table.
 //!
 //! ponytail: the planner uses these only to choose table scans (see
-//! `indxpath`); EXPLAIN costs the rest. Extended statistics,
+//! `indxpath`) and joins (`joinpath`); EXPLAIN costs the rest. Extended statistics,
 //! support-function row counts and spill costs of sorts that exceed
 //! `work_mem` beyond the run count are not modeled.
 
@@ -34,6 +34,7 @@ pub struct Params {
     pub work_mem: f64,
     /// `effective_cache_size` in pages.
     pub effective_cache_size: f64,
+    pub hash_mem_multiplier: f64,
 }
 
 impl Default for Params {
@@ -47,6 +48,7 @@ impl Default for Params {
             cpu_index_tuple_cost: 0.005,
             work_mem: 4096.0,
             effective_cache_size: 524288.0,
+            hash_mem_multiplier: 2.0,
         }
     }
 }
@@ -61,6 +63,7 @@ impl Params {
             cpu_index_tuple_cost: g.real("cpu_index_tuple_cost"),
             work_mem: g.int("work_mem") as f64,
             effective_cache_size: g.int("effective_cache_size") as f64,
+            hash_mem_multiplier: g.real("hash_mem_multiplier"),
         }
     }
 }
@@ -266,15 +269,167 @@ impl Params {
     }
 
     /// `cost_rescan`: (startup, total) of running `p` again.
+    ///
+    /// ponytail: a hash join is taken to have one batch (true unless its
+    /// inner side exceeds `hash_mem`); the planner knows better
+    /// ([`Params::rescan_of`]).
     pub fn rescan(&self, p: &Plan, e: Est) -> (f64, f64) {
-        match p {
-            Plan::FunctionScan { .. } => (0.0, e.total - e.startup),
-            Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {
-                (0.0, self.cpu_tuple_cost * e.rows)
+        let kind = match p {
+            Plan::FunctionScan { .. } => Rescan::Function,
+            Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
+            Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
+            Plan::HashJoin { .. } => Rescan::HashJoin { one_batch: true },
+            _ => Rescan::Plain,
+        };
+        self.rescan_of(kind, e)
+    }
+
+    /// `cost_rescan` by path type.
+    pub fn rescan_of(&self, kind: Rescan, e: Est) -> (f64, f64) {
+        let spill = || {
+            let nbytes = relation_byte_size(e.rows, e.width);
+            if nbytes > self.work_mem * 1024.0 {
+                self.seq_page_cost * (nbytes / storage::BLCKSZ as f64).ceil()
+            } else {
+                0.0
             }
-            Plan::Sort { .. } => (0.0, self.cpu_operator_cost * e.rows),
-            _ => (e.startup, e.total),
+        };
+        match kind {
+            Rescan::Function => (0.0, e.total - e.startup),
+            Rescan::HashJoin { one_batch: true } => (0.0, e.total - e.startup),
+            Rescan::Tuplestore => (0.0, self.cpu_tuple_cost * e.rows + spill()),
+            Rescan::Materialized => (0.0, self.cpu_operator_cost * e.rows + spill()),
+            Rescan::HashJoin { .. } | Rescan::Plain => (e.startup, e.total),
         }
+    }
+
+    /// `cost_material` over `input`.
+    pub fn material(&self, input: Est) -> Est {
+        let mut run = input.total - input.startup + 2.0 * self.cpu_operator_cost * input.rows;
+        let nbytes = relation_byte_size(input.rows, input.width);
+        if nbytes > self.work_mem * 1024.0 {
+            run += self.seq_page_cost * (nbytes / storage::BLCKSZ as f64).ceil();
+        }
+        Est {
+            total: input.startup + run,
+            ..input
+        }
+    }
+
+    /// `get_hash_memory_limit` in bytes.
+    pub fn hash_mem(&self) -> f64 {
+        (self.work_mem * self.hash_mem_multiplier * 1024.0).floor()
+    }
+
+    /// `ExecChooseHashTableSize` (nodeHash.c, no parallelism, skew
+    /// buckets assumed): (buckets, batches) for `ntuples` of `width`.
+    pub fn hash_table_size(&self, ntuples: f64, width: i32) -> (f64, f64) {
+        // HJTUPLE_OVERHEAD + MAXALIGN(SizeofMinimalTupleHeader) + MAXALIGN(width)
+        const MAX_ALLOC: usize = 0x3fff_ffff;
+        const PTR: usize = 8;
+        let ntuples = if ntuples <= 0.0 { 1000.0 } else { ntuples };
+        let tupsize = 16 + 16 + ((width.max(0) as usize + 7) & !7);
+        let inner_rel_bytes = ntuples * tupsize as f64;
+        let mut hash_table_bytes = self.hash_mem() as usize;
+        let mut space_allowed = hash_table_bytes;
+        // skew: tupsize + 8 bucket pointers + an int + SKEW_BUCKET_OVERHEAD,
+        // SKEW_HASH_MEM_PERCENT of the memory
+        let bytes_per_mcv = tupsize + 8 * PTR + 4 + 16;
+        let skew_mcvs = (hash_table_bytes / bytes_per_mcv) * 2 / 100;
+        hash_table_bytes -= skew_mcvs * bytes_per_mcv;
+        let prev_pow2 = |n: usize| {
+            if n == 0 {
+                0
+            } else {
+                1usize << (usize::BITS - 1 - n.leading_zeros())
+            }
+        };
+        let mut max_pointers = (hash_table_bytes / PTR).min(MAX_ALLOC / PTR);
+        max_pointers = prev_pow2(max_pointers).min((i32::MAX / 2 + 1) as usize);
+        let dbuckets = ntuples.ceil().min(max_pointers as f64);
+        let mut nbuckets = (dbuckets as usize).max(1024).next_power_of_two();
+        let mut nbatch: usize = 1;
+        let bucket_bytes = PTR * nbuckets;
+        if inner_rel_bytes + bucket_bytes as f64 > hash_table_bytes as f64 {
+            let bucket_size = tupsize + PTR;
+            let sbuckets = if hash_table_bytes <= bucket_size {
+                1
+            } else {
+                (hash_table_bytes / bucket_size).next_power_of_two()
+            };
+            nbuckets = sbuckets.min(max_pointers).next_power_of_two();
+            let bucket_bytes = nbuckets * PTR;
+            let dbatch = (inner_rel_bytes / (hash_table_bytes - bucket_bytes) as f64)
+                .ceil()
+                .min(max_pointers as f64);
+            nbatch = (dbatch as usize).max(2).next_power_of_two();
+        }
+        while nbatch > 1 {
+            if nbuckets > MAX_ALLOC / PTR / 2
+                || space_allowed > usize::MAX / 2
+                || nbatch < space_allowed / storage::BLCKSZ
+            {
+                break;
+            }
+            nbuckets *= 2;
+            space_allowed *= 2;
+            nbatch /= 2;
+        }
+        (nbuckets as f64, nbatch as f64)
+    }
+
+    /// `initial_cost_hashjoin` + `final_cost_hashjoin` (no semi/anti or
+    /// unique-inner shortcuts): `nclauses` hash clauses costing
+    /// `hash_qc`, the join's other quals `other_qc`, `bucketsize` the
+    /// inner bucket fraction for a number of buckets, `tuples` the rows
+    /// passing the hash clauses and `rows` the join's estimate. Also the
+    /// number of batches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hashjoin(
+        &self,
+        outer: Est,
+        inner: Est,
+        nclauses: usize,
+        bucketsize: &dyn Fn(f64) -> f64,
+        hash_qc: QualCost,
+        other_qc: QualCost,
+        tuples: f64,
+        rows: f64,
+    ) -> (Est, f64) {
+        let n = nclauses as f64;
+        let mut startup = outer.startup + inner.total;
+        let mut run = outer.total - outer.startup;
+        startup += (self.cpu_operator_cost * n + self.cpu_tuple_cost) * inner.rows;
+        run += self.cpu_operator_cost * n * outer.rows;
+        let (nbuckets, nbatch) = self.hash_table_size(inner.rows, inner.width);
+        if nbatch > 1.0 {
+            let pages =
+                |rows: f64, w: i32| (relation_byte_size(rows, w) / storage::BLCKSZ as f64).ceil();
+            let (op, ip) = (
+                pages(outer.rows, outer.width),
+                pages(inner.rows, inner.width),
+            );
+            startup += self.seq_page_cost * ip;
+            run += self.seq_page_cost * (ip + 2.0 * op);
+        }
+        let bucket = bucketsize(nbuckets * nbatch);
+        // no statistics: the most common value's frequency is unknown (1.0)
+        if relation_byte_size(clamp_row_est(inner.rows), inner.width) > self.hash_mem() {
+            startup += DISABLE_COST;
+        }
+        startup += hash_qc.startup;
+        run += hash_qc.per_tuple * outer.rows * clamp_row_est(inner.rows * bucket) * 0.5;
+        startup += other_qc.startup;
+        run += (self.cpu_tuple_cost + other_qc.per_tuple) * tuples;
+        (
+            Est {
+                startup,
+                total: startup + run,
+                rows,
+                width: outer.width + inner.width,
+            },
+            nbatch,
+        )
     }
 
     /// `initial_cost_nestloop` + `final_cost_nestloop` (no semi/anti or
@@ -340,6 +495,23 @@ impl Params {
     }
 }
 
+/// What running a path again costs (`cost_rescan`'s cases).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rescan {
+    Plain,
+    Function,
+    /// CTE and worktable scans (a tuplestore).
+    Tuplestore,
+    /// Material and Sort.
+    Materialized,
+    HashJoin {
+        one_batch: bool,
+    },
+}
+
+/// `disable_cost`.
+pub const DISABLE_COST: f64 = 1.0e10;
+
 /// A constant LIMIT/OFFSET value: `None` if not a constant
 /// (`estimate_expression_value` aside), `Some(None)` for NULL.
 pub fn const_count(e: &Expr) -> Option<Option<f64>> {
@@ -402,23 +574,29 @@ pub fn has_unique_index(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> bool {
 
 /// `get_variable_numdistinct` without statistics.
 pub fn numdistinct(v: &Var, stat: Option<ColStat>) -> f64 {
+    numdistinct_ex(v, stat).0
+}
+
+/// [`numdistinct`] and whether it is the default guess (`isdefault`).
+pub fn numdistinct_ex(v: &Var, stat: Option<ColStat>) -> (f64, bool) {
+    const DEFAULT: (f64, bool) = (DEFAULT_NUM_DISTINCT, true);
     if v.vartype == typoid::BOOL {
-        return 2.0;
+        return (2.0, false);
     }
     let Some(st) = stat else {
-        return DEFAULT_NUM_DISTINCT;
+        return DEFAULT;
     };
     if v.varattno == -6 {
         // tableoid: one value
-        return 1.0;
+        return (1.0, false);
     }
     let unique = st.unique || v.varattno == -1;
     if st.tuples <= 0.0 {
-        DEFAULT_NUM_DISTINCT
+        DEFAULT
     } else if unique || st.tuples < DEFAULT_NUM_DISTINCT {
-        clamp_row_est(st.tuples)
+        (clamp_row_est(st.tuples), false)
     } else {
-        DEFAULT_NUM_DISTINCT
+        DEFAULT
     }
 }
 
@@ -849,6 +1027,7 @@ mod tests {
             cpu_index_tuple_cost: 0.005,
             work_mem: 4096.0,
             effective_cache_size: 524288.0,
+            hash_mem_multiplier: 2.0,
         };
         let scan = Est {
             startup: 0.0,
@@ -865,5 +1044,42 @@ mod tests {
             "39.11..39.12 rows=3"
         );
         assert_eq!(clamp_row_est(1270.0 * DEFAULT_EQ_SEL), 6.0);
+    }
+
+    // `t1 join t2 on t1.a = t2.a`, t2 (2260 rows) probing a hash of t1.
+    #[test]
+    fn hashjoin_matches_stock() {
+        let p = Params::default();
+        let outer = Est {
+            startup: 0.0,
+            total: 32.60,
+            rows: 2260.0,
+            width: 8,
+        };
+        let inner = Est {
+            startup: 0.0,
+            total: 22.70,
+            rows: 1270.0,
+            width: 36,
+        };
+        assert_eq!(p.hash_table_size(1270.0, 36), (2048.0, 1.0));
+        let hqc = QualCost {
+            startup: 0.0,
+            per_tuple: 0.0025,
+        };
+        let (e, batches) = p.hashjoin(
+            outer,
+            inner,
+            1,
+            &|_| 0.1,
+            hqc,
+            QualCost::default(),
+            14351.0,
+            14351.0,
+        );
+        assert_eq!(format!("{:.2}..{:.2}", e.startup, e.total), "38.58..579.11");
+        assert_eq!(batches, 1.0);
+        // 1e6 rows of 100 bytes don't fit in 8MB
+        assert!(p.hash_table_size(1.0e6, 100).1 > 1.0);
     }
 }
