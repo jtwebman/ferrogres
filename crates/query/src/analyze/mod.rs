@@ -28,6 +28,7 @@ mod sublink;
 pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;
 mod func;
+mod identity;
 mod modify;
 mod relation;
 pub(crate) mod target;
@@ -1104,6 +1105,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         quals: None,
     };
     collate::assign_query_collations(cx.cat, &mut q);
+    identity::apply_insert(cx.cat, &mut q, &attrs, stmt.override_)?;
     // rewriteTargetListIU: defaults for the columns not given, and the
     // target list in attribute order.
     for a in attrs.iter().filter(|a| !a.attisdropped) {

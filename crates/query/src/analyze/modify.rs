@@ -32,8 +32,11 @@ impl super::Cx<'_> {
     /// `build_column_default` (rewriteHandler.c): column `a`'s default,
     /// coerced to its type, or `None` if it has none.
     pub(crate) fn column_default(&self, a: &PgAttribute) -> Result<Option<Expr>> {
-        if a.attidentity != 0 || a.attgenerated != 0 {
+        if a.attgenerated != 0 {
             return Err(default_not_supported(&a.attname));
+        }
+        if a.attidentity != 0 {
+            return super::identity::next_value(self.cat, a).map(Some);
         }
         if !a.atthasdef {
             return Ok(None);
@@ -408,6 +411,7 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         if let Expr::Var(v) = &mut base {
             v.location = Loc(t.location);
         }
+        super::identity::check_update(a, &e)?;
         let e = ps.transform_assigned_target(e, name, a, &t.indirection, base, t.location)?;
         // process_matched_tle
         match set.iter().position(|s| s.0 == a.attnum) {

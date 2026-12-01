@@ -60,7 +60,65 @@ fn form_vals(relid: Oid, f: &SeqForm) -> crate::ddl::Vals {
     ]
 }
 
+/// The columns of a `pg_depend` row `read_identity_seqs` needs.
+struct DepRow {
+    objid: Oid,
+    refobjid: Oid,
+    refobjsubid: i32,
+    classes_and_type: (Oid, Oid, i32, u8),
+}
+
+impl crate::Row for DepRow {
+    const RELID: Oid = PG_DEPEND;
+    const COLUMNS: &'static [&'static str] = &[
+        "classid",
+        "objid",
+        "objsubid",
+        "refclassid",
+        "refobjid",
+        "refobjsubid",
+        "deptype",
+    ];
+    fn from_values(v: &[Option<types::Datum>]) -> Result<Self, &'static str> {
+        let o = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let n = |i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
+        Ok(DepRow {
+            objid: o(1),
+            refobjid: o(4),
+            refobjsubid: n(5),
+            classes_and_type: (
+                o(0),
+                o(3),
+                n(2),
+                v[6].as_ref().map_or(0, |d| d.as_char()),
+            ),
+        })
+    }
+}
+
+/// The identity sequences of the database `s` is for, from `pg_depend`.
+pub(crate) fn read_identity_seqs(
+    c: &storage::Cluster,
+    s: &CatalogSnapshot,
+) -> Result<Vec<(Oid, Oid, i16)>> {
+    let desc = s.tuple_desc(PG_DEPEND);
+    let deps: Vec<DepRow> = crate::read(c, s.locator(c, PG_DEPEND)?, &desc, "pg_depend")?;
+    Ok(deps
+        .into_iter()
+        .filter(|d| d.classes_and_type == (PG_CLASS, PG_CLASS, 0, b'i') && d.refobjsubid > 0)
+        .filter(|d| s.rel(d.objid).is_some_and(|r| r.relkind == b'S'))
+        .map(|d| (d.objid, d.refobjid, d.refobjsubid as i16))
+        .collect())
+}
+
 impl CatalogSnapshot {
+    /// `getIdentitySequence`: the sequence of an identity column.
+    pub fn identity_sequence(&self, relid: Oid, attnum: i16) -> Option<Oid> {
+        (self.rows.identity_seqs.iter())
+            .find(|s| s.1 == relid && s.2 == attnum)
+            .map(|s| s.0)
+    }
+
     /// The `pg_sequence` row of `relid` (syscache `SEQRELID`) with its tid.
     fn sequence_row(
         &self,
@@ -274,7 +332,7 @@ impl CatalogSnapshot {
         seq: Oid,
         owner: Option<(Oid, i16)>,
         deptype: u8,
-    ) -> Result<()> {
+    ) -> Result<CatalogSnapshot> {
         let o = |v: &[Option<types::Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         self.delete_where(x, PG_DEPEND, 7, |v| {
             o(v, 0) == PG_CLASS
@@ -282,14 +340,21 @@ impl CatalogSnapshot {
                 && o(v, 3) == PG_CLASS
                 && v[6].as_ref().map(|d| d.as_char()) == Some(deptype)
         })?;
+        let mut rows = self.rows.clone();
+        if deptype == b'i' {
+            rows.identity_seqs.retain(|s| s.0 != seq);
+        }
         if let Some((table, attnum)) = owner {
             Writer { snap: self, x }.depend(
                 (PG_CLASS, seq, 0),
                 (PG_CLASS, table, attnum as i32),
                 deptype,
             )?;
+            if deptype == b'i' {
+                rows.identity_seqs.push((seq, table, attnum));
+            }
         }
-        Ok(())
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// `pg_attribute.attidentity` of a column.

@@ -11,7 +11,7 @@
 //! errors, parallel mode.
 
 use super::funcs::{FnCx, Native, Rows};
-use super::typeio::{self, Env, oid};
+use super::typeio::{self, Env, IoCx, oid};
 use catalog::{ACL_SELECT, ACL_UPDATE, ACL_USAGE, MaskHow, SeqForm};
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
@@ -62,8 +62,8 @@ struct Seq<'a> {
     temp: bool,
 }
 
-fn env<'a>(cx: &FnCx<'a, '_>) -> Result<Env<'a>> {
-    cx.io.env.ok_or_else(|| {
+fn env<'a>(io: &IoCx<'a>) -> Result<Env<'a>> {
+    io.env.ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
             "function needs a session but has none"
@@ -72,9 +72,9 @@ fn env<'a>(cx: &FnCx<'a, '_>) -> Result<Env<'a>> {
 }
 
 /// `sequence_open` + `init_sequence`.
-fn init_sequence<'a>(cx: &FnCx<'a, '_>, relid: Oid) -> Result<Seq<'a>> {
-    let env = env(cx)?;
-    let cat = cx.io.cat;
+fn init_sequence<'a>(io: &IoCx<'a>, relid: Oid) -> Result<Seq<'a>> {
+    let env = env(io)?;
+    let cat = io.cat;
     let rel = cat.rel(relid).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
@@ -111,9 +111,8 @@ impl Seq<'_> {
         )
     }
 
-    fn check(&self, cx: &FnCx, mode: u64) -> Result<()> {
-        let m = cx
-            .io
+    fn check(&self, io: &IoCx, mode: u64) -> Result<()> {
+        let m = io
             .cat
             .pg_class_aclmask(self.relid, self.env.role, mode, MaskHow::Any);
         if m == 0 { Err(self.denied()) } else { Ok(()) }
@@ -130,9 +129,8 @@ impl Seq<'_> {
         Ok(())
     }
 
-    fn form(&self, cx: &FnCx) -> Result<SeqForm> {
-        cx.io
-            .cat
+    fn form(&self, io: &IoCx) -> Result<SeqForm> {
+        io.cat
             .sequence_form(self.env.xact, self.relid)?
             .ok_or_else(|| {
                 error!(
@@ -155,10 +153,10 @@ impl Seq<'_> {
 }
 
 /// `nextval_internal`.
-pub fn nextval_internal(cx: &FnCx, relid: Oid, check_permissions: bool) -> Result<i64> {
-    let s = init_sequence(cx, relid)?;
+pub fn nextval_internal(io: &IoCx, relid: Oid, check_permissions: bool) -> Result<i64> {
+    let s = init_sequence(io, relid)?;
     if check_permissions {
-        s.check(cx, ACL_USAGE | ACL_UPDATE)?;
+        s.check(io, ACL_USAGE | ACL_UPDATE)?;
     }
     s.prevent_read_only("nextval()")?;
     let cached = s.elm(|e| {
@@ -174,7 +172,7 @@ pub fn nextval_internal(cx: &FnCx, relid: Oid, check_permissions: bool) -> Resul
         s.env.session.seqs.borrow_mut().last_used = Some(relid);
         return Ok(v);
     }
-    let f = s.form(cx)?;
+    let f = s.form(io)?;
     let (incby, maxv, minv, cache, cycle) =
         (f.seqincrement, f.seqmax, f.seqmin, f.seqcache, f.seqcycle);
     let c = s.env.xact.cluster();
@@ -272,8 +270,8 @@ fn int8(v: i64) -> Result<Option<Datum>> {
 }
 
 fn currval(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let s = init_sequence(cx, regclass_arg(a))?;
-    s.check(cx, ACL_SELECT | ACL_USAGE)?;
+    let s = init_sequence(cx.io, regclass_arg(a))?;
+    s.check(cx.io, ACL_SELECT | ACL_USAGE)?;
     let (valid, last) = s.elm(|e| (e.last_valid, e.last));
     if !valid {
         return Err(error!(
@@ -291,22 +289,22 @@ fn lastval(cx: &FnCx, _: &[Option<Datum>]) -> Result<Option<Datum>> {
             "lastval is not yet defined in this session"
         )
     };
-    let e = env(cx)?;
+    let e = env(cx.io)?;
     let relid = e.session.seqs.borrow().last_used.ok_or_else(undefined)?;
     // Someone may have dropped the sequence since the last nextval()
     if cx.io.cat.rel(relid).is_none() {
         return Err(undefined());
     }
-    let s = init_sequence(cx, relid)?;
-    s.check(cx, ACL_SELECT | ACL_USAGE)?;
+    let s = init_sequence(cx.io, relid)?;
+    s.check(cx.io, ACL_SELECT | ACL_USAGE)?;
     int8(s.elm(|e| e.last))
 }
 
 /// `SetSequence`.
 fn set_sequence(cx: &FnCx, relid: Oid, next: i64, iscalled: bool) -> Result<()> {
-    let s = init_sequence(cx, relid)?;
-    s.check(cx, ACL_UPDATE)?;
-    let f = s.form(cx)?;
+    let s = init_sequence(cx.io, relid)?;
+    s.check(cx.io, ACL_UPDATE)?;
+    let f = s.form(cx.io)?;
     s.prevent_read_only("setval()")?;
     if next < f.seqmin || next > f.seqmax {
         return Err(error!(
@@ -347,7 +345,7 @@ fn setval(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 fn sequence_parameters(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let relid = regclass_arg(a);
     let cat = cx.io.cat;
-    let e = env(cx)?;
+    let e = env(cx.io)?;
     if cat.pg_class_aclmask(
         relid,
         e.role,
@@ -381,7 +379,7 @@ fn sequence_parameters(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
 
 /// `pg_sequence_last_value`: NULL until nextval or setval(.., true).
 fn sequence_last_value(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    let s = init_sequence(cx, regclass_arg(a))?;
+    let s = init_sequence(cx.io, regclass_arg(a))?;
     let ok = cx
         .io
         .cat
@@ -399,7 +397,7 @@ fn sequence_last_value(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
 fn get_sequence_data(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
     let relid = regclass_arg(a);
     let cat = cx.io.cat;
-    let e = env(cx)?;
+    let e = env(cx.io)?;
     let row = match cat.rel(relid) {
         Some(r)
             if r.relkind == b'S'
@@ -425,7 +423,7 @@ fn get_serial_sequence(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
         |d: &Option<Datum>| String::from_utf8_lossy(d.as_ref().unwrap().as_bytes()).into_owned();
     let (table, column) = (text(&a[0]), text(&a[1]));
     let cat = cx.io.cat;
-    let e = env(cx)?;
+    let e = env(cx.io)?;
     let relid = typeio::input(cx.io, oid::REGCLASS, &table, -1)?.as_oid();
     let Some(att) = cat
         .attribute_by_name(relid, &column)
@@ -454,7 +452,7 @@ fn get_serial_sequence(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
-        "nextval_oid" => Scalar(|cx, a| int8(nextval_internal(cx, regclass_arg(a), true)?)),
+        "nextval_oid" => Scalar(|cx, a| int8(nextval_internal(cx.io, regclass_arg(a), true)?)),
         "currval_oid" => Scalar(currval),
         "lastval" => Scalar(lastval),
         "setval_oid" | "setval3_oid" => Scalar(setval),

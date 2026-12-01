@@ -107,6 +107,10 @@ pub struct Rows {
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
+    /// Identity columns' sequences (`getIdentitySequence`): the
+    /// `pg_depend` internal dependencies of sequences on columns, as
+    /// `(sequence, table, attnum)`.
+    pub identity_seqs: Vec<(Oid, Oid, i16)>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -301,6 +305,7 @@ impl CatalogSnapshot {
         rows.rewrite = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
+        rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
 
@@ -320,6 +325,10 @@ impl CatalogSnapshot {
             a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
         });
         rows.index.sort_by_key(|i| i.indexrelid);
+        if !rows.identity_seqs.is_empty() {
+            let have: std::collections::HashSet<Oid> = rows.class.iter().map(|c| c.oid).collect();
+            rows.identity_seqs.retain(|s| have.contains(&s.0));
+        }
         let r = &rows;
 
         // Built-in function registry.

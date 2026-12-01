@@ -601,6 +601,9 @@ fn create_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    if crate::seqcmds::has_serial(stmt) {
+        return crate::seqcmds::create_serial_table(cx, stmt, ctx, notices);
+    }
     create_relation(cx, stmt, ctx, notices, b'r')
 }
 
