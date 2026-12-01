@@ -565,9 +565,13 @@ impl Cx<'_> {
             include_out_arguments: false,
             missing_ok: false,
         };
-        let (raw, f) =
-            self.cat
-                .func_candidates_named(self.sp, &names, Some(argtypes.len()), argnames, opts)?;
+        let (raw, f) = self.cat.func_candidates_named(
+            self.sp,
+            &names,
+            Some(argtypes.len()),
+            argnames,
+            opts,
+        )?;
         *flags = f;
         let mut best = raw.iter().find(|c| c.args == argtypes).cloned();
         if best.is_none() {
@@ -757,30 +761,30 @@ impl Cx<'_> {
         }
         let (kind, funcid, rettype, retset, nvargs, ndargs, vatype, mut declared, argnumbers) =
             match detail {
-            FuncDetail::Coercion(target) => {
-                let a = fargs.pop().unwrap();
-                return self.coerce_type(
-                    a,
-                    actual[0],
-                    target,
-                    -1,
-                    CoercionContext::Explicit,
-                    CoercionForm::ExplicitCall,
-                    location,
-                );
-            }
-            FuncDetail::Multiple => {
-                return Err(pos(error!(
-                    sqlstate::AMBIGUOUS_FUNCTION,
-                    "function %s is not unique",
-                    sig()
-                )
-                .detail("Could not choose a best candidate function.", vec![])
-                .hint("You might need to add explicit type casts.", vec![])));
-            }
-            FuncDetail::NotFound => {
-                if fc.agg_order.len() > 1 {
+                FuncDetail::Coercion(target) => {
+                    let a = fargs.pop().unwrap();
+                    return self.coerce_type(
+                        a,
+                        actual[0],
+                        target,
+                        -1,
+                        CoercionContext::Explicit,
+                        CoercionForm::ExplicitCall,
+                        location,
+                    );
+                }
+                FuncDetail::Multiple => {
                     return Err(pos(error!(
+                        sqlstate::AMBIGUOUS_FUNCTION,
+                        "function %s is not unique",
+                        sig()
+                    )
+                    .detail("Could not choose a best candidate function.", vec![])
+                    .hint("You might need to add explicit type casts.", vec![])));
+                }
+                FuncDetail::NotFound => {
+                    if fc.agg_order.len() > 1 {
+                        return Err(pos(error!(
                         sqlstate::UNDEFINED_FUNCTION,
                         "function %s does not exist",
                         sig()
@@ -793,53 +797,59 @@ impl Cx<'_> {
                         "Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the aggregate.",
                         vec![],
                     )));
-                }
-                let e = error!(
-                    sqlstate::UNDEFINED_FUNCTION,
-                    "function %s does not exist",
-                    sig()
-                );
-                return Err(pos(func_lookup_failure_details(e, flags, !argnames.is_empty())));
-            }
-            FuncDetail::Found { kind: b'w', .. } if fc.over.is_none() || fc.agg_within_group => {
-                if fc.over.is_none() {
-                    return Err(pos(error!(
-                        sqlstate::WRONG_OBJECT_TYPE,
-                        "window function %s requires an OVER clause",
-                        nl()
+                    }
+                    let e = error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "function %s does not exist",
+                        sig()
+                    );
+                    return Err(pos(func_lookup_failure_details(
+                        e,
+                        flags,
+                        !argnames.is_empty(),
                     )));
                 }
-                if fc.agg_within_group {
-                    return Err(pos(error!(
-                        sqlstate::WRONG_OBJECT_TYPE,
-                        "window function %s cannot have WITHIN GROUP",
-                        nl()
-                    )));
+                FuncDetail::Found { kind: b'w', .. }
+                    if fc.over.is_none() || fc.agg_within_group =>
+                {
+                    if fc.over.is_none() {
+                        return Err(pos(error!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "window function %s requires an OVER clause",
+                            nl()
+                        )));
+                    }
+                    if fc.agg_within_group {
+                        return Err(pos(error!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "window function %s cannot have WITHIN GROUP",
+                            nl()
+                        )));
+                    }
+                    unreachable!()
                 }
-                unreachable!()
-            }
-            FuncDetail::Found {
-                kind,
-                funcid,
-                rettype,
-                retset,
-                nvargs,
-                ndargs,
-                vatype,
-                true_typeids,
-                argnumbers,
-            } => (
-                kind,
-                funcid,
-                rettype,
-                retset,
-                nvargs,
-                ndargs,
-                vatype,
-                true_typeids,
-                argnumbers,
-            ),
-        };
+                FuncDetail::Found {
+                    kind,
+                    funcid,
+                    rettype,
+                    retset,
+                    nvargs,
+                    ndargs,
+                    vatype,
+                    true_typeids,
+                    argnumbers,
+                } => (
+                    kind,
+                    funcid,
+                    rettype,
+                    retset,
+                    nvargs,
+                    ndargs,
+                    vatype,
+                    true_typeids,
+                    argnumbers,
+                ),
+            };
         // func_get_detail tells each named argument its parameter.
         if let Some(an) = &argnumbers {
             for (a, &n) in fargs.iter_mut().zip(an) {

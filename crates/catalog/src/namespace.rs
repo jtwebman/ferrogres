@@ -577,8 +577,8 @@ fn match_named_call(
     }
     *flags |= fgc::ARGNAMES_NONDUP;
     let first_default = pronargs - p.pronargdefaults as usize;
-    for pp in numpos..pronargs {
-        if given[pp] {
+    for (pp, &g) in given.iter().enumerate().take(pronargs).skip(numpos) {
+        if g {
             continue;
         }
         if pp < first_default {

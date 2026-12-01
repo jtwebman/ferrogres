@@ -299,12 +299,7 @@ pub fn function_defaults(
         .map(|i| {
             first
                 .and_then(|f| defaults.get(i.checked_sub(f)?).cloned())
-                .ok_or_else(|| {
-                    error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "not enough default arguments"
-                    )
-                })
+                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "not enough default arguments"))
         })
         .collect()
 }
