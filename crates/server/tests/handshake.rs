@@ -1,9 +1,11 @@
-//! Spawns `ferrogres` and drives it with the `wire` crate.
+//! Spawns `ferrogres` on a stock-initdb folder and drives it with the
+//! `wire` crate. Skipped (with a message) when the stock binaries aren't
+//! built (`scripts/build-upstream.sh`); `PG_BIN` overrides their location.
 
 use std::io::{BufReader, Read};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use wire::{BackendMessage as B, FrontendMessage as F, Startup, TransactionStatus};
@@ -14,13 +16,51 @@ struct Server {
     port: u16,
 }
 
+fn bindir() -> Option<PathBuf> {
+    if let Ok(b) = std::env::var("PG_BIN") {
+        return Some(b.into());
+    }
+    // build/ lives in the main checkout, shared by all worktrees.
+    let here = env!("CARGO_MANIFEST_DIR");
+    let out = Command::new("git")
+        .args(["-C", here, "rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    let common = Path::new(here).join(String::from_utf8(out.stdout).ok()?.trim());
+    let b = common.parent()?.join("build/pg-install/bin");
+    b.join("initdb").exists().then_some(b)
+}
+
 impl Server {
-    fn start(name: &str) -> Server {
+    /// `None` (after a message) without the stock binaries.
+    fn start(name: &str) -> Option<Server> {
+        let Some(bin) = bindir() else {
+            eprintln!(
+                "skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)"
+            );
+            return None;
+        };
         // Short path: Unix socket paths are limited to ~104 bytes.
         let dir = std::env::temp_dir().join(format!("fg{}{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("postgresql.conf"), "").unwrap();
+        let st = Command::new(bin.join("initdb"))
+            .arg("-D")
+            .arg(&dir)
+            .args([
+                "-U",
+                "postgres",
+                "-A",
+                "trust",
+                "--no-instructions",
+                "--no-sync",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "initdb: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -41,7 +81,7 @@ impl Server {
             assert!(Instant::now() < deadline, "server did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        s
+        Some(s)
     }
     fn socket(&self) -> PathBuf {
         self.dir.join(format!(".s.PGSQL.{}", self.port))
@@ -92,7 +132,9 @@ fn error_code(m: &B) -> Option<&[u8]> {
 
 #[test]
 fn handshake_query_terminate() {
-    let srv = Server::start("a");
+    let Some(srv) = Server::start("a") else {
+        return;
+    };
     let mut s = srv.unix();
     let mut r = BufReader::new(s.try_clone().unwrap());
 
@@ -104,7 +146,7 @@ fn handshake_query_terminate() {
 
     startup(
         wire::PROTOCOL_3_0,
-        &[("user", "alice"), ("timezone", "Europe/Paris")],
+        &[("user", "postgres"), ("timezone", "Europe/Paris")],
     )
     .write(&mut s)
     .unwrap();
@@ -125,7 +167,7 @@ fn handshake_query_terminate() {
         ("search_path", "\"$user\", public"),
         ("is_superuser", "on"),
         ("standard_conforming_strings", "on"),
-        ("session_authorization", "alice"),
+        ("session_authorization", "postgres"),
         ("client_encoding", "UTF8"),
         ("server_version", "19.0"),
         ("server_encoding", "UTF8"),
@@ -148,8 +190,10 @@ fn handshake_query_terminate() {
 
     F::Query(b("select 1")).write(&mut s).unwrap();
     let msgs = until_ready(&mut r);
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(error_code(&msgs[0]), Some(&b"0A000"[..]));
+    assert_eq!(msgs.len(), 4);
+    assert!(matches!(&msgs[0], B::RowDescription(f) if f[0].type_oid == 23));
+    assert_eq!(msgs[1], B::DataRow(vec![Some(b("1"))]));
+    assert_eq!(msgs[2], B::CommandComplete(b("SELECT 1")));
 
     F::Query(b(" ; ")).write(&mut s).unwrap();
     assert_eq!(
@@ -160,11 +204,11 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: Parse and Bind work, Execute fails (no executor).
+    // Extended protocol: Parse and Bind work, Execute fails (no CREATE TABLE).
     for m in [
         F::Parse {
             name: vec![],
-            query: b("select 1"),
+            query: b("create table t (a int)"),
             param_types: vec![],
         },
         F::Bind {
@@ -193,7 +237,9 @@ fn handshake_query_terminate() {
 
 #[test]
 fn protocol_3_2_and_shutdown() {
-    let mut srv = Server::start("b");
+    let Some(mut srv) = Server::start("b") else {
+        return;
+    };
     let mut s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     startup(
@@ -220,6 +266,24 @@ fn protocol_3_2_and_shutdown() {
     let mut c = srv.unix();
     Startup::Cancel { pid, key }.write(&mut c).unwrap();
     assert_eq!(c.read(&mut [0]).unwrap(), 0);
+
+    // Unknown role, unknown database (InitPostgres), in that order.
+    for (user, db, code) in [
+        ("nobody", "nosuch", "28000"),
+        ("postgres", "nosuch", "3D000"),
+        ("postgres", "template0", "55000"),
+    ] {
+        let mut c = srv.unix();
+        startup(wire::PROTOCOL_3_0, &[("user", user), ("database", db)])
+            .write(&mut c)
+            .unwrap();
+        assert_eq!(
+            wire::read_backend(&mut c).unwrap(),
+            B::Authentication(wire::Authentication::Ok)
+        );
+        let m = wire::read_backend(&mut c).unwrap();
+        assert_eq!(error_code(&m), Some(code.as_bytes()), "{m:?}");
+    }
 
     // No user name.
     let mut c = srv.unix();

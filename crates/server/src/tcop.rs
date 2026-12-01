@@ -6,10 +6,11 @@
 //! statements match `tcop/utility.c` `standard_ProcessUtility` and
 //! `utils/misc/guc_funcs.c` (`ExecSetVariableStmt`, `GetPGVariable`).
 //!
-//! Statements that need the catalog or the executor (SELECT, INSERT,
-//! CREATE TABLE, ...) are parsed and run inside the transaction machinery,
-//! then fail with [`not_implemented`]; P1-8 replaces that in [`Session::execute`]
-//! (and in Describe, for their result columns).
+//! SELECT, VALUES and INSERT go to the `query` crate: analyzed and planned
+//! at Parse (simple query: right before running), run at Execute. Other
+//! statements that need the catalog or the executor (CREATE TABLE, ...)
+//! are parsed and run inside the transaction machinery, then fail with
+//! [`not_implemented`].
 
 use crate::session::Session;
 use errors::{PgError, Severity, error, report, sqlstate};
@@ -19,8 +20,10 @@ use parser::ast::{
     VariableSetKind as V, VariableSetStmt,
 };
 use parser::{BackslashQuote, LexerOptions};
+use query::Column;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use wire::{BackendMessage as B, FieldDescription, Target};
 
 /// A result row: text values, NULL as `None`.
@@ -32,8 +35,19 @@ pub struct Prepared {
     /// `None` for an empty query.
     stmt: Option<Rc<RawStmt>>,
     param_types: Vec<u32>,
-    /// Result column names (all text) for statements that return rows.
-    result: Option<Vec<String>>,
+    /// Result columns for statements that return rows.
+    result: Option<Vec<Column>>,
+    /// The analyzed and planned statement, for those the query crate runs.
+    // ponytail: never replanned (plancache.c revalidates after DDL or a
+    // search_path change); needed once DDL lands.
+    plan: Option<Rc<query::Prepared>>,
+}
+
+impl Prepared {
+    /// Needs the executor but isn't one the query crate analyzed.
+    fn unknown(&self) -> bool {
+        self.plan.is_none() && self.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
+    }
 }
 
 /// A portal: a bound statement, run by Execute.
@@ -41,21 +55,24 @@ pub struct Portal {
     stmt: Prepared,
     formats: Vec<i16>,
     /// Command tag and rows not sent yet, once it ran (Execute with a row limit).
-    ran: Option<(&'static str, VecDeque<Row>)>,
+    ran: Option<(String, VecDeque<Row>)>,
     done: bool,
     /// [`crate::xact::Xact::generation`] at creation.
     generation: u64,
 }
 
-/// What a statement did: its command tag and, for SHOW, rows.
+/// What a statement did: its command tag and, for SHOW and SELECT, rows.
 struct Done {
-    tag: &'static str,
-    rows: Option<(Vec<String>, Vec<Row>)>,
+    tag: String,
+    rows: Option<(Vec<Column>, Vec<Row>)>,
 }
 
 impl Done {
-    fn tag(tag: &'static str) -> Done {
-        Done { tag, rows: None }
+    fn tag(tag: &str) -> Done {
+        Done {
+            tag: tag.into(),
+            rows: None,
+        }
     }
 }
 
@@ -91,15 +108,15 @@ fn needs_executor(stmt: &Stmt) -> bool {
     )
 }
 
-fn text_field(name: &str, format: i16) -> FieldDescription {
-    FieldDescription {
+/// A result column of type text (SHOW's).
+fn text_column(name: &str) -> Column {
+    Column {
         name: name.into(),
         table_oid: 0,
         column: 0,
         type_oid: 25, // TEXTOID
         type_size: -1,
         type_modifier: -1,
-        format,
     }
 }
 
@@ -112,13 +129,35 @@ fn format(formats: &[i16], i: usize) -> i16 {
     }
 }
 
-fn row_description(cols: &[String], formats: &[i16]) -> B {
+fn row_description(cols: &[Column], formats: &[i16]) -> B {
     B::RowDescription(
         cols.iter()
             .enumerate()
-            .map(|(i, c)| text_field(c, format(formats, i)))
+            .map(|(i, c)| FieldDescription {
+                name: c.name.as_bytes().into(),
+                table_oid: c.table_oid,
+                column: c.column,
+                type_oid: c.type_oid,
+                type_size: c.type_size,
+                type_modifier: c.type_modifier,
+                format: format(formats, i),
+            })
             .collect(),
     )
+}
+
+/// A text-format value in binary format: through the type's input and send
+/// functions, as the executor's results are text (printtup.c uses typsend).
+// ponytail: text round trip; send the Datum itself once results carry Datums.
+fn to_binary(cat: &catalog::CatalogSnapshot, typ: u32, text: &[u8]) -> Result<Vec<u8>, PgError> {
+    let Some(io) = cat.type_io(typ) else {
+        let name = cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
+        return Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "no binary output function available for type %s", name
+        ));
+    };
+    Ok((io.send)(&(io.input)(&String::from_utf8_lossy(text), -1)?))
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -256,7 +295,8 @@ impl Session {
         // drop_unnamed_stmt, and CreatePortal("") drops the unnamed portal.
         self.prepared.remove(&b""[..]);
         self.portals.remove(&b""[..]);
-        let stmts = self.parse(utf8(q)?)?;
+        let sql = utf8(q)?;
+        let stmts = self.parse(sql)?;
         // Several statements run in one implicit transaction block.
         let implicit = stmts.len() > 1;
         for (i, raw) in stmts.iter().enumerate() {
@@ -267,10 +307,25 @@ impl Session {
             if implicit {
                 self.xact.begin_implicit();
             }
-            let done = self.execute(&raw.stmt)?;
+            // Planned statements describe their rows before they run
+            // (PortalStart, then PortalRun), so an error comes after that.
+            let mut described = false;
+            let done = if query::handles(&raw.stmt) {
+                let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                self.send_notices(out);
+                if let Some(cols) = p.columns() {
+                    row_description(cols, &[]).encode(out);
+                    described = true;
+                }
+                self.run_plan(&p)?
+            } else {
+                self.execute(&raw.stmt)?
+            };
             self.send_notices(out);
             if let Some((cols, rows)) = done.rows {
-                row_description(&cols, &[]).encode(out);
+                if !described {
+                    row_description(&cols, &[]).encode(out);
+                }
                 for r in rows {
                     B::DataRow(r).encode(out);
                 }
@@ -283,7 +338,7 @@ impl Session {
             } else if matches!(raw.stmt, Stmt::Transaction(_)) {
                 self.finish_xact_command()?;
             }
-            B::CommandComplete(done.tag.into()).encode(out);
+            B::CommandComplete(done.tag.into_bytes()).encode(out);
         }
         self.finish_xact_command()?;
         if stmts.is_empty() {
@@ -302,7 +357,53 @@ impl Session {
         Err(not_implemented())
     }
 
-    /// Runs one statement (`ProcessUtility` for the ones we have).
+    /// The current user's name (`role`, else `session_authorization`).
+    fn current_user(&self) -> &str {
+        match self.guc.str("role") {
+            "" | "none" => self.guc.str("session_authorization"),
+            r => r,
+        }
+    }
+
+    /// Runs `f` with what the query crate needs, the search path brought
+    /// up to date first (namespace.c `recomputeNamespacePath`).
+    fn with_query_ctx<R>(
+        &mut self,
+        f: impl FnOnce(&query::QueryCtx) -> Result<R, PgError>,
+    ) -> Result<R, PgError> {
+        let setting = self.guc.str("search_path");
+        let user = self.current_user();
+        if !matches!(&self.search_path, Some((s, u, _)) if s == setting && u == user) {
+            let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
+            let sp = self.catalog.search_path(setting, role, None)?;
+            self.search_path = Some((setting.into(), user.into(), sp));
+        }
+        let ctx = query::QueryCtx {
+            cluster: &self.cluster,
+            catalog: &self.catalog,
+            search_path: &self.search_path.as_ref().unwrap().2,
+            output: query::output_config(&self.guc),
+            cancel: &self.flags.cancel,
+        };
+        f(&ctx)
+    }
+
+    /// `PortalRun` of a planned statement.
+    fn run_plan(&mut self, p: &query::Prepared) -> Result<Done, PgError> {
+        let r = self.with_query_ctx(|ctx| query::execute(p, ctx))?;
+        self.notices.extend(r.notices);
+        let rows = r
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().map(|v| v.map(String::into_bytes)).collect())
+            .collect();
+        Ok(Done {
+            tag: r.tag,
+            rows: r.columns.map(|c| (c, rows)),
+        })
+    }
+
+    /// Runs one utility statement (`ProcessUtility` for the ones we have).
     fn execute(&mut self, stmt: &Stmt) -> Result<Done, PgError> {
         match stmt {
             Stmt::Transaction(t) => self.transaction_stmt(t),
@@ -324,21 +425,20 @@ impl Session {
                     vec![vec![Some(self.guc.show(&s.name)?.1.into())]]
                 };
                 Ok(Done {
-                    tag: "SHOW",
+                    tag: "SHOW".into(),
                     rows: Some((self.show_columns(&s.name)?, rows)),
                 })
             }
-            // HOOK (P1-8): parse analysis, planning and execution.
             _ => Err(not_implemented()),
         }
     }
 
     /// SHOW's result columns (`GetPGVariableResultDesc`).
-    fn show_columns(&mut self, name: &str) -> Result<Vec<String>, PgError> {
+    fn show_columns(&mut self, name: &str) -> Result<Vec<Column>, PgError> {
         Ok(if name.eq_ignore_ascii_case("all") {
-            ["name", "setting", "description"].map(String::from).into()
+            ["name", "setting", "description"].map(text_column).into()
         } else {
-            vec![self.guc.show(name)?.0]
+            vec![text_column(&self.guc.show(name)?.0)]
         })
     }
 
@@ -503,13 +603,19 @@ impl Session {
         self.set_value(name, v.as_deref(), action)
     }
 
-    /// `set_config_option` from SQL (everyone is a superuser for now).
+    /// `set_config_option` from SQL.
+    // ponytail: superuser-ness is the login role's; SET ROLE doesn't change it.
     fn set_value(&mut self, name: &str, v: Option<&str>, action: Action) -> Result<(), PgError> {
         if let Some(v) = v {
             self.check_transaction_setting(name, v)?;
         }
+        let ctx = if self.superuser {
+            Context::Suset
+        } else {
+            Context::Userset
+        };
         self.guc
-            .set(name, v, Context::Suset, Source::Session, action)
+            .set(name, v, ctx, Source::Session, action)
             .map(|_| ())
     }
 
@@ -592,7 +698,8 @@ impl Session {
         if name.is_empty() {
             self.prepared.remove(&name);
         }
-        let mut stmts = self.parse(utf8(query)?)?;
+        let sql = utf8(query)?;
+        let mut stmts = self.parse(sql)?;
         if stmts.len() > 1 {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
@@ -600,13 +707,18 @@ impl Session {
             ));
         }
         let stmt = stmts.pop().map(Rc::new);
-        let mut result = None;
+        let (mut result, mut plan) = (None, None);
         if let Some(raw) = &stmt {
             if self.xact.is_aborted() && !is_exit(&raw.stmt) {
                 return Err(aborted());
             }
             if let Stmt::VariableShow(s) = &raw.stmt {
                 result = Some(self.show_columns(&s.name)?);
+            } else if query::handles(&raw.stmt) {
+                // Analysis errors come from Parse, as in stock.
+                let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                result = p.columns().map(<[Column]>::to_vec);
+                plan = Some(Rc::new(p));
             }
         }
         if !name.is_empty() && self.prepared.contains_key(&name) {
@@ -622,6 +734,7 @@ impl Session {
                 stmt,
                 param_types,
                 result,
+                plan,
             },
         );
         self.send_notices(out);
@@ -651,9 +764,8 @@ impl Session {
                 nparams
             ));
         }
-        let executor = p.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt));
         // ponytail: statements we can't analyze don't know their $n count.
-        if !executor && nparams != p.param_types.len() {
+        if !p.unknown() && nparams != p.param_types.len() {
             return Err(error!(
                 sqlstate::PROTOCOL_VIOLATION,
                 "bind message supplies %d parameters, but prepared statement \"%s\" requires %d",
@@ -721,11 +833,10 @@ impl Session {
                 }
             },
         };
-        let executor = p.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt));
-        if self.xact.is_aborted() && (p.result.is_some() || executor) {
+        if self.xact.is_aborted() && (p.result.is_some() || p.unknown()) {
             return Err(aborted());
         }
-        if executor {
+        if p.unknown() {
             return Err(not_implemented());
         }
         if target == Target::Statement {
@@ -757,6 +868,7 @@ impl Session {
             return Ok(());
         };
         let (done, started) = (portal.done, portal.ran.is_some());
+        let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
         self.start_xact_command();
         if self.xact.is_aborted() && !is_exit(&raw.stmt) {
             return Err(aborted());
@@ -769,9 +881,26 @@ impl Session {
             ));
         }
         if !started {
-            let d = self.execute(&raw.stmt)?;
+            self.flags.cancel.store(false, Ordering::SeqCst);
+            let d = match &plan {
+                Some(p) => self.run_plan(p)?,
+                None => self.execute(&raw.stmt)?,
+            };
             self.send_notices(out);
-            let rows = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
+            let mut rows: VecDeque<Row> = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
+            if let Some(cols) = plan.as_ref().and_then(|p| p.columns())
+                && formats.contains(&1)
+            {
+                for r in &mut rows {
+                    for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
+                        if let Some(t) = v
+                            && format(&formats, i) == 1
+                        {
+                            *t = to_binary(&self.catalog, c.type_oid, t)?;
+                        }
+                    }
+                }
+            }
             if let Some(p) = self.portal(name) {
                 p.ran = Some((d.tag, rows));
             }
@@ -787,11 +916,17 @@ impl Session {
                 for r in rows.drain(..n) {
                     B::DataRow(r).encode(out);
                 }
-                // A finished SHOW portal can run again (and send nothing),
-                // a utility statement's can't (PORTAL_UTIL_SELECT vs
-                // PORTAL_MULTI_QUERY).
+                // A finished SHOW or SELECT portal can run again (and send
+                // nothing), a utility statement's can't (PORTAL_UTIL_SELECT
+                // and PORTAL_ONE_SELECT vs PORTAL_MULTI_QUERY).
                 p.done = p.stmt.result.is_none();
-                (*tag, !rows.is_empty())
+                // SELECT's tag counts this Execute's rows (PortalRun).
+                let tag = if tag.starts_with("SELECT") {
+                    format!("SELECT {n}")
+                } else {
+                    tag.clone()
+                };
+                (tag, !rows.is_empty())
             }
             None => unreachable!("portal ran"),
         };
@@ -805,7 +940,7 @@ impl Session {
         } else {
             self.xact.pipelining = true;
         }
-        B::CommandComplete(tag.into()).encode(out);
+        B::CommandComplete(tag.into_bytes()).encode(out);
         Ok(())
     }
 

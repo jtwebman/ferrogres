@@ -10,11 +10,16 @@ name = "ferrogres"
 path = "src/main.rs"
 
 [dependencies]
+catalog = { path = "../catalog" }
 errors = { path = "../errors" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
+query = { path = "../query" }
 storage = { path = "../storage" }
 wire = { path = "../wire" }
+
+[dev-dependencies]
+difftest = { path = "../difftest" }
 
 [lints]
 workspace = true

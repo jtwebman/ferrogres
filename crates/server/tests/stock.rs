@@ -3,11 +3,12 @@
 //! sessions; the output must match byte for byte.
 //!
 //! What can't match yet is left out of `sql/session.sql`: statements that
-//! need the catalog or executor (SELECT, INSERT, CREATE TABLE, ...) give
-//! "query execution is not implemented yet" here; [`executor_statements`]
-//! checks that they still go through the transaction machinery. In SHOW ALL,
-//! paths and ports are masked, and `num_os_semaphores` and
-//! `shared_memory_size` (sized from shared memory we don't have).
+//! need an executor we don't have (CREATE TABLE, ...) give "query execution
+//! is not implemented yet" here; [`executor_statements`] checks that they
+//! still go through the transaction machinery. In SHOW ALL, paths and ports
+//! are masked, and `num_os_semaphores` and `shared_memory_size` (sized from
+//! shared memory we don't have). `sql/catalog.sql` (queries over the
+//! catalogs) goes through `difftest` in both protocols: [`catalog_queries`].
 //!
 //! Skipped (with a message) when the stock binaries aren't built
 //! (`scripts/build-upstream.sh`). `PG_BIN` overrides their location.
@@ -287,6 +288,12 @@ fn matches_stock() {
         "selec 1; show work_mem",
         "",
         ";",
+        // P1-8's "done when".
+        "select 1+1",
+        "select relname from pg_class where relkind = 'r' order by 1",
+        "show server_version",
+        "select 1; select nosuch; select 2",
+        "begin; select relname from pg_class limit 1; commit",
     ] {
         let (a, b) = (stock.psql(&["-c", q]), ours.psql(&["-c", q]));
         assert!(a == b, "-c {q:?}: {}", first_diff(&a, &b));
@@ -395,6 +402,59 @@ fn matches_stock() {
                 max_rows: 1,
             },
             F::Sync,
+            // A SELECT portal run in pieces, then again when done.
+            F::Parse {
+                name: b"s".to_vec(),
+                query: b"select oid, amname from pg_am order by 1".to_vec(),
+                param_types: vec![],
+            },
+            F::Describe(wire::Target::Statement, b"s".to_vec()),
+            F::Bind {
+                portal: b"ps".to_vec(),
+                statement: b"s".to_vec(),
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![0, 1],
+            },
+            F::Describe(wire::Target::Portal, b"ps".to_vec()),
+            F::Execute {
+                portal: b"ps".to_vec(),
+                max_rows: 2,
+            },
+            F::Execute {
+                portal: b"ps".to_vec(),
+                max_rows: 0,
+            },
+            F::Execute {
+                portal: b"ps".to_vec(),
+                max_rows: 0,
+            },
+            F::Sync,
+            // Analysis errors come at Parse; runtime ones at Execute.
+            F::Parse {
+                name: vec![],
+                query: b"select nosuch from pg_am".to_vec(),
+                param_types: vec![],
+            },
+            F::Sync,
+            F::Parse {
+                name: vec![],
+                query: b"select relname from pg_class where 1 / (relnatts - relnatts) = 1".to_vec(),
+                param_types: vec![],
+            },
+            F::Bind {
+                portal: vec![],
+                statement: vec![],
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![],
+            },
+            F::Describe(wire::Target::Portal, vec![]),
+            F::Execute {
+                portal: vec![],
+                max_rows: 0,
+            },
+            F::Sync,
             F::Parse {
                 name: vec![],
                 query: b"SAVEPOINT x".to_vec(),
@@ -484,7 +544,7 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(q("SELECT 1"), (Some("0A000".into()), Failed));
+    assert_eq!(q("CREATE TABLE t (a int)"), (Some("0A000".into()), Failed));
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
@@ -498,4 +558,46 @@ fn executor_statements() {
         m.contains(&B::DataRow(vec![Some(b"4MB".to_vec())])),
         "{m:?}"
     );
+}
+
+/// `sql/catalog.sql` through `difftest`, simple and extended protocol:
+/// zero differences.
+#[test]
+fn catalog_queries() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = std::thread::scope(|s| {
+        let st = s.spawn(|| Server::start(&bin, true, 'c'));
+        let ou = s.spawn(|| Server::start(&bin, false, 'c'));
+        (st.join().unwrap(), ou.join().unwrap())
+    });
+    let config = |s: &Server| difftest::client::Config {
+        host: s.dir.display().to_string(),
+        port: s.port,
+        user: "postgres".into(),
+        dbname: "postgres".into(),
+        params: vec![],
+        timeout: Some(Duration::from_secs(30)),
+    };
+    let script = difftest::split::split(include_str!("sql/catalog.sql"));
+    for extended in [false, true] {
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "catalog.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 }

@@ -6,6 +6,7 @@
 
 use crate::xact::Xact;
 use crate::{Flags, Handle, Shared, tcop};
+use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Severity, report, sqlstate};
 use guc::Guc;
 use std::collections::HashMap;
@@ -20,10 +21,13 @@ use wire::{
 /// Per-connection state.
 pub struct Session {
     pub pid: i32,
-    #[allow(dead_code)] // for the catalog glue (P1-8)
-    pub user: String,
-    #[allow(dead_code)]
-    pub database: String,
+    /// `pg_authid.rolsuper` of the login role.
+    pub superuser: bool,
+    pub cluster: Arc<storage::Cluster>,
+    pub catalog: Arc<CatalogSnapshot>,
+    /// The search path and the (`search_path`, current user) it was
+    /// computed for; recomputed when either changes.
+    pub search_path: Option<(String, String, SearchPath)>,
     pub guc: Guc,
     pub xact: Xact,
     /// `xact_started` in postgres.c: a transaction command is open.
@@ -222,21 +226,65 @@ fn run<S: Read + Write>(
     truncate_name(&mut user);
     truncate_name(&mut database);
 
-    // ponytail: trust for everyone, every role is a superuser and every
-    // database exists, until there's a catalog and pg_hba.conf.
+    // ponytail: trust for everyone until there's pg_hba.conf.
     c.send(B::Authentication(Authentication::Ok));
 
+    // InitPostgres: the role (InitializeSessionUserId), then the database
+    // (GetDatabaseTuple, CheckMyDatabase).
+    let fatal = |code, msg: &'static str, name: &str| {
+        PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
+    };
+    let cat = &shared.shared_catalog;
+    let Some(role) = cat.authid_by_name(&user) else {
+        return c.report(&fatal(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            "role \"%s\" does not exist",
+            &user,
+        ));
+    };
+    if !role.rolcanlogin {
+        return c.report(&fatal(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            "role \"%s\" is not permitted to log in",
+            &user,
+        ));
+    }
+    let Some(db) = cat.database_by_name(&database) else {
+        return c.report(&fatal(
+            sqlstate::UNDEFINED_DATABASE,
+            "database \"%s\" does not exist",
+            &database,
+        ));
+    };
+    if !db.datallowconn {
+        return c.report(&fatal(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "database \"%s\" is not currently accepting connections",
+            &database,
+        ));
+    }
+    let superuser = role.rolsuper;
+    let encoding = encoding_name(db.encoding);
+    let catalog = match shared.catalog(db.oid, &database) {
+        Ok(c) => c,
+        Err(mut e) => {
+            e.severity = Severity::Fatal;
+            return c.report(&e);
+        }
+    };
+
     let mut guc = shared.guc.clone();
-    // ponytail: every database is UTF8 until pg_database is read (P1-8).
-    if let Err(mut e) = guc.start_backend(&user, true, &options, "UTF8") {
+    if let Err(mut e) = guc.start_backend(&user, superuser, &options, encoding) {
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
     let flags = Arc::new(Flags::default());
     let mut sess = Session {
         pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
-        user,
-        database,
+        superuser,
+        cluster: shared.cluster.clone(),
+        catalog,
+        search_path: None,
         guc,
         xact: Xact::default(),
         xact_started: false,
@@ -266,6 +314,52 @@ fn run<S: Read + Write>(
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
     command_loop(c, &mut sess)
+}
+
+/// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,
+/// server encodings only).
+fn encoding_name(enc: i32) -> &'static str {
+    const NAMES: [&str; 35] = [
+        "SQL_ASCII",
+        "EUC_JP",
+        "EUC_CN",
+        "EUC_KR",
+        "EUC_TW",
+        "EUC_JIS_2004",
+        "UTF8",
+        "MULE_INTERNAL",
+        "LATIN1",
+        "LATIN2",
+        "LATIN3",
+        "LATIN4",
+        "LATIN5",
+        "LATIN6",
+        "LATIN7",
+        "LATIN8",
+        "LATIN9",
+        "LATIN10",
+        "WIN1256",
+        "WIN1258",
+        "WIN866",
+        "WIN874",
+        "KOI8R",
+        "WIN1251",
+        "WIN1252",
+        "ISO_8859_5",
+        "ISO_8859_6",
+        "ISO_8859_7",
+        "ISO_8859_8",
+        "WIN1250",
+        "WIN1253",
+        "WIN1254",
+        "WIN1255",
+        "WIN1257",
+        "KOI8U",
+    ];
+    usize::try_from(enc)
+        .ok()
+        .and_then(|i| NAMES.get(i))
+        .unwrap_or(&"SQL_ASCII")
 }
 
 /// NAMEDATALEN - 1 bytes, as upstream truncates user and database names.

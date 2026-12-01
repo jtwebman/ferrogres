@@ -10,6 +10,7 @@ mod signals;
 mod tcop;
 mod xact;
 
+use catalog::CatalogSnapshot;
 use errors::{PgError, Severity, report, sqlstate};
 use guc::{Action, Context, Guc, Source};
 use session::log;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use storage::{Cluster, Oid};
 
 /// Flags other threads set on a session.
 #[derive(Default)]
@@ -49,6 +51,30 @@ pub struct Shared {
     pub sessions: Mutex<HashMap<i32, Handle>>,
     /// Session ids double as the "process id" in BackendKeyData.
     pub next_pid: AtomicI32,
+    /// The data folder, opened once.
+    pub cluster: Arc<Cluster>,
+    /// template1's catalogs: the shared ones (pg_authid, pg_database) that
+    /// connection startup checks before it knows the database.
+    // ponytail: shared catalogs are read once; CREATE ROLE/DATABASE (P1-16)
+    // must swap in fresh snapshots.
+    pub shared_catalog: Arc<CatalogSnapshot>,
+    /// Catalog snapshots by database OID, loaded on first connect.
+    pub catalogs: Mutex<HashMap<Oid, Arc<CatalogSnapshot>>>,
+}
+
+impl Shared {
+    /// The catalog snapshot of database `db`, loaded on first use.
+    pub fn catalog(&self, db: Oid, name: &str) -> Result<Arc<CatalogSnapshot>, PgError> {
+        // ponytail: one lock around loading; per-database once-cells if
+        // many first connections at once ever matter.
+        let mut m = self.catalogs.lock().unwrap();
+        if let Some(c) = m.get(&db) {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(CatalogSnapshot::load(&self.cluster, name)?);
+        m.insert(db, c.clone());
+        Ok(c)
+    }
 }
 
 fn main() {
@@ -73,12 +99,24 @@ fn start() -> Result<(), PgError> {
     for m in guc.take_messages() {
         log(&m);
     }
-    runtime_gucs(&mut guc, &data_dir);
+    let fatal = |mut e: PgError| {
+        e.severity = Severity::Fatal;
+        e
+    };
+    let cluster = Arc::new(Cluster::open(&data_dir).map_err(fatal)?);
+    runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
+    let shared_catalog = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
     let shared = Arc::new(Shared {
         guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
+        catalogs: Mutex::new(HashMap::from([(
+            shared_catalog.db.oid,
+            shared_catalog.clone(),
+        )])),
+        cluster,
+        shared_catalog,
     });
 
     let mut threads = Vec::new();
@@ -304,21 +342,25 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Guc), 
 /// `PGC_S_DYNAMIC_DEFAULT` (xlog.c XLOGChooseNumBuffers, slru.c
 /// SimpleLruAutotuneBuffers, aio_init.c AioChooseMaxConcurrency, ...), so a
 /// value from the command line or a config file wins.
-// ponytail: wal_segment_size stays 16MB (storage doesn't expose
-// pg_control's xlog_seg_size yet); shared_memory_size and
-// num_os_semaphores aren't computed (no shared memory); no huge pages.
-fn runtime_gucs(g: &mut Guc, data_dir: &Path) {
+// ponytail: shared_memory_size and num_os_semaphores aren't computed (no
+// shared memory); no huge pages.
+fn runtime_gucs(g: &mut Guc, data_dir: &Path, c: &Cluster) {
     let set = |g: &mut Guc, name: &str, v: String| {
         let ctx = Guc::definition(name).map_or(Context::Internal, |d| d.context);
         let _ = g.set(name, Some(&v), ctx, Source::DynamicDefault, Action::Set);
     };
-    if let Ok(c) = storage::Cluster::open(data_dir) {
-        set(
-            g,
-            "data_checksums",
-            (if c.checksums() { "on" } else { "off" }).into(),
-        );
-    }
+    set(
+        g,
+        "data_checksums",
+        (if c.checksums() { "on" } else { "off" }).into(),
+    );
+    // ControlFileData.xlog_seg_size (offsetof 240, see storage's control.rs).
+    let seg = &c.control.raw[240..244];
+    set(
+        g,
+        "wal_segment_size",
+        u32::from_le_bytes(seg.try_into().unwrap()).to_string(),
+    );
     if let Ok(m) = std::fs::metadata(data_dir) {
         set(
             g,
