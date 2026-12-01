@@ -405,10 +405,18 @@ impl ParseState<'_> {
                         errors::args![&rte.eref.aliasname],
                     )
                 } else {
-                    e.detail(
+                    let e = e.detail(
                         "There is an entry for table \"%s\", but it cannot be referenced from this part of the query.",
                         errors::args![&rte.eref.aliasname],
-                    )
+                    );
+                    if self.rte_visible_if_lateral(up, i) {
+                        e.hint(
+                            "To reference that table, you must mark this subquery with LATERAL.",
+                            vec![],
+                        )
+                    } else {
+                        e
+                    }
                 }
             }
             None => error!(
@@ -417,6 +425,25 @@ impl ParseState<'_> {
             ),
         };
         self.pos(e, location)
+    }
+
+    /// The namespace item of range table entry `ri` (0-based) `up` levels out.
+    fn nsitem_for_rte(&self, up: u32, ri: usize) -> Option<&NsItem> {
+        self.up(up).namespace.iter().find(|n| n.rtindex == ri + 1)
+    }
+
+    /// `rte_visible_if_lateral`.
+    fn rte_visible_if_lateral(&self, up: u32, ri: usize) -> bool {
+        !self.lateral_active
+            && self
+                .nsitem_for_rte(up, ri)
+                .is_some_and(|n| n.lateral_only && n.lateral_ok)
+    }
+
+    /// `rte_visible_if_qualified`.
+    fn rte_visible_if_qualified(&self, up: u32, ri: usize) -> bool {
+        self.nsitem_for_rte(up, ri)
+            .is_some_and(|n| n.rel_visible && !n.cols_visible)
     }
 
     /// `errorMissingColumn`, with the fuzzy-match hints.
@@ -513,14 +540,13 @@ impl ParseState<'_> {
                     "There is a column named \"%s\" in table \"%s\", but it cannot be referenced from this part of the query.",
                     errors::args![colname, &rtes[x1].2.eref.aliasname],
                 );
-                // rte_visible_if_qualified
                 let (up, ri, _) = rtes[x1];
-                let visible = self
-                    .up(up)
-                    .namespace
-                    .iter()
-                    .any(|n| n.rtindex == ri + 1 && n.rel_visible);
-                if relname.is_none() && visible {
+                if self.rte_visible_if_lateral(up, ri) {
+                    e.hint(
+                        "To reference that column, you must mark this subquery with LATERAL.",
+                        vec![],
+                    )
+                } else if relname.is_none() && self.rte_visible_if_qualified(up, ri) {
                     e.hint(
                         "To reference that column, you must use a table-qualified name.",
                         vec![],

@@ -113,10 +113,24 @@ impl ParseState<'_> {
                 continue;
             }
             let expr = self.transform_expr(val)?;
+            // FigureColname sees the analyzed subquery of a scalar sublink.
+            let sub_name = match &expr {
+                Expr::SubLink(s) if s.sub_link_type == SubLinkType::Expr => s
+                    .subselect
+                    .target_list
+                    .first()
+                    .and_then(|t| t.resname.clone()),
+                _ => None,
+            };
             out.push(TargetEntry {
                 expr,
                 resno: out.len() as i16 + 1,
-                resname: Some(rt.name.clone().unwrap_or_else(|| figure_colname(val))),
+                resname: Some(
+                    rt.name
+                        .clone()
+                        .or(sub_name)
+                        .unwrap_or_else(|| figure_colname(val)),
+                ),
                 ressortgroupref: 0,
                 resorigtbl: 0,
                 resorigcol: 0,
