@@ -154,7 +154,11 @@ impl CatalogSnapshot {
         rows: &mut crate::Rows,
         parent: Oid,
     ) -> Result<()> {
-        if rows.class.iter().any(|c| c.oid == parent && c.relhassubclass) {
+        if rows
+            .class
+            .iter()
+            .any(|c| c.oid == parent && c.relhassubclass)
+        {
             return Ok(());
         }
         self.update_class(x, rows, parent, |_, e| {
@@ -220,7 +224,12 @@ impl CatalogSnapshot {
     /// (`MergeAttributesIntoExisting`, `MergeConstraintsIntoExisting`), then
     /// the pg_inherits row, the dependency and `relhassubclass`. Checking
     /// that the child matches is the caller's.
-    pub fn add_inheritance(&self, x: &Transaction, child: Oid, parent: Oid) -> Result<CatalogSnapshot> {
+    pub fn add_inheritance(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+    ) -> Result<CatalogSnapshot> {
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
         let names: HashSet<&str> = (self.columns(parent).iter())
@@ -230,7 +239,12 @@ impl CatalogSnapshot {
         self.update_atts(
             x,
             &mut rows,
-            |a| a.attrelid == child && a.attnum > 0 && !a.attisdropped && names.contains(a.attname.as_str()),
+            |a| {
+                a.attrelid == child
+                    && a.attnum > 0
+                    && !a.attisdropped
+                    && names.contains(a.attname.as_str())
+            },
             |a, e| e.set("attinhcount", int2(a.attinhcount + 1)),
         )?;
         let cons = self.inherited_not_nulls(child, parent);
