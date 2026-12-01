@@ -294,7 +294,7 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "text_starts_with" => f2!(text_starts_with),
         "to_bin32" => f1!(to_bin32), "to_bin64" => f1!(to_bin64), "to_oct32" => f1!(to_oct32),
         "to_oct64" => f1!(to_oct64), "to_hex32" => f1!(to_hex32), "to_hex64" => f1!(to_hex64),
-        "quote_ident" => f1!(quote_ident), "quote_literal" => f1!(quote_literal),
+        "quote_ident" => f1!(quote_ident), "quote_literal" => f1!(quote_literal), "unistr" => f1!(unistr),
         "nameconcatoid" => f2!(nameconcatoid),
         "md5_text" => f1!(md5_hex), "md5_bytea" => f1!(md5_hex),
         "getdatabaseencoding" => (|_: &[Datum]| Ok(Datum::from_bytes(namein("UTF8")))) as Builtin,

@@ -448,6 +448,77 @@ pub fn quote_literal(s: &[u8]) -> Vec<u8> {
     r
 }
 
+/// `unistr`: `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX` escapes (UTF-16
+/// surrogate pairs combine) and `\\`.
+pub fn unistr(s: &[u8]) -> Result<Vec<u8>> {
+    let bad_pair = || error!(sqlstate::SYNTAX_ERROR, "invalid Unicode surrogate pair");
+    let hex = |b: &[u8], at: usize, n: usize| -> Option<u32> {
+        let d = b.get(at..at + n)?;
+        d.iter().all(u8::is_ascii_hexdigit).then(|| {
+            d.iter().fold(0, |v, &c| v * 16 + (c as char).to_digit(16).unwrap())
+        })
+    };
+    let mut out = Vec::with_capacity(s.len());
+    let mut pair_first: Option<u32> = None;
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] != b'\\' {
+            if pair_first.is_some() {
+                return Err(bad_pair());
+            }
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        if s.get(i + 1) == Some(&b'\\') {
+            if pair_first.is_some() {
+                return Err(bad_pair());
+            }
+            out.push(b'\\');
+            i += 2;
+            continue;
+        }
+        let (cp, len) = if let Some(v) = hex(s, i + 1, 4) {
+            (v, 5)
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'u')).then(|| hex(s, i + 2, 4)).flatten() {
+            (v, 6)
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'+')).then(|| hex(s, i + 2, 6)).flatten() {
+            (v, 8)
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'U')).then(|| hex(s, i + 2, 8)).flatten() {
+            (v, 10)
+        } else {
+            return Err(error!(sqlstate::SYNTAX_ERROR, "invalid Unicode escape").hint(
+                "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX.",
+                vec![],
+            ));
+        };
+        if cp == 0 || cp > 0x10FFFF {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid Unicode code point: %04X", cp
+            ));
+        }
+        let second = (0xDC00..=0xDFFF).contains(&cp);
+        let cp = match pair_first.take() {
+            Some(first) if second => 0x10000 + ((first - 0xD800) << 10) + (cp - 0xDC00),
+            Some(_) => return Err(bad_pair()),
+            None if second => return Err(bad_pair()),
+            None => cp,
+        };
+        if (0xD800..=0xDBFF).contains(&cp) {
+            pair_first = Some(cp);
+        } else {
+            let mut buf = [0; 4];
+            out.extend_from_slice(char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes());
+        }
+        i += len;
+    }
+    if pair_first.is_some() {
+        return Err(bad_pair());
+    }
+    Ok(out)
+}
+
 // format() (varlena.c text_format)
 
 /// One `format()` argument after the format string: its output-function

@@ -41,6 +41,8 @@ enum K {
     Enc,
     /// an encode()/decode() format name
     Fmt,
+    /// text full of unistr() escapes
+    Uni,
     Name,
     Bytea,
     /// int4 anywhere in range, biased to edges and code points
@@ -80,6 +82,13 @@ fn arg(r: &mut Rng, k: K) -> (String, Oid, &'static str) {
             TEXT_OID,
             "text",
         ),
+        K::Uni => {
+            let pick = &[
+                "\\", "\\", "0", "1", "D", "d", "8", "C", "F", "u", "U", "+", "0", "0", "a", "é",
+                "\\D83D", "\\DE00", "\\u00e9", "\\+01F600", "\\U0001F600", "\\0000", "\\+110000",
+            ];
+            (r.string(pick, 6), TEXT_OID, "text")
+        }
         K::Name => (r.string(ALPHA, 8), NAME, "name"),
         K::Bytea => {
             let n = r.below(9);
@@ -317,6 +326,7 @@ fn cases() -> Vec<Case> {
         "to_oct($1)", "to_oct64", [I8], TEXT;
         "quote_ident($1)", "quote_ident", [T], TEXT;
         "quote_literal($1)", "quote_literal", [T], TEXT;
+        "unistr($1)", "unistr", [Uni], TEXT;
         "$1 ~<~ $2", "text_pattern_lt", [T, T], BOOL;
         "$1 ~>=~ $2", "text_pattern_ge", [T, T], BOOL;
         "bttext_pattern_cmp($1, $2)", "bttext_pattern_cmp", [T, T], INT4;
