@@ -29,7 +29,7 @@ fn requires_parameter(d: &DefElem) -> PgError {
 }
 
 /// `defGetString`.
-fn def_get_string(d: &DefElem) -> Result<String> {
+pub(crate) fn def_get_string(d: &DefElem) -> Result<String> {
     match &d.arg {
         None => Err(requires_parameter(d)),
         Some(Node::Integer(i)) => Ok(i.to_string()),
@@ -45,7 +45,7 @@ fn def_get_string(d: &DefElem) -> Result<String> {
 }
 
 /// `defGetBoolean`.
-fn def_get_boolean(d: &DefElem) -> Result<bool> {
+pub(crate) fn def_get_boolean(d: &DefElem) -> Result<bool> {
     let bad = || {
         error!(
             sqlstate::SYNTAX_ERROR,

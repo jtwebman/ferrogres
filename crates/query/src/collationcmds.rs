@@ -1,0 +1,667 @@
+//! CREATE / ALTER ... REFRESH VERSION / DROP COLLATION (matches
+//! src/backend/commands/collationcmds.c, catalog/pg_collation.c); RENAME,
+//! OWNER TO and SET SCHEMA go through `opcmds` (alter.c).
+//!
+//! Only the C/POSIX/builtin collations have their own ordering; libc and ICU
+//! locales are checked against the names the database already knows (initdb
+//! imported them) and compare as C for now (no locale data, no ICU).
+
+use crate::QueryCtx;
+use crate::analyze::Cx;
+use crate::basetype::{def_get_boolean, def_get_string};
+use crate::opcmds::{check_schema_create, creation_namespace, name_list, names_of, skip};
+use crate::utility::UtilityResult;
+use catalog::{CatalogSnapshot, NewCollation, PG_COLLATION};
+use errors::{PgError, Result, args, error, report, sqlstate};
+use parser::ast::{self, DefElem, DropBehavior, Node, ObjectType, Stmt};
+use storage::Oid;
+
+const DEFAULT_COLLATION_OID: Oid = 100;
+const UTF8: i32 = 6;
+
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Define(d) => d.kind == ObjectType::Collation,
+        Stmt::AlterCollation(_) => true,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Collation,
+        _ => false,
+    }
+}
+
+fn tag(stmt: &Stmt) -> &'static str {
+    match stmt {
+        Stmt::Define(_) => "CREATE COLLATION",
+        Stmt::AlterCollation(_) => "ALTER COLLATION",
+        _ => "DROP COLLATION",
+    }
+}
+
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+        warnings: Default::default(),
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction",
+            tag(stmt)
+        ));
+    }
+    let mut notices = Vec::new();
+    let catalog = match stmt {
+        Stmt::Define(d) => define(&cx, ctx, d, &mut notices)?,
+        Stmt::AlterCollation(a) => Some(refresh_version(&cx, ctx, a, &mut notices)?),
+        Stmt::Drop(d) => drop_objects(&cx, ctx, d, &mut notices)?,
+        _ => unreachable!(),
+    };
+    Ok(UtilityResult {
+        tag: tag(stmt).into(),
+        catalog,
+        notices,
+        rows: None,
+    })
+}
+
+fn encoding(cat: &CatalogSnapshot) -> i32 {
+    cat.database(cat.db.oid).map_or(UTF8, |d| d.encoding)
+}
+
+/// `get_collation_oid`: a collation by (possibly qualified) name.
+pub(crate) fn lookup(cx: &Cx, names: &[String], missing_ok: bool) -> Result<Option<Oid>> {
+    match crate::indexcmds::collation_oid(cx.cat, cx.sp, names) {
+        Ok(o) => Ok(Some(o)),
+        Err(_) if missing_ok => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `IsThereCollationInNamespace`.
+pub(crate) fn is_there_in_namespace(cat: &CatalogSnapshot, name: &str, ns: Oid) -> Result<()> {
+    let enc = encoding(cat);
+    let nsp = || {
+        cat.namespace(ns)
+            .map_or(String::new(), |n| n.nspname.clone())
+    };
+    if cat.collation_by_name(name, enc, ns).is_some() {
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "collation \"%s\" for encoding \"%s\" already exists in schema \"%s\"",
+            name,
+            catalog::encoding_name(enc),
+            nsp()
+        ));
+    }
+    if cat.collation_by_name(name, -1, ns).is_some() {
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "collation \"%s\" already exists in schema \"%s\"",
+            name,
+            nsp()
+        ));
+    }
+    Ok(())
+}
+
+/// `get_collation_actual_version`: libc has no version here (stock on this
+/// platform gives NULL), the builtin ones are "1", ICU's is the one the
+/// database's own ICU collations were made with.
+pub(crate) fn actual_version(
+    cat: &CatalogSnapshot,
+    provider: u8,
+    locale: &str,
+) -> Result<Option<String>> {
+    Ok(match provider {
+        b'b' => match locale {
+            "C" | "C.UTF-8" | "PG_UNICODE_FAST" => Some("1".into()),
+            _ => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "invalid locale name \"%s\" for builtin provider", locale
+                ));
+            }
+        },
+        b'i' => cat
+            .rows
+            .collation
+            .iter()
+            .find(|c| c.collprovider == b'i')
+            .and_then(|c| c.collversion.clone()),
+        _ => None,
+    })
+}
+
+/// `pg_collation_actual_version`.
+pub(crate) fn actual_version_of(cat: &CatalogSnapshot, collid: Oid) -> Result<Option<String>> {
+    if collid == DEFAULT_COLLATION_OID {
+        let Some(d) = cat.database(cat.db.oid) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "database with OID %u does not exist", cat.db.oid
+            ));
+        };
+        let loc = if d.datlocprovider == b'c' {
+            d.datcollate.clone()
+        } else {
+            d.datlocale.clone().unwrap_or_default()
+        };
+        return actual_version(cat, d.datlocprovider, &loc);
+    }
+    let Some(c) = cat.collation(collid) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "collation with OID %u does not exist", collid
+        ));
+    };
+    let loc = if c.collprovider == b'c' {
+        c.collcollate.clone()
+    } else {
+        c.colllocale.clone()
+    };
+    actual_version(cat, c.collprovider, loc.as_deref().unwrap_or_default())
+}
+
+fn conflicting(cx: &Cx, d: &DefElem) -> PgError {
+    cx.pos(
+        error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+        d.location,
+    )
+}
+
+fn plain_conflict(detail: &'static str) -> PgError {
+    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options").detail(detail, vec![])
+}
+
+/// A libc locale name the system knows: the ones initdb found, C and POSIX.
+// ponytail: no newlocale(); a name must already be in pg_collation.
+fn libc_locale_exists(cat: &CatalogSnapshot, name: &str) -> bool {
+    matches!(name, "C" | "POSIX")
+        || cat
+            .rows
+            .collation
+            .iter()
+            .any(|c| c.collprovider == b'c' && c.collcollate.as_deref() == Some(name))
+}
+
+/// `DefineCollation`.
+fn define(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    d: &ast::DefineStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let (ns, name) = creation_namespace(cx, &d.defnames)?;
+    check_schema_create(cat, ctx, ns)?;
+    let mut el: [Option<&DefElem>; 8] = [None; 8];
+    const KEYS: [&str; 8] = [
+        "from",
+        "locale",
+        "lc_collate",
+        "lc_ctype",
+        "provider",
+        "deterministic",
+        "rules",
+        "version",
+    ];
+    for def in &d.definition {
+        let Some(i) = KEYS.iter().position(|k| *k == def.defname) else {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "collation attribute \"%s\" not recognized",
+                    def.defname.as_str()
+                ),
+                def.location,
+            ));
+        };
+        if el[i].is_some() {
+            return Err(conflicting(cx, def));
+        }
+        el[i] = Some(def);
+    }
+    let [
+        from,
+        locale,
+        lc_collate,
+        lc_ctype,
+        provider,
+        determ,
+        rules,
+        version,
+    ] = el;
+    if locale.is_some() && (lc_collate.is_some() || lc_ctype.is_some()) {
+        return Err(plain_conflict(
+            "LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE.",
+        ));
+    }
+    if from.is_some() && d.definition.len() != 1 {
+        return Err(plain_conflict(
+            "FROM cannot be specified together with any other options.",
+        ));
+    }
+    let (mut collate, mut ctype, mut loc, mut icurules): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (prov, deterministic, enc);
+    let mut collversion: Option<String> = None;
+    if let Some(f) = from {
+        let names = match &f.arg {
+            Some(a) => names_of(a),
+            None => Vec::new(),
+        };
+        let id = lookup(cx, &names, false)?.unwrap();
+        let c = cat.collation(id).unwrap();
+        prov = c.collprovider;
+        deterministic = c.collisdeterministic;
+        enc = c.collencoding;
+        (collate, ctype, loc, icurules) = (
+            c.collcollate.clone(),
+            c.collctype.clone(),
+            c.colllocale.clone(),
+            c.collicurules.clone(),
+        );
+        if prov == b'd' {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "collation \"default\" cannot be copied"
+            ));
+        }
+    } else {
+        (collate, ctype, loc, icurules) = (None, None, None, None);
+        let provstr = provider.map(def_get_string).transpose()?;
+        deterministic = match determ {
+            Some(e) => def_get_boolean(e)?,
+            None => true,
+        };
+        if let Some(r) = rules {
+            icurules = Some(def_get_string(r)?);
+        }
+        if let Some(v) = version {
+            collversion = Some(def_get_string(v)?);
+        }
+        prov = match provstr.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("builtin") => b'b',
+            Some("icu") => b'i',
+            Some("libc") | None => b'c',
+            Some(_) => {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "unrecognized collation provider: %s",
+                    provstr.unwrap().as_str()
+                ));
+            }
+        };
+        if let Some(l) = locale {
+            let s = def_get_string(l)?;
+            if prov == b'c' {
+                collate = Some(s.clone());
+                ctype = Some(s);
+            } else {
+                loc = Some(s);
+            }
+        }
+        if let Some(l) = lc_collate {
+            collate = Some(def_get_string(l)?);
+        }
+        if let Some(l) = lc_ctype {
+            ctype = Some(def_get_string(l)?);
+        }
+        let must = |what: &'static str| {
+            error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "parameter \"%s\" must be specified", what
+            )
+        };
+        match prov {
+            b'b' => {
+                let l = loc.clone().ok_or_else(|| must("locale"))?;
+                // builtin_validate_locale
+                let canon = match l.as_str() {
+                    "C" => "C",
+                    "C.UTF-8" | "C.UTF8" => "C.UTF-8",
+                    "PG_UNICODE_FAST" => "PG_UNICODE_FAST",
+                    _ => {
+                        return Err(error!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "invalid locale name \"%s\" for builtin provider",
+                            l.as_str()
+                        ));
+                    }
+                };
+                if canon != "C" && encoding(cat) != UTF8 {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "encoding \"%s\" does not match locale \"%s\"",
+                        catalog::encoding_name(encoding(cat)),
+                        l.as_str()
+                    ));
+                }
+                loc = Some(canon.to_string());
+            }
+            b'c' => {
+                let c = collate.clone().ok_or_else(|| must("lc_collate"))?;
+                let t = ctype.clone().ok_or_else(|| must("lc_ctype"))?;
+                for n in [&c, &t] {
+                    if !libc_locale_exists(cat, n) {
+                        return Err(error!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "could not create locale \"%s\": No such file or directory",
+                            n.as_str()
+                        )
+                        .detail(
+                            "The operating system could not find any locale data for the locale name \"%s\".",
+                            args![n.as_str()],
+                        ));
+                    }
+                }
+            }
+            _ => {
+                let l = loc.clone().ok_or_else(|| must("locale"))?;
+                // canonicalize to a language tag
+                // ponytail: no ICU; only `_` -> `-` is done
+                let tag = l.replace('_', "-");
+                if tag != l {
+                    notices.push(report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "using standard form \"%s\" for ICU locale \"%s\"",
+                        tag.as_str(),
+                        l.as_str()
+                    ));
+                    loc = Some(tag);
+                }
+            }
+        }
+        if !deterministic && prov != b'i' {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "nondeterministic collations not supported with this provider"
+            ));
+        }
+        if icurules.is_some() && prov != b'i' {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "ICU rules cannot be specified unless locale provider is ICU"
+            ));
+        }
+        enc = match prov {
+            b'b' => {
+                if loc.as_deref() == Some("C") {
+                    -1
+                } else {
+                    UTF8
+                }
+            }
+            b'i' => -1,
+            _ => encoding(cat),
+        };
+    }
+    if collversion.is_none() {
+        let l = if prov == b'c' { &collate } else { &loc };
+        collversion = actual_version(cat, prov, l.as_deref().unwrap_or_default())?;
+    }
+    // pg_newlocale_from_collation's version check (after the insert upstream)
+    let mut warning = None;
+    if let Some(rec) = &collversion {
+        let l = if prov == b'c' { &collate } else { &loc };
+        match actual_version(cat, prov, l.as_deref().unwrap_or_default())? {
+            None => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "collation \"%s\" has no actual version, but a version was recorded",
+                    name.as_str()
+                ));
+            }
+            Some(act) if &act != rec => {
+                let nsp = cat
+                    .namespace(ns)
+                    .map_or(String::new(), |n| n.nspname.clone());
+                let q = format!(
+                    "{}.{}",
+                    guc::quote_identifier(&nsp, false),
+                    guc::quote_identifier(&name, false)
+                );
+                warning = Some(
+                    report!(
+                        Warning,
+                        sqlstate::WARNING,
+                        "collation \"%s\" has version mismatch",
+                        name.as_str()
+                    )
+                    .detail(
+                        "The collation in the database was created using version %s, but the operating system provides version %s.",
+                        args![rec.as_str(), act.as_str()],
+                    )
+                    .hint(
+                        "Rebuild all objects affected by this collation and run ALTER COLLATION %s REFRESH VERSION, or build PostgreSQL with the right library version.",
+                        args![q],
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    // CollationCreate: duplicates
+    let dup = |e: i32| cat.collation_by_name(&name, e, ns).is_some();
+    let exists_msg = if dup(enc) {
+        Some(enc)
+    } else if enc == -1 && dup(encoding(cat)) || enc != -1 && dup(-1) {
+        Some(-1)
+    } else {
+        None
+    };
+    if let Some(e) = exists_msg {
+        let same = e == enc;
+        if d.if_not_exists {
+            notices.push(if same && enc != -1 {
+                report!(
+                    Notice,
+                    sqlstate::DUPLICATE_OBJECT,
+                    "collation \"%s\" for encoding \"%s\" already exists, skipping",
+                    name.as_str(),
+                    catalog::encoding_name(enc)
+                )
+            } else {
+                report!(
+                    Notice,
+                    sqlstate::DUPLICATE_OBJECT,
+                    "collation \"%s\" already exists, skipping",
+                    name.as_str()
+                )
+            });
+            return Ok(None);
+        }
+        return Err(if same && enc != -1 {
+            error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "collation \"%s\" for encoding \"%s\" already exists",
+                name.as_str(),
+                catalog::encoding_name(enc)
+            )
+        } else {
+            error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "collation \"%s\" already exists",
+                name.as_str()
+            )
+        });
+    }
+    let (_, snap) = cat.collation_insert(
+        ctx.xact,
+        &NewCollation {
+            name: &name,
+            namespace: ns,
+            owner: ctx.role,
+            provider: prov,
+            deterministic,
+            encoding: enc,
+            collate: collate.as_deref(),
+            ctype: ctype.as_deref(),
+            locale: loc.as_deref(),
+            icurules: icurules.as_deref(),
+            version: collversion.as_deref(),
+        },
+    )?;
+    notices.extend(warning);
+    Ok(Some(snap))
+}
+
+/// `AlterCollation`: ALTER COLLATION ... REFRESH VERSION.
+fn refresh_version(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    a: &ast::AlterCollationStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let id = lookup(cx, &a.collname, false)?.unwrap();
+    if id == DEFAULT_COLLATION_OID {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "cannot refresh version of default collation"
+        )
+        .hint(
+            "Use %s instead.",
+            args!["ALTER DATABASE ... REFRESH COLLATION VERSION"],
+        ));
+    }
+    let c = cat.collation(id).unwrap();
+    if !crate::aclchk::owns(ctx, c.collowner) {
+        return Err(crate::aclchk::not_owner_error(
+            ObjectType::Collation,
+            &name_list(&a.collname),
+        ));
+    }
+    let loc = if c.collprovider == b'c' {
+        c.collcollate.clone()
+    } else {
+        c.colllocale.clone()
+    };
+    let new = actual_version(cat, c.collprovider, loc.as_deref().unwrap_or_default())?;
+    let vals: Vec<(&'static str, Option<types::Datum>)>;
+    match (&c.collversion, &new) {
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "invalid collation version change"
+            ));
+        }
+        (Some(o), Some(n)) if o != n => {
+            notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "changing version from %s to %s",
+                o.as_str(),
+                n.as_str()
+            ));
+            vals = vec![("collversion", Some(types::Datum::from_bytes(n.as_bytes())))];
+        }
+        _ => {
+            notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "version has not changed"
+            ));
+            vals = Vec::new();
+        }
+    }
+    cat.alter_collation_object(ctx.xact, id, &vals)
+}
+
+/// DROP COLLATION (`RemoveObjects`).
+fn drop_objects(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::DropStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let mut roots = Vec::new();
+    for obj in &s.objects {
+        let names = names_of(obj);
+        // schema errors first, as in get_object_address
+        let refs = crate::opcmds::names_ref(&names);
+        let (schema, _) = cx.cat.deconstruct_qualified_name(&refs)?;
+        let found = match schema {
+            Some(sc) => match cx.cat.lookup_explicit_namespace(cx.sp, sc, s.missing_ok)? {
+                Some(_) => lookup(cx, &names, s.missing_ok)?,
+                None => None,
+            },
+            None => lookup(cx, &names, s.missing_ok)?,
+        };
+        match found {
+            Some(id) => {
+                let c = cx.cat.collation(id).unwrap();
+                if !crate::aclchk::owns(ctx, c.collowner) {
+                    return Err(crate::aclchk::not_owner_error(
+                        ObjectType::Collation,
+                        &name_list(&names),
+                    ));
+                }
+                if !roots.contains(&(PG_COLLATION, id, 0)) {
+                    roots.push((PG_COLLATION, id, 0));
+                }
+            }
+            None => notices.push(match crate::opcmds::schema_missing(cx, &names) {
+                Some(sc) => skip("schema \"%s\" does not exist, skipping", args![sc]),
+                None => skip(
+                    "collation \"%s\" does not exist, skipping",
+                    args![name_list(&names)],
+                ),
+            }),
+        }
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    crate::typecmds::perform_deletion(
+        cx,
+        ctx,
+        &roots,
+        s.behavior == DropBehavior::Cascade,
+        notices,
+    )
+    .map(Some)
+}
+
+/// `getObjectDescription` of a collation.
+pub(crate) fn describe(cx: &Cx, obj: Oid) -> errors::Msg {
+    match cx.cat.collation(obj) {
+        Some(c) => {
+            let enc = encoding(cx.cat);
+            let visible = cx.sp.path.iter().find_map(|&n| {
+                let f = |e| cx.cat.collation_by_name(&c.collname, e, n);
+                f(enc).or_else(|| f(-1)).map(|v| v.oid)
+            }) == Some(obj);
+            let q = |s: &str| guc::quote_identifier(s, false);
+            let name = if visible {
+                q(&c.collname)
+            } else {
+                let nsp = cx
+                    .cat
+                    .namespace(c.collnamespace)
+                    .map_or(String::new(), |n| n.nspname.clone());
+                format!("{}.{}", q(&nsp), q(&c.collname))
+            };
+            errors::Msg {
+                id: "collation %s",
+                args: args![name],
+            }
+        }
+        None => errors::Msg {
+            id: "collation %u",
+            args: args![obj],
+        },
+    }
+}
+
+/// Unused import guard for `Node`.
+#[allow(dead_code)]
+fn _n(_: Node) {}

@@ -31,6 +31,7 @@
 mod acl;
 mod aclcheck;
 mod castagg;
+mod collation;
 mod constraint;
 mod database;
 mod ddl;
@@ -54,6 +55,7 @@ mod view;
 pub use acl::*;
 pub use aclcheck::*;
 pub use castagg::AggDef;
+pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};

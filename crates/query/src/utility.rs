@@ -54,6 +54,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::typecmds::handles(stmt)
         || crate::opcmds::handles(stmt)
         || crate::tsearchcmds::handles(stmt)
+        || crate::collationcmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::rolecmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
@@ -161,6 +162,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::castagg::handles(stmt) {
         return crate::castagg::run(sql, stmt, ctx);
+    }
+    if crate::collationcmds::handles(stmt) {
+        return crate::collationcmds::run(sql, stmt, ctx);
     }
     if crate::indexcmds::handles(stmt) {
         return crate::indexcmds::run(sql, stmt, ctx);
@@ -578,9 +582,8 @@ pub(crate) fn get_column_def_collation(
     let coll = match &col.coll_clause {
         Some(c) => {
             loc = c.location;
-            crate::indexcmds::collation_oid(cx.cat, cx.sp, &c.collname).map_err(|e| {
-                if positioned { cx.pos(e, loc) } else { e }
-            })?
+            crate::indexcmds::collation_oid(cx.cat, cx.sp, &c.collname)
+                .map_err(|e| if positioned { cx.pos(e, loc) } else { e })?
         }
         None => default_coll.unwrap_or(typcoll),
     };

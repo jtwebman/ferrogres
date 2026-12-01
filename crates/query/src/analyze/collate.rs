@@ -28,7 +28,11 @@ pub(crate) struct CollErr(Oid, Oid, i32);
 
 impl CollErr {
     pub(crate) fn into_error(self, cx: &crate::analyze::Cx) -> errors::PgError {
-        let name = |o: Oid| cx.cat.collation(o).map_or(String::new(), |c| c.collname.clone());
+        let name = |o: Oid| {
+            cx.cat
+                .collation(o)
+                .map_or(String::new(), |c| c.collname.clone())
+        };
         cx.pos(
             errors::error!(
                 errors::sqlstate::COLLATION_MISMATCH,

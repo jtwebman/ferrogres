@@ -29,6 +29,7 @@ pub mod oid {
     pub const REGCLASS: Oid = 2205;
     pub const REGROLE: Oid = 4096;
     pub const REGNAMESPACE: Oid = 4089;
+    pub const REGCOLLATION: Oid = 4191;
     pub const REGTYPE: Oid = 2206;
     pub const REGCONFIG: Oid = 3734;
     pub const REGDICTIONARY: Oid = 3769;
@@ -103,6 +104,14 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
         REGCONFIG | REGDICTIONARY => regtsin(cx, typ, s).map(Datum::from_oid),
         REGTYPE => regtypein(cx, s).map(Datum::from_oid),
+        REGCOLLATION => {
+            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+                return types::oidin(s).map(Datum::from_oid);
+            }
+            let n = guc::split_identifier_string(s, b'.')
+                .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
+            crate::indexcmds::collation_oid(cx.cat, cx.sp, &n).map(Datum::from_oid)
+        }
         REGROLE | REGNAMESPACE => {
             if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
                 return types::oidin(s).map(Datum::from_oid);
@@ -199,6 +208,13 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
         INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),
+        REGCOLLATION => match d.as_oid() {
+            0 => "-".into(),
+            o if cx.cat.collation(o).is_some() => {
+                crate::ruleutils::generate_collation_name(cx.cat, cx.sp, o)
+            }
+            o => o.to_string(),
+        },
         REGCONFIG | REGDICTIONARY => regtsout(cx, typ, d.as_oid()),
         REGROLE | REGNAMESPACE => match d.as_oid() {
             0 => "-".into(),

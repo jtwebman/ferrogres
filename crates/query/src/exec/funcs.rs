@@ -157,6 +157,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
             }
         }),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
+        // matches src/backend/commands/collationcmds.c pg_collation_actual_version
+        "pg_collation_actual_version" => Scalar(|cx, a| match &a[0] {
+            None => Ok(None),
+            Some(d) => Ok(
+                crate::collationcmds::actual_version_of(cx.io.cat, d.as_oid())?
+                    .map(|v| text(v.into_bytes())),
+            ),
+        }),
         // matches src/backend/utils/adt/misc.c pg_collation_for
         "pg_collation_for" => Scalar(|cx, _| {
             let typ = cx.argtypes[0];

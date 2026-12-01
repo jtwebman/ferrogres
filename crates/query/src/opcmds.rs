@@ -58,12 +58,17 @@ pub fn handles(stmt: &Stmt) -> bool {
         Stmt::Rename(r) => {
             matches!(r.rename_type, ObjectType::Opclass | ObjectType::Opfamily)
                 || crate::tsearchcmds::is_ts_type(r.rename_type)
+                || r.rename_type == ObjectType::Collation
         }
         Stmt::AlterOwner(a) => {
-            is_op_type(a.object_type) || crate::tsearchcmds::is_ts_type(a.object_type)
+            is_op_type(a.object_type)
+                || crate::tsearchcmds::is_ts_type(a.object_type)
+                || a.object_type == ObjectType::Collation
         }
         Stmt::AlterObjectSchema(a) => {
-            is_op_type(a.object_type) || crate::tsearchcmds::is_ts_type(a.object_type)
+            is_op_type(a.object_type)
+                || crate::tsearchcmds::is_ts_type(a.object_type)
+                || a.object_type == ObjectType::Collation
         }
         _ => false,
     }
@@ -103,6 +108,9 @@ fn tag(stmt: &Stmt) -> &'static str {
                 "DROP OPERATOR FAMILY",
             ],
         ),
+        Stmt::Rename(r) if r.rename_type == ObjectType::Collation => "ALTER COLLATION",
+        Stmt::AlterOwner(a) if a.object_type == ObjectType::Collation => "ALTER COLLATION",
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Collation => "ALTER COLLATION",
         Stmt::Rename(r) => pick(r.rename_type, alter),
         Stmt::AlterOwner(a) => pick(a.object_type, alter),
         Stmt::AlterObjectSchema(a) => pick(a.object_type, alter),
@@ -2077,6 +2085,22 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
             objtype: t,
         }));
     }
+    if t == ObjectType::Collation {
+        let names = names_of(obj);
+        let Some(id) = crate::collationcmds::lookup(cx, &names, missing_ok)? else {
+            return Ok(None);
+        };
+        let c = cx.cat.collation(id).unwrap();
+        return Ok(Some(Target {
+            class: catalog::PG_COLLATION,
+            id,
+            name: c.collname.clone(),
+            ns: c.collnamespace,
+            owner: c.collowner,
+            am: 0,
+            objtype: t,
+        }));
+    }
     if let Some(class) = crate::tsearchcmds::class_of(t) {
         let names = names_of(obj);
         let Some(id) = crate::tsearchcmds::lookup(cx, class, &names, missing_ok)? else {
@@ -2123,6 +2147,9 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
 
 /// `IsThereOpClassInNamespace` / `IsThereOpFamilyInNamespace`.
 fn check_no_opcf_conflict(cx: &Cx, t: &Target, name: &str, ns: Oid) -> Result<()> {
+    if t.class == catalog::PG_COLLATION {
+        return crate::collationcmds::is_there_in_namespace(cx.cat, name, ns);
+    }
     if crate::tsearchcmds::is_ts_class(t.class) {
         return if crate::tsearchcmds::exists_in(cx.cat, t.class, name, ns) {
             Err(crate::tsearchcmds::namespace_conflict(
@@ -2168,7 +2195,9 @@ fn alter_any(
     id: Oid,
     vals: &Vec<(&'static str, Option<Datum>)>,
 ) -> Result<CatalogSnapshot> {
-    if crate::tsearchcmds::is_ts_class(class) {
+    if class == catalog::PG_COLLATION {
+        cat.alter_collation_object(x, id, vals)
+    } else if crate::tsearchcmds::is_ts_class(class) {
         cat.alter_ts_object(x, class, id, vals)
     } else {
         cat.alter_op_object(x, class, id, vals)
@@ -2195,7 +2224,9 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
         check_schema_create(cx.cat, ctx, t.ns)?;
     }
     check_no_opcf_conflict(cx, &t, &r.newname, t.ns)?;
-    let col = if crate::tsearchcmds::is_ts_class(t.class) {
+    let col = if t.class == catalog::PG_COLLATION {
+        "collname"
+    } else if crate::tsearchcmds::is_ts_class(t.class) {
         crate::tsearchcmds::columns(t.class).0
     } else if t.class == PG_OPCLASS {
         "opcname"
@@ -2216,7 +2247,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         .object
         .as_ref()
         .ok_or_else(|| not_supported("this ALTER"))?;
-    let t = alter_target(cx, a.object_type, obj, false)?.unwrap();
+    // the new owner is looked up first (ExecAlterOwnerStmt)
     let new = match a.newowner.roletype {
         ast::RoleSpecType::CString => {
             let n = a.newowner.rolename.as_deref().unwrap_or_default();
@@ -2232,6 +2263,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         }
         _ => ctx.role,
     };
+    let t = alter_target(cx, a.object_type, obj, false)?.unwrap();
     if t.owner == new {
         return Ok(cx.cat.clone_snapshot());
     }
@@ -2260,6 +2292,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         }
     }
     let col = match t.class {
+        catalog::PG_COLLATION => "collowner",
         c if crate::tsearchcmds::is_ts_class(c) => crate::tsearchcmds::columns(c).2,
         PG_OPERATOR => "oprowner",
         PG_OPCLASS => "opcowner",
@@ -2317,6 +2350,10 @@ fn alter_schema(
         return Err(crate::aclchk::not_owner_error(t.objtype, &t.name));
     }
     let col = match t.class {
+        catalog::PG_COLLATION => {
+            check_no_opcf_conflict(cx, &t, &t.name, new)?;
+            "collnamespace"
+        }
         c if crate::tsearchcmds::is_ts_class(c) => {
             check_no_opcf_conflict(cx, &t, &t.name, new)?;
             crate::tsearchcmds::columns(c).1

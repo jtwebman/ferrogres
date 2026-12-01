@@ -119,4 +119,75 @@ CREATE VIEW ctlv AS SELECT a, b FROM ctlt1;
 CREATE TABLE ctlt5 (LIKE ctlv);
 CREATE TABLE ctlt6 (LIKE ctlt1_pkey);
 \d ctlt5
+-- CREATE / ALTER / DROP COLLATION
+CREATE COLLATION builtin_c ( PROVIDER = builtin, LOCALE = "C" );
+CREATE COLLATION builtin_u ( PROVIDER = builtin, LOCALE = "C.UTF8" );
+CREATE COLLATION builtin2 ( PROVIDER = builtin );
+CREATE COLLATION builtin2 ( PROVIDER = builtin, LOCALE = "en_US" );
+CREATE COLLATION builtin2 ( PROVIDER = builtin, LC_CTYPE = "C", LC_COLLATE = "C" );
+CREATE COLLATION mycoll1 FROM "C";
+CREATE COLLATION mycoll2 ( LC_COLLATE = "POSIX", LC_CTYPE = "POSIX" );
+CREATE COLLATION mycoll3 FROM "default";
+CREATE COLLATION mycoll1 FROM "C";
+CREATE COLLATION IF NOT EXISTS mycoll1 FROM "C";
+CREATE COLLATION IF NOT EXISTS "C" FROM "POSIX";
+CREATE COLLATION "C" FROM "POSIX";
+CREATE COLLATION case_coll ("Lc_Collate" = "POSIX", "Lc_Ctype" = "POSIX");
+CREATE COLLATION coll_dup_chk (LC_COLLATE = "POSIX", LC_COLLATE = "NONSENSE", LC_CTYPE = "POSIX");
+CREATE COLLATION coll_dup_chk (PROVIDER = icu, PROVIDER = NONSENSE, LC_COLLATE = "POSIX", LC_CTYPE = "POSIX");
+CREATE COLLATION coll_dup_chk (LC_COLLATE = "POSIX", LC_CTYPE = "POSIX", LOCALE = '');
+CREATE COLLATION coll_dup_chk (FROM = "C", VERSION = "1");
+CREATE COLLATION coll_dup_chk (NONSENSE = "x");
+CREATE COLLATION coll_dup_chk (LOCALE = "NONSENSE");
+CREATE COLLATION coll_dup_chk (PROVIDER = nonsense, LOCALE = "C");
+CREATE COLLATION coll_dup_chk (LOCALE = "C", DETERMINISTIC = false);
+CREATE COLLATION coll_dup_chk (LOCALE = "C", RULES = '&a < b');
+CREATE COLLATION nosuchschema.x (LOCALE = "C");
+CREATE COLLATION mycoll_icu (PROVIDER = icu, LOCALE = 'und', DETERMINISTIC = false);
+CREATE COLLATION mycoll_icu2 (PROVIDER = icu, LOCALE = 'en-US');
+CREATE COLLATION mycoll_ver (LOCALE = "C", VERSION = "7");
+SELECT collname, collnamespace::regnamespace, pg_get_userbyid(collowner) AS owner, collprovider,
+  collisdeterministic, collencoding, collcollate, collctype, colllocale, collicurules, collversion
+  FROM pg_collation WHERE collnamespace = 'collate_tests'::regnamespace ORDER BY collname;
+SELECT d.refclassid::regclass, d.refobjid::regnamespace, d.deptype FROM pg_depend d
+  WHERE d.classid = 'pg_collation'::regclass AND d.objid = 'mycoll1'::regcollation;
+SELECT deptype FROM pg_shdepend WHERE classid = 'pg_collation'::regclass
+  AND objid = 'mycoll1'::regcollation;
+CREATE TABLE coll_t1 (a text COLLATE mycoll1, b text COLLATE mycoll2);
+DROP COLLATION mycoll1;
+DROP COLLATION mycoll2 CASCADE;
+\d coll_t1
+SELECT pg_collation_actual_version('"C"'::regcollation) IS NULL AS c_null,
+  pg_collation_actual_version('builtin_c'::regcollation) AS bv,
+  pg_collation_actual_version('unicode'::regcollation) AS iv,
+  pg_collation_actual_version(100) IS NULL AS dv;
+ALTER COLLATION builtin_c REFRESH VERSION;
+ALTER COLLATION mycoll_ver REFRESH VERSION;
+ALTER COLLATION mycoll_icu REFRESH VERSION;
+ALTER COLLATION "default" REFRESH VERSION;
+ALTER COLLATION nonexistent REFRESH VERSION;
+CREATE SCHEMA collate_other;
+ALTER COLLATION builtin_c RENAME TO builtin_cc;
+ALTER COLLATION builtin_cc RENAME TO builtin_u;
+ALTER COLLATION builtin_cc SET SCHEMA collate_other;
+ALTER COLLATION builtin_cc OWNER TO CURRENT_USER;
+ALTER COLLATION builtin_cc OWNER TO nosuchrole;
+SELECT collname, collnamespace::regnamespace FROM pg_collation WHERE collname LIKE 'builtin%' ORDER BY 1;
+CREATE TABLE coll_t2 (a text COLLATE collate_other.builtin_cc);
+CREATE TABLE coll_t3 (a text COLLATE builtin_cc);
+DROP COLLATION collate_other.builtin_cc;
+DROP COLLATION IF EXISTS nonexistent;
+DROP COLLATION nonexistent;
+DROP COLLATION IF EXISTS nosuch.nonexistent;
+DROP COLLATION nosuch.nonexistent;
+DROP COLLATION builtin_u, mycoll_ver;
+DROP COLLATION mycoll_ver;
+SET search_path = collate_tests, collate_other;
+CREATE COLLATION collate_other.sp_c FROM "C";
+CREATE TABLE coll_t4 (a text COLLATE sp_c);
+\d coll_t4
+SELECT pg_collation_for(a) FROM coll_t4;
+INSERT INTO coll_t4 VALUES ('x');
+SELECT pg_collation_for(a), pg_collation_for(a COLLATE "POSIX") FROM coll_t4;
+DROP COLLATION sp_c CASCADE;
 -- END

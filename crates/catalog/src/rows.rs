@@ -378,7 +378,8 @@ catalog_row!(/// `pg_collation`.
 PgCollation = 3456; {
     oid: Oid, collname: String, collnamespace: Oid, collowner: Oid, collprovider: u8,
     collisdeterministic: bool, collencoding: i32, collcollate: Option<String>,
-    collctype: Option<String>, colllocale: Option<String>,
+    collctype: Option<String>, colllocale: Option<String>, collicurules: Option<String>,
+    collversion: Option<String>,
 });
 
 catalog_row!(/// `pg_index`.

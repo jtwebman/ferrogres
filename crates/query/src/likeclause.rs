@@ -17,8 +17,8 @@ use catalog::{ACL_SELECT, ACL_USAGE, CatalogSnapshot, ColumnDef, NewCheck, PgInd
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{
     self, CREATE_TABLE_LIKE_COMMENTS, CREATE_TABLE_LIKE_CONSTRAINTS, CREATE_TABLE_LIKE_DEFAULTS,
-    CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES,
-    ObjectType, SortByDir, SortByNulls, TableLikeClause,
+    CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES, ObjectType,
+    SortByDir, SortByNulls, TableLikeClause,
 };
 use storage::Oid;
 
@@ -211,7 +211,8 @@ fn attmap(cat: &CatalogSnapshot, src: Oid, new: Oid) -> Vec<i16> {
             if a.attisdropped {
                 0
             } else {
-                cat.attribute_by_name(new, &a.attname).map_or(0, |n| n.attnum)
+                cat.attribute_by_name(new, &a.attname)
+                    .map_or(0, |n| n.attnum)
             }
         })
         .collect()
@@ -321,7 +322,9 @@ pub(crate) fn expand(
             }
             if opts & CREATE_TABLE_LIKE_COMMENTS != 0
                 && let Some(text) = snap.get_comment(ctx.xact, PG_CLASS, ix.indexrelid, 0)?
-                && let Some(newix) = snap.indexes_of(new).find(|i| !before.contains(&i.indexrelid))
+                && let Some(newix) = snap
+                    .indexes_of(new)
+                    .find(|i| !before.contains(&i.indexrelid))
             {
                 snap.set_comment(ctx.xact, PG_CLASS, newix.indexrelid, 0, Some(&text))?;
             }
@@ -333,7 +336,12 @@ pub(crate) fn expand(
 
 /// The comments of the copied columns and NOT NULL constraints (stock's
 /// `cxt->alist`, run after the table).
-pub(crate) fn comments(ctx: &QueryCtx, snap: &CatalogSnapshot, new: Oid, like: &Like) -> Result<()> {
+pub(crate) fn comments(
+    ctx: &QueryCtx,
+    snap: &CatalogSnapshot,
+    new: Oid,
+    like: &Like,
+) -> Result<()> {
     for (col, text) in &like.col_comments {
         if let Some(a) = snap.attribute_by_name(new, col) {
             snap.set_comment(ctx.xact, PG_CLASS, new, a.attnum as i32, Some(text))?;
