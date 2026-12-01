@@ -355,6 +355,9 @@ fn ncols(p: &Plan) -> usize {
     }
 }
 
+/// A costed table scan's (tuples, rows, relid).
+type RelStat = (f64, f64, storage::Oid);
+
 /// `ExplainState` plus the deparse context.
 pub(crate) struct Ex<'a> {
     cat: &'a CatalogSnapshot,
@@ -375,7 +378,7 @@ pub(crate) struct Ex<'a> {
     windows: HashMap<u32, String>,
     memo: RefCell<HashMap<*const Plan, Est>>,
     /// (level, rti) → (tuples, rows, relid) of costed table scans.
-    rels: RefCell<HashMap<(usize, usize), (f64, f64, storage::Oid)>>,
+    rels: RefCell<HashMap<(usize, usize), RelStat>>,
     worktables: RefCell<HashMap<usize, f64>>,
     /// The root plan of each query level (where InitPlans are charged).
     roots: HashSet<*const Plan>,
@@ -1134,9 +1137,7 @@ impl<'a> Ex<'a> {
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
             }
-            Plan::IndexScan {
-                qual, index, ..
-            } => {
+            Plan::IndexScan { qual, index, .. } => {
                 let prefix = self.opts.verbose;
                 let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
                 self.show_qual_sorted("Index Cond", &iq, prefix, false);

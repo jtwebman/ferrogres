@@ -356,12 +356,12 @@ pub fn const_count(e: &Expr) -> Option<Option<f64>> {
     }
 }
 
+/// OFFSET and LIMIT as [`Params::limit`] takes them.
+pub type LimitArgs = (Option<Option<f64>>, Option<Option<f64>>);
+
 /// `preprocess_limit`: OFFSET and LIMIT as [`Params::limit`] takes them
 /// (NULL means none; a non-constant is estimated, `Some(None)`).
-pub fn limit_args(
-    offset: Option<&Expr>,
-    count: Option<&Expr>,
-) -> (Option<Option<f64>>, Option<Option<f64>>) {
+pub fn limit_args(offset: Option<&Expr>, count: Option<&Expr>) -> LimitArgs {
     let offset_arg = offset.and_then(|e| match const_count(e) {
         None => Some(None),
         Some(Some(v)) if v > 0.0 => Some(Some(v)),
@@ -546,8 +546,7 @@ fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) ->
         }
         Expr::Array(a) if !a.multidims => {
             if !s.use_or
-                && a
-                    .elements
+                && a.elements
                     .iter()
                     .any(|e| matches!(e, Expr::Const(c) if c.value.is_none()))
             {
@@ -716,7 +715,11 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
             return match v {
                 Some(v) => 1.0 / numdistinct(v, col(v)),
                 None => {
-                    let side = if args[0].vars().is_empty() { &args[1] } else { &args[0] };
+                    let side = if args[0].vars().is_empty() {
+                        &args[1]
+                    } else {
+                        &args[0]
+                    };
                     let vs = side.vars();
                     let st = col(vs[0]).filter(|_| vs.iter().all(|v| v.varno == vs[0].varno));
                     let fake = Var {

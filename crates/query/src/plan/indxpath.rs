@@ -113,7 +113,7 @@ impl PartialEq for PathKey {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Want {
     pub pathkeys: Vec<PathKey>,
-    pub limit: Option<(Option<Option<f64>>, Option<Option<f64>>)>,
+    pub limit: Option<cost::LimitArgs>,
     pub width: i32,
 }
 
@@ -443,7 +443,11 @@ fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
                 match costcmp {
                     CostCmp::Equal => match keyscmp {
                         KeysCmp::Better1 => remove_old = new.rows <= old.rows,
-                        KeysCmp::Better2 => accept = !(new.rows >= old.rows),
+                        KeysCmp::Better2 => {
+                            if new.rows >= old.rows {
+                                accept = false;
+                            }
+                        }
                         _ => {
                             if new.rows < old.rows {
                                 remove_old = true;
@@ -589,10 +593,7 @@ impl Rel<'_, '_> {
     /// `get_relation_info`'s index list (btree indexes only).
     fn relation_info(&self, env: &Env) -> Result<Vec<IndexOpt>> {
         let cat = self.cat;
-        let mut ids: Vec<Oid> = cat
-            .indexes_of(self.r.relid)
-            .map(|i| i.indexrelid)
-            .collect();
+        let mut ids: Vec<Oid> = cat.indexes_of(self.r.relid).map(|i| i.indexrelid).collect();
         // RelationGetIndexList's OID order, reversed by get_relation_info's lcons
         ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut out = Vec::new();
@@ -640,7 +641,10 @@ impl Rel<'_, '_> {
             let (pages, tuples) = if pred.is_empty() {
                 (ipages, self.tuples)
             } else {
-                (ipages, self.partial_index_tuples(id, ipages).min(self.tuples))
+                (
+                    ipages,
+                    self.partial_index_tuples(id, ipages).min(self.tuples),
+                )
             };
             let tree_height = storage::nbtree::scan::tree_height(env.cluster, &bt)? as f64;
             let pred_ok = !pred.is_empty() && implied_by_list(cat, &pred, &self.r.quals);
@@ -662,9 +666,7 @@ impl Rel<'_, '_> {
                 exprs,
                 opfamily,
                 collation,
-                reverse: (0..nkey)
-                    .map(|i| opt(i) & INDOPTION_DESC != 0)
-                    .collect(),
+                reverse: (0..nkey).map(|i| opt(i) & INDOPTION_DESC != 0).collect(),
                 nulls_first: (0..nkey)
                     .map(|i| opt(i) & INDOPTION_NULLS_FIRST != 0)
                     .collect(),
@@ -896,7 +898,6 @@ impl Rel<'_, '_> {
         }))
     }
 
-
     /// `match_boolean_index_clause`: `b`, `NOT b`, `b IS [NOT] TRUE` as
     /// `b = true/false`.
     fn match_boolean(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
@@ -1116,7 +1117,11 @@ impl Rel<'_, '_> {
             let Some(args) = is_or(c) else { continue };
             let grouped = self.group_similar_or_args(args);
             let inner_other: Vec<&Expr> = match &grouped {
-                Some(_) => all.iter().copied().filter(|x| !std::ptr::eq(*x, c)).collect(),
+                Some(_) => all
+                    .iter()
+                    .copied()
+                    .filter(|x| !std::ptr::eq(*x, c))
+                    .collect(),
                 None => Vec::new(),
             };
             let arms: Vec<&Expr> = match &grouped {
@@ -1300,8 +1305,10 @@ impl Rel<'_, '_> {
             .collect();
         let qc = self.qual_cost(qpquals);
         let startup = istartup + qc.startup;
-        let run = (itotal - istartup) + max_io + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
-        let en = if only { self.en.indexscan } else { self.en.indexscan };
+        let run =
+            (itotal - istartup) + max_io + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        // enable_indexscan disables index-only scans too
+        let en = self.en.indexscan;
         IndexPath {
             index: ixno,
             clauses,
@@ -1568,7 +1575,8 @@ impl Rel<'_, '_> {
         };
         let qc = self.qual_cost(&self.r.quals);
         let startup = icost + qc.startup;
-        let run = pages_fetched * cost_per_page + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        let run =
+            pages_fetched * cost_per_page + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
         Path {
             kind: Kind::Bitmap(bq),
             startup,
@@ -1581,7 +1589,12 @@ impl Rel<'_, '_> {
     }
 
     /// `find_indexpath_quals`: the clauses and predicates a bitmap tree uses.
-    fn tree_quals<'b>(&'b self, b: &'b Bitmap, quals: &mut Vec<&'b Expr>, preds: &mut Vec<&'b Expr>) {
+    fn tree_quals<'b>(
+        &'b self,
+        b: &'b Bitmap,
+        quals: &mut Vec<&'b Expr>,
+        preds: &mut Vec<&'b Expr>,
+    ) {
         match b {
             Bitmap::And(cs, ..) | Bitmap::Or(cs, ..) => {
                 for c in cs {
@@ -1671,9 +1684,7 @@ impl Rel<'_, '_> {
                     continue;
                 }
                 paths.push(u.path.clone());
-                let newcost = self
-                    .bitmap_heap_path(self.bitmap_and(paths.clone()))
-                    .total;
+                let newcost = self.bitmap_heap_path(self.bitmap_and(paths.clone())).total;
                 if newcost < costsofar {
                     costsofar = newcost;
                     qualsofar.extend(u.quals.iter().cloned());
@@ -2083,9 +2094,9 @@ fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
             ps.iter().any(|x| implies(cat, c, x)) || cs.iter().any(|x| implies(cat, x, p))
         }
         (Class::And(cs), Class::Atom) => cs.iter().any(|x| implies(cat, x, p)),
-        (Class::Or(cs), Class::Or(ps)) => cs
-            .iter()
-            .all(|ci| ps.iter().any(|pi| implies(cat, ci, pi))),
+        (Class::Or(cs), Class::Or(ps)) => {
+            cs.iter().all(|ci| ps.iter().any(|pi| implies(cat, ci, pi)))
+        }
         (Class::Or(cs), _) => cs.iter().all(|x| implies(cat, x, p)),
         (Class::Atom, Class::Or(ps)) => ps.iter().any(|x| implies(cat, c, x)),
         (Class::Atom, Class::Atom) => atom_implies(cat, c, p),
@@ -2136,7 +2147,14 @@ fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
     let fams = |op: Oid| -> Vec<(Oid, i16, Oid, Oid)> {
         cat.amops_of(op)
             .filter(|a| a.amopmethod == BTREE_AM_OID)
-            .map(|a| (a.amopfamily, a.amopstrategy, a.amoplefttype, a.amoprighttype))
+            .map(|a| {
+                (
+                    a.amopfamily,
+                    a.amopstrategy,
+                    a.amoplefttype,
+                    a.amoprighttype,
+                )
+            })
             .collect()
     };
     for (fam, cs, _, ct) in fams(cop.0) {
@@ -2178,7 +2196,9 @@ fn op_clause<'e>(cat: &CatalogSnapshot, e: &'e Expr) -> Option<(&'e Expr, (Oid, 
         return None;
     }
     match (strip(&o.args[0]), strip(&o.args[1])) {
-        (x, Expr::Const(c)) if !matches!(x, Expr::Const(_)) => Some((x, (o.opno, o.inputcollid), c)),
+        (x, Expr::Const(c)) if !matches!(x, Expr::Const(_)) => {
+            Some((x, (o.opno, o.inputcollid), c))
+        }
         (Expr::Const(c), x) if !matches!(x, Expr::Const(_)) => {
             let com = cat.oper(o.opno).map_or(0, |op| op.oprcom);
             (com != 0).then_some((x, (com, o.inputcollid), c))

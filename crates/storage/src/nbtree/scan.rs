@@ -76,7 +76,12 @@ impl<'a> BtScan<'a> {
         Self::with(c, Cow::Owned(ix), keys, backward)
     }
 
-    fn with(c: &'a Cluster, ix: Cow<'a, BtIndex>, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
+    fn with(
+        c: &'a Cluster,
+        ix: Cow<'a, BtIndex>,
+        keys: Vec<ScanKey>,
+        backward: bool,
+    ) -> BtScan<'a> {
         // Leading columns with an = (or IS NULL) key: all their keys are
         // required; on the next column, the inequality bounding each
         // direction is (`_bt_mark_scankey_required`).

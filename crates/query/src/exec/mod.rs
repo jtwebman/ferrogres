@@ -420,7 +420,9 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 qual: quals(qual, &layout_of(&plan.layout()))?,
             }
         }
-        Plan::IndexScan { .. } => Node::IndexScan(Box::new(indexscan::IndexScanNode::new(cx, plan)?)),
+        Plan::IndexScan { .. } => {
+            Node::IndexScan(Box::new(indexscan::IndexScanNode::new(cx, plan)?))
+        }
         Plan::BitmapHeapScan { .. } => {
             Node::BitmapHeapScan(Box::new(indexscan::BitmapHeapNode::new(cx, plan)?))
         }

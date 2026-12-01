@@ -129,9 +129,12 @@ impl IndexKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<IndexKeys> {
         let cat = cx.io.cat;
         let bt = cat.btree(cx.cluster, spec.indexid)?;
-        let ind = cat
-            .index(spec.indexid)
-            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for index %u", spec.indexid))?;
+        let ind = cat.index(spec.indexid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for index %u", spec.indexid
+            )
+        })?;
         let mut quals = Vec::new();
         for (col, e) in &spec.quals {
             let fam = cat
@@ -232,7 +235,10 @@ impl IndexKeys {
                     });
                 }
                 KeyKind::IsNull => {
-                    if keys.iter().any(|k| k.attno == q.col && k.strategy == BT_EQUAL) {
+                    if keys
+                        .iter()
+                        .any(|k| k.attno == q.col && k.strategy == BT_EQUAL)
+                    {
                         recheck.push(qi);
                         continue;
                     }
@@ -288,17 +294,22 @@ impl IndexKeys {
         }
         // Array keys only on the leading columns that each have an
         // equality; the rest are rechecked.
-        let eq_col = |c: usize, keys: &[ScanKey], arrays: &[(usize, Vec<Datum>, types::Builtin, u16, usize)]| {
-            keys.iter().any(|k| k.attno == c && k.strategy == BT_EQUAL)
-                || arrays.iter().any(|a| a.0 == c)
-        };
+        let eq_col =
+            |c: usize,
+             keys: &[ScanKey],
+             arrays: &[(usize, Vec<Datum>, types::Builtin, u16, usize)]| {
+                keys.iter().any(|k| k.attno == c && k.strategy == BT_EQUAL)
+                    || arrays.iter().any(|a| a.0 == c)
+            };
         let mut prefix = 0;
         while prefix < self.bt.keys.len() && eq_col(prefix + 1, &keys, &arrays) {
             prefix += 1;
         }
         let mut used = Vec::new();
         for (i, a) in arrays.iter().enumerate() {
-            let shadowed = keys.iter().any(|k| k.attno == a.0 && k.strategy == BT_EQUAL);
+            let shadowed = keys
+                .iter()
+                .any(|k| k.attno == a.0 && k.strategy == BT_EQUAL);
             if a.0 <= prefix && !shadowed {
                 used.push(i);
             } else {
@@ -374,7 +385,10 @@ impl<'a> IndexScanNode<'a> {
             heap: HeapCols::new(cx, *relid, cols)?,
             keys: IndexKeys::new(cx, index, &l)?,
             backward: *backward,
-            filter: q.iter().map(|e| compile(cat, e, &l)).collect::<Result<_>>()?,
+            filter: q
+                .iter()
+                .map(|e| compile(cat, e, &l))
+                .collect::<Result<_>>()?,
             started: false,
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
@@ -438,7 +452,9 @@ enum BitmapTree {
 impl BitmapTree {
     fn new(cx: &ExecCx, p: &Plan, heap: &Layout) -> Result<BitmapTree> {
         Ok(match p {
-            Plan::BitmapIndexScan { index, .. } => BitmapTree::Index(IndexKeys::new(cx, index, heap)?),
+            Plan::BitmapIndexScan { index, .. } => {
+                BitmapTree::Index(IndexKeys::new(cx, index, heap)?)
+            }
             Plan::BitmapAnd { children, .. } => BitmapTree::And(
                 children
                     .iter()
@@ -524,7 +540,10 @@ impl BitmapHeapNode {
                 .iter()
                 .map(|e| compile(cat, e, &l))
                 .collect::<Result<_>>()?,
-            filter: q.iter().map(|e| compile(cat, e, &l)).collect::<Result<_>>()?,
+            filter: q
+                .iter()
+                .map(|e| compile(cat, e, &l))
+                .collect::<Result<_>>()?,
             tids: None,
         })
     }
