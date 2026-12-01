@@ -51,6 +51,7 @@ pub enum Expr {
     Coalesce(CoalesceExpr),
     MinMax(MinMaxExpr),
     Array(ArrayExpr),
+    SubscriptingRef(Box<SubscriptingRef>),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
     CoerceToDomain(CoerceToDomain),
@@ -226,6 +227,22 @@ pub struct ArrayExpr {
     pub location: Loc,
 }
 
+/// `container[...]` (fetch), or with `refassgnexpr` the container with
+/// those elements replaced. `reflowerindexpr` is empty unless it's a
+/// slice; `None` entries are omitted slice bounds (`a[:2]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptingRef {
+    pub refcontainertype: Oid,
+    pub refelemtype: Oid,
+    pub refrestype: Oid,
+    pub reftypmod: i32,
+    pub refcollid: Oid,
+    pub refupperindexpr: Vec<Option<Expr>>,
+    pub reflowerindexpr: Vec<Option<Expr>>,
+    pub refexpr: Expr,
+    pub refassgnexpr: Option<Expr>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NullTest {
     pub arg: Box<Expr>,
@@ -317,6 +334,7 @@ impl Expr {
             Expr::Coalesce(c) => c.coalescetype,
             Expr::MinMax(m) => m.minmaxtype,
             Expr::Array(a) => a.array_typeid,
+            Expr::SubscriptingRef(r) => r.refrestype,
             Expr::CoerceToDomain(c) => c.resulttype,
             Expr::CoerceToDomainValue(c) => c.type_id,
             Expr::SqlValueFunction(f) => f.typ,
@@ -345,6 +363,7 @@ impl Expr {
             },
             Expr::Relabel(r) => r.resulttypmod,
             Expr::ArrayCoerce(c) => c.resulttypmod,
+            Expr::SubscriptingRef(r) => r.reftypmod,
             Expr::CaseTest(c) => c.type_mod,
             Expr::Case(c) => {
                 let t = c.defresult.typmod();
@@ -392,6 +411,7 @@ impl Expr {
             Expr::Coalesce(c) => c.coalescecollid,
             Expr::MinMax(m) => m.minmaxcollid,
             Expr::Array(a) => a.array_collid,
+            Expr::SubscriptingRef(r) => r.refcollid,
             Expr::CoerceToDomain(c) => c.resultcollid,
             Expr::CoerceToDomainValue(c) => c.collation,
             // Only the `name` ones have a collation.
@@ -428,6 +448,7 @@ impl Expr {
             Expr::Coalesce(c) => c.location.0,
             Expr::MinMax(m) => m.location.0,
             Expr::Array(a) => a.location.0,
+            Expr::SubscriptingRef(r) => r.refexpr.location(),
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::CoerceToDomain(c) => leftmost(c.location.0, c.arg.location()),
@@ -465,6 +486,14 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter().collect(),
             Expr::MinMax(m) => m.args.iter().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
+            Expr::SubscriptingRef(r) => r
+                .refupperindexpr
+                .iter()
+                .chain(&r.reflowerindexpr)
+                .flatten()
+                .chain([&r.refexpr])
+                .chain(&r.refassgnexpr)
+                .collect(),
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
             Expr::CoerceToDomain(c) => vec![&c.arg],
@@ -500,6 +529,16 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter_mut().collect(),
             Expr::MinMax(m) => m.args.iter_mut().collect(),
             Expr::Array(a) => a.elements.iter_mut().collect(),
+            Expr::SubscriptingRef(r) => {
+                let r = &mut **r;
+                r.refupperindexpr
+                    .iter_mut()
+                    .chain(&mut r.reflowerindexpr)
+                    .flatten()
+                    .chain([&mut r.refexpr])
+                    .chain(&mut r.refassgnexpr)
+                    .collect()
+            }
             Expr::NullTest(n) => vec![&mut n.arg],
             Expr::BooleanTest(n) => vec![&mut n.arg],
             Expr::CoerceToDomain(c) => vec![&mut c.arg],

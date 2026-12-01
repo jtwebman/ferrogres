@@ -292,6 +292,25 @@ fn node(s: &mut String, e: &Expr) {
                 b(a.multidims)
             );
         }
+        Expr::SubscriptingRef(r) => {
+            w!(
+                "{{SUBSCRIPTINGREF :refcontainertype {} :refelemtype {} :refrestype {} \
+                 :reftypmod {} :refcollid {} :refupperindexpr ",
+                r.refcontainertype,
+                r.refelemtype,
+                r.refrestype,
+                r.reftypmod,
+                r.refcollid
+            );
+            list(s, &r.refupperindexpr, |s, e| opt(s, e.as_ref()));
+            s.push_str(" :reflowerindexpr ");
+            list(s, &r.reflowerindexpr, |s, e| opt(s, e.as_ref()));
+            s.push_str(" :refexpr ");
+            node(s, &r.refexpr);
+            s.push_str(" :refassgnexpr ");
+            opt(s, r.refassgnexpr.as_ref());
+            s.push('}');
+        }
         Expr::NullTest(n) => {
             s.push_str("{NULLTEST :arg ");
             node(s, &n.arg);

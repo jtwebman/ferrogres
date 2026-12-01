@@ -3,9 +3,10 @@
 //! `regtype`, `aclitem`) and the small catalog-column types (`oidvector`,
 //! `xid`, `tid`, arrays, ...) that the types crate doesn't have yet.
 //!
-//! ponytail: the catalog-free ones here (arrays, oidvector, int2vector, xid,
-//! cid, tid, pg_lsn, pg_node_tree) belong in `crates/types`; move them when
-//! types grows arrays properly (Phase 3).
+//! Arrays go through `types::array` with their element type's I/O.
+//!
+//! ponytail: the catalog-free ones here (oidvector, int2vector, xid, cid,
+//! tid, pg_lsn, pg_node_tree) belong in `crates/types`.
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{Result, error, sqlstate};
@@ -76,8 +77,29 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         // float4/float8 work (see exec::expr). Real numeric is Phase 3.
         NUMERIC => Ok(Datum::from_bytes(s.as_bytes())),
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
+        // int2vectorin / oidvectorin: space-separated, lower bound 0.
+        // ponytail: errors quote the bad number, not the rest of the string.
+        INT2VECTOR => {
+            let v = s
+                .split_ascii_whitespace()
+                .map(|t| types::int2in(t).map(Datum::from_i16))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(catalog::make_array(types::typoid::INT2, 0, &v, 2, b's'))
+        }
+        OIDVECTOR => {
+            let v = s
+                .split_ascii_whitespace()
+                .map(|t| types::oidin(t).map(Datum::from_oid))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(catalog::make_array(types::typoid::OID, 0, &v, 4, b'i'))
+        }
         PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),
-        _ => Err(not_supported(cx.cat, "input", typ)),
+        _ => match cx.cat.typ(typ) {
+            Some(t) if t.typelem != 0 && is_array_io(cx, t.typinput, "array_in") => {
+                array_input(cx, t.typelem, s, typmod)
+            }
+            _ => Err(not_supported(cx.cat, "input", typ)),
+        },
     }
 }
 
@@ -103,8 +125,8 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
             format!("{:X}/{:08X}", v >> 32, v as u32)
         }
         PG_NODE_TREE => String::from_utf8_lossy(d.as_bytes()).into_owned(),
-        OIDVECTOR => vector(d, 4, b'i', |e| e.as_oid().to_string())?,
-        INT2VECTOR => vector(d, 2, b's', |e| e.as_i16().to_string())?,
+        OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
+        INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),
         REGPROC | REGPROCEDURE => regprocout(cx, d.as_oid()),
         REGTYPE => match d.as_oid() {
@@ -114,13 +136,12 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         },
         ACLITEM => aclitemout(cx.cat, d.as_bytes()),
         NUMERIC => return Err(not_supported(cx.cat, "output", typ)),
-        _ => {
-            let elem = cx.cat.element_type(typ);
-            if elem == 0 {
-                return Err(not_supported(cx.cat, "output", typ));
+        _ => match cx.cat.typ(typ) {
+            Some(t) if t.typelem != 0 && is_array_io(cx, t.typoutput, "array_out") => {
+                array_out(cx, t.typelem, d)?
             }
-            array_out(cx, elem, d)?
-        }
+            _ => return Err(not_supported(cx.cat, "output", typ)),
+        },
     })
 }
 
@@ -129,7 +150,25 @@ fn malformed() -> errors::PgError {
 }
 
 /// `oidvectorout` / `int2vectorout`: elements separated by spaces.
-fn vector(d: &Datum, len: i16, align: u8, f: impl Fn(&Datum) -> String) -> Result<String> {
+fn vector(d: &Datum, elem: Oid, len: i16, align: u8, f: impl Fn(&Datum) -> String) -> Result<String> {
+    // check_valid_oidvector / check_valid_int2vector
+    let b = d.as_bytes();
+    if types::array::ndim(b) != 1
+        || types::array::has_null_bitmap(b)
+        || types::array::elemtype(b) != elem
+    {
+        let name = if elem == types::typoid::OID {
+            "array is not a valid oidvector"
+        } else {
+            "array is not a valid int2vector"
+        };
+        return Err(errors::PgError::new(
+            errors::Severity::Error,
+            sqlstate::DATATYPE_MISMATCH,
+            name,
+            vec![],
+        ));
+    }
     let elems = catalog::array_elems(d.as_bytes(), len, align).ok_or_else(malformed)?;
     let v: Vec<String> = elems
         .iter()
@@ -138,81 +177,40 @@ fn vector(d: &Datum, len: i16, align: u8, f: impl Fn(&Datum) -> String) -> Resul
     Ok(v.join(" "))
 }
 
-/// `array_out` (arrayfuncs.c).
+/// `typ`'s storage properties as an array element (`get_typlenbyvalalign`
+/// and `typdelim`).
+pub fn elem_info(cat: &CatalogSnapshot, typ: Oid) -> Result<types::array::Elem> {
+    let t = cat.typ(typ).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for type %u", typ
+        )
+    })?;
+    Ok(types::array::Elem {
+        typ,
+        len: t.typlen,
+        byval: t.typbyval,
+        align: t.typalign,
+        delim: t.typdelim,
+    })
+}
+
+/// Whether I/O function `f` is the array one (`array_in`/`array_out`):
+/// true arrays, not `oidvector`.
+fn is_array_io(cx: &IoCx, f: Oid, prosrc: &str) -> bool {
+    cx.cat.proc(f).is_some_and(|p| p.prosrc == prosrc)
+}
+
+/// `array_in` for elements of type `elem` (with typmod `typmod`).
+fn array_input(cx: &IoCx, elem: Oid, s: &str, typmod: i32) -> Result<Datum> {
+    let e = elem_info(cx.cat, elem)?;
+    types::array::array_in(s, &e, &mut |v| input(cx, elem, v, typmod))
+}
+
+/// `array_out`.
 fn array_out(cx: &IoCx, elem: Oid, d: &Datum) -> Result<String> {
-    let t = cx.cat.typ(elem).ok_or_else(malformed)?;
-    let b = d.as_bytes();
-    let word = |off: usize| -> Option<i32> {
-        Some(i32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
-    };
-    let ndim = word(0).ok_or_else(malformed)? as usize;
-    if ndim == 0 {
-        return Ok("{}".into());
-    }
-    let dims: Vec<i32> = (0..ndim)
-        .map(|i| word(12 + 4 * i))
-        .collect::<Option<_>>()
-        .ok_or_else(malformed)?;
-    let lbs: Vec<i32> = (0..ndim)
-        .map(|i| word(12 + 4 * ndim + 4 * i))
-        .collect::<Option<_>>()
-        .ok_or_else(malformed)?;
-    let elems = catalog::array_elems(b, t.typlen, t.typalign).ok_or_else(malformed)?;
-    let delim = t.typdelim as char;
-    let mut strs = Vec::with_capacity(elems.len());
-    for e in &elems {
-        strs.push(match e {
-            None => "NULL".to_string(),
-            Some(v) => {
-                let s = output(cx, elem, v)?;
-                let needs = s.is_empty()
-                    || s.eq_ignore_ascii_case("NULL")
-                    || s.chars().any(|c| {
-                        matches!(
-                            c,
-                            '"' | '\\' | '{' | '}' | ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'
-                        ) || c == delim
-                    });
-                if needs {
-                    let mut q = String::from("\"");
-                    for c in s.chars() {
-                        if c == '"' || c == '\\' {
-                            q.push('\\');
-                        }
-                        q.push(c);
-                    }
-                    q.push('"');
-                    q
-                } else {
-                    s
-                }
-            }
-        });
-    }
-    let mut out = String::new();
-    if lbs.iter().any(|&l| l != 1) {
-        for (d, l) in dims.iter().zip(&lbs) {
-            out.push_str(&format!("[{}:{}]", l, l + d - 1));
-        }
-        out.push('=');
-    }
-    // Nested braces, row-major.
-    fn emit(out: &mut String, dims: &[i32], strs: &mut std::slice::Iter<String>, delim: char) {
-        out.push('{');
-        for i in 0..dims[0] {
-            if i > 0 {
-                out.push(delim);
-            }
-            if dims.len() == 1 {
-                out.push_str(strs.next().map_or("", |s| s.as_str()));
-            } else {
-                emit(out, &dims[1..], strs, delim);
-            }
-        }
-        out.push('}');
-    }
-    emit(&mut out, &dims, &mut strs.iter(), delim);
-    Ok(out)
+    let e = elem_info(cx.cat, elem)?;
+    types::array::array_out(d.as_bytes(), &e, &mut |v| output(cx, elem, v))
 }
 
 /// `regclassin` (regproc.c).

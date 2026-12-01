@@ -3,7 +3,7 @@
 
 use super::coerce::CoercionContext;
 use super::{ParseState, not_supported};
-use crate::exec::typeio::oid::{NUMERIC, UNKNOWN};
+use crate::exec::typeio::oid::{INT2VECTOR, NUMERIC, OIDVECTOR, UNKNOWN};
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, AExprKind, BoolExprType, CoercionForm, Node};
@@ -12,6 +12,8 @@ use types::Datum;
 use types::typoid::{BOOL, INT4, INT8, TEXT};
 
 const MAX_ATTR_SIZE: i32 = 10 * 1024 * 1024;
+const INT2ARRAY: Oid = 1005;
+const OIDARRAY: Oid = 1028;
 
 impl ParseState<'_> {
     /// `transformExpr`.
@@ -132,7 +134,7 @@ impl ParseState<'_> {
             Node::SubLink(s) => {
                 Err(self.pos(not_supported("subqueries in expressions"), s.location))
             }
-            Node::AArrayExpr(a) => Err(self.pos(not_supported("ARRAY constructors"), a.location)),
+            Node::AArrayExpr(a) => self.transform_array_expr(a, 0, 0, -1),
             Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
             Node::MinMaxExpr(m) => {
                 // transformMinMaxExpr
@@ -181,7 +183,7 @@ impl ParseState<'_> {
                     location: Loc(f.location),
                 }))
             }
-            Node::AIndirection(_) => Err(not_supported("subscripts and field selection")),
+            Node::AIndirection(ind) => self.transform_indirection(ind),
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,
@@ -303,7 +305,13 @@ impl ParseState<'_> {
     /// `transformTypeCast`.
     fn transform_type_cast(&mut self, tc: &ast::TypeCast) -> Result<Expr> {
         let (target, typmod) = self.typename_type_id_and_mod(&tc.type_name)?;
-        let expr = self.transform_expr(&tc.arg)?;
+        // An ARRAY[] cast to an array type gets the type passed down.
+        let base = self.cx.cat.base_type(target);
+        let elem = self.cx.cat.element_type(base);
+        let expr = match &tc.arg {
+            Node::AArrayExpr(a) if elem != 0 => self.transform_array_expr(a, base, elem, typmod)?,
+            n => self.transform_expr(n)?,
+        };
         let input = expr.typ();
         let location = if tc.location < 0 {
             tc.type_name.location
@@ -554,6 +562,244 @@ impl ParseState<'_> {
             });
         }
         Ok(result.unwrap())
+    }
+
+    /// `transformArrayExpr`: `array_type` 0 = deduce from the elements.
+    fn transform_array_expr(
+        &mut self,
+        a: &ast::AArrayExpr,
+        mut array_type: Oid,
+        mut element_type: Oid,
+        typmod: i32,
+    ) -> Result<Expr> {
+        let mut multidims = false;
+        let mut elems = Vec::with_capacity(a.elements.len());
+        for e in &a.elements {
+            let ne = if let Node::AArrayExpr(sub) = e {
+                multidims = true;
+                self.transform_array_expr(sub, array_type, element_type, typmod)?
+            } else {
+                let ne = self.transform_expr(e)?;
+                let t = ne.typ();
+                if t != INT2VECTOR && t != OIDVECTOR && self.cx.cat.element_type(t) != 0 {
+                    multidims = true;
+                }
+                ne
+            };
+            elems.push(ne);
+        }
+        let (coerce_type, hard) = if array_type != 0 {
+            (if multidims { array_type } else { element_type }, true)
+        } else {
+            if elems.is_empty() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::INDETERMINATE_DATATYPE,
+                        "cannot determine type of empty array"
+                    )
+                    .hint(
+                        "Explicitly cast to the desired type, for example ARRAY[]::integer[].",
+                        vec![],
+                    ),
+                    a.location,
+                ));
+            }
+            let refs: Vec<&Expr> = elems.iter().collect();
+            let t = self.cx.select_common_type(&refs, Some("ARRAY"))?;
+            if multidims {
+                array_type = t;
+                element_type = self.cx.cat.element_type(t);
+                if element_type == 0 {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "could not find element type for data type %s",
+                            self.cx.format_type(t)
+                        ),
+                        a.location,
+                    ));
+                }
+            } else {
+                element_type = t;
+                array_type = self.cx.array_type(t);
+                if array_type == 0 {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "could not find array type for data type %s",
+                            self.cx.format_type(t)
+                        ),
+                        a.location,
+                    ));
+                }
+            }
+            (t, false)
+        };
+        let mut out = Vec::with_capacity(elems.len());
+        for e in elems {
+            out.push(if hard {
+                let t = e.typ();
+                let loc = e.location();
+                match self.cx.coerce_to_target_type(
+                    e,
+                    t,
+                    coerce_type,
+                    typmod,
+                    CoercionContext::Explicit,
+                    CoercionForm::ExplicitCast,
+                    -1,
+                )? {
+                    Some(e) => e,
+                    None => {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::CANNOT_COERCE,
+                                "cannot cast type %s to %s",
+                                self.cx.format_type(t),
+                                self.cx.format_type(coerce_type)
+                            ),
+                            loc,
+                        ));
+                    }
+                }
+            } else {
+                self.cx.coerce_to_common_type(e, coerce_type, "ARRAY")?
+            });
+        }
+        Ok(Expr::Array(ArrayExpr {
+            array_typeid: array_type,
+            array_collid: 0,
+            element_typeid: element_type,
+            elements: out,
+            multidims,
+            location: Loc(a.location),
+        }))
+    }
+
+    /// `transformIndirection`: subscripts (field selection isn't here yet).
+    fn transform_indirection(&mut self, ind: &ast::AIndirection) -> Result<Expr> {
+        let mut result = self.transform_expr(&ind.arg)?;
+        let location = result.location();
+        let mut subs: Vec<&ast::AIndices> = Vec::new();
+        for el in &ind.indirection {
+            match el {
+                ast::IndirectionEl::AIndices(a) => subs.push(a),
+                ast::IndirectionEl::AStar => {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "row expansion via \"*\" is not supported here"
+                        ),
+                        location,
+                    ));
+                }
+                ast::IndirectionEl::String(_) => {
+                    return Err(self.pos(not_supported("field selection"), location));
+                }
+            }
+        }
+        if !subs.is_empty() {
+            let (t, m) = (result.typ(), result.typmod());
+            result = Expr::SubscriptingRef(Box::new(
+                self.transform_container_subscripts(result, t, m, &subs, false)?,
+            ));
+        }
+        Ok(result)
+    }
+
+    /// `transformContainerSubscripts` with `array_subscript_transform`.
+    pub(crate) fn transform_container_subscripts(
+        &mut self,
+        base: Expr,
+        mut container: Oid,
+        typmod: i32,
+        ind: &[&ast::AIndices],
+        assignment: bool,
+    ) -> Result<SubscriptingRef> {
+        if !assignment {
+            // transformContainerType
+            container = match self.cx.cat.base_type(container) {
+                INT2VECTOR => INT2ARRAY,
+                OIDVECTOR => OIDARRAY,
+                t => t,
+            };
+        }
+        let elem = self.cx.cat.element_type(container);
+        if elem == 0 {
+            // ponytail: no raw_array_subscript_handler (fixed-length
+            // "arrays" like point and name).
+            return Err(self.pos(
+                error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "cannot subscript type %s because it does not support subscripting",
+                    self.cx.format_type(container)
+                ),
+                base.location(),
+            ));
+        }
+        let slice = ind.iter().any(|a| a.is_slice);
+        let sub = |ps: &mut Self, n: &Node| -> Result<Expr> {
+            let e = ps.transform_expr(n)?;
+            let t = e.typ();
+            match ps.cx.coerce_to_target_type(
+                e,
+                t,
+                INT4,
+                -1,
+                CoercionContext::Assignment,
+                CoercionForm::ImplicitCast,
+                -1,
+            )? {
+                Some(e) => Ok(e),
+                None => Err(ps.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "array subscript must have type integer"
+                    ),
+                    n.location(),
+                )),
+            }
+        };
+        let (mut upper, mut lower) = (Vec::new(), Vec::new());
+        for a in ind {
+            if slice {
+                lower.push(match &a.lidx {
+                    Some(n) => Some(sub(self, n)?),
+                    None if !a.is_slice => Some(Expr::Const(Const {
+                        consttype: INT4,
+                        consttypmod: -1,
+                        constcollid: 0,
+                        constlen: 4,
+                        value: Some(Datum::from_i32(1)),
+                        location: Loc(-1),
+                    })),
+                    None => None,
+                });
+            }
+            upper.push(match &a.uidx {
+                Some(n) => Some(sub(self, n)?),
+                None => None,
+            });
+        }
+        if upper.len() > types::array::MAXDIM {
+            return Err(error!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "number of array dimensions (%d) exceeds the maximum allowed (%d)",
+                upper.len() as i32,
+                types::array::MAXDIM as i32
+            ));
+        }
+        Ok(SubscriptingRef {
+            refcontainertype: container,
+            refelemtype: elem,
+            refrestype: if slice { container } else { elem },
+            reftypmod: typmod,
+            refcollid: 0,
+            refupperindexpr: upper,
+            reflowerindexpr: lower,
+            refexpr: base,
+            refassgnexpr: None,
+        })
     }
 
     /// `transformCaseExpr`.

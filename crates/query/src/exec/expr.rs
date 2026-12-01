@@ -2,13 +2,14 @@
 //! [`Expr`] against its input row layout) and execExprInterp.c (evaluate).
 
 use super::funcs::{FnCx, Native, ScalarFn, SetFn};
-use super::typeio::{self, IoCx};
+use super::typeio::{self, IoCx, elem_info};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::{BoolExprType, BoolTestType, NullTestType};
 use std::collections::HashMap;
 use storage::Oid;
+use types::array::{Array, Elem};
 use types::{Builtin, Datum};
 
 pub type Row = Vec<Option<Datum>>;
@@ -31,8 +32,23 @@ pub enum ExprState {
         strict: bool,
         use_or: bool,
         scalar: Box<ExprState>,
+        array: Box<ExprState>,
+        elem: Elem,
+    },
+    /// `ARRAY[...]` (`ExecEvalArrayExpr`).
+    Array {
+        elem: Elem,
+        multidims: bool,
         elems: Vec<ExprState>,
     },
+    /// `elemexpr` over each element (`ExecEvalArrayCoerce`).
+    ArrayCoerce {
+        arg: Box<ExprState>,
+        elemexpr: Box<ExprState>,
+        from: Elem,
+        to: Elem,
+    },
+    Subscript(Box<SubscriptState>),
     And(Vec<ExprState>),
     Or(Vec<ExprState>),
     Not(Box<ExprState>),
@@ -56,6 +72,16 @@ pub enum ExprState {
     },
     NullTest(Box<ExprState>, bool),
     BoolTest(Box<ExprState>, BoolTestType),
+}
+
+/// A compiled `SubscriptingRef` (`ExecInitSubscriptingRef`).
+pub struct SubscriptState {
+    container: ExprState,
+    upper: Vec<Option<ExprState>>,
+    lower: Vec<Option<ExprState>>,
+    slice: bool,
+    assign: Option<ExprState>,
+    elem: Elem,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -296,6 +322,18 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::Op(o) => {
+            if o.kind == OpKind::Op
+                && let (Impl::Native(Native::Scalar(func)), strict) =
+                    implementation(cat, o.opfuncid)?
+            {
+                return Ok(ExprState::Native(Box::new(NativeCall {
+                    f: func,
+                    strict,
+                    args: all(&o.args)?,
+                    argtypes: o.args.iter().map(Expr::typ).collect(),
+                    variadic: false,
+                })));
+            }
             let (func, strict) = function(cat, o.opfuncid)?;
             let args = all(&o.args)?;
             match o.kind {
@@ -316,15 +354,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         }
         Expr::ScalarArrayOp(o) => {
             let (func, strict) = function(cat, o.opfuncid)?;
-            let Expr::Array(a) = &o.args[1] else {
-                return Err(crate::analyze::not_supported("ANY/ALL over an array value"));
-            };
+            let et = cat.element_type(cat.base_type(o.args[1].typ()));
             ExprState::ScalarArrayOp {
                 f: func,
                 strict,
                 use_or: o.use_or,
                 scalar: Box::new(c(&o.args[0])?),
-                elems: all(&a.elements)?,
+                array: Box::new(c(&o.args[1])?),
+                elem: elem_info(cat, et)?,
             }
         }
         Expr::Bool(b) => {
@@ -357,8 +394,35 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             greatest: m.op == parser::ast::MinMaxOp::IsGreatest,
             args: all(&m.args)?,
         },
-        Expr::Array(_) | Expr::ArrayCoerce(_) => {
-            return Err(crate::analyze::not_supported("array values"));
+        Expr::Array(a) => ExprState::Array {
+            elem: elem_info(cat, a.element_typeid)?,
+            multidims: a.multidims,
+            elems: all(&a.elements)?,
+        },
+        Expr::ArrayCoerce(a) => {
+            let from = cat.element_type(cat.base_type(a.arg.typ()));
+            let to = cat.element_type(a.resulttype);
+            ExprState::ArrayCoerce {
+                arg: Box::new(c(&a.arg)?),
+                elemexpr: Box::new(c(&a.elemexpr)?),
+                from: elem_info(cat, from)?,
+                to: elem_info(cat, to)?,
+            }
+        }
+        Expr::SubscriptingRef(r) => {
+            let opt = |l: &[Option<Expr>]| {
+                l.iter()
+                    .map(|e| e.as_ref().map(c).transpose())
+                    .collect::<Result<Vec<_>>>()
+            };
+            ExprState::Subscript(Box::new(SubscriptState {
+                container: c(&r.refexpr)?,
+                upper: opt(&r.refupperindexpr)?,
+                lower: opt(&r.reflowerindexpr)?,
+                slice: !r.reflowerindexpr.is_empty(),
+                assign: r.refassgnexpr.as_ref().map(c).transpose()?,
+                elem: elem_info(cat, r.refelemtype)?,
+            }))
         }
         Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
             return Err(crate::analyze::not_supported("domains"));
@@ -444,18 +508,24 @@ impl ExprState {
                 strict,
                 use_or,
                 scalar,
-                elems,
+                array,
+                elem,
             } => {
-                if elems.is_empty() {
+                // ExecEvalScalarArrayOp
+                let s = ev(scalar)?;
+                let Some(arr) = ev(array)? else {
+                    return Ok(None);
+                };
+                let arr = Array::decode(arr.as_bytes(), elem)?;
+                if arr.items.is_empty() {
                     return Ok(Some(Datum::from_bool(!use_or)));
                 }
-                let s = ev(scalar)?;
                 if s.is_none() && *strict {
                     return Ok(None);
                 }
                 let mut have_null = false;
-                for e in elems {
-                    let (Some(sv), Some(x)) = (&s, ev(e)?) else {
+                for x in arr.items {
+                    let (Some(sv), Some(x)) = (&s, x) else {
                         have_null = true;
                         continue;
                     };
@@ -470,6 +540,38 @@ impl ExprState {
                     Some(Datum::from_bool(!use_or))
                 }
             }
+            ExprState::Array {
+                elem,
+                multidims,
+                elems,
+            } => {
+                let mut vals = Vec::with_capacity(elems.len());
+                for e in elems {
+                    vals.push(ev(e)?);
+                }
+                Some(if *multidims {
+                    array_of_arrays(io, elem, vals)?
+                } else {
+                    Array::from_items(elem.typ, vals).encode(elem)
+                })
+            }
+            ExprState::ArrayCoerce {
+                arg,
+                elemexpr,
+                from,
+                to,
+            } => match ev(arg)? {
+                None => None,
+                Some(a) => {
+                    let mut a = Array::decode(a.as_bytes(), from)?;
+                    for it in &mut a.items {
+                        *it = elemexpr.eval(row, io, Some(&it.take()))?;
+                    }
+                    a.elemtype = to.typ;
+                    Some(a.encode(to))
+                }
+            },
+            ExprState::Subscript(st) => st.eval(row, io, case)?,
             ExprState::And(args) | ExprState::Or(args) => {
                 let is_and = matches!(self, ExprState::And(_));
                 let mut any_null = false;
@@ -551,6 +653,145 @@ impl ExprState {
                 }))
             }
         })
+    }
+}
+
+/// `ExecEvalArrayExpr` with `multidims`: the sub-arrays stacked along a
+/// new first dimension (NULL and empty ones only if all are).
+fn array_of_arrays(io: &IoCx, elem: &Elem, vals: Vec<Option<Datum>>) -> Result<Datum> {
+    let mismatch = || {
+        error!(
+            sqlstate::ARRAY_SUBSCRIPT_ERROR,
+            "multidimensional arrays must have array expressions with matching dimensions"
+        )
+    };
+    let mut first: Option<Array> = None;
+    let mut items = Vec::new();
+    let mut outer = 0;
+    let mut have_empty = false;
+    for v in vals {
+        let Some(v) = v else {
+            have_empty = true;
+            continue;
+        };
+        let t = types::array::elemtype(v.as_bytes());
+        if t != elem.typ {
+            let f = |t| crate::analyze::format_type_be(io.cat, io.sp, t);
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "cannot merge incompatible arrays"
+            )
+            .detail(
+                "Array with element type %s cannot be included in ARRAY construct with element type %s.",
+                errors::args![f(t), f(elem.typ)],
+            ));
+        }
+        let a = Array::decode(v.as_bytes(), elem)?;
+        if a.ndim() == 0 {
+            have_empty = true;
+            continue;
+        }
+        match &first {
+            None => {
+                if a.ndim() + 1 > types::array::MAXDIM {
+                    return Err(error!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "number of array dimensions (%d) exceeds the maximum allowed (%d)",
+                        a.ndim() as i32 + 1,
+                        types::array::MAXDIM as i32
+                    ));
+                }
+            }
+            Some(f) if f.dims != a.dims || f.lbounds != a.lbounds => return Err(mismatch()),
+            Some(_) => {}
+        }
+        items.extend(a.items.iter().cloned());
+        outer += 1;
+        if first.is_none() {
+            first = Some(a);
+        }
+    }
+    let Some(f) = first else {
+        return Ok(Array::empty(elem.typ).encode(elem));
+    };
+    if have_empty {
+        return Err(mismatch());
+    }
+    let mut dims = vec![outer];
+    dims.extend(&f.dims);
+    let mut lbounds = vec![1];
+    lbounds.extend(&f.lbounds);
+    Array {
+        elemtype: elem.typ,
+        dims,
+        lbounds,
+        items,
+    }
+    .build(elem)
+}
+
+impl SubscriptState {
+    /// `ExecEvalSubscriptingRef` with the array handlers (arraysubs.c).
+    fn eval(&self, row: &[Option<Datum>], io: &IoCx, case: Option<&Option<Datum>>) -> Result<Option<Datum>> {
+        let ev = |e: &ExprState| e.eval(row, io, case);
+        let container = ev(&self.container)?;
+        let assign = self.assign.is_some();
+        if container.is_none() && !assign {
+            return Ok(None);
+        }
+        // array_subscript_check_subscripts: NULL fetches NULL.
+        let idx = |l: &[Option<ExprState>]| -> Result<Option<Vec<Option<i32>>>> {
+            let mut out = Vec::with_capacity(l.len());
+            for e in l {
+                match e {
+                    None => out.push(None),
+                    Some(e) => match ev(e)? {
+                        Some(v) => out.push(Some(v.as_i32())),
+                        None if assign => {
+                            return Err(error!(
+                                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                                "array subscript in assignment must not be null"
+                            ));
+                        }
+                        None => return Ok(None),
+                    },
+                }
+            }
+            Ok(Some(out))
+        };
+        let Some(upper) = idx(&self.upper)? else {
+            return Ok(None);
+        };
+        let Some(lower) = idx(&self.lower)? else {
+            return Ok(None);
+        };
+        let e = &self.elem;
+        let arr = match &container {
+            Some(c) => Array::decode(c.as_bytes(), e)?,
+            None => Array::empty(e.typ),
+        };
+        let Some(assign) = &self.assign else {
+            return Ok(if self.slice {
+                Some(types::array::get_slice(&arr, &upper, &lower).encode(e))
+            } else {
+                let ix: Vec<i32> = upper.iter().map(|u| u.unwrap()).collect();
+                types::array::get_element(&arr, &ix)
+            });
+        };
+        let v = ev(assign)?;
+        let r = if self.slice {
+            match v {
+                None => arr,
+                Some(src) => {
+                    let src = Array::decode(src.as_bytes(), e)?;
+                    types::array::set_slice(arr, &upper, &lower, &src)?
+                }
+            }
+        } else {
+            let ix: Vec<i32> = upper.iter().map(|u| u.unwrap()).collect();
+            types::array::set_element(arr, &ix, v)?
+        };
+        Ok(Some(r.encode(e)))
     }
 }
 

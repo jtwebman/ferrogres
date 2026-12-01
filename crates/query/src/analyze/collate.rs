@@ -78,6 +78,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::Coalesce(k) => k.coalescecollid = c,
         Expr::MinMax(m) => m.minmaxcollid = c,
         Expr::Array(a) => a.array_collid = c,
+        Expr::SubscriptingRef(r) => r.refcollid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
         Expr::Aggref(a) => a.aggcollid = c,
         // Boolean results, or a collation fixed by the node itself.
@@ -123,6 +124,15 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             loc.merge(walk(cat, &mut w.result));
         }
         loc.merge(walk(cat, &mut c.defresult));
+    } else if let Expr::SubscriptingRef(r) = e {
+        // The subscripts don't contribute.
+        for i in r.refupperindexpr.iter_mut().chain(&mut r.reflowerindexpr).flatten() {
+            walk(cat, i);
+        }
+        loc.merge(walk(cat, &mut r.refexpr));
+        if let Some(a) = &mut r.refassgnexpr {
+            loc.merge(walk(cat, a));
+        }
     } else if let Expr::Aggref(a) = e {
         // assign_aggregate_collations: junk (ORDER BY) entries on their own.
         for t in &mut a.args {

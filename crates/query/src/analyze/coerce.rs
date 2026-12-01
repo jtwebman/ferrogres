@@ -334,6 +334,43 @@ impl Cx<'_> {
                 coerceformat: cformat,
                 location: Loc(location),
             })),
+            Path::ArrayCoerce => {
+                // Each element (a CaseTestExpr) coerced to the target's
+                // element type.
+                let src = self.cat.base_type(node.typ());
+                let src_elem = self.cat.element_type(src);
+                let ctest = Expr::CaseTest(CaseTestExpr {
+                    type_id: src_elem,
+                    type_mod: node.typmod(),
+                    collation: 0,
+                });
+                let target_elem = self.cat.element_type(target);
+                let elemexpr = self
+                    .coerce_to_target_type(
+                        ctest,
+                        src_elem,
+                        target_elem,
+                        typmod,
+                        cc,
+                        cformat,
+                        location,
+                    )?
+                    .ok_or_else(|| {
+                        error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "failed to coerce array element type as expected"
+                        )
+                    })?;
+                Ok(Expr::ArrayCoerce(ArrayCoerceExpr {
+                    arg: Box::new(node),
+                    resulttypmod: elemexpr.typmod(),
+                    elemexpr: Box::new(elemexpr),
+                    resulttype: target,
+                    resultcollid: 0,
+                    coerceformat: cformat,
+                    location: Loc(location),
+                }))
+            }
             _ => Err(super::not_supported("array coercion")),
         }
     }
@@ -972,6 +1009,7 @@ fn hide_coercion_node(node: &mut Expr) {
         Expr::Func(f) => f.funcformat = CoercionForm::ImplicitCast,
         Expr::Relabel(r) => r.relabelformat = CoercionForm::ImplicitCast,
         Expr::CoerceViaIO(c) => c.coerceformat = CoercionForm::ImplicitCast,
+        Expr::ArrayCoerce(c) => c.coerceformat = CoercionForm::ImplicitCast,
         _ => {}
     }
 }
@@ -986,6 +1024,9 @@ pub(crate) fn strip_implicit_coercions(e: &Expr) -> &Expr {
             strip_implicit_coercions(&r.arg)
         }
         Expr::CoerceViaIO(c) if c.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit_coercions(&c.arg)
+        }
+        Expr::ArrayCoerce(c) if c.coerceformat == CoercionForm::ImplicitCast => {
             strip_implicit_coercions(&c.arg)
         }
         e => e,

@@ -416,6 +416,17 @@ impl<'a> Reader<'a> {
                     ..a
                 })
             }
+            "SUBSCRIPTINGREF" => Expr::SubscriptingRef(Box::new(SubscriptingRef {
+                refcontainertype: self.oid("refcontainertype")?,
+                refelemtype: self.oid("refelemtype")?,
+                refrestype: self.oid("refrestype")?,
+                reftypmod: self.int("reftypmod")?,
+                refcollid: self.oid("refcollid")?,
+                refupperindexpr: self.list_field("refupperindexpr", Reader::node)?,
+                reflowerindexpr: self.list_field("reflowerindexpr", Reader::node)?,
+                refexpr: *self.expr_field("refexpr")?,
+                refassgnexpr: self.node_field("refassgnexpr")?,
+            })),
             "NULLTEST" => Expr::NullTest(NullTest {
                 arg: self.expr_field("arg")?,
                 nulltesttype: match self.int("nulltesttype")? {
