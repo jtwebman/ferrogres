@@ -8,9 +8,10 @@
 //! rewriteHandler.c).
 //!
 //! Not here yet (each is a FEATURE_NOT_SUPPORTED error): DISTINCT, set
-//! operations, sublinks, window functions, CTEs, parameters, named arguments, set-returning functions, whole-row
-//! references, LATERAL, functions in FROM, COLLATE (collations are derived,
-//! but execution compares in C order), domains.
+//! operations, sublinks, window functions, CTEs, parameters, named
+//! arguments, whole-row references, LATERAL subqueries (functions in FROM
+//! may read earlier FROM-list items), column definition lists, COLLATE
+//! (collations are derived, but execution compares in C order), domains.
 
 mod agg;
 mod clause;

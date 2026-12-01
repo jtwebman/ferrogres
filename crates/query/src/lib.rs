@@ -64,8 +64,11 @@
 //! # Not here yet
 //!
 //! See [`analyze`] for unsupported SQL. Execution: only functions with a
-//! Rust implementation (`types::builtin`, see the catalog's
-//! `unimplemented_builtins`). Aggregates: those whose transition and final
+//! Rust implementation (`types::builtin`, or [`exec::funcs`] for the
+//! non-strict, variadic `"any"`, set-returning and session ones; see the
+//! catalog's `unimplemented_builtins`). Set-returning functions run in
+//! FROM (`Plan::FunctionScan`) and in the target list (`Plan::ProjectSet`),
+//! not ones returning records in the target list. Aggregates: those whose transition and final
 //! functions are built-ins or done natively in [`exec::agg`] (count, sum,
 //! avg, min, max, stddev/variance, bool_and/or, string_agg); no array_agg,
 //! no hashed grouping. Writes: see [`exec::modify`] for what is refused.
