@@ -1204,10 +1204,21 @@ impl ParseState<'_> {
                 .collect());
         }
         if self.cx.is_complex(rettype) {
-            return Err(self.pos(
-                not_supported("functions returning composite types in FROM"),
-                e.location(),
-            ));
+            // Only SQL functions can produce rows of a named type yet.
+            let sql = matches!(e, Expr::Func(f)
+                if cat.proc(f.funcid).is_some_and(|p| p.prolang == catalog::SQL_LANGUAGE_ID));
+            let relid = cat.typ(rettype).map_or(0, |t| t.typrelid);
+            if !sql || cat.columns(relid).iter().any(|a| a.attisdropped) {
+                return Err(self.pos(
+                    not_supported("functions returning composite types in FROM"),
+                    e.location(),
+                ));
+            }
+            return Ok(cat
+                .columns(relid)
+                .iter()
+                .map(|a| (a.attname.clone(), a.atttypid, a.atttypmod, a.attcollation))
+                .collect());
         }
         let pseudo = cat.typ(rettype).is_some_and(|t| t.typtype == b'p');
         if pseudo && rettype != VOID && rettype != CSTRING {
