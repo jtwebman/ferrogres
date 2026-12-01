@@ -125,13 +125,14 @@ print('''Not doable inside `types::Builtin` (strict, fixed arity, non-NULL resul
 blocked elsewhere:
 
 - **executor**: SRFs (`generate_series_*`, `string_to_table`, `unnest`, `regexp_matches`);
-  NULL results (`numeric_scale`, `numeric_min_scale`); non-strict / variadic "any"
+  NULL results (`numeric_scale`, `numeric_min_scale`; date/time ones are in `types::builtin_full`);
+  non-strict / variadic "any"
   (`text_format` -> call `types::text_format` with `FormatArg`s, `concat`, `concat_ws`,
   `quote_nullable`, `num_nulls`, legacy `similar_escape`).
 - **session/catalog/GUC**: `pg_input_is_valid`/`pg_input_error_info`, `current_setting`,
   `set_config`, `random`/`setseed` (per-session PRNG), `current_database`,
   `pg_backend_pid`, `version`, `reg*` I/O, `format_type`, `pg_get_*def`.
-- **other types**: arrays (P1-20), date/time, geometric, network, jsonb, ranges, enums.
+- **other types**: arrays (P1-20), geometric, network, jsonb, ranges, enums.
 - **big pieces**: regex (Spencer engine port), `to_char`/`to_number` (formatting.c),
   encoding conversion (`convert_to/from`, `length_in_encoding`), Unicode normalization,
   `gamma`/`lgamma`/`erf`/`erfc` (no stable Rust std; need a libm port).

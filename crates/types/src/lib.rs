@@ -43,6 +43,7 @@ use errors::{error, sqlstate};
 mod boolean;
 mod builtins;
 mod bytea;
+pub mod datetime;
 mod dbsize;
 pub mod digest;
 mod float;
@@ -56,8 +57,9 @@ mod text;
 pub mod varlena;
 
 pub use boolean::*;
-pub use builtins::{Builtin, builtin};
+pub use builtins::{Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full};
 pub use bytea::*;
+pub use datetime::DateTimeConfig;
 pub use dbsize::*;
 pub use float::*;
 pub use floatmath::*;
@@ -85,6 +87,12 @@ pub mod typoid {
     pub const FLOAT8: Oid = 701;
     pub const BPCHAR: Oid = 1042;
     pub const VARCHAR: Oid = 1043;
+    pub const DATE: Oid = 1082;
+    pub const TIME: Oid = 1083;
+    pub const TIMESTAMP: Oid = 1114;
+    pub const TIMESTAMPTZ: Oid = 1184;
+    pub const INTERVAL: Oid = 1186;
+    pub const TIMETZ: Oid = 1266;
     pub const NUMERIC: Oid = 1700;
 }
 
@@ -183,6 +191,9 @@ impl Default for OutputConfig {
     }
 }
 
+/// A date/time type's input function with session settings.
+pub type InputCx = fn(&str, i32, &DateTimeConfig) -> Result<Datum>;
+
 /// A type's I/O functions (`typinput`, `typoutput`, `typreceive`, `typsend`).
 /// `typmod` is the column's `atttypmod` (-1 if none).
 #[derive(Clone, Copy)]
@@ -191,6 +202,28 @@ pub struct TypeIo {
     pub output: fn(&Datum, &OutputConfig) -> String,
     pub recv: fn(&mut &[u8], i32) -> Result<Datum>,
     pub send: fn(&Datum) -> Vec<u8>,
+    /// Date/time types: input/output that read DateStyle, TimeZone etc.
+    /// (`input`/`output` then use `DateTimeConfig::default()`). Call
+    /// through [`TypeIo::input_with`] / [`TypeIo::output_with`].
+    pub input_cx: Option<InputCx>,
+    pub output_cx: Option<fn(&Datum, &DateTimeConfig) -> String>,
+}
+
+impl TypeIo {
+    /// `typinput` with the session's date/time settings.
+    pub fn input_with(&self, s: &str, typmod: i32, dt: &DateTimeConfig) -> Result<Datum> {
+        match self.input_cx {
+            Some(f) => f(s, typmod, dt),
+            None => (self.input)(s, typmod),
+        }
+    }
+    /// `typoutput` with the session's settings.
+    pub fn output_with(&self, d: &Datum, cfg: &OutputConfig, dt: &DateTimeConfig) -> String {
+        match self.output_cx {
+            Some(f) => f(d, dt),
+            None => (self.output)(d, cfg),
+        }
+    }
 }
 
 /// I/O functions for a built-in type, or `None` if we don't have it yet.
@@ -203,6 +236,21 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
                 output: $out,
                 recv: $recv,
                 send: $send,
+                input_cx: None,
+                output_cx: None,
+            }
+        };
+    }
+    // Date/time types: session-aware I/O, plain I/O with the defaults.
+    macro_rules! dt_io {
+        ($in:path, $out:path, $recv:expr, $send:expr) => {
+            TypeIo {
+                input: |s, m| $in(s, m, &DateTimeConfig::default()),
+                output: |d, _| $out(d, &DateTimeConfig::default()),
+                recv: $recv,
+                send: $send,
+                input_cx: Some($in),
+                output_cx: Some($out),
             }
         };
     }
@@ -273,6 +321,70 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |b, m| numeric_recv(b, m).map(Datum::from_bytes),
             |d| numeric_send(d.as_bytes())
         ),
+        DATE => dt_io!(
+            datetime::date::io::date_input,
+            datetime::date::io::date_output,
+            |b, _| datetime::date::date_recv(b).map(Datum::from_i32),
+            |d| datetime::date::date_send(d.as_i32())
+        ),
+        TIME => dt_io!(
+            datetime::date::io::time_input,
+            datetime::date::io::time_output,
+            |b, m| datetime::date::time_recv(b, m).map(Datum::from_i64),
+            |d| datetime::date::time_send(d.as_i64())
+        ),
+        TIMETZ => dt_io!(
+            datetime::date::io::timetz_input,
+            datetime::date::io::timetz_output,
+            |b, m| datetime::date::timetz_recv(b, m).map(|t| t.datum()),
+            |d| datetime::date::timetz_send(datetime::TimeTz::from_bytes(d.as_bytes()))
+        ),
+        TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
+        _ => return None,
+    })
+}
+
+/// timestamp, timestamptz, interval I/O (datetime/timestamp.rs).
+fn datetime_io(typ: Oid) -> Option<TypeIo> {
+    use datetime::timestamp::*;
+    use typoid::*;
+    // ponytail: output of a corrupt (out-of-range) value renders the error
+    // text instead of raising it; TypeIo output can't fail.
+    fn shown(r: Result<String>) -> String {
+        r.unwrap_or_else(|e| e.message.render())
+    }
+    let ts_recv = |b: &mut &[u8], m| timestamp_recv(b, m).map(Datum::from_i64);
+    let ts_send = |d: &Datum| timestamp_send(d.as_i64());
+    Some(match typ {
+        TIMESTAMP => TypeIo {
+            input: |s, m| timestamp_in(s, m, &DateTimeConfig::default()).map(Datum::from_i64),
+            output: |d, _| shown(timestamp_out(d.as_i64(), &DateTimeConfig::default())),
+            recv: ts_recv,
+            send: ts_send,
+            input_cx: Some(|s, m, c| timestamp_in(s, m, c).map(Datum::from_i64)),
+            output_cx: Some(|d, c| shown(timestamp_out(d.as_i64(), c))),
+        },
+        TIMESTAMPTZ => TypeIo {
+            input: |s, m| timestamptz_in(s, m, &DateTimeConfig::default()).map(Datum::from_i64),
+            output: |d, _| shown(timestamptz_out(d.as_i64(), &DateTimeConfig::default())),
+            recv: ts_recv,
+            send: ts_send,
+            input_cx: Some(|s, m, c| timestamptz_in(s, m, c).map(Datum::from_i64)),
+            output_cx: Some(|d, c| shown(timestamptz_out(d.as_i64(), c))),
+        },
+        INTERVAL => TypeIo {
+            input: |s, m| interval_in(s, m, &DateTimeConfig::default()).map(|i| i.datum()),
+            output: |d, _| {
+                interval_out(
+                    &datetime::Interval::from_bytes(d.as_bytes()),
+                    &DateTimeConfig::default(),
+                )
+            },
+            recv: |b, m| interval_recv(b, m).map(|i| i.datum()),
+            send: |d| interval_send(&datetime::Interval::from_bytes(d.as_bytes())),
+            input_cx: Some(|s, m, c| interval_in(s, m, c).map(|i| i.datum())),
+            output_cx: Some(|d, c| interval_out(&datetime::Interval::from_bytes(d.as_bytes()), c)),
+        },
         _ => return None,
     })
 }

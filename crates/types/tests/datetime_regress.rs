@@ -1,0 +1,1918 @@
+//! Runs upstream's date/time expected files (`date`, `time`, `timetz`,
+//! `timestamp`, `timestamptz`, `interval`, `horology`) through a small SQL
+//! evaluator built on the parser crate and this crate's functions: each
+//! statement's result rows, or its ERROR/DETAIL/HINT lines, must match the
+//! `.out` file.
+//!
+//! Function and operator resolution follow `parse_func.c` /
+//! `parse_oper.c` using upstream's `pg_proc.dat`, `pg_operator.dat`,
+//! `pg_cast.dat` and `pg_type.dat`; SQL-language functions come from
+//! `system_functions.sql`. Statements needing what the evaluator lacks
+//! (aggregates other than count, subqueries, joins with ON, `\` commands,
+//! functions without a Rust implementation, ...) are skipped and counted;
+//! `SHOW_SKIPS=1` lists them, `SHOW_FAILS=1` prints failures without
+//! failing the test (the pass counts are the metric).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use parser::ast::*;
+use types::datetime::*;
+use types::*;
+
+const UNKNOWN: u32 = 705;
+const TEXT: u32 = 25;
+const BOOL: u32 = 16;
+
+// ---------- catalog from the .dat files ----------
+
+fn upstream(path: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../upstream")
+        .join(path);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Entries of a genbki `.dat` file as key → value maps.
+fn dat(name: &str) -> Vec<HashMap<String, String>> {
+    let text = upstream(&format!("src/include/catalog/{name}.dat"));
+    let b = text.as_bytes();
+    let mut out = vec![];
+    let mut cur: Option<HashMap<String, String>> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' if cur.is_none() => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'{' => cur = Some(HashMap::new()),
+            b'}' => out.extend(cur.take()),
+            c if c.is_ascii_alphabetic() && cur.is_some() => {
+                let st = i;
+                while b[i].is_ascii_alphanumeric() || b[i] == b'_' {
+                    i += 1;
+                }
+                let key = text[st..i].to_string();
+                while b[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+                let mut v = String::new();
+                while b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    v.push(b[i] as char);
+                    i += 1;
+                }
+                cur.as_mut().unwrap().insert(key, v);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct Ty {
+    oid: u32,
+    name: String,
+    cat: u8,
+    pref: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Proc {
+    name: String,
+    args: Vec<u32>,
+    ret: u32,
+    src: String,
+    strict: bool,
+    /// SQL-language body (an expression over `$n`).
+    sql: Option<String>,
+    retset: bool,
+    agg: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Opr {
+    name: String,
+    left: u32,
+    right: u32,
+    proc_: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct Cast {
+    src: u32,
+    dst: u32,
+    func: Option<usize>,
+    ctx: u8,
+    method: u8,
+}
+
+struct Cat {
+    types: Vec<Ty>,
+    by_name: HashMap<String, usize>,
+    by_oid: HashMap<u32, usize>,
+    procs: Vec<Proc>,
+    procs_by_name: HashMap<String, Vec<usize>>,
+    oprs: Vec<Opr>,
+    casts: Vec<Cast>,
+}
+
+impl Cat {
+    fn load() -> Cat {
+        let mut types = vec![];
+        for e in dat("pg_type") {
+            types.push(Ty {
+                oid: e["oid"].parse().unwrap(),
+                name: e["typname"].clone(),
+                cat: e.get("typcategory").map_or(b'U', |c| c.as_bytes()[0]),
+                pref: e.get("typispreferred").is_some_and(|v| v == "t"),
+            });
+        }
+        // Pseudo-types and aliases the .dat files use by name.
+        let by_name: HashMap<String, usize> = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
+        let by_oid = types.iter().enumerate().map(|(i, t)| (t.oid, i)).collect();
+        let mut cat = Cat {
+            types,
+            by_name,
+            by_oid,
+            procs: vec![],
+            procs_by_name: HashMap::new(),
+            oprs: vec![],
+            casts: vec![],
+        };
+        let sqlfns = system_functions();
+        for e in dat("pg_proc") {
+            let args: Vec<u32> = e
+                .get("proargtypes")
+                .map(|a| a.split_whitespace().map(|t| cat.oid(t)).collect())
+                .unwrap_or_default();
+            let name = e["proname"].clone();
+            let lang_sql = e.get("prolang").is_some_and(|l| l == "sql");
+            let sql = if lang_sql {
+                let key = format!("{name}({})", e.get("proargtypes").map_or("", |s| s));
+                sqlfns.get(&key).cloned().or_else(|| {
+                    let s = e["prosrc"].trim().to_string();
+                    let l = s.to_ascii_lowercase();
+                    l.starts_with("select ").then(|| s[7..].to_string())
+                })
+            } else {
+                None
+            };
+            let p = Proc {
+                name: name.clone(),
+                args,
+                ret: cat.oid(&e["prorettype"]),
+                src: e["prosrc"].clone(),
+                strict: e.get("proisstrict").is_none_or(|v| v == "t"),
+                sql,
+                retset: e.get("proretset").is_some_and(|v| v == "t"),
+                agg: e.get("prokind").is_some_and(|v| v == "a"),
+            };
+            cat.procs_by_name
+                .entry(name)
+                .or_default()
+                .push(cat.procs.len());
+            cat.procs.push(p);
+        }
+        for e in dat("pg_operator") {
+            let left = e.get("oprleft").map_or(0, |t| cat.oid(t));
+            let right = cat.oid(&e["oprright"]);
+            let code = &e["oprcode"];
+            let want: Vec<u32> = if left == 0 {
+                vec![right]
+            } else {
+                vec![left, right]
+            };
+            let proc_ = cat.procs_by_name.get(code.as_str()).and_then(|v| {
+                v.iter()
+                    .copied()
+                    .find(|&i| cat.procs[i].args == want)
+                    .or(v.first().copied())
+            });
+            cat.oprs.push(Opr {
+                name: e["oprname"].clone(),
+                left,
+                right,
+                proc_,
+            });
+        }
+        for e in dat("pg_cast") {
+            let func = e.get("castfunc").filter(|f| *f != "0").and_then(|f| {
+                let (n, a) = f.split_once('(')?;
+                let args: Vec<u32> = a
+                    .trim_end_matches(')')
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|t| cat.oid(t.trim()))
+                    .collect();
+                cat.procs_by_name
+                    .get(n)?
+                    .iter()
+                    .copied()
+                    .find(|&i| cat.procs[i].args == args)
+            });
+            cat.casts.push(Cast {
+                src: cat.oid(&e["castsource"]),
+                dst: cat.oid(&e["casttarget"]),
+                func,
+                ctx: e["castcontext"].as_bytes()[0],
+                method: e.get("castmethod").map_or(b'f', |m| m.as_bytes()[0]),
+            });
+        }
+        cat
+    }
+
+    fn oid(&self, name: &str) -> u32 {
+        let n = match name {
+            "integer" => "int4",
+            "bigint" => "int8",
+            "smallint" => "int2",
+            "double precision" => "float8",
+            n => n,
+        };
+        self.by_name.get(n).map_or(0, |&i| self.types[i].oid)
+    }
+    fn ty(&self, oid: u32) -> Option<&Ty> {
+        self.by_oid.get(&oid).map(|&i| &self.types[i])
+    }
+    fn tname(&self, oid: u32) -> String {
+        self.ty(oid).map_or(oid.to_string(), |t| t.name.clone())
+    }
+    fn category(&self, oid: u32) -> u8 {
+        self.ty(oid).map_or(b'U', |t| t.cat)
+    }
+    fn preferred(&self, oid: u32) -> bool {
+        self.ty(oid).is_some_and(|t| t.pref)
+    }
+    fn cast(&self, src: u32, dst: u32) -> Option<&Cast> {
+        self.casts.iter().find(|c| c.src == src && c.dst == dst)
+    }
+    /// `can_coerce_type` for one implicit coercion.
+    fn can_coerce(&self, from: u32, to: u32) -> bool {
+        from == to
+            || from == UNKNOWN
+            || to == self.oid("any")
+            || self.cast(from, to).is_some_and(|c| c.ctx == b'i')
+    }
+}
+
+/// `CREATE FUNCTION name(args) ... RETURN expr;` bodies from
+/// system_functions.sql, keyed `name(argtypes)` like pg_proc.dat.
+fn system_functions() -> HashMap<String, String> {
+    let text = upstream("src/backend/catalog/system_functions.sql");
+    let mut out = HashMap::new();
+    for chunk in text.split("CREATE OR REPLACE FUNCTION").skip(1) {
+        let Some((head, rest)) = chunk.split_once(')') else {
+            continue;
+        };
+        let (name, args) = head.split_once('(').unwrap();
+        let args: Vec<String> = args
+            .split(',')
+            .map(|a| {
+                let a = a.trim();
+                match a {
+                    "integer" => "int4".to_string(),
+                    "bigint" => "int8".to_string(),
+                    "double precision" => "float8".to_string(),
+                    _ => a.to_string(),
+                }
+            })
+            .filter(|a| !a.is_empty())
+            .collect();
+        let Some(body) = rest.split("\nRETURN ").nth(1) else {
+            continue;
+        };
+        let body = body.split(";\n").next().unwrap().trim().to_string();
+        out.insert(
+            format!("{}({})", name.trim().trim_matches('"'), args.join(" ")),
+            body,
+        );
+    }
+    out
+}
+
+// ---------- values and errors ----------
+
+#[derive(Clone, Debug)]
+struct V {
+    typ: u32,
+    typmod: i32,
+    d: Option<Datum>,
+}
+
+impl V {
+    fn null(typ: u32) -> V {
+        V {
+            typ,
+            typmod: -1,
+            d: None,
+        }
+    }
+    fn unknown(s: &str) -> V {
+        V {
+            typ: UNKNOWN,
+            typmod: -1,
+            d: Some(Datum::from_bytes(s.as_bytes().to_vec())),
+        }
+    }
+    fn boolean(b: Option<bool>) -> V {
+        V {
+            typ: BOOL,
+            typmod: -1,
+            d: b.map(Datum::from_bool),
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        self.d.as_ref().map(|d| d.as_bool())
+    }
+}
+
+enum E {
+    Sql(Box<PgError>),
+    Skip(String),
+}
+impl From<PgError> for E {
+    fn from(e: PgError) -> E {
+        E::Sql(Box::new(e))
+    }
+}
+type R<X> = std::result::Result<X, E>;
+fn skip<X>(why: impl Into<String>) -> R<X> {
+    Err(E::Skip(why.into()))
+}
+
+// ---------- session ----------
+
+#[derive(Clone)]
+struct Table {
+    cols: Vec<(String, u32, i32)>,
+    rows: Vec<Vec<V>>,
+}
+
+struct Db {
+    cat: Cat,
+    cfg: DateTimeConfig,
+    tables: HashMap<String, Table>,
+    /// Tables a skipped write may have left incomplete.
+    tainted: std::collections::HashSet<String>,
+    /// Inside BEGIN: the settings at BEGIN (restored by ROLLBACK) and the
+    /// names SET LOCAL changed (restored by COMMIT too).
+    xact: Option<(DateTimeConfig, Vec<String>)>,
+    /// `COPY ... FROM STDIN;` line (lower-cased) -> its data lines from the
+    /// .sql file (the .out file doesn't echo them).
+    copy_data: HashMap<String, Vec<String>>,
+}
+
+type Row<'a> = Vec<(&'a str, &'a [(String, u32, i32)], &'a [V])>;
+
+impl Db {
+    fn new() -> Db {
+        let dir = TzDb::find_dir().expect("stock tzdata (build/pg-install) not found");
+        let tzdb = Arc::new(TzDb::new(dir));
+        let mut cfg = DateTimeConfig::from_gucs(
+            tzdb,
+            AbbrevTable::default_set(),
+            "Postgres, MDY",
+            "postgres_verbose",
+            "America/Los_Angeles",
+        );
+        cfg.xact_start = current_timestamp();
+        cfg.stmt_start = cfg.xact_start;
+        Db {
+            cat: Cat::load(),
+            cfg,
+            tables: HashMap::new(),
+            tainted: Default::default(),
+            xact: None,
+            copy_data: HashMap::new(),
+        }
+    }
+
+    fn io(&self, typ: u32) -> R<TypeIo> {
+        type_io(typ).map_or_else(|| skip(format!("no I/O for {}", self.cat.tname(typ))), Ok)
+    }
+
+    fn output(&self, v: &V) -> R<String> {
+        let Some(d) = &v.d else {
+            return Ok(String::new());
+        };
+        if v.typ == UNKNOWN || v.typ == TEXT {
+            return Ok(String::from_utf8_lossy(d.as_bytes()).into_owned());
+        }
+        if v.typ == BOOL {
+            return Ok(if d.as_bool() { "t" } else { "f" }.into());
+        }
+        let io = self.io(v.typ)?;
+        Ok(io.output_with(d, &OutputConfig::default(), &self.cfg))
+    }
+
+    fn input(&self, s: &str, typ: u32, typmod: i32) -> R<V> {
+        let io = self.io(typ)?;
+        let d = io.input_with(s, typmod, &self.cfg)?;
+        Ok(V {
+            typ,
+            typmod,
+            d: Some(d),
+        })
+    }
+
+    fn call(&self, p: usize, args: Vec<V>) -> R<V> {
+        let pr = &self.cat.procs[p];
+        if pr.retset || pr.agg {
+            return skip(format!("set/agg function {}", pr.name));
+        }
+        if let Some(f) = builtin_full(&pr.src) {
+            let ds: Vec<Option<Datum>> = args.iter().map(|a| a.d.clone()).collect();
+            return Ok(V {
+                typ: pr.ret,
+                typmod: -1,
+                d: f(&ds, &self.cfg)?,
+            });
+        }
+        if pr.strict && args.iter().any(|a| a.d.is_none()) {
+            return Ok(V::null(pr.ret));
+        }
+        if let Some(body) = pr.sql.clone() {
+            let typed: Vec<V> = args
+                .into_iter()
+                .zip(&pr.args)
+                .map(|(mut a, &t)| {
+                    a.typ = t;
+                    a
+                })
+                .collect();
+            let sql = format!("select {body}");
+            let stmts = parse(&sql)?;
+            let Stmt::Select(s) = &stmts[0].stmt else {
+                return skip("sql function body");
+            };
+            let e = s.target_list[0].val.as_ref().unwrap();
+            let v = self.eval(e, &Row::new(), &typed)?;
+            return self.coerce(v, pr.ret, -1, Ctx::Implicit);
+        }
+        let ds: Vec<Datum> = args.iter().filter_map(|a| a.d.clone()).collect();
+        let d = if let Some(f) = builtin(&pr.src) {
+            f(&ds)?
+        } else if let Some(f) = builtin_cx(&pr.src) {
+            f(&ds, &self.cfg)?
+        } else {
+            return skip(format!("no builtin {}", pr.src));
+        };
+        Ok(V {
+            typ: pr.ret,
+            typmod: -1,
+            d: Some(d),
+        })
+    }
+
+    // ---------- coercion ----------
+
+    fn coerce(&self, v: V, to: u32, typmod: i32, ctx: Ctx) -> R<V> {
+        if to == self.cat.oid("any") {
+            return Ok(v);
+        }
+        let mut v = if v.typ == to {
+            v
+        } else if v.typ == UNKNOWN {
+            match &v.d {
+                None => V::null(to),
+                Some(d) => {
+                    let s = String::from_utf8_lossy(d.as_bytes()).into_owned();
+                    if to == TEXT {
+                        V {
+                            typ: TEXT,
+                            typmod: -1,
+                            d: v.d.clone(),
+                        }
+                    } else {
+                        // Literal input takes the typmod directly.
+                        let tm = if ctx == Ctx::Implicit { -1 } else { typmod };
+                        let r = self.input(&s, to, tm)?;
+                        if tm == typmod {
+                            return Ok(r);
+                        }
+                        r
+                    }
+                }
+            }
+        } else if let Some(c) = self.cat.cast(v.typ, to).cloned() {
+            let ok = match ctx {
+                Ctx::Explicit => true,
+                Ctx::Assignment => c.ctx != b'e',
+                Ctx::Implicit => c.ctx == b'i',
+            };
+            if !ok {
+                return self.cannot_cast(v.typ, to);
+            }
+            match (c.method, c.func) {
+                (b'f', Some(p)) => {
+                    let nargs = self.cat.procs[p].args.len();
+                    let mut args = vec![v];
+                    if nargs >= 2 {
+                        args.push(int4(-1));
+                    }
+                    if nargs >= 3 {
+                        args.push(V::boolean(Some(ctx == Ctx::Explicit)));
+                    }
+                    self.call(p, args)?
+                }
+                (b'b', _) => V {
+                    typ: to,
+                    typmod: -1,
+                    d: v.d,
+                },
+                _ => self.io_cast(v, to)?,
+            }
+        } else if ctx != Ctx::Implicit
+            && (matches!(self.cat.category(to), b'S')
+                || matches!(self.cat.category(v.typ), b'S') && ctx == Ctx::Explicit)
+        {
+            self.io_cast(v, to)?
+        } else {
+            return self.cannot_cast(v.typ, to);
+        };
+        v.typ = to;
+        if typmod >= 0 && v.typmod != typmod {
+            if let Some(c) = self.cat.cast(to, to).cloned()
+                && let Some(p) = c.func
+            {
+                let nargs = self.cat.procs[p].args.len();
+                let mut args = vec![v, int4(typmod)];
+                if nargs >= 3 {
+                    args.push(V::boolean(Some(ctx == Ctx::Explicit)));
+                }
+                v = self.call(p, args)?;
+                v.typ = to;
+            }
+            v.typmod = typmod;
+        }
+        Ok(v)
+    }
+
+    fn io_cast(&self, v: V, to: u32) -> R<V> {
+        if v.d.is_none() {
+            return Ok(V::null(to));
+        }
+        let s = self.output(&v)?;
+        if self.cat.category(to) == b'S' {
+            return Ok(V {
+                typ: to,
+                typmod: -1,
+                d: Some(Datum::from_bytes(s.into_bytes())),
+            });
+        }
+        self.input(&s, to, -1)
+    }
+
+    fn cannot_cast<X>(&self, from: u32, to: u32) -> R<X> {
+        skip(format!(
+            "cannot cast {} to {}",
+            self.cat.tname(from),
+            self.cat.tname(to)
+        ))
+    }
+
+    // ---------- resolution (parse_func.c / parse_oper.c) ----------
+
+    fn select_candidate(&self, input: &[u32], cands: Vec<(usize, Vec<u32>)>) -> Option<usize> {
+        let n = input.len();
+        let cands: Vec<(usize, Vec<u32>)> = cands
+            .into_iter()
+            .filter(|(_, a)| a.len() == n && (0..n).all(|i| self.cat.can_coerce(input[i], a[i])))
+            .collect();
+        if cands.len() == 1 {
+            return Some(cands[0].0);
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        let best = |cands: Vec<(usize, Vec<u32>)>, score: &dyn Fn(&[u32]) -> usize| {
+            let m = cands.iter().map(|c| score(&c.1)).max().unwrap();
+            cands
+                .into_iter()
+                .filter(|c| score(&c.1) == m)
+                .collect::<Vec<_>>()
+        };
+        let cands = best(cands, &|a| {
+            (0..n)
+                .filter(|&i| input[i] != UNKNOWN && a[i] == input[i])
+                .count()
+        });
+        if cands.len() == 1 {
+            return Some(cands[0].0);
+        }
+        let cands = best(cands, &|a| {
+            (0..n)
+                .filter(|&i| {
+                    input[i] != UNKNOWN
+                        && (a[i] == input[i]
+                            || (self.cat.preferred(a[i])
+                                && self.cat.category(a[i]) == self.cat.category(input[i])))
+                })
+                .count()
+        });
+        if cands.len() == 1 {
+            return Some(cands[0].0);
+        }
+        let nunknowns = input.iter().filter(|&&t| t == UNKNOWN).count();
+        if nunknowns == 0 {
+            return None;
+        }
+        let mut cands = cands;
+        let mut resolved = true;
+        let mut slot = vec![(0u8, false); n];
+        for i in 0..n {
+            if input[i] != UNKNOWN {
+                continue;
+            }
+            let mut cat = 0u8;
+            let mut pref = false;
+            let mut conflict = false;
+            for c in &cands {
+                let (cc, cp) = (self.cat.category(c.1[i]), self.cat.preferred(c.1[i]));
+                if cat == 0 {
+                    cat = cc;
+                    pref = cp;
+                } else if cc == cat {
+                    pref |= cp;
+                } else if cc == b'S' {
+                    cat = cc;
+                    pref = cp;
+                } else {
+                    conflict = true;
+                }
+            }
+            if conflict && cat != b'S' {
+                resolved = false;
+                break;
+            }
+            slot[i] = (cat, pref);
+        }
+        if resolved {
+            let keep: Vec<_> = cands
+                .iter()
+                .filter(|c| {
+                    (0..n).all(|i| {
+                        input[i] != UNKNOWN
+                            || (self.cat.category(c.1[i]) == slot[i].0
+                                && (!slot[i].1 || self.cat.preferred(c.1[i])))
+                    })
+                })
+                .cloned()
+                .collect();
+            if keep.len() == 1 {
+                return Some(keep[0].0);
+            }
+            if !keep.is_empty() {
+                cands = keep;
+            }
+        }
+        if nunknowns < n {
+            let known: Vec<u32> = input.iter().copied().filter(|&t| t != UNKNOWN).collect();
+            if known.iter().all(|&t| t == known[0]) {
+                let k = known[0];
+                let ok: Vec<_> = cands
+                    .iter()
+                    .filter(|c| c.1.iter().all(|&a| self.cat.can_coerce(k, a)))
+                    .collect();
+                if ok.len() == 1 {
+                    return Some(ok[0].0);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_func(&self, name: &str, input: &[u32]) -> R<usize> {
+        let Some(list) = self.cat.procs_by_name.get(name) else {
+            return skip(format!("no function {name}"));
+        };
+        let cands: Vec<(usize, Vec<u32>)> = list
+            .iter()
+            .map(|&i| (i, self.cat.procs[i].args.clone()))
+            .collect();
+        if let Some(c) = cands.iter().find(|c| c.1 == input) {
+            return Ok(c.0);
+        }
+        match self.select_candidate(input, cands) {
+            Some(p) => Ok(p),
+            None => skip(format!(
+                "can't resolve {name}({})",
+                input
+                    .iter()
+                    .map(|&t| self.cat.tname(t))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+        }
+    }
+
+    fn resolve_op(&self, name: &str, l: Option<u32>, r: u32) -> R<usize> {
+        let cands: Vec<(usize, &Opr)> = self
+            .cat
+            .oprs
+            .iter()
+            .filter(|o| o.name == name && (o.left == 0) == l.is_none())
+            .filter_map(|o| Some((o.proc_?, o)))
+            .collect();
+        let input: Vec<u32> = l.into_iter().chain([r]).collect();
+        let key = |o: &Opr| -> Vec<u32> {
+            if o.left == 0 {
+                vec![o.right]
+            } else {
+                vec![o.left, o.right]
+            }
+        };
+        // binary_oper_exact
+        let mut exact = input.clone();
+        if exact.len() == 2 {
+            if exact[0] == UNKNOWN && exact[1] != UNKNOWN {
+                exact[0] = exact[1];
+            } else if exact[1] == UNKNOWN && exact[0] != UNKNOWN {
+                exact[1] = exact[0];
+            }
+        }
+        if let Some(c) = cands.iter().find(|c| key(c.1) == exact) {
+            return Ok(c.0);
+        }
+        let list: Vec<(usize, Vec<u32>)> = cands.iter().map(|c| (c.0, key(c.1))).collect();
+        match self.select_candidate(&input, list) {
+            Some(p) => Ok(p),
+            None => skip(format!("can't resolve operator {name}")),
+        }
+    }
+
+    // ---------- expressions ----------
+
+    fn eval(&self, e: &Node, row: &Row, params: &[V]) -> R<V> {
+        match e {
+            Node::AConst(c) => Ok(match &c.val {
+                None => V::null(UNKNOWN),
+                Some(Value::Integer(i)) => int4(*i),
+                Some(Value::Float(f)) if f.parse::<i64>().is_ok() => {
+                    let v: i64 = f.parse().unwrap();
+                    match i32::try_from(v) {
+                        Ok(i) => int4(i),
+                        Err(_) => V {
+                            typ: 20,
+                            typmod: -1,
+                            d: Some(Datum::from_i64(v)),
+                        },
+                    }
+                }
+                Some(Value::Float(f)) => {
+                    let n = numeric_in(f, -1)?;
+                    V {
+                        typ: 1700,
+                        typmod: -1,
+                        d: Some(Datum::from_bytes(n)),
+                    }
+                }
+                Some(Value::Boolean(b)) => V::boolean(Some(*b)),
+                Some(Value::String(s)) => V::unknown(s),
+                Some(Value::BitString(_)) => return skip("bit string"),
+            }),
+            Node::ParamRef(p) => Ok(params[p.number as usize - 1].clone()),
+            Node::ColumnRef(c) => self.column(c, row),
+            Node::TypeCast(tc) => {
+                let (typ, typmod) = self.type_name(&tc.type_name)?;
+                let v = self.eval(&tc.arg, row, params)?;
+                self.coerce(v, typ, typmod, Ctx::Explicit)
+            }
+            Node::AExpr(a) => self.aexpr(a, row, params),
+            Node::BoolExpr(b) => {
+                let vals: Vec<Option<bool>> = b
+                    .args
+                    .iter()
+                    .map(|x| {
+                        let v = self.eval(x, row, params)?;
+                        Ok(self.coerce(v, BOOL, -1, Ctx::Implicit)?.as_bool())
+                    })
+                    .collect::<R<_>>()?;
+                Ok(V::boolean(match b.boolop {
+                    BoolExprType::Not => vals[0].map(|x| !x),
+                    BoolExprType::And => {
+                        if vals.contains(&Some(false)) {
+                            Some(false)
+                        } else if vals.contains(&None) {
+                            None
+                        } else {
+                            Some(true)
+                        }
+                    }
+                    BoolExprType::Or => {
+                        if vals.contains(&Some(true)) {
+                            Some(true)
+                        } else if vals.contains(&None) {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    }
+                }))
+            }
+            Node::NullTest(n) => {
+                let v = self.eval(&n.arg, row, params)?;
+                Ok(V::boolean(Some(
+                    v.d.is_none() == (n.nulltesttype == NullTestType::IsNull),
+                )))
+            }
+            Node::FuncCall(f) => self.func(f, row, params),
+            Node::SqlValueFunction(f) => self.sql_value_function(f),
+            Node::CoalesceExpr(c) => {
+                for a in &c.args {
+                    let v = self.eval(a, row, params)?;
+                    if v.d.is_some() {
+                        return Ok(v);
+                    }
+                }
+                Ok(V::null(UNKNOWN))
+            }
+            _ => skip(format!("expr {:?}", std::mem::discriminant(e))),
+        }
+    }
+
+    fn sql_value_function(&self, f: &SqlValueFunction) -> R<V> {
+        match types::datetime::sql_value_function(f.op, f.typmod, &self.cfg) {
+            None => skip("sql value function"),
+            Some(r) => {
+                let (typ, d) = r?;
+                Ok(V {
+                    typ,
+                    typmod: -1,
+                    d: Some(d),
+                })
+            }
+        }
+    }
+
+    fn column(&self, c: &ColumnRef, row: &Row) -> R<V> {
+        let names: Vec<&str> = c
+            .fields
+            .iter()
+            .map(|f| match f {
+                ColumnField::String(s) => s.as_str(),
+                ColumnField::AStar => "*",
+            })
+            .collect();
+        let (q, col) = match names.as_slice() {
+            [c] => (None, *c),
+            [t, c] => (Some(*t), *c),
+            _ => return skip("qualified column"),
+        };
+        for (alias, cols, vals) in row {
+            if q.is_some_and(|q| q != *alias) {
+                continue;
+            }
+            if let Some(i) = cols.iter().position(|c| c.0 == col) {
+                let mut v = vals[i].clone();
+                v.typmod = cols[i].2;
+                return Ok(v);
+            }
+        }
+        skip(format!("column {col}"))
+    }
+
+    fn aexpr(&self, a: &AExpr, row: &Row, params: &[V]) -> R<V> {
+        let opname = a.name.last().cloned().unwrap_or_default();
+        match a.kind {
+            AExprKind::Op => {
+                let l = match &a.lexpr {
+                    Some(x) => Some(self.eval(x, row, params)?),
+                    None => None,
+                };
+                let r = self.eval(a.rexpr.as_ref().unwrap(), row, params)?;
+                self.op(&opname, l, r)
+            }
+            AExprKind::Between | AExprKind::NotBetween => {
+                let x = self.eval(a.lexpr.as_ref().unwrap(), row, params)?;
+                let Some(Node::List(bounds)) = &a.rexpr else {
+                    return skip("between");
+                };
+                let lo = self.eval(&bounds[0], row, params)?;
+                let hi = self.eval(&bounds[1], row, params)?;
+                let ge = self.op(">=", Some(x.clone()), lo)?.as_bool();
+                let le = self.op("<=", Some(x), hi)?.as_bool();
+                let v = match (ge, le) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                Ok(V::boolean(if a.kind == AExprKind::NotBetween {
+                    v.map(|b| !b)
+                } else {
+                    v
+                }))
+            }
+            AExprKind::In => {
+                let x = self.eval(a.lexpr.as_ref().unwrap(), row, params)?;
+                let Some(Node::List(items)) = &a.rexpr else {
+                    return skip("in");
+                };
+                let mut any_null = false;
+                for it in items {
+                    let v = self.eval(it, row, params)?;
+                    match self.op("=", Some(x.clone()), v)?.as_bool() {
+                        Some(true) => return Ok(V::boolean(Some(opname == "="))),
+                        None => any_null = true,
+                        _ => {}
+                    }
+                }
+                Ok(V::boolean(if any_null {
+                    None
+                } else {
+                    Some(opname != "=")
+                }))
+            }
+            AExprKind::Distinct | AExprKind::NotDistinct => {
+                let l = self.eval(a.lexpr.as_ref().unwrap(), row, params)?;
+                let r = self.eval(a.rexpr.as_ref().unwrap(), row, params)?;
+                let same = match (&l.d, &r.d) {
+                    (None, None) => true,
+                    (None, _) | (_, None) => false,
+                    _ => self.op("=", Some(l), r)?.as_bool() == Some(true),
+                };
+                Ok(V::boolean(Some(same == (a.kind == AExprKind::NotDistinct))))
+            }
+            _ => skip(format!("aexpr {:?}", a.kind)),
+        }
+    }
+
+    fn op(&self, name: &str, l: Option<V>, r: V) -> R<V> {
+        let p = self.resolve_op(name, l.as_ref().map(|v| v.typ), r.typ)?;
+        let at = self.cat.procs[p].args.clone();
+        let mut args = vec![];
+        if let Some(l) = l {
+            args.push(self.coerce(l, at[0], -1, Ctx::Implicit)?);
+        }
+        args.push(self.coerce(r, *at.last().unwrap(), -1, Ctx::Implicit)?);
+        self.call(p, args)
+    }
+
+    fn func(&self, f: &FuncCall, row: &Row, params: &[V]) -> R<V> {
+        let name = f.funcname.last().unwrap().as_str();
+        if f.agg_star || f.agg_distinct || !f.agg_order.is_empty() {
+            return skip("aggregate");
+        }
+        if name == "pg_input_is_valid" && f.args.len() == 2 {
+            let a: Vec<String> = f
+                .args
+                .iter()
+                .map(|x| const_str(x).map_or_else(|| skip("args"), Ok))
+                .collect::<R<_>>()?;
+            return Ok(V::boolean(Some(input_error(self, &a[0], &a[1])?.is_none())));
+        }
+        if name == "make_interval" {
+            // defaults: all 0 (system_functions.sql)
+            const NAMES: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+            let mut vals: Vec<V> = (0..6).map(|_| int4(0)).collect();
+            vals.push(V {
+                typ: 701,
+                typmod: -1,
+                d: Some(Datum::from_f64(0.0)),
+            });
+            for (i, a) in f.args.iter().enumerate() {
+                let (pos, e) = match a {
+                    Node::NamedArgExpr(n) => match NAMES.iter().position(|x| *x == n.name) {
+                        Some(p) => (p, &n.arg),
+                        None => return skip("make_interval arg"),
+                    },
+                    e => (i, e),
+                };
+                vals[pos] = self.eval(e, row, params)?;
+            }
+            let p = self.resolve_func("make_interval", &[23, 23, 23, 23, 23, 23, 701])?;
+            let at = self.cat.procs[p].args.clone();
+            let args = vals
+                .into_iter()
+                .zip(&at)
+                .map(|(a, &t)| self.coerce(a, t, -1, Ctx::Implicit))
+                .collect::<R<Vec<_>>>()?;
+            return self.call(p, args);
+        }
+        if name == "pg_sleep" {
+            let v = self.eval(&f.args[0], row, params)?;
+            let secs = self.coerce(v, 701, -1, Ctx::Implicit)?;
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs.d.unwrap().as_f64()));
+            return Ok(V::unknown(""));
+        }
+        if f.args.iter().any(|a| matches!(a, Node::NamedArgExpr(_))) {
+            return skip("named args");
+        }
+        let args: Vec<V> = f
+            .args
+            .iter()
+            .map(|a| self.eval(a, row, params))
+            .collect::<R<_>>()?;
+        let input: Vec<u32> = args.iter().map(|a| a.typ).collect();
+        let p = match self.resolve_func(name, &input) {
+            Ok(p) => p,
+            Err(e) => {
+                // func-style cast: typename(x)
+                if args.len() == 1 && self.cat.by_name.contains_key(name) {
+                    let t = self.cat.oid(name);
+                    return self.coerce(args.into_iter().next().unwrap(), t, -1, Ctx::Explicit);
+                }
+                return Err(e);
+            }
+        };
+        let at = self.cat.procs[p].args.clone();
+        let args = args
+            .into_iter()
+            .zip(&at)
+            .map(|(a, &t)| self.coerce(a, t, -1, Ctx::Implicit))
+            .collect::<R<Vec<_>>>()?;
+        self.call(p, args)
+    }
+
+    fn type_name(&self, t: &TypeName) -> R<(u32, i32)> {
+        if !t.array_bounds.is_empty() {
+            return skip("array type");
+        }
+        let name = t.names.last().unwrap().as_str();
+        let typ = self.cat.oid(name);
+        if typ == 0 {
+            return skip(format!("type {name}"));
+        }
+        let mods: Vec<i32> = t
+            .typmods
+            .iter()
+            .map(|m| match m {
+                Node::AConst(AConst {
+                    val: Some(Value::Integer(i)),
+                    ..
+                }) => Ok(*i),
+                _ => skip("typmod expr"),
+            })
+            .collect::<R<_>>()?;
+        if mods.is_empty() {
+            return Ok((typ, -1));
+        }
+        let typmod = match name {
+            "interval" => {
+                // intervaltypmodin
+                let (range, prec) = match mods.as_slice() {
+                    [r] => (*r, 0xFFFF),
+                    [r, p] => (*r, *p),
+                    _ => return skip("interval typmod"),
+                };
+                if prec != 0xFFFF && !(0..=6).contains(&prec) {
+                    return skip("interval precision");
+                }
+                ((range & 0x7FFF) << 16) | (prec & 0xFFFF)
+            }
+            "timestamp" | "timestamptz" | "time" | "timetz" => {
+                if !(0..=6).contains(&mods[0]) {
+                    return skip("precision warning");
+                }
+                mods[0]
+            }
+            "varchar" | "bpchar" => mods[0] + 4,
+            _ => return skip(format!("typmod for {name}")),
+        };
+        Ok((typ, typmod))
+    }
+
+    fn compare(&self, a: &V, b: &V) -> R<Ordering> {
+        match (&a.d, &b.d) {
+            (None, None) => return Ok(Ordering::Equal),
+            (None, _) => return Ok(Ordering::Greater),
+            (_, None) => return Ok(Ordering::Less),
+            _ => {}
+        }
+        if self.op("<", Some(a.clone()), b.clone())?.as_bool() == Some(true) {
+            Ok(Ordering::Less)
+        } else if self.op(">", Some(a.clone()), b.clone())?.as_bool() == Some(true) {
+            Ok(Ordering::Greater)
+        } else {
+            Ok(Ordering::Equal)
+        }
+    }
+}
+
+fn int4(i: i32) -> V {
+    V {
+        typ: 23,
+        typmod: -1,
+        d: Some(Datum::from_i32(i)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Implicit,
+    Assignment,
+    Explicit,
+}
+
+fn parse(sql: &str) -> R<Vec<RawStmt>> {
+    let mut notices = vec![];
+    parser::raw_parser(sql, Default::default(), &mut notices)
+        .or_else(|e| skip(format!("parse: {}", e.message.render())))
+}
+
+// ---------- statements ----------
+
+enum Res {
+    Nothing,
+    Rows(Vec<Vec<String>>, bool),
+}
+
+fn const_str(n: &Node) -> Option<String> {
+    match n {
+        Node::AConst(AConst {
+            val: Some(Value::String(s)),
+            ..
+        }) => Some(s.clone()),
+        Node::AConst(AConst {
+            val: Some(Value::Integer(i)),
+            ..
+        }) => Some(i.to_string()),
+        Node::AConst(AConst {
+            val: Some(Value::Float(f)),
+            ..
+        }) => Some(f.clone()),
+        _ => None,
+    }
+}
+
+fn restore(cfg: &mut DateTimeConfig, saved: &DateTimeConfig, names: &[&str]) {
+    for n in names {
+        match *n {
+            "datestyle" => {
+                cfg.date_style = saved.date_style;
+                cfg.date_order = saved.date_order;
+            }
+            "intervalstyle" => cfg.interval_style = saved.interval_style,
+            "timezone" => cfg.timezone = saved.timezone.clone(),
+            _ => {}
+        }
+    }
+}
+
+fn statement(sql: &str, db: &mut Db) -> R<Res> {
+    if sql.trim_start().starts_with('\\') {
+        return skip("psql command");
+    }
+    // Outside a transaction block every statement starts a new one.
+    let now = current_timestamp();
+    if db.xact.is_none() {
+        db.cfg.xact_start = now;
+    }
+    db.cfg.stmt_start = now;
+    let words: Vec<String> = sql
+        .split_whitespace()
+        .map(|w| w.trim_end_matches(';').to_ascii_lowercase())
+        .collect();
+    if words.first().map(String::as_str) == Some("truncate") {
+        let t = words.get(1).cloned().unwrap_or_default();
+        return match db.tables.get_mut(&t) {
+            Some(t) => {
+                t.rows.clear();
+                Ok(Res::Nothing)
+            }
+            None => skip("truncate"),
+        };
+    }
+    if words.first().map(String::as_str) == Some("copy") {
+        return copy(sql, db);
+    }
+    let stmts = parse(sql)?;
+    let Some(raw) = stmts.into_iter().next() else {
+        return Ok(Res::Nothing);
+    };
+    match raw.stmt {
+        Stmt::Transaction(t) => {
+            use TransactionStmtKind::*;
+            match t.kind {
+                Begin | Start => {
+                    db.xact = Some((db.cfg.clone(), vec![]));
+                }
+                Commit | Rollback => {
+                    if let Some((saved, locals)) = db.xact.take() {
+                        if t.kind == Rollback {
+                            restore(
+                                &mut db.cfg,
+                                &saved,
+                                &["datestyle", "intervalstyle", "timezone"],
+                            );
+                        } else {
+                            let l: Vec<&str> = locals.iter().map(String::as_str).collect();
+                            restore(&mut db.cfg, &saved, &l);
+                        }
+                    }
+                }
+                _ => return skip("savepoint"),
+            }
+            Ok(Res::Nothing)
+        }
+        Stmt::VariableSet(s) => set(db, &s).map(|_| Res::Nothing),
+        Stmt::Create(c) => {
+            let mut cols = vec![];
+            for elt in &c.table_elts {
+                let TableElt::ColumnDef(cd) = elt else {
+                    return skip("constraint");
+                };
+                let (t, m) = db.type_name(&cd.type_name)?;
+                cols.push((cd.colname.clone(), t, m));
+            }
+            db.tables
+                .insert(c.relation.relname.clone(), Table { cols, rows: vec![] });
+            Ok(Res::Nothing)
+        }
+        Stmt::Drop(d) => {
+            fn last_name(n: &Node) -> Option<&str> {
+                match n {
+                    Node::String(s) => Some(s),
+                    Node::List(l) => l.last().and_then(last_name),
+                    _ => None,
+                }
+            }
+            for o in &d.objects {
+                if let Some(n) = last_name(o) {
+                    db.tables.remove(n);
+                }
+            }
+            Ok(Res::Nothing)
+        }
+        Stmt::Insert(ins) => {
+            let tname = ins.relation.relname.clone();
+            let Some(t) = db.tables.get(&tname).cloned() else {
+                return skip("insert into unknown table");
+            };
+            let Some(sel) = &ins.select_stmt else {
+                return skip("insert default values");
+            };
+            // target column positions
+            let targets: Vec<usize> = if ins.cols.is_empty() {
+                (0..t.cols.len()).collect()
+            } else {
+                ins.cols
+                    .iter()
+                    .map(|c| {
+                        let n = c.name.clone().unwrap_or_default();
+                        t.cols
+                            .iter()
+                            .position(|x| x.0 == n)
+                            .map_or_else(|| skip("insert column"), Ok)
+                    })
+                    .collect::<R<_>>()?
+            };
+            let (_, rows) = select(db, sel)?;
+            let mut new = vec![];
+            for r in rows {
+                let mut out: Vec<V> = t.cols.iter().map(|c| V::null(c.1)).collect();
+                for (i, v) in r.into_iter().enumerate() {
+                    let Some(&pos) = targets.get(i) else {
+                        return skip("too many values");
+                    };
+                    let col = &t.cols[pos];
+                    out[pos] = db.coerce(v, col.1, col.2, Ctx::Assignment)?;
+                }
+                new.push(out);
+            }
+            db.tables.get_mut(&tname).unwrap().rows.extend(new);
+            Ok(Res::Nothing)
+        }
+        Stmt::Delete(del) => {
+            let tname = del.relation.relname.clone();
+            let Some(t) = db.tables.get(&tname).cloned() else {
+                return skip("delete from unknown table");
+            };
+            let mut keep = vec![];
+            for r in &t.rows {
+                let row: Row = vec![(tname.as_str(), &t.cols[..], &r[..])];
+                let del_it = match &del.where_clause {
+                    None => true,
+                    Some(w) => {
+                        let v = db.eval(w, &row, &[])?;
+                        db.coerce(v, BOOL, -1, Ctx::Implicit)?.as_bool() == Some(true)
+                    }
+                };
+                if !del_it {
+                    keep.push(r.clone());
+                }
+            }
+            db.tables.get_mut(&tname).unwrap().rows = keep;
+            Ok(Res::Nothing)
+        }
+        Stmt::Select(s) => {
+            let ordered = !s.sort_clause.is_empty();
+            let (_, rows) = select(db, &s)?;
+            let out = rows
+                .iter()
+                .map(|r| r.iter().map(|v| db.output(v)).collect::<R<Vec<_>>>())
+                .collect::<R<Vec<_>>>()?;
+            Ok(Res::Rows(out, ordered))
+        }
+        _ => skip("statement kind"),
+    }
+}
+
+/// `COPY t FROM STDIN;` with its data lines (tab-separated, `\N` = NULL).
+fn copy(sql: &str, db: &mut Db) -> R<Res> {
+    let head = sql.trim().to_ascii_lowercase();
+    let lines = db.copy_data.get(&head).cloned().unwrap_or_default();
+    let w: Vec<&str> = head.split_whitespace().collect();
+    if w.len() < 4 || w[2] != "from" || !w[3].starts_with("stdin") {
+        return skip("copy form");
+    }
+    let Some(t) = db.tables.get(w[1]).cloned() else {
+        return skip("copy into unknown table");
+    };
+    let mut rows = vec![];
+    for l in &lines {
+        let mut row = vec![];
+        for (i, f) in l.split('\t').enumerate() {
+            let Some(col) = t.cols.get(i) else {
+                return skip("copy columns");
+            };
+            row.push(if f == "\\N" {
+                V::null(col.1)
+            } else {
+                db.input(f, col.1, col.2)?
+            });
+        }
+        rows.push(row);
+    }
+    db.tables.get_mut(w[1]).unwrap().rows.extend(rows);
+    Ok(Res::Nothing)
+}
+
+/// The soft error of input `s` for type name `typ` (`pg_input_is_valid`,
+/// `pg_input_error_info`), or None if it's valid.
+fn input_error(db: &Db, s: &str, typ: &str) -> R<Option<PgError>> {
+    let sql = format!("select null::{typ}");
+    let stmts = parse(&sql)?;
+    let Stmt::Select(sel) = &stmts[0].stmt else {
+        return skip("type");
+    };
+    let Some(Node::TypeCast(tc)) = &sel.target_list[0].val else {
+        return skip("type");
+    };
+    let (t, m) = db.type_name(&tc.type_name)?;
+    match db.input(s, t, m) {
+        Ok(_) => Ok(None),
+        Err(E::Sql(e)) => Ok(Some(*e)),
+        Err(e) => Err(e),
+    }
+}
+
+fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
+    let name = s.name.clone().unwrap_or_default();
+    if s.is_local
+        && let Some((_, locals)) = &mut db.xact
+    {
+        locals.push(name.clone());
+    }
+    let value = match s.kind {
+        VariableSetKind::Value => {
+            let parts: Vec<String> = s
+                .args
+                .iter()
+                .map(|a| match a {
+                    Node::TypeCast(tc) => {
+                        let (t, m) = db.type_name(&tc.type_name)?;
+                        let v = db.eval(a, &Row::new(), &[])?;
+                        let _ = (t, m);
+                        Ok(format!("INTERVAL '{}'", db.output(&v)?))
+                    }
+                    _ => const_str(a).map_or_else(|| skip("set arg"), Ok),
+                })
+                .collect::<R<_>>()?;
+            parts.join(", ")
+        }
+        VariableSetKind::Default | VariableSetKind::Reset => match name.as_str() {
+            "datestyle" => "Postgres, MDY".into(),
+            "intervalstyle" => "postgres_verbose".into(),
+            "timezone" => "America/Los_Angeles".into(),
+            _ => return Ok(()),
+        },
+        _ => return skip("set kind"),
+    };
+    let bad = |v: &str, detail: Option<String>| {
+        let mut e = errors::error!(
+            errors::sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"%s\": \"%s\"",
+            if name == "timezone" {
+                "TimeZone"
+            } else if name == "datestyle" {
+                "DateStyle"
+            } else {
+                name.as_str()
+            },
+            v
+        );
+        if let Some(d) = detail {
+            e = e.detail("%s", errors::args![d]);
+        }
+        E::from(e)
+    };
+    match name.as_str() {
+        "datestyle" => {
+            let (st, ord, _) = check_datestyle(
+                &value,
+                (db.cfg.date_style, db.cfg.date_order),
+                "Postgres, MDY",
+            )
+            .map_err(|d| bad(&value, Some(d)))?;
+            db.cfg.date_style = st;
+            db.cfg.date_order = ord;
+        }
+        "intervalstyle" => {
+            db.cfg.interval_style = interval_style(&value).ok_or_else(|| bad(&value, None))?;
+        }
+        "timezone" => {
+            db.cfg.timezone =
+                check_timezone(&value, &db.cfg.tzdb).map_err(|(_, d)| bad(&value, d))?;
+        }
+        _ => return skip(format!("set {name}")),
+    }
+    Ok(())
+}
+
+fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
+    if s.op != SetOperation::None {
+        return skip("set operation");
+    }
+    if !s.values_lists.is_empty() {
+        let rows = s
+            .values_lists
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|e| db.eval(e, &Row::new(), &[]))
+                    .collect::<R<Vec<_>>>()
+            })
+            .collect::<R<Vec<_>>>()?;
+        return Ok((vec![], rows));
+    }
+    if s.distinct_clause.is_some() || !s.group_clause.is_empty() || s.having_clause.is_some() {
+        return skip("distinct/group");
+    }
+    if s.limit_count.is_some() || s.limit_offset.is_some() {
+        return skip("limit");
+    }
+    // FROM: cross product of plain tables.
+    let mut sources: Vec<(String, std::borrow::Cow<Table>)> = vec![];
+    for f in &s.from_clause {
+        match f {
+            TableRef::RangeVar(rv) => {
+                if db.tainted.contains(&rv.relname) {
+                    return skip("tainted table");
+                }
+                let Some(t) = db.tables.get(&rv.relname) else {
+                    return skip(format!("table {}", rv.relname));
+                };
+                let alias = rv
+                    .alias
+                    .as_ref()
+                    .map_or(rv.relname.clone(), |a| a.aliasname.clone());
+                sources.push((alias, std::borrow::Cow::Borrowed(t)));
+            }
+            TableRef::RangeSubselect(rs) if !rs.subquery.values_lists.is_empty() => {
+                let (_, rows) = select(db, &rs.subquery)?;
+                let Some(alias) = &rs.alias else {
+                    return skip("values alias");
+                };
+                // VALUES columns: the first row's resolved type (unknown → text)
+                let mut cols = vec![];
+                for (i, v) in rows[0].iter().enumerate() {
+                    let name = alias
+                        .colnames
+                        .get(i)
+                        .cloned()
+                        .unwrap_or(format!("column{}", i + 1));
+                    let t = if v.typ == UNKNOWN { TEXT } else { v.typ };
+                    cols.push((name, t, -1));
+                }
+                let rows = rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .zip(&cols)
+                            .map(|(v, c)| db.coerce(v, c.1, -1, Ctx::Implicit))
+                            .collect::<R<Vec<_>>>()
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                sources.push((
+                    alias.aliasname.clone(),
+                    std::borrow::Cow::Owned(Table { cols, rows }),
+                ));
+            }
+            TableRef::RangeFunction(rf) if rf.functions.len() == 1 => {
+                let Node::FuncCall(fc) = &rf.functions[0] else {
+                    return skip("from function");
+                };
+                if fc.funcname.last().map(String::as_str) != Some("pg_input_error_info") {
+                    return skip("from function");
+                }
+                let a: Vec<String> = fc
+                    .args
+                    .iter()
+                    .map(|x| const_str(x).map_or_else(|| skip("args"), Ok))
+                    .collect::<R<_>>()?;
+                let e = input_error(db, &a[0], &a[1])?;
+                let txt = |s: Option<String>| V {
+                    typ: TEXT,
+                    typmod: -1,
+                    d: s.map(|s| Datum::from_bytes(s.into_bytes())),
+                };
+                let cols = ["message", "detail", "hint", "sql_error_code"]
+                    .iter()
+                    .map(|c| (c.to_string(), TEXT, -1))
+                    .collect();
+                let row = match e {
+                    None => vec![txt(None), txt(None), txt(None), txt(None)],
+                    Some(e) => vec![
+                        txt(Some(e.message.render())),
+                        txt(e.detail.as_ref().map(|d| d.render())),
+                        txt(e.hint.as_ref().map(|d| d.render())),
+                        txt(Some(e.code.as_str().to_string())),
+                    ],
+                };
+                let alias = rf
+                    .alias
+                    .as_ref()
+                    .map_or("pg_input_error_info".to_string(), |a| a.aliasname.clone());
+                sources.push((
+                    alias,
+                    std::borrow::Cow::Owned(Table {
+                        cols,
+                        rows: vec![row],
+                    }),
+                ));
+            }
+            _ => return skip("from item"),
+        }
+    }
+    let mut combos: Vec<Vec<usize>> = vec![vec![]];
+    for (_, t) in &sources {
+        combos = combos
+            .into_iter()
+            .flat_map(|c| {
+                (0..t.rows.len()).map(move |i| {
+                    let mut c = c.clone();
+                    c.push(i);
+                    c
+                })
+            })
+            .collect();
+    }
+    let count_star = s.target_list.len() == 1
+        && matches!(&s.target_list[0].val, Some(Node::FuncCall(f)) if f.funcname.last().unwrap() == "count");
+    let mut out: Vec<(Vec<V>, Vec<V>)> = vec![];
+    let mut nmatch = 0i64;
+    for c in combos {
+        let row: Row = sources
+            .iter()
+            .zip(&c)
+            .map(|((a, t), &i)| (a.as_str(), &t.cols[..], &t.rows[i][..]))
+            .collect();
+        if let Some(w) = &s.where_clause {
+            let v = db.eval(w, &row, &[])?;
+            if db.coerce(v, BOOL, -1, Ctx::Implicit)?.as_bool() != Some(true) {
+                continue;
+            }
+        }
+        nmatch += 1;
+        if count_star {
+            continue;
+        }
+        let mut vals = vec![];
+        for t in &s.target_list {
+            match &t.val {
+                Some(Node::ColumnRef(c)) if matches!(c.fields.last(), Some(ColumnField::AStar)) => {
+                    let q = match c.fields.first() {
+                        Some(ColumnField::String(q)) if c.fields.len() == 2 => Some(q.as_str()),
+                        _ => None,
+                    };
+                    for (alias, cols, vs) in &row {
+                        if q.is_some_and(|q| q != *alias) {
+                            continue;
+                        }
+                        for (i, v) in vs.iter().enumerate() {
+                            let mut v = v.clone();
+                            v.typmod = cols[i].2;
+                            vals.push(v);
+                        }
+                    }
+                }
+                Some(e) => vals.push(db.eval(e, &row, &[])?),
+                None => return skip("target"),
+            }
+        }
+        let mut keys = vec![];
+        for sb in &s.sort_clause {
+            // ORDER BY n / alias / expression
+            let k = match &sb.node {
+                Node::AConst(AConst {
+                    val: Some(Value::Integer(n)),
+                    ..
+                }) => vals[*n as usize - 1].clone(),
+                Node::ColumnRef(c) if c.fields.len() == 1 => {
+                    let ColumnField::String(name) = &c.fields[0] else {
+                        return skip("order by *");
+                    };
+                    match s
+                        .target_list
+                        .iter()
+                        .position(|t| t.name.as_deref() == Some(name.as_str()))
+                    {
+                        Some(i) => vals[i].clone(),
+                        None => db.eval(&sb.node, &row, &[])?,
+                    }
+                }
+                e => db.eval(e, &row, &[])?,
+            };
+            keys.push(k);
+        }
+        out.push((keys, vals));
+    }
+    if count_star {
+        let f = match &s.target_list[0].val {
+            Some(Node::FuncCall(f)) => f,
+            _ => unreachable!(),
+        };
+        if !(f.agg_star || f.args.len() == 1) || f.agg_distinct {
+            return skip("count form");
+        }
+        let v = V {
+            typ: 20,
+            typmod: -1,
+            d: Some(Datum::from_i64(nmatch)),
+        };
+        return Ok((vec![], vec![vec![v]]));
+    }
+    if s.target_list.iter().any(|t| matches!(&t.val, Some(Node::FuncCall(f)) if db.cat.procs_by_name.get(f.funcname.last().unwrap().as_str()).is_some_and(|v| v.iter().all(|&p| db.cat.procs[p].agg)))) {
+        return skip("aggregate");
+    }
+    if !s.sort_clause.is_empty() {
+        let mut err = None;
+        out.sort_by(|a, b| {
+            for (i, sb) in s.sort_clause.iter().enumerate() {
+                let o = match db.compare(&a.0[i], &b.0[i]) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        err.get_or_insert(e);
+                        Ordering::Equal
+                    }
+                };
+                let o = if sb.sortby_dir == SortByDir::Desc {
+                    o.reverse()
+                } else {
+                    o
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok((vec![], out.into_iter().map(|r| r.1).collect()))
+}
+
+// ---------- the .out files ----------
+
+fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    let is_output = |l: &str| {
+        l.is_empty()
+            || l.starts_with([' ', '-', '('])
+            || [
+                "ERROR:", "DETAIL:", "HINT:", "LINE ", "CONTEXT:", "NOTICE:", "WARNING:", "QUERY:",
+                "\\.",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p))
+    };
+    while i < lines.len() {
+        let l = lines[i];
+        if is_output(l) {
+            i += 1;
+            continue;
+        }
+        let mut sql = String::new();
+        loop {
+            let l = lines[i];
+            sql.push_str(l);
+            sql.push('\n');
+            i += 1;
+            let code = strip_comment(l);
+            if code.trim_end().ends_with(';') || l.starts_with('\\') || i >= lines.len() {
+                break;
+            }
+        }
+
+        let mut output = vec![];
+        let comment = |l: &str| l.starts_with("--") && !l.bytes().all(|c| c == b'-' || c == b'+');
+        while i < lines.len() && is_output(lines[i]) && !comment(lines[i]) {
+            output.push(lines[i].to_string());
+            i += 1;
+        }
+        out.push((sql, output));
+    }
+    out
+}
+
+fn strip_comment(l: &str) -> &str {
+    let mut q = false;
+    let b = l.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'\'' => q = !q,
+            b'-' if !q && b.get(i + 1) == Some(&b'-') => return &l[..i],
+            _ => {}
+        }
+    }
+    l
+}
+
+fn expected(output: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
+    let errs: Vec<String> = output
+        .iter()
+        .filter(|l| l.starts_with("ERROR:") || l.starts_with("DETAIL:") || l.starts_with("HINT:"))
+        .cloned()
+        .collect();
+    let mut rows = vec![];
+    if let Some(d) = output
+        .iter()
+        .position(|l| l.starts_with("---") || l.starts_with("-+"))
+    {
+        for l in &output[d + 1..] {
+            if l.starts_with('(') && l.ends_with(')') && l.contains(" row") {
+                break;
+            }
+            rows.push(l.split('|').map(|c| c.trim().to_string()).collect());
+        }
+    }
+    (rows, errs)
+}
+
+fn err_lines(e: &PgError) -> Vec<String> {
+    let mut v = vec![format!("ERROR:  {}", e.message.render())];
+    if let Some(d) = &e.detail {
+        v.push(format!("DETAIL:  {}", d.render()));
+    }
+    if let Some(h) = &e.hint {
+        v.push(format!("HINT:  {}", h.render()));
+    }
+    v
+}
+
+struct Stats {
+    total: usize,
+    run: usize,
+    failures: Vec<String>,
+}
+
+fn run_file(name: &str) -> Stats {
+    let text = upstream(&format!("src/test/regress/expected/{name}.out"));
+    let mut db = Db::new();
+    let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
+    let mut it = src.lines();
+    while let Some(l) = it.next() {
+        if l.to_ascii_lowercase().trim_end().ends_with("from stdin;") {
+            let data = it
+                .by_ref()
+                .take_while(|l| *l != "\\.")
+                .map(String::from)
+                .collect();
+            db.copy_data.insert(l.trim().to_ascii_lowercase(), data);
+        }
+    }
+    let mut st = Stats {
+        total: 0,
+        run: 0,
+        failures: vec![],
+    };
+    let mut skipped: HashMap<String, usize> = HashMap::new();
+    for (sql, output) in blocks(&text) {
+        st.total += 1;
+        let (want_rows, want_err) = expected(&output);
+        let got = statement(&sql, &mut db);
+        if let Err(E::Skip(_)) = &got {
+            let w: Vec<String> = sql
+                .split_whitespace()
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            let target = match w.first().map(String::as_str) {
+                Some("insert") => w.get(2).cloned(),
+                Some("update") | Some("delete") => w.get(1).cloned(),
+                _ => None,
+            };
+            if let Some(t) = target {
+                db.tainted.insert(
+                    t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                        .to_string(),
+                );
+            }
+        }
+        let fail = |st: &mut Stats, got: String| {
+            st.failures.push(format!(
+                "{name}: {}\n  want: {:?} {:?}\n  got:  {got}",
+                sql.trim(),
+                want_err,
+                want_rows.iter().take(3).collect::<Vec<_>>()
+            ))
+        };
+        match got {
+            Err(E::Skip(why)) => {
+                if std::env::var("SHOW_SKIPS").is_ok() {
+                    eprintln!("skip ({why}): {}", sql.trim());
+                }
+                let key: String = why.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                *skipped.entry(key).or_default() += 1;
+            }
+            Err(E::Sql(e)) => {
+                st.run += 1;
+                let got = err_lines(&e);
+                if got != want_err {
+                    fail(&mut st, format!("{got:?}"));
+                }
+            }
+            Ok(Res::Nothing) => {
+                st.run += 1;
+                if !want_err.is_empty() || !want_rows.is_empty() {
+                    fail(&mut st, "no output".into());
+                }
+            }
+            Ok(Res::Rows(mut rows, ordered)) => {
+                st.run += 1;
+                let mut want = want_rows.clone();
+                if !ordered {
+                    rows.sort();
+                    want.sort();
+                }
+                if !want_err.is_empty() || rows != want {
+                    let diff = rows
+                        .iter()
+                        .zip(&want)
+                        .find(|(a, b)| a != b)
+                        .map(|(a, b)| format!("first diff: got {a:?} want {b:?}"))
+                        .unwrap_or_else(|| format!("{} rows vs {}", rows.len(), want.len()));
+                    fail(&mut st, diff);
+                }
+            }
+        }
+    }
+    let mut sk: Vec<_> = skipped.into_iter().collect();
+    sk.sort_by_key(|k| std::cmp::Reverse(k.1));
+    eprintln!(
+        "{name}: {} statements, {} run, {} pass; skipped: {sk:?}",
+        st.total,
+        st.run,
+        st.run - st.failures.len()
+    );
+    st
+}
+
+#[test]
+fn datetime_expected() {
+    if TzDb::find_dir().is_none() {
+        eprintln!("skipping: stock tzdata (build/pg-install) not found");
+        return;
+    }
+    let mut failures = vec![];
+    for name in [
+        "date",
+        "time",
+        "timetz",
+        "timestamp",
+        "timestamptz",
+        "interval",
+        "horology",
+    ] {
+        failures.extend(run_file(name).failures);
+    }
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

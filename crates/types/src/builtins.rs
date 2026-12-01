@@ -17,6 +17,16 @@ pub fn builtin(prosrc: &str) -> Option<Builtin> {
     TABLE.get(prosrc).copied()
 }
 
+/// A strict built-in that reads session date/time state (TimeZone,
+/// DateStyle, transaction start time): `now()`, timestamptz casts, ...
+pub type BuiltinCx = fn(&[Datum], &DateTimeConfig) -> Result<Datum>;
+
+/// The session-aware built-in for a `prosrc` name; a name is in at most one
+/// of [`builtin`] and `builtin_cx`.
+pub fn builtin_cx(prosrc: &str) -> Option<BuiltinCx> {
+    TABLE_CX.get(prosrc).copied()
+}
+
 trait Arg<'a> {
     fn get(d: &'a Datum) -> Self;
 }
@@ -61,6 +71,46 @@ impl Ret for Ordering {
         Ok(Datum::from_i32(self as i32))
     }
 }
+impl Arg<'_> for datetime::Interval {
+    fn get(d: &Datum) -> Self {
+        datetime::Interval::from_bytes(d.as_bytes())
+    }
+}
+impl Ret for datetime::Interval {
+    fn ret(self) -> Result<Datum> {
+        Ok(self.datum())
+    }
+}
+impl Arg<'_> for datetime::TimeTz {
+    fn get(d: &Datum) -> Self {
+        datetime::TimeTz::from_bytes(d.as_bytes())
+    }
+}
+impl Ret for datetime::TimeTz {
+    fn ret(self) -> Result<Datum> {
+        Ok(self.datum())
+    }
+}
+/// A NULL result through [`builtin`]/[`builtin_cx`], which can't return
+/// NULL: the few strict functions that do (`timestamp_time('infinity')`,
+/// `extract(hour from 'infinity'::timestamp)`) raise this there. The same
+/// names are in [`builtin_full`], which returns the NULL.
+impl<T: Ret> Ret for Option<T> {
+    fn ret(self) -> Result<Datum> {
+        match self {
+            Some(v) => v.ret(),
+            None => Err(errors::error!(
+                errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                "NULL results from built-in functions are not supported yet"
+            )),
+        }
+    }
+}
+impl Ret for Datum {
+    fn ret(self) -> Result<Datum> {
+        Ok(self)
+    }
+}
 impl<T: Ret> Ret for Result<T> {
     fn ret(self) -> Result<Datum> {
         self?.ret()
@@ -83,8 +133,142 @@ macro_rules! f3 {
     };
 }
 
+// Session-aware variants for `TABLE_CX`: the closure gets `&DateTimeConfig`
+// as its last argument.
+#[allow(unused_macros)]
+macro_rules! c0 {
+    ($f:expr) => {
+        (|_: &[Datum], c: &DateTimeConfig| Ret::ret(($f)(c))) as BuiltinCx
+    };
+}
+#[allow(unused_macros)]
+macro_rules! c1 {
+    ($f:expr) => {
+        (|a: &[Datum], c: &DateTimeConfig| Ret::ret(($f)(Arg::get(&a[0]), c))) as BuiltinCx
+    };
+}
+#[allow(unused_macros)]
+macro_rules! c2 {
+    ($f:expr) => {
+        (|a: &[Datum], c: &DateTimeConfig| Ret::ret(($f)(Arg::get(&a[0]), Arg::get(&a[1]), c)))
+            as BuiltinCx
+    };
+}
+#[allow(unused_macros)]
+macro_rules! c3 {
+    ($f:expr) => {
+        (|a: &[Datum], c: &DateTimeConfig| {
+            Ret::ret(($f)(Arg::get(&a[0]), Arg::get(&a[1]), Arg::get(&a[2]), c))
+        }) as BuiltinCx
+    };
+}
+
+static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
+    let mut m: HashMap<&'static str, BuiltinCx> = HashMap::new();
+    #[allow(unused_macros)]
+    macro_rules! add {
+        ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
+    }
+
+    // datetime: timestamp.c (datetime/timestamp.rs)
+
+    // datetime: date.c (datetime/date.rs)
+    {
+        use datetime::TimeTz;
+        use datetime::date::*;
+        type C<'a> = &'a DateTimeConfig;
+        macro_rules! cmp_cx {
+            ($a:ty, $b:ty, $cmp:expr; $eq:literal $ne:literal $lt:literal $le:literal $gt:literal $ge:literal $bt:literal) => {
+                add! {
+                    $eq => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) == Ordering::Equal),
+                    $ne => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) != Ordering::Equal),
+                    $lt => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) == Ordering::Less),
+                    $le => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) != Ordering::Greater),
+                    $gt => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) == Ordering::Greater),
+                    $ge => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c) != Ordering::Less),
+                    $bt => c2!(|x: $a, y: $b, c: C| ($cmp)(x, y, c)),
+                }
+            };
+        }
+        cmp_cx!(i32, i64, date_cmp_timestamptz; "date_eq_timestamptz" "date_ne_timestamptz" "date_lt_timestamptz" "date_le_timestamptz" "date_gt_timestamptz" "date_ge_timestamptz" "date_cmp_timestamptz");
+        cmp_cx!(i64, i32, |t, d, c| date_cmp_timestamptz(d, t, c).reverse(); "timestamptz_eq_date" "timestamptz_ne_date" "timestamptz_lt_date" "timestamptz_le_date" "timestamptz_gt_date" "timestamptz_ge_date" "timestamptz_cmp_date");
+        add! {
+            "date_timestamptz" => c1!(date_timestamptz), "timestamptz_date" => c1!(timestamptz_date),
+            "timestamptz_time" => c1!(timestamptz_time), "timestamptz_timetz" => c1!(timestamptz_timetz),
+            "time_timetz" => c1!(time_timetz), "timetz_zone" => c2!(|z: &[u8], t: TimeTz, c: C| timetz_zone(z, t, c)),
+            "timetz_izone" => c2!(timetz_izone), "timetz_at_local" => c1!(timetz_at_local),
+        }
+    }
+
+    {
+        use datetime::timestamp::*;
+        use datetime::{DateTimeConfig as C, Interval as I};
+        fn z(t: &[u8]) -> std::borrow::Cow<'_, str> {
+            String::from_utf8_lossy(t)
+        }
+        fn tc(x: i64, y: i64, c: &C) -> Ordering {
+            timestamp_cmp_timestamptz_internal(x, y, c)
+        }
+        fn ct(x: i64, y: i64, c: &C) -> Ordering {
+            timestamp_cmp_timestamptz_internal(y, x, c).reverse()
+        }
+        add! {
+            "timestamp_eq_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_eq()),
+            "timestamp_ne_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_ne()),
+            "timestamp_lt_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_lt()),
+            "timestamp_le_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_le()),
+            "timestamp_gt_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_gt()),
+            "timestamp_ge_timestamptz" => c2!(|x, y, c| tc(x, y, c).is_ge()),
+            "timestamp_cmp_timestamptz" => c2!(tc),
+            "timestamptz_eq_timestamp" => c2!(|x, y, c| ct(x, y, c).is_eq()),
+            "timestamptz_ne_timestamp" => c2!(|x, y, c| ct(x, y, c).is_ne()),
+            "timestamptz_lt_timestamp" => c2!(|x, y, c| ct(x, y, c).is_lt()),
+            "timestamptz_le_timestamp" => c2!(|x, y, c| ct(x, y, c).is_le()),
+            "timestamptz_gt_timestamp" => c2!(|x, y, c| ct(x, y, c).is_gt()),
+            "timestamptz_ge_timestamp" => c2!(|x, y, c| ct(x, y, c).is_ge()),
+            "timestamptz_cmp_timestamp" => c2!(ct),
+            "now" => c0!(now), "statement_timestamp" => c0!(statement_timestamp),
+            "clock_timestamp" => c0!(|_: &C| clock_timestamp()),
+            "timeofday" => c0!(|c| timeofday(c).into_bytes()),
+            "timestamptz_pl_interval" => c2!(timestamptz_pl_interval),
+            "timestamptz_mi_interval" => c2!(timestamptz_mi_interval),
+            "timestamptz_pl_interval_at_zone" => c3!(|t, i, zn: &[u8], c| timestamptz_pl_interval_at_zone(t, i, &z(zn), c)),
+            "timestamptz_mi_interval_at_zone" => c3!(|t, i, zn: &[u8], c| timestamptz_mi_interval_at_zone(t, i, &z(zn), c)),
+            "in_range_timestamptz_interval" => (|a: &[Datum], c: &C| {
+                in_range_timestamptz_interval(a[0].as_i64(), a[1].as_i64(), Arg::get(&a[2]), a[3].as_bool(), a[4].as_bool(), c)
+                    .map(Datum::from_bool)
+            }) as BuiltinCx,
+            "timestamptz_age" => c2!(timestamptz_age),
+            "timestamptz_trunc" => c2!(timestamptz_trunc),
+            "timestamptz_trunc_zone" => c3!(|u, t, zn: &[u8], c| timestamptz_trunc_zone(u, t, &z(zn), c)),
+            "timestamptz_part" => c2!(timestamptz_part),
+            "extract_timestamptz" => c2!(extract_timestamptz),
+            "timestamp_zone" => c2!(|zn: &[u8], t, c| timestamp_zone(&z(zn), t, c)),
+            "timestamptz_zone" => c2!(|zn: &[u8], t, c| timestamptz_zone(&z(zn), t, c)),
+            "timestamp_izone" => c2!(|i: I, t, c| timestamp_izone(i, t, c)),
+            "timestamptz_izone" => c2!(|i: I, t, c| timestamptz_izone(i, t, c)),
+            "timestamp_timestamptz" => c1!(timestamp2timestamptz), "timestamp_at_local" => c1!(timestamp2timestamptz),
+            "timestamptz_timestamp" => c1!(timestamptz2timestamp), "timestamptz_at_local" => c1!(timestamptz2timestamp),
+            "make_timestamptz" => (|a: &[Datum], c: &C| {
+                make_timestamptz(a[0].as_i32(), a[1].as_i32(), a[2].as_i32(), a[3].as_i32(), a[4].as_i32(), a[5].as_f64(), c)
+                    .map(Datum::from_i64)
+            }) as BuiltinCx,
+            "make_timestamptz_at_timezone" => (|a: &[Datum], c: &C| {
+                let zone = z(a[6].as_bytes());
+                make_timestamptz_at_timezone(a[0].as_i32(), a[1].as_i32(), a[2].as_i32(), a[3].as_i32(), a[4].as_i32(), a[5].as_f64(), &zone, c)
+                    .map(Datum::from_i64)
+            }) as BuiltinCx,
+        }
+    }
+
+    // datetime: date.c (datetime/date.rs)
+
+    m
+});
+
 static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, Builtin> = HashMap::new();
+    #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
     }
@@ -329,6 +513,114 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "numeric_send" => f1!(numeric_send),
     }
 
+    // datetime: timestamp.c (datetime/timestamp.rs)
+    {
+        use datetime::Interval as I;
+        use datetime::timestamp::*;
+        cmp!(i64, i64, |x: i64, y: i64| x.cmp(&y); "timestamp_eq" "timestamp_ne" "timestamp_lt" "timestamp_le" "timestamp_gt" "timestamp_ge" "timestamp_cmp");
+        cmp!(I, I, interval_cmp; "interval_eq" "interval_ne" "interval_lt" "interval_le" "interval_gt" "interval_ge" "interval_cmp");
+        add! {
+            "timestamp_hash" => f1!(timestamp_hash), "timestamptz_hash" => f1!(timestamp_hash),
+            "timestamp_hash_extended" => f2!(timestamp_hash_extended), "timestamptz_hash_extended" => f2!(timestamp_hash_extended),
+            "interval_hash" => f1!(interval_hash), "interval_hash_extended" => f2!(interval_hash_extended),
+            "timestamp_smaller" => f2!(|x: i64, y: i64| x.min(y)), "timestamp_larger" => f2!(|x: i64, y: i64| x.max(y)),
+            "interval_smaller" => f2!(interval_smaller), "interval_larger" => f2!(interval_larger),
+            "timestamp_mi" => f2!(timestamp_mi), "timestamp_pl_interval" => f2!(timestamp_pl_interval),
+            "timestamp_mi_interval" => f2!(timestamp_mi_interval),
+            "interval_justify_interval" => f1!(interval_justify_interval),
+            "interval_justify_hours" => f1!(interval_justify_hours), "interval_justify_days" => f1!(interval_justify_days),
+            "interval_um" => f1!(interval_um), "interval_pl" => f2!(interval_pl), "interval_mi" => f2!(interval_mi),
+            "interval_mul" => f2!(interval_mul), "mul_d_interval" => f2!(|f: f64, i: I| interval_mul(i, f)),
+            "interval_div" => f2!(interval_div),
+            "in_range_timestamp_interval" => (|a: &[Datum]| {
+                in_range_timestamp_interval(a[0].as_i64(), a[1].as_i64(), Arg::get(&a[2]), a[3].as_bool(), a[4].as_bool())
+                    .map(Datum::from_bool)
+            }) as Builtin,
+            "in_range_interval_interval" => (|a: &[Datum]| {
+                in_range_interval_interval(Arg::get(&a[0]), Arg::get(&a[1]), Arg::get(&a[2]), a[3].as_bool(), a[4].as_bool())
+                    .map(Datum::from_bool)
+            }) as Builtin,
+            "timestamp_age" => f2!(timestamp_age),
+            "timestamp_bin" => f3!(timestamp_bin), "timestamptz_bin" => f3!(timestamp_bin),
+            "timestamp_trunc" => f2!(timestamp_trunc), "interval_trunc" => f2!(interval_trunc),
+            "timestamp_part" => f2!(timestamp_part),
+            "extract_timestamp" => f2!(extract_timestamp),
+            "interval_part" => f2!(interval_part),
+            "extract_interval" => f2!(extract_interval),
+            "timestamp_finite" => f1!(timestamp_finite), "interval_finite" => f1!(interval_finite),
+            // ponytail: OVERLAPS is non-strict but registered strict: a NULL
+            // argument gives NULL where stock may still answer.
+            "overlaps_timestamp" => (|a: &[Datum]| {
+                let s = |i: usize| Some(a[i].as_i64());
+                Ok(Datum::from_bool(overlaps_timestamp(s(0), s(1), s(2), s(3)).unwrap_or(false)))
+            }) as Builtin,
+            "timestamp_scale" => f2!(timestamp_scale), "timestamptz_scale" => f2!(timestamp_scale),
+            "interval_scale" => f2!(interval_scale),
+            "float8_timestamptz" => f1!(float8_timestamptz),
+            "timestamp_send" => f1!(timestamp_send), "timestamptz_send" => f1!(timestamp_send),
+            "interval_send" => f1!(|i: I| interval_send(&i)),
+            "make_timestamp" => (|a: &[Datum]| {
+                make_timestamp(a[0].as_i32(), a[1].as_i32(), a[2].as_i32(), a[3].as_i32(), a[4].as_i32(), a[5].as_f64())
+                    .map(Datum::from_i64)
+            }) as Builtin,
+            "make_interval" => (|a: &[Datum]| {
+                make_interval(a[0].as_i32(), a[1].as_i32(), a[2].as_i32(), a[3].as_i32(), a[4].as_i32(), a[5].as_i32(), a[6].as_f64())
+                    .map(|i| i.datum())
+            }) as Builtin,
+        }
+    }
+
+    // datetime: date.c (datetime/date.rs)
+    {
+        use datetime::date::*;
+        use datetime::{Interval, TimeTz};
+        cmp!(i32, i32, date_cmp; "date_eq" "date_ne" "date_lt" "date_le" "date_gt" "date_ge" "date_cmp");
+        cmp!(i64, i64, time_cmp; "time_eq" "time_ne" "time_lt" "time_le" "time_gt" "time_ge" "time_cmp");
+        cmp!(TimeTz, TimeTz, timetz_cmp; "timetz_eq" "timetz_ne" "timetz_lt" "timetz_le" "timetz_gt" "timetz_ge" "timetz_cmp");
+        cmp!(i32, i64, date_cmp_timestamp; "date_eq_timestamp" "date_ne_timestamp" "date_lt_timestamp" "date_le_timestamp" "date_gt_timestamp" "date_ge_timestamp" "date_cmp_timestamp");
+        cmp!(i64, i32, |t, d| date_cmp_timestamp(d, t).reverse(); "timestamp_eq_date" "timestamp_ne_date" "timestamp_lt_date" "timestamp_le_date" "timestamp_gt_date" "timestamp_ge_date" "timestamp_cmp_date");
+        add! {
+            "hashdate" => f1!(hashdate), "hashdateextended" => f2!(hashdateextended),
+            "time_hash" => f1!(time_hash), "time_hash_extended" => f2!(time_hash_extended),
+            "timetz_hash" => f1!(timetz_hash), "timetz_hash_extended" => f2!(timetz_hash_extended),
+            "date_larger" => f2!(|x: i32, y: i32| x.max(y)), "date_smaller" => f2!(|x: i32, y: i32| x.min(y)),
+            "time_larger" => f2!(|x: i64, y: i64| x.max(y)), "time_smaller" => f2!(|x: i64, y: i64| x.min(y)),
+            "timetz_larger" => f2!(timetz_larger), "timetz_smaller" => f2!(timetz_smaller),
+            "date_finite" => f1!(date_finite), "date_mi" => f2!(date_mi),
+            "date_pli" => f2!(date_pli), "date_mii" => f2!(date_mii),
+            "date_pl_interval" => f2!(date_pl_interval), "date_mi_interval" => f2!(date_mi_interval),
+            "date_timestamp" => f1!(date2timestamp), "timestamp_date" => f1!(timestamp_date),
+            "make_date" => f3!(make_date), "make_time" => f3!(make_time),
+            "time_scale" => f2!(time_scale), "timetz_scale" => f2!(timetz_scale),
+            "timestamp_time" => f1!(timestamp_time), "datetime_timestamp" => f2!(datetime_timestamp),
+            "time_interval" => f1!(time_interval), "interval_time" => f1!(interval_time),
+            "time_mi_time" => f2!(time_mi_time),
+            "time_pl_interval" => f2!(time_pl_interval), "time_mi_interval" => f2!(time_mi_interval),
+            "timetz_pl_interval" => f2!(timetz_pl_interval), "timetz_mi_interval" => f2!(timetz_mi_interval),
+            "timetz_time" => f1!(timetz_time), "datetimetz_timestamptz" => f2!(datetimetz_timestamptz),
+            "extract_date" => f2!(extract_date), "extract_time" => f2!(extract_time),
+            "time_part" => f2!(time_part), "extract_timetz" => f2!(extract_timetz),
+            "timetz_part" => f2!(timetz_part),
+            "date_send" => f1!(date_send), "time_send" => f1!(time_send), "timetz_send" => f1!(timetz_send),
+            // ponytail: overlaps is non-strict in pg_proc; this is the all-non-NULL case.
+            "overlaps_time" => (|a: &[Datum]| Ok(Datum::from_bool(overlaps_time(a[0].as_i64(), a[1].as_i64(), a[2].as_i64(), a[3].as_i64())))) as Builtin,
+            "overlaps_timetz" => (|a: &[Datum]| {
+                let t = |i: usize| TimeTz::from_bytes(a[i].as_bytes());
+                Ok(Datum::from_bool(overlaps_timetz(t(0), t(1), t(2), t(3))))
+            }) as Builtin,
+            "in_range_date_interval" => (|a: &[Datum]| {
+                in_range_date_interval(a[0].as_i32(), a[1].as_i32(), Interval::from_bytes(a[2].as_bytes()), a[3].as_bool(), a[4].as_bool()).map(Datum::from_bool)
+            }) as Builtin,
+            "in_range_time_interval" => (|a: &[Datum]| {
+                in_range_time_interval(a[0].as_i64(), a[1].as_i64(), Interval::from_bytes(a[2].as_bytes()), a[3].as_bool(), a[4].as_bool()).map(Datum::from_bool)
+            }) as Builtin,
+            "in_range_timetz_interval" => (|a: &[Datum]| {
+                let t = |i: usize| TimeTz::from_bytes(a[i].as_bytes());
+                in_range_timetz_interval(t(0), t(1), Interval::from_bytes(a[2].as_bytes()), a[3].as_bool(), a[4].as_bool()).map(Datum::from_bool)
+            }) as Builtin,
+        }
+    }
+
     // float math and window in_range (floatmath.rs)
     add! {
         "dpow" => f2!(dpow), "dexp" => f1!(dexp), "dlog1" => f1!(dlog1), "dlog10" => f1!(dlog10),
@@ -348,6 +640,10 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "pg_size_bytes" => f1!(pg_size_bytes),
         "int4range_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
         "int8range_subdiff" => f2!(|x: i64, y: i64| x as f64 - y as f64),
+        // rangetypes.c: date/timestamp range subtype differences
+        "daterange_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
+        "tsrange_subdiff" => f2!(|x: i64, y: i64| (x as f64 - y as f64) / 1e6),
+        "tstzrange_subdiff" => f2!(|x: i64, y: i64| (x as f64 - y as f64) / 1e6),
         "booland_statefunc" => f2!(|x: bool, y: bool| x && y),
         "boolor_statefunc" => f2!(|x: bool, y: bool| x || y),
         "btequalimage" => f1!(|_: u32| true),
@@ -419,6 +715,82 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         "btnamecmp" => f2!(memcmp), // strncmp of NUL-padded names
     }
+    m
+});
+
+/// A built-in with full call semantics: arguments may be NULL (non-strict
+/// functions like `overlaps`) and the result may be NULL
+/// (`extract(hour from 'infinity'::timestamp)`). Strict functions here
+/// return NULL for a NULL argument themselves.
+pub type BuiltinFull = fn(&[Option<Datum>], &DateTimeConfig) -> Result<Option<Datum>>;
+
+/// The full-semantics built-in for a `prosrc` name. These names are also in
+/// [`builtin`]/[`builtin_cx`] (where a NULL result is an error); callers
+/// that can handle NULLs should look here first.
+pub fn builtin_full(prosrc: &str) -> Option<BuiltinFull> {
+    TABLE_FULL.get(prosrc).copied()
+}
+
+static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(|| {
+    use datetime::date::*;
+    use datetime::timestamp::*;
+    let mut m: HashMap<&'static str, BuiltinFull> = HashMap::new();
+    fn opt<T: Ret>(r: Result<Option<T>>) -> Result<Option<Datum>> {
+        r?.map(Ret::ret).transpose()
+    }
+    // Strict, nullable result: `$f(args..., cfg) -> Result<Option<T>>`.
+    macro_rules! s1 {
+        ($f:expr) => {
+            (|a: &[Option<Datum>], c: &DateTimeConfig| match &a[0] {
+                Some(x) => opt(($f)(Arg::get(x), c)),
+                None => Ok(None),
+            }) as BuiltinFull
+        };
+    }
+    macro_rules! s2 {
+        ($f:expr) => {
+            (|a: &[Option<Datum>], c: &DateTimeConfig| match (&a[0], &a[1]) {
+                (Some(x), Some(y)) => opt(($f)(Arg::get(x), Arg::get(y), c)),
+                _ => Ok(None),
+            }) as BuiltinFull
+        };
+    }
+    type C<'a> = &'a DateTimeConfig;
+    m.insert("timestamp_part", s2!(|u, t, _: C| timestamp_part(u, t)));
+    m.insert(
+        "extract_timestamp",
+        s2!(|u, t, _: C| extract_timestamp(u, t)),
+    );
+    m.insert("timestamptz_part", s2!(timestamptz_part));
+    m.insert("extract_timestamptz", s2!(extract_timestamptz));
+    m.insert("interval_part", s2!(|u, i, _: C| interval_part(u, i)));
+    m.insert("extract_interval", s2!(|u, i, _: C| extract_interval(u, i)));
+    m.insert("extract_date", s2!(|u, d, _: C| extract_date(u, d)));
+    m.insert("timestamp_time", s1!(|t, _: C| timestamp_time(t)));
+    m.insert("timestamptz_time", s1!(timestamptz_time));
+    m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
+    // OVERLAPS is non-strict.
+    fn ov<T: Copy>(
+        a: &[Option<Datum>],
+        get: fn(&Datum) -> T,
+        lt: fn(T, T) -> bool,
+    ) -> Option<Datum> {
+        let v = |i: usize| a[i].as_ref().map(get);
+        overlaps_opt(v(0), v(1), v(2), v(3), lt).map(Datum::from_bool)
+    }
+    m.insert("overlaps_timestamp", |a, _| {
+        Ok(ov(a, Datum::as_i64, |x, y| x < y))
+    });
+    m.insert("overlaps_time", |a, _| {
+        Ok(ov(a, Datum::as_i64, |x, y| x < y))
+    });
+    m.insert("overlaps_timetz", |a, _| {
+        Ok(ov(
+            a,
+            |d| datetime::TimeTz::from_bytes(d.as_bytes()),
+            |x, y| timetz_cmp(x, y).is_lt(),
+        ))
+    });
     m
 });
 
