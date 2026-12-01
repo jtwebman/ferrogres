@@ -208,7 +208,13 @@ pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) 
 
 /// A column of an `Agg`'s output.
 fn agg_var(attno: usize, like: &Expr) -> Expr {
-    crate::analyze::var(AGG_VARNO, attno as i16, like.typ(), like.typmod(), like.collation())
+    crate::analyze::var(
+        AGG_VARNO,
+        attno as i16,
+        like.typ(),
+        like.typmod(),
+        like.collation(),
+    )
 }
 
 /// `e` as the projection above an `Agg` computes it: grouped expressions

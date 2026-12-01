@@ -33,21 +33,36 @@ enum Trans {
 enum Final {
     /// The state is the result.
     None,
-    Generic { f: Builtin, strict: bool },
+    Generic {
+        f: Builtin,
+        strict: bool,
+    },
     NumSum,
     NumAvg,
-    NumVar { samp: bool, sqrt: bool },
+    NumVar {
+        samp: bool,
+        sqrt: bool,
+    },
     Int8Avg,
     FloatAvg,
-    FloatVar { samp: bool, sqrt: bool },
+    FloatVar {
+        samp: bool,
+        sqrt: bool,
+    },
     StringAgg,
 }
 
 enum State {
     /// `transValue`; `no_value` = `noTransValue` (no initial value and no
     /// input yet).
-    Value { v: Option<Datum>, no_value: bool },
-    IntAvg { count: i64, sum: i64 },
+    Value {
+        v: Option<Datum>,
+        no_value: bool,
+    },
+    IntAvg {
+        count: i64,
+        sum: i64,
+    },
     Numeric(NumericAggState),
     Float([f64; 3]),
     Str(Option<Vec<u8>>),
@@ -249,9 +264,7 @@ impl AggRun {
                     match x {
                         Some(x) => vals.push(x.clone()),
                         None => {
-                            return Err(crate::analyze::not_supported(
-                                "non-strict functions",
-                            ));
+                            return Err(crate::analyze::not_supported("non-strict functions"));
                         }
                     }
                 }

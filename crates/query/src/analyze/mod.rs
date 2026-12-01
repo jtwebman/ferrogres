@@ -3,13 +3,12 @@
 //! module each: `clause` (parse_clause.c), `coerce` (parse_coerce.c),
 //! `expr` (parse_expr.c), `func` (parse_func.c, parse_oper.c), `relation`
 //! (parse_relation.c), `target` (parse_target.c), `collate`
-//! (parse_collate.c). Column defaults are filled in here (the rewriter's
-//! job upstream, rewriteHandler.c).
+//! (parse_collate.c), `agg` (parse_agg.c: aggregates, GROUP BY, HAVING).
+//! Column defaults are filled in here (the rewriter's job upstream,
+//! rewriteHandler.c).
 //!
-//! Aggregates, GROUP BY and HAVING are in `agg` (parse_agg.c).
-//!
-//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): DISTINCT, set operations, sublinks, window functions, CTEs,
-//! parameters, named arguments, set-returning functions, whole-row
+//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): DISTINCT, set
+//! operations, sublinks, window functions, CTEs, parameters, named arguments, set-returning functions, whole-row
 //! references, LATERAL, functions in FROM, COLLATE (collations are derived,
 //! but execution compares in C order), domains.
 
@@ -244,7 +243,11 @@ impl<'a> ParseState<'a> {
     }
 
     /// Run `f` with `p_expr_kind` set to `k`.
-    pub fn with_kind<T>(&mut self, k: ExprKind, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub fn with_kind<T>(
+        &mut self,
+        k: ExprKind,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let saved = std::mem::replace(&mut self.expr_kind, k);
         let r = f(self);
         self.expr_kind = saved;

@@ -177,7 +177,8 @@ impl Check<'_> {
     }
 
     fn check_var(&mut self, v: &Var) -> Result<()> {
-        let grouped = |g: &&Expr| matches!(g, Expr::Var(g) if g.varno == v.varno && g.varattno == v.varattno);
+        let grouped =
+            |g: &&Expr| matches!(g, Expr::Var(g) if g.varno == v.varno && g.varattno == v.varattno);
         if (!self.non_var && self.groups.iter().any(grouped))
             || self.func_grouped.contains(&v.varno)
         {

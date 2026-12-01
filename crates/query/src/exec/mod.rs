@@ -241,7 +241,11 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
 
 /// Compare two rows on sort keys (NULLs as `nulls_first` says; equal to
 /// each other).
-pub(crate) fn compare(keys: &[(SortKey, Builtin)], a: &[Option<Datum>], b: &[Option<Datum>]) -> Result<Ordering> {
+pub(crate) fn compare(
+    keys: &[(SortKey, Builtin)],
+    a: &[Option<Datum>],
+    b: &[Option<Datum>],
+) -> Result<Ordering> {
     for (k, f) in keys {
         let o = match (&a[k.col], &b[k.col]) {
             (None, None) => Ordering::Equal,

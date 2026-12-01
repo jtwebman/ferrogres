@@ -59,8 +59,10 @@
 //!
 //! See [`analyze`] for unsupported SQL. Execution: only functions with a
 //! Rust implementation (`types::builtin`, see the catalog's
-//! `unimplemented_builtins`); numeric only as constants cast to float.
-//! Writes: see [`exec::modify`] for what is refused.
+//! `unimplemented_builtins`). Aggregates: those whose transition and final
+//! functions are built-ins or done natively in [`exec::agg`] (count, sum,
+//! avg, min, max, stddev/variance, bool_and/or, string_agg); no array_agg,
+//! no hashed grouping. Writes: see [`exec::modify`] for what is refused.
 
 pub mod analyze;
 pub mod exec;

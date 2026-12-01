@@ -118,8 +118,9 @@ impl ParseState<'_> {
         let Some(rc) = rc else {
             return Ok(Vec::new());
         };
-        let mut list =
-            self.with_kind(super::ExprKind::Returning, |ps| ps.transform_target_list(&rc.exprs))?;
+        let mut list = self.with_kind(super::ExprKind::Returning, |ps| {
+            ps.transform_target_list(&rc.exprs)
+        })?;
         if list.is_empty() {
             let loc = rc
                 .exprs

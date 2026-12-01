@@ -344,7 +344,12 @@ impl ParseState<'_> {
             return Err(not_supported("WITH TIES"));
         }
         for (clause, name, kind, dst) in [
-            (&s.limit_offset, "OFFSET", ExprKind::Offset, &mut q.limit_offset),
+            (
+                &s.limit_offset,
+                "OFFSET",
+                ExprKind::Offset,
+                &mut q.limit_offset,
+            ),
             (&s.limit_count, "LIMIT", ExprKind::Limit, &mut q.limit_count),
         ] {
             let Some(c) = clause else { continue };

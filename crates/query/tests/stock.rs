@@ -222,7 +222,12 @@ const QUERIES: &[&str] = &[
     "select relkind, count(*) from pg_class group by relkind order by relkind using >",
     "select relkind, max(relnatts) from pg_class group by relkind order by max(relnatts) + 1, 1",
     "select relnamespace, relkind, count(*) from pg_class group by relkind, relnamespace order by relkind desc, relnamespace",
+    "select * from pg_am group by oid order by oid",
+    "select case when count(*) > 0 then 'y' end, coalesce(max(relname), 'none') from pg_class",
+    "select a.amname, count(*) from pg_am a left join pg_opclass o on o.opcmethod = a.oid group by a.oid order by 1",
     // aggregate errors
+    "select * from pg_am group by amname",
+    "select a.amname, count(*) from pg_am a, pg_opclass o group by o.opcmethod",
     "select count(distinct xmin) from pg_class",
     "select count(*) from pg_class where count(*) > 1",
     "select relname from pg_class group by relkind",
