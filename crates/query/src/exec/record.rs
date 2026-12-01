@@ -75,6 +75,7 @@ pub fn trailer_named(cat: &CatalogSnapshot, desc: &[Attr], names: &[String]) -> 
 
 /// The storage properties of a built-in column type (no catalog).
 fn builtin_attr(typid: u32) -> Result<Attr> {
+    let typid = typid & !NAMES;
     let mk = |len, byval, align| Attr {
         name: String::new(),
         typid: typid & !(COMPOSITE | NAMES),
