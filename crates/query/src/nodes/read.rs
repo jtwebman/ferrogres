@@ -703,7 +703,11 @@ impl Reader<'_> {
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
         Ok(RangeTblEntry {
-            kind: RteKind::Relation { relid, relkind, inh },
+            kind: RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+            },
             alias,
             eref,
         })

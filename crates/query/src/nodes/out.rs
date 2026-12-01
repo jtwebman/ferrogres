@@ -557,7 +557,12 @@ pub fn query_to_string(
         s.push('(');
         perms.push('(');
         for (i, rte) in q.rtable.iter().enumerate() {
-            let RteKind::Relation { relid, relkind, inh } = &rte.kind else {
+            let RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+            } = &rte.kind
+            else {
                 return Err(unstorable("FROM items other than tables"));
             };
             if i > 0 {

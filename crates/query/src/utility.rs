@@ -536,13 +536,7 @@ fn create_table(
         return Err(not_supported("partitioned tables"));
     }
     let options = reloptions(&[], &stmt.options, false)?;
-    let m = crate::inherit::merge_attributes(
-        cx,
-        ctx,
-        &stmt.inh_relations,
-        columns,
-        persistence,
-    )?;
+    let m = crate::inherit::merge_attributes(cx, ctx, &stmt.inh_relations, columns, persistence)?;
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
@@ -810,16 +804,19 @@ fn drop_table(
                     "cannot drop desired object(s) because other objects depend on them"
                 ),
             };
-            return Err(e
-                .detail("%s", vec![detail])
-            .hint(
+            return Err(e.detail("%s", vec![detail]).hint(
                 "Use DROP ... CASCADE to drop the dependent objects too.",
                 vec![],
             ));
         }
         notices.push(if lines.len() == 1 {
             let Arg::Msg(m) = detail else { unreachable!() };
-            report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "drop cascades to %s", m.args[0].clone())
+            report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "drop cascades to %s",
+                m.args[0].clone()
+            )
         } else {
             report!(
                 Notice,

@@ -1159,7 +1159,8 @@ impl<'a> Ex<'a> {
                     CmdType::Delete => "Delete",
                     _ => "Insert",
                 };
-                self.out.open_group("Target Tables", Some("Target Tables"), false);
+                self.out
+                    .open_group("Target Tables", Some("Target Tables"), false);
                 for c in children {
                     self.out.open_group("Target Table", None, true);
                     let text = self.out.format == Format::Text;

@@ -149,6 +149,17 @@ alter table inhtl drop column i;
 alter table inhtl no inherit inhtb;
 alter table inhtl drop column i;
 DROP TABLE inhta, inhtb, inhtc, inhtd, inhtl;
+-- TRUNCATE takes the children along unless ONLY
+create table tp (a int);
+create table tq () inherits (tp);
+insert into tp values (1);
+insert into tq values (2);
+truncate only tp;
+select * from tp;
+insert into tp values (1);
+truncate tp;
+select * from tp;
+drop table tp cascade;
 -- EXPLAIN: an Append over the member tables, named after the parent
 explain select * from person;
 explain (costs off) select * from only person;

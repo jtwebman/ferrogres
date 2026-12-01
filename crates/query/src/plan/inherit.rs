@@ -87,15 +87,18 @@ pub(super) fn expand_inherited_tables(
         // Before the ctid, as preprocess_targetlist orders the row
         // identity columns.
         let at = q.target_list.len() - 1;
-        q.target_list.insert(at, TargetEntry {
-            expr: var(q.result_relation, -6, OIDOID, -1, 0),
-            resno: at as i16 + 1,
-            resname: Some("tableoid".into()),
-            ressortgroupref: 0,
-            resorigtbl: 0,
-            resorigcol: 0,
-            resjunk: true,
-        });
+        q.target_list.insert(
+            at,
+            TargetEntry {
+                expr: var(q.result_relation, -6, OIDOID, -1, 0),
+                resno: at as i16 + 1,
+                resname: Some("tableoid".into()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            },
+        );
         let n = q.target_list.len() as i16;
         q.target_list.last_mut().unwrap().resno = n;
     }
@@ -154,7 +157,11 @@ pub(crate) fn translation(
 
 /// A parent column's attnum in the child (system columns are the same).
 pub(crate) fn child_attno(c: &InhChild, attno: i16) -> i16 {
-    if attno > 0 { c.attmap[attno as usize - 1] } else { attno }
+    if attno > 0 {
+        c.attmap[attno as usize - 1]
+    } else {
+        attno
+    }
 }
 
 /// `adjust_appendrel_attrs`: `e` over parent `rti`'s columns, over child

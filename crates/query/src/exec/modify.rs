@@ -302,7 +302,10 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     // The inheritance children, by OID (ExecInitModifyTable).
     let mut others = Vec::new();
     for c in children.iter().filter(|c| c.relid != *relid) {
-        others.push((c.relid, target(cx, c.relid, *operation, Some(c.attmap.clone()))?));
+        others.push((
+            c.relid,
+            target(cx, c.relid, *operation, Some(c.attmap.clone()))?,
+        ));
     }
     let attrs = main.attrs;
     // RETURNING reads the row, then ctid and tableoid.

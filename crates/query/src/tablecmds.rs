@@ -439,9 +439,12 @@ fn alter_table_rec(
         }
         let col = cmd.name.as_deref().unwrap_or_default();
         // ponytail: these don't recurse to inheritance children yet.
-        let is_nn = matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull);
-        if (matches!(cmd.subtype, T::AlterColumnType | T::SetNotNull | T::DropNotNull)
-            || (cmd.subtype == T::AddConstraint && is_nn))
+        let is_nn =
+            matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull);
+        if (matches!(
+            cmd.subtype,
+            T::AlterColumnType | T::SetNotNull | T::DropNotNull
+        ) || (cmd.subtype == T::AddConstraint && is_nn))
             && !cat.inheritance_children(relid).is_empty()
         {
             return Err(not_supported(match cmd.subtype {
@@ -509,7 +512,11 @@ fn alter_table_rec(
                     return Err(not_supported("this ALTER COLUMN TYPE"));
                 };
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
-                if !recursing && cat.attribute(relid, attnum).is_some_and(|a| a.attinhcount > 0) {
+                if !recursing
+                    && cat
+                        .attribute(relid, attnum)
+                        .is_some_and(|a| a.attinhcount > 0)
+                {
                     let e = error!(
                         sqlstate::INVALID_TABLE_DEFINITION,
                         "cannot alter inherited column \"%s\"", col
@@ -1016,7 +1023,13 @@ fn exec_cmd<'a>(
                     recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?
                 } else {
                     let local = ca.attislocal || !tab.recurse;
-                    (tab.cur).set_column_inheritance(x, child, ca.attnum, ca.attinhcount - 1, local)?
+                    (tab.cur).set_column_inheritance(
+                        x,
+                        child,
+                        ca.attnum,
+                        ca.attinhcount - 1,
+                        local,
+                    )?
                 };
             }
             ctx.xact.command_counter_increment()?;
@@ -1434,40 +1447,51 @@ pub(crate) fn truncate(
                 false,
             )?
             .unwrap();
-        if relids.contains(&relid) {
-            continue;
+        // ExecuteTruncate: the inheritance children too, unless ONLY.
+        let root = relid;
+        let members = match rv.inh {
+            true => cat.find_all_inheritors(relid),
+            false => vec![relid],
+        };
+        for relid in members {
+            if relids.contains(&relid) {
+                continue;
+            }
+            if relid != root && others_temp(cat, ctx, relid) {
+                continue;
+            }
+            // truncate_check_rel, truncate_check_activity
+            let rel = cat.rel(relid).unwrap();
+            if !matches!(rel.relkind, b'r' | b'p' | b'f') {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot truncate relation \"%s\"", &rel.relname
+                )
+                .detail(relkind_detail(rel.relkind), vec![]));
+            }
+            if !ctx.superuser && rel.relowner != ctx.role {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for table %s", &rel.relname
+                ));
+            }
+            if is_system_class(cat, relid) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: \"%s\" is a system catalog", &rel.relname
+                ));
+            }
+            if others_temp(cat, ctx, relid) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot truncate temporary tables of other sessions"
+                ));
+            }
+            if rel.relhasindex {
+                return Err(not_supported("TRUNCATE of a table with indexes"));
+            }
+            relids.push(relid);
         }
-        // truncate_check_rel, truncate_check_activity
-        let rel = cat.rel(relid).unwrap();
-        if !matches!(rel.relkind, b'r' | b'p' | b'f') {
-            return Err(error!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "cannot truncate relation \"%s\"", &rel.relname
-            )
-            .detail(relkind_detail(rel.relkind), vec![]));
-        }
-        if !ctx.superuser && rel.relowner != ctx.role {
-            return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied for table %s", &rel.relname
-            ));
-        }
-        if is_system_class(cat, relid) {
-            return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied: \"%s\" is a system catalog", &rel.relname
-            ));
-        }
-        if others_temp(cat, ctx, relid) {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "cannot truncate temporary tables of other sessions"
-            ));
-        }
-        if rel.relhasindex {
-            return Err(not_supported("TRUNCATE of a table with indexes"));
-        }
-        relids.push(relid);
     }
     let mut cur = copy(cat);
     for relid in relids {
