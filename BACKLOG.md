@@ -647,7 +647,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `join.sql` explain (costs off) blocks match for shapes we can produce.
 
 ### P1-85 CREATE EXTENSION + citext (contrib)
-- status: doing (agent p1-extension)
+- status: done (leftovers → P1-92)
 - deps: P1-50, P1-62, P2-4a
 - owns: crates/query (extension DDL), crates/catalog (pg_extension, pg_depend 'e'), new crate `crates/contrib` (or one module per extension)
 - do: CREATE/ALTER/DROP EXTENSION (`extension.c`: control files from stock's `share/extension`, run the SQL script with `@extschema@`, pg_extension rows, member dependencies, `pg_available_extensions`), with built-in Rust impls registered for the C symbols the script's `CREATE FUNCTION … LANGUAGE C` names (like regress.so). First extension: citext (type, I/O, comparisons, btree/hash opclasses, functions). The owner uses citext/pg_trgm/pgvector/PostGIS daily — keep this early.
@@ -661,7 +661,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
 
 ### P1-87 uuidv7 / uuidv4 wired in
-- status: todo
+- status: doing (agent p1-domains, with P1-91)
 - deps: P1-44
 - owns: crates/query (session fns), crates/types (uuid)
 - do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
@@ -689,11 +689,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: core non-pruning cases of `create_table.sql`/`insert.sql`/`partition_info.sql` partition sections match stock.
 
 ### P1-91 CREATE DOMAIN
-- status: todo
+- status: doing (agent p1-domains, with P1-87)
 - deps: P1-62, P1-31
 - owns: crates/catalog (pg_type typtype d, pg_constraint domain constraints), crates/query (typecmds domain DDL, coercion)
 - do: CREATE DOMAIN (NOT NULL, CHECK, DEFAULT, COLLATE, over base/array/range/composite types), ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT incl. checking existing data), DROP DOMAIN [CASCADE]; pg_type/pg_constraint/pg_depend rows identical to stock (`typecmds.c` DefineDomain/AlterDomain*); domain constraints enforced on INSERT/UPDATE/COPY/casts/function args with stock's errors (`value for domain %s violates check constraint "%s"`). Split out of P1-77. ~280 regress errors.
 - done when: `domain.sql` core cases match stock.
+
+### P1-92 extension / CREATE CAST / CREATE AGGREGATE leftovers
+- status: todo
+- deps: P1-85
+- owns: crates/query (extension.rs, castagg.rs, basetype.rs), crates/catalog
+- do: ALTER EXTENSION … SET SCHEMA, `extension_control_path`, initial ACLs on members (pg_init_privs), membership recorded per statement (config_dump member check); DROP CAST / DROP AGGREGATE; ordered-set/hypothetical/moving-aggregate params in CREATE AGGREGATE, SORTOP check; real per-AM `amvalidate` (opr_sanity); `convert_from`/`convert_to` for all encodings; citext_utf8 under a UTF-8 locale.
+- done when: `create_aggregate.sql`/`create_cast.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -806,6 +813,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-85 CREATE/ALTER/DROP EXTENSION (stock share/extension control files + scripts, update paths, `@extschema@`, `MODULE_PATHNAME`, CASCADE, trusted rules, pg_extension + 'e' deps, availability fns), new `crates/contrib` (C symbols → Rust; citext done), plus CREATE TYPE base types, CREATE CAST, CREATE AGGREGATE (plain), bit(n) typmods, convert_from (UTF8/ASCII/LATIN1), amvalidate stub. `contrib/citext/sql/citext.sql` matches stock (`extension_citext` stock test). Server stock tests now initdb with `-E UTF8 --locale=C`. Leftovers → P1-92; pg_trgm (P1-86) can reuse `contrib::lookup`.
 - **pg_regress 39/243** (full `check.sh --regress` after 10 merges).
 - P2-4c FK part: REFERENCES/FOREIGN KEY (MATCH SIMPLE/FULL, all actions incl. SET NULL/DEFAULT column lists, NOT VALID/VALIDATE, NOT ENFORCED), pg_constraint + RI_FKey_* triggers + pg_depend identical, `ri_triggers.rs` runs stock's RI SQL as the table owner, deferred trigger queue fired at COMMIT + SET CONSTRAINTS (also user CONSTRAINT TRIGGERs), TRUNCATE CASCADE, DROP of referenced keys. `tests/sql/fkeys.sql` ~290 stmts 0 diffs; upstream foreign_key.sql (pre-partition) 610/675. Leftovers → P1-89.
 - P1-26 slice 2 streaming: `query::execute_with` row sink, DataRows flushed at 8 kB like stock, notices interleaved, mid-stream errors after sent rows, disconnect aborts the xact; void/regtype binary output. Test `stops_on_disconnect` (CPU stops < 1.5 s, RSS < 400 MB). Limited Execute still buffers → P1-88.
