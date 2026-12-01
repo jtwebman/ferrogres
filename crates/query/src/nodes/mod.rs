@@ -1229,7 +1229,7 @@ pub enum Plan {
         partition: Vec<SortKey>,
         order: Vec<SortKey>,
         /// The frame (options, offsets, RANGE support functions).
-        clause: WindowClause,
+        clause: Box<WindowClause>,
         layout: Vec<(usize, i16)>,
         child: Box<Plan>,
     },

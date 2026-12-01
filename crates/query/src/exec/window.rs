@@ -19,11 +19,10 @@ use crate::nodes::{Aggref, Loc, SortKey, TargetEntry, WindowClause, WindowFunc};
 use errors::{Result, error, sqlstate};
 use parser::ast::{
     FRAMEOPTION_END_CURRENT_ROW, FRAMEOPTION_END_OFFSET_PRECEDING,
-    FRAMEOPTION_END_UNBOUNDED_FOLLOWING, FRAMEOPTION_EXCLUDE_CURRENT_ROW, FRAMEOPTION_EXCLUDE_GROUP,
-    FRAMEOPTION_EXCLUDE_TIES, FRAMEOPTION_GROUPS, FRAMEOPTION_RANGE, FRAMEOPTION_ROWS,
-    FRAMEOPTION_START_CURRENT_ROW,
-    FRAMEOPTION_START_OFFSET_PRECEDING, FRAMEOPTION_START_UNBOUNDED_PRECEDING, NO_NULLTREATMENT,
-    PARSER_IGNORE_NULLS,
+    FRAMEOPTION_END_UNBOUNDED_FOLLOWING, FRAMEOPTION_EXCLUDE_CURRENT_ROW,
+    FRAMEOPTION_EXCLUDE_GROUP, FRAMEOPTION_EXCLUDE_TIES, FRAMEOPTION_GROUPS, FRAMEOPTION_RANGE,
+    FRAMEOPTION_ROWS, FRAMEOPTION_START_CURRENT_ROW, FRAMEOPTION_START_OFFSET_PRECEDING,
+    FRAMEOPTION_START_UNBOUNDED_PRECEDING, NO_NULLTREATMENT, PARSER_IGNORE_NULLS,
 };
 use std::cmp::Ordering;
 use types::{Builtin, Datum};
@@ -276,7 +275,9 @@ impl<'a> WindowNode<'a> {
                         self.done = true;
                         break;
                     }
-                    Some(r) if compare(&self.part, &rows[0], &r)? == Ordering::Equal => rows.push(r),
+                    Some(r) if compare(&self.part, &rows[0], &r)? == Ordering::Equal => {
+                        rows.push(r)
+                    }
                     Some(r) => {
                         self.pending = Some(r);
                         break;
@@ -318,16 +319,16 @@ impl<'a> WindowNode<'a> {
         let mut ntile: Vec<Ntile> = (0..nf).map(|_| Ntile::default()).collect();
         let mut caches: Vec<Option<AggCache>> = (0..nf).map(|_| None).collect();
         let mut vals: Vec<Vec<Option<Datum>>> = vec![vec![None; nf]; n];
-        for cur in 0..n {
+        for (cur, v) in vals.iter_mut().enumerate() {
             cx.check_cancel()?;
             for i in 0..nf {
                 if !matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
-                    vals[cur][i] = p.func(i, cur, &mut ntile[i])?;
+                    v[i] = p.func(i, cur, &mut ntile[i])?;
                 }
             }
             for i in 0..nf {
                 if matches!(p.w.funcs[i].kind, Kind::Agg(_)) {
-                    vals[cur][i] = p.agg(i, cur, &mut caches[i])?;
+                    v[i] = p.agg(i, cur, &mut caches[i])?;
                 }
             }
             // Frame bounds are kept up to date for every row (their
@@ -384,7 +385,15 @@ impl Part<'_, '_, '_> {
     }
 
     /// `in_range(val, base, offset, sub, less)`.
-    fn in_range(&self, f: &Option<Builtin>, val: &Datum, base: &Datum, off: &Datum, sub: bool, less: bool) -> Result<bool> {
+    fn in_range(
+        &self,
+        f: &Option<Builtin>,
+        val: &Datum,
+        base: &Datum,
+        off: &Datum,
+        sub: bool,
+        less: bool,
+    ) -> Result<bool> {
         let f = f.expect("RANGE offset without in_range function");
         Ok(f(&[
             val.clone(),
@@ -416,7 +425,9 @@ impl Part<'_, '_, '_> {
             self.head = if rows { cur } else { gh };
         } else if rows {
             let o = off(&self.start, opts & FRAMEOPTION_START_OFFSET_PRECEDING != 0);
-            self.head = (cur as i64).checked_add(o).map_or(n, |h| h.clamp(0, n as i64) as usize);
+            self.head = (cur as i64)
+                .checked_add(o)
+                .map_or(n, |h| h.clamp(0, n as i64) as usize);
         } else if opts & FRAMEOPTION_RANGE != 0 {
             let mut sub = opts & FRAMEOPTION_START_OFFSET_PRECEDING != 0;
             let mut less = false;
@@ -429,7 +440,9 @@ impl Part<'_, '_, '_> {
             while self.head < n {
                 let (hv, cv) = (&self.rows[self.head][col], &self.rows[cur][col]);
                 let ok = match (hv, cv) {
-                    (Some(h), Some(c)) => self.in_range(&self.w.start_fn, h, c, &offv, sub, less)?,
+                    (Some(h), Some(c)) => {
+                        self.in_range(&self.w.start_fn, h, c, &offv, sub, less)?
+                    }
                     _ if self.w.nulls_first => hv.is_some() || cv.is_none(),
                     _ => hv.is_none() || cv.is_some(),
                 };
@@ -691,7 +704,8 @@ impl Part<'_, '_, '_> {
         let (head, tail) = self.frame(cur)?;
         let n = self.n() as i64;
         let (gh, gt) = self.peers(cur);
-        let (head, tail, cur_i, gh, gt) = (head as i64, tail as i64, cur as i64, gh as i64, gt as i64);
+        let (head, tail, cur_i, gh, gt) =
+            (head as i64, tail as i64, cur as i64, gh as i64, gt as i64);
         if ignore {
             // ignorenulls_getfuncarginframe
             let (mut pos, dir) = if from_head { (head, 1) } else { (tail - 1, -1) };

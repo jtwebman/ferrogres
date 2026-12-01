@@ -261,14 +261,11 @@ impl ParseState<'_> {
             ));
         }
         let msg = match self.expr_kind {
-            ExprKind::Other
-            | ExprKind::SelectTarget
-            | ExprKind::OrderBy
-            | ExprKind::DistinctOn => None,
-            ExprKind::JoinOn => Some("window functions are not allowed in JOIN conditions"),
-            ExprKind::FromFunction => {
-                Some("window functions are not allowed in functions in FROM")
+            ExprKind::Other | ExprKind::SelectTarget | ExprKind::OrderBy | ExprKind::DistinctOn => {
+                None
             }
+            ExprKind::JoinOn => Some("window functions are not allowed in JOIN conditions"),
+            ExprKind::FromFunction => Some("window functions are not allowed in functions in FROM"),
             ExprKind::WindowPartition
             | ExprKind::WindowOrder
             | ExprKind::WindowFrameRange

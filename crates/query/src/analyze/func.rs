@@ -739,9 +739,7 @@ impl Cx<'_> {
                 );
                 return Err(pos(func_lookup_failure_details(e, flags)));
             }
-            FuncDetail::Found { kind: b'w', .. }
-                if fc.over.is_none() || fc.agg_within_group =>
-            {
+            FuncDetail::Found { kind: b'w', .. } if fc.over.is_none() || fc.agg_within_group => {
                 if fc.over.is_none() {
                     return Err(pos(error!(
                         sqlstate::WRONG_OBJECT_TYPE,

@@ -556,8 +556,8 @@ const QUERIES: &[&str] = &[
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
     "select percentile_cont(0.5) within group (order by relnatts) from pg_class", // ordered-set aggregates
-    "select count(*) from pg_class group by rollup(relkind)", // grouping sets
-    "select 'x' || 1",                    // textanycat is a SQL function
+    "select count(*) from pg_class group by rollup(relkind)",                     // grouping sets
+    "select 'x' || 1", // textanycat is a SQL function
 ];
 
 fn bin_dir() -> Option<PathBuf> {

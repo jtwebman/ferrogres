@@ -1097,7 +1097,10 @@ fn window_funcs(e: &Expr, out: &mut Vec<WindowFunc>) {
 /// Window function calls in `e` become their `WindowAgg` result columns.
 fn replace_window_funcs(e: &mut Expr, funcs: &[WindowFunc]) {
     if let Expr::WindowFunc(w) = e {
-        let i = funcs.iter().position(|f| f == &**w).expect("window function");
+        let i = funcs
+            .iter()
+            .position(|f| f == &**w)
+            .expect("window function");
         *e = crate::analyze::var(WINDOW_VARNO, i as i16 + 1, w.wintype, -1, w.wincollid);
         return;
     }
@@ -1127,7 +1130,9 @@ fn optimize_window_clauses(
     let mut clauses = clauses.to_vec();
     for i in 0..clauses.len() {
         let wr = clauses[i].winref;
-        let mine: Vec<usize> = (0..funcs.len()).filter(|&f| funcs[f].winref == wr).collect();
+        let mine: Vec<usize> = (0..funcs.len())
+            .filter(|&f| funcs[f].winref == wr)
+            .collect();
         let optimizable = !mine.is_empty()
             && mine.iter().all(|&f| {
                 let support = cat.proc(funcs[f].winfnoid).map_or(0, |p| p.prosupport);
@@ -1247,9 +1252,8 @@ impl Planner<'_, '_> {
             }
         }
         let mut input_tlist: Vec<Expr> = keys.iter().map(|&i| tlist[i].clone()).collect();
-        let mut layout: Vec<(usize, i16)> = (1..=keys.len())
-            .map(|a| (WINKEY_VARNO, a as i16))
-            .collect();
+        let mut layout: Vec<(usize, i16)> =
+            (1..=keys.len()).map(|a| (WINKEY_VARNO, a as i16)).collect();
         for (j, &i) in keys.iter().enumerate() {
             let e = &tlist[i];
             tlist[i] = crate::analyze::var(
@@ -1300,7 +1304,7 @@ impl Planner<'_, '_> {
                 ids: ids.clone(),
                 partition: sk(&mut w.partition_clause.iter())?,
                 order: sk(&mut w.order_clause.iter())?,
-                clause: w.clone(),
+                clause: Box::new(w.clone()),
                 layout: layout.clone(),
                 child: Box::new(plan),
             };

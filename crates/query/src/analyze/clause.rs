@@ -1225,9 +1225,9 @@ impl ParseState<'_> {
         tlist: &mut Vec<TargetEntry>,
     ) -> Result<Vec<WindowClause>> {
         use ast::{
-            FRAMEOPTION_DEFAULTS, FRAMEOPTION_END_OFFSET_FOLLOWING, FRAMEOPTION_END_OFFSET_PRECEDING,
-            FRAMEOPTION_GROUPS, FRAMEOPTION_RANGE, FRAMEOPTION_START_OFFSET_FOLLOWING,
-            FRAMEOPTION_START_OFFSET_PRECEDING,
+            FRAMEOPTION_DEFAULTS, FRAMEOPTION_END_OFFSET_FOLLOWING,
+            FRAMEOPTION_END_OFFSET_PRECEDING, FRAMEOPTION_GROUPS, FRAMEOPTION_RANGE,
+            FRAMEOPTION_START_OFFSET_FOLLOWING, FRAMEOPTION_START_OFFSET_PRECEDING,
         };
         let defs = std::mem::take(&mut self.windowdefs);
         let mut out: Vec<WindowClause> = Vec::new();
@@ -1250,14 +1250,21 @@ impl ParseState<'_> {
                     None => {
                         return Err(err(
                             self,
-                            error!(sqlstate::UNDEFINED_OBJECT, "window \"%s\" does not exist", r),
+                            error!(
+                                sqlstate::UNDEFINED_OBJECT,
+                                "window \"%s\" does not exist", r
+                            ),
                         ));
                     }
                 },
                 None => None,
             };
-            let order =
-                self.transform_sort_clause_kind(&d.order_clause, tlist, true, ExprKind::WindowOrder)?;
+            let order = self.transform_sort_clause_kind(
+                &d.order_clause,
+                tlist,
+                true,
+                ExprKind::WindowOrder,
+            )?;
             let partition = self.transform_group_clause_kind(
                 &d.partition_clause,
                 tlist,
@@ -1461,7 +1468,11 @@ impl ParseState<'_> {
             (self.cx.coerce_to_specific_type(e, st, "RANGE")?, "RANGE", f)
         } else {
             let e = self.with_kind(ExprKind::WindowFrameGroups, |ps| ps.transform_expr(n))?;
-            (self.cx.coerce_to_specific_type(e, INT8, "GROUPS")?, "GROUPS", 0)
+            (
+                self.cx.coerce_to_specific_type(e, INT8, "GROUPS")?,
+                "GROUPS",
+                0,
+            )
         };
         // checkExprIsVarFree
         if let Some(loc) = locate_var_of_level(&e, 0) {
