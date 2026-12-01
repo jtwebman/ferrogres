@@ -62,7 +62,7 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::SubqueryScan {
             child, level: None, ..
         } => vec![child],
-        Plan::Append { children } => children.iter().collect(),
+        Plan::Append { children, .. } => children.iter().collect(),
         Plan::SetOp { left, right, .. } => vec![left, right],
         Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
         _ => Vec::new(),
@@ -100,7 +100,7 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
             out_col(child, i, lvl)
         }
-        Plan::Append { children } => out_col(children.first()?, i, lvl),
+        Plan::Append { children, .. } => out_col(children.first()?, i, lvl),
         Plan::SetOp { left, .. } => out_col(left, i, lvl),
         Plan::RecursiveUnion { nonrec, .. } => out_col(nonrec, i, lvl),
         _ => {

@@ -291,6 +291,20 @@ fn has_vars(e: &Expr) -> bool {
     }
 }
 
+/// A Result over an inheritance Append that stock keeps (an Append can't
+/// project): unless it only passes the Append's columns through.
+fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
+    let Plan::Append { apprelid, cols, .. } = child else {
+        return false;
+    };
+    *apprelid > 0
+        && !(qual.is_empty()
+            && tlist.len() == cols.len()
+            && tlist.iter().zip(cols).all(
+                |(e, &a)| matches!(e, Expr::Var(v) if v.varno == *apprelid && v.varattno == a),
+            ))
+}
+
 fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let mut proj = None;
     let mut quals = Vec::new();
@@ -301,7 +315,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 tlist,
                 qual,
                 child: Some(c),
-            } if qual.iter().all(has_vars) => {
+            } if qual.iter().all(has_vars) && !projects_append(tlist, qual, c) => {
                 proj.get_or_insert((&tlist[..], &**c, lvl));
                 quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
                 p = c;
@@ -334,7 +348,7 @@ fn ncols(p: &Plan) -> usize {
         Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
             ncols(child)
         }
-        Plan::Append { children } => children.first().map_or(0, ncols),
+        Plan::Append { children, .. } => children.first().map_or(0, ncols),
         Plan::SetOp { left, .. } => ncols(left),
         Plan::RecursiveUnion { nonrec, .. } => ncols(nonrec),
         _ => p.layout().len(),
@@ -487,6 +501,9 @@ impl<'a> Ex<'a> {
             Plan::ModifyTable { rti, .. } => {
                 used.insert((lvl, *rti));
             }
+            Plan::Append { apprelid, .. } if *apprelid > 0 => {
+                used.insert((lvl, *apprelid));
+            }
             Plan::WindowAgg { clause, .. } => {
                 if let Some(n) = &clause.name {
                     self.windows.insert(clause.winref, n.clone());
@@ -591,7 +608,7 @@ impl<'a> Ex<'a> {
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
             }
-            Plan::Append { children } => children.iter().map(|c| (c, lvl, "Member")).collect(),
+            Plan::Append { children, .. } => children.iter().map(|c| (c, lvl, "Member")).collect(),
             Plan::SubqueryScan { child, level, .. } => {
                 vec![(child, level.unwrap_or(lvl), "Subquery")]
             }
@@ -1007,6 +1024,16 @@ impl<'a> Ex<'a> {
                 .iter()
                 .map(|e| self.deparse(e, ctx, l, prefix, false))
                 .collect(),
+            None if let Plan::Result {
+                tlist,
+                child: Some(c),
+                ..
+            } = sh.p =>
+            {
+                (tlist.iter())
+                    .map(|e| self.deparse(e, c, sh.lvl, prefix, false))
+                    .collect()
+            }
             None => (0..ncols(sh.p))
                 .filter_map(|i| out_col(sh.p, i, sh.lvl))
                 .map(|c| self.deparse_ref(&c, prefix, false))
@@ -1116,6 +1143,45 @@ impl<'a> Ex<'a> {
                 w.push(')');
                 self.out.text("Window", &w);
                 self.show_qual("Filter", &merged, upper);
+            }
+            // ExplainMissingMembers (nothing is pruned).
+            Plan::Append { .. } if self.out.format != Format::Text => {
+                self.out.integer("Subplans Removed", None, 0);
+            }
+            // show_modifytable_info: the target tables of an inherited
+            // UPDATE/DELETE.
+            Plan::ModifyTable {
+                operation,
+                children,
+                ..
+            } if !children.is_empty() => {
+                let op = match operation {
+                    CmdType::Update => "Update",
+                    CmdType::Delete => "Delete",
+                    _ => "Insert",
+                };
+                self.out
+                    .open_group("Target Tables", Some("Target Tables"), false);
+                for c in children {
+                    self.out.open_group("Target Table", None, true);
+                    let text = self.out.format == Format::Text;
+                    if text {
+                        self.out.indent_text();
+                        self.out.buf.push_str(op);
+                    }
+                    let target = Plan::SeqScan {
+                        scanrelid: c.rti,
+                        relid: c.relid,
+                        cols: Vec::new(),
+                        qual: Vec::new(),
+                    };
+                    self.target_rel(&target, lvl);
+                    if text {
+                        self.out.buf.push('\n');
+                    }
+                    self.out.close_group("Target Table", true);
+                }
+                self.out.close_group("Target Tables", false);
             }
             Plan::Result { qual, .. } => {
                 let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
@@ -1489,7 +1555,7 @@ impl<'a> Ex<'a> {
                 let input = self.est(child, lvl);
                 // A UNION's groups are taken to be all its input rows.
                 let union = matches!(shown(child, lvl).p, Plan::Sort { child, .. }
-                    if matches!(shown(child, lvl).p, Plan::Append { children } if children.len() > 1));
+                    if matches!(shown(child, lvl).p, Plan::Append { children, .. } if children.len() > 1));
                 let ng = if union {
                     input.rows
                 } else {
@@ -1502,7 +1568,7 @@ impl<'a> Ex<'a> {
                     width: input.width,
                 }
             }
-            Plan::Append { children } => {
+            Plan::Append { children, .. } => {
                 let es: Vec<Est> = children.iter().map(|c| self.est(c, lvl)).collect();
                 let rows: f64 = es.iter().map(|e| e.rows).sum();
                 Est {

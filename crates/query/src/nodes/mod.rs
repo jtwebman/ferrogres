@@ -775,9 +775,12 @@ pub struct Alias {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RteKind {
+    /// `inh`: the table's inheritance children are scanned too (no
+    /// `ONLY`).
     Relation {
         relid: Oid,
         relkind: u8,
+        inh: bool,
     },
     Subquery(Box<Query>),
     /// `joinaliasvars`: what each join output column is.
@@ -1193,8 +1196,14 @@ pub enum Plan {
         keys: Vec<SortKey>,
         child: Box<Plan>,
     },
-    /// The children's rows, one child after another (nodeAppend.c).
-    Append { children: Vec<Plan> },
+    /// The children's rows, one child after another (nodeAppend.c). An
+    /// inheritance parent's scan (`apprelid` > 0): each child scans one
+    /// member table, translated to the parent's columns `cols`.
+    Append {
+        children: Vec<Plan>,
+        apprelid: usize,
+        cols: Vec<i16>,
+    },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
     /// (nodeSetOp.c, sorted strategy).
     SetOp {
@@ -1301,7 +1310,22 @@ pub enum Plan {
         attnums: Vec<i16>,
         returning: Vec<Expr>,
         child: Box<Plan>,
+        /// UPDATE/DELETE through an inheritance parent: the member tables
+        /// (the parent first); the child row ends with `tableoid` after
+        /// the ctid.
+        children: Vec<InhChild>,
     },
+}
+
+/// A member table of an inheritance parent's scan (an `AppendRelInfo`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InhChild {
+    /// Its own range table entry.
+    pub rti: usize,
+    pub relid: Oid,
+    /// Per parent attnum (1-based index): the child's attnum, 0 for a
+    /// dropped column (`translated_vars`).
+    pub attmap: Vec<i16>,
 }
 
 impl Plan {
@@ -1354,6 +1378,9 @@ impl Plan {
                 let n = functions.iter().map(|f| f.colcount).sum::<usize>() + *ordinality as usize;
                 l.extend((1..=n as i16).map(|a| (*scanrelid, a)));
                 l
+            }
+            Plan::Append { apprelid, cols, .. } if *apprelid > 0 => {
+                cols.iter().map(|&a| (*apprelid, a)).collect()
             }
             _ => Vec::new(),
         }

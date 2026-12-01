@@ -345,6 +345,9 @@ PgConstraint = 2606; {
     coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>, conbin: Option<String>,
 });
 
+catalog_row!(/// `pg_inherits`.
+PgInherits = 2611; { inhrelid: Oid, inhparent: Oid, inhseqno: i32, inhdetachpending: bool });
+
 catalog_row!(/// `pg_collation`.
 PgCollation = 3456; {
     oid: Oid, collname: String, collnamespace: Oid, collowner: Oid, collprovider: u8,

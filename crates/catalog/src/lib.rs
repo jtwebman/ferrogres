@@ -77,6 +77,7 @@ pub struct Rows {
     pub amproc: Vec<PgAmproc>,
     pub db_role_setting: Vec<PgDbRoleSetting>,
     pub language: Vec<PgLanguage>,
+    pub inherits: Vec<PgInherits>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -115,6 +116,8 @@ pub struct CatalogSnapshot {
     attrdef_key: Ix<(Oid, i16)>,
     con_oid: Ix<Oid>,
     con_rel: Multi<Oid>,
+    inh_parent: Multi<Oid>,
+    inh_rel: Multi<Oid>,
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -255,6 +258,7 @@ impl CatalogSnapshot {
         rows.amproc = get(c, &s)?;
         rows.db_role_setting = get(c, &s)?;
         rows.language = get(c, &s)?;
+        rows.inherits = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
@@ -326,6 +330,8 @@ impl CatalogSnapshot {
             attrdef_key: ix(&r.attrdef, |d| (d.adrelid, d.adnum)),
             con_oid: ix(&r.constraint, |c| c.oid),
             con_rel: multi(&r.constraint, |c| c.conrelid),
+            inh_parent: multi(&r.inherits, |i| i.inhparent),
+            inh_rel: multi(&r.inherits, |i| i.inhrelid),
             coll_oid: ix(&r.collation, |c| c.oid),
             coll_key: ix(&r.collation, |c| {
                 (c.collname.clone(), c.collencoding, c.collnamespace)
@@ -496,6 +502,39 @@ impl CatalogSnapshot {
     /// The constraints on a relation (by `conrelid`).
     pub fn constraints_of(&self, relid: Oid) -> impl Iterator<Item = &PgConstraint> {
         list(&self.rows.constraint, &self.con_rel, &relid)
+    }
+    /// `find_inheritance_children`: the direct children of `parent`, by
+    /// OID (none unless `relhassubclass`).
+    pub fn inheritance_children(&self, parent: Oid) -> Vec<Oid> {
+        if !self.rel(parent).is_some_and(|r| r.relhassubclass) {
+            return Vec::new();
+        }
+        let mut v: Vec<Oid> = list(&self.rows.inherits, &self.inh_parent, &parent)
+            .map(|i| i.inhrelid)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+    /// The direct parents of `child`, by `inhseqno`.
+    pub fn inheritance_parents(&self, child: Oid) -> Vec<Oid> {
+        let mut v: Vec<&PgInherits> = list(&self.rows.inherits, &self.inh_rel, &child).collect();
+        v.sort_by_key(|i| i.inhseqno);
+        v.into_iter().map(|i| i.inhparent).collect()
+    }
+    /// `find_all_inheritors`: `parent` and all its descendants,
+    /// breadth-first, each once.
+    pub fn find_all_inheritors(&self, parent: Oid) -> Vec<Oid> {
+        let mut v = vec![parent];
+        let mut i = 0;
+        while i < v.len() {
+            for c in self.inheritance_children(v[i]) {
+                if !v.contains(&c) {
+                    v.push(c);
+                }
+            }
+            i += 1;
+        }
+        v
     }
     /// COLLOID
     pub fn collation(&self, oid: Oid) -> Option<&PgCollation> {

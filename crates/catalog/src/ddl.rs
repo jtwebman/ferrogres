@@ -17,7 +17,9 @@
 //!
 //! The `adbin` text of defaults and the objects it depends on come from
 //! the caller (the query crate's `cookDefault`).
-//! No ACLs, no inheritance, partitioning, CHECK/UNIQUE/PK/FK constraints,
+//! Inheritance (pg_inherits, `attinhcount`, inherited NOT NULL constraints)
+//! comes merged from the caller (the query crate's `MergeAttributes`).
+//! No ACLs, partitioning, CHECK/UNIQUE/PK/FK constraints,
 //! tablespaces, or `IF NOT EXISTS`
 //! (check `rel_by_name` first). A same-named auto-generated array type is an
 //! error instead of being renamed (`moveArrayTypeName`).
@@ -42,6 +44,7 @@ pub(crate) const PG_CONSTRAINT: Oid = 2606;
 pub(crate) const PG_DEPEND: Oid = 2608;
 pub(crate) const PG_DESCRIPTION: Oid = 2609;
 pub(crate) const PG_INDEX: Oid = 2610;
+pub(crate) const PG_INHERITS: Oid = 2611;
 pub(crate) const PG_STATISTIC: Oid = 2619;
 pub(crate) const PG_COLLATION: Oid = 3456;
 pub(crate) const PG_TOAST_NAMESPACE: Oid = 99;
@@ -67,6 +70,8 @@ pub struct ColumnDef {
     pub ndims: i16,
     /// `COLLATE`, else the type's collation.
     pub collation: Option<Oid>,
+    /// A NOT NULL constraint of its own (inherited ones are in
+    /// [`CreateTable::inherited_not_nulls`]).
     pub not_null: bool,
     /// `pg_attrdef.adbin`: `nodeToString` of the cooked default.
     pub default: Option<String>,
@@ -74,6 +79,10 @@ pub struct ColumnDef {
     /// without duplicates (dependency.c `find_expr_references_walker`);
     /// recorded as normal dependencies unless pinned.
     pub default_deps: Vec<(Oid, Oid, i32)>,
+    /// `attinhcount`: the parents it comes from.
+    pub inhcount: i16,
+    /// `attislocal`: also defined by the table itself.
+    pub is_local: bool,
 }
 
 /// CREATE TABLE (heap).
@@ -90,6 +99,11 @@ pub struct CreateTable {
     pub options: Vec<String>,
     /// `reltablespace`: 0 for the database's default tablespace.
     pub tablespace: Oid,
+    /// `INHERITS`: the parents, in order (pg_inherits `inhseqno`).
+    pub parents: Vec<Oid>,
+    /// The parents' NOT NULL constraints, `(attnum here, name)`
+    /// (MergeAttributes' `supnotnulls`).
+    pub inherited_not_nulls: Vec<(i16, String)>,
 }
 
 /// `pg_class.reloptions` / `attoptions` from `name=value` items.
@@ -320,6 +334,8 @@ fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Result<()> {
                 hasdef: false,
                 collation: 0,
                 options: None,
+                islocal: true,
+                inhcount: 0,
             },
         ))?);
     }
@@ -341,6 +357,8 @@ pub(crate) struct AttRow<'a> {
     pub(crate) hasdef: bool,
     pub(crate) collation: Oid,
     pub(crate) options: Option<Datum>,
+    pub(crate) islocal: bool,
+    pub(crate) inhcount: i16,
 }
 
 pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
@@ -362,8 +380,8 @@ pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
         ("attidentity", ch(0)),
         ("attgenerated", ch(0)),
         ("attisdropped", boolean(false)),
-        ("attislocal", boolean(true)),
-        ("attinhcount", int2(0)),
+        ("attislocal", boolean(a.islocal)),
+        ("attinhcount", int2(a.inhcount)),
         ("attcollation", oid(a.collation)),
         ("attstattarget", None),
         ("attacl", None),
@@ -374,7 +392,14 @@ pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
 }
 
 /// A NOT NULL constraint's pg_constraint row (`StoreRelNotNull`).
-pub(crate) fn not_null_vals(con: Oid, conname: &str, nsp: Oid, relid: Oid, attnum: i16) -> Vals {
+pub(crate) fn not_null_vals(
+    con: Oid,
+    conname: &str,
+    nsp: Oid,
+    relid: Oid,
+    attnum: i16,
+    (islocal, inhcount): (bool, i16),
+) -> Vals {
     vec![
         ("oid", oid(con)),
         ("conname", name(conname)),
@@ -392,8 +417,8 @@ pub(crate) fn not_null_vals(con: Oid, conname: &str, nsp: Oid, relid: Oid, attnu
         ("confupdtype", ch(b' ')),
         ("confdeltype", ch(b' ')),
         ("confmatchtype", ch(b' ')),
-        ("conislocal", boolean(true)),
-        ("coninhcount", int2(0)),
+        ("conislocal", boolean(islocal)),
+        ("coninhcount", int2(inhcount)),
         ("connoinherit", boolean(false)),
         ("conperiod", boolean(false)),
         (
@@ -670,6 +695,8 @@ impl CatalogSnapshot {
                         hasdef: false,
                         collation: 0,
                         options: None,
+                        islocal: true,
+                        inhcount: 0,
                     },
                 ))?);
             }
@@ -834,9 +861,16 @@ impl CatalogSnapshot {
                 ));
             }
         }
+        // AddRelationNotNullConstraints: the table's own, counting the
+        // inherited ones on the same column, then the inherited rest (one
+        // per column, the first parent's name unless taken).
         let mut nn_names: Vec<String> = Vec::new();
         let mut notnulls = Vec::new();
+        let mut old = def.inherited_not_nulls.clone();
         for (i, col) in def.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
+            let attnum = i as i16 + 1;
+            let inh = old.iter().filter(|o| o.0 == attnum).count() as i16;
+            old.retain(|o| o.0 != attnum);
             let conname = self.choose_constraint_name(
                 relname,
                 &col.name,
@@ -846,7 +880,20 @@ impl CatalogSnapshot {
             );
             nn_names.push(conname.clone());
             let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
-            notnulls.push((con_oid, i as i16 + 1, conname));
+            notnulls.push((con_oid, attnum, conname, (true, inh)));
+        }
+        while let Some((attnum, name)) = old.first().cloned() {
+            let inh = old.iter().filter(|o| o.0 == attnum).count() as i16;
+            old.retain(|o| o.0 != attnum);
+            let conname = if nn_names.contains(&name) {
+                let col = &def.columns[attnum as usize - 1].name;
+                self.choose_constraint_name(relname, col, "not_null", def.namespace, &nn_names)
+            } else {
+                name
+            };
+            nn_names.push(conname.clone());
+            let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
+            notnulls.push((con_oid, attnum, conname, (false, inh)));
         }
         let (toast_oid, toast_index) = if toast {
             let t = self.new_relfilenode(x, backend)?;
@@ -968,8 +1015,10 @@ impl CatalogSnapshot {
                     byval: a.byval,
                     align: a.align,
                     storage: a.storage,
-                    notnull: col.not_null,
+                    notnull: notnulls.iter().any(|n| n.1 == i as i16 + 1),
                     hasdef: col.default.is_some(),
+                    islocal: col.is_local,
+                    inhcount: col.inhcount,
                     collation,
                     options: Some(attver.clone()),
                 },
@@ -1025,19 +1074,32 @@ impl CatalogSnapshot {
         }
 
         // pg_constraint 'n' (StoreRelNotNull)
-        for (con_oid, attnum, conname) in &notnulls {
+        for (con_oid, attnum, conname, inh) in &notnulls {
             rows.constraint.push(w.insert_row(not_null_vals(
                 *con_oid,
                 conname,
                 def.namespace,
                 relid,
                 *attnum,
+                *inh,
             ))?);
             w.depend(
                 (PG_CONSTRAINT, *con_oid, 0),
                 (PG_CLASS, relid, *attnum as i32),
                 b'a',
             )?;
+        }
+
+        // StoreCatalogInheritance
+        for (seq, &parent) in def.parents.iter().enumerate() {
+            rows.inherits.push(w.insert_row(vec![
+                ("inhrelid", oid(relid)),
+                ("inhparent", oid(parent)),
+                ("inhseqno", int4(seq as i32 + 1)),
+                ("inhdetachpending", boolean(false)),
+            ])?);
+            w.depend((PG_CLASS, relid, 0), (PG_CLASS, parent, 0), b'n')?;
+            self.set_has_subclass(x, &mut rows, parent)?;
         }
 
         if toast {
@@ -1088,6 +1150,71 @@ impl CatalogSnapshot {
                 });
             }
             out.push(vals);
+        }
+        Ok(out)
+    }
+
+    /// The tables that would go with `roots` (dependency.c
+    /// `findDependentObjects`, following only tables' normal dependencies
+    /// on whole tables, such as inheritance children's): in deletion order
+    /// (dependents first), each with the table it was reached from, `None`
+    /// for the roots. Reversed, it is the order stock reports them in.
+    pub fn find_dependent_tables(
+        &self,
+        x: &Transaction,
+        roots: &[Oid],
+    ) -> Result<Vec<(Oid, Option<Oid>)>> {
+        let loc = self.locator(x.cluster(), PG_DEPEND)?;
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        // refobjid -> dependent tables
+        let mut deps: std::collections::HashMap<Oid, Vec<Oid>> = Default::default();
+        for t in x.scan(loc, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            let deptype = v[6].as_ref().map_or(0, |d| d.as_char());
+            if g(0) == PG_CLASS
+                && g(3) == PG_CLASS
+                && deptype == b'n'
+                && g(1) != g(4)
+                && self.rel(g(1)).is_some_and(|r| r.relkind == b'r')
+            {
+                deps.entry(g(4)).or_default().push(g(1));
+            }
+        }
+        fn visit(
+            deps: &std::collections::HashMap<Oid, Vec<Oid>>,
+            rel: Oid,
+            from: Option<Oid>,
+            stack: &mut Vec<Oid>,
+            out: &mut Vec<(Oid, Option<Oid>)>,
+        ) {
+            if stack.contains(&rel) || out.iter().any(|o| o.0 == rel) {
+                return;
+            }
+            let mut kids = deps.get(&rel).cloned().unwrap_or_default();
+            // object_address_comparator: OID descending.
+            kids.sort_unstable_by(|a, b| b.cmp(a));
+            kids.dedup();
+            stack.push(rel);
+            for k in kids {
+                visit(deps, k, Some(rel), stack, out);
+            }
+            stack.pop();
+            out.push((rel, from));
+        }
+        let mut out = Vec::new();
+        // The roots are all marked first (performMultipleDeletions).
+        let mut stack = Vec::new();
+        for &r in roots {
+            if !out.iter().any(|o: &(Oid, Option<Oid>)| o.0 == r) {
+                visit(&deps, r, None, &mut stack, &mut out);
+            }
+        }
+        for o in &mut out {
+            if roots.contains(&o.0) {
+                o.1 = None;
+            }
         }
         Ok(out)
     }
@@ -1191,6 +1318,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_ATTRIBUTE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_INDEX, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_STATISTIC, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_INHERITS, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
         self.delete_where(x, PG_CONSTRAINT, 1, |v| cons.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRDEF, 1, |v| defs.contains(&o(v, 0)))?;
@@ -1208,6 +1336,7 @@ impl CatalogSnapshot {
         rows.class.retain(|c| !rels.contains(&c.oid));
         rows.attribute.retain(|a| !rels.contains(&a.attrelid));
         rows.typ.retain(|t| !types.contains(&t.oid));
+        rows.inherits.retain(|i| !rels.contains(&i.inhrelid));
         rows.constraint.retain(|c| !cons.contains(&c.oid));
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
         Ok(CatalogSnapshot::new(self.db, rows))

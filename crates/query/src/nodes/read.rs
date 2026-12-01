@@ -693,7 +693,7 @@ impl Reader<'_> {
         let eref = self.alias()?.ok_or_else(|| self.bad())?;
         self.fixed("rtekind", "0")?;
         let relid = self.oid("relid")?;
-        self.boolean("inh")?;
+        let inh = self.boolean("inh")?;
         let relkind = *self.field("relkind")?.as_bytes().first().unwrap_or(&0);
         self.int("rellockmode")?;
         self.int("perminfoindex")?;
@@ -703,7 +703,11 @@ impl Reader<'_> {
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
         Ok(RangeTblEntry {
-            kind: RteKind::Relation { relid, relkind },
+            kind: RteKind::Relation {
+                relid,
+                relkind,
+                inh,
+            },
             alias,
             eref,
         })

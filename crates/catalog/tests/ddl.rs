@@ -106,6 +106,8 @@ fn columns(cat: &CatalogSnapshot, table: &str, adbin: &HashMap<i16, String>) -> 
         not_null,
         default: adbin.get(&attnum).filter(|_| table == "t").cloned(),
         default_deps: Vec::new(),
+        inhcount: 0,
+        is_local: true,
     };
     match table {
         "t" => vec![
@@ -262,6 +264,8 @@ fn create_and_drop_like_stock() {
         persistence: b'p',
         options: Vec::new(),
         tablespace: 0,
+        parents: Vec::new(),
+        inherited_not_nulls: Vec::new(),
     };
 
     // 1. Create the twins and fill one; committed.

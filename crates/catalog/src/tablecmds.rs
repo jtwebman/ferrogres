@@ -147,6 +147,25 @@ impl CatalogSnapshot {
         Ok(())
     }
 
+    /// `SetRelationHasSubclass(parent, true)`, if not set yet.
+    pub(crate) fn set_has_subclass(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        parent: Oid,
+    ) -> Result<()> {
+        if rows
+            .class
+            .iter()
+            .any(|c| c.oid == parent && c.relhassubclass)
+        {
+            return Ok(());
+        }
+        self.update_class(x, rows, parent, |_, e| {
+            e.set("relhassubclass", boolean(true))
+        })
+    }
+
     fn update_atts(
         &self,
         x: &Transaction,
@@ -173,6 +192,167 @@ impl CatalogSnapshot {
 
     pub(crate) fn rel_row(&self, relid: Oid) -> Result<&PgClass> {
         self.rel(relid).ok_or_else(|| crate::lookup_failed(relid))
+    }
+
+    // --- inheritance ---
+
+    /// The child's NOT NULL constraints matching the parent's inheritable
+    /// ones (by column name), as constraint OIDs.
+    fn inherited_not_nulls(&self, child: Oid, parent: Oid) -> Vec<Oid> {
+        let mut out = Vec::new();
+        for pc in self.constraints_of(parent) {
+            if pc.contype != b'n' || pc.connoinherit {
+                continue;
+            }
+            let Some(&k) = pc.conkey.as_ref().and_then(|k| k.first()) else {
+                continue;
+            };
+            let Some(name) = self.attribute(parent, k).map(|a| a.attname.as_str()) else {
+                continue;
+            };
+            if let Some(a) = self.attribute_by_name(child, name)
+                && let Some(c) = self.not_null_constraint(child, a.attnum)
+            {
+                out.push(c.oid);
+            }
+        }
+        out
+    }
+
+    /// ALTER TABLE ... INHERIT (tablecmds.c `CreateInheritance`): the
+    /// child's columns and NOT NULL constraints count one more parent
+    /// (`MergeAttributesIntoExisting`, `MergeConstraintsIntoExisting`), then
+    /// the pg_inherits row, the dependency and `relhassubclass`. Checking
+    /// that the child matches is the caller's.
+    pub fn add_inheritance(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let names: HashSet<&str> = (self.columns(parent).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| a.attname.as_str())
+            .collect();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| {
+                a.attrelid == child
+                    && a.attnum > 0
+                    && !a.attisdropped
+                    && names.contains(a.attname.as_str())
+            },
+            |a, e| e.set("attinhcount", int2(a.attinhcount + 1)),
+        )?;
+        let cons = self.inherited_not_nulls(child, parent);
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| cons.contains(&c.oid),
+            |c, e| e.set("coninhcount", int2(c.coninhcount + 1)),
+        )?;
+        swap_in(&mut rows.constraint, new, |r| r.oid);
+        let seq = (rows.inherits.iter())
+            .filter(|i| i.inhrelid == child)
+            .map(|i| i.inhseqno)
+            .max()
+            .unwrap_or(0);
+        rows.inherits.push(w.insert_row(vec![
+            ("inhrelid", oid(child)),
+            ("inhparent", oid(parent)),
+            ("inhseqno", int4(seq + 1)),
+            ("inhdetachpending", boolean(false)),
+        ])?);
+        w.depend((PG_CLASS, child, 0), (PG_CLASS, parent, 0), b'n')?;
+        self.set_has_subclass(x, &mut rows, parent)?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// ALTER TABLE ... NO INHERIT (`RemoveInheritance`): the pg_inherits
+    /// row and the dependency go; the child's columns and NOT NULL
+    /// constraints count one parent less, and become the child's own when
+    /// none is left. `false` if `parent` isn't a parent of `child`.
+    pub fn remove_inheritance(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+    ) -> Result<Option<CatalogSnapshot>> {
+        if !self.inheritance_parents(child).contains(&parent) {
+            return Ok(None);
+        }
+        let mut rows = self.rows.clone();
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_INHERITS, 2, |v| o(v, 0) == child && o(v, 1) == parent)?;
+        rows.inherits
+            .retain(|i| !(i.inhrelid == child && i.inhparent == parent));
+        let names: HashSet<&str> = (self.columns(parent).iter())
+            .filter(|a| !a.attisdropped)
+            .map(|a| a.attname.as_str())
+            .collect();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| {
+                a.attrelid == child
+                    && a.attnum > 0
+                    && !a.attisdropped
+                    && a.attinhcount > 0
+                    && names.contains(a.attname.as_str())
+            },
+            |a, e| {
+                e.set("attinhcount", int2(a.attinhcount - 1));
+                if a.attinhcount == 1 {
+                    e.set("attislocal", boolean(true));
+                }
+            },
+        )?;
+        let cons = self.inherited_not_nulls(child, parent);
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| cons.contains(&c.oid) && c.coninhcount > 0,
+            |c, e| {
+                e.set("coninhcount", int2(c.coninhcount - 1));
+                if c.coninhcount == 1 {
+                    e.set("conislocal", boolean(true));
+                }
+            },
+        )?;
+        swap_in(&mut rows.constraint, new, |r| r.oid);
+        // drop_parent_dependency
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            o(v, 0) == PG_CLASS
+                && o(v, 1) == child
+                && v[2].as_ref().is_some_and(|d| d.as_i32() == 0)
+                && o(v, 3) == PG_CLASS
+                && o(v, 4) == parent
+                && v[6].as_ref().is_some_and(|d| d.as_char() == b'n')
+        })?;
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// A column's `attinhcount` and `attislocal`.
+    pub fn set_column_inheritance(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        inhcount: i16,
+        islocal: bool,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum == attnum,
+            |_, e| {
+                e.set("attinhcount", int2(inhcount));
+                e.set("attislocal", boolean(islocal));
+            },
+        )?;
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     // --- temp namespaces ---
@@ -299,6 +479,8 @@ impl CatalogSnapshot {
                 hasdef: col.default.is_some(),
                 collation,
                 options: with_version(None, version),
+                islocal: col.is_local,
+                inhcount: col.inhcount,
             },
         );
         if let Some(m) = &missing {
@@ -458,6 +640,7 @@ impl CatalogSnapshot {
             rel.relnamespace,
             relid,
             attnum,
+            (true, 0),
         ))?);
         w.depend(
             (PG_CONSTRAINT, con_oid, 0),
