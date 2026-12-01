@@ -25,6 +25,7 @@ pub(crate) mod cte;
 mod expr;
 mod setop;
 mod sqljson;
+mod sqljson_func;
 mod sublink;
 pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;

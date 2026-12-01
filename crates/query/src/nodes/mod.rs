@@ -83,6 +83,39 @@ pub enum Expr {
     JsonValueExpr(Box<JsonValueExpr>),
     /// `expr IS JSON ...` (`JsonIsPredicate`).
     JsonIsPredicate(Box<JsonIsPredicate>),
+    /// JSON_EXISTS / JSON_QUERY / JSON_VALUE (`JsonExpr`).
+    JsonExpr(Box<JsonExpr>),
+}
+
+/// `JsonBehavior`: `expr` is the value (`None` for ERROR); `coerce` says to
+/// coerce it to the RETURNING type at run time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonBehavior {
+    pub btype: parser::ast::JsonBehaviorType,
+    pub expr: Option<Expr>,
+    pub coerce: bool,
+    pub location: Loc,
+}
+
+/// `JsonExpr` (JSON_TABLE's columns are built from these too).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonExpr {
+    pub op: parser::ast::JsonExprOp,
+    pub column_name: Option<String>,
+    pub formatted_expr: Expr,
+    pub format: parser::ast::JsonFormat,
+    pub path_spec: Expr,
+    pub passing_names: Vec<String>,
+    pub passing_values: Vec<Expr>,
+    pub returning: JsonReturning,
+    pub on_empty: Option<JsonBehavior>,
+    pub on_error: Option<JsonBehavior>,
+    pub use_io_coercion: bool,
+    pub use_json_coercion: bool,
+    pub wrapper: parser::ast::JsonWrapper,
+    pub omit_quotes: bool,
+    pub collation: Oid,
+    pub location: Loc,
 }
 
 /// `JsonReturning`.
@@ -654,6 +687,7 @@ impl Expr {
             ),
             Expr::JsonValueExpr(j) => j.formatted_expr.as_ref().unwrap_or(&j.raw_expr).typ(),
             Expr::JsonIsPredicate(_) => types::typoid::BOOL,
+            Expr::JsonExpr(j) => j.returning.typid,
         }
     }
 
@@ -707,6 +741,7 @@ impl Expr {
             Expr::Param(p) => p.paramtypmod,
             Expr::SubLink(s) => s.typmod,
             Expr::JsonConstructor(c) => c.coercion.as_ref().map_or(-1, Expr::typmod),
+            Expr::JsonExpr(j) => j.returning.typmod,
             Expr::JsonValueExpr(j) => j.formatted_expr.as_ref().unwrap_or(&j.raw_expr).typmod(),
             Expr::SubPlan(s) => s.typmod,
             _ => -1,
@@ -757,6 +792,7 @@ impl Expr {
                 .map_or(0, Expr::collation),
             Expr::JsonValueExpr(j) => j.formatted_expr.as_ref().unwrap_or(&j.raw_expr).collation(),
             Expr::JsonIsPredicate(_) => 0,
+            Expr::JsonExpr(j) => j.collation,
         }
     }
 
@@ -810,6 +846,7 @@ impl Expr {
             Expr::JsonConstructor(c) => leftmost(c.location.0, -1),
             Expr::JsonValueExpr(j) => j.raw_expr.location(),
             Expr::JsonIsPredicate(p) => p.location.0,
+            Expr::JsonExpr(j) => j.location.0,
         }
     }
 
@@ -866,6 +903,12 @@ impl Expr {
             Expr::JsonConstructor(c) => c.args.iter().chain(&c.func).chain(&c.coercion).collect(),
             Expr::JsonValueExpr(j) => [&j.raw_expr].into_iter().chain(&j.formatted_expr).collect(),
             Expr::JsonIsPredicate(p) => vec![&p.expr],
+            Expr::JsonExpr(j) => [&j.formatted_expr, &j.path_spec]
+                .into_iter()
+                .chain(&j.passing_values)
+                .chain(j.on_empty.iter().filter_map(|b| b.expr.as_ref()))
+                .chain(j.on_error.iter().filter_map(|b| b.expr.as_ref()))
+                .collect(),
         }
     }
 
@@ -953,6 +996,15 @@ impl Expr {
                     .collect()
             }
             Expr::JsonIsPredicate(p) => vec![&mut p.expr],
+            Expr::JsonExpr(j) => {
+                let j = &mut **j;
+                [&mut j.formatted_expr, &mut j.path_spec]
+                    .into_iter()
+                    .chain(&mut j.passing_values)
+                    .chain(j.on_empty.iter_mut().filter_map(|b| b.expr.as_mut()))
+                    .chain(j.on_error.iter_mut().filter_map(|b| b.expr.as_mut()))
+                    .collect()
+            }
         }
     }
 

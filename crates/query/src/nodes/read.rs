@@ -532,6 +532,105 @@ impl<'a> Reader<'a> {
                     location: self.location()?,
                 }))
             }
+            "JSONEXPR" => {
+                use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op, JsonWrapper as W};
+                let op = match self.int("op")? {
+                    0 => Op::Exists,
+                    1 => Op::Query,
+                    2 => Op::Value,
+                    _ => Op::Table,
+                };
+                let column_name = match self.field("column_name")? {
+                    "<>" => None,
+                    c => Some(c.replace('\\', "")),
+                };
+                let formatted_expr = *self.expr_field("formatted_expr")?;
+                let format = self.json_format("format")?;
+                let path_spec = *self.expr_field("path_spec")?;
+                let _ = self.token();
+                let mut passing_names = Vec::new();
+                match self.token() {
+                    Some("<>") => {}
+                    Some("(") => {
+                        while self.peek() != Some(")") {
+                            let t = self.token().ok_or_else(|| self.bad())?;
+                            passing_names.push(t.trim_matches('"').to_string());
+                        }
+                        self.expect(")")?;
+                    }
+                    _ => return Err(self.bad()),
+                }
+                let passing_values = self.list_field("passing_values", Reader::expr)?;
+                self.expect(":returning")?;
+                self.expect("{")?;
+                self.expect("JSONRETURNING")?;
+                let rformat = self.json_format("format")?;
+                let typid = self.oid("typid")?;
+                let typmod = self.int("typmod")?;
+                self.expect("}")?;
+                let beh = |this: &mut Reader<'a>, name: &str| -> Result<Option<JsonBehavior>> {
+                    match this.token() {
+                        Some(t) if t.strip_prefix(':') == Some(name) => {}
+                        _ => return Err(this.bad()),
+                    }
+                    match this.token() {
+                        Some("<>") => return Ok(None),
+                        Some("{") => {}
+                        _ => return Err(this.bad()),
+                    }
+                    this.expect("JSONBEHAVIOR")?;
+                    let btype = match this.int("btype")? {
+                        0 => B::Null,
+                        1 => B::Error,
+                        2 => B::Empty,
+                        3 => B::True,
+                        4 => B::False,
+                        5 => B::Unknown,
+                        6 => B::EmptyArray,
+                        7 => B::EmptyObject,
+                        _ => B::Default,
+                    };
+                    let expr = this.node_field("expr")?;
+                    let coerce = this.boolean("coerce")?;
+                    let location = this.location()?;
+                    this.expect("}")?;
+                    Ok(Some(JsonBehavior {
+                        btype,
+                        expr,
+                        coerce,
+                        location,
+                    }))
+                };
+                let on_empty = beh(self, "on_empty")?;
+                let on_error = beh(self, "on_error")?;
+                Expr::JsonExpr(Box::new(JsonExpr {
+                    op,
+                    column_name,
+                    formatted_expr,
+                    format,
+                    path_spec,
+                    passing_names,
+                    passing_values,
+                    returning: JsonReturning {
+                        format: rformat,
+                        typid,
+                        typmod,
+                    },
+                    on_empty,
+                    on_error,
+                    use_io_coercion: self.boolean("use_io_coercion")?,
+                    use_json_coercion: self.boolean("use_json_coercion")?,
+                    wrapper: match self.int("wrapper")? {
+                        1 => W::None,
+                        2 => W::Conditional,
+                        3 => W::Unconditional,
+                        _ => W::Unspec,
+                    },
+                    omit_quotes: self.boolean("omit_quotes")?,
+                    collation: self.oid("collation")?,
+                    location: self.location()?,
+                }))
+            }
             "JSONISPREDICATE" => {
                 use parser::ast::JsonValueType as V;
                 let expr = *self.expr_field("expr")?;

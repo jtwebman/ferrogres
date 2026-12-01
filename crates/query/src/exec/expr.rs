@@ -129,6 +129,7 @@ pub enum ExprState {
     SqlFunc(Box<super::sqlfunc::SqlFnCall>),
     SubPlan(Box<SubPlanState>),
     JsonCtor(Box<super::sqljson::JsonCtor>),
+    JsonExpr(Box<super::sqljson::JsonExprState>),
     JsonIs(Box<super::sqljson::JsonIs>),
 }
 
@@ -863,6 +864,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 coercion: k.coercion.as_ref().map(c).transpose()?,
             }))
         }
+        Expr::JsonExpr(j) => {
+            ExprState::JsonExpr(Box::new(super::sqljson::compile_json_expr(cat, j, &c)?))
+        }
         Expr::JsonIsPredicate(p) => ExprState::JsonIs(Box::new(super::sqljson::JsonIs {
             arg: c(&p.expr)?,
             item_type: p.item_type,
@@ -1266,6 +1270,7 @@ impl ExprState {
             ExprState::CaseTest => case.cloned().flatten(),
             ExprState::JsonCtor(j) => j.eval(row, cx, case)?,
             ExprState::JsonIs(j) => j.eval(row, cx, case)?,
+            ExprState::JsonExpr(j) => j.eval(row, cx, case)?,
             // ExecEvalConstraintNotNull, ExecEvalConstraintCheck
             ExprState::Domain {
                 arg,

@@ -104,6 +104,18 @@ fn json_format(s: &mut Out, f: &parser::ast::JsonFormat) {
     );
 }
 
+fn json_behavior(s: &mut Out, b: Option<&JsonBehavior>) {
+    let Some(b) = b else {
+        s.push_str("<>");
+        return;
+    };
+    s.push_str("{JSONBEHAVIOR :btype ");
+    s.push_str(&(b.btype as i32).to_string());
+    s.push_str(" :expr ");
+    opt(s, b.expr.as_ref());
+    s.push_str(&format!(" :coerce {} :location -1}}", b.coerce));
+}
+
 fn opt(s: &mut Out, e: Option<&Expr>) {
     match e {
         Some(e) => node(s, e),
@@ -524,6 +536,52 @@ fn node(s: &mut Out, e: &Expr) {
                 c.returning.typmod,
                 c.absent_on_null,
                 c.unique
+            );
+        }
+        Expr::JsonExpr(j) => {
+            w!("{{JSONEXPR :op {} :column_name ", j.op as i32);
+            match &j.column_name {
+                Some(c) => s.push_str(&c.replace(' ', "\\ ")),
+                None => s.push_str("<>"),
+            }
+            s.push_str(" :formatted_expr ");
+            node(s, &j.formatted_expr);
+            s.push_str(" :format ");
+            json_format(s, &j.format);
+            s.push_str(" :path_spec ");
+            node(s, &j.path_spec);
+            s.push_str(" :passing_names ");
+            if j.passing_names.is_empty() {
+                s.push_str("<>");
+            } else {
+                s.push('(');
+                for (i, n) in j.passing_names.iter().enumerate() {
+                    if i > 0 {
+                        s.push(' ');
+                    }
+                    s.push_str(&format!("\"{n}\""));
+                }
+                s.push(')');
+            }
+            s.push_str(" :passing_values ");
+            list(s, &j.passing_values, node);
+            s.push_str(" :returning {JSONRETURNING :format ");
+            json_format(s, &j.returning.format);
+            w!(
+                " :typid {} :typmod {}}} :on_empty ",
+                j.returning.typid,
+                j.returning.typmod
+            );
+            json_behavior(s, j.on_empty.as_ref());
+            s.push_str(" :on_error ");
+            json_behavior(s, j.on_error.as_ref());
+            w!(
+                " :use_io_coercion {} :use_json_coercion {} :wrapper {} :omit_quotes {} :collation {} :location -1}}",
+                j.use_io_coercion,
+                j.use_json_coercion,
+                j.wrapper as i32,
+                j.omit_quotes,
+                j.collation
             );
         }
         Expr::JsonIsPredicate(p) => {

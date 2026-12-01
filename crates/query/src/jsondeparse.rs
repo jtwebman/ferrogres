@@ -84,3 +84,47 @@ pub fn is_json_suffix(t: JsonValueType, unique: bool) -> String {
     }
     s
 }
+
+/// The part of `get_json_expr_options` before the behaviors.
+pub fn expr_options(j: &crate::nodes::JsonExpr) -> String {
+    use parser::ast::{JsonExprOp, JsonWrapper};
+    let mut s = String::new();
+    if j.op == JsonExprOp::Query {
+        s.push_str(match j.wrapper {
+            JsonWrapper::Conditional => " WITH CONDITIONAL WRAPPER",
+            JsonWrapper::Unconditional => " WITH UNCONDITIONAL WRAPPER",
+            _ => " WITHOUT WRAPPER",
+        });
+        s.push_str(if j.omit_quotes {
+            " OMIT QUOTES"
+        } else {
+            " KEEP QUOTES"
+        });
+    }
+    s
+}
+
+/// `get_json_behavior`'s name (the DEFAULT expression follows it).
+pub fn behavior_name(b: parser::ast::JsonBehaviorType) -> &'static str {
+    use parser::ast::JsonBehaviorType::*;
+    match b {
+        Null => " NULL",
+        Error => " ERROR",
+        Empty => " EMPTY",
+        True => " TRUE",
+        False => " FALSE",
+        Unknown => " UNKNOWN",
+        EmptyArray => " EMPTY ARRAY",
+        EmptyObject => " EMPTY OBJECT",
+        Default => " DEFAULT ",
+    }
+}
+
+pub fn op_name(op: parser::ast::JsonExprOp) -> &'static str {
+    use parser::ast::JsonExprOp::*;
+    match op {
+        Exists => "JSON_EXISTS(",
+        Query => "JSON_QUERY(",
+        _ => "JSON_VALUE(",
+    }
+}

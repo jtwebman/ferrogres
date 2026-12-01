@@ -286,6 +286,7 @@ impl ParseState<'_> {
             Node::JsonScalarExpr(j) => self.transform_json_scalar_expr(j),
             Node::JsonSerializeExpr(j) => self.transform_json_serialize_expr(j),
             Node::JsonIsPredicate(p) => self.transform_json_is_predicate(p),
+            Node::JsonFuncExpr(f) => self.transform_json_func_expr(f),
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,

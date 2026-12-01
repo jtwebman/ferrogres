@@ -437,6 +437,20 @@ impl Ece<'_, '_> {
                 j.raw_expr = self.fold(j.raw_expr)?;
                 Expr::JsonValueExpr(j)
             }
+            Expr::JsonExpr(mut j) => {
+                j.formatted_expr = self.fold(j.formatted_expr)?;
+                j.path_spec = self.fold(j.path_spec)?;
+                j.passing_values = std::mem::take(&mut j.passing_values)
+                    .into_iter()
+                    .map(|a| self.fold(a))
+                    .collect::<Result<_>>()?;
+                for b in [&mut j.on_empty, &mut j.on_error].into_iter().flatten() {
+                    if let Some(e) = b.expr.take() {
+                        b.expr = Some(self.fold(e)?);
+                    }
+                }
+                Expr::JsonExpr(j)
+            }
             Expr::JsonIsPredicate(mut p) => {
                 p.expr = self.fold(p.expr)?;
                 Expr::JsonIsPredicate(p)

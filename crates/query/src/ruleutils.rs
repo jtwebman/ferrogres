@@ -510,6 +510,54 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.buf.push(')');
     }
 
+    /// The JsonExpr arm of `get_rule_expr`.
+    fn json_expr(&mut self, j: &JsonExpr, showimplicit: bool) {
+        use crate::jsondeparse as jd;
+        use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op};
+        self.buf.push_str(jd::op_name(j.op));
+        self.expr(&j.formatted_expr, showimplicit);
+        self.buf.push_str(", ");
+        match &j.path_spec {
+            Expr::Const(c) => self.constant(c, -1),
+            e => self.expr(e, showimplicit),
+        }
+        if !j.passing_values.is_empty() {
+            self.buf.push_str(" PASSING ");
+            for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(v, showimplicit);
+                let _ = write!(self.buf, " AS {}", quote(n));
+            }
+        }
+        if j.op != Op::Exists || j.returning.typid != types::typoid::BOOL {
+            let tn = self.type_name(j.returning.typid, j.returning.typmod);
+            self.buf
+                .push_str(&jd::returning(&j.returning, &tn, j.op == Op::Query));
+        }
+        self.buf.push_str(&jd::expr_options(j));
+        let default = if j.op != Op::Exists {
+            B::Null
+        } else {
+            B::False
+        };
+        for (b, on) in [(&j.on_empty, "EMPTY"), (&j.on_error, "ERROR")] {
+            if let Some(b) = b
+                && b.btype != default
+            {
+                self.buf.push_str(jd::behavior_name(b.btype));
+                if b.btype == B::Default
+                    && let Some(e) = &b.expr
+                {
+                    self.expr(e, false);
+                }
+                let _ = write!(self.buf, " ON {on}");
+            }
+        }
+        self.buf.push(')');
+    }
+
     /// `get_json_constructor`.
     fn json_constructor(&mut self, c: &JsonConstructorExpr) {
         use crate::jsondeparse as jd;
@@ -828,6 +876,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.buf.push_str(&crate::jsondeparse::format(&j.format));
             }
             Expr::JsonConstructor(c) => self.json_constructor(c),
+            Expr::JsonExpr(j) => self.json_expr(j, showimplicit),
             Expr::JsonIsPredicate(p) => {
                 if !self.pretty.paren {
                     self.buf.push('(');

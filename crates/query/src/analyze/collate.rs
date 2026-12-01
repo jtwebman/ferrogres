@@ -143,6 +143,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::JsonConstructor(_)
         | Expr::JsonValueExpr(_)
         | Expr::JsonIsPredicate(_)
+        | Expr::JsonExpr(_)
         | Expr::SubPlan(_) => {}
     }
 }

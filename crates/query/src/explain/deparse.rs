@@ -850,6 +850,51 @@ impl<'a> Ex<'a> {
                 buf.push_str(&crate::jsondeparse::format(&j.format));
             }
             Expr::JsonConstructor(c) => self.json_constructor(buf, c, ctx, lvl, prefix),
+            Expr::JsonExpr(j) => {
+                use crate::jsondeparse as jd;
+                use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op};
+                buf.push_str(jd::op_name(j.op));
+                self.expr(buf, &j.formatted_expr, ctx, lvl, prefix, showimplicit);
+                buf.push_str(", ");
+                match &j.path_spec {
+                    Expr::Const(c) => self.constant(buf, c, -1),
+                    e => self.expr(buf, e, ctx, lvl, prefix, showimplicit),
+                }
+                if !j.passing_values.is_empty() {
+                    buf.push_str(" PASSING ");
+                    for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                        if i > 0 {
+                            buf.push_str(", ");
+                        }
+                        self.expr(buf, v, ctx, lvl, prefix, showimplicit);
+                        let _ = write!(buf, " AS {}", quote(n));
+                    }
+                }
+                if j.op != Op::Exists || j.returning.typid != types::typoid::BOOL {
+                    let tn = self.type_name(j.returning.typid, j.returning.typmod);
+                    buf.push_str(&jd::returning(&j.returning, &tn, j.op == Op::Query));
+                }
+                buf.push_str(&jd::expr_options(j));
+                let default = if j.op != Op::Exists {
+                    B::Null
+                } else {
+                    B::False
+                };
+                for (b, on) in [(&j.on_empty, "EMPTY"), (&j.on_error, "ERROR")] {
+                    if let Some(b) = b
+                        && b.btype != default
+                    {
+                        buf.push_str(jd::behavior_name(b.btype));
+                        if b.btype == B::Default
+                            && let Some(e) = &b.expr
+                        {
+                            self.expr(buf, e, ctx, lvl, prefix, false);
+                        }
+                        let _ = write!(buf, " ON {on}");
+                    }
+                }
+                buf.push(')');
+            }
             Expr::JsonIsPredicate(p) => {
                 buf.push('(');
                 self.expr(buf, &p.expr, ctx, lvl, prefix, true);
