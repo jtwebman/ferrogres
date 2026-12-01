@@ -367,7 +367,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the matching `.out` files (uuid, money, bit, inet, macaddr, macaddr8, pg_lsn, xid, oid8) pass for statements the harness can run; random diff vs stock 0 diffs.
 
 ### P1-45 types — json, jsonb, jsonpath
-- status: doing (agent p1-json)
+- status: done (types side; query side → P1-54)
 - deps: P1-20, P1-34
 - owns: crates/types (json modules), crates/query (SQL/JSON constructors/query functions)
 - do: json (text), jsonb (binary format identical to stock — JEntry layout), all operators/functions, jsonpath (parser + executor, `.datetime()` needs formatting's standard mode), SQL/JSON (`JSON_OBJECT`, `JSON_TABLE`, `JSON_QUERY`…).
@@ -381,7 +381,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: rangetypes/multirangetypes cases match.
 
 ### P1-47 types — text search
-- status: todo
+- status: doing (agent p1-tsearch)
 - deps: P1-32
 - owns: crates/types (tsearch modules)
 - do: tsvector/tsquery types, parser, `simple`/`english` configs (snowball stemmer port), ts_* functions, ranking.
@@ -428,6 +428,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog, crates/storage (local buffers for temp rels), crates/query
 - do: TEMP/UNLOGGED tables (pg_temp_N namespaces, local buffers, ON COMMIT), CREATE TABLE AS / SELECT INTO, ALTER TABLE ADD/DROP/RENAME COLUMN, ALTER COLUMN TYPE/SET DEFAULT/SET NOT NULL, RENAME TABLE (catalog rows identical to stock).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
+
+### P1-54 query — SQL/JSON and json functions needing the executor
+- status: todo
+- deps: P1-45, P1-42
+- owns: crates/query
+- do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
+- done when: json.sql/jsonb.sql/sqljson*.sql pass through pg_regress (or their remaining diffs are other features).
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -489,7 +496,8 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
-- **MAIN METRIC: pg_regress against ferrogres = 14/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252. `scripts/check.sh` fails if it drops.
+- **MAIN METRIC: pg_regress against ferrogres = 17/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252 json_encoding jsonpath jsonpath_encoding.
+- P1-45 json/jsonb/jsonpath (types): jsonb on-disk bytes identical, full jsonpath parser+executor, formatting standard mode (`.datetime()`); all runnable stmts in json/jsonb/jsonpath/jsonb_jsonpath/json_encoding .out pass; ~128k random diff cases 0 diffs. Unimplemented builtins 1,606. Query side → P1-54. `scripts/check.sh` fails if it drops.
 - P1-16 databases: CREATE/DROP [FORCE]/ALTER DATABASE, ALTER ROLE [IN DATABASE] SET, pg_db_role_setting byte-identical, settings applied at login, startup `options`, `statement_timeout`, every ErrorResponse flushed (psql pipeline fix). `DEVIATIONS.md` started (file-copy strategy). Gaps: no database lock, not crash-safe, pg_default tablespace only, no ICU. `ferro-regress.sh`: 5s statement timeout + 120s psql watchdog. Server stock tests: temp dirs from a counter, 60s socket read timeout.
 - P1-39 named args: `f(a => 1)`, mixed notation, all 19 hints/errors, NamedArgExpr node (stored-tree identical); defaults by parameter number.
 - Blockers by frequency (from P1-16's full run, before several merges): not-implemented statements — EXPLAIN (~870 errors/47 files), CREATE TABLE AS/forms (678), ALTER TABLE (602), CREATE FUNCTION (290), CREATE TRIGGER (251), SET SESSION AUTHORIZATION (241), CREATE/DROP ROLE (~240), CREATE INDEX (~290), CREATE VIEW (180), MERGE (120), CREATE TYPE (93); knock-on `relation does not exist` (1,927) and aborted-xact (730); INHERITS (389), COLLATE (230), TEMP tables (73/23 files), constraints (~140).
