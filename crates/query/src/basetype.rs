@@ -156,7 +156,7 @@ fn find_in_function(
                 sqlstate::AMBIGUOUS_FUNCTION,
                 multiple,
                 args![name_list(procname)],
-                ));
+            ));
         }
         (Some(p), None) | (None, Some(p)) => p,
         (None, None) => return Err(no_function(cx, procname, &a1)),
@@ -167,7 +167,7 @@ fn find_in_function(
             sqlstate::INVALID_OBJECT_DEFINITION,
             ret,
             args![name_list(procname), format_type_be(cx.cat, cx.sp, typ)],
-            ));
+        ));
     }
     warn_volatile(cx, "", volatile, procname, p);
     Ok(p)
@@ -191,7 +191,7 @@ fn find_function1(
             sqlstate::INVALID_OBJECT_DEFINITION,
             id,
             args![name_list(procname), tn],
-            ));
+        ));
     }
     if let Some(v) = volatile {
         warn_volatile(cx, "", v, procname, p);
@@ -472,7 +472,10 @@ pub(crate) fn define(
             n,
             INTERNAL,
             INTERNAL,
-            Some(("type subscripting function %s must return type %s", "internal")),
+            Some((
+                "type subscripting function %s must return type %s",
+                "internal",
+            )),
             None,
         )?,
         None => 0,

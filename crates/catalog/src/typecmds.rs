@@ -1196,8 +1196,12 @@ impl CatalogSnapshot {
         rows.enums.retain(|e| !types.contains(&e.enumtypid));
         rows.range.retain(|r| !types.contains(&r.rngtypid));
         rows.cast.retain(|c| !casts.contains(&c.oid));
-        rows.extension
-            .retain(|e| !plan.objects.iter().any(|p| p.0 == (crate::PG_EXTENSION, e.oid, 0)));
+        rows.extension.retain(|e| {
+            !plan
+                .objects
+                .iter()
+                .any(|p| p.0 == (crate::PG_EXTENSION, e.oid, 0))
+        });
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

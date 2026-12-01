@@ -77,11 +77,7 @@ impl CatalogSnapshot {
 
     /// `AggregateCreate` for a normal aggregate: the pg_proc row and the
     /// pg_aggregate row, with their dependencies.
-    pub fn aggregate_create(
-        &self,
-        x: &Transaction,
-        a: &AggDef,
-    ) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn aggregate_create(&self, x: &Transaction, a: &AggDef) -> Result<(Oid, CatalogSnapshot)> {
         let d = ProcDef {
             name: a.name.clone(),
             namespace: a.namespace,

@@ -57,10 +57,20 @@ fn hash_extended(a: &[Datum]) -> Result<Datum> {
     Ok(Datum::from_i64(h as i64))
 }
 fn smaller(a: &[Datum]) -> Result<Datum> {
-    Ok(if cmp(&a[0], &a[1]).is_lt() { &a[0] } else { &a[1] }.clone())
+    Ok(if cmp(&a[0], &a[1]).is_lt() {
+        &a[0]
+    } else {
+        &a[1]
+    }
+    .clone())
 }
 fn larger(a: &[Datum]) -> Result<Datum> {
-    Ok(if cmp(&a[0], &a[1]).is_gt() { &a[0] } else { &a[1] }.clone())
+    Ok(if cmp(&a[0], &a[1]).is_gt() {
+        &a[0]
+    } else {
+        &a[1]
+    }
+    .clone())
 }
 
 pub fn lookup(symbol: &str) -> Option<Builtin> {

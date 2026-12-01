@@ -53,7 +53,11 @@ impl CatalogSnapshot {
             ("extcondition", None),
         ])?;
         owner_dep(&w, PG_EXTENSION, id, e.extowner)?;
-        w.depend((PG_EXTENSION, id, 0), (PG_NAMESPACE, e.extnamespace, 0), b'n')?;
+        w.depend(
+            (PG_EXTENSION, id, 0),
+            (PG_NAMESPACE, e.extnamespace, 0),
+            b'n',
+        )?;
         for &r in requires {
             w.depend((PG_EXTENSION, id, 0), (PG_EXTENSION, r, 0), b'n')?;
         }
@@ -203,7 +207,16 @@ impl CatalogSnapshot {
             1259 => self
                 .rel(id)
                 .is_some_and(|r| !matches!(r.relkind, b'c' | b't' | b'i' | b'I')),
-            1247 | 1255 | 2617 | 2616 | 2753 | 2605 | 3456 | PG_CONVERSION | PG_AM | 3600..=3602
+            1247
+            | 1255
+            | 2617
+            | 2616
+            | 2753
+            | 2605
+            | 3456
+            | PG_CONVERSION
+            | PG_AM
+            | 3600..=3602
             | 3764 => true,
             _ => false,
         };

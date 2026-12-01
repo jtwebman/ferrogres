@@ -82,7 +82,9 @@ impl CatalogSnapshot {
         set(
             &mut vals,
             "typdefault",
-            d.default.as_deref().map(|s| Datum::from_bytes(s.as_bytes())),
+            d.default
+                .as_deref()
+                .map(|s| Datum::from_bytes(s.as_bytes())),
         );
         // the shell becomes the type: keep its OID, rebuild its dependencies
         let new: Vals = vals.into_iter().filter(|(k, _)| *k != "oid").collect();
@@ -129,7 +131,10 @@ impl CatalogSnapshot {
             align,
         );
         self.type_create(&w, &mut rows, &arr, false, true)?;
-        let mut extra: Vals = vec![("typdelim", ch(d.delimiter)), ("typcollation", oid(d.collation))];
+        let mut extra: Vals = vec![
+            ("typdelim", ch(d.delimiter)),
+            ("typcollation", oid(d.collation)),
+        ];
         if d.typmodin != 0 {
             extra.push(("typmodin", oid(d.typmodin)));
             w.depend((PG_TYPE, array_oid, 0), (PG_PROC, d.typmodin, 0), b'n')?;

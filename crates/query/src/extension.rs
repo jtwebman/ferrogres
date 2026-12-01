@@ -153,7 +153,9 @@ impl Control {
     /// `version`) the optional `name--version.control` overlay.
     fn parse(&mut self, version: Option<&str>) -> Result<()> {
         let file = match version {
-            Some(v) => self.control_dir.join(format!("{}--{}.control", self.name, v)),
+            Some(v) => self
+                .control_dir
+                .join(format!("{}--{}.control", self.name, v)),
             None => self.control_dir.join(format!("{}.control", self.name)),
         };
         if !file.is_file() {
@@ -175,7 +177,8 @@ impl Control {
             return Err(msgs.into_iter().next().unwrap_or_else(|| {
                 error!(
                     sqlstate::SYNTAX_ERROR,
-                    "syntax error in file \"%s\"", path.as_str()
+                    "syntax error in file \"%s\"",
+                    path.as_str()
                 )
             }));
         }
@@ -332,7 +335,12 @@ impl Versions {
 
     /// `find_update_path`: Dijkstra with unit weights; the version names
     /// to go through (the start excluded).
-    fn update_path(&self, start: usize, target: usize, reject_indirect: bool) -> Option<Vec<String>> {
+    fn update_path(
+        &self,
+        start: usize,
+        target: usize,
+        reject_indirect: bool,
+    ) -> Option<Vec<String>> {
         let n = self.0.len();
         let mut dist = vec![usize::MAX; n];
         let mut known = vec![false; n];
@@ -361,8 +369,7 @@ impl Versions {
                 if nd < dist[w] {
                     dist[w] = nd;
                     prev[w] = Some(u);
-                } else if nd == dist[w]
-                    && prev[w].is_some_and(|p| self.0[u].name < self.0[p].name)
+                } else if nd == dist[w] && prev[w].is_some_and(|p| self.0[u].name < self.0[p].name)
                 {
                     prev[w] = Some(u);
                 }
@@ -545,11 +552,10 @@ impl Run<'_, '_> {
                 }
             };
             if slot.is_some() {
-                return Err(error!(
-                    sqlstate::SYNTAX_ERROR,
-                    "conflicting or redundant options"
-                )
-                .position(d.location.max(0) as u32 + 1));
+                return Err(
+                    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
+                        .position(d.location.max(0) as u32 + 1),
+                );
             }
             *slot = Some(d);
         }
@@ -661,11 +667,13 @@ impl Run<'_, '_> {
         let mut required = Vec::new();
         let mut required_schemas = Vec::new();
         for req in &control.requires {
-            let id =
-                self.required_extension(req, name, schema_opt, cascade, parents, is_create)?;
+            let id = self.required_extension(req, name, schema_opt, cascade, parents, is_create)?;
             let cat = self.cat();
             let e = cat.extension_by_oid(id).unwrap();
-            required_schemas.push(cat.namespace(e.extnamespace).map_or(String::new(), |n| n.nspname.clone()));
+            required_schemas.push(
+                cat.namespace(e.extnamespace)
+                    .map_or(String::new(), |n| n.nspname.clone()),
+            );
             required.push(id);
         }
 
@@ -677,7 +685,9 @@ impl Run<'_, '_> {
             extrelocatable: control.relocatable,
             extversion: version.clone(),
         };
-        let (ext, snap) = self.cat().extension_insert(self.ctx.xact, &row, &required)?;
+        let (ext, snap) = self
+            .cat()
+            .extension_insert(self.ctx.xact, &row, &required)?;
         self.set_cat(snap);
         if let Some(c) = &control.comment {
             self.cat()
@@ -693,7 +703,9 @@ impl Run<'_, '_> {
             &required_schemas,
             &schema_name,
         )?;
-        self.apply_updates(ext, &pcontrol, &version, &updates, schema_opt, cascade, is_create)?;
+        self.apply_updates(
+            ext, &pcontrol, &version, &updates, schema_opt, cascade, is_create,
+        )?;
         Ok(ext)
     }
 
@@ -761,12 +773,7 @@ impl Run<'_, '_> {
             let schema_name = cat
                 .namespace(row.extnamespace)
                 .map_or(String::new(), |n| n.nspname.clone());
-            let snap = cat.extension_set_version(
-                self.ctx.xact,
-                ext,
-                v,
-                control.relocatable,
-            )?;
+            let snap = cat.extension_set_version(self.ctx.xact, ext, v, control.relocatable)?;
             self.set_cat(snap);
             let mut required = Vec::new();
             let mut required_schemas = Vec::new();
@@ -904,8 +911,14 @@ impl Run<'_, '_> {
             let mut g = ctx.guc.guc();
             let level = g.new_nest_level();
             let set = |g: &mut guc::Guc, n: &str, v: &str| {
-                g.set(n, Some(v), guc::Context::Userset, guc::Source::Session, guc::Action::Save)
-                    .map(drop)
+                g.set(
+                    n,
+                    Some(v),
+                    guc::Context::Userset,
+                    guc::Source::Session,
+                    guc::Action::Save,
+                )
+                .map(drop)
             };
             let cmm = g.get("client_min_messages").unwrap_or_default();
             if matches!(
@@ -1004,9 +1017,9 @@ impl Run<'_, '_> {
                 // script_error_callback: where in which file
                 let line = 1 + text[..start].matches('\n').count();
                 if e.context.is_none() {
-                    let f = file.file_name().map_or(String::new(), |f| {
-                        f.to_string_lossy().into_owned()
-                    });
+                    let f = file
+                        .file_name()
+                        .map_or(String::new(), |f| f.to_string_lossy().into_owned());
                     e.context = Some(errors::Msg {
                         id: "extension script file \"%s\", near line %d",
                         args: args![f, line as i32],
@@ -1050,8 +1063,10 @@ impl Run<'_, '_> {
                 ));
             }
             if newv.is_some() {
-                return Err(error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
-                    .position(d.location.max(0) as u32 + 1));
+                return Err(
+                    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
+                        .position(d.location.max(0) as u32 + 1),
+                );
             }
             newv = Some(d);
         }
@@ -1089,7 +1104,15 @@ impl Run<'_, '_> {
                 version.as_str()
             )
         })?;
-        self.apply_updates(ext.oid, &control, &ext.extversion, &path, None, false, false)
+        self.apply_updates(
+            ext.oid,
+            &control,
+            &ext.extversion,
+            &path,
+            None,
+            false,
+            false,
+        )
     }
 
     /// `ALTER EXTENSION ... ADD / DROP object`.
@@ -1383,4 +1406,52 @@ pub(crate) fn config_dump(
 /// The share directory's `extension` directory for a session's settings.
 pub(crate) fn dir_of(g: &guc::Guc) -> PathBuf {
     extension_dir_from(g.share_dir().map(Path::to_path_buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(installable: &[&str], edges: &[(&str, &str)]) -> Versions {
+        let mut v = Versions(Vec::new());
+        for i in installable {
+            let n = v.info(i);
+            v.0[n].installable = true;
+        }
+        for (a, b) in edges {
+            let (i, j) = (v.info(a), v.info(b));
+            v.0[i].reachable.push(j);
+        }
+        v
+    }
+
+    #[test]
+    fn update_and_install_paths() {
+        // citext: install 1.4, then 1.4 -> 1.5 -> ...; 1.0 -> 1.1 -> ... -> 1.4
+        let mut v = graph(
+            &["1.4"],
+            &[
+                ("1.0", "1.1"),
+                ("1.1", "1.2"),
+                ("1.2", "1.3"),
+                ("1.3", "1.4"),
+                ("1.4", "1.5"),
+                ("1.5", "1.6"),
+            ],
+        );
+        let (a, b) = (v.info("1.0"), v.info("1.6"));
+        assert_eq!(
+            v.update_path(a, b, false).unwrap().join(","),
+            "1.1,1.2,1.3,1.4,1.5,1.6"
+        );
+        let t = v.info("1.6");
+        let (start, path) = v.install_path(t).unwrap();
+        assert_eq!(v.0[start].name, "1.4");
+        assert_eq!(path, ["1.5", "1.6"]);
+        // 1.0 can't be installed: nothing leads to it
+        let z = v.info("1.0");
+        assert!(v.install_path(z).is_none());
+        assert!(check_valid_extension_name("a--b").is_err());
+        assert!(check_valid_version_name("1.0").is_ok());
+    }
 }

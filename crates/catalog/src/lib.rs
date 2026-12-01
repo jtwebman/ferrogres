@@ -33,8 +33,8 @@ mod aclcheck;
 mod castagg;
 mod constraint;
 mod database;
-mod extension;
 mod ddl;
+mod extension;
 mod index;
 mod namespace;
 mod opcmds;
@@ -71,7 +71,7 @@ pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
 pub use typecmds::basetype::BaseTypeDef;
-pub use typecmds::{ DropPlan, ObjAddr, RangeDef};
+pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
@@ -392,12 +392,7 @@ impl CatalogSnapshot {
             .collect();
         let src_key = |t: &PgType| {
             let s = |f: Oid| prosrc.get(&f).copied().unwrap_or("");
-            (
-                s(t.typinput),
-                s(t.typoutput),
-                s(t.typreceive),
-                s(t.typsend),
-            )
+            (s(t.typinput), s(t.typoutput), s(t.typreceive), s(t.typsend))
         };
         let by_src: HashMap<_, TypeIo> = r
             .typ

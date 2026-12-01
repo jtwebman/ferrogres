@@ -262,13 +262,17 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_extension_update_paths" => Set(|cx, a| {
             let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
-            let n = String::from_utf8_lossy(bytes(&a[0])).trim_end_matches('\0').to_string();
+            let n = String::from_utf8_lossy(bytes(&a[0]))
+                .trim_end_matches('\0')
+                .to_string();
             let rows = crate::extension::extension_update_paths(&dir, &n)?;
             Ok(Box::new(rows.into_iter().map(Ok)))
         }),
         "pg_extension_config_dump" => Scalar(|cx, a| {
             let env = cx.env()?;
-            let cond = a[1].as_ref().map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned());
+            let cond = a[1]
+                .as_ref()
+                .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned());
             let cat = env
                 .session
                 .catalog
@@ -286,8 +290,14 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // matches src/backend/utils/mb/mbutils.c pg_convert_from
         // ponytail: only UTF8/SQL_ASCII (no conversion) and LATIN1.
         "pg_convert_from" => Scalar(|_, a| {
-            let (b, enc) = (bytes(&a[0]), String::from_utf8_lossy(bytes(&a[1])).to_string());
-            let enc = enc.trim_end_matches('\0').to_ascii_lowercase().replace(['-', '_'], "");
+            let (b, enc) = (
+                bytes(&a[0]),
+                String::from_utf8_lossy(bytes(&a[1])).to_string(),
+            );
+            let enc = enc
+                .trim_end_matches('\0')
+                .to_ascii_lowercase()
+                .replace(['-', '_'], "");
             match enc.as_str() {
                 "utf8" | "unicode" | "sqlascii" => Ok(Some(text(b.to_vec()))),
                 "latin1" | "iso88591" => {

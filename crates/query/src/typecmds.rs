@@ -729,7 +729,10 @@ pub(crate) fn perform_deletion(
                     Arg::Msg(describe(cx, r)),
                     Arg::Msg(describe(cx, ext))
                 )
-                .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, ext))]));
+                .hint(
+                    "You can drop %s instead.",
+                    vec![Arg::Msg(describe(cx, ext))],
+                ));
             }
         }
     }

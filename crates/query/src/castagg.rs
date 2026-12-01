@@ -147,15 +147,17 @@ fn create_cast(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateCastStmt) -> Result<Catal
         b'b'
     };
     let (mut funcid, mut nargs, mut incast, mut outcast) = (0, 0, 0, 0);
-    let bad = |msg: &'static str| PgError::new(
-        errors::Severity::Error,
-        sqlstate::INVALID_OBJECT_DEFINITION,
-        msg,
-        args![],
-    );
+    let bad = |msg: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            msg,
+            args![],
+        )
+    };
     if let Some(f) = &s.func {
-        funcid = crate::funccmds::lookup_func_with_args(cx, ObjectType::Function, f, false)?
-            .unwrap();
+        funcid =
+            crate::funccmds::lookup_func_with_args(cx, ObjectType::Function, f, false)?.unwrap();
         let p = cat.proc(funcid).unwrap();
         nargs = p.proargtypes.len();
         if !(1..=3).contains(&nargs) {
@@ -194,7 +196,9 @@ fn create_cast(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateCastStmt) -> Result<Catal
             ));
         }
         if (st.typlen, st.typbyval, st.typalign) != (tt.typlen, tt.typbyval, tt.typalign) {
-            return Err(bad("source and target data types are not physically compatible"));
+            return Err(bad(
+                "source and target data types are not physically compatible",
+            ));
         }
         let kinds = |k: &[u8]| k.contains(&st.typtype) || k.contains(&tt.typtype);
         if kinds(b"c") {
@@ -210,7 +214,9 @@ fn create_cast(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateCastStmt) -> Result<Catal
             return Err(bad("enum data types are not binary-compatible"));
         }
         if kinds(b"d") {
-            return Err(bad("domain data types must not be marked binary-compatible"));
+            return Err(bad(
+                "domain data types must not be marked binary-compatible",
+            ));
         }
     }
     if src == tgt && nargs < 2 {
@@ -268,7 +274,12 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
     let (ns, name) = creation_namespace(cx, &d.defnames)?;
     if !ctx.superuser
         && ctx.session.temp_namespace(ctx.xact) != Some(ns)
-        && !cat.object_aclcheck(catalog::PG_NAMESPACE_RELID, ns, ctx.role, catalog::ACL_CREATE)
+        && !cat.object_aclcheck(
+            catalog::PG_NAMESPACE_RELID,
+            ns,
+            ctx.role,
+            catalog::ACL_CREATE,
+        )
     {
         let n = cat.namespace(ns).map_or("", |n| n.nspname.as_str());
         return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, n));
@@ -277,11 +288,13 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
     for el in &d.definition {
         let k = match el.defname.as_str() {
             "sfunc" | "stype" | "sspace" | "finalfunc" | "finalfunc_extra" | "finalfunc_modify"
-            | "combinefunc" | "serialfunc" | "deserialfunc" | "initcond" | "sortop" | "parallel"
-            | "basetype" | "hypothetical" => el.defname.as_str(),
+            | "combinefunc" | "serialfunc" | "deserialfunc" | "initcond" | "sortop"
+            | "parallel" | "basetype" | "hypothetical" => el.defname.as_str(),
             "msfunc" | "minvfunc" | "mstype" | "msspace" | "mfinalfunc" | "mfinalfunc_extra"
             | "mfinalfunc_modify" | "minitcond" => {
-                return Err(not_supported("moving-aggregate parameters of CREATE AGGREGATE"));
+                return Err(not_supported(
+                    "moving-aggregate parameters of CREATE AGGREGATE",
+                ));
             }
             // old spellings
             "sfunc1" => "sfunc",
@@ -331,7 +344,9 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
             },
         }
     };
-    if p.get("hypothetical").is_some_and(|e| bool_of(e).unwrap_or(true)) {
+    if p.get("hypothetical")
+        .is_some_and(|e| bool_of(e).unwrap_or(true))
+    {
         return Err(not_supported("hypothetical-set aggregates"));
     }
     // the input types
@@ -347,8 +362,7 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
                     ast::FunctionParameterMode::In
                         | ast::FunctionParameterMode::Default
                         | ast::FunctionParameterMode::Variadic
-                )
-                {
+                ) {
                     return Err(error!(
                         sqlstate::INVALID_FUNCTION_DEFINITION,
                         "aggregates cannot have output arguments"
@@ -370,8 +384,7 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
                 _ => {
                     return Err(error!(
                         sqlstate::SYNTAX_ERROR,
-                        "argument of %s must be a type name",
-                        "basetype"
+                        "argument of %s must be a type name", "basetype"
                     ));
                 }
             };
@@ -400,13 +413,15 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         _ => {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
-                "argument of %s must be a type name",
-                "stype"
+                "argument of %s must be a type name", "stype"
             ));
         }
     };
     if cat.typ(st).is_some_and(|t| t.typtype == b'p')
-        && !matches!(st, INTERNAL | 2283 | 2277 | 2776 | 3115 | 3831 | 5077 | 5078 | 5079 | 4537)
+        && !matches!(
+            st,
+            INTERNAL | 2283 | 2277 | 2776 | 3115 | 3831 | 5077 | 5078 | 5079 | 4537
+        )
     {
         return Err(error!(
             sqlstate::INVALID_FUNCTION_DEFINITION,
@@ -419,8 +434,7 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
         Some(e) => str_of(e)?.parse::<i32>().map_err(|_| {
             error!(
                 sqlstate::SYNTAX_ERROR,
-                "%s requires an integer value",
-                "sspace"
+                "%s requires an integer value", "sspace"
             )
         })?,
         None => 0,
@@ -470,7 +484,11 @@ fn define_aggregate(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<Cata
             "must not omit initial value when transition function is strict and transition type is not compatible with input type"
         ));
     }
-    let finalextra = p.get("finalfunc_extra").map(|e| bool_of(e)).transpose()?.unwrap_or(false);
+    let finalextra = p
+        .get("finalfunc_extra")
+        .map(|e| bool_of(e))
+        .transpose()?
+        .unwrap_or(false);
     let (finalfn, mut rettype) = match names("finalfunc")? {
         Some(n) => {
             let mut fargs = vec![st];
