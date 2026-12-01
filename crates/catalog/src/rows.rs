@@ -208,9 +208,14 @@ macro_rules! catalog_row {
 catalog_row!(/// `pg_database` (shared).
 PgDatabase = 1262; {
     oid: Oid, datname: String, datdba: Oid, encoding: i32, datlocprovider: u8,
-    datistemplate: bool, datallowconn: bool, datconnlimit: i32, dattablespace: Oid,
-    datcollate: String, datctype: String,
+    datistemplate: bool, datallowconn: bool, dathasloginevt: bool, datconnlimit: i32,
+    datfrozenxid: u32, datminmxid: u32, dattablespace: Oid, datcollate: String,
+    datctype: String, datlocale: Option<String>, daticurules: Option<String>,
+    datcollversion: Option<String>,
 });
+
+catalog_row!(/// `pg_db_role_setting` (shared): `ALTER DATABASE/ROLE ... SET`.
+PgDbRoleSetting = 2964; { setdatabase: Oid, setrole: Oid, setconfig: Option<Vec<String>> });
 
 catalog_row!(/// `pg_authid` (shared). `rolpassword` is left out on purpose.
 PgAuthid = 1260; {

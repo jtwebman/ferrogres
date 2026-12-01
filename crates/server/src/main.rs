@@ -5,6 +5,7 @@
 //! Usage: `ferrogres -D datadir [-p port] [-k socketdir] [-h addresses]
 //! [-c name=value | --name=value]...`
 
+mod dbcommands;
 mod session;
 mod signals;
 mod tcop;
@@ -33,6 +34,8 @@ pub struct Flags {
     pub cancel: AtomicBool,
     /// Shutdown: end the session with a FATAL.
     pub terminate: AtomicBool,
+    /// `statement_timeout` expired (and set `cancel`).
+    pub timeout: AtomicBool,
 }
 
 /// A live session as other threads see it.
@@ -41,6 +44,11 @@ pub struct Handle {
     pub flags: Arc<Flags>,
     /// Unblocks the session's pending read (shuts down the read half).
     pub wake: Box<dyn Fn() + Send + Sync>,
+    /// The database it is connected to (`PGPROC.databaseId`).
+    pub db: Oid,
+    /// The login role, and whether it is a superuser.
+    pub user: String,
+    pub superuser: bool,
 }
 
 /// State shared by all connections.
@@ -53,11 +61,6 @@ pub struct Shared {
     pub next_pid: AtomicI32,
     /// The data folder, opened once.
     pub cluster: Arc<Cluster>,
-    /// template1's catalogs: the shared ones (pg_authid, pg_database) that
-    /// connection startup checks before it knows the database.
-    // ponytail: shared catalogs are read once; CREATE ROLE/DATABASE (P1-16)
-    // must swap in fresh snapshots.
-    pub shared_catalog: Arc<CatalogSnapshot>,
     /// Each database's committed catalog snapshot.
     pub catalogs: Arc<Catalogs>,
 }
@@ -83,10 +86,25 @@ impl Catalogs {
         Ok(c)
     }
 
-    /// Commit `tx`, which changed the catalogs from `base` to `ours`, and
-    /// make the result what new statements see. If someone else's DDL
-    /// committed since `base`, ours doesn't have it: reload from disk,
-    /// which now has both. Holding the lock across the commit keeps two
+    /// The shared catalogs (pg_authid, pg_database, pg_db_role_setting)
+    /// as of the last commit that changed them, for connection startup:
+    /// any loaded snapshot has them, else template1's is loaded.
+    pub fn shared(&self) -> Result<Arc<CatalogSnapshot>, PgError> {
+        let mut m = self.map.lock().unwrap();
+        if let Some(c) = m.values().next() {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(CatalogSnapshot::load(&self.cluster, "template1")?);
+        m.insert(c.db.oid, c.clone());
+        Ok(c)
+    }
+
+    /// Commit `tx` and make its catalog changes what new statements see.
+    /// `ddl`: database `db`'s catalogs changed from `base` to `ours`; if
+    /// someone else's DDL committed since `base`, ours doesn't have it, so
+    /// the database reloads from disk (which has both) on next use.
+    /// `shared`: shared catalogs changed, which every snapshot holds, so
+    /// they all reload. Holding the lock across the commit keeps two
     /// committers from both thinking they're first.
     // ponytail: no catalog locks, so concurrent DDL on the same names can
     // conflict (stock blocks on the unique indexes; P2-4/P2-5).
@@ -94,19 +112,23 @@ impl Catalogs {
         &self,
         tx: storage::Transaction,
         db: Oid,
-        name: &str,
-        base: &Arc<CatalogSnapshot>,
-        ours: Arc<CatalogSnapshot>,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
     ) -> Result<(), PgError> {
         let mut m = self.map.lock().unwrap();
         tx.commit()?;
-        let next = match m.get(&db) {
-            Some(cur) if !Arc::ptr_eq(cur, base) => {
-                Arc::new(CatalogSnapshot::load(&self.cluster, name)?)
+        if shared {
+            m.clear();
+        } else if let Some((base, ours)) = ddl {
+            match m.get(&db) {
+                Some(cur) if Arc::ptr_eq(cur, &base) => {
+                    m.insert(db, ours);
+                }
+                _ => {
+                    m.remove(&db);
+                }
             }
-            _ => ours,
-        };
-        m.insert(db, next);
+        }
         Ok(())
     }
 }
@@ -140,20 +162,16 @@ fn start() -> Result<(), PgError> {
     let cluster = Arc::new(Cluster::open(&data_dir).map_err(fatal)?);
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
-    let shared_catalog = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
+    let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
     let shared = Arc::new(Shared {
         guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
         catalogs: Arc::new(Catalogs {
             cluster: cluster.clone(),
-            map: Mutex::new(HashMap::from([(
-                shared_catalog.db.oid,
-                shared_catalog.clone(),
-            )])),
+            map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
         }),
         cluster,
-        shared_catalog,
     });
 
     let mut threads = Vec::new();
@@ -286,7 +304,7 @@ fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, wake, &shared)
+            session::serve(s, wake, shared)
         });
     }
 }
@@ -300,7 +318,7 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
-            session::serve(s, wake, &shared)
+            session::serve(s, wake, shared)
         });
     }
 }

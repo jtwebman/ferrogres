@@ -85,35 +85,35 @@ pub struct CreateTable {
 }
 
 /// A value list for one catalog row, by column name.
-type Vals = Vec<(&'static str, Option<Datum>)>;
+pub(crate) type Vals = Vec<(&'static str, Option<Datum>)>;
 
-fn oid(v: Oid) -> Option<Datum> {
+pub(crate) fn oid(v: Oid) -> Option<Datum> {
     Some(Datum::from_oid(v))
 }
-fn int2(v: i16) -> Option<Datum> {
+pub(crate) fn int2(v: i16) -> Option<Datum> {
     Some(Datum::from_i16(v))
 }
-fn int4(v: i32) -> Option<Datum> {
+pub(crate) fn int4(v: i32) -> Option<Datum> {
     Some(Datum::from_i32(v))
 }
-fn boolean(v: bool) -> Option<Datum> {
+pub(crate) fn boolean(v: bool) -> Option<Datum> {
     Some(Datum::from_bool(v))
 }
-fn ch(v: u8) -> Option<Datum> {
+pub(crate) fn ch(v: u8) -> Option<Datum> {
     Some(Datum::from_char(v))
 }
-fn name(v: &str) -> Option<Datum> {
+pub(crate) fn name(v: &str) -> Option<Datum> {
     Some(Datum::from_bytes(types::namein(v)))
 }
-fn text(v: &str) -> Option<Datum> {
+pub(crate) fn text(v: &str) -> Option<Datum> {
     Some(Datum::from_bytes(v.as_bytes()))
 }
 
 /// One row to insert into a catalog, and the typed row to add to the
 /// snapshot.
-struct Writer<'a> {
-    snap: &'a CatalogSnapshot,
-    x: &'a Transaction,
+pub(crate) struct Writer<'a> {
+    pub snap: &'a CatalogSnapshot,
+    pub x: &'a Transaction,
 }
 
 impl Writer<'_> {
@@ -122,7 +122,7 @@ impl Writer<'_> {
     }
 
     /// `CatalogTupleInsert`; every column must be named in `vals`.
-    fn insert(&self, relid: Oid, vals: Vals) -> Result<(Vec<Attr>, Vec<Option<Datum>>)> {
+    pub(crate) fn insert(&self, relid: Oid, vals: Vals) -> Result<(Vec<Attr>, Vec<Option<Datum>>)> {
         let desc = self.snap.tuple_desc(relid);
         let values: Vec<Option<Datum>> = desc
             .iter()
@@ -139,7 +139,7 @@ impl Writer<'_> {
     }
 
     /// Insert and return the snapshot's typed row.
-    fn insert_row<R: Row>(&self, vals: Vals) -> Result<R> {
+    pub(crate) fn insert_row<R: Row>(&self, vals: Vals) -> Result<R> {
         let (desc, values) = self.insert(R::RELID, vals)?;
         let picked: Vec<Option<Datum>> = R::COLUMNS
             .iter()
@@ -382,7 +382,7 @@ fn btree_metapage(p: &mut [u8], allequalimage: bool) {
 
 impl CatalogSnapshot {
     /// `GetNewOidWithIndex`: a fresh OID not used in `catalog`.
-    fn new_oid(&self, x: &Transaction, used: impl Fn(Oid) -> bool) -> Result<Oid> {
+    pub(crate) fn new_oid(&self, x: &Transaction, used: impl Fn(Oid) -> bool) -> Result<Oid> {
         loop {
             let o = x.cluster().new_oid()?;
             if !used(o) {
@@ -898,7 +898,7 @@ impl CatalogSnapshot {
 
     /// Delete the visible rows of a catalog matching `pred` (which sees the
     /// first `ncols` columns); returns them.
-    fn delete_where(
+    pub(crate) fn delete_where(
         &self,
         x: &Transaction,
         relid: Oid,

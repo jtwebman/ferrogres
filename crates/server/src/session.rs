@@ -40,6 +40,10 @@ pub struct Session {
     pub flags: Arc<Flags>,
     /// The query crate's per-session state (`random()`'s seed, ...).
     pub query: query::Session,
+    /// What all sessions share (other sessions, for DROP DATABASE).
+    pub shared: Arc<Shared>,
+    /// The armed `statement_timeout`: set the flag to disarm it.
+    pub timer: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
 }
 
 struct Conn<S> {
@@ -79,16 +83,16 @@ pub fn log(e: &PgError) {
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
-pub fn serve<S: Read + Write>(stream: S, wake: Box<dyn Fn() + Send + Sync>, shared: &Shared) {
+pub fn serve<S: Read + Write>(stream: S, wake: Box<dyn Fn() + Send + Sync>, shared: Arc<Shared>) {
     let mut c = Conn {
         r: BufReader::new(stream),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
     };
-    let Some((version, params)) = startup(&mut c, shared) else {
+    let Some((version, params)) = startup(&mut c, &shared) else {
         return;
     };
-    let _ = run(&mut c, version, params, wake, shared);
+    let _ = run(&mut c, version, params, wake, &shared);
 }
 
 /// Reads the startup packet. `None`: the connection is done (cancel
@@ -191,18 +195,23 @@ fn run<S: Read + Write>(
     version: u32,
     params: wire::Params,
     wake: Box<dyn Fn() + Send + Sync>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let (mut user, mut database) = (String::new(), String::new());
     let mut options = Vec::new();
+    let mut switches = Vec::new();
     let mut unrecognized = Vec::new();
     for (k, v) in params {
         match &k[..] {
             b"user" => user = text(&v),
             b"database" => database = text(&v),
-            // ponytail: no walsender, no `options` (backend switches) yet.
-            b"replication" | b"options" => {}
+            // ponytail: no walsender.
+            b"replication" => {}
+            b"options" => match startup_switches(&text(&v)) {
+                Ok(o) => switches = o,
+                Err(e) => return c.report(&e),
+            },
             k if k.starts_with(b"_pq_.") => unrecognized.push(k.to_vec()),
             _ => options.push((text(&k), text(&v))),
         }
@@ -224,6 +233,9 @@ fn run<S: Read + Write>(
     if database.is_empty() {
         database = user.clone();
     }
+    // Switches from `options` come before the other settings.
+    switches.append(&mut options);
+    let options = switches;
     truncate_name(&mut user);
     truncate_name(&mut database);
 
@@ -235,7 +247,13 @@ fn run<S: Read + Write>(
     let fatal = |code, msg: &'static str, name: &str| {
         PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
     };
-    let cat = &shared.shared_catalog;
+    let cat = match shared.catalogs.shared() {
+        Ok(c) => c,
+        Err(mut e) => {
+            e.severity = Severity::Fatal;
+            return c.report(&e);
+        }
+    };
     let Some(role) = cat.authid_by_name(&user) else {
         return c.report(&fatal(
             sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
@@ -279,6 +297,7 @@ fn run<S: Read + Write>(
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
+    apply_settings(&mut guc, &catalog, db.oid, role.oid);
     let flags = Arc::new(Flags::default());
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     let mut sess = Session {
@@ -299,6 +318,8 @@ fn run<S: Read + Write>(
         notices: Vec::new(),
         flags: flags.clone(),
         query: query::Session::new(pid),
+        shared: shared.clone(),
+        timer: None,
     };
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
@@ -308,6 +329,9 @@ fn run<S: Read + Write>(
             key: key.clone(),
             flags,
             wake,
+            db: db.oid,
+            user: user.clone(),
+            superuser,
         },
     );
     let _registered = Registered(shared, sess.pid);
@@ -325,6 +349,108 @@ fn run<S: Read + Write>(
     // shutdown finds none running.
     drop(sess);
     r
+}
+
+/// The `options` startup parameter (postinit.c `pg_split_opts`, then
+/// `process_postgres_switches`): `-c name=value` and `--name=value`.
+// ponytail: the single-letter switches (-B, -e, -F, -S, ...) are rejected.
+fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
+    // pg_split_opts: words split at unescaped blanks, backslash escapes.
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let (mut escape, mut any) = (false, false);
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() && !escape {
+            if any {
+                words.push(std::mem::take(&mut cur));
+            }
+            any = false;
+            continue;
+        }
+        any = true;
+        if !escape && ch == '\\' {
+            escape = true;
+        } else {
+            escape = false;
+            cur.push(ch);
+        }
+    }
+    if any {
+        words.push(cur);
+    }
+    let fatal = |msg: &'static str, arg: String| {
+        PgError::new(
+            Severity::Fatal,
+            sqlstate::SYNTAX_ERROR,
+            msg,
+            errors::args![arg],
+        )
+    };
+    let mut out = Vec::new();
+    let mut it = words.into_iter();
+    while let Some(w) = it.next() {
+        let (opt, long) = if let Some(l) = w.strip_prefix("--") {
+            (l.to_string(), true)
+        } else if let Some(c) = w.strip_prefix("-c") {
+            let v = match c {
+                "" => it.next().ok_or_else(|| {
+                    fatal(
+                        "invalid command-line argument for server process: %s",
+                        w.clone(),
+                    )
+                    .hint(
+                        "Try \"%s --help\" for more information.",
+                        errors::args!["postgres"],
+                    )
+                })?,
+                c => c.to_string(),
+            };
+            (v, false)
+        } else {
+            return Err(
+                fatal("invalid command-line argument for server process: %s", w).hint(
+                    "Try \"%s --help\" for more information.",
+                    errors::args!["postgres"],
+                ),
+            );
+        };
+        match crate::dbcommands::parse_long_option(&opt) {
+            (name, Some(v)) => out.push((name, v.to_string())),
+            (name, None) if long => return Err(fatal("--%s requires a value", name)),
+            (name, None) => return Err(fatal("-c %s requires a value", name)),
+        }
+    }
+    Ok(out)
+}
+
+/// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
+/// source ranked below the client's options (bad ones are WARNINGs).
+fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: storage::Oid) {
+    use guc::{Action, Context, Source};
+    const SOURCES: [Source; 4] = [
+        Source::DatabaseUser,
+        Source::User,
+        Source::Database,
+        Source::Global,
+    ];
+    for (rank, items) in cat.login_settings(db, role) {
+        for item in items {
+            match crate::dbcommands::parse_long_option(item) {
+                (name, Some(v)) => {
+                    let r = guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set);
+                    if let Err(e) = r {
+                        log(&e);
+                    }
+                }
+                (name, None) => log(&report!(
+                    Warning,
+                    sqlstate::SYNTAX_ERROR,
+                    "could not parse setting for parameter \"%s\"",
+                    name
+                )),
+            }
+        }
+    }
 }
 
 /// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,
@@ -417,6 +543,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             Err(wire::Error::Report(e)) if e.severity < Severity::Fatal => {
                 if !ignore_till_sync {
                     sess.error(&mut c.out, e);
+                    c.flush()?;
                     if extended {
                         ignore_till_sync = true;
                     } else {
@@ -444,6 +571,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         let r = match msg {
             F::Query(q) => {
                 sess.flags.cancel.store(false, Ordering::SeqCst);
+                sess.flags.timeout.store(false, Ordering::SeqCst);
                 send_ready = true;
                 sess.simple_query(out, &q)
             }
@@ -501,6 +629,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         };
         if let Err(e) = r {
             sess.error(&mut c.out, e);
+            // elog.c send_message_to_frontend flushes every error, so a
+            // pipelining client sees it before its Sync (psql's \getresults).
+            c.flush()?;
             if extended {
                 ignore_till_sync = true;
             }

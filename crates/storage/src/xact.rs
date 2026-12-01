@@ -21,7 +21,7 @@
 
 use crate::clog::{FIRST_NORMAL_XID, XidStatus};
 use crate::heap::{self, HeapScan, Vis};
-use crate::{Cluster, Oid, RelFileLocator, Result, TransactionId, xlog};
+use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId, xlog};
 use errors::{error, sqlstate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -206,6 +206,15 @@ type Combos = (
     HashMap<(CommandId, CommandId), CommandId>,
 );
 
+/// What a pending delete removes.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Rel(RelFileLocator),
+    /// A database directory (createdb's failure callback, dropdb's
+    /// `remove_dbtablespaces`).
+    Db(Db),
+}
+
 /// A top-level transaction (xact.c `TransactionState`, without the block
 /// state machine, which is the server's). Methods take `&self` so a scan
 /// (borrowing the transaction) can run while the same transaction updates
@@ -217,8 +226,8 @@ pub struct Transaction {
     cid_used: Cell<bool>,
     /// Combo cid → (cmin, cmax), and the reverse map (combocid.c).
     combos: RefCell<Combos>,
-    /// Relation files to remove: (file, at commit?) (`PendingRelDelete`).
-    pending_deletes: RefCell<Vec<(RelFileLocator, bool)>>,
+    /// Files to remove: (what, at commit?) (`PendingRelDelete`).
+    pending_deletes: RefCell<Vec<(Pending, bool)>>,
     done: Cell<bool>,
 }
 
@@ -376,13 +385,46 @@ impl Transaction {
     /// (`RelationCreateStorage`).
     pub fn create_storage(&self, rel: RelFileLocator) -> Result<()> {
         self.cluster.smgr.create(&rel, crate::Fork::Main)?;
-        self.pending_deletes.borrow_mut().push((rel, false));
+        self.pending_deletes
+            .borrow_mut()
+            .push((Pending::Rel(rel), false));
         Ok(())
     }
 
     /// Remove a relation's files when we commit (`RelationDropStorage`).
     pub fn drop_storage(&self, rel: RelFileLocator) {
-        self.pending_deletes.borrow_mut().push((rel, true));
+        self.pending_deletes
+            .borrow_mut()
+            .push((Pending::Rel(rel), true));
+    }
+
+    /// CREATE DATABASE's copy (file-copy strategy): `dst`'s directory gets
+    /// `src`'s files plus `src`'s modified pages (see `Pool::copy_db`);
+    /// removed again if we abort. Only the default tablespace: a database
+    /// with relations in other tablespaces isn't copied whole.
+    // ponytail: no pg_tblspc walk (remove_dbtablespaces/CreateDatabaseUsingFileCopy
+    // loop over pg_tablespace); add with CREATE TABLESPACE.
+    pub fn create_database_dir(&self, src: Db, dst: Db) -> Result<()> {
+        let c = &self.cluster;
+        let from = crate::smgr::db_path(src.tablespace, src.oid);
+        let to = crate::smgr::db_path(dst.tablespace, dst.oid);
+        // Registered first: a half-done copy goes too.
+        self.pending_deletes
+            .borrow_mut()
+            .push((Pending::Db(dst), false));
+        // Hold the pool so nobody changes src's pages mid-copy.
+        let mut pool = c.buffers.lock();
+        c.smgr.copy_dir(&from, &to)?;
+        pool.copy_db(src, dst);
+        Ok(())
+    }
+
+    /// DROP DATABASE: remove the directory and forget its pages when we
+    /// commit.
+    pub fn drop_database_dir(&self, db: Db) {
+        self.pending_deletes
+            .borrow_mut()
+            .push((Pending::Db(db), true));
     }
 
     fn finish(&self, commit: bool) -> Result<()> {
@@ -401,10 +443,30 @@ impl Transaction {
             r?;
         }
         // smgrDoPendingDeletes
-        for (rel, at_commit) in self.pending_deletes.take() {
-            if at_commit == commit {
-                c.buffers.lock().forget(rel);
-                c.smgr.unlink(&rel)?;
+        for (p, at_commit) in self.pending_deletes.take() {
+            if at_commit != commit {
+                continue;
+            }
+            match p {
+                Pending::Rel(rel) => {
+                    c.buffers.lock().forget(rel);
+                    c.smgr.unlink(&rel)?;
+                }
+                Pending::Db(db) => {
+                    c.buffers.lock().forget_db(db);
+                    let path = crate::smgr::db_path(db.tablespace, db.oid);
+                    if c.smgr.remove_dir(&path).is_err() {
+                        // remove_dbtablespaces: a WARNING, the commit stands.
+                        // ponytail: goes to the server log, not to the client.
+                        let w = errors::report!(
+                            Warning,
+                            sqlstate::SUCCESSFUL_COMPLETION,
+                            "some useless files may be left behind in old database directory \"%s\"",
+                            path
+                        );
+                        eprintln!("{w}");
+                    }
+                }
             }
         }
         Ok(())
