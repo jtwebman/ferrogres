@@ -2738,3 +2738,143 @@ fn presortagg() {
         );
     }
 }
+
+/// P1-88: `sql/portals.sql` (DECLARE/FETCH/MOVE/CLOSE in every direction,
+/// SCROLL rules, WITH HOLD, pg_cursors, BINARY, cursors and
+/// (sub)transaction aborts) through psql on fresh stock and ferrogres
+/// folders: identical output.
+#[test]
+fn portals() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "portals.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "portals.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("cursor can only scan forward") && a.contains("portal \"ctt\" cannot be run"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "portals.sql: {}", first_diff(&a, &b));
+}
+
+fn parse_bind(sql: &str) -> Vec<F> {
+    vec![
+        F::Parse {
+            name: vec![],
+            query: sql.into(),
+            param_types: vec![],
+        },
+        F::Bind {
+            portal: b"p".to_vec(),
+            statement: vec![],
+            param_formats: vec![],
+            params: vec![],
+            result_formats: vec![],
+        },
+    ]
+}
+
+fn execute(max_rows: i32) -> F {
+    F::Execute {
+        portal: b"p".to_vec(),
+        max_rows,
+    }
+}
+
+/// P1-88: Execute with a row limit resumes the portal's executor
+/// (PortalSuspended, then the next rows): messages like stock's.
+#[test]
+fn limited_execute() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut msgs = parse_bind("SELECT i, 'x' || i FROM generate_series(1, 5) i");
+        msgs.extend([execute(2), execute(2), execute(1), execute(1), execute(0)]);
+        msgs.push(F::Sync);
+        // the portal is gone with the transaction
+        msgs.push(execute(1));
+        msgs.push(F::Sync);
+        msgs.extend(parse_bind("SELECT i FROM generate_series(1, 3) i"));
+        msgs.extend([execute(2), execute(0), F::Sync]);
+        for m in msgs {
+            m.write(&mut s).unwrap();
+        }
+        let mut out = until_ready(&mut r);
+        out.extend(until_ready(&mut r));
+        out.extend(until_ready(&mut r));
+        out.into_iter().map(comparable).collect::<Vec<_>>()
+    };
+    let a = run(&stock);
+    assert!(a.contains(&B::PortalSuspended), "{a:?}");
+    assert_eq!(a, run(&ours));
+}
+
+/// P1-88: a limited Execute over 1e8 rows returns its rows at once and
+/// the next Executes resume where it stopped: memory stays flat (nothing
+/// like the whole result is buffered).
+#[test]
+fn limited_execute_flat() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let srv = Server::start(&bin, false, next_tag());
+    let pid = srv.child.as_ref().unwrap().id();
+    let (mut s, mut r) = srv.connect();
+    until_ready(&mut r);
+    let start = Instant::now();
+    for m in parse_bind("SELECT i FROM generate_series(1, 100000000) i") {
+        m.write(&mut s).unwrap();
+    }
+    let mut next = 1i64;
+    for _ in 0..50 {
+        execute(10_000).write(&mut s).unwrap();
+        F::Flush.write(&mut s).unwrap();
+        loop {
+            match wire::read_backend(&mut r).unwrap() {
+                B::DataRow(v) => {
+                    let got: i64 = String::from_utf8_lossy(v[0].as_ref().unwrap())
+                        .parse()
+                        .unwrap();
+                    assert_eq!(got, next);
+                    next += 1;
+                }
+                B::PortalSuspended => break,
+                B::ParseComplete | B::BindComplete => {}
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        start.elapsed()
+    );
+    let o = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let rss: u64 = String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(rss < 400_000, "rss {rss} kB");
+    F::Sync.write(&mut s).unwrap();
+    until_ready(&mut r);
+    F::Query("SELECT 1".into()).write(&mut s).unwrap();
+    assert!(
+        until_ready(&mut r)
+            .iter()
+            .any(|m| matches!(m, B::DataRow(_)))
+    );
+}
