@@ -19,6 +19,10 @@ Done means:
 - **`unsafe` is allowed anywhere.** Any module with `unsafe` must have its own fuzz target, and CI checks for it.
 - **Repo is public.** https://github.com/jtwebman/ferrogres
 - **Extras Postgres doesn't have** ship as a built-in extension (`CREATE EXTENSION ferrogres_extras`, own schema), never in `pg_catalog`: the default catalog stays identical to stock (catalog-inspecting tests like opr_sanity), and a future upstream function of the same name can't clash. Check upstream first — e.g. `uuidv7()` already exists in Postgres 18+.
+- **Compatibility levels for extras and extensions.** Users must know when something ties their data folder to Ferrogres:
+  1. *Fully compatible* (pure SQL extensions; our built-ins of things stock ships, e.g. citext/pg_trgm): no warning.
+  2. *Stock opens the folder but needs the same extension installed* (pgvector, PostGIS — our versions must keep the original's on-disk formats; `ferrogres_extras` functions, which stock can't call): a NOTICE at `CREATE EXTENSION` saying what stock would need.
+  3. *Stock can't read the data* (new storage formats: columnar, no-vacuum, encrypted tables): refused unless the server starts with `ferrogres.allow_incompatible_storage = on` (startup-only, not settable per session). Then every such `CREATE` gives a WARNING, a marker file in the data folder makes Ferrogres refuse to start on that folder without the flag, and a view lists the incompatible objects to convert before moving back to stock.
 - **Extensions.**
   - SQL and PL/pgSQL extensions (a `.control` file plus SQL scripts) work through `CREATE EXTENSION`.
   - contrib is ported to Rust as built-ins, like the `regress.so` functions, because check-world tests it.
