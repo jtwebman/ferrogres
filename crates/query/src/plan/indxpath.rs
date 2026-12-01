@@ -53,6 +53,7 @@ pub struct Enable {
     pub sort: bool,
     pub nestloop: bool,
     pub hashjoin: bool,
+    pub mergejoin: bool,
     pub hashagg: bool,
     pub material: bool,
     pub partition_pruning: bool,
@@ -78,6 +79,7 @@ impl Default for Enable {
             sort: true,
             nestloop: true,
             hashjoin: true,
+            mergejoin: true,
             hashagg: true,
             material: true,
             partition_pruning: true,
@@ -106,6 +108,7 @@ impl<'a> Env<'a> {
                 sort: g.bool("enable_sort"),
                 nestloop: g.bool("enable_nestloop"),
                 hashjoin: g.bool("enable_hashjoin"),
+                mergejoin: g.bool("enable_mergejoin"),
                 hashagg: g.bool("enable_hashagg"),
                 material: g.bool("enable_material"),
                 partition_pruning: g.bool("enable_partition_pruning"),
@@ -156,6 +159,9 @@ impl PartialEq for PathKey {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Want {
     pub pathkeys: Vec<PathKey>,
+    /// Ascending orders on these expressions (by these btree opfamilies)
+    /// could feed a merge join (`pathkeys_useful_for_merging`).
+    pub merge: Vec<(Expr, Oid)>,
     pub limit: Option<cost::LimitArgs>,
     pub width: i32,
 }
@@ -300,6 +306,37 @@ pub(crate) fn best_scan(
     want: &Want,
     r: &ScanRel,
 ) -> Result<(Plan, bool)> {
+    rel_paths(cat, env, want, r, |rel, paths| {
+        let (best, sorted) = rel.choose(&paths);
+        (rel.create_plan(&best), sorted)
+    })
+}
+
+/// The paths `add_path` keeps for `r` (no ORDER BY or LIMIT in `want`),
+/// cheapest total first, as plans with their pathkeys and disabled
+/// nodes: what a join search starts from.
+pub(crate) fn scan_paths(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    want: &Want,
+    r: &ScanRel,
+) -> Result<Vec<(Plan, Vec<PathKey>, u32)>> {
+    rel_paths(cat, env, want, r, |rel, mut paths| {
+        let best = paths.remove(cheapest(&paths));
+        std::iter::once(best)
+            .chain(paths)
+            .map(|p| (rel.create_plan(&p), p.pathkeys.clone(), p.disabled))
+            .collect()
+    })
+}
+
+fn rel_paths<T>(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    want: &Want,
+    r: &ScanRel,
+    f: impl FnOnce(&Rel, Vec<Path>) -> T,
+) -> Result<T> {
     let cur = cat
         .locator(env.cluster, r.relid)
         .and_then(|l| env.cluster.nblocks(l))
@@ -333,8 +370,7 @@ pub(crate) fn best_scan(
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
     rel.index_paths(&mut paths);
-    let (best, sorted) = rel.choose(&paths);
-    Ok((rel.create_plan(&best), sorted))
+    Ok(f(&rel, paths))
 }
 
 /// Restriction clauses `expr = constant` by a btree equality: the
@@ -1030,7 +1066,16 @@ impl Rel<'_, '_> {
         } else {
             keys.iter().zip(want).take_while(|(a, b)| a == b).count()
         };
-        keys.into_iter().take(n).collect()
+        // pathkeys_useful_for_merging (right_merge_direction: ascending)
+        let merge = keys
+            .iter()
+            .take_while(|k| {
+                !k.reverse
+                    && (self.want.merge.iter())
+                        .any(|(e, f)| *f == k.opfamily && same_expr(e, &k.expr))
+            })
+            .count();
+        keys.into_iter().take(n.max(merge)).collect()
     }
 
     /// `check_index_only`.
@@ -1064,7 +1109,8 @@ impl Rel<'_, '_> {
     ) -> Vec<IndexPath> {
         let ix = &self.indexes[ixno];
         let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
-        let useful_possible = !bitmap && !self.want.pathkeys.is_empty();
+        let useful_possible =
+            !bitmap && !(self.want.pathkeys.is_empty() && self.want.merge.is_empty());
         let fwd_keys = if useful_possible {
             self.useful_pathkeys(self.index_pathkeys(ix, false))
         } else {

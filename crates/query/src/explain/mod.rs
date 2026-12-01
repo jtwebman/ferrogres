@@ -969,6 +969,7 @@ impl<'a> Ex<'a> {
                 }
                 Plan::NestLoop { .. } => ("Nested Loop".into(), "Nested Loop", None, None),
                 Plan::HashJoin { .. } => ("Hash".into(), "Hash Join", None, None),
+                Plan::MergeJoin { .. } => ("Merge".into(), "Merge Join", None, None),
                 Plan::Hash { .. } => ("Hash".into(), "Hash", None, None),
                 Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
                 Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
@@ -1074,7 +1075,9 @@ impl<'a> Ex<'a> {
         }
         self.target_rel(p, lvl);
         match p {
-            Plan::NestLoop { jointype, .. } | Plan::HashJoin { jointype, .. } => {
+            Plan::NestLoop { jointype, .. }
+            | Plan::HashJoin { jointype, .. }
+            | Plan::MergeJoin { jointype, .. } => {
                 let jt = match jointype {
                     JoinType::Inner => "Inner",
                     JoinType::Left => "Left",
@@ -1130,6 +1133,7 @@ impl<'a> Ex<'a> {
             Plan::Sort { .. } => !en.sort,
             Plan::NestLoop { .. } => !en.nestloop,
             Plan::HashJoin { .. } => !en.hashjoin,
+            Plan::MergeJoin { .. } => !en.mergejoin,
             Plan::Material { .. } => !en.material,
             _ => false,
         };
@@ -1160,7 +1164,12 @@ impl<'a> Ex<'a> {
             self.show_tlist(&sh);
         }
         // ponytail: inner_unique is never proven (innerrel_is_unique)
-        if !text && matches!(p, Plan::NestLoop { .. } | Plan::HashJoin { .. }) {
+        if !text
+            && matches!(
+                p,
+                Plan::NestLoop { .. } | Plan::HashJoin { .. } | Plan::MergeJoin { .. }
+            )
+        {
             self.out.boolean("Inner Unique", false);
         }
         self.show_details(&sh);
@@ -1655,7 +1664,14 @@ impl<'a> Ex<'a> {
             }
             Plan::HashJoin {
                 jointype,
-                hashclauses,
+                hashclauses: conds,
+                joinqual,
+                qual,
+                ..
+            }
+            | Plan::MergeJoin {
+                jointype,
+                mergeclauses: conds,
                 joinqual,
                 qual,
                 ..
@@ -1667,7 +1683,12 @@ impl<'a> Ex<'a> {
                 } else {
                     fq.extend(merged);
                 }
-                self.show_qual_sorted("Hash Cond", &own(hashclauses), upper, false);
+                let label = if matches!(p, Plan::HashJoin { .. }) {
+                    "Hash Cond"
+                } else {
+                    "Merge Cond"
+                };
+                self.show_qual_sorted(label, &own(conds), upper, false);
                 self.show_qual("Join Filter", &jq, upper);
                 if !jq.is_empty() {
                     self.show_count("Rows Removed by Join Filter", 1, sh);
@@ -2015,12 +2036,18 @@ impl<'a> Estimator<'a> {
                 own(qual, &mut v);
             }
             Plan::HashJoin {
-                hashclauses,
+                hashclauses: conds,
+                joinqual,
+                qual,
+                ..
+            }
+            | Plan::MergeJoin {
+                mergeclauses: conds,
                 joinqual,
                 qual,
                 ..
             } => {
-                own(hashclauses, &mut v);
+                own(conds, &mut v);
                 own(joinqual, &mut v);
                 own(qual, &mut v);
             }
@@ -2038,7 +2065,9 @@ impl<'a> Estimator<'a> {
     fn children(&self, sh: &Shown<'a>) -> Vec<(&'a Plan, usize, &'static str)> {
         let (p, lvl) = (sh.p, sh.lvl);
         match p {
-            Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
+            Plan::NestLoop { outer, inner, .. }
+            | Plan::HashJoin { outer, inner, .. }
+            | Plan::MergeJoin { outer, inner, .. } => {
                 vec![(outer, lvl, "Outer"), (inner, lvl, "Inner")]
             }
             Plan::SetOp { left, right, .. } => vec![(left, lvl, "Outer"), (right, lvl, "Inner")],
@@ -2337,7 +2366,45 @@ impl<'a> Estimator<'a> {
                 e.startup = e.total;
                 e
             }
-            Plan::Material { child } => cp.material(self.est(child, lvl)),
+            Plan::MergeJoin {
+                jointype,
+                outer,
+                inner,
+                mergeclauses,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let o = self.est(outer, lvl);
+                let (i, mat) = match &**inner {
+                    Plan::Material {
+                        child,
+                        for_merge: true,
+                    } => (self.est(child, lvl), true),
+                    _ => (self.est(inner, lvl), false),
+                };
+                let mc: Vec<&Expr> = mergeclauses.iter().collect();
+                let mut jq: Vec<&Expr> = mc.iter().copied().chain(joinqual).collect();
+                let mut fq: Vec<&Expr> = qual.iter().collect();
+                if *jointype == JoinType::Inner {
+                    jq.extend(merged.iter().copied());
+                } else {
+                    fq.extend(merged.iter().copied());
+                }
+                let rows = self.join_rows(*jointype, o.rows, i.rows, &jq, &fq, lvl);
+                let others: Vec<&Expr> = jq[mc.len()..].iter().chain(&fq).copied().collect();
+                let (bare, m, _) = self.mergejoin_est(o, i, &mc, &others, rows, lvl);
+                if mat { m } else { bare }
+            }
+            Plan::Material {
+                child,
+                for_merge: true,
+            } => {
+                let mut e = self.est(child, lvl);
+                e.total += cp.cpu_operator_cost * e.rows;
+                e
+            }
+            Plan::Material { child, .. } => cp.material(self.est(child, lvl)),
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
             Plan::Limit {
                 offset,
@@ -2610,6 +2677,7 @@ impl<'a> Estimator<'a> {
                 | Plan::WorkTableScan { .. }
                 | Plan::NestLoop { .. }
                 | Plan::HashJoin { .. }
+                | Plan::MergeJoin { .. }
         );
         if !quals_done && !merged.is_empty() {
             let qc = self.qual_cost(merged.iter().copied());
@@ -2694,6 +2762,35 @@ impl<'a> Estimator<'a> {
         };
         self.cp
             .hashjoin(o, i, hashclauses.len(), &bucket, hqc, oqc, tuples, rows)
+    }
+
+    /// A merge join's estimates with the inner side read directly and
+    /// through a Material, and whether the Material looks cheaper
+    /// ([`Params::mergejoin`]): `o` and `i` are the inputs as joined
+    /// (sorted), `others` the quals evaluated at the join besides the
+    /// merge clauses, `rows` the join's rows.
+    pub(crate) fn mergejoin_est(
+        &self,
+        o: Est,
+        i: Est,
+        mergeclauses: &[&'a Expr],
+        others: &[&'a Expr],
+        rows: f64,
+        lvl: usize,
+    ) -> (Est, Est, bool) {
+        let sel: f64 = mergeclauses
+            .iter()
+            .map(|c| self.selectivity(&[c], lvl))
+            .product();
+        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        self.cp.mergejoin(
+            o,
+            i,
+            self.qual_cost(mergeclauses.iter().copied()),
+            self.qual_cost(others.iter().copied()),
+            tuples,
+            rows,
+        )
     }
 
     /// `estimate_hash_bucket_stats` without statistics: the fraction of

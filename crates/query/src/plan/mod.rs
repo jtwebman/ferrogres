@@ -613,6 +613,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         want: None,
         presorted: false,
         total_table_pages: 0.0,
+        merge_keys: HashMap::new(),
+        scan_paths: HashMap::new(),
     };
     let cat = p.cat;
 
@@ -1013,6 +1015,10 @@ struct Planner<'a, 'g> {
     presorted: bool,
     /// `total_table_pages`.
     total_table_pages: f64,
+    /// Per relation of a join search: the orders a merge join could use.
+    merge_keys: HashMap<usize, Vec<(Expr, Oid)>>,
+    /// The scan paths of such a relation (`indxpath::scan_paths`).
+    scan_paths: HashMap<usize, Vec<(Plan, Vec<indxpath::PathKey>, u32)>>,
 }
 
 /// A bit of `eval_const_expressions`: immutable built-in functions and
@@ -1905,6 +1911,7 @@ impl Planner<'_, '_> {
             *rti,
             indxpath::Want {
                 pathkeys,
+                merge: Vec::new(),
                 limit,
                 width,
             },
@@ -2092,10 +2099,20 @@ impl Planner<'_, '_> {
                                 total_table_pages: self.total_table_pages,
                                 is_target: rti == self.q.result_relation,
                             };
-                            let w = want.clone().unwrap_or_default();
-                            let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
-                            self.presorted = want.is_some() && sorted;
-                            plan
+                            let mut w = want.clone().unwrap_or_default();
+                            if let Some(m) = self.merge_keys.get(&rti)
+                                && want.is_none()
+                            {
+                                w.merge = m.clone();
+                                let paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                                let plan = paths[0].0.clone();
+                                self.scan_paths.insert(rti, paths);
+                                plan
+                            } else {
+                                let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
+                                self.presorted = want.is_some() && sorted;
+                                plan
+                            }
                         }
                         _ => Plan::SeqScan {
                             scanrelid: rti,
