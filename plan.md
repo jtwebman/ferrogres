@@ -18,6 +18,7 @@ Done means:
 - **Keep the wire protocol, drop the libpq C API.** Every driver (JDBC, psycopg, node-postgres, sqlx) talks the wire protocol, and so do upstream's tests, so the protocol stays, both versions 3.0 and 3.2. The libpq C library and its API go away. We'll write our own Rust client.
 - **`unsafe` is allowed anywhere.** Any module with `unsafe` must have its own fuzz target, and CI checks for it.
 - **Repo is public.** https://github.com/jtwebman/ferrogres
+- **Extras Postgres doesn't have** ship as a built-in extension (`CREATE EXTENSION ferrogres_extras`, own schema), never in `pg_catalog`: the default catalog stays identical to stock (catalog-inspecting tests like opr_sanity), and a future upstream function of the same name can't clash. Check upstream first — e.g. `uuidv7()` already exists in Postgres 18+.
 - **Extensions.**
   - SQL and PL/pgSQL extensions (a `.control` file plus SQL scripts) work through `CREATE EXTENSION`.
   - contrib is ported to Rust as built-ins, like the `regress.so` functions, because check-world tests it.

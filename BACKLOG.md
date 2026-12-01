@@ -660,6 +660,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: similarity/word_similarity/strict_word_similarity, show_trgm, `%`/`<%`/`<<%`/`<->` operators, the GUC thresholds; GIN/GiST opclasses once GIN/GiST exist (Phase 4).
 - done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
 
+### P1-87 uuidv7 / uuidv4 wired in
+- status: todo
+- deps: P1-44
+- owns: crates/query (session fns), crates/types (uuid)
+- do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
+- done when: `uuid.sql` matches stock (random values aside: monotonicity/version/timestamp checks).
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
