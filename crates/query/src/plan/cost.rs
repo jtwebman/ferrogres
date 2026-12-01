@@ -490,3 +490,32 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     }
     n.ceil().min(input_rows).max(1.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Stock's estimates for `t(a int, b text)`, never analyzed (1270 rows).
+    #[test]
+    fn sort_and_limit_match_stock() {
+        let p = Params {
+            seq_page_cost: 1.0,
+            random_page_cost: 4.0,
+            cpu_tuple_cost: 0.01,
+            cpu_operator_cost: 0.0025,
+            work_mem: 4096.0,
+        };
+        let scan = Est {
+            startup: 0.0,
+            total: 22.70,
+            rows: 1270.0,
+            width: 36,
+        };
+        let f = |e: Est| format!("{:.2}..{:.2} rows={:.0}", e.startup, e.total, e.rows);
+        assert_eq!(f(p.sort(scan, None)), "88.17..91.35 rows=1270");
+        let top3 = p.sort(scan, Some(3.0));
+        assert_eq!(f(top3), "39.11..42.29 rows=1270");
+        assert_eq!(f(p.limit(top3, None, Some(Some(3.0)))), "39.11..39.12 rows=3");
+        assert_eq!(clamp_row_est(1270.0 * DEFAULT_EQ_SEL), 6.0);
+    }
+}
