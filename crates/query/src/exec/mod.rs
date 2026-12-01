@@ -653,6 +653,7 @@ impl<'a> NestLoop<'a> {
             }
             let outer = self.cur.as_ref().unwrap();
             while self.pos < self.inner.len() {
+                cx.check_cancel()?;
                 let j = self.pos;
                 self.pos += 1;
                 let mut row = outer.clone();
