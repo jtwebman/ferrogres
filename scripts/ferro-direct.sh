@@ -26,17 +26,28 @@ tests = [t for l in open(f"{regress}/parallel_schedule") if l.startswith("test:"
 lead = total = full = 0
 rows = []
 for t in tests:
-    exp = open(f"{regress}/expected/{t}.out", errors="replace").read().splitlines()
+    # Same psql invocation as pg_regress (stdin, not -f, so errors have no file prefix).
     try:
-        r = subprocess.run([psql, "-X", "-a", "-q", "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
-                            "-f", f"{regress}/sql/{t}.sql"], capture_output=True, text=True, errors="replace", timeout=60)
-        got = (r.stdout + r.stderr).splitlines()
+        with open(f"{regress}/sql/{t}.sql") as f:
+            r = subprocess.run([psql, "-X", "-a", "-q", "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
+                                "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on"], stdin=f,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=60)
+        got = r.stdout.splitlines()
     except subprocess.TimeoutExpired:
         got = []
-    n = next((i for i, (a, b) in enumerate(zip(exp, got)) if a != b), min(len(exp), len(got)))
-    lead += n; total += len(exp)
-    if got == exp: full += 1
-    rows.append(f"{t} {n}/{len(exp)}{' FULL' if got == exp else ''}")
+    # Upstream allows alternate expected files (t_1.out, ...): score against the best one.
+    best = None
+    for alt in [f"{t}.out"] + [f"{t}_{i}.out" for i in range(1, 10)]:
+        if not os.path.exists(f"{regress}/expected/{alt}"):
+            continue
+        exp = open(f"{regress}/expected/{alt}", errors="replace").read().splitlines()
+        n = next((i for i, (a, b) in enumerate(zip(exp, got)) if a != b), min(len(exp), len(got)))
+        if best is None or (got == exp, n) > (best[2], best[0]):
+            best = (n, len(exp), got == exp)
+    n, ln, ok = best
+    lead += n; total += ln
+    if ok: full += 1
+    rows.append(f"{t} {n}/{ln}{' FULL' if ok else ''}")
 open(f"{out}/per-file.txt", "w").write("\n".join(rows) + "\n")
 print(f"direct: {full}/{len(tests)} files match fully, {lead}/{total} leading lines (per file: {out}/per-file.txt)")
 PY
