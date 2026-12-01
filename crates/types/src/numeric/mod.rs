@@ -1444,6 +1444,62 @@ pub fn width_bucket_numeric(
         .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))
 }
 
+/// `generate_series_numeric` / `generate_series_step_numeric` (step
+/// defaults to 1): the values from `start` to `stop`.
+pub fn generate_series_numeric(
+    start: &[u8],
+    stop: &[u8],
+    step: Option<&[u8]>,
+) -> Result<impl Iterator<Item = Result<Vec<u8>>> + use<>> {
+    let bad = |n: Num, what: &'static str| -> Result<()> {
+        if !n.is_special() {
+            return Ok(());
+        }
+        let m = match (what, n.is_nan()) {
+            ("start", true) => "start value cannot be NaN",
+            ("start", false) => "start value cannot be infinity",
+            ("stop", true) => "stop value cannot be NaN",
+            ("stop", false) => "stop value cannot be infinity",
+            (_, true) => "step size cannot be NaN",
+            (_, false) => "step size cannot be infinity",
+        };
+        Err(errors::PgError::new(
+            errors::Severity::Error,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            m,
+            vec![],
+        ))
+    };
+    bad(num(start), "start")?;
+    bad(num(stop), "stop")?;
+    let step = match step {
+        Some(s) => {
+            bad(num(s), "step")?;
+            let v = num(s).var();
+            if v.digits.is_empty() {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "step size cannot equal zero"
+                ));
+            }
+            v
+        }
+        None => Var::one(),
+    };
+    let mut current = num(start).var();
+    let stop = num(stop).var();
+    Ok(std::iter::from_fn(move || {
+        let c = cmp_var(&current, &stop);
+        if (step.sign == NUMERIC_POS && c <= 0) || (step.sign == NUMERIC_NEG && c >= 0) {
+            let r = make_result(&current);
+            current = add_var(&current, &step);
+            Some(r)
+        } else {
+            None
+        }
+    }))
+}
+
 // ---------- casts ----------
 
 /// `int8_numeric` (also int2/int4: `int64_to_numeric`).
