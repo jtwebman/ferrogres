@@ -20,7 +20,7 @@ agent picks up from it, so keep it current.
    tasks instead of half-finishing them. Blocked on a human decision? Put it under
    `## Questions` in `BACKLOG.md` and move on to something else.
 
-At most three agents work at once. An agent working a task must not start sub-agents of its own.
+At most two agents work at once. An agent working a task must not start sub-agents of its own.
 
 ## Code rules
 
@@ -75,7 +75,7 @@ Tasks marked `doing` may have unmerged work in `.claude/worktrees/agent-*` (bran
 
 The lead session coordinates; agents do the tasks in git worktrees.
 
-- Up to 3 agents at once, each in its own worktree (`isolation: worktree`). Agents never
+- Up to 2 agents at once, each in its own worktree (`isolation: worktree`). Agents never
   start sub-agents.
 - **Model per task:** Sonnet for well-specified work (type ports, built-in functions,
   wiring tasks with a recipe in the backlog, test/infra fixes). Opus for design-heavy work

@@ -661,7 +661,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
 
 ### P1-87 uuidv7 / uuidv4 wired in
-- status: doing (agent p1-domains, with P1-91)
+- status: todo
 - deps: P1-44
 - owns: crates/query (session fns), crates/types (uuid)
 - do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
@@ -689,7 +689,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: core non-pruning cases of `create_table.sql`/`insert.sql`/`partition_info.sql` partition sections match stock.
 
 ### P1-91 CREATE DOMAIN
-- status: doing (agent p1-domains)
+- status: todo
 - deps: P1-62, P1-31
 - owns: crates/catalog (pg_type typtype d, pg_constraint domain constraints), crates/query (typecmds domain DDL, coercion)
 - do: CREATE DOMAIN (NOT NULL, CHECK, DEFAULT, COLLATE, over base/array/range/composite types), ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT incl. checking existing data), DROP DOMAIN [CASCADE]; pg_type/pg_constraint/pg_depend rows identical to stock (`typecmds.c` DefineDomain/AlterDomain*); domain constraints enforced on INSERT/UPDATE/COPY/casts/function args with stock's errors (`value for domain %s violates check constraint "%s"`). Split out of P1-77. ~280 regress errors.
