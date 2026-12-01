@@ -42,6 +42,8 @@ pub struct Session {
     pub query: query::Session,
     /// What all sessions share (other sessions, for DROP DATABASE).
     pub shared: Arc<Shared>,
+    /// The armed `statement_timeout`: set the flag to disarm it.
+    pub timer: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
 }
 
 struct Conn<S> {
@@ -198,13 +200,18 @@ fn run<S: Read + Write>(
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let (mut user, mut database) = (String::new(), String::new());
     let mut options = Vec::new();
+    let mut switches = Vec::new();
     let mut unrecognized = Vec::new();
     for (k, v) in params {
         match &k[..] {
             b"user" => user = text(&v),
             b"database" => database = text(&v),
-            // ponytail: no walsender, no `options` (backend switches) yet.
-            b"replication" | b"options" => {}
+            // ponytail: no walsender.
+            b"replication" => {}
+            b"options" => match startup_switches(&text(&v)) {
+                Ok(o) => switches = o,
+                Err(e) => return c.report(&e),
+            },
             k if k.starts_with(b"_pq_.") => unrecognized.push(k.to_vec()),
             _ => options.push((text(&k), text(&v))),
         }
@@ -226,6 +233,9 @@ fn run<S: Read + Write>(
     if database.is_empty() {
         database = user.clone();
     }
+    // Switches from `options` come before the other settings.
+    switches.append(&mut options);
+    let options = switches;
     truncate_name(&mut user);
     truncate_name(&mut database);
 
@@ -309,6 +319,7 @@ fn run<S: Read + Write>(
         flags: flags.clone(),
         query: query::Session::new(pid),
         shared: shared.clone(),
+        timer: None,
     };
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
@@ -338,6 +349,70 @@ fn run<S: Read + Write>(
     // shutdown finds none running.
     drop(sess);
     r
+}
+
+/// The `options` startup parameter (postinit.c `pg_split_opts`, then
+/// `process_postgres_switches`): `-c name=value` and `--name=value`.
+// ponytail: the single-letter switches (-B, -e, -F, -S, ...) are rejected.
+fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
+    // pg_split_opts: words split at unescaped blanks, backslash escapes.
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let (mut escape, mut any) = (false, false);
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() && !escape {
+            if any {
+                words.push(std::mem::take(&mut cur));
+            }
+            any = false;
+            continue;
+        }
+        any = true;
+        if !escape && ch == '\\' {
+            escape = true;
+        } else {
+            escape = false;
+            cur.push(ch);
+        }
+    }
+    if any {
+        words.push(cur);
+    }
+    let fatal = |msg: &'static str, arg: String| {
+        PgError::new(
+            Severity::Fatal,
+            sqlstate::SYNTAX_ERROR,
+            msg,
+            errors::args![arg],
+        )
+    };
+    let mut out = Vec::new();
+    let mut it = words.into_iter();
+    while let Some(w) = it.next() {
+        let (opt, long) = if let Some(l) = w.strip_prefix("--") {
+            (l.to_string(), true)
+        } else if let Some(c) = w.strip_prefix("-c") {
+            let v = match c {
+                "" => it.next().ok_or_else(|| {
+                    fatal("invalid command-line argument for server process: %s", w.clone())
+                        .hint("Try \"%s --help\" for more information.", errors::args!["postgres"])
+                })?,
+                c => c.to_string(),
+            };
+            (v, false)
+        } else {
+            return Err(
+                fatal("invalid command-line argument for server process: %s", w)
+                    .hint("Try \"%s --help\" for more information.", errors::args!["postgres"]),
+            );
+        };
+        match crate::dbcommands::parse_long_option(&opt) {
+            (name, Some(v)) => out.push((name, v.to_string())),
+            (name, None) if long => return Err(fatal("--%s requires a value", name)),
+            (name, None) => return Err(fatal("-c %s requires a value", name)),
+        }
+    }
+    Ok(out)
 }
 
 /// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
@@ -487,6 +562,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         let r = match msg {
             F::Query(q) => {
                 sess.flags.cancel.store(false, Ordering::SeqCst);
+                sess.flags.timeout.store(false, Ordering::SeqCst);
                 send_ready = true;
                 sess.simple_query(out, &q)
             }

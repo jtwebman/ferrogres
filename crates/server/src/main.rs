@@ -34,6 +34,8 @@ pub struct Flags {
     pub cancel: AtomicBool,
     /// Shutdown: end the session with a FATAL.
     pub terminate: AtomicBool,
+    /// `statement_timeout` expired (and set `cancel`).
+    pub timeout: AtomicBool,
 }
 
 /// A live session as other threads see it.

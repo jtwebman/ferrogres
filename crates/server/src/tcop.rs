@@ -249,7 +249,14 @@ impl Session {
 
     /// The error path of `PostgresMain`: report, then abort the current
     /// transaction (or mark the block failed).
-    pub fn error(&mut self, out: &mut Vec<u8>, e: PgError) {
+    pub fn error(&mut self, out: &mut Vec<u8>, mut e: PgError) {
+        self.disarm_timeout();
+        if e.code == sqlstate::QUERY_CANCELED && self.flags.timeout.swap(false, Ordering::SeqCst) {
+            e = error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to statement timeout"
+            );
+        }
         self.send_notices(out);
         B::from_error(&e).encode(out);
         self.xact.abort_current(&mut self.guc);
@@ -257,8 +264,43 @@ impl Session {
         self.send_notices(out);
     }
 
+    /// `enable_statement_timeout`: cancel the running statement after
+    /// `statement_timeout` ms, unless already armed.
+    fn arm_timeout(&mut self) {
+        let ms = self.guc.int("statement_timeout");
+        if ms <= 0 || self.timer.is_some() {
+            return;
+        }
+        let st = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (st2, flags) = (st.clone(), self.flags.clone());
+        // ponytail: a thread per statement; a shared timer wheel if
+        // statement_timeout on busy servers ever matters.
+        std::thread::spawn(move || {
+            let (m, cv) = &*st2;
+            let done = m.lock().unwrap_or_else(|e| e.into_inner());
+            let dur = std::time::Duration::from_millis(ms as u64);
+            let (done, _) = cv
+                .wait_timeout_while(done, dur, |d| !*d)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*done {
+                flags.timeout.store(true, Ordering::SeqCst);
+                flags.cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        self.timer = Some(st);
+    }
+
+    /// `disable_statement_timeout`.
+    fn disarm_timeout(&mut self) {
+        if let Some(st) = self.timer.take() {
+            *st.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            st.1.notify_one();
+        }
+    }
+
     /// `start_xact_command`.
     fn start_xact_command(&mut self) {
+        self.arm_timeout();
         if !self.xact_started {
             self.xact.start_command(&mut self.guc);
             self.xact_started = true;
@@ -269,6 +311,7 @@ impl Session {
 
     /// `finish_xact_command`.
     fn finish_xact_command(&mut self) -> Result<(), PgError> {
+        self.disarm_timeout();
         if self.xact_started {
             self.xact.commit_command(&mut self.guc)?;
             self.xact_started = false;
@@ -346,6 +389,8 @@ impl Session {
                 self.finish_xact_command()?;
             } else {
                 self.xact.command_counter_increment()?;
+                // Each statement of the string gets its own timeout.
+                self.disarm_timeout();
             }
             B::CommandComplete(done.tag.into_bytes()).encode(out);
         }
