@@ -128,19 +128,31 @@ impl Clog {
 
     /// `TransactionIdSetTreeStatus` for a top-level xid without subxacts.
     pub fn set(&self, smgr: &Smgr, xid: TransactionId, status: XidStatus) -> Result<()> {
+        self.set_tree(smgr, &[xid], status)
+    }
+
+    /// `TransactionIdSetTreeStatus`: a transaction and its subtransactions
+    /// (`xids`, top first) all at once. Stock goes through `SUB_COMMITTED`
+    /// when they span pages so readers never see half a commit; holding
+    /// the one lock for all of them does the same here.
+    pub fn set_tree(&self, smgr: &Smgr, xids: &[TransactionId], status: XidStatus) -> Result<()> {
         let mut p = self.lock();
-        p.page(smgr, xid)?;
-        let pageno = page_no(xid);
-        let (byte, shift) = bits(xid);
         let v = match status {
             XidStatus::InProgress => 0,
             XidStatus::Committed => 1,
             XidStatus::Aborted => 2,
             XidStatus::SubCommitted => 3,
         };
-        let b = &mut p.pages.get_mut(&pageno).unwrap()[byte];
-        *b = (*b & !(3 << shift)) | (v << shift);
-        p.dirty.insert(pageno);
+        for &xid in xids {
+            p.page(smgr, xid)?;
+        }
+        for &xid in xids {
+            let pageno = page_no(xid);
+            let (byte, shift) = bits(xid);
+            let b = &mut p.pages.get_mut(&pageno).unwrap()[byte];
+            *b = (*b & !(3 << shift)) | (v << shift);
+            p.dirty.insert(pageno);
+        }
         Ok(())
     }
 

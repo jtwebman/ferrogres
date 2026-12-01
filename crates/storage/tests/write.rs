@@ -465,7 +465,7 @@ fn mvcc_rules() {
     a.command_counter_increment().unwrap();
     let before = b.snapshot();
     assert_eq!(ids(&b, &before), [1, 2]);
-    assert!(before.xid_in_snapshot(a.xid_if_any().unwrap()));
+    assert!(before.xid_in_snapshot(&c, a.xid_if_any().unwrap()));
     // a deletes row 1; b trying to delete it too is blocked by a running xact.
     let row1 = b
         .scan(t.loc, &before)
@@ -518,6 +518,111 @@ fn mvcc_rules() {
     c.shutdown().unwrap();
     s.start();
     assert_eq!(s.psql("select id from t order by id"), "2\n12\n");
+    s.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn subtransactions() {
+    let Some(s) = Stock::init("subx") else { return };
+    s.start();
+    s.psql("create table t (id int, name text, big int8, n int2, f float8, b bool, c char(5), v varchar(10), nm name)");
+    s.psql("insert into t (id) values (1)");
+    let t = describe(&s);
+    s.stop();
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let row = |id: i32| {
+        let id = id.to_string();
+        t.row(&[Some(&id), None, None, None, None, None, None, None, None])
+    };
+    let ids = |x: &Transaction| -> Vec<i32> {
+        let mut v: Vec<i32> = x
+            .scan(t.loc, &x.snapshot())
+            .unwrap()
+            .map(|r| id_of(&t, &r.unwrap().deform(x.cluster(), &t.desc).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let a = Transaction::start(&c);
+    heapam::insert(&a, t.loc, &t.desc, &row(2)).unwrap();
+    let top = a.xid_if_any().unwrap();
+    // RELEASE keeps the row, with the subxact's own xid.
+    a.begin_sub();
+    heapam::insert(&a, t.loc, &t.desc, &row(3)).unwrap();
+    let sub3 = a.xid_if_any().unwrap();
+    assert!(sub3 > top && a.is_current(sub3));
+    a.commit_sub();
+    assert!(a.is_current(sub3));
+    // ROLLBACK TO drops it.
+    a.begin_sub();
+    heapam::insert(&a, t.loc, &t.desc, &row(4)).unwrap();
+    let sub4 = a.xid_if_any().unwrap();
+    a.abort_sub().unwrap();
+    assert!(!a.is_current(sub4) && !c.xid_in_progress(sub4));
+    // A released child of a rolled-back savepoint goes with it.
+    a.begin_sub();
+    a.begin_sub();
+    heapam::insert(&a, t.loc, &t.desc, &row(5)).unwrap();
+    a.commit_sub();
+    a.abort_sub().unwrap();
+    // A rolled-back delete leaves the row.
+    a.command_counter_increment().unwrap();
+    let tid1 = a
+        .scan(t.loc, &a.snapshot())
+        .unwrap()
+        .map(|r| r.unwrap())
+        .find(|r| id_of(&t, &r.deform(&c, &t.desc).unwrap()) == 1)
+        .unwrap()
+        .tid;
+    a.begin_sub();
+    heapam::delete(&a, t.loc, tid1).unwrap().unwrap();
+    a.command_counter_increment().unwrap();
+    assert_eq!(ids(&a), [2, 3]);
+    a.abort_sub().unwrap();
+    a.command_counter_increment().unwrap();
+    assert_eq!(ids(&a), [1, 2, 3]);
+    // More subxacts than the proc array caches: the rest via pg_subtrans.
+    let b = Transaction::start(&c);
+    let mut last = 0;
+    for i in 0..140 {
+        a.begin_sub();
+        heapam::insert(&a, t.loc, &t.desc, &row(100 + i)).unwrap();
+        last = a.xid_if_any().unwrap();
+        if i % 2 == 0 {
+            a.commit_sub();
+        } else {
+            a.abort_sub().unwrap();
+        }
+    }
+    a.begin_sub();
+    a.begin_sub();
+    heapam::insert(&a, t.loc, &t.desc, &row(300)).unwrap();
+    let deep = a.xid_if_any().unwrap();
+    assert!(c.xid_in_progress(deep) && c.xid_in_progress(last - 1));
+    assert!(!c.xid_in_progress(last));
+    let bs = b.snapshot();
+    assert!(bs.suboverflowed && bs.xid_in_snapshot(&c, deep));
+    assert_eq!(ids(&b), [1]);
+    a.commit_sub();
+    a.commit_sub();
+    a.command_counter_increment().unwrap();
+    let mut want = vec![1, 2, 3];
+    want.extend((100..240).step_by(2));
+    want.push(300);
+    assert_eq!(ids(&a), want);
+    a.commit().unwrap();
+    assert_eq!(ids(&b), want);
+    drop(b);
+
+    c.shutdown().unwrap();
+    s.start();
+    let got: Vec<i32> = s
+        .psql("select id from t order by id")
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(got, want);
     s.stop();
     let _ = std::fs::remove_dir_all(&s.dir);
 }

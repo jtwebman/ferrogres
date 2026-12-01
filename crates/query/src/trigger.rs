@@ -11,8 +11,7 @@
 //!
 //! Not here yet: transition tables (REFERENCING: the catalog rows are
 //! made, firing such a trigger is an error), row triggers on partitioned
-//! tables, event triggers, savepoints forgetting the deferred events
-//! queued since them.
+//! tables, event triggers.
 
 use crate::QueryCtx;
 use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
@@ -1003,6 +1002,7 @@ impl RelTriggers {
 }
 
 /// One queued AFTER trigger call (`AfterTriggerEvent`).
+#[derive(Clone)]
 pub(crate) struct AfterEvent {
     rt: Rc<RelTriggers>,
     trig: usize,
@@ -1011,6 +1011,8 @@ pub(crate) struct AfterEvent {
     new: Option<Row>,
     /// The new row's tid (an RI check skips a row that is gone by then).
     new_tid: Option<storage::Tid>,
+    /// The subtransaction that queued it: rolling that back drops it.
+    subid: storage::SubTransactionId,
 }
 
 impl AfterEvent {
@@ -1026,6 +1028,9 @@ impl AfterEvent {
     }
 }
 
+/// SET CONSTRAINTS name: (constraint OID, deferred).
+type ByCon = Vec<(Oid, bool)>;
+
 /// The deferred after-trigger events of a transaction and its SET
 /// CONSTRAINTS state (`afterTriggers.events`, `afterTriggers.state`).
 #[derive(Default)]
@@ -1040,7 +1045,10 @@ pub(crate) struct Deferred {
     /// SET CONSTRAINTS ALL.
     all: Option<bool>,
     /// SET CONSTRAINTS name: (constraint OID, deferred).
-    by_con: Vec<(Oid, bool)>,
+    by_con: ByCon,
+    /// The SET CONSTRAINTS state before a subtransaction first changed
+    /// it (`trans_stack[].state`), back when that rolls back.
+    saved: Vec<(storage::SubTransactionId, Option<bool>, ByCon)>,
 }
 
 impl Deferred {
@@ -1066,6 +1074,16 @@ fn deferred_state<'s>(
             ..Default::default()
         };
     }
+    // AfterTriggerEndSubXact(false), done lazily: forget what rolled-back
+    // subtransactions queued and set.
+    while let Some((id, all, by_con)) = d.saved.last().cloned()
+        && !x.subid_live(id)
+    {
+        d.saved.pop();
+        d.all = all;
+        d.by_con = by_con;
+    }
+    d.events.retain(|e| x.subid_live(e.subid));
     d
 }
 
@@ -1136,6 +1154,7 @@ impl AfterQueue {
                 old: old.cloned(),
                 new: new.cloned(),
                 new_tid: tids.1,
+                subid: cx.xact.subid(),
             };
             if t.row.tgdeferrable
                 && let Some(env) = cx.io.env
@@ -1197,7 +1216,16 @@ pub(crate) fn fire_deferred(cx: &ExecCx, all: bool) -> Result<()> {
         if due.is_empty() {
             return Ok(());
         }
-        AfterQueue(due).fire(cx)?;
+        // A failure leaves them queued: when an exception block or
+        // ROLLBACK TO catches it they are due again (stock un-marks the
+        // events fired in the failed subtransaction).
+        let back: Vec<AfterEvent> = due.clone();
+        if let Err(e) = AfterQueue(due).fire(cx) {
+            let mut d = deferred_state(env.session, cx.xact);
+            let rest = std::mem::replace(&mut d.events, back);
+            d.events.extend(rest);
+            return Err(e);
+        }
     }
 }
 
@@ -1251,6 +1279,11 @@ pub(crate) fn set_constraints(ctx: &QueryCtx, s: &ast::ConstraintsSetStmt) -> Re
     }
     {
         let mut d = deferred_state(ctx.session, ctx.xact);
+        let subid = ctx.xact.subid();
+        if ctx.xact.nest_level() > 0 && d.saved.last().is_none_or(|e| e.0 != subid) {
+            let saved = (subid, d.all, d.by_con.clone());
+            d.saved.push(saved);
+        }
         if s.constraints.is_empty() {
             d.by_con.clear();
             d.all = Some(s.deferred);

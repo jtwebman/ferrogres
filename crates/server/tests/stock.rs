@@ -2647,3 +2647,64 @@ fn explainfix() {
         );
     }
 }
+
+/// P2-7: `sql/subxact.sql` (savepoints of upstream transactions.sql,
+/// exception blocks of plpgsql_trap.sql and plpgsql.sql) through psql on
+/// fresh stock and ferrogres folders: identical output.
+#[test]
+fn subxact() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "subxact.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "subxact.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/subxact.stock"), &a);
+        let _ = std::fs::write(format!("{d}/subxact.ours"), &b);
+    }
+    assert!(
+        a.contains("caught foreign_key_violation") && a.contains("savepoint \"a\" does not exist"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "subxact.sql: {}", first_diff(&a, &b));
+}
+
+/// P2-7: after a mix of RELEASE and ROLLBACK TO (and exception blocks) in
+/// ferrogres and a clean shutdown, stock opens the folder, reads our
+/// `pg_xact` and sees exactly the rows that stand.
+#[test]
+fn stock_reads_subxacts() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut ours = Server::start(&bin, false, next_tag());
+    let out = ours.psql(&[
+        "-c",
+        "create table t (a int)",
+        "-c",
+        "begin; insert into t values (1); savepoint a; insert into t values (2); release a; \
+         savepoint b; insert into t values (3); savepoint c; insert into t values (4); release c; \
+         rollback to b; insert into t values (5); savepoint d; delete from t where a = 1; \
+         rollback to d; update t set a = 6 where a = 5; commit",
+        "-c",
+        "begin; insert into t values (7); savepoint a; insert into t values (8); rollback",
+        "-c",
+        "do $$ begin for i in 10..109 loop begin insert into t values (i); \
+         if i % 2 = 1 then perform 1/0; end if; exception when others then null; end; end loop; end $$",
+    ]);
+    assert!(!out.contains("ERROR"), "{out}");
+    stock_on_our_folder(&bin, &mut ours);
+    let out = ours.psql(&[
+        "-At",
+        "-c",
+        "select string_agg(a::text, ',' order by a) from t",
+    ]);
+    let evens: Vec<String> = (10..110).step_by(2).map(|i| i.to_string()).collect();
+    assert_eq!(out, format!("1,2,6,{}\n", evens.join(",")));
+}

@@ -1376,19 +1376,21 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             Some(ex) => {
                 self.err_text = Some("during statement block entry");
-                // ponytail: no subtransactions (P2-7). Catching an error
-                // is fine if the block wrote nothing; otherwise refused.
-                self.spi.xact.command_counter_increment()?;
-                let cid = self.spi.xact.command_id(false);
+                // The block runs in a subtransaction, rolled back on error.
                 let cat_before = self.cat.clone();
+                let sub = self.spi.begin_subxact();
                 self.err_text = None;
                 match self.exec_stmts(&b.body) {
                     Ok(rc) => {
                         self.err_text = Some("during statement block exit");
+                        self.spi.release_subxact(sub);
                         rc
                     }
                     Err(e) => {
                         let e = self.annotate(e);
+                        self.err_text = Some("during exception cleanup");
+                        self.spi.rollback_subxact(sub)?;
+                        self.cat = cat_before;
                         let Some(handler) = ex
                             .exc_list
                             .iter()
@@ -1396,16 +1398,6 @@ impl<'f, 'a> Estate<'f, 'a> {
                         else {
                             return Err(e);
                         };
-                        self.err_text = Some("during exception cleanup");
-                        self.spi.xact.command_counter_increment()?;
-                        if self.spi.xact.command_id(false) != cid
-                            || !Arc::ptr_eq(&cat_before, &self.cat)
-                        {
-                            return Err(error!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "cannot catch an error after the block made changes: undoing them needs subtransactions, which are not supported yet"
-                            ));
-                        }
                         self.annotated = false;
                         let state = String::from_utf8_lossy(&e.code.0).into_owned();
                         let msg = e.message.render();

@@ -452,13 +452,25 @@ fn get_serial_sequence(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
 /// `text_regclass`: a relation named by text (not an OID).
 fn text_regclass(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let s = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();
-    let relid = if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
-        cx.io
-            .cat
-            .range_var_get_relid(cx.io.sp, None, None, &s, false)?
-    } else {
-        Some(typeio::input(cx.io, oid::REGCLASS, &s, -1)?.as_oid())
+    // textToQualifiedNameList + RangeVarGetRelid(missing_ok = false): a
+    // missing schema is its own error, unlike regclassin's.
+    let names = typeio::qualified_name_list(&s)?;
+    let (cat, schema, rel) = match names.as_slice() {
+        [r] => (None, None, r),
+        [s, r] => (None, Some(s.as_str()), r),
+        [c, s, r] => (Some(c.as_str()), Some(s.as_str()), r),
+        _ => {
+            return Err(errors::error!(
+                errors::sqlstate::SYNTAX_ERROR,
+                "improper relation name (too many dotted names): %s",
+                names.join(".")
+            ));
+        }
     };
+    let relid = cx
+        .io
+        .cat
+        .range_var_get_relid(cx.io.sp, cat, schema, rel, false)?;
     Ok(relid.map(Datum::from_oid))
 }
 

@@ -1,7 +1,7 @@
 -- PL/pgSQL (P1-55): DO blocks, functions, procedures, the statement set,
 -- RAISE, exception blocks, CONTEXT lines, extra checks. Must match stock.
--- Left out: triggers, composite values, COMMIT/ROLLBACK, writes undone by
--- an exception block (subtransactions).
+-- Left out: triggers, composite values, COMMIT/ROLLBACK (exception blocks
+-- that write: subxact.sql).
 do $$ begin raise notice 'hello %', 1+1; end $$;
 create function f1(int) returns int language plpgsql as $$ declare x int := $1; begin x := x * 2; if x > 4 then return x; else return -x; end if; end $$;
 select f1(1), f1(5);

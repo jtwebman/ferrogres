@@ -12,9 +12,8 @@
 //!
 //! Not here yet: transition tables (REFERENCING), event triggers, COMMIT and
 //! ROLLBACK in procedures, composite values crossing into SQL (whole-row
-//! variables as query parameters, `RETURN` of a row expression), and
-//! exception blocks that need a subtransaction to undo writes (P2-7:
-//! catching an error after the block wrote is refused).
+//! variables as query parameters, `RETURN` of a row expression). Exception
+//! blocks run in a subtransaction ([`query::spi::Spi::begin_subxact`]).
 
 pub mod comp;
 pub mod exec;

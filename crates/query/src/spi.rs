@@ -181,6 +181,14 @@ pub struct SpiResult {
     pub processed: u64,
 }
 
+/// An open internal subtransaction ([`Spi::begin_subxact`]).
+#[must_use]
+pub struct SubXact {
+    guc_level: u32,
+    catalog: Option<Arc<CatalogSnapshot>>,
+    catalog_changed: bool,
+}
+
 /// A connection to the executor for procedural code (`SPI_connect`).
 pub struct Spi<'a> {
     pub xact: &'a Transaction,
@@ -285,6 +293,36 @@ impl<'a> Spi<'a> {
             dt: self.dt,
             env: Some(self.env),
         }
+    }
+
+    /// `BeginInternalSubTransaction` (a PL/pgSQL exception block): a
+    /// storage subtransaction and a GUC nest level; the session's catalogs
+    /// as they are now come back if it rolls back.
+    pub fn begin_subxact(&self) -> SubXact {
+        let s = self.session();
+        self.xact.begin_sub();
+        SubXact {
+            guc_level: self.env.guc.guc().new_nest_level(),
+            catalog: s.catalog.borrow().clone(),
+            catalog_changed: s.catalog_changed.get(),
+        }
+    }
+
+    /// `ReleaseCurrentSubTransaction`.
+    pub fn release_subxact(&self, sub: SubXact) {
+        self.env.guc.guc().end_nest_level(true, sub.guc_level);
+        self.xact.commit_sub();
+    }
+
+    /// `RollbackAndReleaseCurrentSubTransaction`: its writes, settings and
+    /// catalog changes are undone (deferred trigger events it queued go
+    /// lazily, see `trigger::deferred_state`).
+    pub fn rollback_subxact(&self, sub: SubXact) -> Result<()> {
+        let s = self.session();
+        self.env.guc.guc().end_nest_level(false, sub.guc_level);
+        *s.catalog.borrow_mut() = sub.catalog;
+        s.catalog_changed.set(sub.catalog_changed);
+        self.xact.abort_sub()
     }
 
     /// Queue a notice (RAISE) to go to the client.
