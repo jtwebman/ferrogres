@@ -409,7 +409,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_function_sql.sql` core cases match stock.
 
 ### P1-51 roles and authorization
-- status: todo
+- status: doing (agent p1-roles)
 - deps: P1-24
 - owns: crates/catalog (pg_authid, pg_auth_members), crates/server, crates/query (ACL checks)
 - do: CREATE/ALTER/DROP ROLE/USER/GROUP, GRANT/REVOKE role membership, SET [SESSION] ROLE / SET SESSION AUTHORIZATION, `current_user`/`session_user` semantics, ACL checks on tables/schemas/functions (`aclchk.c`, `acl.c`: aclitem, `has_*_privilege`), GRANT/REVOKE on objects with pg_class.relacl etc., `permission denied for table %s`.
@@ -472,7 +472,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: reading a table with many external values is O(values), not O(values × toast size).
 
 ### P1-60 VACUUM, ANALYZE, CREATE TABLESPACE (test_setup leftovers)
-- status: doing (agent p1-vacuum)
+- status: done (leftovers → P1-71)
 - deps: P1-24
 - owns: crates/query (utility: vacuum, tablespace), crates/catalog (pg_class stats update, pg_tablespace), crates/storage (tablespace dirs, `pg_tblspc`)
 - do: VACUUM [FULL|FREEZE|VERBOSE|ANALYZE] [tables] parsing/option errors (`vacuum.c` ExecVacuum) and the pg_class update stock does (relpages, reltuples, relallvisible as stock leaves them on a fresh table); no dead-tuple removal yet (P2-9, note it). ANALYZE: accept, update reltuples/relpages; pg_statistic rows are P2-9. CREATE/DROP TABLESPACE incl. `allow_in_place_tablespaces` (`tablespace.c`), pg_tablespace rows identical to stock, smgr paths for non-default tablespaces.
@@ -548,6 +548,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); `Impl::Cx` support in `function()` so config-needing comparison/sort/agg support fns (timestamp vs timestamptz) work; the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
 - done when: timestamp/timestamptz/timetz regress diffs have no date/time-caused hunks left.
 
+### P1-71 VACUUM FULL, ALTER TABLESPACE, tablespace dependencies
+- status: todo
+- deps: P1-60
+- owns: crates/query (vacuum, tablespace), crates/catalog
+- do: VACUUM FULL (rewrite via `catalog::rewrite_table`, reset stats), ALTER TABLE … SET TABLESPACE, ALTER TABLESPACE (rename/owner/options), `temp_tablespaces`, pg_shdepend 't'/'o' rows so DROP TABLESPACE / DROP OWNED see dependents, VACUUM of an inheritance parent includes children, one transaction per table.
+- done when: `tablespace.sql` core cases and `vacuum.sql` non-statistics cases match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -603,6 +610,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-60 VACUUM/ANALYZE (all options + vacuum_rel/analyze_rel warnings, not-in-xact-block/function checks) writes relpages/reltuples/relallvisible/relallfrozen identical to stock for test_setup's tables (no real pruning/VM/pg_statistic → P2-9); CREATE/DROP TABLESPACE incl. in-place, `CREATE TABLE … TABLESPACE`, `default_tablespace`, smgr tablespace dirs. `tests/sql/vacuum.sql` 0 diffs. **pg_regress 27/243.** Leftovers → P1-71. Note: stock's ANALYZE of wide text columns uses a TOAST OID for pg_statistic, so OIDs drift until P2-9.
 - P1-38 date/time wired in: per-statement `DateTimeConfig` (`QueryCtx.dt`/`IoCx.dt`/`analyze::Cx.dt`/`Spi.dt`), shared `TzDb` from `Guc::set_share_dir`, per-session abbrev cache, xact/stmt start times from storage, I/O via `input_with`/`output_with` (DateStyle bug fixed), lookup order builtin_full → builtin → builtin_cx, TimeZone/timezone_abbreviations check hooks, `SET TIME ZONE INTERVAL`, date/time typmods, interval sum/avg, timestamp generate_series. `crates/server/tests/sql/datetime.sql` 0 diffs (simple+extended). date/time/horology now pass; **pg_regress 26/243**. Leftovers (pg_sleep, dt in inlining/PL/pgSQL, Cx comparisons) → P1-70.
 - **MAIN METRIC: pg_regress 22/243.** test_setup blockers left: VACUUM/ANALYZE (→ P1-60), INHERITS (→ P1-61), GRANT ON SCHEMA (P1-51), CREATE TABLESPACE (P1-60), CREATE TYPE enum/range (P1-62), CREATE OPERATOR CLASS (P1-63).
 - P1-52 EXPLAIN (text/JSON/XML/YAML, all options + errors, ruleutils-style deparse incl. stock 19 SubPlan names) and `plan/cost.rs` (costsize.c: seqscan/sort/top-N/limit/agg/group/nestloop/unique/append/setop/SRF costs match stock exactly on unanalyzed tables; size from file length like stock). Planner: HAVING→WHERE, GROUP BY reordered to ORDER BY, explicit Sorts under SetOp. Exact-match blocks: select 0/12, join 3/365, aggregates 2/75 — the rest need hash/merge joins, HashAgg, index scans, stats, constant folding, pull-up (→ P1-26, P1-37, P2-4, P2-9, P1-25, P1-67). No EXPLAIN ANALYZE (→ P1-68). `storage::Cluster::nblocks` added.
