@@ -682,9 +682,15 @@ fn pl_assign_target(ps: &mut ParseState, tl: &mut [TargetEntry], a: Assign) -> R
     if tl.len() != 1 {
         let n = tl.len() as i32;
         return Err(if n == 1 {
-            error!(sqlstate::SYNTAX_ERROR, "assignment source returned %d column", n)
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "assignment source returned %d column", n
+            )
         } else {
-            error!(sqlstate::SYNTAX_ERROR, "assignment source returned %d columns", n)
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "assignment source returned %d columns", n
+            )
         });
     }
     let (ttype, ttypmod) = (a.target.typ(), a.target.typmod());
@@ -717,10 +723,7 @@ fn pl_assign_target(ps: &mut ParseState, tl: &mut [TargetEntry], a: Assign) -> R
         };
         let tloc = a.target.location();
         ps.transform_assigned_target(e, &a.stmt.name, &att, a.indirection, a.target, tloc)?
-    } else if ttype != t
-        && ps.cx.type_is_rowtype(ttype)
-        && ps.cx.type_is_rowtype(t)
-    {
+    } else if ttype != t && ps.cx.type_is_rowtype(ttype) && ps.cx.type_is_rowtype(t) {
         e
     } else {
         match ps.cx.coerce_to_target_type(

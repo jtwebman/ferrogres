@@ -113,12 +113,7 @@ struct Estate<'f, 'a> {
 
 /// `plpgsql_exec_function` (and the inline handler's run): the result
 /// rows and whether they are whole rows.
-pub fn exec_function(
-    func: &Function,
-    spi: Spi,
-    args: Row,
-    set: bool,
-) -> Result<(Vec<Row>, bool)> {
+pub fn exec_function(func: &Function, spi: Spi, args: Row, set: bool) -> Result<(Vec<Row>, bool)> {
     let cat = spi.catalog()?;
     let opts = crate::comp::Options::from_guc(spi.env.guc);
     let mut es = Estate {
@@ -150,9 +145,7 @@ pub fn exec_function(
 /// `exception_matches_conditions`.
 fn matches_conditions(code: SqlState, conds: &[Condition]) -> bool {
     conds.iter().any(|c| match c {
-        Condition::Others => {
-            code != sqlstate::QUERY_CANCELED && code != sqlstate::ASSERT_FAILURE
-        }
+        Condition::Others => code != sqlstate::QUERY_CANCELED && code != sqlstate::ASSERT_FAILURE,
         Condition::State(s) if &s[2..] == b"000" => code.0[..2] == s[..2],
         Condition::State(s) => code.0 == *s,
     })
@@ -259,7 +252,15 @@ impl<'f, 'a> Estate<'f, 'a> {
         with_state(self.spi.session(), |st| st.ctx_stack.pop());
         let mut n = self.spi.session().notices.borrow_mut();
         for x in n.iter_mut().skip(mark) {
-            let mut e = std::mem::replace(x, PgError::new(Severity::Notice, sqlstate::SUCCESSFUL_COMPLETION, "", vec![]));
+            let mut e = std::mem::replace(
+                x,
+                PgError::new(
+                    Severity::Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "",
+                    vec![],
+                ),
+            );
             if spi_ctx {
                 e = add_context(e, spi_context(mode, query));
             }
@@ -269,7 +270,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         if let Ok(c) = self.spi.catalog() {
             self.cat = c;
         }
-        r.map_err(|e| if spi_ctx { spi_error(e, mode, query) } else { e })
+        r.map_err(|e| {
+            if spi_ctx {
+                spi_error(e, mode, query)
+            } else {
+                e
+            }
+        })
     }
 
     /// The level an extra check `bit` reports at: ERROR, WARNING or off.
@@ -303,15 +310,25 @@ impl<'f, 'a> Estate<'f, 'a> {
         if nsrc == ntarget {
             return Ok(());
         }
-        let which = if level == Severity::Error { "extra_errors" } else { "extra_warnings" };
+        let which = if level == Severity::Error {
+            "extra_errors"
+        } else {
+            "extra_warnings"
+        };
         let e = PgError::new(
             level,
             sqlstate::DATATYPE_MISMATCH,
             "number of source and target fields in assignment does not match",
             vec![],
         )
-        .detail("%s check of %s is active.", args!["strict_multi_assignment", which])
-        .hint("Make sure the query returns the exact list of columns.", vec![]);
+        .detail(
+            "%s check of %s is active.",
+            args!["strict_multi_assignment", which],
+        )
+        .hint(
+            "Make sure the query returns the exact list of columns.",
+            vec![],
+        );
         self.report(e)
     }
 
@@ -467,7 +484,12 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// `plpgsql_exec_get_datum_type_info`: type, typmod, collation.
     fn datum_type_info(&self, dno: Dno) -> Result<(Oid, i32, Oid)> {
         match (&self.func.datums[dno], &self.vals[dno]) {
-            (_, Val::Scalar { typ, typmod, coll, .. }) => Ok((*typ, *typmod, *coll)),
+            (
+                _,
+                Val::Scalar {
+                    typ, typmod, coll, ..
+                },
+            ) => Ok((*typ, *typmod, *coll)),
             (nodes::Datum::Rec(r), Val::Rec(v)) => {
                 Ok((v.as_ref().map_or(r.rectypeid, |v| v.typid), -1, 0))
             }
@@ -674,9 +696,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached {
             let fresh = Arc::ptr_eq(&p.plan.catalog, &self.cat)
-                && p.params.iter().all(|&(d, t)| {
-                    self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t
-                });
+                && p.params
+                    .iter()
+                    .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t);
             if fresh {
                 return Ok(p);
             }
@@ -736,7 +758,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         if simple {
             e.simple_in_use.set(true);
         }
-        let r = self.spi_call(mode, &q, spi_ctx, |s| s.spi.execute(&p.plan, &params, limit));
+        let r = self.spi_call(mode, &q, spi_ctx, |s| {
+            s.spi.execute(&p.plan, &params, limit)
+        });
         if simple {
             e.simple_in_use.set(false);
         }
@@ -773,7 +797,17 @@ impl<'f, 'a> Estate<'f, 'a> {
         let (t, m) = (r.columns[0].typ, r.columns[0].typmod);
         match r.rows.len() {
             0 => Ok((None, t, m)),
-            1 => Ok((r.rows.into_iter().next().unwrap().into_iter().next().flatten(), t, m)),
+            1 => Ok((
+                r.rows
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .flatten(),
+                t,
+                m,
+            )),
             _ => Err(query_ctx(error!(
                 sqlstate::CARDINALITY_VIOLATION,
                 "query returned more than one row"
@@ -908,7 +942,15 @@ impl<'f, 'a> Estate<'f, 'a> {
                 step,
                 reverse,
                 body,
-            } => self.exec_fori(label.as_deref(), *var, *lower, *upper, *step, *reverse, body)?,
+            } => self.exec_fori(
+                label.as_deref(),
+                *var,
+                *lower,
+                *upper,
+                *step,
+                *reverse,
+                body,
+            )?,
             StmtKind::ForS {
                 label,
                 var,
@@ -925,7 +967,15 @@ impl<'f, 'a> Estate<'f, 'a> {
                     )
                     .detail("", vec![])
                     .hint("", vec![])
-                    .pipe(|e| add_context(e, Msg { id: "query: %s", args: vec![Arg::from(q)] })));
+                    .pipe(|e| {
+                        add_context(
+                            e,
+                            Msg {
+                                id: "query: %s",
+                                args: vec![Arg::from(q)],
+                            },
+                        )
+                    }));
                 }
                 self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
             }
@@ -1000,7 +1050,13 @@ impl<'f, 'a> Estate<'f, 'a> {
                 params,
                 options,
             } => {
-                self.exec_raise(*level, condname.as_deref(), message.as_deref(), params, options)?;
+                self.exec_raise(
+                    *level,
+                    condname.as_deref(),
+                    message.as_deref(),
+                    params,
+                    options,
+                )?;
                 Rc_::Ok
             }
             StmtKind::Assert { cond, message } => {
@@ -1046,7 +1102,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.eval_processed = r.processed;
                 if *into {
                     let level = strict.then_some(Severity::Error);
-                    self.into_target(*target, *strict, level, false, &r, None)?;
+                    self.assign_into(*target, *strict, level, false, &r, None)?;
                 }
                 Rc_::Ok
             }
@@ -1132,8 +1188,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     } else if v.notnull {
                         return Err(error!(
                             sqlstate::NULL_VALUE_NOT_ALLOWED,
-                            "variable \"%s\" declared NOT NULL cannot default to NULL",
-                            &v.refname
+                            "variable \"%s\" declared NOT NULL cannot default to NULL", &v.refname
                         ));
                     }
                 }
@@ -1518,7 +1573,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         let row = if let Some(d) = retvarno {
             match &self.vals[d] {
-                Val::Scalar { value, typ, typmod, .. } => {
+                Val::Scalar {
+                    value, typ, typmod, ..
+                } => {
                     if func.fn_retistuple {
                         return Err(error!(
                             sqlstate::DATATYPE_MISMATCH,
@@ -1595,7 +1652,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             )
             .detail(
                 "Number of returned columns (%d) does not match expected column count (%d).",
-                vec![Arg::from(r.columns.len() as i32), Arg::from(want.len() as i32)],
+                vec![
+                    Arg::from(r.columns.len() as i32),
+                    Arg::from(want.len() as i32),
+                ],
             ));
         }
         for (i, (c, (t, _))) in r.columns.iter().zip(&want).enumerate() {
@@ -1765,8 +1825,14 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         };
         let proc = self.cat.proc(func.funcid).cloned();
-        let modes = proc.as_ref().and_then(|p| p.proargmodes.clone()).unwrap_or_default();
-        let names = proc.as_ref().and_then(|p| p.proargnames.clone()).unwrap_or_default();
+        let modes = proc
+            .as_ref()
+            .and_then(|p| p.proargmodes.clone())
+            .unwrap_or_default();
+        let names = proc
+            .as_ref()
+            .and_then(|p| p.proargnames.clone())
+            .unwrap_or_default();
         let mut out = Vec::new();
         for (i, m) in modes.iter().enumerate() {
             if !matches!(m, b'o' | b'b') {
@@ -1804,10 +1870,19 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// `exec_check_assignable`.
     fn check_assignable(&self, dno: Dno) -> Result<()> {
         match &self.func.datums[dno] {
-            nodes::Datum::Var(nodes::Var { isconst: true, refname, .. })
-            | nodes::Datum::Rec(nodes::Rec { isconst: true, refname, .. }) => Err(error!(
+            nodes::Datum::Var(nodes::Var {
+                isconst: true,
+                refname,
+                ..
+            })
+            | nodes::Datum::Rec(nodes::Rec {
+                isconst: true,
+                refname,
+                ..
+            }) => Err(error!(
                 sqlstate::ERROR_IN_ASSIGNMENT,
-                "variable \"%s\" is declared CONSTANT", refname.as_str()
+                "variable \"%s\" is declared CONSTANT",
+                refname.as_str()
             )),
             nodes::Datum::RecField(f) => self.check_assignable(f.recparentno),
             _ => Ok(()),
@@ -1815,7 +1890,13 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     /// `exec_stmt_execsql`.
-    fn exec_execsql(&mut self, id: ExprId, into: bool, strict: bool, target: Option<Dno>) -> Result<()> {
+    fn exec_execsql(
+        &mut self,
+        id: ExprId,
+        into: bool,
+        strict: bool,
+        target: Option<Dno>,
+    ) -> Result<()> {
         let too_many = self.xcheck(crate::comp::XCHECK_TOOMANYROWS);
         let (r, _) = self.run_expr(id, 0)?;
         self.eval_processed = r.processed;
@@ -1824,16 +1905,21 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         if into {
             let mod_stmt = matches!(r.kind, SpiKind::Insert | SpiKind::Update | SpiKind::Delete);
-            let level = if strict || mod_stmt { Some(Severity::Error) } else { too_many };
-            self.into_target(target, strict, level, true, &r, Some(id))?;
+            let level = if strict || mod_stmt {
+                Some(Severity::Error)
+            } else {
+                too_many
+            };
+            self.assign_into(target, strict, level, true, &r, Some(id))?;
         } else if r.kind == SpiKind::Select {
-            return Err(
-                error!(sqlstate::SYNTAX_ERROR, "query has no destination for result data")
-                    .hint(
-                        "If you want to discard the results of a SELECT, use PERFORM instead.",
-                        vec![],
-                    ),
-            );
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "query has no destination for result data"
+            )
+            .hint(
+                "If you want to discard the results of a SELECT, use PERFORM instead.",
+                vec![],
+            ));
         }
         Ok(())
     }
@@ -1876,7 +1962,7 @@ impl<'f, 'a> Estate<'f, 'a> {
     /// The INTO part of a statement: check the row count and assign.
     /// `too_many`: the level more than one row reports at; `strict`:
     /// no rows is an error.
-    fn into_target(
+    fn assign_into(
         &mut self,
         target: Option<Dno>,
         strict: bool,
@@ -1910,10 +1996,18 @@ impl<'f, 'a> Estate<'f, 'a> {
         if r.rows.len() > 1
             && let Some(level) = too_many
         {
-            let e = PgError::new(level, sqlstate::TOO_MANY_ROWS, "query returned more than one row", vec![]);
+            let e = PgError::new(
+                level,
+                sqlstate::TOO_MANY_ROWS,
+                "query returned more than one row",
+                vec![],
+            );
             let mut e = detail(self, e)?;
             if hint {
-                e = e.hint("Make sure the query returns a single row, or use LIMIT 1.", vec![]);
+                e = e.hint(
+                    "Make sure the query returns a single row, or use LIMIT 1.",
+                    vec![],
+                );
             }
             self.report(e)?;
         }
@@ -1921,7 +2015,12 @@ impl<'f, 'a> Estate<'f, 'a> {
         self.move_row_or_scalar(target, &r.columns, Some(&row))
     }
 
-    fn move_row_or_scalar(&mut self, target: Dno, cols: &[SpiColumn], row: Option<&Row>) -> Result<()> {
+    fn move_row_or_scalar(
+        &mut self,
+        target: Dno,
+        cols: &[SpiColumn],
+        row: Option<&Row>,
+    ) -> Result<()> {
         self.move_row(target, cols, row)
     }
 
@@ -1953,13 +2052,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         self.spi_call(RawParseMode::Default, &sql, true, |s| {
             let plan = s.spi.prepare(&sql, RawParseMode::Default, Some(&hooks))?;
             for st in &plan.stmts {
-                if let query::spi::SpiStmt::Utility(raw) = st {
-                    if matches!(raw.stmt, ast::Stmt::Transaction(_)) {
-                        return Err(error!(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "EXECUTE of transaction commands is not implemented"
-                        ));
-                    }
+                if let query::spi::SpiStmt::Utility(raw) = st
+                    && matches!(raw.stmt, ast::Stmt::Transaction(_))
+                {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "EXECUTE of transaction commands is not implemented"
+                    ));
                 }
                 if let query::spi::SpiStmt::Planned { .. } = st
                     && is_select_into(&sql)
@@ -2215,7 +2314,10 @@ fn portal_fetch(
             sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cursor can only scan forward"
         )
-        .hint("Declare it with SCROLL option to enable backward scan.", vec![])
+        .hint(
+            "Declare it with SCROLL option to enable backward scan.",
+            vec![],
+        )
     };
     let mut out = Vec::new();
     let mut moved = 0u64;
@@ -2339,7 +2441,12 @@ impl Hooks<'_, '_, '_> {
     }
 
     /// `resolve_column_ref`.
-    fn resolve(&self, cx: &Cx, cref: &ast::ColumnRef, error_if_no_field: bool) -> Result<Option<qn::Expr>> {
+    fn resolve(
+        &self,
+        cx: &Cx,
+        cref: &ast::ColumnRef,
+        error_if_no_field: bool,
+    ) -> Result<Option<qn::Expr>> {
         let f: Vec<Option<&str>> = cref
             .fields
             .iter()

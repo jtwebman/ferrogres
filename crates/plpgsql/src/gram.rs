@@ -27,7 +27,8 @@ pub const CURSOR_OPT_NO_SCROLL: i32 = 0x0004;
 pub const CURSOR_OPT_FAST_PLAN: i32 = 0x0100;
 
 /// The PL/pgSQL condition names and their SQLSTATEs (plerrcodes.h).
-pub const EXCEPTION_LABELS: &[(&str, [u8; 5])] = include!(concat!(env!("OUT_DIR"), "/plerrcodes.rs"));
+pub const EXCEPTION_LABELS: &[(&str, [u8; 5])] =
+    include!(concat!(env!("OUT_DIR"), "/plerrcodes.rs"));
 
 /// What the grammar needs to know about the function being compiled.
 #[derive(Clone, Debug)]
@@ -355,9 +356,14 @@ impl<'a> Compiler<'a> {
     /// `plpgsql_parse_cwordtype`.
     fn parse_cwordtype(&self, idents: &[String]) -> Result<PlType> {
         let (rv, fld) = if idents.len() == 2 {
-            if let Some((it, n)) =
-                ns_lookup(&self.ns, self.ns_top, false, &idents[0], Some(&idents[1]), None)
-                && (it.kind == NsKind::Var || (it.kind == NsKind::Rec && n == 2))
+            if let Some((it, n)) = ns_lookup(
+                &self.ns,
+                self.ns_top,
+                false,
+                &idents[0],
+                Some(&idents[1]),
+                None,
+            ) && (it.kind == NsKind::Var || (it.kind == NsKind::Rec && n == 2))
                 && let Some(t) = self.datum_type(it.itemno)
             {
                 return Ok(t);
@@ -708,9 +714,7 @@ impl<'a> Compiler<'a> {
 
     fn name_of_datum(t: &Tok) -> String {
         match t {
-            Tok::Datum {
-                ident: Some(i), ..
-            } => i.clone(),
+            Tok::Datum { ident: Some(i), .. } => i.clone(),
             Tok::Datum { idents, .. } => idents.join("."),
             _ => String::new(),
         }
@@ -947,9 +951,7 @@ impl<'a> Compiler<'a> {
     fn any_identifier_of(&self, t: &TokInfo) -> Result<String> {
         match &t.tok {
             Tok::Word { ident, .. } => Ok(ident.clone()),
-            Tok::Datum {
-                ident: Some(i), ..
-            } => Ok(i.clone()),
+            Tok::Datum { ident: Some(i), .. } => Ok(i.clone()),
             tok => match tok.unreserved_kw() {
                 Some(k) => Ok(k.text().into()),
                 None => self.syntax_error(),
@@ -962,9 +964,7 @@ impl<'a> Compiler<'a> {
     fn opt_label(&mut self) -> Result<(Option<String>, usize)> {
         let t = self.yylex()?;
         match &t.tok {
-            Tok::Word { .. } | Tok::Datum { .. } => {
-                Ok((Some(self.any_identifier_of(&t)?), t.loc))
-            }
+            Tok::Word { .. } | Tok::Datum { .. } => Ok((Some(self.any_identifier_of(&t)?), t.loc)),
             k if k.unreserved_kw().is_some() => Ok((Some(self.any_identifier_of(&t)?), t.loc)),
             _ => {
                 let loc = t.loc;
@@ -1049,7 +1049,9 @@ impl<'a> Compiler<'a> {
             }
             let a = self.yylex()?;
             let it = match &a.tok {
-                Tok::Word { ident, .. } => self.lookup1(ident, false).ok_or_else(|| (ident.clone(), a.loc)),
+                Tok::Word { ident, .. } => self
+                    .lookup1(ident, false)
+                    .ok_or_else(|| (ident.clone(), a.loc)),
                 Tok::CWord(ids) if ids.len() <= 3 => ns_lookup(
                     &self.ns,
                     self.ns_top,
@@ -1135,7 +1137,9 @@ impl<'a> Compiler<'a> {
         }
         let default_val = match &t.tok {
             Tok::Char(';') => None,
-            Tok::Char('=') | Tok::ColonEquals => Some(self.read_sql_expression(Tok::Char(';'), ";")?),
+            Tok::Char('=') | Tok::ColonEquals => {
+                Some(self.read_sql_expression(Tok::Char(';'), ";")?)
+            }
             tok if Self::tok_is_keyword(tok, Kw::DEFAULT) => {
                 Some(self.read_sql_expression(Tok::Char(';'), ";")?)
             }
@@ -1296,10 +1300,8 @@ impl<'a> Compiler<'a> {
                     "incomplete data type declaration"
                 }));
             }
-            if matches!(
-                t.tok,
-                Tok::Kw(Kw::NOT) | Tok::Char('=') | Tok::ColonEquals
-            ) || Self::tok_is_keyword(&t.tok, Kw::COLLATE)
+            if matches!(t.tok, Tok::Kw(Kw::NOT) | Tok::Char('=') | Tok::ColonEquals)
+                || Self::tok_is_keyword(&t.tok, Kw::COLLATE)
                 || Self::tok_is_keyword(&t.tok, Kw::DEFAULT)
             {
                 break;
@@ -1889,7 +1891,10 @@ impl<'a> Compiler<'a> {
 
     /// stmt_assign from its T_DATUM.
     fn stmt_assign(&mut self, t: TokInfo) -> Result<Stmt> {
-        let Tok::Datum { dno, ident, idents, .. } = &t.tok else {
+        let Tok::Datum {
+            dno, ident, idents, ..
+        } = &t.tok
+        else {
             unreachable!()
         };
         let mode = match if ident.is_some() { 1 } else { idents.len() } {
@@ -2235,7 +2240,8 @@ impl<'a> Compiler<'a> {
     fn stmt_raise(&mut self, loc: usize) -> Result<Stmt> {
         let lineno = self.sc.lineno(loc);
         let mut level = Severity::Error;
-        let (mut condname, mut message, mut params, mut options) = (None, None, Vec::new(), Vec::new());
+        let (mut condname, mut message, mut params, mut options) =
+            (None, None, Vec::new(), Vec::new());
         let mut t = self.yylex()?;
         if t.tok == Tok::Eof {
             return Err(self.yyerror("unexpected end of function definition"));
@@ -2249,7 +2255,10 @@ impl<'a> Compiler<'a> {
                 (Kw::LOG, Severity::Log),
                 (Kw::DEBUG, Severity::Debug1),
             ];
-            if let Some((_, l)) = levels.iter().find(|(k, _)| Self::tok_is_keyword(&t.tok, *k)) {
+            if let Some((_, l)) = levels
+                .iter()
+                .find(|(k, _)| Self::tok_is_keyword(&t.tok, *k))
+            {
                 level = *l;
                 t = self.yylex()?;
             }
@@ -2369,7 +2378,8 @@ impl<'a> Compiler<'a> {
             if !matches!(e.tok, Tok::Char('=') | Tok::ColonEquals) {
                 return Err(self.yyerror("syntax error, expected \"=\""));
             }
-            let (expr, term) = self.read_sql_expression2(Tok::Char(','), Tok::Char(';'), ", or ;")?;
+            let (expr, term) =
+                self.read_sql_expression2(Tok::Char(','), Tok::Char(';'), ", or ;")?;
             v.push((*o, expr));
             if term == Tok::Char(';') {
                 return Ok(v);
@@ -2394,13 +2404,8 @@ impl<'a> Compiler<'a> {
         let loc = t.loc;
         let lineno = self.sc.lineno(loc);
         self.push_back(t);
-        let (expr, startloc, _) = self.read_sql_construct(
-            &[Tok::Char(';')],
-            ";",
-            RawParseMode::Default,
-            false,
-            false,
-        )?;
+        let (expr, startloc, _) =
+            self.read_sql_construct(&[Tok::Char(';')], ";", RawParseMode::Default, false, false)?;
         // " SELECT" over "perform", then drop the leading space.
         let q = &mut self.exprs[expr].query;
         *q = format!("SELECT{}", &q[7.min(q.len())..]);
@@ -2440,7 +2445,8 @@ impl<'a> Compiler<'a> {
                     Tok::Word { ident, .. } if ident == "function" || ident == "procedure" => b'f',
                     _ => 0,
                 };
-                if tokens[1] == b'f' || (tokens[1] == b'o' && tokens[2] == b'r' && tokens[3] == b'f')
+                if tokens[1] == b'f'
+                    || (tokens[1] == b'o' && tokens[2] == b'r' && tokens[3] == b'f')
                 {
                     in_routine = true;
                 }
@@ -2486,12 +2492,9 @@ impl<'a> Compiler<'a> {
         self.lookup = save;
         let src = self.src();
         let mut q = match (into_start, into_end) {
-            (Some(s), Some(e)) => format!(
-                "{}{}{}",
-                &src[location..s],
-                " ".repeat(e - s),
-                &src[e..end]
-            ),
+            (Some(s), Some(e)) => {
+                format!("{}{}{}", &src[location..s], " ".repeat(e - s), &src[e..end])
+            }
             _ => src[location..end].to_string(),
         };
         while q.ends_with([' ', '\t', '\n', '\r', '\x0b', '\x0c']) {
@@ -2588,7 +2591,13 @@ impl<'a> Compiler<'a> {
     }
 
     /// `make_scalar_list1`.
-    fn make_scalar_list1(&mut self, name: String, dno: Dno, lineno: i32, loc: usize) -> Result<Dno> {
+    fn make_scalar_list1(
+        &mut self,
+        name: String,
+        dno: Dno,
+        lineno: i32,
+        loc: usize,
+    ) -> Result<Dno> {
         self.check_assignable(dno, loc)?;
         Ok(self.adddatum(Datum::Row(Row {
             refname: "(unnamed row)".into(),
@@ -2811,7 +2820,9 @@ impl<'a> Compiler<'a> {
                 let argname = match &nt.tok {
                     Tok::Word { ident, .. } => ident.clone(),
                     Tok::Datum { ident: Some(i), .. } => i.clone(),
-                    tok => tok.unreserved_kw().map_or(String::new(), |k| k.text().into()),
+                    tok => tok
+                        .unreserved_kw()
+                        .map_or(String::new(), |k| k.text().into()),
                 };
                 let Some(p) = fieldnames.iter().position(|f| *f == argname) else {
                     return Err(self.errpos(
@@ -2953,7 +2964,10 @@ impl<'a> Compiler<'a> {
             } else {
                 FetchDir::Relative
             };
-            f.expr = Some(self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?.0);
+            f.expr = Some(
+                self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?
+                    .0,
+            );
             check_from = false;
         } else if t.tok == Tok::Kw(Kw::ALL) {
             f.how_many = FETCH_ALL;
@@ -2973,8 +2987,10 @@ impl<'a> Compiler<'a> {
                 f.returns_multiple_rows = true;
             } else {
                 self.push_back(n);
-                f.expr =
-                    Some(self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?.0);
+                f.expr = Some(
+                    self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?
+                        .0,
+                );
                 f.returns_multiple_rows = true;
                 check_from = false;
             }
@@ -2985,7 +3001,10 @@ impl<'a> Compiler<'a> {
             check_from = false;
         } else {
             self.push_back(t);
-            f.expr = Some(self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?.0);
+            f.expr = Some(
+                self.read_sql_expression2(Tok::Kw(Kw::FROM), Tok::Kw(Kw::IN), "FROM or IN")?
+                    .0,
+            );
             f.returns_multiple_rows = true;
             check_from = false;
         }
@@ -3055,7 +3074,10 @@ impl<'a> Compiler<'a> {
                 (Kw::SCHEMA_NAME, DiagKind::SchemaName),
                 (Kw::RETURNED_SQLSTATE, DiagKind::ReturnedSqlstate),
             ];
-            let Some((_, k)) = kinds.iter().find(|(k, _)| Self::tok_is_keyword(&it.tok, *k)) else {
+            let Some((_, k)) = kinds
+                .iter()
+                .find(|(k, _)| Self::tok_is_keyword(&it.tok, *k))
+            else {
                 return Err(self.yyerror("unrecognized GET DIAGNOSTICS item"));
             };
             items.push((target, *k));
@@ -3122,8 +3144,7 @@ enum ForCtl {
 /// Five characters from `[0-9A-Z]`.
 pub fn valid_sqlstate(s: &str) -> bool {
     s.len() == 5
-        && s
-            .bytes()
+        && s.bytes()
             .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
 }
 

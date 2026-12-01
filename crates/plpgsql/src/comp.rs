@@ -2,7 +2,7 @@
 //! `plpgsql_compile_inline`) and the validator (pl_handler.c
 //! `plpgsql_validator`).
 
-use crate::gram::{Compiler, FnProps, BOOL, RECORD};
+use crate::gram::{BOOL, Compiler, FnProps, RECORD};
 use crate::nodes::*;
 use crate::{VOID, add_context};
 use catalog::{CatalogSnapshot, PgProc, SearchPath};
@@ -141,7 +141,12 @@ fn resolve_polymorphic(
             inargno += 1;
         }
     }
-    let undetermined = || error!(sqlstate::INTERNAL_ERROR, "could not determine polymorphic type");
+    let undetermined = || {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "could not determine polymorphic type"
+        )
+    };
     for f in 0..2 {
         let a = &mut actual[f];
         // resolve_anyelement_from_others (from the array; ranges: no
@@ -226,10 +231,10 @@ pub fn compile(
     p: &PgProc,
     call: Option<&FnCall>,
     validator_sql: Option<&str>,
-    for_validator: bool,
     opts: &Options,
     session: &query::Session,
 ) -> Result<Function> {
+    let for_validator = validator_sql.is_some();
     let src = p.prosrc.as_str();
     let is_trigger = p.prorettype == TRIGGER && call.is_none();
     let is_event_trigger = p.prorettype == EVENT_TRIGGER && call.is_none();
@@ -328,7 +333,10 @@ fn compile_body(
             }
         }
     } else {
-        let mut types = p.proallargtypes.clone().unwrap_or_else(|| p.proargtypes.clone());
+        let mut types = p
+            .proallargtypes
+            .clone()
+            .unwrap_or_else(|| p.proargtypes.clone());
         let modes = p.proargmodes.clone().unwrap_or_default();
         resolve_polymorphic(cat, c.sp, &mut types, &modes, call, &p.proname)?;
         for (i, &t) in types.iter().enumerate() {
@@ -603,6 +611,6 @@ pub fn validate(ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, p: &PgProc) ->
         return Ok(());
     }
     let opts = Options::from_guc(ctx.guc);
-    compile(cat, sp, p, None, Some(sql), true, &opts, ctx.session)?;
+    compile(cat, sp, p, None, Some(sql), &opts, ctx.session)?;
     Ok(())
 }

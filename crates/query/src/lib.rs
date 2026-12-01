@@ -87,12 +87,12 @@ mod tablecmds;
 pub mod utility;
 
 use catalog::{CatalogSnapshot, SearchPath};
-use std::sync::Arc;
 use errors::{PgError, Result};
 use exec::typeio::{self, Env, IoCx};
 use nodes::{CmdType, Query};
 use parser::ast::{RawStmt, Stmt};
 use std::cell::{Cell, RefCell, RefMut};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use storage::{Oid, Snapshot, Transaction};
 use types::OutputConfig;

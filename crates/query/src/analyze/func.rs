@@ -961,7 +961,10 @@ impl Cx<'_> {
                 && let Some(modes) = self.cat.proc(funcid).and_then(|p| p.proargmodes.as_ref())
             {
                 for i in &mut params {
-                    *i = modes[..(*i).min(modes.len())].iter().filter(|&&m| m != b'o').count();
+                    *i = modes[..(*i).min(modes.len())]
+                        .iter()
+                        .filter(|&&m| m != b'o')
+                        .count();
                 }
             }
             let defaults = crate::exec::expr::function_defaults(self.cat, funcid, params)?;

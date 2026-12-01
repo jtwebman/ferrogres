@@ -23,10 +23,10 @@ pub mod scanner;
 
 use catalog::CatalogSnapshot;
 use errors::{Arg, Msg, PgError, Result, error, sqlstate};
+use query::QueryCtx;
 use query::exec::ExecCx;
 use query::exec::expr::Row;
 use query::spi::{FnCall, ProcLanguage, Spi};
-use query::QueryCtx;
 use std::collections::HashMap;
 use std::rc::Rc;
 use storage::Oid;
@@ -74,9 +74,7 @@ pub struct State {
 pub fn with_state<R>(session: &query::Session, f: impl FnOnce(&mut State) -> R) -> R {
     let mut st = session.pl_state.borrow_mut();
     let any = st.get_or_insert_with(|| Box::new(State::default()));
-    let s = any
-        .downcast_mut::<State>()
-        .expect("PL/pgSQL session state");
+    let s = any.downcast_mut::<State>().expect("PL/pgSQL session state");
     f(s)
 }
 
@@ -128,7 +126,15 @@ impl ProcLanguage for Plpgsql {
         let spi = Spi::from_ctx(ctx);
         let check = guc_bool(ctx.guc, "check_function_bodies", true);
         let opts = comp::Options::from_guc(ctx.guc);
-        let func = comp::compile_inline(ctx.catalog, ctx.search_path, source, sql, check, &opts, ctx.session)?;
+        let func = comp::compile_inline(
+            ctx.catalog,
+            ctx.search_path,
+            source,
+            sql,
+            check,
+            &opts,
+            ctx.session,
+        )?;
         exec::exec_function(&func, spi, Vec::new(), false)?;
         Ok(())
     }
@@ -159,7 +165,6 @@ fn compiled(
         p,
         Some(f),
         None,
-        false,
         &opts,
         spi.session(),
     )?);

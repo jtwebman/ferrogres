@@ -225,11 +225,12 @@ impl<'a> Spi<'a> {
 
     /// The session's current catalogs.
     pub fn catalog(&self) -> Result<Arc<CatalogSnapshot>> {
-        self.session()
-            .catalog
-            .borrow()
-            .clone()
-            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "SPI used without session catalogs"))
+        self.session().catalog.borrow().clone().ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "SPI used without session catalogs"
+            )
+        })
     }
 
     pub fn io<'c>(&'c self, cat: &'c CatalogSnapshot) -> IoCx<'c> {
@@ -351,7 +352,12 @@ impl<'a> Spi<'a> {
     /// `SPI_execute_plan_with_paramlist`: run every statement of `plan`
     /// with `params` as the `PARAM_EXTERN` values (`$1` first); the last
     /// one's result. `limit` > 0 stops a SELECT after that many rows.
-    pub fn execute(&self, plan: &SpiPlan, params: &[Option<Datum>], limit: u64) -> Result<SpiResult> {
+    pub fn execute(
+        &self,
+        plan: &SpiPlan,
+        params: &[Option<Datum>],
+        limit: u64,
+    ) -> Result<SpiResult> {
         let mut last = None;
         for s in &plan.stmts {
             last = Some(self.execute_one(&plan.catalog, &plan.sql, s, params, limit)?);

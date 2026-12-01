@@ -246,16 +246,14 @@ fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
     if lang.laninline == 0 {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "language \"%s\" does not support inline code execution",
-            &lang.lanname
+            "language \"%s\" does not support inline code execution", &lang.lanname
         ));
     }
     match crate::spi::language_handler(cx.cat, Some(ctx.session), lang.oid) {
         Some(h) => h.inline(ctx, cx.sql, code),
         None => Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "functions in language \"%s\" are not supported yet",
-            &lang.lanname
+            "functions in language \"%s\" are not supported yet", &lang.lanname
         )),
     }
 }
@@ -2219,7 +2217,12 @@ pub(crate) fn out_columns(
 /// the call's input arguments.
 // matches src/backend/utils/fmgr/funcapi.c resolve_polymorphic_argtypes
 // ponytail: element and array kinds only (no range catalog yet).
-fn resolve_out_types(cat: &CatalogSnapshot, modes: &[u8], types: &[Oid], f: &FuncExpr) -> Result<Vec<Oid>> {
+fn resolve_out_types(
+    cat: &CatalogSnapshot,
+    modes: &[u8],
+    types: &[Oid],
+    f: &FuncExpr,
+) -> Result<Vec<Oid>> {
     // (family, is_array) of a polymorphic type.
     let kind = |t: Oid| match t {
         2283 | 2776 | 3500 => Some((0, false)),

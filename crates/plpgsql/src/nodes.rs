@@ -536,7 +536,11 @@ pub fn ns_lookup<'n>(
 }
 
 /// `plpgsql_ns_lookup_label`.
-pub fn ns_lookup_label<'n>(ns: &'n [NsItem], mut cur: Option<usize>, name: &str) -> Option<&'n NsItem> {
+pub fn ns_lookup_label<'n>(
+    ns: &'n [NsItem],
+    mut cur: Option<usize>,
+    name: &str,
+) -> Option<&'n NsItem> {
     while let Some(i) = cur {
         if matches!(ns[i].kind, NsKind::Label(_)) && ns[i].name == name {
             return Some(&ns[i]);
@@ -559,6 +563,8 @@ pub fn ns_find_nearest_loop(ns: &[NsItem], mut cur: Option<usize>) -> Option<&Ns
 
 impl std::fmt::Debug for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("Expr").field("query", &self.query).finish_non_exhaustive()
+        f.debug_struct("Expr")
+            .field("query", &self.query)
+            .finish_non_exhaustive()
     }
 }
