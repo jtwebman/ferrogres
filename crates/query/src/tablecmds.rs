@@ -1922,7 +1922,11 @@ pub(crate) fn create_table_as(
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
-    let (_, rows) = crate::run_datums(&ecx, &p)?;
+    let mut rows = Vec::new();
+    crate::run_datums(&ecx, &p, &mut |r| {
+        rows.push(r);
+        Ok(())
+    })?;
     let desc = snap.tuple_desc(relid);
     let loc = snap.locator(ctx.xact.cluster(), relid)?;
     let n = desc.len();
