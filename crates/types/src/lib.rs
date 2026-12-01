@@ -42,18 +42,27 @@ use errors::{error, sqlstate};
 
 mod boolean;
 mod builtins;
+mod bytea;
+pub mod digest;
 mod float;
+mod floatmath;
 pub mod hashfn;
 mod int;
+mod like;
 mod numeric;
+mod strfuncs;
 mod text;
 pub mod varlena;
 
 pub use boolean::*;
 pub use builtins::{Builtin, builtin};
+pub use bytea::*;
 pub use float::*;
+pub use floatmath::*;
 pub use int::*;
+pub use like::*;
 pub use numeric::*;
+pub use strfuncs::*;
 pub use text::*;
 
 pub type Oid = u32;
@@ -62,6 +71,7 @@ pub type Oid = u32;
 pub mod typoid {
     use super::Oid;
     pub const BOOL: Oid = 16;
+    pub const BYTEA: Oid = 17;
     pub const CHAR: Oid = 18;
     pub const NAME: Oid = 19;
     pub const INT8: Oid = 20;
@@ -158,12 +168,15 @@ impl Datum {
 pub struct OutputConfig {
     /// The `extra_float_digits` GUC (-15..=3, default 1).
     pub extra_float_digits: i32,
+    /// The `bytea_output` GUC.
+    pub bytea_output: ByteaOutput,
 }
 
 impl Default for OutputConfig {
     fn default() -> Self {
         OutputConfig {
             extra_float_digits: 1,
+            bytea_output: ByteaOutput::Hex,
         }
     }
 }
@@ -245,6 +258,12 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d, _| nameout(d.as_bytes()),
             |b, _| namerecv(b).map(Datum::from_bytes),
             |d| namesend(d.as_bytes())
+        ),
+        BYTEA => io!(
+            |s, _| byteain(s).map(Datum::from_bytes),
+            |d, c| byteaout(d.as_bytes(), c.bytea_output),
+            |b, _| bytearecv(b).map(Datum::from_bytes),
+            |d| byteasend(d.as_bytes())
         ),
         NUMERIC => io!(
             |s, m| numeric_in(s, m).map(Datum::from_bytes),

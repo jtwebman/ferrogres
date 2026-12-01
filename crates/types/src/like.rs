@@ -1,0 +1,309 @@
+//! `LIKE`, `ILIKE`, `like_escape` and `similar_to_escape`; matches
+//! src/backend/utils/adt/like.c, like_match.c and the SQL-regex translation
+//! in regexp.c. Server encoding UTF8, C collation (deterministic).
+
+use crate::Result;
+use errors::{error, sqlstate};
+
+#[derive(PartialEq)]
+enum Like {
+    True,
+    False,
+    Abort,
+}
+
+fn ends_with_escape() -> errors::PgError {
+    error!(
+        sqlstate::INVALID_ESCAPE_SEQUENCE,
+        "LIKE pattern must not end with escape character"
+    )
+}
+
+/// Advance `t` one character: a byte, or a UTF8 sequence.
+fn next_char(t: &[u8], utf8: bool) -> &[u8] {
+    let mut i = 1;
+    if utf8 {
+        while i < t.len() && t[i] & 0xC0 == 0x80 {
+            i += 1;
+        }
+    }
+    &t[i..]
+}
+
+/// `MatchText`: `utf8` advances wildcards by character (else by byte),
+/// `lower` folds ASCII case per byte (`C_IMatchText`).
+// ponytail: recursion depth = number of `%` runs in the pattern; upstream's
+// check_stack_depth error is not reproduced (add a depth limit if it matters).
+fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Like> {
+    let g = |c: u8| if lower { c.to_ascii_lowercase() } else { c };
+    if p == b"%" {
+        return Ok(Like::True);
+    }
+    while !t.is_empty() && !p.is_empty() {
+        match p[0] {
+            b'%' => {
+                p = &p[1..];
+                while let Some(&c) = p.first() {
+                    if c == b'%' {
+                        p = &p[1..];
+                    } else if c == b'_' {
+                        if t.is_empty() {
+                            return Ok(Like::Abort);
+                        }
+                        t = next_char(t, utf8);
+                        p = &p[1..];
+                    } else {
+                        break;
+                    }
+                }
+                if p.is_empty() {
+                    return Ok(Like::True);
+                }
+                let first = if p[0] == b'\\' {
+                    if p.len() < 2 {
+                        return Err(ends_with_escape());
+                    }
+                    g(p[1])
+                } else {
+                    g(p[0])
+                };
+                while !t.is_empty() {
+                    if g(t[0]) == first {
+                        let m = match_text(t, p, utf8, lower)?;
+                        if m != Like::False {
+                            return Ok(m);
+                        }
+                    }
+                    t = next_char(t, utf8);
+                }
+                return Ok(Like::Abort);
+            }
+            b'_' => {
+                t = next_char(t, utf8);
+                p = &p[1..];
+                continue;
+            }
+            b'\\' => {
+                p = &p[1..];
+                if p.is_empty() {
+                    return Err(ends_with_escape());
+                }
+                if g(p[0]) != g(t[0]) {
+                    return Ok(Like::False);
+                }
+            }
+            c => {
+                if g(c) != g(t[0]) {
+                    return Ok(Like::False);
+                }
+            }
+        }
+        t = &t[1..];
+        p = &p[1..];
+    }
+    if !t.is_empty() {
+        return Ok(Like::False);
+    }
+    while p.first() == Some(&b'%') {
+        p = &p[1..];
+    }
+    Ok(if p.is_empty() { Like::True } else { Like::Abort })
+}
+
+/// `textlike` (also `bpcharlike`): `s LIKE pat` in UTF8.
+pub fn textlike(s: &[u8], pat: &[u8]) -> Result<bool> {
+    Ok(match_text(s, pat, true, false)? == Like::True)
+}
+
+/// `bytealike`: byte-wise.
+pub fn bytealike(s: &[u8], pat: &[u8]) -> Result<bool> {
+    Ok(match_text(s, pat, false, false)? == Like::True)
+}
+
+/// `texticlike`: in the C locale with a multibyte encoding both sides are
+/// lowered (ASCII only) and matched as UTF8.
+pub fn texticlike(s: &[u8], pat: &[u8]) -> Result<bool> {
+    let lo = |x: &[u8]| x.to_ascii_lowercase();
+    Ok(match_text(&lo(s), &lo(pat), true, false)? == Like::True)
+}
+
+fn invalid_escape_string() -> errors::PgError {
+    error!(sqlstate::INVALID_ESCAPE_SEQUENCE, "invalid escape string")
+        .hint("Escape string must be empty or one character.", vec![])
+}
+
+/// `do_like_escape`: rewrite `pat` to use backslash as its escape.
+fn do_like_escape(pat: &[u8], esc: &[u8], utf8: bool) -> Result<Vec<u8>> {
+    let mut r = Vec::with_capacity(pat.len() * 2);
+    let char_len = |p: &[u8]| p.len() - next_char(p, utf8).len();
+    let mut p = pat;
+    if esc.is_empty() {
+        while !p.is_empty() {
+            if p[0] == b'\\' {
+                r.push(b'\\');
+            }
+            let n = char_len(p);
+            r.extend_from_slice(&p[..n]);
+            p = &p[n..];
+        }
+        return Ok(r);
+    }
+    if !next_char(esc, utf8).is_empty() {
+        return Err(invalid_escape_string());
+    }
+    if esc[0] == b'\\' {
+        return Ok(pat.to_vec());
+    }
+    let mut after = false;
+    while !p.is_empty() {
+        let n = char_len(p);
+        if &p[..n] == esc && !after {
+            r.push(b'\\');
+            after = true;
+        } else if p[0] == b'\\' {
+            r.push(b'\\');
+            if !after {
+                r.push(b'\\');
+            }
+            after = false;
+        } else {
+            r.extend_from_slice(&p[..n]);
+            after = false;
+        }
+        p = &p[n..];
+    }
+    Ok(r)
+}
+
+/// `like_escape(pattern, escape)`.
+pub fn like_escape(pat: &[u8], esc: &[u8]) -> Result<Vec<u8>> {
+    do_like_escape(pat, esc, true)
+}
+
+/// `like_escape(bytea, bytea)`.
+pub fn like_escape_bytea(pat: &[u8], esc: &[u8]) -> Result<Vec<u8>> {
+    do_like_escape(pat, esc, false)
+}
+
+/// `similar_escape_internal`: translate a SQL `SIMILAR TO` pattern into a
+/// POSIX ARE. `esc` is `None` for the default escape `\\`, `Some(b"")` for
+/// no escape.
+pub fn similar_escape(pat: &[u8], esc: Option<&[u8]>) -> Result<Vec<u8>> {
+    let e: Option<&[u8]> = match esc {
+        None => Some(b"\\"),
+        Some(b"") => None,
+        Some(e) => {
+            if crate::text::mbstrlen(e) > 1 {
+                return Err(invalid_escape_string());
+            }
+            Some(e)
+        }
+    };
+    let elen = e.map_or(0, |e| e.len());
+    let mut r = Vec::with_capacity(23 + 3 * pat.len());
+    r.extend_from_slice(b"^(?:");
+    let (mut afterescape, mut nquotes) = (false, 0);
+    let (mut bracket_depth, mut charclass_pos) = (0, 0);
+    let mut p = pat;
+    while let Some(&pchar) = p.first() {
+        // Both the escape and this character multibyte: whole characters.
+        if elen > 1 {
+            let n = p.len() - next_char(p, true).len();
+            if n > 1 {
+                let ch = &p[..n];
+                if afterescape {
+                    r.push(b'\\');
+                    r.extend_from_slice(ch);
+                    afterescape = false;
+                } else if e == Some(ch) {
+                    afterescape = true;
+                } else {
+                    r.extend_from_slice(ch);
+                }
+                p = &p[n..];
+                continue;
+            }
+        }
+        if afterescape {
+            if pchar == b'"' && bracket_depth < 1 {
+                match nquotes {
+                    0 => r.extend_from_slice(b"){1,1}?("),
+                    1 => r.extend_from_slice(b"){1,1}(?:"),
+                    _ => {
+                        return Err(error!(
+                            sqlstate::INVALID_USE_OF_ESCAPE_CHARACTER,
+                            "SQL regular expression may not contain more than two escape-double-quote separators"
+                        ));
+                    }
+                }
+                nquotes += 1;
+            } else {
+                r.extend_from_slice(&[b'\\', pchar]);
+                charclass_pos = 3;
+            }
+            afterescape = false;
+        } else if e.is_some_and(|e| e[0] == pchar) {
+            afterescape = true;
+        } else if bracket_depth > 0 {
+            if pchar == b'\\' {
+                r.push(b'\\');
+            }
+            r.push(pchar);
+            if pchar == b']' && charclass_pos > 2 {
+                bracket_depth -= 1;
+            } else if pchar == b'[' {
+                bracket_depth += 1;
+                charclass_pos = 3;
+            } else if pchar == b'^' {
+                charclass_pos += 1;
+            } else {
+                charclass_pos = 3;
+            }
+        } else {
+            match pchar {
+                b'[' => {
+                    r.push(b'[');
+                    bracket_depth = 1;
+                    charclass_pos = 1;
+                }
+                b'%' => r.extend_from_slice(b".*"),
+                b'_' => r.push(b'.'),
+                b'(' => r.extend_from_slice(b"(?:"),
+                b'\\' | b'.' | b'^' | b'$' => r.extend_from_slice(&[b'\\', pchar]),
+                _ => r.push(pchar),
+            }
+        }
+        p = &p[1..];
+    }
+    r.extend_from_slice(b")$");
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like() {
+        let l = |s: &str, p: &str| textlike(s.as_bytes(), p.as_bytes()).unwrap();
+        assert!(l("hawkeye", "h%"));
+        assert!(!l("hawkeye", "H%"));
+        assert!(l("indio", "_ndio"));
+        assert!(l("h%", "h\\%"));
+        assert!(!l("ha", "h\\%"));
+        assert!(l("é", "_"));
+        assert!(l("aéb", "a_b"));
+        assert!(l("", "%"));
+        assert!(!l("", "_"));
+        assert!(!textlike(b"a", b"a\\").unwrap());
+        let e = textlike(b"ab", b"a\\").unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "LIKE pattern must not end with escape character"
+        );
+        assert!(texticlike(b"HAWKeye", b"h%E").unwrap());
+        assert_eq!(like_escape(b"a#%b\\", b"#").unwrap(), b"a\\%b\\\\");
+        assert_eq!(like_escape(b"a\\b", b"").unwrap(), b"a\\\\b");
+        assert!(like_escape(b"a", b"ab").is_err());
+    }
+}

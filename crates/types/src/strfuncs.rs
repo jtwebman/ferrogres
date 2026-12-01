@@ -1,0 +1,511 @@
+//! String functions on `text`; matches src/backend/utils/adt/oracle_compat.c,
+//! varlena.c, quote.c and formatting.c (case mapping) for UTF8 under the C
+//! collation and C ctype (case mapping is ASCII-only, comparisons bytewise).
+
+use crate::Result;
+use crate::text::mbstrlen;
+use errors::{PgError, error, sqlstate};
+
+/// `MaxAllocSize`: largest palloc request.
+const MAX_ALLOC_SIZE: i64 = 0x3fff_ffff;
+/// `pg_database_encoding_max_length()` for UTF8.
+const MAX_ENCODING_LEN: i64 = 4;
+
+fn length_too_large() -> PgError {
+    error!(
+        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+        "requested length too large"
+    )
+}
+
+/// Fail like palloc's size check would for a `bytes`-long text result.
+fn check_alloc(bytes: i64) -> Result<()> {
+    if bytes + 4 > MAX_ALLOC_SIZE {
+        return Err(length_too_large());
+    }
+    Ok(())
+}
+
+/// Byte offsets of each character start, plus the end.
+fn char_bounds(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    s.iter()
+        .enumerate()
+        .filter(|&(_, &c)| c & 0xC0 != 0x80)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(s.len()))
+}
+
+/// The characters of `s` as byte slices.
+fn chars(s: &[u8]) -> Vec<&[u8]> {
+    let b: Vec<usize> = char_bounds(s).collect();
+    b.windows(2).map(|w| &s[w[0]..w[1]]).collect()
+}
+
+/// `pg_mbcharcliplen`: byte length of the first `limit` characters
+/// (`limit <= 0` is empty).
+fn char_clip(s: &[u8], limit: i64) -> usize {
+    if limit <= 0 {
+        return 0;
+    }
+    char_bounds(s).nth(limit as usize).unwrap_or(s.len())
+}
+
+// case mapping (formatting.c, C ctype)
+
+pub fn lower(s: &[u8]) -> Vec<u8> {
+    s.to_ascii_lowercase()
+}
+
+pub fn upper(s: &[u8]) -> Vec<u8> {
+    s.to_ascii_uppercase()
+}
+
+/// `asc_initcap`.
+pub fn initcap(s: &[u8]) -> Vec<u8> {
+    let mut wasalnum = false;
+    s.iter()
+        .map(|&c| {
+            let c = if wasalnum {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            };
+            wasalnum = c.is_ascii_alphanumeric();
+            c
+        })
+        .collect()
+}
+
+// padding and trimming (oracle_compat.c)
+
+fn pad(s: &[u8], len: i32, fill: &[u8], left: bool) -> Result<Vec<u8>> {
+    let mut len = len.max(0) as i64;
+    let s1len = (mbstrlen(s) as i64).min(len);
+    if fill.is_empty() {
+        len = s1len;
+    }
+    if MAX_ENCODING_LEN * len + 4 > MAX_ALLOC_SIZE {
+        return Err(length_too_large());
+    }
+    let body = &s[..char_clip(s, s1len)];
+    let fill = chars(fill);
+    let padding = (0..(len - s1len) as usize).flat_map(|i| fill[i % fill.len()].iter().copied());
+    Ok(if left {
+        padding.chain(body.iter().copied()).collect()
+    } else {
+        body.iter().copied().chain(padding).collect()
+    })
+}
+
+pub fn lpad(s: &[u8], len: i32, fill: &[u8]) -> Result<Vec<u8>> {
+    pad(s, len, fill, true)
+}
+
+pub fn rpad(s: &[u8], len: i32, fill: &[u8]) -> Result<Vec<u8>> {
+    pad(s, len, fill, false)
+}
+
+/// `dotrim`: strip characters in `set` from either end.
+fn dotrim<'a>(s: &'a [u8], set: &[u8], left: bool, right: bool) -> &'a [u8] {
+    if s.is_empty() || set.is_empty() {
+        return s;
+    }
+    let set = chars(set);
+    let b: Vec<usize> = char_bounds(s).collect();
+    let in_set = |k: usize| set.contains(&&s[b[k]..b[k + 1]]);
+    let (mut i, mut j) = (0, b.len() - 1);
+    while left && i < j && in_set(i) {
+        i += 1;
+    }
+    while right && j > i && in_set(j - 1) {
+        j -= 1;
+    }
+    &s[b[i]..b[j]]
+}
+
+pub fn btrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
+    dotrim(s, set, true, true)
+}
+pub fn btrim1(s: &[u8]) -> &[u8] {
+    dotrim(s, b" ", true, true)
+}
+pub fn ltrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
+    dotrim(s, set, true, false)
+}
+pub fn ltrim1(s: &[u8]) -> &[u8] {
+    dotrim(s, b" ", true, false)
+}
+pub fn rtrim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
+    dotrim(s, set, false, true)
+}
+
+pub fn translate(s: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    check_alloc(MAX_ENCODING_LEN * s.len() as i64)?;
+    let (from, to) = (chars(from), chars(to));
+    let mut r = Vec::with_capacity(s.len());
+    for c in chars(s) {
+        match from.iter().position(|f| *f == c) {
+            Some(i) => {
+                if let Some(t) = to.get(i) {
+                    r.extend_from_slice(t);
+                }
+            }
+            None => r.extend_from_slice(c),
+        }
+    }
+    Ok(r)
+}
+
+/// `ascii`: the first character's code point, 0 for empty.
+pub fn ascii(s: &[u8]) -> i32 {
+    match std::str::from_utf8(s).ok().and_then(|s| s.chars().next()) {
+        Some(c) => c as i32,
+        None => 0,
+    }
+}
+
+pub fn chr(arg: i32) -> Result<Vec<u8>> {
+    if arg < 0 {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "character number must be positive"
+        ));
+    }
+    if arg == 0 {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "null character not permitted"
+        ));
+    }
+    let v = arg as u32;
+    if v > 0x10ffff {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "requested character too large for encoding: %u", v
+        ));
+    }
+    match char::from_u32(v) {
+        Some(c) => Ok(c.to_string().into_bytes()),
+        None => Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "requested character not valid for encoding: %u", v
+        )),
+    }
+}
+
+pub fn repeat(s: &[u8], count: i32) -> Result<Vec<u8>> {
+    let count = count.max(0);
+    check_alloc(count as i64 * s.len() as i64)?;
+    Ok(s.repeat(count as usize))
+}
+
+// varlena.c
+
+fn negative_substring_length() -> PgError {
+    error!(
+        sqlstate::SUBSTRING_ERROR,
+        "negative substring length not allowed"
+    )
+}
+
+/// `text_substring` / `bytea_substring`: 1-based `start`, `len` units
+/// (characters if `utf8`, else bytes); `None` means to the end.
+pub(crate) fn substring(s: &[u8], start: i32, len: Option<i32>, utf8: bool) -> Result<&[u8]> {
+    let s1 = start.max(1) as i64;
+    let end = match len {
+        None => None,
+        Some(l) if l < 0 => return Err(negative_substring_length()),
+        Some(l) => match start.checked_add(l) {
+            None => None,
+            Some(e) if e <= 1 => return Ok(&[]),
+            Some(e) => Some(e as i64),
+        },
+    };
+    let clip = |n: i64| {
+        if utf8 {
+            char_clip(s, n)
+        } else {
+            n.clamp(0, s.len() as i64) as usize
+        }
+    };
+    let from = clip(s1 - 1);
+    let to = end.map_or(s.len(), |e| clip(e - 1)).max(from);
+    Ok(&s[from..to])
+}
+
+pub fn text_substr(s: &[u8], start: i32, len: i32) -> Result<&[u8]> {
+    substring(s, start, Some(len), true)
+}
+
+pub fn text_substr_no_len(s: &[u8], start: i32) -> Result<&[u8]> {
+    substring(s, start, None, true)
+}
+
+/// `text_overlay` / `bytea_overlay`.
+pub(crate) fn overlay(s: &[u8], repl: &[u8], sp: i32, sl: i32, utf8: bool) -> Result<Vec<u8>> {
+    if sp <= 0 {
+        return Err(negative_substring_length());
+    }
+    let Some(sp_pl_sl) = sp.checked_add(sl) else {
+        return Err(error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "integer out of range"
+        ));
+    };
+    let head = substring(s, 1, Some(sp - 1), utf8)?;
+    let tail = substring(s, sp_pl_sl, None, utf8)?;
+    Ok([head, repl, tail].concat())
+}
+
+pub fn textoverlay(s: &[u8], repl: &[u8], sp: i32, sl: i32) -> Result<Vec<u8>> {
+    overlay(s, repl, sp, sl, true)
+}
+
+/// Overlay length defaults to the replacement's length in characters.
+pub fn textoverlay_no_len(s: &[u8], repl: &[u8], sp: i32) -> Result<Vec<u8>> {
+    overlay(s, repl, sp, mbstrlen(repl) as i32, true)
+}
+
+/// Byte offset of the first `needle` in `hay` at or after `from`.
+pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < from + needle.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+/// `position(needle in s)`: 1-based character position, 0 if absent.
+pub fn textpos(s: &[u8], needle: &[u8]) -> i32 {
+    if needle.is_empty() {
+        return 1;
+    }
+    match find(s, needle, 0) {
+        Some(i) => mbstrlen(&s[..i]) as i32 + 1,
+        None => 0,
+    }
+}
+
+pub fn replace_text(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() {
+        return s.to_vec();
+    }
+    let mut r = Vec::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(i) = find(s, from, at) {
+        r.extend_from_slice(&s[at..i]);
+        r.extend_from_slice(to);
+        at = i + from.len();
+    }
+    r.extend_from_slice(&s[at..]);
+    r
+}
+
+pub fn split_part<'a>(s: &'a [u8], sep: &[u8], n: i32) -> Result<&'a [u8]> {
+    if n == 0 {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "field position must not be zero"
+        ));
+    }
+    if s.is_empty() {
+        return Ok(&[]);
+    }
+    // Fields: the bounds between non-overlapping separator matches.
+    let mut fields = Vec::new();
+    let mut at = 0;
+    if !sep.is_empty() {
+        while let Some(i) = find(s, sep, at) {
+            fields.push(&s[at..i]);
+            at = i + sep.len();
+        }
+    }
+    fields.push(&s[at..]);
+    let nf = fields.len() as i64;
+    let idx = if n > 0 { n as i64 - 1 } else { nf + n as i64 };
+    Ok(if (0..nf).contains(&idx) {
+        fields[idx as usize]
+    } else {
+        &[]
+    })
+}
+
+pub fn text_left(s: &[u8], n: i32) -> Result<&[u8]> {
+    if n < 0 {
+        let keep = mbstrlen(s) as i64 + n as i64;
+        Ok(&s[..char_clip(s, keep)])
+    } else {
+        text_substr(s, 1, n)
+    }
+}
+
+pub fn text_right(s: &[u8], n: i32) -> &[u8] {
+    let skip = if n < 0 {
+        -(n as i64)
+    } else {
+        mbstrlen(s) as i64 - n as i64
+    };
+    &s[char_clip(s, skip)..]
+}
+
+pub fn text_reverse(s: &[u8]) -> Vec<u8> {
+    chars(s).into_iter().rev().flatten().copied().collect()
+}
+
+pub fn text_starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    s.starts_with(prefix)
+}
+
+/// `convert_to_base`, for `to_bin`/`to_oct`/`to_hex`.
+fn to_base(mut v: u64, base: u64) -> Vec<u8> {
+    let mut r = Vec::new();
+    loop {
+        r.push(b"0123456789abcdef"[(v % base) as usize]);
+        v /= base;
+        if v == 0 {
+            break;
+        }
+    }
+    r.reverse();
+    r
+}
+pub fn to_bin32(v: i32) -> Vec<u8> {
+    to_base(v as u32 as u64, 2)
+}
+pub fn to_bin64(v: i64) -> Vec<u8> {
+    to_base(v as u64, 2)
+}
+pub fn to_oct32(v: i32) -> Vec<u8> {
+    to_base(v as u32 as u64, 8)
+}
+pub fn to_oct64(v: i64) -> Vec<u8> {
+    to_base(v as u64, 8)
+}
+pub fn to_hex32(v: i32) -> Vec<u8> {
+    to_base(v as u32 as u64, 16)
+}
+pub fn to_hex64(v: i64) -> Vec<u8> {
+    to_base(v as u64, 16)
+}
+
+// quote.c / ruleutils.c
+
+/// `quote_identifier`: double-quote unless all lower-case/digits/`_`, not
+/// starting with a digit, and not a non-unreserved keyword.
+// ponytail: ignores the quote_all_identifiers GUC (only pg_dump sets it).
+pub fn quote_identifier(ident: &[u8]) -> Vec<u8> {
+    let plain = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_';
+    let mut safe = ident
+        .first()
+        .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_')
+        && ident.iter().all(plain);
+    if safe {
+        let s = std::str::from_utf8(ident).unwrap_or_default();
+        if parser::Keyword::lookup(s)
+            .is_some_and(|k| k.category() != parser::KeywordCategory::Unreserved)
+        {
+            safe = false;
+        }
+    }
+    if safe {
+        return ident.to_vec();
+    }
+    let mut r = vec![b'"'];
+    for &c in ident {
+        if c == b'"' {
+            r.push(b'"');
+        }
+        r.push(c);
+    }
+    r.push(b'"');
+    r
+}
+
+pub fn quote_ident(s: &[u8]) -> Vec<u8> {
+    quote_identifier(s)
+}
+
+/// `quote_literal_internal`: `'..'` with `'` and `\` doubled, and an `E`
+/// prefix if there was a backslash.
+pub fn quote_literal(s: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity(s.len() + 3);
+    if s.contains(&b'\\') {
+        r.push(b'E');
+    }
+    r.push(b'\'');
+    for &c in s {
+        if c == b'\'' || c == b'\\' {
+            r.push(c);
+        }
+        r.push(c);
+    }
+    r.push(b'\'');
+    r
+}
+
+// pattern (C-collation) comparisons: plain byte order, bpchar without
+// trailing blanks.
+
+pub fn text_pattern_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+pub fn bpchar_pattern_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let (la, lb) = (crate::text::bpchartruelen(a), crate::text::bpchartruelen(b));
+    a[..la].cmp(&b[..lb])
+}
+
+/// `nameconcatoid`: `name || '_' || oid`, clipped to fit NAMEDATALEN.
+pub fn nameconcatoid(n: &[u8], oid: u32) -> Vec<u8> {
+    let n = crate::text::name_str(n);
+    let suffix = format!("_{oid}");
+    let room = crate::text::NAMEDATALEN - 1 - suffix.len();
+    let keep = if n.len() > room {
+        let mut k = room;
+        while k > 0 && n[k] & 0xC0 == 0x80 {
+            k -= 1;
+        }
+        k
+    } else {
+        n.len()
+    };
+    let mut r = [&n[..keep], suffix.as_bytes()].concat();
+    r.resize(crate::text::NAMEDATALEN, 0);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basics() {
+        assert_eq!(lpad(b"hi", 5, b"xy").unwrap(), b"xyxhi");
+        assert_eq!(rpad(b"hello", 2, b"xy").unwrap(), b"he");
+        assert_eq!(btrim(b"xyxtrimyyx", b"xy"), b"trim");
+        assert_eq!(ltrim(b"zzzytrim", b"xyz"), b"trim");
+        assert_eq!(rtrim(b"trimxxxx", b"x"), b"trim");
+        assert_eq!(translate(b"12345", b"143", b"ax").unwrap(), b"a2x5");
+        assert_eq!(text_substr(b"hello", 0, 3).unwrap(), b"he");
+        assert_eq!(text_substr(b"hello", -5, 3).unwrap(), b"");
+        assert_eq!(textpos(b"h\xc3\xa9llo", b"l"), 3);
+        assert_eq!(split_part(b"a,b,c", b",", -1).unwrap(), b"c");
+        assert_eq!(split_part(b"a,b,c", b",", 4).unwrap(), b"");
+        assert_eq!(text_left(b"abcde", -2).unwrap(), b"abc");
+        assert_eq!(text_right(b"abcde", 2), b"de");
+        assert_eq!(text_right(b"abcde", -2), b"cde");
+        assert_eq!(text_reverse("aé".as_bytes()), "éa".as_bytes());
+        assert_eq!(to_hex32(-1), b"ffffffff");
+        assert_eq!(quote_ident(b"select"), b"\"select\"");
+        assert_eq!(quote_ident(b"abort"), b"abort");
+        assert_eq!(quote_ident(b"Foo\"bar"), b"\"Foo\"\"bar\"");
+        assert_eq!(quote_literal(b"O'R\\"), b"E'O''R\\\\'");
+        assert_eq!(initcap(b"hi THOMAS1a b"), b"Hi Thomas1a B");
+        assert_eq!(textoverlay(b"Txxxxas", b"hom", 2, 4).unwrap(), b"Thomas");
+    }
+}

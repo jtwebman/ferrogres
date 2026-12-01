@@ -248,6 +248,156 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
                 .map(Datum::from_bool)
         }) as Builtin,
     }
+
+    // LIKE / ILIKE / SIMILAR TO (like.rs)
+    add! {
+        "textlike" => f2!(textlike), "textnlike" => f2!(|s, p| textlike(s, p).map(|b| !b)),
+        "namelike" => f2!(|n, p| textlike(name_str(n), p)),
+        "namenlike" => f2!(|n, p| textlike(name_str(n), p).map(|b| !b)),
+        "bytealike" => f2!(bytealike), "byteanlike" => f2!(|s, p| bytealike(s, p).map(|b| !b)),
+        "texticlike" => f2!(texticlike), "texticnlike" => f2!(|s, p| texticlike(s, p).map(|b| !b)),
+        "nameiclike" => f2!(|n, p| texticlike(name_str(n), p)),
+        "nameicnlike" => f2!(|n, p| texticlike(name_str(n), p).map(|b| !b)),
+        "like_escape" => f2!(like_escape), "like_escape_bytea" => f2!(like_escape_bytea),
+        "similar_to_escape_1" => f1!(|p| similar_escape(p, None)),
+        "similar_to_escape_2" => f2!(|p, e| similar_escape(p, Some(e))),
+    }
+
+    // string functions (strfuncs.rs)
+    // The pattern operators' `=`/`<>` are texteq/bpchareq, already above.
+    macro_rules! pattern_cmp {
+        ($cmp:expr; $lt:literal $le:literal $gt:literal $ge:literal $bt:literal) => {
+            add! {
+                $lt => f2!(|x, y| ($cmp)(x, y) == Ordering::Less),
+                $le => f2!(|x, y| ($cmp)(x, y) != Ordering::Greater),
+                $gt => f2!(|x, y| ($cmp)(x, y) == Ordering::Greater),
+                $ge => f2!(|x, y| ($cmp)(x, y) != Ordering::Less),
+                $bt => f2!(|x, y| ($cmp)(x, y)),
+            }
+        };
+    }
+    pattern_cmp!(text_pattern_cmp;
+        "text_pattern_lt" "text_pattern_le" "text_pattern_gt" "text_pattern_ge" "bttext_pattern_cmp");
+    pattern_cmp!(bpchar_pattern_cmp;
+        "bpchar_pattern_lt" "bpchar_pattern_le" "bpchar_pattern_gt" "bpchar_pattern_ge" "btbpchar_pattern_cmp");
+    add! {
+        "lower" => f1!(lower), "upper" => f1!(upper), "casefold" => f1!(lower), "initcap" => f1!(initcap),
+        "lpad" => f3!(lpad), "rpad" => f3!(rpad),
+        "btrim" => f2!(btrim), "btrim1" => f1!(btrim1), "ltrim" => f2!(ltrim), "ltrim1" => f1!(ltrim1),
+        "rtrim" => f2!(rtrim),
+        "translate" => f3!(translate), "ascii" => f1!(ascii), "chr" => f1!(chr), "repeat" => f2!(repeat),
+        "text_substr" => f3!(text_substr), "text_substr_no_len" => f2!(text_substr_no_len),
+        "textoverlay" => (|a: &[Datum]| textoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32()).ret()) as Builtin,
+        "textoverlay_no_len" => f3!(textoverlay_no_len),
+        "textpos" => f2!(textpos), "replace_text" => f3!(replace_text), "split_part" => f3!(split_part),
+        "text_left" => f2!(text_left), "text_right" => f2!(text_right), "text_reverse" => f1!(text_reverse),
+        "text_starts_with" => f2!(text_starts_with),
+        "to_bin32" => f1!(to_bin32), "to_bin64" => f1!(to_bin64), "to_oct32" => f1!(to_oct32),
+        "to_oct64" => f1!(to_oct64), "to_hex32" => f1!(to_hex32), "to_hex64" => f1!(to_hex64),
+        "quote_ident" => f1!(quote_ident), "quote_literal" => f1!(quote_literal),
+        "nameconcatoid" => f2!(nameconcatoid),
+        "md5_text" => f1!(md5_hex), "md5_bytea" => f1!(md5_hex),
+        "getdatabaseencoding" => (|_: &[Datum]| Ok(Datum::from_bytes(namein("UTF8")))) as Builtin,
+    }
+
+    // bytea (bytea.rs, digest.rs)
+    cmp!(&[u8], &[u8], |x: &[u8], y| x.cmp(y);
+        "byteaeq" "byteane" "bytealt" "byteale" "byteagt" "byteage" "byteacmp");
+    add! {
+        "byteacat" => f2!(textcat), "byteaoctetlen" => f1!(textoctetlen),
+        "bytea_larger" => f2!(text_larger), "bytea_smaller" => f2!(text_smaller),
+        "bytea_substr" => f3!(bytea_substr), "bytea_substr_no_len" => f2!(bytea_substr_no_len),
+        "byteaoverlay" => (|a: &[Datum]| byteaoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32()).ret()) as Builtin,
+        "byteaoverlay_no_len" => f3!(byteaoverlay_no_len),
+        "byteapos" => f2!(byteapos), "bytea_bit_count" => f1!(bytea_bit_count),
+        "byteaGetByte" => f2!(bytea_get_byte), "byteaGetBit" => f2!(bytea_get_bit),
+        "byteaSetByte" => f3!(bytea_set_byte), "byteaSetBit" => f3!(bytea_set_bit),
+        "bytea_reverse" => f1!(bytea_reverse),
+        "byteatrim" => f2!(byteatrim), "bytealtrim" => f2!(bytealtrim), "byteartrim" => f2!(byteartrim),
+        "bytea_int2" => f1!(bytea_int2), "bytea_int4" => f1!(bytea_int4), "bytea_int8" => f1!(bytea_int8),
+        "int2_bytea" => f1!(int2send), "int4_bytea" => f1!(int4send), "int8_bytea" => f1!(int8send),
+        "binary_encode" => f2!(binary_encode), "binary_decode" => f2!(binary_decode),
+        "sha224_bytea" => f1!(digest::sha224), "sha256_bytea" => f1!(digest::sha256),
+        "sha384_bytea" => f1!(digest::sha384), "sha512_bytea" => f1!(digest::sha512),
+        "crc32_bytea" => f1!(digest::crc32), "crc32c_bytea" => f1!(digest::crc32c),
+        // typsend functions, also callable from SQL
+        "boolsend" => f1!(boolsend), "charsend" => f1!(charsend), "int2send" => f1!(int2send),
+        "int4send" => f1!(int4send), "int8send" => f1!(int8send), "oidsend" => f1!(oidsend),
+        "float4send" => f1!(float4send), "float8send" => f1!(float8send),
+        "textsend" => f1!(textsend), "varcharsend" => f1!(textsend), "bpcharsend" => f1!(textsend),
+        "unknownsend" => f1!(textsend), "namesend" => f1!(namesend), "byteasend" => f1!(byteasend),
+        "numeric_send" => f1!(numeric_send),
+    }
+
+    // float math and window in_range (floatmath.rs)
+    add! {
+        "dpow" => f2!(dpow), "dexp" => f1!(dexp), "dlog1" => f1!(dlog1), "dlog10" => f1!(dlog10),
+        "dacos" => f1!(dacos), "dasin" => f1!(dasin), "datan" => f1!(datan), "datan2" => f2!(datan2),
+        "dcos" => f1!(dcos), "dsin" => f1!(dsin), "dtan" => f1!(dtan), "dcot" => f1!(dcot),
+        "dacosd" => f1!(dacosd), "dasind" => f1!(dasind), "datand" => f1!(datand), "datan2d" => f2!(datan2d),
+        "dcosd" => f1!(dcosd), "dsind" => f1!(dsind), "dtand" => f1!(dtand), "dcotd" => f1!(dcotd),
+        "degrees" => f1!(degrees), "radians" => f1!(radians),
+        "dpi" => (|_: &[Datum]| Ok(Datum::from_f64(std::f64::consts::PI))) as Builtin,
+        "dsinh" => f1!(dsinh), "dcosh" => f1!(dcosh), "dtanh" => f1!(dtanh),
+        "dasinh" => f1!(dasinh), "dacosh" => f1!(dacosh), "datanh" => f1!(datanh),
+        "width_bucket_float8" => (|a: &[Datum]| {
+            width_bucket_float8(a[0].as_f64(), a[1].as_f64(), a[2].as_f64(), a[3].as_i32()).map(Datum::from_i32)
+        }) as Builtin,
+        "int4inc" => f1!(int4inc), "int8inc" => f1!(int8inc), "int8dec" => f1!(int8dec),
+    }
+    macro_rules! in_range {
+        ($($name:literal => $as_v:ident, $as_o:ident, $f:ident);* $(;)?) => {$(
+            m.insert($name, (|a: &[Datum]| {
+                $f(a[0].$as_v().into(), a[1].$as_v().into(), a[2].$as_o().into(), a[3].as_bool(), a[4].as_bool())
+                    .map(Datum::from_bool)
+            }) as Builtin);
+        )*};
+    }
+    in_range! {
+        "in_range_int2_int2" => as_i16, as_i16, in_range_int; "in_range_int2_int4" => as_i16, as_i32, in_range_int;
+        "in_range_int2_int8" => as_i16, as_i64, in_range_int; "in_range_int4_int2" => as_i32, as_i16, in_range_int;
+        "in_range_int4_int4" => as_i32, as_i32, in_range_int; "in_range_int4_int8" => as_i32, as_i64, in_range_int;
+        "in_range_int8_int8" => as_i64, as_i64, in_range_int;
+        "in_range_float8_float8" => as_f64, as_f64, in_range_float8;
+        "in_range_float4_float8" => as_f32, as_f64, in_range_float8;
+    }
+
+    // hash support (hashfunc.c): hash_uint32 is hash_bytes of the LE word.
+    fn h32(v: u32) -> i32 {
+        hashfn::hash_bytes(&v.to_le_bytes()) as i32
+    }
+    fn h32x(v: u32, seed: i64) -> i64 {
+        hashfn::hash_bytes_extended(&v.to_le_bytes(), seed as u64) as i64
+    }
+    fn i8fold(v: i64) -> u32 {
+        let (lo, hi) = (v as u32, (v >> 32) as u32);
+        lo ^ if v >= 0 { hi } else { !hi }
+    }
+    /// float8 bytes to hash: -0 and 0 hash alike (caller), NaNs alike.
+    fn fbits(v: f64) -> [u8; 8] {
+        if v.is_nan() { f64::NAN.to_le_bytes() } else { v.to_le_bytes() }
+    }
+    add! {
+        "hashbool" => f1!(|v: bool| h32(v as u32)), "hashboolextended" => f2!(|v: bool, s| h32x(v as u32, s)),
+        "hashchar" => f1!(|v: u8| h32(v as i8 as i32 as u32)),
+        "hashcharextended" => f2!(|v: u8, s| h32x(v as i8 as i32 as u32, s)),
+        "hashint2" => f1!(|v: i16| h32(v as i32 as u32)), "hashint2extended" => f2!(|v: i16, s| h32x(v as i32 as u32, s)),
+        "hashint4" => f1!(|v: i32| h32(v as u32)), "hashint4extended" => f2!(|v: i32, s| h32x(v as u32, s)),
+        "hashint8" => f1!(|v: i64| h32(i8fold(v))), "hashint8extended" => f2!(|v: i64, s| h32x(i8fold(v), s)),
+        "hashoid" => f1!(|v: u32| h32(v)), "hashoidextended" => f2!(|v: u32, s| h32x(v, s)),
+        "hashfloat8" => f1!(|v: f64| if v == 0.0 { 0 } else { hashfn::hash_bytes(&fbits(v)) as i32 }),
+        "hashfloat8extended" => f2!(|v: f64, s: i64| if v == 0.0 { s } else { hashfn::hash_bytes_extended(&fbits(v), s as u64) as i64 }),
+        "hashfloat4" => f1!(|v: f32| if v == 0.0 { 0 } else { hashfn::hash_bytes(&fbits(v as f64)) as i32 }),
+        "hashfloat4extended" => f2!(|v: f32, s: i64| if v == 0.0 { s } else { hashfn::hash_bytes_extended(&fbits(v as f64), s as u64) as i64 }),
+        "hashtext" => f1!(|t: &[u8]| hashfn::hash_bytes(t) as i32),
+        "hashtextextended" => f2!(|t: &[u8], s: i64| hashfn::hash_bytes_extended(t, s as u64) as i64),
+        "hashbytea" => f1!(|t: &[u8]| hashfn::hash_bytes(t) as i32),
+        "hashbyteaextended" => f2!(|t: &[u8], s: i64| hashfn::hash_bytes_extended(t, s as u64) as i64),
+        "hashname" => f1!(|t: &[u8]| hashfn::hash_bytes(name_str(t)) as i32),
+        "hashnameextended" => f2!(|t: &[u8], s: i64| hashfn::hash_bytes_extended(name_str(t), s as u64) as i64),
+        "hashbpchar" => f1!(|t: &[u8]| hashfn::hash_bytes(&t[..bpchartruelen(t)]) as i32),
+        "hashbpcharextended" => f2!(|t: &[u8], s: i64| hashfn::hash_bytes_extended(&t[..bpchartruelen(t)], s as u64) as i64),
+    }
     m
 });
 

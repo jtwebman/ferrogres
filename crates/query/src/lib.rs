@@ -103,6 +103,10 @@ pub struct QueryCtx<'a> {
 pub fn output_config(guc: &guc::Guc) -> OutputConfig {
     OutputConfig {
         extra_float_digits: guc.int("extra_float_digits"),
+        bytea_output: match guc.get("bytea_output").as_deref() {
+            Some("escape") => types::ByteaOutput::Escape,
+            _ => types::ByteaOutput::Hex,
+        },
     }
 }
 
