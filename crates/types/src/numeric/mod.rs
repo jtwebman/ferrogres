@@ -111,7 +111,9 @@ impl<'a> Num<'a> {
     }
     fn digits(self) -> Vec<i16> {
         self.digit_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect()
     }
@@ -1176,8 +1178,7 @@ pub fn numeric_fac(n: i64) -> Result<Vec<u8>> {
 fn clamp_rscale(rscale: i32, dscale: i32) -> i32 {
     rscale
         .max(dscale)
-        .max(NUMERIC_MIN_DISPLAY_SCALE)
-        .min(NUMERIC_MAX_DISPLAY_SCALE)
+        .clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE)
 }
 
 /// `numeric_sqrt`
@@ -1199,15 +1200,17 @@ pub fn numeric_sqrt(n: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// `numeric_exp`
+#[allow(clippy::approx_constant)] // upstream's truncated log10(e)
 pub fn numeric_exp(n: &[u8]) -> Result<Vec<u8>> {
     let nm = num(n);
     if nm.is_special() {
         return Ok(if nm.is_ninf() { zero() } else { n.to_vec() });
     }
     let v = nm.var();
-    let val = (to_double_no_overflow(&v) * 0.434294481903252)
-        .max(-NUMERIC_MAX_RESULT_SCALE as f64)
-        .min(NUMERIC_MAX_RESULT_SCALE as f64);
+    let val = (to_double_no_overflow(&v) * 0.434294481903252).clamp(
+        -NUMERIC_MAX_RESULT_SCALE as f64,
+        NUMERIC_MAX_RESULT_SCALE as f64,
+    );
     let rscale = clamp_rscale(NUMERIC_MIN_SIG_DIGITS - val as i32, v.dscale);
     make_result(&exp_var(&v, rscale)?)
 }

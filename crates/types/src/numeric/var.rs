@@ -1,3 +1,7 @@
+// Upstream's truncated constants (0.434294481903252 etc.) are kept as is:
+// the exact std constants could change the chosen scales.
+#![allow(clippy::approx_constant)]
+
 //! `NumericVar`: the unpacked arithmetic format and the variable-level
 //! algorithms of src/backend/utils/adt/numeric.c. Digits are base NBASE
 //! (10000), most significant first; the first digit is multiplied by
@@ -754,8 +758,7 @@ pub(crate) fn select_div_scale(var1: &Var, var2: &Var) -> i32 {
     (NUMERIC_MIN_SIG_DIGITS - qweight * DEC_DIGITS)
         .max(var1.dscale)
         .max(var2.dscale)
-        .max(NUMERIC_MIN_DISPLAY_SCALE)
-        .min(NUMERIC_MAX_DISPLAY_SCALE)
+        .clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE)
 }
 
 /// `mod_var`: x - trunc(x/y)*y
@@ -1100,8 +1103,7 @@ pub(crate) fn log_var(base: &Var, num: &Var) -> Result<Var> {
     let rscale = (NUMERIC_MIN_SIG_DIGITS - result_dweight)
         .max(base.dscale)
         .max(num.dscale)
-        .max(NUMERIC_MIN_DISPLAY_SCALE)
-        .min(NUMERIC_MAX_DISPLAY_SCALE);
+        .clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE);
     let ln_base_rscale =
         (rscale + result_dweight - ln_base_dweight + 8).max(NUMERIC_MIN_DISPLAY_SCALE);
     let ln_num_rscale =
@@ -1120,12 +1122,11 @@ fn complex_result() -> errors::PgError {
 
 /// `power_var`: base ^ exp; chooses the result scale.
 pub(crate) fn power_var(base: &Var, exp: &Var) -> Result<Var> {
-    if exp.digits.is_empty() || exp.ndigits() <= exp.weight + 1 {
-        if let Some(e) = to_i64(exp)
-            && let Ok(e) = i32::try_from(e)
-        {
-            return power_var_int(base, e, exp.dscale);
-        }
+    if (exp.digits.is_empty() || exp.ndigits() <= exp.weight + 1)
+        && let Some(e) = to_i64(exp)
+        && let Ok(e) = i32::try_from(e)
+    {
+        return power_var_int(base, e, exp.dscale);
     }
     if cmp_var(base, &Var::zero()) == 0 {
         return Ok(Var::zero_scale(NUMERIC_MIN_SIG_DIGITS));
@@ -1162,8 +1163,7 @@ pub(crate) fn power_var(base: &Var, exp: &Var) -> Result<Var> {
     let rscale = (NUMERIC_MIN_SIG_DIGITS - val as i32)
         .max(base.dscale)
         .max(exp.dscale)
-        .max(NUMERIC_MIN_DISPLAY_SCALE)
-        .min(NUMERIC_MAX_DISPLAY_SCALE);
+        .clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE);
     let sig_digits = (rscale + val as i32).max(0);
     let local_rscale = (sig_digits - ln_dweight + 8).max(NUMERIC_MIN_DISPLAY_SCALE);
     let ln_base = ln_var(base, local_rscale)?;
@@ -1199,8 +1199,7 @@ pub(crate) fn power_var_int(base: &Var, exp: i32, exp_dscale: i32) -> Result<Var
     let rscale = (NUMERIC_MIN_SIG_DIGITS - f as i32)
         .max(base.dscale)
         .max(exp_dscale)
-        .max(NUMERIC_MIN_DISPLAY_SCALE)
-        .min(NUMERIC_MAX_DISPLAY_SCALE);
+        .clamp(NUMERIC_MIN_DISPLAY_SCALE, NUMERIC_MAX_DISPLAY_SCALE);
     match exp {
         0 => {
             let mut r = Var::one();
