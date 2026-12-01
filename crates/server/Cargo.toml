@@ -14,6 +14,7 @@ catalog = { path = "../catalog" }
 errors = { path = "../errors" }
 guc = { path = "../guc" }
 parser = { path = "../parser" }
+plpgsql = { path = "../plpgsql" }
 query = { path = "../query" }
 storage = { path = "../storage" }
 wire = { path = "../wire" }

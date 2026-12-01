@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 catalog = { path = "../catalog" }
 errors = { path = "../errors" }
+guc = { path = "../guc" }
 parser = { path = "../parser" }
 query = { path = "../query" }
 storage = { path = "../storage" }

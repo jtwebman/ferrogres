@@ -139,7 +139,6 @@ pub enum Resolve {
 }
 
 /// `PLpgSQL_expr`: SQL text plus its cached plan.
-#[derive(Debug)]
 pub struct Expr {
     pub query: String,
     pub mode: RawParseMode,
@@ -488,18 +487,20 @@ pub struct Function {
     pub exprs: Vec<Expr>,
     pub ns: Vec<NsItem>,
     pub action: Block,
+    /// The line of the top block's BEGIN.
+    pub action_lineno: i32,
 }
 
 /// `plpgsql_ns_lookup`: the item `name1[.name2[.name3]]` refers to from
 /// namespace position `cur`, and how many names it used.
-pub fn ns_lookup(
-    ns: &[NsItem],
+pub fn ns_lookup<'n>(
+    ns: &'n [NsItem],
     mut cur: Option<usize>,
     localmode: bool,
     name1: &str,
     name2: Option<&str>,
     name3: Option<&str>,
-) -> Option<(&NsItem, usize)> {
+) -> Option<(&'n NsItem, usize)> {
     while let Some(start) = cur {
         // This level: items back to (and then) its label.
         let mut i = start;
@@ -551,4 +552,10 @@ pub fn ns_find_nearest_loop(ns: &[NsItem], mut cur: Option<usize>) -> Option<&Ns
         cur = ns[i].prev;
     }
     None
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Expr").field("query", &self.query).finish_non_exhaustive()
+    }
 }

@@ -33,7 +33,6 @@ use types::Datum;
 const UNKNOWN: Oid = 705;
 
 /// A prepared expression (`expr->plan`).
-#[derive(Debug)]
 pub struct CachedPlan {
     pub plan: SpiPlan,
     pub simple: bool,
@@ -104,6 +103,8 @@ struct Estate<'f, 'a> {
     /// The error passing through now already has this frame's line.
     annotated: bool,
     casts: HashMap<(Oid, Oid, i32), Option<Rc<ExprState>>>,
+    /// Cursor variables OPEN gave a generated portal name.
+    unnamed_bound: Vec<Dno>,
 }
 
 /// `plpgsql_exec_function` (and the inline handler's run): the result
@@ -133,6 +134,7 @@ pub fn exec_function(
         exitlabel: None,
         annotated: false,
         casts: HashMap::new(),
+        unnamed_bound: Vec::new(),
     };
     let r = es.run(args, set);
     r.map_err(|e| es.annotate(e))
@@ -1273,8 +1275,8 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.spi.format_type(&cat, t)
             ));
         }
-        let arr = types::array::Array::from_datum(&v)
-            .map_err(|_| error!(sqlstate::INTERNAL_ERROR, "invalid array"))?;
+        let einfo = query::exec::typeio::elem_info(&cat, elem)?;
+        let arr = types::array::Array::decode(v.as_bytes(), &einfo)?;
         let ndim = arr.dims.len() as i32;
         if slice < 0 || slice > ndim {
             return Err(error!(
@@ -1305,7 +1307,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         let mut rc = Rc_::Ok;
         let mut found = false;
-        for e in arr.elems.clone() {
+        for e in arr.items.clone() {
             found = true;
             self.assign_value(varno, e, elem, -1)?;
             let x = self.exec_stmts(body)?;
