@@ -52,7 +52,8 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
     match p {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
-        | Plan::FunctionScan { child, .. } => child.iter().map(|c| &**c).collect(),
+        | Plan::FunctionScan { child, .. }
+        | Plan::TableFuncScan { child, .. } => child.iter().map(|c| &**c).collect(),
         Plan::NestLoop { outer, inner, .. }
         | Plan::HashJoin { outer, inner, .. }
         | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
@@ -93,7 +94,8 @@ fn scanrelid(p: &Plan) -> Option<usize> {
         | Plan::SubqueryScan { scanrelid, .. }
         | Plan::CteScan { scanrelid, .. }
         | Plan::WorkTableScan { scanrelid, .. }
-        | Plan::FunctionScan { scanrelid, .. } => Some(*scanrelid),
+        | Plan::FunctionScan { scanrelid, .. }
+        | Plan::TableFuncScan { scanrelid, .. } => Some(*scanrelid),
         _ => None,
     }
 }
@@ -982,6 +984,164 @@ impl<'a> Ex<'a> {
                 buf.push(')');
             }
             Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
+        }
+    }
+
+    /// `get_json_behavior`.
+    fn json_behavior(
+        &self,
+        buf: &mut String,
+        b: &JsonBehavior,
+        on: &str,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        buf.push_str(crate::jsondeparse::behavior_name(b.btype));
+        if b.btype == parser::ast::JsonBehaviorType::Default
+            && let Some(e) = &b.expr
+        {
+            self.expr(buf, e, ctx, lvl, prefix, false);
+        }
+        let _ = write!(buf, " ON {on}");
+    }
+
+    /// `get_json_table` (no pretty-printing).
+    pub(super) fn json_table(
+        &self,
+        buf: &mut String,
+        tf: &'a TableFunc,
+        ctx: &'a Plan,
+        lvl: usize,
+    ) {
+        use parser::ast::JsonBehaviorType as B;
+        let prefix = self.opts.verbose;
+        let Expr::JsonExpr(j) = &tf.docexpr else {
+            return;
+        };
+        let JsonTablePlan::PathScan(root) = &tf.plan else {
+            return;
+        };
+        buf.push_str("JSON_TABLE(");
+        self.expr(buf, &j.formatted_expr, ctx, lvl, prefix, true);
+        buf.push_str(", ");
+        self.constant(buf, &root.path, -1);
+        let _ = write!(buf, " AS {}", quote(&root.name));
+        if !j.passing_values.is_empty() {
+            buf.push_str(" PASSING ");
+            for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                self.expr(buf, v, ctx, lvl, prefix, false);
+                let _ = write!(buf, " AS {}", quote(n));
+            }
+        }
+        self.json_table_columns(buf, tf, root, ctx, lvl);
+        if let Some(b) = &j.on_error
+            && b.btype != B::EmptyArray
+        {
+            self.json_behavior(buf, b, "ERROR", ctx, lvl, prefix);
+        }
+        buf.push(')');
+    }
+
+    fn json_table_columns(
+        &self,
+        buf: &mut String,
+        tf: &'a TableFunc,
+        scan: &'a JsonTablePathScan,
+        ctx: &'a Plan,
+        lvl: usize,
+    ) {
+        use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op, JsonFormatType as Ft};
+        let prefix = self.opts.verbose;
+        buf.push_str(" COLUMNS (");
+        for colnum in 0..tf.colnames.len() as i32 {
+            if scan.col_min < 0 || colnum < scan.col_min {
+                continue;
+            }
+            if colnum > scan.col_max {
+                break;
+            }
+            if colnum > scan.col_min {
+                buf.push_str(", ");
+            }
+            let i = colnum as usize;
+            let name = quote(&tf.colnames[i]);
+            let Some(Expr::JsonExpr(c)) = tf.colvalexprs[i].as_ref() else {
+                let _ = write!(buf, "{name} FOR ORDINALITY");
+                continue;
+            };
+            let _ = write!(
+                buf,
+                "{name} {}",
+                self.type_name(tf.coltypes[i], tf.coltypmods[i])
+            );
+            let default = if c.op == Op::Exists {
+                buf.push_str(" EXISTS");
+                B::False
+            } else {
+                if c.op == Op::Query
+                    && self
+                        .cat
+                        .typ(tf.coltypes[i])
+                        .is_some_and(|t| t.typcategory == b'S')
+                {
+                    buf.push_str(if c.format.format_type == Ft::Jsonb {
+                        " FORMAT JSONB"
+                    } else {
+                        " FORMAT JSON"
+                    });
+                }
+                B::Null
+            };
+            buf.push_str(" PATH ");
+            match &c.path_spec {
+                Expr::Const(k) => self.constant(buf, k, -1),
+                e => self.expr(buf, e, ctx, lvl, prefix, true),
+            }
+            buf.push_str(&crate::jsondeparse::expr_options(c));
+            if let Some(b) = &c.on_empty
+                && b.btype != default
+            {
+                self.json_behavior(buf, b, "EMPTY", ctx, lvl, prefix);
+            }
+            if let Some(b) = &c.on_error
+                && b.btype != default
+            {
+                self.json_behavior(buf, b, "ERROR", ctx, lvl, prefix);
+            }
+        }
+        if let Some(child) = &scan.child {
+            self.json_table_nested(buf, tf, child, scan.col_min >= 0, ctx, lvl);
+        }
+        buf.push(')');
+    }
+
+    fn json_table_nested(
+        &self,
+        buf: &mut String,
+        tf: &'a TableFunc,
+        plan: &'a JsonTablePlan,
+        needcomma: bool,
+        ctx: &'a Plan,
+        lvl: usize,
+    ) {
+        match plan {
+            JsonTablePlan::PathScan(scan) => {
+                if needcomma {
+                    buf.push(',');
+                }
+                buf.push_str(" NESTED PATH ");
+                self.constant(buf, &scan.path, -1);
+                let _ = write!(buf, " AS {}", quote(&scan.name));
+                self.json_table_columns(buf, tf, scan, ctx, lvl);
+            }
+            JsonTablePlan::SiblingJoin(l, r) => {
+                self.json_table_nested(buf, tf, l, needcomma, ctx, lvl);
+                self.json_table_nested(buf, tf, r, true, ctx, lvl);
+            }
         }
     }
 

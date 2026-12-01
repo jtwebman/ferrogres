@@ -18,6 +18,7 @@ pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
+mod tablefunc;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;
@@ -194,6 +195,7 @@ pub enum Node<'a> {
     Window(Box<window::WindowNode<'a>>),
     ProjectSet(Box<ProjectSet<'a>>),
     FunctionScan(Box<FunctionScan<'a>>),
+    TableFuncScan(Box<TableFuncScan<'a>>),
     Unique {
         child: Box<Node<'a>>,
         keys: Vec<(SortKey, Builtin)>,
@@ -378,6 +380,13 @@ pub struct FunctionScan<'a> {
     ordinality: Option<i64>,
     qual: Vec<ExprState>,
     cur: Option<SetRun>,
+}
+
+pub struct TableFuncScan<'a> {
+    input: Input<'a>,
+    state: tablefunc::TableFuncState,
+    qual: Vec<ExprState>,
+    rows: std::vec::IntoIter<Row>,
 }
 
 pub struct NestLoop<'a> {
@@ -665,6 +674,19 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 ordinality: ordinality.then_some(0),
                 qual: quals(qual, &layout_of(&plan.layout()))?,
                 cur: None,
+            }))
+        }
+        Plan::TableFuncScan {
+            tf, qual, child, ..
+        } => {
+            let l = child
+                .as_ref()
+                .map_or(Layout::new(), |c| layout_of(&c.layout()));
+            Node::TableFuncScan(Box::new(TableFuncScan {
+                input: input(cx, child)?,
+                state: tablefunc::compile_table_func(cat, tf, &l)?,
+                qual: quals(qual, &layout_of(&plan.layout()))?,
+                rows: Vec::new().into_iter(),
             }))
         }
         Plan::Unique { keys, child } => Node::Unique {
@@ -987,6 +1009,18 @@ impl<'a> Node<'a> {
                     }
                     None => f.cur = None,
                 }
+            },
+            Node::TableFuncScan(t) => loop {
+                if let Some(r) = t.rows.next() {
+                    if qual(&t.qual, &r, cx)? {
+                        return Ok(Some(r));
+                    }
+                    continue;
+                }
+                let Some(input) = t.input.next(cx)? else {
+                    return Ok(None);
+                };
+                t.rows = t.state.rows(&input, cx)?.into_iter();
             },
             Node::Agg(a) => a.next(cx),
             Node::Window(w) => w.next(cx),

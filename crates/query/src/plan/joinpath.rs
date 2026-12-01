@@ -541,7 +541,10 @@ impl<'a> Solver<'_, 'a> {
     fn materializes(&self, p: &Path) -> bool {
         matches!(&*p.shape, Shape::Rel(r, k) if matches!(
             self.plan_of(*r, *k),
-            Plan::FunctionScan { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. }
+            Plan::FunctionScan { .. }
+                | Plan::TableFuncScan { .. }
+                | Plan::CteScan { .. }
+                | Plan::WorkTableScan { .. }
         ))
     }
 
@@ -1549,6 +1552,7 @@ impl Planner<'_, '_> {
                 RteKind::Function { functions, .. } => functions
                     .iter()
                     .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != r)),
+                RteKind::TableFunc(tf) => tf.is_lateral(),
                 RteKind::Subquery(sq) => {
                     let mut found = false;
                     walk_query(sq, 1, &mut |e, depth| {

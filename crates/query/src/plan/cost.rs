@@ -294,7 +294,7 @@ impl Params {
     /// ([`Params::rescan_of`]).
     pub fn rescan(&self, p: &Plan, e: Est) -> (f64, f64) {
         let kind = match p {
-            Plan::FunctionScan { .. } => Rescan::Function,
+            Plan::FunctionScan { .. } | Plan::TableFuncScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
             Plan::HashJoin { .. } => Rescan::HashJoin { one_batch: true },

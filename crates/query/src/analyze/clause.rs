@@ -112,6 +112,7 @@ impl ParseState<'_> {
                 self.lateral_active = saved;
                 r
             }
+            TableRef::JsonTable(jt) => self.transform_json_table(jt),
             TableRef::JoinExpr(j) => self.transform_join(j),
             _ => Err(not_supported("this FROM item")),
         }

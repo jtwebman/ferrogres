@@ -554,7 +554,7 @@ impl<'a> Reader<'a> {
                     Some("(") => {
                         while self.peek() != Some(")") {
                             let t = self.token().ok_or_else(|| self.bad())?;
-                            passing_names.push(t.trim_matches('"').to_string());
+                            passing_names.push(t.trim_matches('"').replace('\\', ""));
                         }
                         self.expect(")")?;
                     }
@@ -1173,6 +1173,10 @@ impl Reader<'_> {
                     ordinality: self.boolean("funcordinality")?,
                 }
             }
+            4 => {
+                self.expect(":tablefunc")?;
+                RteKind::TableFunc(Box::new(self.table_func()?))
+            }
             5 => {
                 self.expect(":values_lists")?;
                 let lists = self.list(|r| r.list(Reader::expr))?;
@@ -1206,7 +1210,7 @@ impl Reader<'_> {
                     coltypmods: Vec::new(),
                 }
             }
-            _ => return Err(unsupported("rtekind", "0, 1, 2, 3, 5, 6 or 9")),
+            _ => return Err(unsupported("rtekind", "0 to 6 or 9")),
         };
         let lateral = self.boolean("lateral")?;
         self.boolean("inFromCl")?;
@@ -1216,6 +1220,87 @@ impl Reader<'_> {
             Some(g) => ReadRte::Group(g),
             None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }, lateral),
         })
+    }
+
+    /// `_readTableFunc` (JSON_TABLE).
+    fn table_func(&mut self) -> Result<TableFunc> {
+        self.expect("{")?;
+        self.expect("TABLEFUNC")?;
+        self.int("functype")?;
+        self.skip_field("ns_uris")?;
+        self.skip_field("ns_names")?;
+        let docexpr = *self.expr_field("docexpr")?;
+        self.skip_field("rowexpr")?;
+        self.expect(":colnames")?;
+        let colnames = self.strings()?;
+        let coltypes = self.num_list("coltypes")?;
+        let coltypmods = self.num_list("coltypmods")?;
+        let colcollations = self.num_list("colcollations")?;
+        self.skip_field("colexprs")?;
+        self.skip_field("coldefexprs")?;
+        let colvalexprs = self.list_field("colvalexprs", Reader::node)?;
+        self.skip_field("passingvalexprs")?;
+        self.skip_field("notnulls")?;
+        self.expect(":plan")?;
+        let plan = self.json_table_plan()?;
+        self.int("ordinalitycol")?;
+        let location = self.location()?;
+        self.expect("}")?;
+        Ok(TableFunc {
+            docexpr,
+            colnames,
+            coltypes,
+            coltypmods,
+            colcollations,
+            colvalexprs,
+            plan,
+            lateral: false,
+            location,
+        })
+    }
+
+    fn json_table_plan(&mut self) -> Result<JsonTablePlan> {
+        self.expect("{")?;
+        let p = match self.token() {
+            Some("JSONTABLEPATHSCAN") => {
+                self.expect(":path")?;
+                self.expect("{")?;
+                self.expect("JSONTABLEPATH")?;
+                let path = match *self.expr_field("value")? {
+                    Expr::Const(c) => c,
+                    _ => return Err(self.bad()),
+                };
+                let name = self.string("name")?;
+                self.expect("}")?;
+                let error_on_error = self.boolean("errorOnError")?;
+                self.expect(":child")?;
+                let child = match self.peek() {
+                    Some("<>") => {
+                        self.token();
+                        None
+                    }
+                    _ => Some(Box::new(self.json_table_plan()?)),
+                };
+                JsonTablePlan::PathScan(JsonTablePathScan {
+                    path,
+                    name,
+                    error_on_error,
+                    child,
+                    col_min: self.int("colMin")?,
+                    col_max: self.int("colMax")?,
+                })
+            }
+            Some("JSONTABLESIBLINGJOIN") => {
+                self.expect(":lplan")?;
+                let l = self.json_table_plan()?;
+                self.expect(":rplan")?;
+                let r = self.json_table_plan()?;
+                JsonTablePlan::SiblingJoin(Box::new(l), Box::new(r))
+            }
+            _ => return Err(self.bad()),
+        };
+        self.expect("}")?;
+        Ok(p)
     }
 
     fn join_type(&mut self) -> Result<parser::ast::JoinType> {
@@ -1490,7 +1575,10 @@ impl Reader<'_> {
         let mut group = None;
         for (i, r) in rtable.into_iter().enumerate() {
             match r {
-                ReadRte::Rte(rte, lateral) => {
+                ReadRte::Rte(mut rte, lateral) => {
+                    if let RteKind::TableFunc(tf) = &mut rte.kind {
+                        tf.lateral = lateral;
+                    }
                     q.rtable.push(rte);
                     if lateral {
                         q.lateral.push(i + 1);

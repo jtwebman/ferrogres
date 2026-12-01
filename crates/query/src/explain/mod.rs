@@ -690,6 +690,7 @@ impl<'a> Ex<'a> {
             | Plan::BitmapHeapScan { scanrelid, .. }
             | Plan::ValuesScan { scanrelid, .. }
             | Plan::FunctionScan { scanrelid, .. }
+            | Plan::TableFuncScan { scanrelid, .. }
             | Plan::CteScan { scanrelid, .. }
             | Plan::WorkTableScan { scanrelid, .. } => {
                 used.insert((lvl, *scanrelid));
@@ -935,6 +936,9 @@ impl<'a> Ex<'a> {
                 };
                 (*scanrelid, name, "Function Name")
             }
+            Plan::TableFuncScan { scanrelid, .. } => {
+                (*scanrelid, Some("json_table".into()), "Table Function Name")
+            }
             Plan::ValuesScan { scanrelid, .. } | Plan::SubqueryScan { scanrelid, .. } => {
                 (*scanrelid, None, "")
             }
@@ -1035,6 +1039,12 @@ impl<'a> Ex<'a> {
                 Plan::BitmapOr { .. } => ("BitmapOr".into(), "BitmapOr", None, None),
                 Plan::ValuesScan { .. } => ("Values Scan".into(), "Values Scan", None, None),
                 Plan::FunctionScan { .. } => ("Function Scan".into(), "Function Scan", None, None),
+                Plan::TableFuncScan { .. } => (
+                    "Table Function Scan".into(),
+                    "Table Function Scan",
+                    None,
+                    None,
+                ),
                 Plan::SubqueryScan { .. } => ("Subquery Scan".into(), "Subquery Scan", None, None),
                 Plan::CteScan { .. } => ("CTE Scan".into(), "CTE Scan", None, None),
                 Plan::WorkTableScan { .. } => {
@@ -1621,7 +1631,15 @@ impl<'a> Ex<'a> {
             | Plan::CteScan { qual, .. }
             | Plan::WorkTableScan { qual, .. }
             | Plan::FunctionScan { qual, .. }
+            | Plan::TableFuncScan { qual, .. }
             | Plan::SubqueryScan { qual, .. } => {
+                if let Plan::TableFuncScan { tf, .. } = p
+                    && self.opts.verbose
+                {
+                    let mut s = String::new();
+                    self.json_table(&mut s, tf, p, lvl);
+                    self.out.text("Table Function Call", &s);
+                }
                 if let Plan::FunctionScan { functions, .. } = p
                     && self.opts.verbose
                 {
@@ -2092,6 +2110,10 @@ impl<'a> Estimator<'a> {
                 v.extend(functions.iter().map(|f| (&f.funcexpr, p, lvl)));
                 own(qual, &mut v);
             }
+            Plan::TableFuncScan { tf, qual, .. } => {
+                v.extend(tf.exprs().map(|e| (e, p, lvl)));
+                own(qual, &mut v);
+            }
             Plan::ProjectSet { srfs, qual, .. } => {
                 own(srfs, &mut v);
                 own(qual, &mut v);
@@ -2352,6 +2374,30 @@ impl<'a> Estimator<'a> {
                     .sum();
                 if let Some(c) = child {
                     // ponytail: a LATERAL function scan costed as a nested loop.
+                    let o = self.est(c, lvl);
+                    e = cp.nestloop(
+                        o,
+                        e,
+                        cp.rescan(p, e),
+                        clamp_row_est(o.rows * e.rows),
+                        QualCost::default(),
+                    );
+                }
+                e
+            }
+            Plan::TableFuncScan {
+                tf, qual, child, ..
+            } => {
+                let fc = self.qual_cost(tf.exprs());
+                let mut e = scan(qual, 100.0, 0.0, fc.startup + fc.per_tuple);
+                e.width = tf
+                    .coltypes
+                    .iter()
+                    .zip(&tf.coltypmods)
+                    .map(|(t, m)| cost::typavgwidth(self.cat, *t, *m))
+                    .sum();
+                if let Some(c) = child {
+                    // ponytail: a LATERAL table function scan costed as a nested loop.
                     let o = self.est(c, lvl);
                     e = cp.nestloop(
                         o,
@@ -2744,6 +2790,7 @@ impl<'a> Estimator<'a> {
             Plan::SeqScan { .. }
                 | Plan::ValuesScan { .. }
                 | Plan::FunctionScan { .. }
+                | Plan::TableFuncScan { .. }
                 | Plan::SubqueryScan { .. }
                 | Plan::CteScan { .. }
                 | Plan::WorkTableScan { .. }

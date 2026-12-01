@@ -558,6 +558,164 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.buf.push(')');
     }
 
+    /// `get_json_behavior`.
+    fn json_behavior(&mut self, b: &crate::nodes::JsonBehavior, on: &str) {
+        self.buf
+            .push_str(crate::jsondeparse::behavior_name(b.btype));
+        if b.btype == parser::ast::JsonBehaviorType::Default
+            && let Some(e) = &b.expr
+        {
+            self.expr(e, false);
+        }
+        let _ = write!(self.buf, " ON {on}");
+    }
+
+    /// `get_json_expr_options`.
+    fn json_expr_options(&mut self, j: &JsonExpr, default: parser::ast::JsonBehaviorType) {
+        let o = crate::jsondeparse::expr_options(j);
+        self.buf.push_str(&o);
+        if let Some(b) = &j.on_empty
+            && b.btype != default
+        {
+            self.json_behavior(b, "EMPTY");
+        }
+        if let Some(b) = &j.on_error
+            && b.btype != default
+        {
+            self.json_behavior(b, "ERROR");
+        }
+    }
+
+    /// `get_json_table`.
+    pub(crate) fn json_table(&mut self, tf: &TableFunc) {
+        use parser::ast::JsonBehaviorType as B;
+        let Expr::JsonExpr(j) = &tf.docexpr else {
+            return;
+        };
+        let JsonTablePlan::PathScan(root) = &tf.plan else {
+            return;
+        };
+        self.buf.push_str("JSON_TABLE(");
+        if self.pretty.indent {
+            self.indent_level += PRETTYINDENT_VAR;
+        }
+        self.keyword("", 0, 0, 0);
+        self.expr(&j.formatted_expr, true);
+        self.buf.push_str(", ");
+        self.constant(&root.path, -1);
+        let _ = write!(self.buf, " AS {}", quote(&root.name));
+        if !j.passing_values.is_empty() {
+            self.buf.push(' ');
+            self.keyword("PASSING ", 0, 0, 0);
+            if self.pretty.indent {
+                self.indent_level += PRETTYINDENT_VAR;
+            }
+            for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.keyword("", 0, 0, 0);
+                self.expr(v, false);
+                let _ = write!(self.buf, " AS {}", quote(n));
+            }
+            if self.pretty.indent {
+                self.indent_level -= PRETTYINDENT_VAR;
+            }
+        }
+        self.json_table_columns(tf, root);
+        if let Some(b) = &j.on_error
+            && b.btype != B::EmptyArray
+        {
+            self.json_behavior(b, "ERROR");
+        }
+        if self.pretty.indent {
+            self.indent_level -= PRETTYINDENT_VAR;
+        }
+        self.keyword(")", 0, 0, 0);
+    }
+
+    /// `get_json_table_columns`.
+    fn json_table_columns(&mut self, tf: &TableFunc, scan: &JsonTablePathScan) {
+        use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op, JsonFormatType as Ft};
+        self.buf.push(' ');
+        self.keyword("COLUMNS (", 0, 0, 0);
+        if self.pretty.indent {
+            self.indent_level += PRETTYINDENT_VAR;
+        }
+        for colnum in 0..tf.colnames.len() as i32 {
+            if scan.col_min < 0 || colnum < scan.col_min {
+                continue;
+            }
+            if colnum > scan.col_max {
+                break;
+            }
+            if colnum > scan.col_min {
+                self.buf.push_str(", ");
+            }
+            let i = colnum as usize;
+            let colexpr = tf.colvalexprs[i].as_ref();
+            self.keyword("", 0, 0, 0);
+            let name = quote(&tf.colnames[i]);
+            let Some(Expr::JsonExpr(c)) = colexpr else {
+                let _ = write!(self.buf, "{name} FOR ORDINALITY");
+                continue;
+            };
+            let tn = self.type_name(tf.coltypes[i], tf.coltypmods[i]);
+            let _ = write!(self.buf, "{name} {tn}");
+            let default = if c.op == Op::Exists {
+                self.buf.push_str(" EXISTS");
+                B::False
+            } else {
+                if c.op == Op::Query
+                    && self
+                        .cat()
+                        .typ(tf.coltypes[i])
+                        .is_some_and(|t| t.typcategory == b'S')
+                {
+                    self.buf.push_str(if c.format.format_type == Ft::Jsonb {
+                        " FORMAT JSONB"
+                    } else {
+                        " FORMAT JSON"
+                    });
+                }
+                B::Null
+            };
+            self.buf.push_str(" PATH ");
+            match &c.path_spec {
+                Expr::Const(k) => self.constant(k, -1),
+                e => self.expr(e, true),
+            }
+            self.json_expr_options(c, default);
+        }
+        if let Some(child) = &scan.child {
+            self.json_table_nested(tf, child, scan.col_min >= 0);
+        }
+        if self.pretty.indent {
+            self.indent_level -= PRETTYINDENT_VAR;
+        }
+        self.keyword(")", 0, 0, 0);
+    }
+
+    /// `get_json_table_nested_columns`.
+    fn json_table_nested(&mut self, tf: &TableFunc, plan: &JsonTablePlan, needcomma: bool) {
+        match plan {
+            JsonTablePlan::PathScan(scan) => {
+                if needcomma {
+                    self.buf.push(',');
+                }
+                self.buf.push(' ');
+                self.keyword("NESTED PATH ", 0, 0, 0);
+                self.constant(&scan.path, -1);
+                let _ = write!(self.buf, " AS {}", quote(&scan.name));
+                self.json_table_columns(tf, scan);
+            }
+            JsonTablePlan::SiblingJoin(l, r) => {
+                self.json_table_nested(tf, l, needcomma);
+                self.json_table_nested(tf, r, true);
+            }
+        }
+    }
+
     /// `get_json_constructor`.
     fn json_constructor(&mut self, c: &JsonConstructorExpr) {
         use crate::jsondeparse as jd;
