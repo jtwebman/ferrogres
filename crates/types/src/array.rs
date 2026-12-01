@@ -1669,13 +1669,13 @@ pub fn trim_array(a: &Array, n: i32) -> Result<Array> {
             "number of elements to trim must be between 0 and %d", d0
         ));
     }
+    if a.ndim() == 0 {
+        return Ok(a.clone());
+    }
+    // A slice: the bounds restart at 1.
     let upper = vec![Some(a.lbounds[0] + d0 - n - 1)];
     let lower = vec![Some(a.lbounds[0])];
-    let mut r = get_slice(a, &upper, &lower);
-    if r.ndim() > 0 {
-        r.lbounds = a.lbounds.clone();
-    }
-    Ok(r)
+    Ok(get_slice(a, &upper, &lower))
 }
 
 /// `array_reverse`: the first dimension's sub-arrays in reverse order.

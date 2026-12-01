@@ -823,9 +823,8 @@ impl Cx<'_> {
             let defaults = crate::exec::expr::function_defaults(self.cat, funcid, fargs.len())?;
             actual.extend(defaults.iter().map(Expr::typ));
         }
-        let rettype = self
-            .enforce_generic_type_consistency(&actual, &mut declared, rettype)
-            .map_err(pos)?;
+        // Its errors have no position in stock.
+        let rettype = self.enforce_generic_type_consistency(&actual, &mut declared, rettype)?;
         self.check_internal(&declared, rettype, location)?;
         self.make_fn_arguments(&mut fargs, &actual, &declared)?;
         // A function that isn't variadic forgets a VARIADIC decoration.
