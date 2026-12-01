@@ -247,10 +247,10 @@ fn node_trees_match_stock() {
         bad.join("\n")
     );
 
-    // Function defaults: the trailing ones a call leaves out.
+    // Function defaults of the parameters a call leaves out.
     let fd = cat.procs_named("fd").next().unwrap().oid;
-    let types = |n| {
-        query::exec::expr::function_defaults(&cat, fd, n)
+    let types = |n: usize| {
+        query::exec::expr::function_defaults(&cat, fd, n..4)
             .unwrap()
             .iter()
             .map(|e| e.typ())
@@ -259,7 +259,9 @@ fn node_trees_match_stock() {
     assert_eq!(types(1), [23, 25, 701]);
     assert_eq!(types(3), [701]);
     assert_eq!(types(4), [0u32; 0]);
-    assert!(query::exec::expr::function_defaults(&cat, fd, 0).is_err());
+    assert!(query::exec::expr::function_defaults(&cat, fd, [0]).is_err());
+    let named = query::exec::expr::function_defaults(&cat, fd, [3, 1]).unwrap();
+    assert_eq!(named.iter().map(|e| e.typ()).collect::<Vec<_>>(), [701, 23]);
 
     // Our CREATE TABLE stores the same defaults.
     let role = cat.authid_by_name("postgres").unwrap().oid;
