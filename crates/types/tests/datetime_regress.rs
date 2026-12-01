@@ -447,6 +447,8 @@ struct Db {
     ts: TsCache,
     /// `default_text_search_config`.
     ts_config: String,
+    /// `\copy t from stdin` blocks of the .sql file, in order.
+    pending_copies: std::collections::VecDeque<String>,
 }
 
 type Row<'a> = Vec<(&'a str, &'a [(String, u32, i32)], &'a [V])>;
@@ -477,6 +479,7 @@ impl Db {
             out: OutputConfig::default(),
             ts: new_ts_cache(),
             ts_config: "pg_catalog.english".into(),
+            pending_copies: Default::default(),
         }
     }
 
@@ -1867,6 +1870,12 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
         db.copy_file = Some(rest.trim_matches('\'').trim_start_matches('/').to_string());
         return Ok(Res::Nothing);
     }
+    if sql.trim() == "\\set ECHO none" {
+        if let Some(k) = db.pending_copies.pop_front() {
+            return copy(&k, db);
+        }
+        return Ok(Res::Nothing);
+    }
     if sql.trim_start().starts_with('\\') {
         return skip("psql command");
     }
@@ -2038,6 +2047,61 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
                 new.push(out);
             }
             db.tables.get_mut(&tname).unwrap().rows.extend(new);
+            Ok(Res::Nothing)
+        }
+        Stmt::Update(up) if up.from_clause.is_empty() && up.returning_clause.is_none() => {
+            let tname = up.relation.relname.clone();
+            if db.tainted.contains(&tname) {
+                return skip("tainted table");
+            }
+            let Some(t) = db.tables.get(&tname).cloned() else {
+                return skip("update unknown table");
+            };
+            let mut new_rows = vec![];
+            for r in &t.rows {
+                let row: Row = vec![(tname.as_str(), &t.cols[..], &r[..])];
+                let hit = match &up.where_clause {
+                    None => true,
+                    Some(w) => {
+                        let v = db.eval(w, &row, &[])?;
+                        db.coerce(v, BOOL, -1, Ctx::Implicit)?.as_bool() == Some(true)
+                    }
+                };
+                let mut out = r.clone();
+                if hit {
+                    for rt in &up.target_list {
+                        let (Some(n), Some(e)) = (&rt.name, &rt.val) else {
+                            return skip("update target");
+                        };
+                        if !rt.indirection.is_empty() {
+                            return skip("update indirection");
+                        }
+                        let Some(c) = t.cols.iter().position(|x| &x.0 == n) else {
+                            return skip("update column");
+                        };
+                        let v = db.eval(e, &row, &[])?;
+                        out[c] = db.coerce(v, t.cols[c].1, t.cols[c].2, Ctx::Assignment)?;
+                    }
+                }
+                new_rows.push(out);
+            }
+            db.tables.get_mut(&tname).unwrap().rows = new_rows;
+            Ok(Res::Nothing)
+        }
+        Stmt::AlterTable(at)
+            if at.cmds.len() == 1 && at.cmds[0].subtype == AlterTableType::AddColumn =>
+        {
+            let Some(Node::ColumnDef(cd)) = &at.cmds[0].def else {
+                return skip("alter table");
+            };
+            let (ty, m) = db.type_name(&cd.type_name)?;
+            let Some(t) = db.tables.get_mut(&at.relation.relname) else {
+                return skip("alter unknown table");
+            };
+            t.cols.push((cd.colname.clone(), ty, m));
+            for r in t.rows.iter_mut() {
+                r.push(V::null(ty));
+            }
             Ok(Res::Nothing)
         }
         Stmt::Delete(del) => {
@@ -2371,7 +2435,25 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
                     continue;
                 }
                 if fname != Some("pg_input_error_info") {
-                    return skip("from function");
+                    // a scalar function: one row
+                    let v = db.eval(&rf.functions[0], &Row::new(), &[])?;
+                    let alias = rf
+                        .alias
+                        .as_ref()
+                        .map_or(fname.unwrap_or("f").to_string(), |a| a.aliasname.clone());
+                    let col = rf
+                        .alias
+                        .as_ref()
+                        .and_then(|a| a.colnames.first().cloned())
+                        .unwrap_or_else(|| alias.clone());
+                    sources.push((
+                        alias,
+                        std::borrow::Cow::Owned(Table {
+                            cols: vec![(col, v.typ, -1)],
+                            rows: vec![vec![v]],
+                        }),
+                    ));
+                    continue;
                 }
                 let a: Vec<String> = fc
                     .args
@@ -2610,13 +2692,26 @@ fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
             continue;
         }
         let mut sql = String::new();
+        // inside a quoted literal at the end of the last line
+        let mut q = false;
         loop {
             let l = lines[i];
             sql.push_str(l);
             sql.push('\n');
             i += 1;
-            let code = strip_comment(l);
-            if code.trim_end().ends_with(';') || l.starts_with('\\') || i >= lines.len() {
+            let start_q = q;
+            let mut code_end = l.len();
+            for (k, ch) in l.char_indices() {
+                if ch == '\'' {
+                    q = !q;
+                } else if !q && l[k..].starts_with("--") {
+                    code_end = k;
+                    break;
+                }
+            }
+            let code = &l[..code_end];
+            let _ = start_q;
+            if (!q && code.trim_end().ends_with(';')) || l.starts_with('\\') || i >= lines.len() {
                 break;
             }
         }
@@ -2677,7 +2772,7 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
                 if l.trim_end().ends_with('+') {
                     cont = Some(joined);
                 } else {
-                    rows.push(vec![joined]);
+                    rows.push(vec![joined.trim().to_string()]);
                 }
                 continue;
             }
@@ -2929,13 +3024,25 @@ fn run_file_after(name: &str, only_fmt: bool, pre: &[&str]) -> Stats {
         let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
         let mut it = src.lines();
         while let Some(l) = it.next() {
-            if l.to_ascii_lowercase().trim_end().ends_with("from stdin;") {
+            let low = l.to_ascii_lowercase();
+            if low.trim_end().ends_with("from stdin;") {
                 let data = it
                     .by_ref()
                     .take_while(|l| *l != "\\.")
                     .map(String::from)
                     .collect();
                 db.copy_data.insert(l.trim().to_ascii_lowercase(), data);
+            } else if low.starts_with("\\copy ") && low.trim_end().ends_with("from stdin") {
+                // run when its `\set ECHO none` comes by (the .out file
+                // doesn't echo it)
+                let data = it
+                    .by_ref()
+                    .take_while(|l| *l != "\\.")
+                    .map(String::from)
+                    .collect();
+                let key = format!("{};", low[1..].trim());
+                db.copy_data.insert(key.clone(), data);
+                db.pending_copies.push_back(key);
             }
         }
     };
