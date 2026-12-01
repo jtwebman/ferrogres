@@ -5,7 +5,9 @@
 //! written by `catalog`'s tablecmds module.
 //!
 //! Not here yet: constraints other than NOT NULL, identity and generated
-//! columns, inheritance, ALTER of anything but plain tables' columns
+//! columns, recursing to inheritance children for ALTER COLUMN TYPE and
+//! NOT NULL changes (an error; ADD/DROP COLUMN, RENAME and SET DEFAULT do
+//! recurse), ALTER of anything but plain tables' columns
 //! (views, sequences, indexes), rebuilding indexes or views that depend on
 //! a changed column (an error instead), RESTART IDENTITY (no sequences).
 

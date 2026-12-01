@@ -661,6 +661,40 @@ fn writes() {
     }
 }
 
+/// `sql/inherit.sql` (table inheritance, P1-61) through `difftest`, simple
+/// and extended protocol, each on fresh folders: zero differences.
+#[test]
+fn inherit() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut script = difftest::split::split(include_str!("sql/inherit.sql"));
+    for extended in [false, true] {
+        if extended {
+            // EXPLAIN's Describe in the extended protocol isn't stock's yet.
+            script.statements.retain(|s| !s.sql.contains("explain"));
+        }
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "inherit.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 140, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple protocol: zero
 /// differences.
 #[test]

@@ -26,7 +26,9 @@
 //! subqueries or planned once into [`Planned::ctes`] (`SS_process_ctes`'s
 //! rules); recursive ones become a `RecursiveUnion`. Set operations are an
 //! `Append` of the children (prepunion.c), deduplicated by `Sort` +
-//! `Unique` (UNION) or a sorted `SetOp` (INTERSECT, EXCEPT).
+//! `Unique` (UNION) or a sorted `SetOp` (INTERSECT, EXCEPT). A scan of an
+//! inheritance parent (no ONLY) is an `Append` of its member tables' scans
+//! (the `inherit` module).
 //!
 //! ponytail: grouping, DISTINCT and set operations are always sorted.
 //! Stock often hashes (HashAgg, hashed SetOp) and then returns rows in hash

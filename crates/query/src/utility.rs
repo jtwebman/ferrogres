@@ -11,7 +11,9 @@
 //! rest of the transaction and publishes it at commit. TEMP tables go in
 //! the session's `pg_temp_N`, made on first use (see [`crate::Session`]).
 //!
-//! Not here yet: INHERITS, table constraints, CHECK/UNIQUE/PRIMARY KEY,
+//! INHERITS column merging is in the `inherit` module.
+//!
+//! Not here yet: table constraints, CHECK/UNIQUE/PRIMARY KEY,
 //! COLLATE, identity and generated columns, DROP ... CASCADE of
 //! dependents (P2-10), `toast.` reloptions.
 
