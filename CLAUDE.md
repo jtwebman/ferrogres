@@ -77,6 +77,8 @@ The lead session coordinates; agents do the tasks in git worktrees.
 - **Model per task:** Sonnet for well-specified work (type ports, built-in functions,
   wiring tasks with a recipe in the backlog, test/infra fixes). Opus for design-heavy work
   (planner/cost model, PL/pgSQL, WAL/recovery, buffer manager, locking, btree).
+- **Task size:** give each agent about an hour of work: the lead slices big backlog tasks
+  into hour-sized pieces when writing the brief (no time-box instruction to the agent).
 - **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
   whole files; run `scripts/check.sh` once at the end, not repeatedly, in the **foreground**
   (Bash timeout 600000) — never in the background with sleep/Monitor polling loops, which
