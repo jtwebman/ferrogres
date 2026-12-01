@@ -27,6 +27,8 @@ pub mod oid {
     pub const NUMERIC: Oid = 1700;
     pub const REGPROCEDURE: Oid = 2202;
     pub const REGCLASS: Oid = 2205;
+    pub const REGROLE: Oid = 4096;
+    pub const REGNAMESPACE: Oid = 4089;
     pub const REGTYPE: Oid = 2206;
     pub const PG_LSN: Oid = 3220;
     pub const XID8: Oid = 5069;
@@ -87,6 +89,33 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         // float4/float8 work (see exec::expr). Real numeric is Phase 3.
         NUMERIC => Ok(Datum::from_bytes(s.as_bytes())),
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
+        REGROLE | REGNAMESPACE => {
+            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+                return types::oidin(s).map(Datum::from_oid);
+            }
+            let n = guc::split_identifier_string(s, b'.')
+                .filter(|n| n.len() == 1)
+                .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
+            if typ == REGROLE {
+                match cx.cat.authid_by_name(&n[0]) {
+                    Some(a) => Ok(Datum::from_oid(a.oid)),
+                    None => Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "role \"%s\" does not exist",
+                        n[0].as_str()
+                    )),
+                }
+            } else {
+                match cx.cat.namespace_by_name(&n[0]) {
+                    Some(a) => Ok(Datum::from_oid(a.oid)),
+                    None => Err(error!(
+                        sqlstate::UNDEFINED_SCHEMA,
+                        "schema \"%s\" does not exist",
+                        n[0].as_str()
+                    )),
+                }
+            }
+        }
         // int2vectorin / oidvectorin: space-separated, lower bound 0.
         // ponytail: errors quote the bad number, not the rest of the string.
         INT2VECTOR => {
@@ -139,6 +168,20 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
         INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),
+        REGROLE | REGNAMESPACE => match d.as_oid() {
+            0 => "-".into(),
+            o => {
+                let name = if typ == REGROLE {
+                    cx.cat.authid(o).map(|a| a.rolname.clone())
+                } else {
+                    cx.cat.namespace(o).map(|a| a.nspname.clone())
+                };
+                match name {
+                    Some(n) => guc::quote_identifier(&n, false),
+                    None => o.to_string(),
+                }
+            }
+        },
         REGPROC | REGPROCEDURE => regprocout(cx, d.as_oid()),
         REGTYPE => match d.as_oid() {
             0 => "-".into(),
