@@ -208,19 +208,29 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// A connection to database `ferro_json` of the stock server (created,
+/// with pageinspect, if missing).
 fn stock() -> Option<Client> {
     let dirs = ["../../../../../build/sock", "../../build/sock"];
     dirs.iter().find_map(|d| {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(d);
-        let cfg = Config {
-            host: std::fs::canonicalize(dir).ok()?.to_str()?.to_string(),
+        let cfg = |db: &str| Config {
+            host: std::fs::canonicalize(&dir)
+                .ok()
+                .and_then(|p| p.to_str().map(String::from))
+                .unwrap_or_default(),
             port: 54320,
             user: "postgres".into(),
-            dbname: "ferro_json".into(),
+            dbname: db.into(),
             params: vec![],
             timeout: Some(std::time::Duration::from_secs(60)),
         };
-        Client::connect(&cfg).ok()
+        if let Ok(c) = Client::connect(&cfg("ferro_json")) {
+            return Some(c);
+        }
+        let mut c = Client::connect(&cfg("postgres")).ok()?;
+        query(&mut c, "create database ferro_json");
+        Client::connect(&cfg("ferro_json")).ok()
     })
 }
 
