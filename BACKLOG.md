@@ -136,7 +136,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: against stock it reports the full pass count; against `ferrogres` it runs and reports 0 without hanging.
 
 ### P1-11 difftest — differential testing tool
-- status: todo
+- status: doing (agent p1-difftest)
 - deps: P1-1
 - owns: crates/difftest
 - do: send the same SQL to stock and to ferrogres over the wire, compare rows, column types, command tags, and error SQLSTATE + message; read SQL from files or stdin; report diffs.
@@ -150,7 +150,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tests render a known message in German and English from the same `PgError`.
 
 ### P1-14 guc — configuration parameters
-- status: doing (agent p1-guc)
+- status: done
 - owns: crates/guc
 - do: generate the full parameter table from `upstream/src/backend/utils/misc/guc_parameters.dat` at build time (name, type, context, flags incl. GUC_REPORT, default, min/max, units, enum options from `guc_tables.c`). Value parsing and SHOW formatting exactly like `guc.c` (units `kB/MB/GB/TB`, `us/ms/s/min/h/d`, rounding, bool spellings, enum matching, list values), all the upstream messages (`unrecognized configuration parameter "%s"`, `invalid value for parameter "%s": "%s"`, `%d%s%s is outside the valid range…`, context errors like `parameter "%s" cannot be changed now`). Per-session state with set/reset/RESET ALL, transaction-scoped SET LOCAL stacking (`NewGUCNestLevel`/`AtEOXact_GUC` semantics), source priority (default < file < database < user < client < session), `postgresql.conf` + `postgresql.auto.conf` parsing (`guc-file.l`). Check hooks only for what phase 1 needs (DateStyle, client_encoding, TimeZone name check can be stubbed with a `ponytail:` note).
 - done when: tests cover parsing/formatting/units/errors against values from `upstream/src/test/regress/expected/guc.out`, and a stock-initdb `postgresql.conf` loads with the same SHOW values as stock for every reported parameter.
@@ -177,6 +177,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe (postmaster startup, per-connection `start_backend`, `begin_reporting`/`take_reports`, xact nesting, SET/SHOW/RESET mapping) is in the merge commit's task reply — summary: see `crates/guc` crate docs. Catalog-dependent check hooks stubbed (`ponytail:`).
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
 - P0-4 `scripts/bench-pgbench.sh`; provisional numbers in `baseline/pgbench.md` (busy machine).
 - P1-5 `crates/storage`: `Cluster::open(dir)`, `c.locator(db, relid, relname, relfilenode, reltablespace)` (handles relmapper), `c.scan(loc)` yields visible tuples, `t.deform(&desc)` (prefix of columns OK, missing trailing cols = NULL → apply `atthasmissing`). Bootstrap descs for pg_class/attribute/type/namespace/database only. Visibility = "committed now", no snapshots; multixact xmax errors; TOAST errors; no buffer cache (one read per block). `ControlFile.raw` + CRC recompute for writing; checksums on → writers must set `pd_checksum`. Tablespace dir `PG_19_202610061` hardcoded in smgr. `errors` printf treats `%m` as `%s` (pass OS error text).

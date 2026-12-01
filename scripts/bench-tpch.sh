@@ -1,0 +1,42 @@
+#!/bin/sh
+# TPC-H baseline against a running server: load at scale factor SF, run the 22 queries
+# with default substitutions, print each query's time.
+# Usage: scripts/bench-tpch.sh [port] [host] [sf]   (defaults 54320, build/sock, 1)
+# dbgen/qgen are the official TPC-H kit, under the TPC EULA: kept in build/tpch, never committed.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
+port=${1:-54320}; host=${2:-$build/sock}; sf=${3:-1}
+bin="$build/pg-install/bin"; kit="$build/tpch/dbgen"; data="$build/tpch/sf$sf"
+psql() { "$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U postgres "$@"; }
+if [ ! -x "$kit/dbgen" ]; then
+  git clone -q --depth 1 https://github.com/electrum/tpch-dbgen.git "$kit"
+  make -s -C "$kit" >/dev/null 2>&1
+fi
+if [ ! -f "$data/lineitem.tbl" ]; then
+  mkdir -p "$data"
+  (cd "$kit" && ./dbgen -q -f -s "$sf" && mv ./*.tbl "$data/")
+fi
+psql -d postgres -c "drop database if exists tpch" -c "create database tpch"
+psql -d tpch -f "$kit/dss.ddl"
+start=$(date +%s)
+for t in region nation part supplier partsupp customer orders lineitem; do
+  sed 's/|$//' "$data/$t.tbl" | psql -d tpch -c "\\copy $t from stdin with (delimiter '|')"
+done
+sed -e '/^CONNECT TO/d' -e 's/TPCD\.//g' \
+    -e 's/ADD FOREIGN KEY \([A-Z0-9_]*\) (/ADD CONSTRAINT \1 FOREIGN KEY (/' \
+    -e '/^COMMIT WORK;/d' "$kit/dss.ri" | psql -d tpch
+psql -d tpch -c "vacuum analyze"
+echo "load (copy + keys + vacuum analyze): $(( $(date +%s) - start ))s"
+echo "| query | seconds |"; echo "|---|---|"
+total=0
+for q in $(seq 1 22); do
+  sql=$(cd "$kit" && DSS_QUERY=queries ./qgen -d "$q" \
+    | sed -e 's/day (3)/day/' | perl -0pe 's/;\s*where rownum <= -1;/;/; s/;\s*where rownum <= (\d+);/\nlimit $1;/')
+  t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  echo "$sql" | psql -d tpch -o /dev/null
+  t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+  s=$(echo "$t1 - $t0" | bc); total=$(echo "$total + $s" | bc)
+  echo "| Q$q | $s |"
+done
+echo "| total | $total |"
