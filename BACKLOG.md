@@ -87,7 +87,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: lexer tests pass against 19's `strings.out` etc., incl. the `standard_conforming_strings = off` sections.
 
 ### P1-4 parser — grammar, phase-1 subset
-- status: doing (agent p1-grammar)
+- status: done
 - deps: P1-3
 - owns: crates/parser (grammar, ast)
 - do: hand-written recursive descent with precedence climbing for `a_expr`/`b_expr` (gram.y's precedence table). Raw parse tree named after `parsenodes.h` (SelectStmt, ResTarget, A_Expr, ColumnRef, …). Subset: SELECT (targets, FROM with joins, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, set ops), VALUES, INSERT, UPDATE, DELETE, CREATE/DROP TABLE (columns, NOT NULL, DEFAULT), BEGIN/COMMIT/ROLLBACK, SET/SHOW/RESET, CASE, casts (`::`, CAST), IN, BETWEEN, LIKE, IS [NOT] NULL, function calls, `*`. Multi-statement strings. Errors: `syntax error at or near "%s"` / `syntax error at end of input` at the same token bison reports.
@@ -113,6 +113,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog
 - do: read pg_namespace, pg_class, pg_attribute, pg_type, pg_proc, pg_operator, pg_cast, pg_database, pg_authid into caches keyed by oid and name; built-in function registry mapping `pg_proc.prosrc` of internal functions to Rust fns (start with P1-6's).
 - done when: tests look up `int4pl`, `pg_catalog.int4`, `pg_class` columns from a stock-initdb folder.
+
+### P1-8a server — sessions speak SQL (no catalog needed)
+- status: doing (agent p1-session)
+- deps: P1-2, P1-4, P1-14
+- owns: crates/server
+- do: switch the server to `crates/guc` (recipe under P1-8). Parse every query with `parser::raw_parser` and return real syntax errors (with notices first). Transaction block state machine like `xact.c`'s `TBlockState` (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/ROLLBACK TO, `current transaction is aborted, commands ignored until end of transaction block`, the WARNINGs `there is no transaction in progress` / `there is already a transaction in progress`, implicit transaction for multi-statement simple queries), ReadyForQuery status I/T/E. SET/SHOW/RESET/SET LOCAL/RESET ALL through guc with ParameterStatus reporting. Extended protocol: named/unnamed prepared statements and portals tracked properly (Parse/Bind/Describe/Execute/Close/Sync), still erroring at execution for anything needing the executor. Command tags exactly like stock (`BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `SHOW` row output with RowDescription of type text).
+- done when: a psql session script of BEGIN/SET/SHOW/SAVEPOINT/syntax-error/ROLLBACK cases produces output identical to stock (use `difftest` once P1-11 lands, or psql `-a` output diff).
 
 ### P1-8 query — analyze, plan, execute (thin)
 - status: todo
@@ -178,6 +185,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
 - P0-4 `scripts/bench-pgbench.sh`; provisional numbers in `baseline/pgbench.md` (busy machine).
