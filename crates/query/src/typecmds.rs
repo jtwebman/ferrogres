@@ -34,9 +34,15 @@ pub fn handles(stmt: &Stmt) -> bool {
         Stmt::CreateEnum(_)
         | Stmt::CreateRange(_)
         | Stmt::CompositeType(_)
+        | Stmt::CreateDomain(_)
+        | Stmt::AlterDomain(_)
         | Stmt::AlterEnum(_) => true,
         Stmt::Define(d) => d.kind == ObjectType::Type,
-        Stmt::Drop(d) => d.remove_type == ObjectType::Type,
+        Stmt::Rename(r) => matches!(
+            r.rename_type,
+            ObjectType::Type | ObjectType::Domain | ObjectType::Domconstraint
+        ),
+        Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Type | ObjectType::Domain),
         _ => false,
     }
 }
@@ -44,6 +50,11 @@ pub fn handles(stmt: &Stmt) -> bool {
 fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::AlterEnum(_) => "ALTER TYPE",
+        Stmt::CreateDomain(_) => "CREATE DOMAIN",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Type => "ALTER TYPE",
+        Stmt::Rename(_) => "ALTER DOMAIN",
+        Stmt::AlterDomain(_) => "ALTER DOMAIN",
+        Stmt::Drop(d) if d.remove_type == ObjectType::Domain => "DROP DOMAIN",
         Stmt::Drop(_) => "DROP TYPE",
         _ => "CREATE TYPE",
     }
@@ -72,6 +83,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
         Stmt::CompositeType(c) => crate::utility::create_composite(&cx, ctx, c, &mut notices)?,
         Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
+        Stmt::CreateDomain(d) => Some(crate::domaincmds::create_domain(&cx, ctx, d)?),
+        Stmt::Rename(r) => Some(crate::domaincmds::rename(&cx, ctx, r)?),
+        Stmt::AlterDomain(a) => crate::domaincmds::alter_domain(&cx, ctx, a, &mut notices)?,
         Stmt::Define(d) => Some(define_type(&cx, ctx, d)?),
         Stmt::Drop(d) => drop_types(&cx, ctx, d, &mut notices)?,
         _ => unreachable!(),
@@ -687,6 +701,13 @@ fn drop_types(
             continue;
         };
         let ty = cat.typ(typ).unwrap();
+        if stmt.remove_type == ObjectType::Domain && ty.typtype != b'd' {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a domain",
+                t.names.join(".")
+            ));
+        }
         if !ctx.superuser && ty.typowner != ctx.role {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,

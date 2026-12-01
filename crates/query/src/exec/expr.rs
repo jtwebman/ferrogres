@@ -547,6 +547,63 @@ pub(crate) fn domain_constraints(
     Ok((notnull, out))
 }
 
+/// `domain_check`: `v` against the constraints of domain `typ`, where there
+/// is no plan to hold a `CoerceToDomain` (type input, COPY).
+pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>) -> Result<()> {
+    let (notnull, checks) = domain_constraints(io.cat, typ)?;
+    if !notnull && checks.is_empty() {
+        return Ok(());
+    }
+    let base = io.cat.base_type(typ);
+    let arg = Expr::Const(Const {
+        consttype: base,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: -1,
+        value: v,
+        location: Loc(-1),
+    });
+    let e = Expr::CoerceToDomain(CoerceToDomain {
+        arg: Box::new(arg),
+        resulttype: typ,
+        resulttypmod: -1,
+        resultcollid: 0,
+        coercionformat: parser::ast::CoercionForm::ImplicitCast,
+        location: Loc(-1),
+    });
+    let st = compile(io.cat, &e, &Layout::new())?;
+    let Some(env) = io.env else {
+        let name = io.cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "input of type %s is not supported yet", name
+        ));
+    };
+    let snapshot = env.xact.snapshot();
+    let ecx = super::ExecCx {
+        cluster: env.xact.cluster(),
+        xact: env.xact,
+        snapshot: &snapshot,
+        xact_snapshot: false,
+        read_only: env.read_only,
+        io: super::typeio::IoCx {
+            cat: io.cat,
+            sp: io.sp,
+            cfg: io.cfg,
+            dt: io.dt,
+            env: io.env,
+        },
+        cancel: env.cancel,
+        notices: Default::default(),
+        params: Default::default(),
+        ext_params: Vec::new(),
+        cte_plans: &[],
+        ctes: Vec::new(),
+        worktables: Default::default(),
+    };
+    st.eval(&[], &ecx, None).map(drop)
+}
+
 pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprState> {
     let c = |e: &Expr| compile(cat, e, layout);
     let all = |l: &[Expr]| l.iter().map(c).collect::<Result<Vec<_>>>();
@@ -1065,20 +1122,35 @@ impl ExprState {
             } => {
                 let v = ev(arg)?;
                 let name = || crate::analyze::format_type_be(io.cat, io.sp, *typ);
+                // errdatatype / errdomainconstraint
+                let with_type = |mut e: errors::PgError, con: Option<&String>| {
+                    if let Some(t) = io.cat.typ(*typ) {
+                        e.schema = io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
+                        e.datatype = Some(t.typname.clone());
+                    }
+                    e.constraint = con.cloned();
+                    e
+                };
                 if *notnull && v.is_none() {
-                    return Err(error!(
-                        sqlstate::NOT_NULL_VIOLATION,
-                        "domain %s does not allow null values",
-                        name()
+                    return Err(with_type(
+                        error!(
+                            sqlstate::NOT_NULL_VIOLATION,
+                            "domain %s does not allow null values",
+                            name()
+                        ),
+                        None,
                     ));
                 }
                 for (con, chk) in checks {
                     if chk.eval(row, cx, Some(&v))?.is_some_and(|b| !b.as_bool()) {
-                        return Err(error!(
-                            sqlstate::CHECK_VIOLATION,
-                            "value for domain %s violates check constraint \"%s\"",
-                            name(),
-                            con
+                        return Err(with_type(
+                            error!(
+                                sqlstate::CHECK_VIOLATION,
+                                "value for domain %s violates check constraint \"%s\"",
+                                name(),
+                                con
+                            ),
+                            Some(con),
                         ));
                     }
                 }
@@ -1179,7 +1251,7 @@ impl ExprState {
             }
             ExprState::Param(n) => cx.params.borrow()[*n].clone(),
             ExprState::ExtParam(n) => cx.ext_params.get(*n - 1).cloned().flatten(),
-            ExprState::SqlFunc(f) => f.eval(row, cx)?,
+            ExprState::SqlFunc(f) => f.eval(row, cx, case)?,
             ExprState::SubPlan(sp) => sp.eval(row, cx)?,
         })
     }

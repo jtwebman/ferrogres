@@ -951,6 +951,44 @@ fn exec_cmd<'a>(
             let col = crate::utility::column_def(&mut ps, def, &relname, true)?;
             let default_expr = col.1;
             let mut col = col.0;
+            // a domain's default is what the existing rows get (not stored
+            // as the column's default)
+            let type_default = match (&default_expr, tab.cur.typ(col.typid)) {
+                (None, Some(t)) if t.typdefaultbin.is_some() => {
+                    let e = crate::nodes::read::string_to_node(t.typdefaultbin.as_deref().unwrap())?;
+                    let et = e.typ();
+                    pcx.coerce_to_target_type(
+                        e,
+                        et,
+                        col.typid,
+                        col.typmod,
+                        crate::analyze::CoercionContext::Assignment,
+                        ast::CoercionForm::ImplicitCast,
+                        -1,
+                    )?
+                }
+                _ => None,
+            };
+            let eff_default = default_expr.clone().or(type_default);
+            // a domain with constraints checks the NULL of the existing rows
+            let domain_null = {
+                let base = tab.cur.base_type(col.typid);
+                let (nn, cks) = crate::exec::expr::domain_constraints(&tab.cur, col.typid)?;
+                (eff_default.is_none() && base != col.typid && (nn || !cks.is_empty())).then(
+                    || {
+                        pcx.coerce_to_domain(
+                            crate::analyze::null_const(base),
+                            base,
+                            -1,
+                            col.typid,
+                            crate::analyze::CoercionContext::Implicit,
+                            ast::CoercionForm::ImplicitCast,
+                            -1,
+                            false,
+                        )
+                    },
+                )
+            };
             col.default_deps = match &default_expr {
                 Some(e) => expr_references(&tab.cur, e)?,
                 None => Vec::new(),
@@ -958,7 +996,7 @@ fn exec_cmd<'a>(
             col.default = default_expr.as_ref().map(node_to_string);
             // The fast default: a non-volatile default evaluated once.
             let mut missing = None;
-            if let Some(e) = &default_expr {
+            if let Some(e) = &eff_default {
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
                 } else {
@@ -999,7 +1037,10 @@ fn exec_cmd<'a>(
                 ctx.xact.command_counter_increment()?;
                 tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
             }
-            if let Some(e) = default_expr {
+            if let Some(e) = eff_default {
+                tab.newvals.push((attnum, e));
+            } else if let Some(e) = domain_null {
+                tab.rewrite = true;
                 tab.newvals.push((attnum, e));
             }
             if missing.is_none() && not_null {

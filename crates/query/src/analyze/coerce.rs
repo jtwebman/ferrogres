@@ -226,11 +226,8 @@ impl Cx<'_> {
         if input == UNKNOWN
             && let Expr::Const(con) = &node
         {
-            let base = self.cat.base_type(target);
-            if base != target {
-                return Err(super::not_supported("domains"));
-            }
-            let input_typmod = if base == INTERVAL { typmod } else { -1 };
+            let (base, basemod) = self.cat.base_type_and_typmod(target, typmod);
+            let input_typmod = if base == INTERVAL { basemod } else { -1 };
             let value = match &con.value {
                 None => None,
                 Some(d) => {
@@ -241,14 +238,17 @@ impl Cx<'_> {
                     )
                 }
             };
-            return Ok(Expr::Const(Const {
+            let newcon = Expr::Const(Const {
                 consttype: base,
                 consttypmod: input_typmod,
                 constcollid: self.cat.typ(base).map_or(0, |t| t.typcollation),
                 constlen: self.typlen(base),
                 value,
                 location: con.location,
-            }));
+            });
+            return Ok(self.coerce_to_domain(
+                newcon, base, basemod, target, cc, cformat, location, false,
+            ));
         }
         if let Expr::Collate(coll) = node {
             // Push the coercion under the COLLATE; drop it if the target
@@ -268,17 +268,31 @@ impl Cx<'_> {
         match self.find_coercion_pathway(target, input, cc) {
             Path::None => {}
             Path::Relabel => {
-                if self.cat.base_type(target) != target {
-                    return Err(super::not_supported("domains"));
-                }
-                return Ok(relabel(node, target, -1, cformat, location));
+                let (base, basemod) = self.cat.base_type_and_typmod(target, typmod);
+                let result = self.coerce_to_domain(
+                    node.clone(),
+                    base,
+                    basemod,
+                    target,
+                    cc,
+                    cformat,
+                    location,
+                    false,
+                );
+                return Ok(if result == node {
+                    relabel(result, target, -1, cformat, location)
+                } else {
+                    result
+                });
             }
             path => {
-                if self.cat.base_type(target) != target {
-                    return Err(super::not_supported("domains"));
-                }
-                return self
-                    .build_coercion_expression(node, path, target, typmod, cc, cformat, location);
+                let (base, basemod) = self.cat.base_type_and_typmod(target, typmod);
+                let result = self.build_coercion_expression(
+                    node, path, base, basemod, cc, cformat, location,
+                )?;
+                return Ok(self.coerce_to_domain(
+                    result, base, basemod, target, cc, cformat, location, true,
+                ));
             }
         }
         if input == RECORD && self.is_complex(target) {
@@ -476,6 +490,47 @@ impl Cx<'_> {
             }
             _ => Err(super::not_supported("array coercion")),
         }
+    }
+
+    /// `coerce_to_domain`: `arg` (of the base type) checked against the
+    /// constraints of domain `typ`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coerce_to_domain(
+        &self,
+        mut arg: Expr,
+        base: Oid,
+        basemod: i32,
+        typ: Oid,
+        cc: CoercionContext,
+        cformat: CoercionForm,
+        location: i32,
+        hide_input: bool,
+    ) -> Expr {
+        if base == typ {
+            return arg;
+        }
+        if hide_input {
+            hide_coercion_node(&mut arg);
+        }
+        let arg = self
+            .coerce_type_typmod(
+                arg.clone(),
+                base,
+                basemod,
+                cc,
+                CoercionForm::ImplicitCast,
+                location,
+                false,
+            )
+            .unwrap_or(arg);
+        Expr::CoerceToDomain(CoerceToDomain {
+            arg: Box::new(arg),
+            resulttype: typ,
+            resulttypmod: -1,
+            resultcollid: 0,
+            coercionformat: cformat,
+            location: Loc(location),
+        })
     }
 
     /// `coerce_type_typmod`.
@@ -1256,6 +1311,7 @@ fn hide_coercion_node(node: &mut Expr) {
         Expr::Relabel(r) => r.relabelformat = CoercionForm::ImplicitCast,
         Expr::CoerceViaIO(c) => c.coerceformat = CoercionForm::ImplicitCast,
         Expr::ArrayCoerce(c) => c.coerceformat = CoercionForm::ImplicitCast,
+        Expr::CoerceToDomain(c) => c.coercionformat = CoercionForm::ImplicitCast,
         _ => {}
     }
 }
@@ -1273,6 +1329,9 @@ pub(crate) fn strip_implicit_coercions(e: &Expr) -> &Expr {
             strip_implicit_coercions(&c.arg)
         }
         Expr::ArrayCoerce(c) if c.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit_coercions(&c.arg)
+        }
+        Expr::CoerceToDomain(c) if c.coercionformat == CoercionForm::ImplicitCast => {
             strip_implicit_coercions(&c.arg)
         }
         e => e,

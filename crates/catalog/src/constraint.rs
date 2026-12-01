@@ -400,7 +400,7 @@ impl CatalogSnapshot {
             self.delete_triggers(x, &mut rows, &trigs, &[])?;
         }
         self.remove_constraint(x, &mut rows, con)?;
-        if c.contype == b'c' {
+        if c.contype == b'c' && c.contypid == 0 {
             self.update_class(x, &mut rows, c.conrelid, |r, e| {
                 e.set("relchecks", int2(r.relchecks - 1))
             })?;

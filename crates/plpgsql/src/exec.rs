@@ -587,9 +587,10 @@ impl<'f, 'a> Estate<'f, 'a> {
         if from == to && (fromtypmod == totypmod || totypmod == -1) {
             return Ok(v);
         }
-        let Some(v) = v else {
+        // a NULL still meets a domain's NOT NULL
+        if v.is_none() && self.cat.typ(to).is_none_or(|t| t.typtype != b'd') {
             return Ok(None);
-        };
+        }
         let key = (from, to, totypmod);
         let e = match self.casts.get(&key) {
             Some(e) => e.clone(),
@@ -603,8 +604,8 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
         };
         match e {
-            None => Ok(Some(v)),
-            Some(e) => self.spi.eval(&self.cat, &e, vec![Some(v)]),
+            None => Ok(v),
+            Some(e) => self.spi.eval(&self.cat, &e, vec![v]),
         }
     }
 
@@ -1348,6 +1349,9 @@ impl<'f, 'a> Estate<'f, 'a> {
                             sqlstate::NULL_VALUE_NOT_ALLOWED,
                             "variable \"%s\" declared NOT NULL cannot default to NULL", &v.refname
                         ));
+                    } else if self.cat.typ(v.datatype.typoid).is_some_and(|t| t.typtype == b'd') {
+                        // the NULL meets the domain's NOT NULL
+                        self.assign_value(n, None, 705, -1)?;
                     }
                 }
                 nodes::Datum::Rec(r) => {

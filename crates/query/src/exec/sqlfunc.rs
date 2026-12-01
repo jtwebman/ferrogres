@@ -476,10 +476,15 @@ impl SqlFnCall {
     }
 
     /// Evaluate the arguments; `None` if strict and one is NULL.
-    fn arg_values(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Row>> {
+    fn arg_values(
+        &self,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Row>> {
         let mut vals = Vec::with_capacity(self.args.len());
         for a in &self.args {
-            let v = a.eval(row, cx, None)?;
+            let v = a.eval(row, cx, case)?;
             if v.is_none() && self.strict {
                 return Ok(None);
             }
@@ -489,8 +494,13 @@ impl SqlFnCall {
     }
 
     /// A scalar call: the first result row's value, NULL if none.
-    pub fn eval(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Datum>> {
-        let Some(vals) = self.arg_values(row, cx)? else {
+    pub fn eval(
+        &self,
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        let Some(vals) = self.arg_values(row, cx, case)? else {
             return Ok(None);
         };
         let (rows, tuple) = self.run(vals, cx, false)?;
@@ -507,7 +517,7 @@ impl SqlFnCall {
 
     /// A set-returning (or row-returning) call: all its rows.
     pub fn rows(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Vec<Row>> {
-        let Some(vals) = self.arg_values(row, cx)? else {
+        let Some(vals) = self.arg_values(row, cx, None)? else {
             return Ok(Vec::new());
         };
         Ok(self.run(vals, cx, true)?.0)

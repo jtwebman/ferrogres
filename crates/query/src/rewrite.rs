@@ -492,7 +492,7 @@ fn rewrite_target_view(
                 q.override_,
                 e,
             )?),
-            (CmdType::Insert, None) if !a.attisdropped => cx.column_default(a)?,
+            (CmdType::Insert, None) if !a.attisdropped => cx.column_default_or_domain_null(a)?,
             (CmdType::Insert, None) => None,
             (_, None) if a.attisdropped => Some(crate::analyze::null_const(
                 crate::exec::typeio::oid::UNKNOWN,

@@ -106,6 +106,7 @@ pub mod spi;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;
+pub mod domaincmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
@@ -422,15 +423,17 @@ fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Resul
         tl.iter()
             .filter(|t| !t.resjunk)
             .map(|t| {
-                // RowDescription gives a domain's base type
-                let typ = ctx.catalog.base_type(t.expr.typ());
+                // RowDescription gives a domain's base type and typmod
+                let (typ, typmod) = ctx
+                    .catalog
+                    .base_type_and_typmod(t.expr.typ(), t.expr.typmod());
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     table_oid: t.resorigtbl,
                     column: t.resorigcol,
                     type_oid: typ,
                     type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
-                    type_modifier: t.expr.typmod(),
+                    type_modifier: typmod,
                 }
             })
             .collect()

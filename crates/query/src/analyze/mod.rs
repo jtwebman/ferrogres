@@ -1170,7 +1170,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     // target list in attribute order.
     for a in attrs.iter().filter(|a| !a.attisdropped) {
         if !q.target_list.iter().any(|t| t.resno == a.attnum)
-            && let Some(e) = cx.column_default(a)?
+            && let Some(e) = cx.column_default_or_domain_null(a)?
         {
             q.target_list.push(TargetEntry {
                 expr: e,
@@ -1220,7 +1220,7 @@ impl ParseState<'_> {
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
                     match a {
-                        Some(a) => self.cx.column_default(a)?,
+                        Some(a) => self.cx.column_default_or_domain_null(a)?,
                         None => None,
                     }
                     .unwrap_or_else(|| null_const(UNKNOWN))

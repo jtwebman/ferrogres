@@ -604,9 +604,11 @@ pub(crate) fn run_into(
                     && v.is_some()
                     && !a.attbyval
                     && cat.type_io(a.atttypid).is_none()
-                    && cat.element_type(a.atttypid) == 0
-                    && !is_range_type(cat, a.atttypid)
-                    && cat.typ(a.atttypid).is_none_or(|t| t.typtype != b'c')
+                    && cat.element_type(cat.base_type(a.atttypid)) == 0
+                    && !is_range_type(cat, cat.base_type(a.atttypid))
+                    && cat
+                        .typ(cat.base_type(a.atttypid))
+                        .is_none_or(|t| t.typtype != b'c')
                 {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,

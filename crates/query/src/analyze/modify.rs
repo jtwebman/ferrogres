@@ -38,13 +38,18 @@ impl super::Cx<'_> {
         if a.attidentity != 0 {
             return super::identity::next_value(self.cat, a).map(Some);
         }
-        if !a.atthasdef {
-            return Ok(None);
-        }
-        let Some(d) = self.cat.attrdef(a.attrelid, a.attnum) else {
+        // no per-column default: the type's (a domain's)
+        let adbin = match (a.atthasdef, self.cat.attrdef(a.attrelid, a.attnum)) {
+            (true, Some(d)) => Some(d.adbin.clone()),
+            _ => self
+                .cat
+                .typ(a.atttypid)
+                .and_then(|t| t.typdefaultbin.clone()),
+        };
+        let Some(adbin) = adbin else {
             return Ok(None);
         };
-        let e = crate::nodes::read::string_to_node(&d.adbin)?;
+        let e = crate::nodes::read::string_to_node(&adbin)?;
         let t = e.typ();
         match self.coerce_to_target_type(
             e,
@@ -65,6 +70,30 @@ impl super::Cx<'_> {
             )
             .hint("You will need to rewrite or cast the expression.", vec![])),
         }
+    }
+}
+
+impl super::Cx<'_> {
+    /// `column_default`, or for a domain column with none the NULL the
+    /// planner's `expand_insert_targetlist` checks against the domain.
+    pub(crate) fn column_default_or_domain_null(&self, a: &PgAttribute) -> Result<Option<Expr>> {
+        if let Some(e) = self.column_default(a)? {
+            return Ok(Some(e));
+        }
+        let base = self.cat.base_type(a.atttypid);
+        if base == a.atttypid {
+            return Ok(None);
+        }
+        Ok(Some(self.coerce_to_domain(
+            null_const(base),
+            base,
+            -1,
+            a.atttypid,
+            CoercionContext::Implicit,
+            CoercionForm::ImplicitCast,
+            -1,
+            false,
+        )))
     }
 }
 
@@ -404,7 +433,7 @@ impl ParseState<'_> {
                 }
                 None => self
                     .cx
-                    .column_default(a)?
+                    .column_default_or_domain_null(a)?
                     .unwrap_or_else(|| null_const(UNKNOWN)),
             };
             let mut base = var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
