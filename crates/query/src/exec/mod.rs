@@ -583,7 +583,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             keys: sort_fns(cat, keys)?,
             prev: None,
         },
-        Plan::Append { children } => Node::Append {
+        Plan::Append { children, .. } => Node::Append {
             children: children
                 .iter()
                 .map(|c| init(cx, c))

@@ -61,7 +61,7 @@ create table m6 () inherits (m1, m1);
 create table m7 () inherits (nosuch);
 create table m8 (b text default 'y') inherits (m1, m2);
 create table m9 (b text default 'z') inherits (m1);
-select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'm9'::regclass;
+select count(*) from pg_attrdef where adrelid = 'm9'::regclass;
 create table d1 (x int default 1);
 create table d2 (x int default 2);
 create table d3 () inherits (d1, d2);

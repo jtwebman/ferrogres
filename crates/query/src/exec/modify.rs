@@ -231,6 +231,48 @@ fn concurrent(xact_snapshot: bool, update: bool, f: TmFailure) -> PgError {
 
 /// Run a `Plan::ModifyTable`: the number of rows written and the
 /// RETURNING rows.
+/// One table rows are written to (`ResultRelInfo`).
+struct Target<'c> {
+    rel: &'c PgClass,
+    attrs: &'c [PgAttribute],
+    desc: Vec<Attr>,
+    loc: storage::RelFileLocator,
+    checks: Vec<(String, ExprState)>,
+    /// An inheritance child's attnum per parent column; `None` for the
+    /// statement's own table.
+    map: Option<Vec<i16>>,
+}
+
+fn target<'c>(
+    cx: &ExecCx<'c>,
+    relid: storage::Oid,
+    operation: CmdType,
+    map: Option<Vec<i16>>,
+) -> Result<Target<'c>> {
+    let cat = cx.io.cat;
+    let rel = cat.rel(relid).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_TABLE,
+            "could not open relation with OID %u", relid
+        )
+    })?;
+    check_writable(rel)?;
+    let attrs = cat.columns(relid);
+    Ok(Target {
+        rel,
+        attrs,
+        desc: attrs.iter().map(PgAttribute::attr).collect(),
+        loc: cat.locator(cx.cluster, relid)?,
+        checks: match operation {
+            CmdType::Delete => Vec::new(),
+            _ => check_constraints(cx, rel, attrs)?,
+        },
+        map,
+    })
+}
+
+/// Run a `Plan::ModifyTable`: the number of rows written and the
+/// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let Plan::ModifyTable {
         operation,
@@ -239,18 +281,13 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         attnums,
         returning,
         child,
+        children,
     } = plan
     else {
         unreachable!("not a ModifyTable")
     };
     let cat = cx.io.cat;
-    let rel = cat.rel(*relid).ok_or_else(|| {
-        error!(
-            sqlstate::UNDEFINED_TABLE,
-            "could not open relation with OID %u", *relid
-        )
-    })?;
-    check_writable(rel)?;
+    let main = target(cx, *relid, *operation, None)?;
     if cx.read_only {
         let what = match operation {
             CmdType::Insert => "INSERT",
@@ -262,9 +299,12 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             "cannot execute %s in a read-only transaction", what
         ));
     }
-    let attrs = cat.columns(*relid);
-    let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
-    let loc = cat.locator(cx.cluster, *relid)?;
+    // The inheritance children, by OID (ExecInitModifyTable).
+    let mut others = Vec::new();
+    for c in children.iter().filter(|c| c.relid != *relid) {
+        others.push((c.relid, target(cx, c.relid, *operation, Some(c.attmap.clone()))?));
+    }
+    let attrs = main.attrs;
     // RETURNING reads the row, then ctid and tableoid.
     let mut layout: Layout = attrs
         .iter()
@@ -287,27 +327,31 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             .collect(),
         _ => vec![false; attrs.len()],
     };
-    let checks = match operation {
-        CmdType::Delete => Vec::new(),
-        _ => check_constraints(cx, rel, attrs)?,
-    };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
         cx.check_cancel()?;
-        let (row, old) = match operation {
+        let (row, old, tableoid) = match operation {
             CmdType::Insert => {
                 let mut row: Row = vec![None; attrs.len()];
                 for (v, &n) in input.into_iter().zip(attnums) {
                     row[n as usize - 1] = v;
                 }
-                (row, None)
+                (row, None, *relid)
             }
             _ => {
                 let mut row = input;
+                let tableoid = match children.is_empty() {
+                    true => *relid,
+                    false => row.pop().flatten().expect("tableoid").as_oid(),
+                };
                 let ctid = row.pop().flatten().expect("ctid");
-                (row, Some(tid_of(&ctid)))
+                (row, Some(tid_of(&ctid)), tableoid)
             }
+        };
+        let t = match others.iter().find(|o| o.0 == tableoid) {
+            Some((_, t)) => t,
+            None => &main,
         };
         if *operation != CmdType::Delete {
             for ((a, v), &new) in attrs.iter().zip(&row).zip(&assigned) {
@@ -324,13 +368,37 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                     ));
                 }
             }
-            check_not_null(cx, rel, attrs, &row)?;
-            check_checks(cx, rel, attrs, &checks, &row)?;
+        }
+        // An inheritance child's whole new row: its old row with the
+        // parent's columns replaced.
+        let child_row = match (&t.map, operation, old) {
+            (Some(map), CmdType::Update, Some(tid)) => {
+                let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+                    continue;
+                };
+                let natts = tup.natts();
+                let mut full = tup.deform(cx.cluster, &t.desc)?;
+                for (i, v) in full.iter_mut().enumerate().skip(natts) {
+                    *v = t.attrs[i].missing_value();
+                }
+                for (i, &m) in map.iter().enumerate() {
+                    if m > 0 {
+                        full[m as usize - 1] = row[i].clone();
+                    }
+                }
+                Some(full)
+            }
+            _ => None,
+        };
+        let wrow = child_row.as_ref().unwrap_or(&row);
+        if *operation != CmdType::Delete {
+            check_not_null(cx, t.rel, t.attrs, wrow)?;
+            check_checks(cx, t.rel, t.attrs, &t.checks, wrow)?;
         }
         let done = match (operation, old) {
-            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, loc, &desc, &row)?),
-            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, loc, tid, &desc, &row)?,
-            (_, Some(tid)) => heapam::delete(cx.xact, loc, tid)?.map(|_| tid),
+            (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, wrow)?),
+            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, t.loc, tid, &t.desc, wrow)?,
+            (_, Some(tid)) => heapam::delete(cx.xact, t.loc, tid)?.map(|_| tid),
             _ => unreachable!(),
         };
         let tid = match done {
@@ -351,7 +419,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         if !ret.is_empty() {
             let mut row = row;
             row.push(Some(tid_datum(tid)));
-            row.push(Some(Datum::from_oid(*relid)));
+            row.push(Some(Datum::from_oid(tableoid)));
             out.push(
                 ret.iter()
                     .map(|e| e.eval(&row, cx, None))

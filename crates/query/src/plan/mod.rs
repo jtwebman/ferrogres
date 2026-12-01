@@ -41,6 +41,9 @@
 //! fields.
 
 pub mod cost;
+mod inherit;
+
+use inherit::expand_inherited_tables;
 
 use crate::analyze::BTREE_AM_OID;
 use crate::nodes::*;
@@ -246,11 +249,12 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.cte_levels.pop();
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
+    let (plan, rtable) = r?;
     g.done_levels.push(Level {
-        rtes: q.rtable.iter().map(RteName::of).collect(),
+        rtes: rtable.iter().map(RteName::of).collect(),
         ctes,
     });
-    Ok((r?, g.done_levels.len() - 1))
+    Ok((plan, g.done_levels.len() - 1))
 }
 
 /// A planned subquery: its plan, `plan_params` and level index.
@@ -510,7 +514,7 @@ fn leftmost(op: &SetOperationStmt) -> usize {
 
 /// Plan one level: preprocessing (WITH, outer references, sublinks), then
 /// the set operation or the join tree, then the upper steps.
-fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
+fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let mut q = q.clone();
     plan_ctes(g, &q)?;
@@ -536,6 +540,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
     for e in q.exprs_mut() {
         convert_sublinks(g, e)?;
     }
+    let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
         cat: g.cat,
@@ -543,6 +548,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
         g,
         needed: HashMap::new(),
         pushed: HashMap::new(),
+        inh,
     };
     let cat = p.cat;
 
@@ -707,9 +713,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
             attnums: q.target_list.iter().map(|t| t.resno).collect(),
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
+            children: p.inh.remove(&q.result_relation).unwrap_or_default(),
         };
     }
-    Ok(plan)
+    Ok((plan, q.rtable.clone()))
 }
 
 /// Sort keys over the target list positions of `clauses`.
@@ -741,6 +748,8 @@ struct Planner<'a, 'g> {
     needed: HashMap<usize, BTreeSet<i16>>,
     /// WHERE conjuncts pushed into each base relation's scan.
     pushed: HashMap<usize, Vec<Expr>>,
+    /// The member tables of each inheritance parent (`append_rel_list`).
+    inh: HashMap<usize, Vec<InhChild>>,
 }
 
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
@@ -1090,6 +1099,9 @@ impl Planner<'_, '_> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         Ok((
             match &self.q.rte(rti).kind {
+                RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
+                    self.inherited_scan(rti, qual)?
+                }
                 RteKind::Relation { relid, .. } => Plan::SeqScan {
                     scanrelid: rti,
                     relid: *relid,
@@ -1231,7 +1243,11 @@ impl Planner<'_, '_> {
         if op.op == SetOpKind::Union {
             let mut children = Vec::new();
             self.union_children(op, &mut children)?;
-            let plan = Plan::Append { children };
+            let plan = Plan::Append {
+                children,
+                apprelid: 0,
+                cols: Vec::new(),
+            };
             if op.all {
                 return Ok(plan);
             }

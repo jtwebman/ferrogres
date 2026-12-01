@@ -334,7 +334,7 @@ fn ncols(p: &Plan) -> usize {
         Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
             ncols(child)
         }
-        Plan::Append { children } => children.first().map_or(0, ncols),
+        Plan::Append { children, .. } => children.first().map_or(0, ncols),
         Plan::SetOp { left, .. } => ncols(left),
         Plan::RecursiveUnion { nonrec, .. } => ncols(nonrec),
         _ => p.layout().len(),
@@ -590,7 +590,7 @@ impl<'a> Ex<'a> {
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
             }
-            Plan::Append { children } => children.iter().map(|c| (c, lvl, "Member")).collect(),
+            Plan::Append { children, .. } => children.iter().map(|c| (c, lvl, "Member")).collect(),
             Plan::SubqueryScan { child, level, .. } => {
                 vec![(child, level.unwrap_or(lvl), "Subquery")]
             }
@@ -1488,7 +1488,7 @@ impl<'a> Ex<'a> {
                 let input = self.est(child, lvl);
                 // A UNION's groups are taken to be all its input rows.
                 let union = matches!(shown(child, lvl).p, Plan::Sort { child, .. }
-                    if matches!(shown(child, lvl).p, Plan::Append { children } if children.len() > 1));
+                    if matches!(shown(child, lvl).p, Plan::Append { children, .. } if children.len() > 1));
                 let ng = if union {
                     input.rows
                 } else {
@@ -1501,7 +1501,7 @@ impl<'a> Ex<'a> {
                     width: input.width,
                 }
             }
-            Plan::Append { children } => {
+            Plan::Append { children, .. } => {
                 let es: Vec<Est> = children.iter().map(|c| self.est(c, lvl)).collect();
                 let rows: f64 = es.iter().map(|e| e.rows).sum();
                 Est {
