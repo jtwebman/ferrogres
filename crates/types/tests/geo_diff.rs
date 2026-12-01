@@ -16,7 +16,8 @@ use difftest::client::{Client, Config};
 use types::*;
 use wire::BackendMessage as B;
 
-struct Rng(u64);
+/// xorshift; `.1` = grid mode (small coordinates, for many incidences).
+struct Rng(u64, bool);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -36,6 +37,7 @@ impl Rng {
 /// nudge (so points coincide or sit within EPSILON of each other).
 fn float(r: &mut Rng, pool: &mut Vec<f64>) -> String {
     let v = match r.below(24) {
+        _ if r.1 && r.below(6) != 0 => (r.below(13) as f64 - 6.0) / (1 + r.below(2)) as f64,
         0 => f64::NAN,
         1 => f64::INFINITY,
         2 => f64::NEG_INFINITY,
@@ -125,7 +127,7 @@ fn literal(r: &mut Rng, typ: &str, pool: &mut Vec<f64>) -> String {
             format!("({})", pts(r, pool, n))
         }
         "circle" => {
-            let rad = if r.below(10) == 0 {
+            let rad = if r.below(30) == 0 {
                 format!("-{}", r.below(5))
             } else {
                 float(r, pool).trim_start_matches('-').to_string()
@@ -157,6 +159,18 @@ fn mangle(r: &mut Rng, s: &str) -> String {
         }
     }
     b.into_iter().collect()
+}
+
+/// A polygon literal `((x,y),...)` with its points rotated, maybe reversed.
+fn reshuffle(r: &mut Rng, s: &str) -> String {
+    let inner = &s[2..s.len() - 2];
+    let mut p: Vec<&str> = inner.split("),(").collect();
+    let k = r.below(p.len() as u64) as usize;
+    p.rotate_left(k);
+    if r.below(2) == 0 {
+        p.reverse();
+    }
+    format!("(({}))", p.join("),("))
 }
 
 fn stock() -> Option<Client> {
@@ -319,7 +333,7 @@ fn random_against_stock() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x6e0_5eed_u64);
-    let mut r = Rng(seed | 1);
+    let mut r = Rng(seed | 1, false);
     let procs = geo_procs();
     assert!(
         procs.len() > 200,
@@ -339,9 +353,19 @@ fn random_against_stock() {
                 &format!("set extra_float_digits = {}", cfg.extra_float_digits),
             );
         }
+        r.1 = round % 3 == 2;
         let mut pool = vec![];
         for (name, src, args, ret) in &procs {
-            let lits: Vec<String> = args.iter().map(|t| literal(&mut r, t, &mut pool)).collect();
+            let mut lits: Vec<String> =
+                args.iter().map(|t| literal(&mut r, t, &mut pool)).collect();
+            // the same value twice (or a polygon's points rotated or reversed)
+            if args.len() == 2 && args[0] == args[1] && r.below(5) == 0 {
+                lits[1] = if args[0] == "polygon" {
+                    reshuffle(&mut r, &lits[0])
+                } else {
+                    lits[0].clone()
+                };
+            }
             let sql = format!(
                 "select {name}({})",
                 args.iter()
