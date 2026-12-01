@@ -528,7 +528,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those `explain (costs off)` blocks in subselect.sql/join.sql match.
 
 ### P1-68 EXPLAIN ANALYZE
-- status: todo
+- status: doing (agent p1-explain-analyze)
 - deps: P1-52
 - owns: crates/query (exec instrumentation, explain)
 - do: per-node instrumentation (rows, loops, startup/total time), `ANALYZE`, `TIMING OFF`, `SUMMARY OFF`, `BUFFERS OFF`, Sort/Hash/Memoize detail lines as far as we have them.
@@ -654,7 +654,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `contrib/citext` regression tests pass against ferrogres.
 
 ### P1-86 pg_trgm (contrib), functions first
-- status: doing (agent p1-trgm)
+- status: done (functions/operators; custom-GUC ranges, GIN/GiST opclasses, trgm_regexp → later)
 - deps: P1-85
 - owns: crates/contrib (pg_trgm)
 - do: similarity/word_similarity/strict_word_similarity, show_trgm, `%`/`<%`/`<<%`/`<->` operators, the GUC thresholds; GIN/GiST opclasses once GIN/GiST exist (Phase 4).
@@ -828,6 +828,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-86 pg_trgm (`contrib/src/pg_trgm.rs`): CREATE EXTENSION pg_trgm runs; trigram extraction like stock, similarity/word_similarity/strict_word_similarity/show_trgm, all `%`/`<->` operators, show_limit/set_limit + threshold GUCs (placeholders, no range check yet); gist/gin support fns are stubs. Also: CREATE FUNCTION RETURNS undefined type creates a shell type; CREATE OPERATOR CLASS accepts gist/gin AM properties. `tests/sql/pg_trgm.sql` (seq-scan parts of the 3 upstream files) 0 diffs.
 - P1-91 CREATE/ALTER/DROP DOMAIN (`catalog/domain.rs`, `query/domaincmds.rs`): NOT NULL/CHECK (VALUE)/DEFAULT/COLLATE, over base/array/range/composite/domain types, ALTER DOMAIN incl. NOT VALID/VALIDATE and existing-data checks; constraints enforced on casts, INSERT/UPDATE, defaults, COPY, type input, SQL/PL fn args+results, PL vars; RowDescription reports base type; pg_basetype(). `CatalogSnapshot::type_io` now looks through domains. `tests/sql/domain.sql` ~980 lines 0 diffs. P1-87: uuidv4/uuidv7()/uuidv7(interval) via per-session `UuidV7Clock`; `tests/sql/uuid.sql` 0 diffs. Leftovers → P1-94; SQL PREPARE missing → P1-93.
 - P1-90 slice 1 partitioning: PARTITION BY RANGE/LIST/HASH (expr keys, opclass, collate), PARTITION OF … FOR VALUES / DEFAULT, multi-level, stock bound/overlap errors; pg_partitioned_table + relpartbound (node text identical) + pg_inherits/pg_depend; routing for INSERT/COPY with stock errors, partition constraint checks, cross-partition UPDATE, ON CONFLICT; parent scans → Append in bound order; ATTACH/DETACH with validation; ALTER TABLE on partitioned tables; partitioned indexes (relkind I, cascade/attach/ON ONLY); pg_get_partkeydef/partition_constraintdef, pg_partition_tree & co; psql \d/\d+. `tests/sql/partition.sql` (incl. upstream partition_info.sql) 0 diffs. Pruning → slice 2.
 - P1-85 CREATE/ALTER/DROP EXTENSION (stock share/extension control files + scripts, update paths, `@extschema@`, `MODULE_PATHNAME`, CASCADE, trusted rules, pg_extension + 'e' deps, availability fns), new `crates/contrib` (C symbols → Rust; citext done), plus CREATE TYPE base types, CREATE CAST, CREATE AGGREGATE (plain), bit(n) typmods, convert_from (UTF8/ASCII/LATIN1), amvalidate stub. `contrib/citext/sql/citext.sql` matches stock (`extension_citext` stock test). Server stock tests now initdb with `-E UTF8 --locale=C`. Leftovers → P1-92; pg_trgm (P1-86) can reuse `contrib::lookup`.
