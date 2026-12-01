@@ -111,6 +111,7 @@ pub(crate) fn view_query(cat: &CatalogSnapshot, sp: &SearchPath, relid: Oid) -> 
         ));
     }
     let mut q = qs.pop().unwrap();
+    expand_whole_row_vars(cat, &mut q, &mut Vec::new());
     complete(cat, sp, &mut q)?;
     Ok(q)
 }
@@ -507,4 +508,113 @@ pub(crate) fn relation_is_updatable(
         events &= r?;
     }
     Ok(events)
+}
+
+/// What a whole-row reference to each range table entry becomes: the row
+/// type and a column Var per output column (`None`: not supported).
+type RowTemplates = Vec<Option<(Oid, Vec<String>, Vec<Expr>)>>;
+
+fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
+    let var = |varno, varattno, vartype, vartypmod, varcollid| {
+        Expr::Var(Var {
+            varno,
+            varattno,
+            vartype,
+            vartypmod,
+            varcollid,
+            varlevelsup: 0,
+            location: Loc(-1),
+        })
+    };
+    q.rtable
+        .iter()
+        .enumerate()
+        .map(|(i, rte)| match &rte.kind {
+            RteKind::Relation { relid, .. } => {
+                let reltype = cat.rel(*relid)?.reltype;
+                let cols = cat.columns(*relid);
+                let args = cols
+                    .iter()
+                    .map(|a| {
+                        if a.attisdropped {
+                            crate::analyze::null_const(types::typoid::INT4)
+                        } else {
+                            var(i + 1, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+                        }
+                    })
+                    .collect();
+                Some((reltype, Vec::new(), args))
+            }
+            RteKind::Subquery(sq) => {
+                let tl: Vec<_> = sq.target_list.iter().filter(|t| !t.resjunk).collect();
+                let names = tl
+                    .iter()
+                    .map(|t| t.resname.clone().unwrap_or_default())
+                    .collect();
+                let args = tl
+                    .iter()
+                    .map(|t| {
+                        var(
+                            i + 1,
+                            t.resno,
+                            t.expr.typ(),
+                            t.expr.typmod(),
+                            t.expr.collation(),
+                        )
+                    })
+                    .collect();
+                Some((catalog::pseudo::RECORD, names, args))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Replace the whole-row Vars (`varattno` 0) a stored tree may hold with
+/// `ROW(columns)` (see `whole_row_expr` in the analyzer). `stack` holds
+/// the row templates of the enclosing query levels, outermost first.
+fn expand_whole_row_vars(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<RowTemplates>) {
+    stack.push(row_templates(cat, q));
+    for e in q.exprs_mut() {
+        expand_expr(cat, e, stack);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            expand_whole_row_vars(cat, sq, stack);
+        }
+    }
+    for c in &mut q.cte_list {
+        expand_whole_row_vars(cat, &mut c.query, stack);
+    }
+    stack.pop();
+}
+
+fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<RowTemplates>) {
+    if let Expr::Var(v) = e
+        && v.varattno == 0
+        && (v.varlevelsup as usize) < stack.len()
+        && let Some(Some((typ, names, args))) =
+            stack[stack.len() - 1 - v.varlevelsup as usize].get(v.varno - 1)
+    {
+        let mut args = args.clone();
+        for a in &mut args {
+            if let Expr::Var(x) = a {
+                x.varlevelsup = v.varlevelsup;
+            }
+        }
+        *e = Expr::Row(RowExpr {
+            args,
+            row_typeid: *typ,
+            row_format: parser::ast::CoercionForm::ImplicitCast,
+            colnames: names.clone(),
+            location: Loc(-1),
+        });
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        expand_whole_row_vars(cat, &mut s.subselect, stack);
+    }
+    for c in e.children_mut() {
+        expand_expr(cat, c, stack);
+    }
 }

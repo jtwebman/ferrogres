@@ -281,10 +281,13 @@ impl Cx<'_> {
                     .build_coercion_expression(node, path, target, typmod, cc, cformat, location);
             }
         }
-        if (input == RECORD && self.is_complex(target))
-            || (target == RECORD && self.is_complex(input))
-            || target == RECORDARRAY
-        {
+        if input == RECORD && self.is_complex(target) {
+            return self.coerce_record_to_complex(node, target, cc, cformat, location);
+        }
+        if target == RECORD && self.is_complex(input) {
+            return Ok(node);
+        }
+        if target == RECORDARRAY {
             return Err(super::not_supported("row type coercion"));
         }
         Err(error!(
@@ -293,6 +296,91 @@ impl Cx<'_> {
             self.format_type(input),
             self.format_type(target)
         ))
+    }
+
+    /// `coerce_record_to_complex`: a `ROW(...)` cast to a named composite.
+    fn coerce_record_to_complex(
+        &self,
+        node: Expr,
+        target: Oid,
+        cc: CoercionContext,
+        cformat: CoercionForm,
+        location: i32,
+    ) -> Result<Expr> {
+        let cannot = |detail: Option<(&'static str, Vec<errors::Arg>)>, at: i32| {
+            let e = error!(
+                sqlstate::CANNOT_COERCE,
+                "cannot cast type %s to %s",
+                self.format_type(RECORD),
+                self.format_type(target)
+            );
+            self.pos(
+                match detail {
+                    Some((d, a)) => e.detail(d, a),
+                    None => e,
+                },
+                at,
+            )
+        };
+        let Expr::Row(row) = node else {
+            return Err(cannot(None, location.max(node.location())));
+        };
+        let relid = self.cat.typ(target).map_or(0, |t| t.typrelid);
+        let mut args = row.args.into_iter();
+        let mut newargs = Vec::new();
+        let mut ucolno = 1;
+        for att in self.cat.columns(relid) {
+            if att.attisdropped {
+                newargs.push(super::null_const(INT4));
+                continue;
+            }
+            let Some(expr) = args.next() else {
+                return Err(cannot(
+                    Some(("Input has too few columns.", vec![])),
+                    location.max(row.location.0),
+                ));
+            };
+            let exprtype = expr.typ();
+            let eloc = expr.location();
+            match self.coerce_to_target_type(
+                expr,
+                exprtype,
+                att.atttypid,
+                att.atttypmod,
+                cc,
+                CoercionForm::ImplicitCast,
+                -1,
+            )? {
+                Some(e) => newargs.push(e),
+                None => {
+                    return Err(cannot(
+                        Some((
+                            "Cannot cast type %s to %s in column %d.",
+                            errors::args![
+                                self.format_type(exprtype),
+                                self.format_type(att.atttypid),
+                                ucolno
+                            ],
+                        )),
+                        eloc,
+                    ));
+                }
+            }
+            ucolno += 1;
+        }
+        if args.next().is_some() {
+            return Err(cannot(
+                Some(("Input has too many columns.", vec![])),
+                location.max(row.location.0),
+            ));
+        }
+        Ok(Expr::Row(RowExpr {
+            args: newargs,
+            row_typeid: target,
+            row_format: cformat,
+            colnames: Vec::new(),
+            location: Loc(location),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]

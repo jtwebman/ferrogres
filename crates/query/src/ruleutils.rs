@@ -672,6 +672,23 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.list(&m.args);
                 self.buf.push(')');
             }
+            Expr::Row(r) => {
+                self.buf.push_str("ROW(");
+                self.list(&r.args);
+                self.buf.push(')');
+                if r.row_format == CoercionForm::ExplicitCast && r.row_typeid != 2249 {
+                    let _ = write!(self.buf, "::{}", self.type_name(r.row_typeid, -1));
+                }
+            }
+            Expr::RowCompare(r) => {
+                self.open();
+                self.buf.push_str("ROW(");
+                self.list(&r.largs);
+                let _ = write!(self.buf, ") {} ROW(", self.op_name(r.opnos[0]));
+                self.list(&r.rargs);
+                self.buf.push(')');
+                self.close();
+            }
             Expr::SubscriptingRef(s) => {
                 let need = !matches!(s.refexpr, Expr::Var(_) | Expr::FieldSelect(_));
                 if need {

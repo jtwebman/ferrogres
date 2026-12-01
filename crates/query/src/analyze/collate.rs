@@ -96,6 +96,8 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::CoerceToDomainValue(_)
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)
+        | Expr::Row(_)
+        | Expr::RowCompare(_)
         | Expr::Param(_)
         | Expr::SubLink(_)
         | Expr::SubPlan(_) => {}

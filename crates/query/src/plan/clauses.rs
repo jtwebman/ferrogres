@@ -586,6 +586,15 @@ impl Ece<'_, '_> {
             }
             // ponytail: folds the argument only; stock also folds a FieldSelect of a
             // constant ROW/record (needs record deform here).
+            Expr::Row(mut r) => {
+                r.args = self.fold_all(std::mem::take(&mut r.args))?;
+                Expr::Row(r)
+            }
+            Expr::RowCompare(mut r) => {
+                r.largs = self.fold_all(std::mem::take(&mut r.largs))?;
+                r.rargs = self.fold_all(std::mem::take(&mut r.rargs))?;
+                Expr::RowCompare(r)
+            }
             Expr::FieldSelect(mut f) => {
                 self.fold_mut(&mut f.arg)?;
                 Expr::FieldSelect(f)

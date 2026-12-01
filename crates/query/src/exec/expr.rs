@@ -99,6 +99,25 @@ pub enum ExprState {
         args: Vec<ExprState>,
     },
     NullTest(Box<ExprState>, bool),
+    /// `IS [NOT] NULL` on a composite: (arg, is_null).
+    RowNullTest(Box<ExprState>, bool),
+    /// `ROW(...)`: the type and its column layout.
+    Row {
+        typid: Oid,
+        desc: Vec<storage::heap::Attr>,
+        trailer: Vec<u8>,
+        args: Vec<ExprState>,
+    },
+    /// `(composite).field` (1-based).
+    Field(Box<ExprState>, usize),
+    /// `ExecEvalRowCompare`: a btree comparison per column pair, then the
+    /// strategy (1 `<`, 2 `<=`, 4 `>=`, 5 `>`) applied to the first nonzero.
+    RowCompare {
+        strategy: i16,
+        cmps: Vec<Builtin>,
+        l: Vec<ExprState>,
+        r: Vec<ExprState>,
+    },
     BoolTest(Box<ExprState>, BoolTestType),
     /// `PARAM_EXEC` parameter `n`.
     Param(usize),
@@ -237,6 +256,46 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
                 .map(Datum::from_i64)
                 .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
         }),
+        // rowtypes.c (built-in column types only, see record::compare)
+        "record_eq" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], true)? == 0,
+            ))
+        }),
+        "record_ne" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], true)? != 0,
+            ))
+        }),
+        "record_lt" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? < 0,
+            ))
+        }),
+        "record_gt" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? > 0,
+            ))
+        }),
+        "record_le" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? <= 0,
+            ))
+        }),
+        "record_ge" => Some(|a| {
+            Ok(Datum::from_bool(
+                super::record::compare(&a[0], &a[1], false)? >= 0,
+            ))
+        }),
+        "btrecordcmp" => Some(|a| {
+            Ok(Datum::from_i32(super::record::compare(
+                &a[0], &a[1], false,
+            )?))
+        }),
+        // mbutils.c; ponytail: only UTF8 (6) is multibyte here.
+        "pg_encoding_max_length_sql" => {
+            Some(|a| Ok(Datum::from_i32(if a[0].as_i32() == 6 { 4 } else { 1 })))
+        }
         "booland_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() && a[1].as_bool()))),
         "boolor_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() || a[1].as_bool()))),
         _ => None,
@@ -377,7 +436,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
 
 /// The default btree comparison function of `typ`
 /// (`TYPECACHE_CMP_PROC`).
-fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<Builtin> {
+pub(super) fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<Builtin> {
     let opc = cat
         .default_opclass(typ, crate::analyze::BTREE_AM_OID)?
         .and_then(|o| cat.opclass(o));
@@ -652,12 +711,6 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 to: elem_info(cat, to)?,
             }
         }
-        Expr::FieldSelect(_) => {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "expression type FieldSelect is not supported yet"
-            ));
-        }
         Expr::SubscriptingRef(r) => {
             let opt = |l: &[Option<Expr>]| {
                 l.iter()
@@ -714,6 +767,54 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 sqlstate::INTERNAL_ERROR,
                 "WindowFunc found in non-WindowAgg plan node"
             ));
+        }
+        Expr::NullTest(n) if n.argisrow => {
+            ExprState::RowNullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
+        }
+        Expr::Row(r) => {
+            let desc = if r.row_typeid == catalog::pseudo::RECORD {
+                r.args
+                    .iter()
+                    .map(|a| super::record::attr_of_type(cat, a.typ()))
+                    .collect()
+            } else {
+                super::record::named_desc(cat, r.row_typeid)?
+            };
+            ExprState::Row {
+                typid: r.row_typeid,
+                trailer: super::record::trailer(cat, &desc),
+                desc,
+                args: all(&r.args)?,
+            }
+        }
+        Expr::FieldSelect(f) => ExprState::Field(Box::new(c(&f.arg)?), f.fieldnum as usize),
+        Expr::RowCompare(r) => {
+            let mut cmps = Vec::new();
+            for (op, fam) in r.opnos.iter().zip(&r.opfamilies) {
+                let o = cat.oper(*op).ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "cache lookup failed for operator %u", *op
+                    )
+                })?;
+                let p = cat.amproc(*fam, o.oprleft, o.oprright, 1).ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "missing support function %d(%u,%u) in opfamily %u",
+                        1,
+                        o.oprleft,
+                        o.oprright,
+                        *fam
+                    )
+                })?;
+                cmps.push(function(cat, p.amproc)?.0);
+            }
+            ExprState::RowCompare {
+                strategy: r.rctype,
+                cmps,
+                l: all(&r.largs)?,
+                r: all(&r.rargs)?,
+            }
         }
         Expr::NullTest(n) => {
             ExprState::NullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
@@ -1001,6 +1102,57 @@ impl ExprState {
                     });
                 }
                 best
+            }
+            ExprState::RowNullTest(a, is_null) => Some(Datum::from_bool(match ev(a)? {
+                None => *is_null,
+                Some(d) => super::record::all_fields(io.cat, &d, *is_null)?,
+            })),
+            ExprState::Row {
+                typid,
+                desc,
+                trailer,
+                args,
+            } => {
+                let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
+                Some(super::record::form(*typid, desc, trailer, &vals)?)
+            }
+            ExprState::Field(a, n) => match ev(a)? {
+                None => None,
+                Some(d) => {
+                    let mut r = super::record::deform(io.cat, &d)?;
+                    if *n == 0 || *n > r.vals.len() {
+                        return Err(error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "attribute number %d exceeds number of columns %d",
+                            *n as i32,
+                            r.vals.len() as i32
+                        ));
+                    }
+                    r.vals.swap_remove(*n - 1)
+                }
+            },
+            ExprState::RowCompare {
+                strategy,
+                cmps,
+                l,
+                r,
+            } => {
+                let mut cmp = 0;
+                for ((f, a), b) in cmps.iter().zip(l).zip(r) {
+                    let (Some(a), Some(b)) = (ev(a)?, ev(b)?) else {
+                        return Ok(None);
+                    };
+                    cmp = f(&[a, b])?.as_i32();
+                    if cmp != 0 {
+                        break;
+                    }
+                }
+                Some(Datum::from_bool(match strategy {
+                    1 => cmp < 0,
+                    2 => cmp <= 0,
+                    4 => cmp >= 0,
+                    _ => cmp > 0,
+                }))
             }
             ExprState::NullTest(a, is_null) => Some(Datum::from_bool(ev(a)?.is_none() == *is_null)),
             ExprState::BoolTest(a, t) => {

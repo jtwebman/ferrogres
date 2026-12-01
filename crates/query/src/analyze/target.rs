@@ -118,6 +118,33 @@ impl ParseState<'_> {
                 }
                 continue;
             }
+            if let Node::AIndirection(ind) = val
+                && matches!(ind.indirection.last(), Some(ast::IndirectionEl::AStar))
+            {
+                let mut rest = ind.indirection.clone();
+                rest.pop();
+                let base = if rest.is_empty() {
+                    self.transform_expr(&ind.arg)?
+                } else {
+                    self.transform_expr(&Node::AIndirection(Box::new(ast::AIndirection {
+                        arg: ind.arg.clone(),
+                        indirection: rest,
+                    })))?
+                };
+                let loc = base.location();
+                for (name, expr) in self.expand_row_reference(base, loc)? {
+                    out.push(TargetEntry {
+                        expr,
+                        resno: out.len() as i16 + 1,
+                        resname: Some(name),
+                        ressortgroupref: 0,
+                        resorigtbl: 0,
+                        resorigcol: 0,
+                        resjunk: false,
+                    });
+                }
+                continue;
+            }
             let expr = self.transform_expr(val)?;
             // FigureColname sees the analyzed subquery of a scalar sublink.
             let sub_name = match &expr {
@@ -147,7 +174,7 @@ impl ParseState<'_> {
     }
 
     /// The (name, expr) pairs of an item's live columns.
-    fn expand_nsitem(ns: &NsItem) -> Vec<(String, Expr)> {
+    pub(super) fn expand_nsitem(ns: &NsItem) -> Vec<(String, Expr)> {
         ns.names
             .colnames
             .iter()
@@ -157,7 +184,7 @@ impl ParseState<'_> {
     }
 
     /// `ExpandColumnRefStar`: `*` or `t.*` in a SELECT list.
-    fn expand_column_ref_star(&self, c: &ast::ColumnRef) -> Result<Vec<(String, Expr)>> {
+    pub(super) fn expand_column_ref_star(&self, c: &ast::ColumnRef) -> Result<Vec<(String, Expr)>> {
         let strs: Vec<&str> = c
             .fields
             .iter()

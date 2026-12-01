@@ -204,7 +204,7 @@ impl ParseState<'_> {
             }
             Node::SubLink(s) => self.transform_sub_link(s, None),
             Node::AArrayExpr(a) => self.transform_array_expr(a, 0, 0, -1),
-            Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
+            Node::RowExpr(r) => self.transform_row_expr(r),
             Node::MinMaxExpr(m) => {
                 // transformMinMaxExpr
                 let name = match m.op {
@@ -463,6 +463,11 @@ impl ParseState<'_> {
                 {
                     return self.transform_sub_link(sl, Some((l, &a.name, loc)));
                 }
+                if let (Some(Node::RowExpr(l)), Node::RowExpr(r)) = (&a.lexpr, rexpr()) {
+                    let l = self.row_args(l)?;
+                    let r = self.row_args(r)?;
+                    return self.make_row_comparison_op(&a.name, l, r, loc);
+                }
                 self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)
             }
             AExprKind::OpAny | AExprKind::OpAll => {
@@ -494,6 +499,52 @@ impl ParseState<'_> {
                 }
                 if is_null(&a.lexpr) {
                     return nulltest(self, rexpr());
+                }
+                if let (Some(Node::RowExpr(l)), Node::RowExpr(r)) = (&a.lexpr, rexpr()) {
+                    // make_row_distinct_op
+                    let (l, r) = (self.row_args(l)?, self.row_args(r)?);
+                    if l.len() != r.len() {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::SYNTAX_ERROR,
+                                "unequal number of entries in row expressions"
+                            ),
+                            loc,
+                        ));
+                    }
+                    let mut args = Vec::new();
+                    for (l, r) in l.into_iter().zip(r) {
+                        let mut o = self.cx.make_op(&a.name, Some(l), r, loc)?;
+                        if o.opresulttype != BOOL {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::DATATYPE_MISMATCH,
+                                    "%s requires = operator to yield boolean", "IS DISTINCT FROM"
+                                ),
+                                loc,
+                            ));
+                        }
+                        o.kind = OpKind::Distinct;
+                        args.push(Expr::Op(o));
+                    }
+                    let e = if args.len() == 1 {
+                        args.pop().unwrap()
+                    } else {
+                        Expr::Bool(BoolExpr {
+                            boolop: BoolExprType::Or,
+                            args,
+                            location: Loc(loc),
+                        })
+                    };
+                    return Ok(if not {
+                        Expr::Bool(BoolExpr {
+                            boolop: BoolExprType::Not,
+                            args: vec![e],
+                            location: Loc(loc),
+                        })
+                    } else {
+                        e
+                    });
                 }
                 let mut o = match self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)? {
                     Expr::Op(o) => o,
@@ -798,8 +849,15 @@ impl ParseState<'_> {
                         location,
                     ));
                 }
-                ast::IndirectionEl::String(_) => {
-                    return Err(self.pos(not_supported("field selection"), location));
+                ast::IndirectionEl::String(name) => {
+                    if !subs.is_empty() {
+                        let (t, m) = (result.typ(), result.typmod());
+                        result = Expr::SubscriptingRef(Box::new(
+                            self.transform_container_subscripts(result, t, m, &subs, false)?,
+                        ));
+                        subs.clear();
+                    }
+                    result = self.field_select(result, name, location)?;
                 }
             }
         }
@@ -810,6 +868,177 @@ impl ParseState<'_> {
             ));
         }
         Ok(result)
+    }
+
+    /// The transformed arguments of a row constructor (`t.*` expanded).
+    fn row_args(&mut self, r: &ast::RowExpr) -> Result<Vec<Expr>> {
+        match self.transform_row_expr(r)? {
+            Expr::Row(r) => Ok(r.args),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `transformRowExpr`.
+    fn transform_row_expr(&mut self, r: &ast::RowExpr) -> Result<Expr> {
+        let mut args = Vec::new();
+        for a in &r.args {
+            match a {
+                Node::ColumnRef(c) if matches!(c.fields.last(), Some(ast::ColumnField::AStar)) => {
+                    args.extend(self.expand_column_ref_star(c)?.into_iter().map(|x| x.1));
+                }
+                a => args.push(self.transform_expr(a)?),
+            }
+        }
+        let colnames = (1..=args.len()).map(|i| format!("f{i}")).collect();
+        Ok(Expr::Row(RowExpr {
+            args,
+            row_typeid: catalog::pseudo::RECORD,
+            row_format: r.row_format,
+            colnames,
+            location: Loc(r.location),
+        }))
+    }
+
+    /// `ParseComplexProjection` plus the errors of `ParseFuncOrColumn`:
+    /// `(base).name`.
+    pub(super) fn field_select(&self, base: Expr, name: &str, location: i32) -> Result<Expr> {
+        let t = base.typ();
+        let cat = self.cx.cat;
+        let found: Option<(usize, Oid, i32, Oid)> = if t == catalog::pseudo::RECORD {
+            match &base {
+                Expr::Row(r) => r.colnames.iter().position(|c| c == name).map(|i| {
+                    (
+                        i,
+                        r.args[i].typ(),
+                        r.args[i].typmod(),
+                        r.args[i].collation(),
+                    )
+                }),
+                // expandRecordVariable: a column of a subquery that is a ROW
+                Expr::Var(v) => {
+                    let p = self.up(v.varlevelsup);
+                    match &p.rtable[v.varno - 1].kind {
+                        RteKind::Subquery(q) => match q.target_list.get(v.varattno as usize - 1) {
+                            Some(TargetEntry {
+                                expr: Expr::Row(r), ..
+                            }) => r.colnames.iter().position(|c| c == name).map(|i| {
+                                (
+                                    i,
+                                    r.args[i].typ(),
+                                    r.args[i].typmod(),
+                                    r.args[i].collation(),
+                                )
+                            }),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else if self.cx.is_complex(t) {
+            let relid = cat.typ(t).map_or(0, |t| t.typrelid);
+            cat.columns(relid)
+                .iter()
+                .position(|a| a.attname == name && !a.attisdropped)
+                .map(|i| {
+                    let a = &cat.columns(relid)[i];
+                    (i, a.atttypid, a.atttypmod, a.attcollation)
+                })
+        } else {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "column notation .%s applied to type %s, which is not a composite type",
+                    name,
+                    self.cx.format_type(t)
+                ),
+                location,
+            ));
+        };
+        let Some((i, resulttype, resulttypmod, resultcollid)) = found else {
+            return Err(self.pos(
+                if t == catalog::pseudo::RECORD {
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "could not identify column \"%s\" in record data type", name
+                    )
+                } else {
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column \"%s\" not found in data type %s",
+                        name,
+                        self.cx.format_type(t)
+                    )
+                },
+                location,
+            ));
+        };
+        // (ROW(...)).f is just the argument.
+        if let Expr::Row(r) = &base
+            && r.args.len() > i
+            && (t == catalog::pseudo::RECORD
+                || r.args.len() == cat.columns(cat.typ(t).map_or(0, |t| t.typrelid)).len())
+        {
+            return Ok(r.args[i].clone());
+        }
+        Ok(Expr::FieldSelect(Box::new(FieldSelect {
+            arg: base,
+            fieldnum: i as i16 + 1,
+            resulttype,
+            resulttypmod,
+            resultcollid,
+        })))
+    }
+
+    /// `ExpandRowReference`: the fields of a composite-valued expression.
+    pub(super) fn expand_row_reference(
+        &self,
+        base: Expr,
+        location: i32,
+    ) -> Result<Vec<(String, Expr)>> {
+        let t = base.typ();
+        let cat = self.cx.cat;
+        if t == catalog::pseudo::RECORD {
+            return match base {
+                Expr::Row(r) => Ok(r.colnames.into_iter().zip(r.args).collect()),
+                _ => Err(self.pos(
+                    not_supported("expanding a record that is not a row constructor"),
+                    location,
+                )),
+            };
+        }
+        if !self.cx.is_complex(t) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "type %s is not composite",
+                    self.cx.format_type(t)
+                ),
+                location,
+            ));
+        }
+        let relid = cat.typ(t).map_or(0, |t| t.typrelid);
+        let cols = cat.columns(relid);
+        let whole = matches!(&base, Expr::Row(r) if r.args.len() == cols.len());
+        let mut out = Vec::new();
+        for (i, a) in cols.iter().enumerate() {
+            if a.attisdropped {
+                continue;
+            }
+            let e = match &base {
+                Expr::Row(r) if whole => r.args[i].clone(),
+                _ => Expr::FieldSelect(Box::new(FieldSelect {
+                    arg: base.clone(),
+                    fieldnum: i as i16 + 1,
+                    resulttype: a.atttypid,
+                    resulttypmod: a.atttypmod,
+                    resultcollid: a.attcollation,
+                })),
+            };
+            out.push((a.attname.clone(), e));
+        }
+        Ok(out)
     }
 
     /// `transformContainerSubscripts` with `array_subscript_transform`.

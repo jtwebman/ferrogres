@@ -624,7 +624,37 @@ impl<'a> Ex<'a> {
                     let _ = write!(buf, "::{}", self.type_name(a.array_typeid, -1));
                 }
             }
-            Expr::FieldSelect(_) => buf.push_str("???"),
+            Expr::Row(r) => {
+                buf.push_str("ROW(");
+                self.list(buf, &r.args, ctx, lvl, prefix);
+                buf.push(')');
+                if r.row_format == CoercionForm::ExplicitCast && r.row_typeid != 2249 {
+                    let _ = write!(buf, "::{}", self.type_name(r.row_typeid, -1));
+                }
+            }
+            Expr::FieldSelect(f) => {
+                buf.push('(');
+                self.expr(buf, &f.arg, ctx, lvl, prefix, showimplicit);
+                let argt = f.arg.typ();
+                let name = match &f.arg {
+                    Expr::Row(r) if argt == 2249 => {
+                        r.colnames.get(f.fieldnum as usize - 1).cloned()
+                    }
+                    _ => self
+                        .cat
+                        .typ(argt)
+                        .and_then(|t| self.cat.attribute(t.typrelid, f.fieldnum))
+                        .map(|a| a.attname.clone()),
+                };
+                let _ = write!(buf, ").{}", quote(&name.unwrap_or_else(|| "?".into())));
+            }
+            Expr::RowCompare(r) => {
+                buf.push_str("(ROW(");
+                self.list(buf, &r.largs, ctx, lvl, prefix);
+                let _ = write!(buf, ") {} ROW(", self.opname(r.opnos[0]));
+                self.list(buf, &r.rargs, ctx, lvl, prefix);
+                buf.push_str("))");
+            }
             Expr::SubscriptingRef(s) => {
                 let simple = matches!(s.refexpr, Expr::Var(_));
                 if !simple {
