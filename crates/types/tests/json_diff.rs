@@ -738,7 +738,10 @@ fn jsonpath_io_against_stock() {
         }
     }
     for (l, _) in &good {
-        query(&mut c, &format!("insert into tp values ({}::jsonpath)", quote(l)));
+        query(
+            &mut c,
+            &format!("insert into tp values ({}::jsonpath)", quote(l)),
+        );
     }
     let rows = query(
         &mut c,
@@ -769,5 +772,222 @@ fn jsonpath_io_against_stock() {
         good.len(),
         fails.len()
     );
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// A random jsonpath expression (valid most of the time).
+fn path(r: &mut Rng, depth: u32) -> String {
+    let key = |r: &mut Rng| -> String {
+        match r.below(6) {
+            0 => "*".into(),
+            1 => "**".into(),
+            2 => format!("**{{{} to {}}}", r.below(2), r.pick(&["1", "2", "last"])),
+            3 => format!("\"{}\"", r.pick(KEYS).replace("\\\"", "\\\\\\\"")),
+            _ => r.pick(&["a", "b", "c", "aa", "key", "x"]).to_string(),
+        }
+    };
+    let mut p = match r.below(8) {
+        0 => "@".to_string(),
+        1 => r
+            .pick(&["1", "-2.5", "\"s\"", "null", "true", "$v"])
+            .to_string(),
+        _ => "$".to_string(),
+    };
+    if depth > 0 && p == "@" {
+        // fine inside filters only
+    } else if p == "@" {
+        p = "$".into();
+    }
+    for _ in 0..r.below(4) {
+        match r.below(12) {
+            0..=3 => p += &format!(".{}", key(r)),
+            4 => p += "[*]",
+            5 => {
+                p += &format!(
+                    "[{}]",
+                    r.pick(&["0", "1", "-1", "last", "0 to 1", "1 to last", "0, 2", "$.a"])
+                )
+            }
+            6 if depth < 2 => p += &format!(" ? ({})", pred(r, depth + 1)),
+            7 => {
+                p += &format!(
+                    ".{}()",
+                    r.pick(&[
+                        "type", "size", "abs", "floor", "ceiling", "double", "keyvalue", "bigint",
+                        "boolean", "integer", "number", "string", "lower", "upper", "initcap",
+                        "datetime", "date", "decimal", "ltrim",
+                    ])
+                )
+            }
+            8 => {
+                p += r.pick(&[
+                    ".decimal(4,1)",
+                    ".split_part(\"a\", 1)",
+                    ".replace(\"a\",\"b\")",
+                    ".datetime(\"yyyy-mm-dd\")",
+                    ".time(2)",
+                    ".timestamp_tz()",
+                ])
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 && r.chance(4) {
+        p = format!(
+            "{} {} {}",
+            p,
+            r.pick(&["+", "-", "*", "/", "%"]),
+            r.pick(&["1", "2", "$.a", "0"])
+        );
+    }
+    if depth == 0 && r.chance(6) {
+        p = format!("{} {}", r.pick(&["strict", "lax"]), p);
+    }
+    p
+}
+
+fn pred(r: &mut Rng, depth: u32) -> String {
+    let e = |r: &mut Rng| -> String {
+        let mut s = r
+            .pick(&[
+                "@", "@.a", "@.b", "@[*]", "@.size()", "@.type()", "$.a", "$v", "1", "\"x\"",
+                "null", "true",
+            ])
+            .to_string();
+        if r.chance(5) {
+            s = format!("{s} + 1");
+        }
+        s
+    };
+    match r.below(8) {
+        0 => format!("exists ({})", path(r, depth)),
+        1 => format!(
+            "{} && {}",
+            pred(r, depth + 1).replace("&&", "||"),
+            pred(r, depth + 2)
+        ),
+        2 => format!("!({})", pred(r, depth + 1)),
+        3 => format!("{} starts with \"{}\"", e(r), r.pick(&["a", "", "x"])),
+        4 => format!(
+            "{} like_regex \"{}\"{}",
+            e(r),
+            r.pick(&["^a", "b+", "."]),
+            r.pick(&["", " flag \"i\""])
+        ),
+        5 => format!("({}) is unknown", pred(r, depth + 1)),
+        _ => format!(
+            "{} {} {}",
+            e(r),
+            r.pick(&["==", "!=", "<", "<=", ">", ">="]),
+            e(r)
+        ),
+    }
+}
+
+/// Random jsonpath queries over random documents: every `jsonb_path_*`
+/// function, both silent modes, `_tz` forms, and `@?` / `@@`.
+#[test]
+fn jsonpath_exec_against_stock() {
+    let Some(mut c) = stock() else {
+        eprintln!("skipping: stock server not running");
+        return;
+    };
+    let n: usize = std::env::var("JSON_DIFF_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let seed = std::env::var("JSON_DIFF_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x9a7b_c0de_u64);
+    query(&mut c, "set timezone = 'GMT'; set datestyle = 'ISO, MDY'");
+    let cfg = DateTimeConfig::default();
+    let mut r = Rng(seed | 1);
+    let show = std::env::var("SHOW_CASES").is_ok();
+    let mut fails = vec![];
+    let mut checked = 0;
+    let extra = [
+        "{\"a\": 1, \"b\": [1, 2, \"a\"], \"c\": {\"a\": \"2023-08-15\"}}",
+        "[\"2017-03-10\", \"12:34:56\", \"2017-03-10 12:34:56+05\", \"x\", 3.7]",
+        "{\"a\": [{\"a\": \"abc\"}, {\"b\": \" xyz \"}], \"key\": \"12:00\"}",
+    ];
+    for _ in 0..n {
+        let mut docs: Vec<String> = (0..6).map(|_| doc(&mut r, 1)).collect();
+        docs.extend(extra.iter().map(|s| s.to_string()));
+        for _ in 0..40 {
+            let d = docs[r.below(docs.len() as u64) as usize].clone();
+            let p = path(&mut r, 0);
+            let vars = if r.chance(20) {
+                "[]"
+            } else {
+                r.pick(&[
+                    "{}",
+                    "{\"v\": 2}",
+                    "{\"v\": \"a\"}",
+                    "{\"v\": [1, {\"a\": 1}]}",
+                ])
+            };
+            let silent = r.chance(2);
+            let tz = r.chance(4);
+            let (f, src) = match r.below(6) {
+                0 => ("jsonb_path_query_array", "jsonb_path_query_array"),
+                1 => ("jsonb_path_exists", "jsonb_path_exists"),
+                2 => ("jsonb_path_match", "jsonb_path_match"),
+                3 => ("jsonb_path_query_first", "jsonb_path_query_first"),
+                4 => ("@?", "jsonb_path_exists_opr"),
+                _ => ("@@", "jsonb_path_match_opr"),
+            };
+            let tzs = if tz && !f.starts_with('@') { "_tz" } else { "" };
+            let sql = if f.starts_with('@') {
+                format!("select {}::jsonb {f} {}::jsonpath", quote(&d), quote(&p))
+            } else {
+                format!(
+                    "select {f}{tzs}({}::jsonb, {}::jsonpath, {}, {silent})",
+                    quote(&d),
+                    quote(&p),
+                    quote(vars)
+                )
+            };
+            let jp = match (type_io(typoid::JSONPATH).unwrap().input)(&p, -1) {
+                Ok(v) => v,
+                Err(e) => {
+                    let st = query(&mut c, &sql);
+                    let ours = ours_err(&e);
+                    checked += 1;
+                    if st != ours {
+                        fails.push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
+                    }
+                    continue;
+                }
+            };
+            let jb = input(T::Jsonb, &d).unwrap();
+            let mut args = vec![Some(jb), Some(jp)];
+            if !f.starts_with('@') {
+                args.push(Some(input(T::Jsonb, vars).unwrap()));
+                args.push(Some(Datum::from_bool(silent)));
+            }
+            let name = format!("{src}{tzs}");
+            let func = builtin_full(&name).unwrap_or_else(|| panic!("no {name}"));
+            let rt = if f.contains("exists") || f.contains("match") || f.starts_with('@') {
+                T::Bool
+            } else {
+                T::Jsonb
+            };
+            let ours = match func(&args, &cfg) {
+                Ok(Some(d)) => output(rt, &d),
+                Ok(None) => "NULL".into(),
+                Err(e) => ours_err(&e),
+            };
+            let st = query(&mut c, &sql);
+            checked += 1;
+            if show {
+                eprintln!("{sql}\n  stock: {st}\n  ours:  {ours}");
+            }
+            if st != ours && fails.len() < 50 {
+                fails.push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
+            }
+        }
+    }
+    eprintln!("jsonpath exec: {checked} cases, {} differ", fails.len());
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }

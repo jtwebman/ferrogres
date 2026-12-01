@@ -461,7 +461,7 @@ fn encode_container<'a>(
         if *totallen > JENTRY_OFFLENMASK {
             return Err(too_big(what));
         }
-        let meta = if i % JB_OFFSET_STRIDE == 0 {
+        let meta = if i.is_multiple_of(JB_OFFSET_STRIDE) {
             (meta & JENTRY_TYPEMASK) | *totallen | JENTRY_HAS_OFF
         } else {
             meta

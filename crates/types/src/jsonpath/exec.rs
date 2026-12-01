@@ -39,16 +39,18 @@ impl JV {
             Jv::Numeric(n) => JV::Num(n.clone()),
             Jv::Bool(b) => JV::Bool(*b),
             Jv::Datetime(d) => JV::Dt(d.clone()),
-            Jv::Array(_) | Jv::Object(_) => JV::Bin(Bin::root(
-                jsonb::encode(&s).unwrap_or_default().into(),
-            )),
+            Jv::Array(_) | Jv::Object(_) => {
+                JV::Bin(Bin::root(jsonb::encode(&s).unwrap_or_default().into()))
+            }
         }
     }
     /// The root value of a jsonb datum (a raw scalar is the scalar).
     pub fn root(buf: Arc<[u8]>) -> Result<JV> {
         let b = Bin::root(buf);
         if b.is_scalar() {
-            return Ok(JV::from_child(b.get_index(0)?.unwrap_or(Child::Scalar(Jv::Null))));
+            return Ok(JV::from_child(
+                b.get_index(0)?.unwrap_or(Child::Scalar(Jv::Null)),
+            ));
         }
         Ok(JV::Bin(b))
     }
@@ -185,7 +187,6 @@ macro_rules! ret_err {
     }};
 }
 
-
 fn num_out(n: &[u8]) -> String {
     crate::numeric_out(n)
 }
@@ -242,7 +243,8 @@ impl<'a> Cx<'a> {
         let JV::Bin(b) = jb else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
-                "invalid jsonb array value type: %d", jb.code() as i32
+                "invalid jsonb array value type: %d",
+                jb.code() as i32
             ));
         };
         let b = b.clone();
@@ -278,11 +280,17 @@ impl<'a> Cx<'a> {
                     if ignore_structural_errors {
                         let saved = self.ignore_structural_errors;
                         self.ignore_structural_errors = true;
-                        let r = self.exec_opt_unwrap_target(jsp, &v, found.as_deref_mut(), unwrap_next);
+                        let r =
+                            self.exec_opt_unwrap_target(jsp, &v, found.as_deref_mut(), unwrap_next);
                         self.ignore_structural_errors = saved;
                         res = r?;
                     } else {
-                        res = self.exec_opt_unwrap_target(jsp, &v, found.as_deref_mut(), unwrap_next)?;
+                        res = self.exec_opt_unwrap_target(
+                            jsp,
+                            &v,
+                            found.as_deref_mut(),
+                            unwrap_next,
+                        )?;
                     }
                     if res == R::Error {
                         break;
@@ -331,7 +339,9 @@ impl<'a> Cx<'a> {
         self.depth += 1;
         if self.depth > self.max_depth {
             self.depth -= 1;
-            return Err(crate::json::lex::stack_depth_error(self.dt.max_stack_depth_kb));
+            return Err(crate::json::lex::stack_depth_error(
+                self.dt.max_stack_depth_kb,
+            ));
         }
         let r = self.exec_inner(jsp, jb, found, unwrap);
         self.depth -= 1;
@@ -1141,7 +1151,9 @@ impl<'a> Cx<'a> {
                 };
                 for rval in rvals {
                     let res = match &exec {
-                        Pred::Cmp => compare_items(pred.t, lval, rval.unwrap(), self.use_tz, self.dt)?,
+                        Pred::Cmp => {
+                            compare_items(pred.t, lval, rval.unwrap(), self.use_tz, self.dt)?
+                        }
                         Pred::StartsWith => starts_with(lval, rval.unwrap()),
                         Pred::Regex(re) => like_regex(re, lval)?,
                     };
@@ -1197,8 +1209,7 @@ impl<'a> Cx<'a> {
                 self,
                 error!(
                     sqlstate::SINGLETON_SQL_JSON_ITEM_REQUIRED,
-                    "right operand of jsonpath operator %s is not a single numeric value",
-                    opname
+                    "right operand of jsonpath operator %s is not a single numeric value", opname
                 )
             ),
         };
@@ -1323,8 +1334,7 @@ impl<'a> Cx<'a> {
                         self,
                         error!(
                             sqlstate::INVALID_PARAMETER_VALUE,
-                            "field position of jsonpath item method .%s() must not be zero",
-                            opname
+                            "field position of jsonpath item method .%s() must not be zero", opname
                         )
                     );
                 }
@@ -1665,15 +1675,19 @@ impl<'a> Cx<'a> {
                 value = match typid {
                     DATE => {
                         need_tz("date", "timestamptz")?;
-                        let (y, m, d) =
-                            crate::datetime::j2date(value.as_i32() + crate::datetime::POSTGRES_EPOCH_JDATE);
+                        let (y, m, d) = crate::datetime::j2date(
+                            value.as_i32() + crate::datetime::POSTGRES_EPOCH_JDATE,
+                        );
                         let mut tm = crate::datetime::Tm {
                             year: y,
                             mon: m,
                             mday: d,
                             ..Default::default()
                         };
-                        tz = crate::datetime::parse::determine_timezone_offset(&mut tm, &cfg.timezone);
+                        tz = crate::datetime::parse::determine_timezone_offset(
+                            &mut tm,
+                            &cfg.timezone,
+                        );
                         Datum::from_i64(date_timestamptz(value.as_i32(), cfg)?)
                     }
                     TIME | TIMETZ => ret_err!(self, not_recognized("timestamp_tz")),
@@ -1762,7 +1776,11 @@ fn like_regex(re: &regex::Regex, s: &JV) -> Result<B> {
 fn compare_items(op: u8, a: &JV, b: &JV, use_tz: bool, cfg: &DateTimeConfig) -> Result<B> {
     if a.code() != b.code() {
         if matches!(a, JV::Null) || matches!(b, JV::Null) {
-            return Ok(if op == jpi::NotEqual { B::True } else { B::False });
+            return Ok(if op == jpi::NotEqual {
+                B::True
+            } else {
+                B::False
+            });
         }
         return Ok(B::Unknown);
     }
@@ -1825,11 +1843,17 @@ fn compare_datetime(
         (TIME, TIME) => o(time_cmp(v1.as_i64(), v2.as_i64())),
         (TIME, TIMETZ) => {
             need_tz("time", "timetz")?;
-            o(timetz_cmp(time_timetz(v1.as_i64(), cfg)?, TimeTz::from_bytes(v2.as_bytes())))
+            o(timetz_cmp(
+                time_timetz(v1.as_i64(), cfg)?,
+                TimeTz::from_bytes(v2.as_bytes()),
+            ))
         }
         (TIMETZ, TIME) => {
             need_tz("time", "timetz")?;
-            o(timetz_cmp(TimeTz::from_bytes(v1.as_bytes()), time_timetz(v2.as_i64(), cfg)?))
+            o(timetz_cmp(
+                TimeTz::from_bytes(v1.as_bytes()),
+                time_timetz(v2.as_i64(), cfg)?,
+            ))
         }
         (TIMETZ, TIMETZ) => o(timetz_cmp(
             TimeTz::from_bytes(v1.as_bytes()),
@@ -1839,7 +1863,11 @@ fn compare_datetime(
         (TIMESTAMP, TIMESTAMP) | (TIMESTAMPTZ, TIMESTAMPTZ) => o(v1.as_i64().cmp(&v2.as_i64())),
         (TIMESTAMP, TIMESTAMPTZ) => {
             need_tz("timestamp", "timestamptz")?;
-            o(timestamp_cmp_timestamptz_internal(v1.as_i64(), v2.as_i64(), cfg))
+            o(timestamp_cmp_timestamptz_internal(
+                v1.as_i64(),
+                v2.as_i64(),
+                cfg,
+            ))
         }
         (TIMESTAMPTZ, DATE) => {
             need_tz("date", "timestamptz")?;
@@ -1999,7 +2027,15 @@ pub fn path_match(
 ) -> Result<Option<bool>> {
     let p = super::decode(jp.as_bytes())?;
     let mut found = vec![];
-    execute(&p, &vars_of(vars), buf(jb), !silent, Some(&mut found), tz, cfg)?;
+    execute(
+        &p,
+        &vars_of(vars),
+        buf(jb),
+        !silent,
+        Some(&mut found),
+        tz,
+        cfg,
+    )?;
     if found.len() == 1 {
         match &found[0] {
             JV::Bool(b) => return Ok(Some(*b)),
@@ -2027,7 +2063,15 @@ pub fn path_query(
 ) -> Result<Vec<Jv>> {
     let p = super::decode(jp.as_bytes())?;
     let mut found = vec![];
-    execute(&p, &vars_of(Some(vars)), buf(jb), !silent, Some(&mut found), tz, cfg)?;
+    execute(
+        &p,
+        &vars_of(Some(vars)),
+        buf(jb),
+        !silent,
+        Some(&mut found),
+        tz,
+        cfg,
+    )?;
     found.iter().map(JV::to_jv).collect()
 }
 
@@ -2054,7 +2098,15 @@ pub fn path_query_first(
 ) -> Result<Option<Jv>> {
     let p = super::decode(jp.as_bytes())?;
     let mut found = vec![];
-    execute(&p, &vars_of(Some(vars)), buf(jb), !silent, Some(&mut found), tz, cfg)?;
+    execute(
+        &p,
+        &vars_of(Some(vars)),
+        buf(jb),
+        !silent,
+        Some(&mut found),
+        tz,
+        cfg,
+    )?;
     found.first().map(JV::to_jv).transpose()
 }
 
@@ -2098,7 +2150,15 @@ pub fn sql_json_query(
 ) -> Result<Option<Jv>> {
     let vars = Vars::List(vars.to_vec());
     let mut found = vec![];
-    let res = execute(jp, &vars, buf(jb), error.is_none(), Some(&mut found), true, cfg)?;
+    let res = execute(
+        jp,
+        &vars,
+        buf(jb),
+        error.is_none(),
+        Some(&mut found),
+        true,
+        cfg,
+    )?;
     if res == R::Error {
         if let Some(e) = error {
             *e = true;
@@ -2150,7 +2210,15 @@ pub fn sql_json_value(
 ) -> Result<Option<Jv>> {
     let vars = Vars::List(vars.to_vec());
     let mut found = vec![];
-    let res = execute(jp, &vars, buf(jb), error.is_none(), Some(&mut found), true, cfg)?;
+    let res = execute(
+        jp,
+        &vars,
+        buf(jb),
+        error.is_none(),
+        Some(&mut found),
+        true,
+        cfg,
+    )?;
     if res == R::Error {
         if let Some(e) = error {
             *e = true;

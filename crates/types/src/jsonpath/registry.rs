@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::exec;
-use crate::{BuiltinCx, BuiltinFull, Datum, DateTimeConfig, Result};
+use crate::{BuiltinCx, BuiltinFull, DateTimeConfig, Datum, Result};
 
 type Full = fn(&[Option<Datum>], &DateTimeConfig) -> Result<Option<Datum>>;
 
@@ -28,10 +28,24 @@ fn b(v: Option<bool>) -> Result<Option<Datum>> {
     Ok(v.map(Datum::from_bool))
 }
 
-fn exists(j: &Datum, p: &Datum, v: &Datum, s: bool, tz: bool, c: &DateTimeConfig) -> Result<Option<bool>> {
+fn exists(
+    j: &Datum,
+    p: &Datum,
+    v: &Datum,
+    s: bool,
+    tz: bool,
+    c: &DateTimeConfig,
+) -> Result<Option<bool>> {
     exec::path_exists(j, p, Some(v), s, tz, c)
 }
-fn matches(j: &Datum, p: &Datum, v: &Datum, s: bool, tz: bool, c: &DateTimeConfig) -> Result<Option<bool>> {
+fn matches(
+    j: &Datum,
+    p: &Datum,
+    v: &Datum,
+    s: bool,
+    tz: bool,
+    c: &DateTimeConfig,
+) -> Result<Option<bool>> {
     exec::path_match(j, p, Some(v), s, tz, c)
 }
 
@@ -50,13 +64,17 @@ const FULL: &[(&str, Full)] = &[
     ),
     (
         "jsonb_path_query_first",
-        four!(exec::path_query_first, false, |v: Option<crate::jsonb::Jv>| {
+        four!(exec::path_query_first, false, |v: Option<
+            crate::jsonb::Jv,
+        >| {
             v.map(|v| crate::jsonb::to_datum(&v)).transpose()
         }),
     ),
     (
         "jsonb_path_query_first_tz",
-        four!(exec::path_query_first, true, |v: Option<crate::jsonb::Jv>| {
+        four!(exec::path_query_first, true, |v: Option<
+            crate::jsonb::Jv,
+        >| {
             v.map(|v| crate::jsonb::to_datum(&v)).transpose()
         }),
     ),

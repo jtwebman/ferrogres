@@ -208,7 +208,12 @@ impl Cat {
                 variadic: e.get("provariadic").map_or(0, |t| cat.oid(t)),
                 argnames: e
                     .get("proargnames")
-                    .map(|d| split_defaults(d).into_iter().map(|s| s.trim().to_string()).collect())
+                    .map(|d| {
+                        split_defaults(d)
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .collect()
+                    })
                     .unwrap_or_default(),
             };
             cat.procs_by_name
@@ -512,7 +517,9 @@ impl Db {
                 return skip("array of this type");
             };
             let d = if et == TEXT {
-                types::array::array_in(s, &e, &mut |x| Ok(Datum::from_bytes(x.as_bytes().to_vec())))?
+                types::array::array_in(s, &e, &mut |x| {
+                    Ok(Datum::from_bytes(x.as_bytes().to_vec()))
+                })?
             } else {
                 let io = self.io(et)?;
                 types::array::array_in(s, &e, &mut |x| io.input_with(x, -1, &self.cfg))?
@@ -859,7 +866,10 @@ impl Db {
         let list: Vec<(usize, Vec<u32>)> = cands.iter().map(|c| (c.0, key(c.1))).collect();
         match self.select_candidate(&input, list) {
             Some(p) => Ok(p),
-            None => skip(format!("can't resolve operator {name} {input:?} {:?}", cands.iter().map(|c| key(c.1)).collect::<Vec<_>>())),
+            None => skip(format!(
+                "can't resolve operator {name} {input:?} {:?}",
+                cands.iter().map(|c| key(c.1)).collect::<Vec<_>>()
+            )),
         }
     }
 
@@ -980,15 +990,24 @@ impl Db {
             }
             // raw_array_subscript_handler: point[0], box[1], ... (0-based,
             // out of range is NULL)
-            Node::AIndirection(ind) if !ind.indirection.is_empty() && ind.indirection.iter().all(|e| matches!(e, IndirectionEl::AIndices(_))) && {
-                // jsonb subscripting (jsonbsubs.c)
-                matches!(self.eval(&ind.arg, row, params), Ok(V { typ: 3802, .. }))
-            } => {
+            Node::AIndirection(ind)
+                if !ind.indirection.is_empty()
+                    && ind
+                        .indirection
+                        .iter()
+                        .all(|e| matches!(e, IndirectionEl::AIndices(_)))
+                    && {
+                        // jsonb subscripting (jsonbsubs.c)
+                        matches!(self.eval(&ind.arg, row, params), Ok(V { typ: 3802, .. }))
+                    } =>
+            {
                 let v = self.eval(&ind.arg, row, params)?;
                 let mut path = vec![];
                 let mut null = v.d.is_none();
                 for el in &ind.indirection {
-                    let IndirectionEl::AIndices(ix) = el else { unreachable!() };
+                    let IndirectionEl::AIndices(ix) = el else {
+                        unreachable!()
+                    };
                     if ix.is_slice {
                         return Err(errors::error!(
                             errors::sqlstate::DATATYPE_MISMATCH,
@@ -1002,7 +1021,8 @@ impl Db {
                     let sv = self.eval(u, row, params)?;
                     let t = if sv.typ == UNKNOWN || sv.typ == TEXT {
                         TEXT
-                    } else if self.cat.can_coerce(sv.typ, 23) && !self.cat.can_coerce(sv.typ, TEXT) {
+                    } else if self.cat.can_coerce(sv.typ, 23) && !self.cat.can_coerce(sv.typ, TEXT)
+                    {
                         23
                     } else {
                         return skip("jsonb subscript type");
@@ -1333,7 +1353,11 @@ impl Db {
         }
         // FuncnameGetCandidates: a variadic expansion loses to a plain
         // function with the same argument types
-        let plain: Vec<Vec<u32>> = cands.iter().filter(|c| c.3.is_none()).map(|c| c.1.clone()).collect();
+        let plain: Vec<Vec<u32>> = cands
+            .iter()
+            .filter(|c| c.3.is_none())
+            .map(|c| c.1.clone())
+            .collect();
         cands.retain(|c| c.3.is_none() || !plain.contains(&c.1));
         let pick = cands.iter().position(|c| c.1 == input).or_else(|| {
             let list: Vec<(usize, Vec<u32>)> = cands
@@ -1384,7 +1408,9 @@ impl Db {
         let mut named = vec![];
         for a in &f.args {
             match a {
-                Node::NamedArgExpr(n) => named.push((n.name.clone(), self.eval(&n.arg, row, params)?)),
+                Node::NamedArgExpr(n) => {
+                    named.push((n.name.clone(), self.eval(&n.arg, row, params)?))
+                }
                 e => pos.push(self.eval(e, row, params)?),
             }
         }
@@ -1420,7 +1446,11 @@ impl Db {
                 }
             }
             if ok {
-                return Ok(slots.into_iter().take(last + 1).map(Option::unwrap).collect());
+                return Ok(slots
+                    .into_iter()
+                    .take(last + 1)
+                    .map(Option::unwrap)
+                    .collect());
             }
         }
         skip("named args")
@@ -1433,7 +1463,10 @@ impl Db {
         let args = if variadic
             && matches!(
                 name,
-                "json_build_object" | "json_build_array" | "jsonb_build_object" | "jsonb_build_array"
+                "json_build_object"
+                    | "json_build_array"
+                    | "jsonb_build_object"
+                    | "jsonb_build_array"
             ) {
             // extract_variadic_args: the array's elements are the arguments
             let Some(last) = args.last() else {
@@ -2444,32 +2477,32 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
                 .collect(),
         };
         for vals in expanded {
-        let mut keys = vec![];
-        for sb in &s.sort_clause {
-            // ORDER BY n / alias / expression
-            let k = match &sb.node {
-                Node::AConst(AConst {
-                    val: Some(Value::Integer(n)),
-                    ..
-                }) => vals[*n as usize - 1].clone(),
-                Node::ColumnRef(c) if c.fields.len() == 1 => {
-                    let ColumnField::String(name) = &c.fields[0] else {
-                        return skip("order by *");
-                    };
-                    match s
-                        .target_list
-                        .iter()
-                        .position(|t| t.name.as_deref() == Some(name.as_str()))
-                    {
-                        Some(i) => vals[i].clone(),
-                        None => db.eval(&sb.node, &row, &[])?,
+            let mut keys = vec![];
+            for sb in &s.sort_clause {
+                // ORDER BY n / alias / expression
+                let k = match &sb.node {
+                    Node::AConst(AConst {
+                        val: Some(Value::Integer(n)),
+                        ..
+                    }) => vals[*n as usize - 1].clone(),
+                    Node::ColumnRef(c) if c.fields.len() == 1 => {
+                        let ColumnField::String(name) = &c.fields[0] else {
+                            return skip("order by *");
+                        };
+                        match s
+                            .target_list
+                            .iter()
+                            .position(|t| t.name.as_deref() == Some(name.as_str()))
+                        {
+                            Some(i) => vals[i].clone(),
+                            None => db.eval(&sb.node, &row, &[])?,
+                        }
                     }
-                }
-                e => db.eval(e, &row, &[])?,
-            };
-            keys.push(k);
-        }
-        out.push((keys, vals));
+                    e => db.eval(e, &row, &[])?,
+                };
+                keys.push(k);
+            }
+            out.push((keys, vals));
         }
     }
     if count_star {
@@ -2735,7 +2768,13 @@ fn record_out(db: &Db, r: &[V]) -> R<V> {
 }
 
 /// Files whose errors are compared with their CONTEXT lines.
-const CONTEXT_FILES: [&str; 5] = ["json", "jsonb", "jsonpath", "jsonb_jsonpath", "json_encoding"];
+const CONTEXT_FILES: [&str; 5] = [
+    "json",
+    "jsonb",
+    "jsonpath",
+    "jsonb_jsonpath",
+    "json_encoding",
+];
 
 struct Stats {
     total: usize,
@@ -3084,7 +3123,13 @@ fn smalltypes_expected() {
 #[test]
 fn json_expected() {
     let mut failures = vec![];
-    for name in ["json", "jsonb", "jsonpath", "jsonb_jsonpath", "json_encoding"] {
+    for name in [
+        "json",
+        "jsonb",
+        "jsonpath",
+        "jsonb_jsonpath",
+        "json_encoding",
+    ] {
         failures.extend(run_file_after(name, false, &["test_setup"]).failures);
     }
     if std::env::var("SHOW_FAILS").is_ok() {

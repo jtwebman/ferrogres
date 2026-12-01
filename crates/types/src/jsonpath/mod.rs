@@ -276,16 +276,10 @@ fn check_keyword(s: String) -> T {
 fn syntax(message: &'static str, near: Option<&str>) -> PgError {
     let m = Msg::new(message);
     match near {
-        None => error!(
-            sqlstate::SYNTAX_ERROR,
-            "%s at end of jsonpath input",
-            m
-        ),
+        None => error!(sqlstate::SYNTAX_ERROR, "%s at end of jsonpath input", m),
         Some(t) => error!(
             sqlstate::SYNTAX_ERROR,
-            "%s at or near \"%s\" of jsonpath input",
-            m,
-            t
+            "%s at or near \"%s\" of jsonpath input", m, t
         ),
     }
 }
@@ -783,7 +777,12 @@ impl<'a> Scanner<'a> {
                 .unwrap();
             let text = self.text(p, p + len);
             self.p = p + len;
-            let tok = |t: T| Ok(Tok { t, text: Some(text.clone()) });
+            let tok = |t: T| {
+                Ok(Tok {
+                    t,
+                    text: Some(text.clone()),
+                })
+            };
             match rule {
                 1 => return tok(T::And),
                 2 => return tok(T::Or),
@@ -813,10 +812,7 @@ impl<'a> Scanner<'a> {
                 19..=22 => return tok(T::Int(text.clone())),
                 23 => return Err(syntax("invalid numeric literal", Some(&text))),
                 24..=26 => {
-                    return Err(syntax(
-                        "trailing junk after numeric literal",
-                        Some(&text),
-                    ));
+                    return Err(syntax("trailing junk after numeric literal", Some(&text)));
                 }
                 27 => {
                     let v = self.quoted()?;
@@ -1437,11 +1433,11 @@ pub fn parse(s: &str) -> Result<Option<JsonPath>> {
 // ---- encoding (flattenJsonPathParseItem) ---------------------------------
 
 fn align4(b: &mut Vec<u8>) {
-    while b.len() % 4 != 0 {
+    while !b.len().is_multiple_of(4) {
         b.push(0);
     }
 }
-fn put_i32(b: &mut Vec<u8>, at: usize, v: i32) {
+fn put_i32(b: &mut [u8], at: usize, v: i32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 fn reserve(b: &mut Vec<u8>) -> usize {

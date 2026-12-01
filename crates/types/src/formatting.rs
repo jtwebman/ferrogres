@@ -322,11 +322,9 @@ fn dch_datetime_type(nodes: &[Node<Dk>]) -> u32 {
             A_M | P_M | a_m | p_m | AM | PM | am | pm | HH | HH12 | HH24 | MI | SS | MS | US
             | FF1 | FF2 | FF3 | FF4 | FF5 | FF6 | SSSS => DCH_TIMED,
             tz | TZ | OF | TZH | TZM => DCH_ZONED,
-            A_D | B_C | a_d | b_c | AD | BC | ad | bc | MONTH | Month | month | MON | Mon
-            | mon | MM | DAY | Day | day | DY | Dy | dy | DDD | IDDD | DD | D | ID | WW | Q
-            | CC | Y_YYY | YYYY | IYYY | YYY | IYY | YY | IY | Y | I | RM | rm | W | J => {
-                DCH_DATED
-            }
+            A_D | B_C | a_d | b_c | AD | BC | ad | bc | MONTH | Month | month | MON | Mon | mon
+            | MM | DAY | Day | day | DY | Dy | dy | DDD | IDDD | DD | D | ID | WW | Q | CC
+            | Y_YYY | YYYY | IYYY | YYY | IYY | YY | IY | Y | I | RM | rm | W | J => DCH_DATED,
             _ => 0,
         };
     }
@@ -1019,8 +1017,7 @@ fn dch_from_char(
                     } else {
                         return Err(error!(
                             fmt_err(),
-                            "unmatched format separator \"%c\"",
-                            ch[0] as char
+                            "unmatched format separator \"%c\"", ch[0] as char
                         ));
                     }
                 } else if !fx_mode {
@@ -2694,79 +2691,6 @@ pub fn float8_to_char(value: f64, fmt: &[u8]) -> Result<Vec<u8>> {
     float_to_char(fmt, value, 15, roman, scaled)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn n(v: &str, f: &str) -> String {
-        lossy(&numeric_to_char(&crate::numeric_in(v, -1).unwrap(), f.as_bytes()).unwrap())
-    }
-
-    /// numeric.sql's `bool_and(to_number(to_char(i, 'RN'), 'RN') = i)`.
-    #[test]
-    fn roman_round_trip() {
-        for i in 1..=3999 {
-            let r = int4_to_char(i, b"RN").unwrap();
-            let back = numeric_to_number(&r, b"RN").unwrap().unwrap();
-            assert_eq!(crate::numeric_out(&back), i.to_string());
-        }
-    }
-
-    #[test]
-    fn numbers() {
-        assert_eq!(
-            n("-34338492.215397047", "9,999,999,999,999.999"),
-            "       -34,338,492.215"
-        );
-        assert_eq!(n("4.31", "FM9999999999999999.999999999999999"), "4.31");
-        assert_eq!(n("0", "99.99"), "   .00");
-        assert_eq!(n("1234", "FMRN"), "MCCXXXIV");
-        assert_eq!(
-            lossy(&int4_to_char(1234, b"9.99EEEE").unwrap()),
-            " 1.23e+03"
-        );
-        assert_eq!(lossy(&float8_to_char(-0.0, b"9.9").unwrap()), " -.0");
-        let r = numeric_to_number(b"-34,338,492", b"99G999G999")
-            .unwrap()
-            .unwrap();
-        assert_eq!(crate::numeric_out(&r), "-34338492");
-        assert_eq!(int_to_roman(3888), "MMMDCCCLXXXVIII");
-        assert_eq!(roman_to_int(b"MMMDCCCLXXXVIII", &mut 0), Some(3888));
-        assert_eq!(roman_to_int(b"IIII", &mut 0), None);
-    }
-
-    #[test]
-    fn dates() {
-        let cfg = DateTimeConfig::default();
-        let ts =
-            crate::datetime::timestamp::timestamp_in("1997-02-10 17:32:01.123", -1, &cfg).unwrap();
-        let f = |p: &str| lossy(&timestamp_to_char(ts, p.as_bytes()).unwrap().unwrap());
-        assert_eq!(
-            f("DAY Day day DDD DD D"),
-            "MONDAY    Monday    monday    041 10 2"
-        );
-        assert_eq!(
-            f("FMMonth Y,YYY IYYY-IW-ID CC Q RM J"),
-            "February 1,997 1997-07-1 20 1 II   2450490"
-        );
-        assert_eq!(f("HH:MI:SS.MS AM ddth"), "05:32:01.123 PM 10th");
-        let t = to_timestamp(b"2011-12-18 23:38:15", b"YYYY-MM-DD HH24:MI:SS", &cfg).unwrap();
-        assert_eq!(
-            lossy(
-                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS")
-                    .unwrap()
-                    .unwrap()
-            ),
-            "2011-12-18 23:38:15"
-        );
-        let e = to_date(b"2016-13-10", b"YYYY-MM-DD", &cfg).unwrap_err();
-        assert_eq!(
-            e.message.render(),
-            "date/time field value out of range: \"2016-13-10\""
-        );
-    }
-}
-
 /// `parse_datetime` (jsonpath `.datetime()`; `strict` = standard mode):
 /// the value, its type, typmod and zone offset (seconds west).
 pub fn parse_datetime(
@@ -2847,4 +2771,77 @@ pub fn parse_datetime(
         ));
     }
     Err(fmt_e("datetime format is not dated and not timed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(v: &str, f: &str) -> String {
+        lossy(&numeric_to_char(&crate::numeric_in(v, -1).unwrap(), f.as_bytes()).unwrap())
+    }
+
+    /// numeric.sql's `bool_and(to_number(to_char(i, 'RN'), 'RN') = i)`.
+    #[test]
+    fn roman_round_trip() {
+        for i in 1..=3999 {
+            let r = int4_to_char(i, b"RN").unwrap();
+            let back = numeric_to_number(&r, b"RN").unwrap().unwrap();
+            assert_eq!(crate::numeric_out(&back), i.to_string());
+        }
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(
+            n("-34338492.215397047", "9,999,999,999,999.999"),
+            "       -34,338,492.215"
+        );
+        assert_eq!(n("4.31", "FM9999999999999999.999999999999999"), "4.31");
+        assert_eq!(n("0", "99.99"), "   .00");
+        assert_eq!(n("1234", "FMRN"), "MCCXXXIV");
+        assert_eq!(
+            lossy(&int4_to_char(1234, b"9.99EEEE").unwrap()),
+            " 1.23e+03"
+        );
+        assert_eq!(lossy(&float8_to_char(-0.0, b"9.9").unwrap()), " -.0");
+        let r = numeric_to_number(b"-34,338,492", b"99G999G999")
+            .unwrap()
+            .unwrap();
+        assert_eq!(crate::numeric_out(&r), "-34338492");
+        assert_eq!(int_to_roman(3888), "MMMDCCCLXXXVIII");
+        assert_eq!(roman_to_int(b"MMMDCCCLXXXVIII", &mut 0), Some(3888));
+        assert_eq!(roman_to_int(b"IIII", &mut 0), None);
+    }
+
+    #[test]
+    fn dates() {
+        let cfg = DateTimeConfig::default();
+        let ts =
+            crate::datetime::timestamp::timestamp_in("1997-02-10 17:32:01.123", -1, &cfg).unwrap();
+        let f = |p: &str| lossy(&timestamp_to_char(ts, p.as_bytes()).unwrap().unwrap());
+        assert_eq!(
+            f("DAY Day day DDD DD D"),
+            "MONDAY    Monday    monday    041 10 2"
+        );
+        assert_eq!(
+            f("FMMonth Y,YYY IYYY-IW-ID CC Q RM J"),
+            "February 1,997 1997-07-1 20 1 II   2450490"
+        );
+        assert_eq!(f("HH:MI:SS.MS AM ddth"), "05:32:01.123 PM 10th");
+        let t = to_timestamp(b"2011-12-18 23:38:15", b"YYYY-MM-DD HH24:MI:SS", &cfg).unwrap();
+        assert_eq!(
+            lossy(
+                &timestamp_to_char(t, b"YYYY-MM-DD HH24:MI:SS")
+                    .unwrap()
+                    .unwrap()
+            ),
+            "2011-12-18 23:38:15"
+        );
+        let e = to_date(b"2016-13-10", b"YYYY-MM-DD", &cfg).unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "date/time field value out of range: \"2016-13-10\""
+        );
+    }
 }

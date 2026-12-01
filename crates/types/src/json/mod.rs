@@ -550,7 +550,7 @@ pub fn json_build_object(
     unique_keys: bool,
     h: &dyn ToJsonHooks,
 ) -> Result<String> {
-    if a.len() % 2 != 0 {
+    if !a.len().is_multiple_of(2) {
         return Err(odd_args("json_build_object()"));
     }
     let mut out = String::from("{");
@@ -923,7 +923,7 @@ pub fn jsonb_build_object(
     unique_keys: bool,
     h: &dyn ToJsonHooks,
 ) -> Result<Jv> {
-    if a.len() % 2 != 0 {
+    if !a.len().is_multiple_of(2) {
         return Err(odd_args("jsonb_build_object()"));
     }
     let mut b = Builder::new();

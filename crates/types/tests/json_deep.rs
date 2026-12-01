@@ -7,7 +7,9 @@ fn depth_err(n: usize, kb: i32) -> (Option<String>, Option<String>) {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
-            let a = types::json::json_in(&s, kb).err().map(|e| e.message.render());
+            let a = types::json::json_in(&s, kb)
+                .err()
+                .map(|e| e.message.render());
             let b = types::jsonb::jsonb_in(&s, kb)
                 .and_then(|d| {
                     // and everything that walks the tree
@@ -30,6 +32,9 @@ fn deep_nesting() {
     let lim = "stack depth limit exceeded".to_string();
     assert_eq!(depth_err(700, 100), (None, None));
     assert_eq!(depth_err(16_000, 2048), (None, None));
-    assert_eq!(depth_err(10_000, 100), (Some(lim.clone()), Some(lim.clone())));
+    assert_eq!(
+        depth_err(10_000, 100),
+        (Some(lim.clone()), Some(lim.clone()))
+    );
     assert_eq!(depth_err(100_000, 2048), (Some(lim.clone()), Some(lim)));
 }
