@@ -1840,6 +1840,34 @@ mod tests {
     }
 
     #[test]
+    fn binary_round_trip() {
+        let d = array_in("[0:1][1:2]={{1,NULL},{3,4}}", &INT4, &mut int_in).unwrap();
+        let wire = array_send(d.as_bytes(), &INT4, &mut |v| {
+            Ok(crate::int4send(v.as_i32()))
+        })
+        .unwrap();
+        // ndim 2, hasnull 1, elemtype 23, then (dim, lbound) pairs.
+        assert_eq!(&wire[..12], &[0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 23]);
+        let mut buf = &wire[..];
+        let back = array_recv(
+            &mut buf,
+            &INT4,
+            &mut |b| crate::int4recv(b).map(Datum::from_i32),
+            &|t| t.to_string(),
+        )
+        .unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(back, d);
+        let mut buf = &wire[..];
+        let e =
+            array_recv(&mut buf, &TEXT, &mut |_| unreachable!(), &|t| t.to_string()).unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "binary data has array element type 23 (23) instead of expected 25 (25)"
+        );
+    }
+
+    #[test]
     fn slices_and_assignment() {
         let a = Array::decode(
             array_in("{1,2,3,4,5}", &INT4, &mut int_in)

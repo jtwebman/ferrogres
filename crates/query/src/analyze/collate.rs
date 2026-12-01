@@ -126,7 +126,12 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
         loc.merge(walk(cat, &mut c.defresult));
     } else if let Expr::SubscriptingRef(r) = e {
         // The subscripts don't contribute.
-        for i in r.refupperindexpr.iter_mut().chain(&mut r.reflowerindexpr).flatten() {
+        for i in r
+            .refupperindexpr
+            .iter_mut()
+            .chain(&mut r.reflowerindexpr)
+            .flatten()
+        {
             walk(cat, i);
         }
         loc.merge(walk(cat, &mut r.refexpr));

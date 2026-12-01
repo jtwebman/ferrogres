@@ -70,9 +70,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let (x, e) = decode(cx, a[0].as_ref().unwrap())?;
             out(arr::array_reverse(&x), &e)
         }),
-        "array_sort" | "array_sort_order" | "array_sort_order_nulls_first" => {
-            Scalar(array_sort)
-        }
+        "array_sort" | "array_sort_order" | "array_sort_order_nulls_first" => Scalar(array_sort),
         "array_shuffle" => Scalar(|cx, a| {
             let (x, e) = decode(cx, a[0].as_ref().unwrap())?;
             let n = x.dims.first().copied().unwrap_or(0);

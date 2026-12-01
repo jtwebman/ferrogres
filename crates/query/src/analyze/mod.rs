@@ -11,7 +11,9 @@
 //! operations, sublinks, window functions, CTEs, parameters, named
 //! arguments, whole-row references, LATERAL subqueries (functions in FROM
 //! may read earlier FROM-list items), column definition lists, COLLATE
-//! (collations are derived, but execution compares in C order), domains.
+//! (collations are derived, but execution compares in C order), domains,
+//! field selection and assignment (`(x).f`, `SET c.f = ...`), subscripts
+//! of fixed-length types (`point`, `name`).
 
 mod agg;
 mod clause;
@@ -551,7 +553,8 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 && sel.limit_offset.is_none() =>
         {
             if sel.values_lists.len() == 1 {
-                let l = ps.insert_values(&sel.values_lists[0], true, &icolumns, &stmt.cols, &attrs)?;
+                let l =
+                    ps.insert_values(&sel.values_lists[0], true, &icolumns, &stmt.cols, &attrs)?;
                 ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, false)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target

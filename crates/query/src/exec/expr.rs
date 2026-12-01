@@ -732,7 +732,12 @@ fn array_of_arrays(io: &IoCx, elem: &Elem, vals: Vec<Option<Datum>>) -> Result<D
 
 impl SubscriptState {
     /// `ExecEvalSubscriptingRef` with the array handlers (arraysubs.c).
-    fn eval(&self, row: &[Option<Datum>], io: &IoCx, case: Option<&Option<Datum>>) -> Result<Option<Datum>> {
+    fn eval(
+        &self,
+        row: &[Option<Datum>],
+        io: &IoCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
         let ev = |e: &ExprState| e.eval(row, io, case);
         let container = ev(&self.container)?;
         let assign = self.assign.is_some();

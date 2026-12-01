@@ -150,7 +150,13 @@ fn malformed() -> errors::PgError {
 }
 
 /// `oidvectorout` / `int2vectorout`: elements separated by spaces.
-fn vector(d: &Datum, elem: Oid, len: i16, align: u8, f: impl Fn(&Datum) -> String) -> Result<String> {
+fn vector(
+    d: &Datum,
+    elem: Oid,
+    len: i16,
+    align: u8,
+    f: impl Fn(&Datum) -> String,
+) -> Result<String> {
     // check_valid_oidvector / check_valid_int2vector
     let b = d.as_bytes();
     if types::array::ndim(b) != 1

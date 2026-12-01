@@ -719,7 +719,9 @@ fn arrays() {
     };
     let mut script = difftest::split::split(include_str!("sql/arrays.sql"));
     // Stock folds these constants before RowDescription (P1-25).
-    script.statements.retain(|s| !s.sql.contains("/* folded */"));
+    script
+        .statements
+        .retain(|s| !s.sql.contains("/* folded */"));
     for extended in [false, true] {
         let (stock, ours) = both(&bin, if extended { 'j' } else { 'i' });
         let mut a = difftest::Session::connect(config(&stock)).unwrap();

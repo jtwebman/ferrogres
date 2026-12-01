@@ -138,10 +138,7 @@ impl ParseState<'_> {
                     ));
                 }
                 ast::IndirectionEl::String(_) => {
-                    return Err(self.pos(
-                        not_supported("assignment to a subfield"),
-                        location,
-                    ));
+                    return Err(self.pos(not_supported("assignment to a subfield"), location));
                 }
             }
         }

@@ -133,7 +133,11 @@ impl AggRun {
             src @ ("array_agg_transfn" | "array_agg_array_transfn") => {
                 let t = a.aggargtypes.first().copied().unwrap_or(0);
                 let arrays = src == "array_agg_array_transfn";
-                let et = if arrays { cat.element_type(cat.base_type(t)) } else { t };
+                let et = if arrays {
+                    cat.element_type(cat.base_type(t))
+                } else {
+                    t
+                };
                 if et == 0 {
                     return Err(error!(
                         sqlstate::INVALID_PARAMETER_VALUE,
