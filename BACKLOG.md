@@ -108,7 +108,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tests cover in/out edge cases taken from the `boolean`, `int2`, `int4`, `int8`, `float4`, `float8` regression files.
 
 ### P1-7 catalog — load catalogs from disk
-- status: doing (agent p1-catalog)
+- status: done
 - deps: P1-5, P1-6
 - owns: crates/catalog
 - do: read pg_namespace, pg_class, pg_attribute, pg_type, pg_proc, pg_operator, pg_cast, pg_database, pg_authid into caches keyed by oid and name; built-in function registry mapping `pg_proc.prosrc` of internal functions to Rust fns (start with P1-6's).
@@ -122,12 +122,26 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a psql session script of BEGIN/SET/SHOW/SAVEPOINT/syntax-error/ROLLBACK cases produces output identical to stock (use `difftest` once P1-11 lands, or psql `-a` output diff).
 
 ### P1-8 query — analyze, plan, execute (thin)
-- status: todo
+- status: doing (agent p1-query)
 - deps: P1-4, P1-7, P1-2
-- owns: crates/query, crates/server (glue)
+- owns: crates/query (server glue is P1-8c, after P1-8a lands)
 - do: parse analysis (name resolution, operator/function resolution with implicit casts per `parse_func.c`/`parse_oper.c`), a simple planner (Result, SeqScan, Filter, Projection, Values, Sort, Limit), volcano executor, RowDescription/DataRow output, `SET`/`SHOW`.
 - guc switch-over (from P1-14): postmaster: `Guc::new()`, `apply_environment`, each `-c/-p/-k/-h` via `set(k, v, Context::Postmaster, Source::Argv, Action::Set)`, `select_config_files(datadir, "ferrogres")` (fatal on error), log `take_messages()`, set runtime values with `Context::Internal, Source::DynamicDefault` (`data_checksums`, `wal_segment_size` from pg_control, `data_directory_mode`, auto-sized `*_buffers`, `wal_buffers`, `io_max_concurrency`, `shared_memory_size`, `huge_pages_status`), store `Arc<Guc>` in Shared. Per connection: clone, `start_backend(user, superuser, startup_opts, db_encoding)` (error = FATAL), send `begin_reporting()` as ParameterStatus (replaces `GUCS[..REPORTED]`), before each ReadyForQuery send `take_reports()` and `take_messages()`. Xacts: `start_transaction()` at each start, `end_nest_level(commit, 1)` at end; SAVEPOINT = `new_nest_level()`, RELEASE = `end_nest_level(true,l)`, ROLLBACK TO = `end_nest_level(false,l)` + `new_nest_level()`. SET = `flatten_set_args` + `set(name, v, Suset|Userset, Source::Session, Set|Local)` (SET LOCAL outside a block → WARNING "SET LOCAL can only be used in transaction blocks"); RESET/DEFAULT = `None`; RESET ALL = `reset_all()`; SHOW = `show(name)` (column name = canonical spelling); SHOW ALL = `show_all()`; `current_setting(x,true)` = `show_opt`.
 - done when: through stock psql: `select 1+1`, `select relname from pg_class where relkind = 'r' order by 1`, `show server_version` match stock output.
+
+### P1-8c server — run queries through `crates/query`
+- status: todo
+- deps: P1-8, P1-8a
+- owns: crates/server
+- do: call the query crate from the session loop (simple + extended protocol), send RowDescription/DataRow/CommandComplete, per-session catalog snapshot + search path.
+- done when: P1-8's "done when" holds through stock psql.
+
+### P1-15 readfuncs — pg_node_tree reader
+- status: todo
+- deps: P1-8
+- owns: crates/query (nodes/read module)
+- do: parse `nodeToString` text (`readfuncs.c`, `read.c`) for the expression node types the analyzer has, so pg_attrdef.adbin, pg_proc.proargdefaults, pg_constraint.conbin, views (pg_rewrite) can be used; and the writer (`outfuncs.c`) for what we store. Byte-identical output to stock for the same expression.
+- done when: round-trips every adbin/conbin/proargdefaults value in a stock-initdb cluster, and our output for `create table t (a int default 1+2)` matches stock's adbin.
 
 ### P1-9 storage — heap writes and transactions (no WAL)
 - status: todo
@@ -185,6 +199,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
