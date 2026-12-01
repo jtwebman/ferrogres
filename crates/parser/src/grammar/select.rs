@@ -432,69 +432,127 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
+    /// What follows SELECT in simple_select: DISTINCT, the target list,
+    /// INTO (if `into_ok`), FROM, WHERE, GROUP BY, HAVING, WINDOW.
+    fn select_body(&mut self, s: &mut SelectStmt, into_ok: bool) -> Result<()> {
+        if self.eat_kw(K::DISTINCT)? {
+            // distinct_clause target_list
+            s.distinct_clause = Some(if self.eat_kw(K::ON)? {
+                self.expect(T::Ch('('))?;
+                let v = self.expr_list()?;
+                self.expect(T::Ch(')'))?;
+                v
+            } else {
+                Vec::new()
+            });
+            s.target_list = self.target_list()?;
+        } else {
+            self.eat_kw(K::ALL)?;
+            let t = self.tok()?;
+            if t == T::Ch('*') || starts_expr(t, false) {
+                s.target_list = self.target_list()?;
+            }
+        }
+        if into_ok && self.kw(K::INTO)? {
+            self.skip()?;
+            let rel = self.opt_temp_table_name()?;
+            s.into_clause = Some(Box::new(IntoClause {
+                rel,
+                col_names: Vec::new(),
+                access_method: None,
+                options: Vec::new(),
+                on_commit: OnCommitAction::Noop,
+                table_space_name: None,
+                skip_data: false,
+            }));
+        }
+        if self.eat_kw(K::FROM)? {
+            s.from_clause = self.from_list()?;
+        }
+        s.where_clause = self.where_clause()?;
+        if self.eat_kw(K::GROUP_P)? {
+            self.expect_kw(K::BY)?;
+            if !self.eat_kw(K::ALL)? {
+                s.group_distinct = self.eat_kw(K::DISTINCT)?;
+            }
+            s.group_clause = self.group_by_list()?;
+        }
+        if self.eat_kw(K::HAVING)? {
+            s.having_clause = Some(self.a_expr()?);
+        }
+        if self.eat_kw(K::WINDOW)? {
+            loop {
+                let name = self.col_id()?;
+                self.expect_kw(K::AS)?;
+                let mut w = self.window_specification()?;
+                w.name = Some(name);
+                s.window_clause.push(w);
+                if !self.eat(T::Ch(','))? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// PLpgSQL_Expr: a select_body without INTO, then opt_sort_clause
+    /// opt_select_limit opt_for_locking_clause.
+    pub(crate) fn plpgsql_expr(&mut self) -> Result<SelectStmt> {
+        let mut s = SelectStmt::default();
+        self.select_body(&mut s, false)?;
+        let sort = if self.tok()? == T::Kw(K::ORDER) {
+            self.sort_clause()?
+        } else {
+            Vec::new()
+        };
+        let limit = self.opt_select_limit()?;
+        let locking = if self.kw(K::FOR)? {
+            self.for_locking_clause()?
+        } else {
+            Vec::new()
+        };
+        self.insert_select_options(&mut s, sort, locking, limit, None)?;
+        Ok(s)
+    }
+
+    /// PLAssignStmt: plassign_target opt_indirection plassign_equals
+    /// PLpgSQL_Expr.
+    pub(crate) fn pl_assign_stmt(&mut self, nnames: i32) -> Result<PLAssignStmt> {
+        let location = self.loc()?;
+        let name = match self.tok()? {
+            T::Param(n) => {
+                self.skip()?;
+                format!("${n}")
+            }
+            _ => self.col_id()?,
+        };
+        let indirection = if matches!(self.tok()?, T::Ch('.' | '[')) {
+            self.indirection()?
+        } else {
+            Vec::new()
+        };
+        self.check_indirection(&indirection)?;
+        if !matches!(self.tok()?, T::ColonEquals | T::Ch('=')) {
+            return self.syntax_error();
+        }
+        self.skip()?;
+        let val = Box::new(self.plpgsql_expr()?);
+        Ok(PLAssignStmt {
+            name,
+            indirection,
+            nnames,
+            val,
+            location,
+        })
+    }
+
     /// simple_select: SELECT ... | values_clause | TABLE relation_expr
     fn simple_select(&mut self) -> Result<SelectStmt> {
         let mut s = SelectStmt::default();
         match self.tok()? {
             T::Kw(K::SELECT) => {
                 self.skip()?;
-                if self.eat_kw(K::DISTINCT)? {
-                    // distinct_clause target_list
-                    s.distinct_clause = Some(if self.eat_kw(K::ON)? {
-                        self.expect(T::Ch('('))?;
-                        let v = self.expr_list()?;
-                        self.expect(T::Ch(')'))?;
-                        v
-                    } else {
-                        Vec::new()
-                    });
-                    s.target_list = self.target_list()?;
-                } else {
-                    self.eat_kw(K::ALL)?;
-                    let t = self.tok()?;
-                    if t == T::Ch('*') || starts_expr(t, false) {
-                        s.target_list = self.target_list()?;
-                    }
-                }
-                if self.kw(K::INTO)? {
-                    self.skip()?;
-                    let rel = self.opt_temp_table_name()?;
-                    s.into_clause = Some(Box::new(IntoClause {
-                        rel,
-                        col_names: Vec::new(),
-                        access_method: None,
-                        options: Vec::new(),
-                        on_commit: OnCommitAction::Noop,
-                        table_space_name: None,
-                        skip_data: false,
-                    }));
-                }
-                if self.eat_kw(K::FROM)? {
-                    s.from_clause = self.from_list()?;
-                }
-                s.where_clause = self.where_clause()?;
-                if self.eat_kw(K::GROUP_P)? {
-                    self.expect_kw(K::BY)?;
-                    if !self.eat_kw(K::ALL)? {
-                        s.group_distinct = self.eat_kw(K::DISTINCT)?;
-                    }
-                    s.group_clause = self.group_by_list()?;
-                }
-                if self.eat_kw(K::HAVING)? {
-                    s.having_clause = Some(self.a_expr()?);
-                }
-                if self.eat_kw(K::WINDOW)? {
-                    loop {
-                        let name = self.col_id()?;
-                        self.expect_kw(K::AS)?;
-                        let mut w = self.window_specification()?;
-                        w.name = Some(name);
-                        s.window_clause.push(w);
-                        if !self.eat(T::Ch(','))? {
-                            break;
-                        }
-                    }
-                }
+                self.select_body(&mut s, true)?;
             }
             T::Kw(K::VALUES) => {
                 self.skip()?;

@@ -13,9 +13,8 @@
 //! offending token.
 //!
 //! Coverage: every statement and expression form of gram.y's default parse
-//! mode (`parse_toplevel` / `stmtmulti`). Not done: the other raw_parser
-//! modes (RAW_PARSE_TYPE_NAME, RAW_PARSE_PLPGSQL_EXPR / _ASSIGN1-3, used by
-//! PL/pgSQL and regtype input) and PLAssignStmt.
+//! mode (`parse_toplevel` / `stmtmulti`), plus the other raw_parser modes
+//! ([`RawParseMode`]: a type name, a PL/pgSQL expression or assignment).
 //!
 //! Files: `select.rs` (SELECT, WITH, FROM, window and locking clauses),
 //! `expr.rs` (a_expr/b_expr/c_expr, function calls, Typename), `xmljson.rs`
@@ -76,6 +75,80 @@ pub fn raw_parser(
         notices,
     };
     p.stmtmulti()
+}
+
+/// What [`raw_parser_mode`] parses (`RawParseMode`, parser.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawParseMode {
+    /// Statements (`raw_parser`).
+    Default,
+    /// One type name; the statement list is empty, see [`raw_parse_type_name`].
+    TypeName,
+    /// A PL/pgSQL expression: what can follow SELECT (a `SelectStmt`).
+    PlpgsqlExpr,
+    /// A PL/pgSQL assignment whose target has 1, 2 or 3 names.
+    PlpgsqlAssign1,
+    PlpgsqlAssign2,
+    PlpgsqlAssign3,
+}
+
+fn new_parser<'a, 'n>(
+    sql: &'a str,
+    opts: LexerOptions,
+    notices: &'n mut Vec<PgError>,
+) -> Parser<'a, 'n> {
+    Parser {
+        ts: TokenStream::new(sql, opts),
+        buf: VecDeque::new(),
+        last: (0, 0),
+        create_loc: -1,
+        expr_start: -1,
+        in_schema: false,
+        notices,
+    }
+}
+
+/// `raw_parser(str, mode)`: one `RawStmt` for the PL/pgSQL modes.
+pub fn raw_parser_mode(
+    sql: &str,
+    mode: RawParseMode,
+    opts: LexerOptions,
+    notices: &mut Vec<PgError>,
+) -> Result<Vec<RawStmt>> {
+    let mut p = new_parser(sql, opts, notices);
+    let nnames = match mode {
+        RawParseMode::Default => return p.stmtmulti(),
+        RawParseMode::TypeName => {
+            p.typename()?;
+            p.expect(T::Eof)?;
+            return Ok(Vec::new());
+        }
+        RawParseMode::PlpgsqlExpr => 0,
+        RawParseMode::PlpgsqlAssign1 => 1,
+        RawParseMode::PlpgsqlAssign2 => 2,
+        RawParseMode::PlpgsqlAssign3 => 3,
+    };
+    let stmt_location = p.loc()?;
+    let stmt = if nnames == 0 {
+        Stmt::Select(Box::new(p.plpgsql_expr()?))
+    } else {
+        Stmt::PLAssign(Box::new(p.pl_assign_stmt(nnames)?))
+    };
+    p.expect(T::Eof)?;
+    Ok(vec![RawStmt {
+        stmt,
+        stmt_location,
+        stmt_len: 0,
+    }])
+}
+
+/// `typeStringToTypeName`'s parse: `sql` as one Typename.
+pub fn raw_parse_type_name(sql: &str, opts: LexerOptions) -> Result<TypeName> {
+    let mut notices = Vec::new();
+    let mut p = new_parser(sql, opts, &mut notices);
+    let tn = p.typename()?;
+    p.expect(T::Eof)?;
+    Ok(tn)
 }
 
 /// An ERROR with a msgid chosen at run time (`error!` needs a literal).
