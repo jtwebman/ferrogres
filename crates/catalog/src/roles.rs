@@ -313,17 +313,21 @@ impl CatalogSnapshot {
         Ok(())
     }
 
-    /// Store an object's ACL (NULL if `None`), keep its role dependencies
-    /// in step, and return the snapshot. `owner` is the object's owner.
-    pub fn set_acl(
+    /// Store an object's ACL (NULL if `None`) and keep its role
+    /// dependencies in step, without making a new snapshot (see
+    /// [`CatalogSnapshot::with_acls`]). `old` is the ACL it had (`None`
+    /// for NULL); `owner` is the object's owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_acl(
         &self,
         x: &Transaction,
         classid: Oid,
         objid: Oid,
         subid: i16,
         owner: Oid,
+        old: Option<&Acl>,
         acl: Option<&Acl>,
-    ) -> Result<CatalogSnapshot> {
+    ) -> Result<()> {
         let &(_, key, subkey, col) = ACL_CATALOGS
             .iter()
             .find(|c| c.0 == classid)
@@ -334,17 +338,21 @@ impl CatalogSnapshot {
         }
         let n = self.update_cols(x, classid, &keys, &[(col, acl.map(|a| acl_to_datum(a)))])?;
         debug_assert_eq!(n, 1);
-        let old = self.acl(classid, objid, subid).map_or(Vec::new(), |a| {
-            CatalogSnapshot::aclmembers(a)
-        });
+        let old = old.map_or(Vec::new(), |a| CatalogSnapshot::aclmembers(a));
         let new = acl.map_or(Vec::new(), |a| CatalogSnapshot::aclmembers(a));
-        self.update_acl_dependencies(x, classid, objid, subid as i32, owner, &old, &new)?;
+        self.update_acl_dependencies(x, classid, objid, subid as i32, owner, &old, &new)
+    }
+
+    /// The snapshot with these ACLs (NULL for `None`) in place.
+    pub fn with_acls(&self, changes: Vec<((Oid, Oid, i16), Option<Acl>)>) -> CatalogSnapshot {
         let mut rows = self.rows.clone();
-        match acl {
-            Some(a) => rows.acls.insert((classid, objid, subid), a.clone()),
-            None => rows.acls.remove(&(classid, objid, subid)),
-        };
-        Ok(CatalogSnapshot::new(self.db, rows))
+        for (k, acl) in changes {
+            match acl {
+                Some(a) => rows.acls.insert(k, a),
+                None => rows.acls.remove(&k),
+            };
+        }
+        CatalogSnapshot::new(self.db, rows)
     }
 
     /// The shared dependencies on role `role` (`checkSharedDependencies`),

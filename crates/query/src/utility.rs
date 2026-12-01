@@ -48,6 +48,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_))
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
+        || crate::grantcmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -110,6 +111,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
+    }
+    if crate::grantcmds::handles(stmt) {
+        return crate::grantcmds::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {

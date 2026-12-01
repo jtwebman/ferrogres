@@ -77,11 +77,13 @@
 //! element comparisons only for the built-in types `types::array::elem_ops`
 //! knows. Writes: see [`exec::modify`] for what is refused.
 
+pub mod aclchk;
 pub mod analyze;
 pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funccmds;
+mod grantcmds;
 mod inherit;
 mod inline;
 pub mod nodes;
@@ -303,6 +305,8 @@ pub struct QueryResult {
 pub struct Prepared {
     pub query: Query,
     pub plan: plan::Planned,
+    /// What the statement needs permission for (checked at execution).
+    perms: aclchk::Perms,
     columns: Option<Vec<Column>>,
 }
 
@@ -332,7 +336,9 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         params: None,
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
     inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
+    aclchk::collect_funcs(&query, &mut perms);
     let plan = plan::plan(ctx.catalog, &query)?;
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),
@@ -358,6 +364,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     Ok(Prepared {
         query,
         plan,
+        perms,
         columns,
     })
 }
@@ -405,6 +412,7 @@ fn run_datums(cx: &exec::ExecCx, p: &Prepared) -> Result<(u64, Vec<exec::expr::R
 
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    aclchk::check(ctx, &p.perms)?;
     let cx = exec_cx(p, ctx);
     let cols = p.columns.as_deref().unwrap_or_default();
     let (count, datums) = run_datums(&cx, p)?;

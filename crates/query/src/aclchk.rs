@@ -1,0 +1,393 @@
+//! Permission checks of queries and the error texts of denied access
+//! (aclchk.c `aclcheck_error`, executor/execMain.c `ExecCheckPermissions`
+//! with the range table permission info rebuilt from the analyzed query).
+//!
+//! Stock records, per range table entry, the privileges required and the
+//! columns selected, inserted and updated while analyzing. Our analyzer
+//! doesn't (and already merges defaults into INSERT and old values into
+//! UPDATE target lists), so [`collect`] derives them: columns read from
+//! the `Var`s of the query, columns written from the INSERT's column list
+//! and the UPDATE target entries that aren't plain copies.
+//! ponytail: `UPDATE t SET a = a` counts as not updating `a`; views are
+//! checked as the invoker for the tables under them (no `checkAsUser`).
+
+use crate::QueryCtx;
+use crate::nodes::{CmdType, Expr, Query, RteKind, walk_expr, walk_query};
+use catalog::{
+    ACL_DELETE, ACL_EXECUTE, ACL_INSERT, ACL_SELECT, ACL_UPDATE, CatalogSnapshot, MaskHow,
+    PG_PROC_RELID,
+};
+use errors::{PgError, Result, error, sqlstate};
+use parser::ast::{ObjectType, Stmt};
+use std::collections::BTreeSet;
+use storage::Oid;
+
+/// `aclcheck_error(ACLCHECK_NO_PRIV, objtype, name)`.
+pub fn aclcheck_error(objtype: ObjectType, name: &str) -> PgError {
+    use ObjectType as O;
+    macro_rules! m {
+        ($msg:literal) => {
+            error!(sqlstate::INSUFFICIENT_PRIVILEGE, $msg, name)
+        };
+    }
+    match objtype {
+        O::Aggregate => m!("permission denied for aggregate %s"),
+        O::Collation => m!("permission denied for collation %s"),
+        O::Column => m!("permission denied for column %s"),
+        O::Conversion => m!("permission denied for conversion %s"),
+        O::Database => m!("permission denied for database %s"),
+        O::Domain => m!("permission denied for domain %s"),
+        O::EventTrigger => m!("permission denied for event trigger %s"),
+        O::Extension => m!("permission denied for extension %s"),
+        O::Fdw => m!("permission denied for foreign-data wrapper %s"),
+        O::ForeignServer => m!("permission denied for foreign server %s"),
+        O::ForeignTable => m!("permission denied for foreign table %s"),
+        O::Function => m!("permission denied for function %s"),
+        O::Index => m!("permission denied for index %s"),
+        O::Language => m!("permission denied for language %s"),
+        O::Largeobject => m!("permission denied for large object %s"),
+        O::Matview => m!("permission denied for materialized view %s"),
+        O::Opclass => m!("permission denied for operator class %s"),
+        O::Operator => m!("permission denied for operator %s"),
+        O::Opfamily => m!("permission denied for operator family %s"),
+        O::ParameterAcl => m!("permission denied for parameter %s"),
+        O::Policy => m!("permission denied for policy %s"),
+        O::Procedure => m!("permission denied for procedure %s"),
+        O::Publication => m!("permission denied for publication %s"),
+        O::Routine => m!("permission denied for routine %s"),
+        O::Schema => m!("permission denied for schema %s"),
+        O::Sequence => m!("permission denied for sequence %s"),
+        O::StatisticExt => m!("permission denied for statistics object %s"),
+        O::Subscription => m!("permission denied for subscription %s"),
+        O::Tablespace => m!("permission denied for tablespace %s"),
+        O::TsConfiguration => m!("permission denied for text search configuration %s"),
+        O::TsDictionary => m!("permission denied for text search dictionary %s"),
+        O::Type => m!("permission denied for type %s"),
+        O::View => m!("permission denied for view %s"),
+        _ => m!("permission denied for table %s"),
+    }
+}
+
+/// `aclcheck_error(ACLCHECK_NOT_OWNER, objtype, name)`.
+pub fn not_owner_error(objtype: ObjectType, name: &str) -> PgError {
+    use ObjectType as O;
+    macro_rules! m {
+        ($msg:literal) => {
+            error!(sqlstate::INSUFFICIENT_PRIVILEGE, $msg, name)
+        };
+    }
+    match objtype {
+        O::Aggregate => m!("must be owner of aggregate %s"),
+        O::Collation => m!("must be owner of collation %s"),
+        O::Conversion => m!("must be owner of conversion %s"),
+        O::Database => m!("must be owner of database %s"),
+        O::Domain => m!("must be owner of domain %s"),
+        O::EventTrigger => m!("must be owner of event trigger %s"),
+        O::Extension => m!("must be owner of extension %s"),
+        O::Fdw => m!("must be owner of foreign-data wrapper %s"),
+        O::ForeignServer => m!("must be owner of foreign server %s"),
+        O::ForeignTable => m!("must be owner of foreign table %s"),
+        O::Function => m!("must be owner of function %s"),
+        O::Index => m!("must be owner of index %s"),
+        O::Language => m!("must be owner of language %s"),
+        O::Largeobject => m!("must be owner of large object %s"),
+        O::Matview => m!("must be owner of materialized view %s"),
+        O::Opclass => m!("must be owner of operator class %s"),
+        O::Operator => m!("must be owner of operator %s"),
+        O::Opfamily => m!("must be owner of operator family %s"),
+        O::Procedure => m!("must be owner of procedure %s"),
+        O::Publication => m!("must be owner of publication %s"),
+        O::Routine => m!("must be owner of routine %s"),
+        O::Sequence => m!("must be owner of sequence %s"),
+        O::Subscription => m!("must be owner of subscription %s"),
+        O::Type => m!("must be owner of type %s"),
+        O::View => m!("must be owner of view %s"),
+        O::Schema => m!("must be owner of schema %s"),
+        O::StatisticExt => m!("must be owner of statistics object %s"),
+        O::Tablespace => m!("must be owner of tablespace %s"),
+        O::TsConfiguration => m!("must be owner of text search configuration %s"),
+        O::TsDictionary => m!("must be owner of text search dictionary %s"),
+        O::Column | O::Policy | O::Rule | O::Tabconstraint | O::Trigger => {
+            m!("must be owner of relation %s")
+        }
+        _ => m!("must be owner of table %s"),
+    }
+}
+
+/// `get_relkind_objtype`.
+pub fn relkind_objtype(relkind: u8) -> ObjectType {
+    match relkind {
+        b'r' | b'p' => ObjectType::Table,
+        b'i' | b'I' => ObjectType::Index,
+        b'S' => ObjectType::Sequence,
+        b'v' => ObjectType::View,
+        b'm' => ObjectType::Matview,
+        b'c' => ObjectType::Type,
+        b'f' => ObjectType::ForeignTable,
+        _ => ObjectType::Table,
+    }
+}
+
+/// Whether the current user may act as the owner (`object_ownercheck`,
+/// with superusers always allowed).
+pub fn owns(ctx: &QueryCtx, owner: Oid) -> bool {
+    ctx.superuser || ctx.catalog.has_privs_of_role(ctx.role, owner)
+}
+
+/// What a query needs on one relation (`RTEPermissionInfo`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelPerm {
+    pub relid: Oid,
+    pub required: u64,
+    /// Columns read; 0 is the whole row.
+    pub selected: BTreeSet<i16>,
+    pub inserted: BTreeSet<i16>,
+    pub updated: BTreeSet<i16>,
+}
+
+/// Everything [`check`] needs about a statement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Perms {
+    pub rels: Vec<RelPerm>,
+    /// Functions called (`ExecInitFunc`, `ExecInitAgg`): EXECUTE needed.
+    pub funcs: Vec<(Oid, bool)>,
+}
+
+/// The permissions `q` (from statement `stmt`) needs.
+pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
+    let mut p = Perms::default();
+    let inserted: Option<BTreeSet<i16>> = match stmt {
+        Some(Stmt::Insert(i)) => {
+            let rel = match q.rtable.get(q.result_relation.wrapping_sub(1)).map(|r| &r.kind) {
+                Some(RteKind::Relation { relid, .. }) => *relid,
+                _ => 0,
+            };
+            Some(if i.cols.is_empty() {
+                cat.columns(rel)
+                    .iter()
+                    .filter(|a| !a.attisdropped)
+                    .map(|a| a.attnum)
+                    .collect()
+            } else {
+                i.cols
+                    .iter()
+                    .filter_map(|c| {
+                        let n = c.name.as_deref()?;
+                        cat.attribute_by_name(rel, n).map(|a| a.attnum)
+                    })
+                    .collect()
+            })
+        }
+        _ => None,
+    };
+    collect_query(q, inserted.as_ref(), &mut p);
+    collect_funcs(q, &mut p);
+    p
+}
+
+/// Functions in `q` that [`collect`] hasn't seen (after inlining).
+pub fn collect_funcs(q: &Query, p: &mut Perms) {
+    walk_query(q, 0, &mut |e, _| {
+        let f = match e {
+            Expr::Func(f) => (f.funcid, false),
+            Expr::Op(o) => (o.opfuncid, false),
+            Expr::ScalarArrayOp(o) => (o.opfuncid, false),
+            Expr::Aggref(a) => (a.aggfnoid, true),
+            Expr::WindowFunc(w) => (w.winfnoid, false),
+            _ => return true,
+        };
+        if !p.funcs.contains(&f) {
+            p.funcs.push(f);
+        }
+        true
+    });
+}
+
+fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
+    let mut rels: Vec<Option<RelPerm>> = q
+        .rtable
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r.kind {
+            RteKind::Relation { relid, .. } => Some(RelPerm {
+                relid,
+                required: if i + 1 == q.result_relation {
+                    match q.command_type {
+                        CmdType::Insert => ACL_INSERT,
+                        CmdType::Update => ACL_UPDATE,
+                        CmdType::Delete => ACL_DELETE,
+                        CmdType::Select => ACL_SELECT,
+                    }
+                } else {
+                    ACL_SELECT
+                },
+                ..Default::default()
+            }),
+            _ => None,
+        })
+        .collect();
+    // UPDATE and DELETE target lists carry every column; the ones that
+    // are plain copies of the old value aren't "selected" or "updated".
+    let mut skip: Vec<*const Expr> = Vec::new();
+    if matches!(q.command_type, CmdType::Update | CmdType::Delete) {
+        for t in &q.target_list {
+            let trivial = matches!(&t.expr, Expr::Var(v)
+                if v.varno == q.result_relation && v.varlevelsup == 0
+                    && (v.varattno == t.resno || t.resjunk));
+            if trivial {
+                skip.push(&t.expr);
+            } else if let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1)) {
+                r.updated.insert(t.resno);
+            }
+        }
+    }
+    if let (Some(ins), Some(Some(r))) = (inserted, rels.get_mut(q.result_relation.wrapping_sub(1)))
+    {
+        r.inserted = ins.clone();
+    }
+    fn mark(q: &Query, rels: &mut [Option<RelPerm>], e: &Expr, depth: u32) {
+        walk_expr(e, depth, &mut |e, d| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == d
+                && v.varno >= 1
+                && v.varno <= q.rtable.len()
+            {
+                match &q.rtable[v.varno - 1].kind {
+                    RteKind::Relation { .. } => {
+                        if let Some(Some(r)) = rels.get_mut(v.varno - 1)
+                            && v.varattno >= 0
+                        {
+                            r.selected.insert(v.varattno);
+                        }
+                    }
+                    RteKind::Join { aliasvars, .. } => {
+                        if let Some(a) = aliasvars.get((v.varattno as usize).wrapping_sub(1)) {
+                            mark(q, rels, a, d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+    }
+    for e in q.exprs() {
+        if skip.contains(&(e as *const Expr)) {
+            continue;
+        }
+        mark(q, &mut rels, e, 0);
+    }
+    for (i, r) in rels.iter_mut().enumerate() {
+        if let Some(r) = r
+            && i + 1 == q.result_relation
+            && !r.selected.is_empty()
+        {
+            r.required |= ACL_SELECT;
+        }
+    }
+    out.rels.extend(rels.into_iter().flatten());
+    // Nested queries have relations of their own.
+    for rte in &q.rtable {
+        if let RteKind::Subquery(sq) = &rte.kind {
+            collect_query(sq, None, out);
+        }
+    }
+    for c in &q.cte_list {
+        collect_query(&c.query, None, out);
+    }
+    for e in q.exprs() {
+        walk_expr(e, 0, &mut |e, _| {
+            if let Expr::SubLink(s) = e {
+                collect_query(&s.subselect, None, out);
+            }
+            true
+        });
+    }
+}
+
+/// `ExecCheckOneRelPerms`.
+fn check_one(cat: &CatalogSnapshot, role: Oid, p: &RelPerm) -> bool {
+    let rel_perms = cat.pg_class_aclmask(p.relid, role, p.required, MaskHow::All);
+    if rel_perms == p.required {
+        return true;
+    }
+    let remaining = p.required & !rel_perms;
+    if remaining & !(ACL_SELECT | ACL_INSERT | ACL_UPDATE) != 0 {
+        return false;
+    }
+    if remaining & ACL_SELECT != 0 {
+        if p.selected.is_empty()
+            && !cat.pg_attribute_aclcheck_all(p.relid, role, ACL_SELECT, MaskHow::Any)
+        {
+            return false;
+        }
+        for &c in &p.selected {
+            let ok = if c == 0 {
+                cat.pg_attribute_aclcheck_all(p.relid, role, ACL_SELECT, MaskHow::All)
+            } else {
+                cat.pg_attribute_aclcheck(p.relid, c, role, ACL_SELECT)
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    let modified = |cols: &BTreeSet<i16>, mode| {
+        if cols.is_empty() {
+            return cat.pg_attribute_aclcheck_all(p.relid, role, mode, MaskHow::Any);
+        }
+        cols.iter().all(|&c| cat.pg_attribute_aclcheck(p.relid, c, role, mode))
+    };
+    if remaining & ACL_INSERT != 0 && !modified(&p.inserted, ACL_INSERT) {
+        return false;
+    }
+    if remaining & ACL_UPDATE != 0 && !modified(&p.updated, ACL_UPDATE) {
+        return false;
+    }
+    true
+}
+
+/// `ExecCheckPermissions` and the EXECUTE checks of function calls.
+pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
+    if ctx.superuser {
+        return Ok(());
+    }
+    let cat = ctx.catalog;
+    for r in &p.rels {
+        if !check_one(cat, ctx.role, r) {
+            let rel = cat.rel(r.relid);
+            return Err(aclcheck_error(
+                relkind_objtype(rel.map_or(b'r', |r| r.relkind)),
+                rel.map_or("", |r| r.relname.as_str()),
+            ));
+        }
+    }
+    for &(f, agg) in &p.funcs {
+        if !cat.object_aclcheck(PG_PROC_RELID, f, ctx.role, ACL_EXECUTE) {
+            let name = cat.proc(f).map_or("", |p| p.proname.as_str());
+            return Err(aclcheck_error(
+                if agg {
+                    ObjectType::Aggregate
+                } else {
+                    ObjectType::Function
+                },
+                name,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `pg_class_aclcheck` of one privilege on a table: the error to raise
+/// if it's denied.
+pub fn check_rel(ctx: &QueryCtx, relid: Oid, mode: u64) -> Result<()> {
+    let cat = ctx.catalog;
+    if cat.pg_class_aclmask(relid, ctx.role, mode, MaskHow::Any) != 0 {
+        return Ok(());
+    }
+    let rel = cat.rel(relid);
+    Err(aclcheck_error(
+        relkind_objtype(rel.map_or(b'r', |r| r.relkind)),
+        rel.map_or("", |r| r.relname.as_str()),
+    ))
+}

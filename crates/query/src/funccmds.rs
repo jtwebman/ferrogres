@@ -1672,7 +1672,7 @@ fn sql_validator(
 }
 
 /// `LookupFuncWithArgs`. `Ok(None)` only if `missing_ok`.
-fn lookup_func_with_args(
+pub(crate) fn lookup_func_with_args(
     cx: &Cx,
     objtype: ObjectType,
     f: &ObjectWithArgs,

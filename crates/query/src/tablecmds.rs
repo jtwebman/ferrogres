@@ -1643,10 +1643,12 @@ pub(crate) fn create_table_as(
         return Ok(("CREATE TABLE AS".into(), Some(snap)));
     };
     let p = Prepared {
+        perms: crate::aclchk::collect(ctx.catalog, &query, None),
         query,
         plan,
         columns: None,
     };
+    crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
     let (_, rows) = crate::run_datums(&ecx, &p)?;
     let desc = snap.tuple_desc(relid);
