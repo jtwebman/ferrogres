@@ -49,8 +49,7 @@ reset enable_sort;
 -- other formats
 explain (format json) select a, count(*) from ha group by a;
 explain (format yaml, costs off) select a, count(*) from ha group by a;
--- a join below (no merge joins or eager aggregation here yet)
-set enable_mergejoin = off;
+-- a join below (no eager aggregation here yet)
 set enable_eager_aggregate = off;
 explain (costs off) select ha.a, count(*) from ha join hb on ha.d = hb.k group by ha.a;
 select ha.a, count(*) from ha join hb on ha.d = hb.k group by ha.a;

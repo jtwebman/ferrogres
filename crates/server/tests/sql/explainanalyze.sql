@@ -50,7 +50,6 @@ select ef('explain (analyze, costs off, timing off, summary off, buffers off) se
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select distinct a % 5 from ea1');
 
 -- joins
-set enable_mergejoin = off;
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a and ea2.c > 150');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 left join ea2 on ea1.a = ea2.a where ea1.a > 15');
@@ -59,7 +58,6 @@ select ef('explain (analyze, costs off, timing off, summary off, buffers off) se
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 where a < 0');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 join (select * from ea2 where c < 0) s on ea1.a < s.a');
 reset enable_hashjoin;
-reset enable_mergejoin;
 
 -- index and bitmap scans
 set enable_seqscan = off;
@@ -102,11 +100,9 @@ rollback;
 select count(*) from ea1 where a = 5000;
 
 -- more node types
-set enable_mergejoin = off;
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 a join ea1 b on a.a = b.a + 90 where a.a > 95');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 right join ea2 on ea1.a = ea2.c where ea2.c < 5');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 full join ea2 on ea1.a = ea2.c');
-reset enable_mergejoin;
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 intersect select a from ea2');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 except all select a from ea2');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 union all select a from ea2 order by 1 limit 3');
@@ -124,7 +120,6 @@ select ef('explain (analyze, costs off, timing off, summary off, buffers off) se
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea3 order by a limit 5');
 
 -- timing and summary
-set enable_mergejoin = off;
 select ef('explain (analyze, costs off, buffers off) select * from ea1 where a > 98');
 select ef('explain (analyze, costs off, timing off, buffers off) select * from ea1 where a > 98');
 select ef('explain (analyze, costs off, summary off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a');
@@ -135,7 +130,6 @@ select ef('explain (analyze, costs off, buffers off, format json) select * from 
 select ef('explain (analyze, verbose, costs off, summary off, timing off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a where ea2.c > 195');
 select ef('explain (analyze, costs off, summary off, timing off, buffers off) select * from ea1 where false');
 
-reset enable_mergejoin;
 
 -- triggers
 create table eat (a int4 primary key, b int4);
