@@ -787,6 +787,100 @@ fn subqueries() {
     }
 }
 
+/// `sql/functions_ddl.sql` (P1-50: CREATE/ALTER/DROP FUNCTION, CALL, SQL
+/// function execution) through `difftest`, simple and extended protocol,
+/// each on fresh folders: zero differences.
+#[test]
+fn functions_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/functions_ddl.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "functions_ddl.sql", &opts, &mut out)
+            .unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// The pg_proc and pg_depend rows our CREATE FUNCTION writes, read back by
+/// stock from our folder, equal stock's own (prosqlbody included).
+#[test]
+fn function_rows() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    std::thread::scope(|s| {
+        s.spawn(|| stock.psql(&["-f", "functions_ddl.sql"]));
+        s.spawn(|| ours.psql(&["-f", "functions_ddl.sql"]));
+    });
+    let mut child = ours.child.take().unwrap();
+    let st = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(child.wait().unwrap().success());
+    let opts = format!(
+        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        ours.port,
+        ours.dir.display()
+    );
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(ours.dir.join("data"))
+        .args(["-w", "-o", &opts, "-l"])
+        .arg(ours.dir.join("log"))
+        .arg("start")
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "pg_ctl: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let q = [
+        "-c",
+        "set enable_indexscan = off",
+        "-c",
+        "select oid, proname, pronamespace, proowner, prolang, procost, prorows, provariadic, \
+         prosupport, prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, \
+         proparallel, pronargs, pronargdefaults, prorettype, proargtypes, proallargtypes, \
+         proargmodes, proargnames, proargdefaults, protrftypes, prosrc, probin, prosqlbody, \
+         proconfig, proacl from pg_proc where oid >= 16384 order by oid",
+        "-c",
+        "select classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype \
+         from pg_depend where classid = 1255 and objid >= 16384 \
+         order by objid, refclassid, refobjid, refobjsubid",
+    ];
+    let (a, b) = (stock.psql(&q), ours.psql(&q));
+    // Stock on our folder warns that it reads TOAST through its index.
+    let b: String = b
+        .lines()
+        .filter(|l| !l.starts_with("WARNING:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(a.contains("sb2") && a.contains("QUERY"), "{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
+
 /// `sql/window.sql` (P1-36: window functions, frames, IGNORE NULLS)
 /// through `difftest`, simple and extended protocol, each on fresh
 /// folders: zero differences.

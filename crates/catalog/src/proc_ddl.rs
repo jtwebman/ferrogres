@@ -125,9 +125,18 @@ fn proc_deps(d: &ProcDef) -> Vec<(Oid, Oid, i32)> {
         v.push((PG_PROC, d.support, 0));
     }
     v.extend(&d.expr_deps);
-    v.sort_unstable();
-    v.dedup();
-    v
+    // Sub-ids compare unsigned, so the whole object sorts first.
+    v.sort_unstable_by_key(|&(c, o, s)| (c, o, s as u32));
+    let mut out: Vec<(Oid, Oid, i32)> = Vec::with_capacity(v.len());
+    for r in v {
+        match out.last_mut() {
+            Some(p) if (p.0, p.1) == (r.0, r.1) && p.2 == r.2 => {}
+            // A column reference stands in for the whole table.
+            Some(p) if (p.0, p.1) == (r.0, r.1) && p.2 == 0 => p.2 = r.2,
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// The `prosqlbody` of every pg_proc row that has one.
