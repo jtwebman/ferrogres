@@ -431,6 +431,7 @@ impl ParseState<'_> {
                     refcount: c.refcount.get(),
                     query: c.query.borrow_mut().take().unwrap(),
                     colnames: cols.names,
+                    aliascolnames: c.aliascolnames.clone(),
                     coltypes: cols.types,
                     coltypmods: cols.typmods,
                     colcollations: cols.colls,

@@ -1075,7 +1075,8 @@ impl Reader<'_> {
         self.expect("{")?;
         self.expect("COMMONTABLEEXPR")?;
         let ctename = self.string("ctename")?;
-        self.skip_field("aliascolnames")?;
+        self.expect(":aliascolnames")?;
+        let aliascolnames = self.strings()?;
         let materialized = match self.int("ctematerialized")? {
             0 => CteMaterialize::Default,
             1 => CteMaterialize::Always,
@@ -1097,6 +1098,7 @@ impl Reader<'_> {
             refcount,
             query,
             colnames,
+            aliascolnames,
             coltypes: self.num_list("ctecoltypes")?,
             coltypmods: self.num_list("ctecoltypmods")?,
             colcollations: self.num_list("ctecolcollations")?,
@@ -1387,10 +1389,7 @@ mod tests {
     #[test]
     fn errors() {
         let e = string_to_node("{ROWEXPR :args <>}").unwrap_err();
-        assert_eq!(
-            e.message.render(),
-            "node type ROWEXPR is not supported yet"
-        );
+        assert_eq!(e.message.render(), "node type ROWEXPR is not supported yet");
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
             e.message

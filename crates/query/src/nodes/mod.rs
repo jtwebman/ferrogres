@@ -861,6 +861,8 @@ pub struct CommonTableExpr {
     pub coltypes: Vec<Oid>,
     pub coltypmods: Vec<i32>,
     pub colcollations: Vec<Oid>,
+    /// The WITH item's column alias list.
+    pub aliascolnames: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

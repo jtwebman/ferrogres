@@ -291,6 +291,10 @@ impl<'a, 'b> Dp<'a, 'b> {
         for cte in &q.cte_list {
             self.buf.push_str(sep);
             self.buf.push_str(&quote(&cte.ctename));
+            if !cte.aliascolnames.is_empty() {
+                let l: Vec<String> = cte.aliascolnames.iter().map(|n| quote(n)).collect();
+                let _ = write!(self.buf, "({})", l.join(", "));
+            }
             self.buf.push_str(" AS ");
             match cte.materialized {
                 CteMaterialize::Default => {}
@@ -358,7 +362,10 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
         }
         let mut in_from = Vec::new();
-        q.jointree.fromlist.iter().for_each(|n| walk(n, &mut in_from));
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| walk(n, &mut in_from));
         let mut result = None;
         let mut result_rte = None;
         for (i, rte) in q.rtable.iter().enumerate() {
@@ -652,8 +659,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             } else {
                 let _ = write!(self.buf, " USING {}", self.op_name(s.sortop));
-                self.buf
-                    .push_str(if s.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+                self.buf.push_str(if s.nulls_first {
+                    " NULLS FIRST"
+                } else {
+                    " NULLS LAST"
+                });
             }
         }
     }
@@ -771,12 +781,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                     } else {
                         let line = self.buf.rfind('\n').map_or(0, |i| i + 1);
                         if (self.buf.len() - line + itembuf.len()) as i32 > self.wrap_column {
-                            self.keyword(
-                                "",
-                                -PRETTYINDENT_STD,
-                                PRETTYINDENT_STD,
-                                PRETTYINDENT_VAR,
-                            );
+                            self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
                         }
                     }
                 }
@@ -869,8 +874,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.column_alias_list(*varno);
             }
             JoinNode::Join(j) => {
-                let need_paren_on_right =
-                    self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_));
+                let need_paren_on_right = self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_));
                 if !self.pretty.paren {
                     self.buf.push('(');
                 }
@@ -1002,7 +1006,12 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.buf.push_str("IGNORE NULLS ");
         }
         self.buf.push_str("OVER ");
-        if let Some(wc) = self.window_clause.iter().find(|c| c.winref == w.winref).cloned() {
+        if let Some(wc) = self
+            .window_clause
+            .iter()
+            .find(|c| c.winref == w.winref)
+            .cloned()
+        {
             match &wc.name {
                 Some(n) => self.buf.push_str(&quote(n)),
                 None => {
@@ -1253,18 +1262,12 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
     if qs.len() != 1 || rule.ev_type != b'1' || &*rule.ev_qual != "<>" {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "rule \"%s\" has unsupported event type %d",
-            &rule.rulename,
-            rule.ev_type as i32
+            "rule \"%s\" has unsupported event type %d", &rule.rulename, rule.ev_type as i32
         ));
     }
     let mut d = Dp::new(io, pretty);
     let mut buf = format!("CREATE RULE {} AS", quote(&rule.rulename));
-    buf.push_str(if pretty.indent {
-        "\n    ON "
-    } else {
-        " ON "
-    });
+    buf.push_str(if pretty.indent { "\n    ON " } else { " ON " });
     buf.push_str("SELECT TO ");
     if let Some(r) = io.cat.rel(rule.ev_class) {
         if pretty.schema {
