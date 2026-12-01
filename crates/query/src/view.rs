@@ -120,7 +120,7 @@ pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static
 }
 
 /// `view_col_is_auto_updatable`.
-fn col_updatable(rti: usize, t: &TargetEntry) -> Option<&'static str> {
+pub(crate) fn col_updatable(rti: usize, t: &TargetEntry) -> Option<&'static str> {
     if t.resjunk {
         return Some("Junk view columns are not updatable.");
     }

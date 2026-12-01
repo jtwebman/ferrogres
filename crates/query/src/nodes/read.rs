@@ -1242,7 +1242,7 @@ impl Reader<'_> {
 }
 
 /// `e`, moved `d` query levels down.
-fn level_copy(e: &Expr, d: u32) -> Expr {
+pub(crate) fn level_copy(e: &Expr, d: u32) -> Expr {
     let mut e = e.clone();
     if d > 0 {
         adjust_levels(&mut e, d as i32, 0);

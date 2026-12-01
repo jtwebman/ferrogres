@@ -27,6 +27,13 @@ fn fire_rir_rules(
     q: &mut Query,
     active: &mut Vec<Oid>,
 ) -> Result<()> {
+    // RewriteQuery's view targets, base views first.
+    while q.result_relation > 0
+        && let RteKind::Relation { relkind: b'v', .. } = q.rtable[q.result_relation - 1].kind
+    {
+        let r = q.result_relation;
+        rewrite_target_view(cat, sp, q, r)?;
+    }
     for i in 0..q.rtable.len() {
         match &mut q.rtable[i].kind {
             RteKind::Subquery(sq) => fire_rir_rules(cat, sp, sq, active)?,
@@ -36,9 +43,6 @@ fn fire_rir_rules(
                 ..
             } => {
                 let relid = *relid;
-                if i + 1 == q.result_relation {
-                    return Err(not_updatable(cat, relid, q.command_type));
-                }
                 if active.contains(&relid) {
                     return Err(error!(
                         sqlstate::INVALID_OBJECT_DEFINITION,
@@ -205,24 +209,220 @@ fn setop_tlists(cx: &Cx, rtable: &[RangeTblEntry], op: &mut SetOperationStmt) ->
     Ok(())
 }
 
-/// The error for INSERT/UPDATE/DELETE on a view (until `rewriteTargetView`).
-fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType) -> errors::PgError {
+/// `error_view_not_updatable`.
+fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> errors::PgError {
     let name = cat.rel(relid).map_or("", |r| &r.relname);
-    // ponytail: auto-updatable views aren't done; every view gets the
-    // generic error.
     let e = match cmd {
         CmdType::Insert => error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot insert into view \"%s\"", name
+        )
+        .hint(
+            "To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.",
+            vec![],
         ),
         CmdType::Update => error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot update view \"%s\"", name
+        )
+        .hint(
+            "To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.",
+            vec![],
         ),
         _ => error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "cannot delete from view \"%s\"", name
+        )
+        .hint(
+            "To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.",
+            vec![],
         ),
     };
-    e
+    e.detail("%s", vec![errors::Arg::from(why)])
+}
+
+/// `rewriteTargetView`: an INSERT/UPDATE/DELETE whose target `rti` is an
+/// automatically updatable view now targets the view's base relation
+/// (appended to the range table); the view's columns become the
+/// expressions it computes them with, and UPDATE/DELETE get its WHERE.
+// ponytail: WITH CHECK OPTION isn't enforced (needs the executor's
+// WithCheckOption); security_barrier is ignored.
+fn rewrite_target_view(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query, rti: usize) -> Result<()> {
+    use crate::nodes::read::{level_copy, map_query_vars, map_vars};
+    let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
+        unreachable!("view target is a relation")
+    };
+    let vname = cat.rel(view).map_or("", |r| &r.relname).to_string();
+    let vq = view_query(cat, sp, view)?;
+    if let Some(why) = crate::view::not_auto_updatable(&vq, false) {
+        return Err(not_updatable(cat, view, q.command_type, why));
+    }
+    let [JoinNode::Rel(b)] = vq.jointree.fromlist[..] else {
+        unreachable!("checked by not_auto_updatable")
+    };
+    q.rtable.push(vq.rtable[b - 1].clone());
+    let new = q.rtable.len();
+    let RteKind::Relation { relid: base, .. } = q.rtable[new - 1].kind else {
+        unreachable!()
+    };
+    // The view's columns over the new entry.
+    let to_new = |e: &Expr| {
+        let mut e = e.clone();
+        map_vars(&mut e, 0, &mut |v, d| {
+            (v.varno == b && v.varlevelsup == d).then(|| {
+                Expr::Var(Var {
+                    varno: new,
+                    ..v.clone()
+                })
+            })
+        });
+        e
+    };
+    let vcols: Vec<&TargetEntry> = vq.target_list.iter().filter(|t| !t.resjunk).collect();
+    let exprs: Vec<Expr> = vcols.iter().map(|t| to_new(&t.expr)).collect();
+    let base_col = |attno: i16| -> std::result::Result<i16, &'static str> {
+        let t = vcols.get(attno as usize - 1).ok_or("")?;
+        match &t.expr {
+            Expr::Var(v) if v.varno == b && v.varlevelsup == 0 && v.varattno > 0 => Ok(v.varattno),
+            _ => Err(crate::view::col_updatable(b, t).unwrap_or("")),
+        }
+    };
+    // The view columns a command assigns, checked updatable.
+    let assigned: Vec<(i16, Expr)> = match q.command_type {
+        CmdType::Insert => q.target_list.iter().map(|t| (t.resno, t.expr.clone())).collect(),
+        CmdType::Update => (q.target_list.iter())
+            .filter(|t| {
+                !t.resjunk
+                    && !matches!(&t.expr, Expr::Var(v)
+                        if v.varno == rti && v.varlevelsup == 0 && v.varattno == t.resno)
+            })
+            .map(|t| (t.resno, t.expr.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (attno, _) in &assigned {
+        if let Err(why) = base_col(*attno) {
+            let col = vcols[*attno as usize - 1].resname.as_deref().unwrap_or("");
+            return Err(if q.command_type == CmdType::Insert {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot insert into column \"%s\" of view \"%s\"", col, &vname
+                )
+            } else {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot update column \"%s\" of view \"%s\"", col, &vname
+                )
+            }
+            .detail("%s", vec![errors::Arg::from(why)]));
+        }
+    }
+    // ReplaceVarsFromTargetList over the whole query.
+    let mut subst = |v: &Var, d: u32| -> Option<Expr> {
+        if v.varno != rti || v.varlevelsup != d {
+            return None;
+        }
+        Some(match exprs.get((v.varattno as usize).wrapping_sub(1)) {
+            Some(e) if v.varattno > 0 => level_copy(e, d),
+            _ => Expr::Var(Var {
+                varno: new,
+                ..v.clone()
+            }),
+        })
+    };
+    map_query_vars(q, 0, &mut subst);
+    let assigned: Vec<(i16, Expr)> = (assigned.into_iter())
+        .map(|(a, mut e)| {
+            map_vars(&mut e, 0, &mut subst);
+            (base_col(a).unwrap_or(a), e)
+        })
+        .collect();
+    fn retarget(n: &mut JoinNode, from: usize, to: usize) {
+        match n {
+            JoinNode::Rel(r) if *r == from => *r = to,
+            JoinNode::Join(j) => {
+                retarget(&mut j.larg, from, to);
+                retarget(&mut j.rarg, from, to);
+            }
+            _ => {}
+        }
+    }
+    for n in &mut q.jointree.fromlist {
+        retarget(n, rti, new);
+    }
+    if q.command_type != CmdType::Insert
+        && let Some(vqual) = &vq.jointree.quals
+    {
+        let vqual = to_new(vqual);
+        q.jointree.quals = Some(match q.jointree.quals.take() {
+            None => vqual,
+            Some(w) => Expr::Bool(BoolExpr {
+                boolop: parser::ast::BoolExprType::And,
+                args: vec![w, vqual],
+                location: Loc(-1),
+            }),
+        });
+    }
+    // The target list over the base relation (rewriteTargetListIU).
+    let attrs = cat.columns(base).to_vec();
+    let cx = Cx {
+        cat,
+        sp,
+        sql: "",
+        dt: crate::exec::typeio::default_dt(),
+        params: None,
+    };
+    let entry = |a: &catalog::PgAttribute, expr: Expr| TargetEntry {
+        expr,
+        resno: a.attnum,
+        resname: Some(a.attname.clone()),
+        ressortgroupref: 0,
+        resorigtbl: 0,
+        resorigcol: 0,
+        resjunk: false,
+    };
+    let mut tl = Vec::new();
+    for a in &attrs {
+        let given = assigned.iter().find(|s| s.0 == a.attnum).map(|s| s.1.clone());
+        let e = match (q.command_type, given) {
+            (_, Some(e)) => Some(e),
+            (CmdType::Insert, None) if !a.attisdropped => cx.column_default(a)?,
+            (CmdType::Insert, None) => None,
+            (_, None) if a.attisdropped => Some(crate::analyze::null_const(
+                crate::exec::typeio::oid::UNKNOWN,
+            )),
+            (_, None) => Some(crate::analyze::var(
+                new,
+                a.attnum,
+                a.atttypid,
+                a.atttypmod,
+                a.attcollation,
+            )),
+        };
+        if let Some(e) = e {
+            tl.push(entry(a, e));
+        }
+    }
+    if q.command_type != CmdType::Insert {
+        let n = tl.len() as i16 + 1;
+        tl.push(TargetEntry {
+            expr: crate::analyze::var(new, -1, 27, -1, 0),
+            resno: n,
+            resname: Some("ctid".into()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
+    }
+    q.target_list = tl;
+    q.result_relation = new;
+    // The view's own entry stays (Vars no longer point at it) but isn't
+    // read any more.
+    q.rtable[rti - 1].kind = RteKind::Values {
+        lists: Vec::new(),
+        coltypes: Vec::new(),
+        coltypmods: Vec::new(),
+    };
+    Ok(())
 }
