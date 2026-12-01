@@ -1796,6 +1796,7 @@ fn drop_functions(
     for (_, o, _) in doomed {
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.drop_proc(ctx.xact, o)?;
+        ctx.xact.command_counter_increment()?;
         snap = Some(next);
     }
     Ok(snap)
@@ -1928,15 +1929,53 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     cat.alter_proc(ctx.xact, oid, &vals)
 }
 
-/// CALL (`transformCallStmt` + `ExecuteCallStmt`): the OUT parameters'
-/// values as one row, if the procedure has any.
-#[allow(clippy::type_complexity)]
-fn call(
-    cx: &Cx,
-    fc: &ast::FuncCall,
-    ctx: &QueryCtx,
-    notices: &mut Vec<PgError>,
-) -> Result<Option<(Vec<Column>, Vec<Vec<Option<String>>>)>> {
+/// CALL's result columns (`CallStmtResultDesc`), analyzing the call
+/// (errors come from Parse in the extended protocol, as in stock).
+pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Option<Vec<Column>>> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        sql,
+        params: None,
+    };
+    let (_, p) = analyze_call(&cx, fc)?;
+    Ok(out_columns(ctx.catalog, &p))
+}
+
+/// The OUT/INOUT parameters as result columns, if it returns a record.
+fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
+    if p.prorettype != RECORD {
+        return None;
+    }
+    let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+        return None;
+    };
+    let mut cols = Vec::new();
+    for (i, m) in modes.iter().enumerate() {
+        if matches!(m, b'o' | b'b') {
+            let t = types[i];
+            let name = p
+                .proargnames
+                .as_ref()
+                .and_then(|n| n.get(i))
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("column{}", cols.len() + 1));
+            cols.push(Column {
+                name,
+                table_oid: 0,
+                column: 0,
+                type_oid: t,
+                type_size: cat.typ(t).map_or(-1, |t| t.typlen),
+                type_modifier: -1,
+            });
+        }
+    }
+    Some(cols)
+}
+
+/// `transformCallStmt`: the procedure call with only its input arguments.
+fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let mut fargs = Vec::new();
@@ -1988,6 +2027,20 @@ fn call(
         }
         f.args = args;
     }
+    Ok((f, p))
+}
+
+/// CALL (`ExecuteCallStmt`): the OUT parameters' values as one row, if
+/// the procedure has any.
+#[allow(clippy::type_complexity)]
+fn call(
+    cx: &Cx,
+    fc: &ast::FuncCall,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<(Vec<Column>, Vec<Vec<Option<String>>>)>> {
+    let cat = cx.cat;
+    let (f, p) = analyze_call(cx, fc)?;
     if p.prolang != SQL_LANGUAGE_ID {
         let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());
         return Err(error!(
@@ -1997,33 +2050,9 @@ fn call(
     }
     let r = run_call(ctx, &f)?;
     notices.extend(r.1);
-    if p.prorettype != RECORD {
-        return Ok(None);
-    }
-    let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+    let Some(cols) = out_columns(cat, &p) else {
         return Ok(None);
     };
-    let mut cols = Vec::new();
-    for (i, m) in modes.iter().enumerate() {
-        if matches!(m, b'o' | b'b') {
-            let t = types[i];
-            let name = p
-                .proargnames
-                .as_ref()
-                .and_then(|n| n.get(i))
-                .filter(|n| !n.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("column{}", cols.len() + 1));
-            cols.push(Column {
-                name,
-                table_oid: 0,
-                column: 0,
-                type_oid: t,
-                type_size: cat.typ(t).map_or(-1, |t| t.typlen),
-                type_modifier: -1,
-            });
-        }
-    }
     let io = crate::exec::typeio::IoCx {
         cat,
         sp: cx.sp,

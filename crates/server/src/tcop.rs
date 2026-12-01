@@ -826,6 +826,9 @@ impl Session {
             }
             if let Stmt::VariableShow(s) = &raw.stmt {
                 result = Some(self.show_columns(&s.name)?);
+            } else if let Stmt::Call(c) = &raw.stmt {
+                result =
+                    self.with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, as in stock.
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
