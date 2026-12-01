@@ -640,7 +640,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: constfold-related explain blocks in the suite match.
 
 ### P1-84 join planning leftovers
-- status: doing (slice 1: Merge Join, agent p1-mergejoin)
+- status: todo (slice 1 merge join done; left: equivalence classes, unique-inner costing, stored row estimates for EXPLAIN, hash join first-outer-row/bucket order, Incremental Sort, ORDER BY+LIMIT over joins, pathkeys from subqueries, VERBOSE Output order under Sort, semi/anti merge joins, exact Sort memory)
 - deps: P1-26 (slice 1)
 - owns: crates/query (plan/joinpath.rs, exec join nodes)
 - do: Merge Join (+ FULL JOIN on merge-only clauses), multi-batch hash joins and stock's bucket order for unmatched inner rows, equivalence classes (derive `a = c`, push constants through `=`), outer-join reduction and reordering, semi/anti joins (with P1-67 sublink pull-up), LATERAL in the join search, parameterized inner index scans + Memoize, unique-inner costing (`Inner Unique`), hashing arrays/records/ranges, cost-based joins for SQL fns/SPI/CTAS, store planner row estimates for EXPLAIN, VERBOSE `Output:` column order.
@@ -817,7 +817,13 @@ Test for the phase: data folders swap both ways with stock.
 - done when: update-heavy oracle test keeps TOAST tables byte-identical to stock.
 
 - (old note) P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
-- P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
+### P2-7 subtransactions, slice 1
+- status: doing (agent p2-subxact)
+- deps: P1-24, P1-55
+- owns: crates/storage (xact: subxids, pg_subtrans, snapshots), crates/server (xact.rs SAVEPOINT hooks), crates/query (SPI/PL exception-block hooks, catalog snapshot rollback), crates/plpgsql (exception blocks)
+- do: subtransactions like stock (`access/transam/xact.c` StartSubTransaction/CommitSubTransaction/AbortSubTransaction, `subtrans.c`, subxids in snapshots/`XidInMVCCSnapshot`, pg_subtrans pages identical, `pg_xact` sub-committed status, subxid overflow at 64): SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog changes (session catalog snapshot back to the savepoint) and GUC SET LOCAL/temp-table/ON COMMIT state; PL/pgSQL exception blocks run in a subtransaction (drop P1-55's "cannot catch an error after the block made changes"); deferred trigger events and SET CONSTRAINTS state queued after a savepoint dropped on ROLLBACK TO; stock reads our pg_xact/pg_subtrans after shutdown.
+- done when: `transactions.sql` savepoint sections and the exception-block parts of `plpgsql.sql` match stock; stock sees the right rows after a shutdown following mixed RELEASE/ROLLBACK TO.
+
 - P2-8 Multixacts.
 - P2-9 FSM/VM maintenance, hint bits, HOT, VACUUM, ANALYZE (statistics feed the cost model).
 - P2-10 Dependencies: DROP … CASCADE, dependent-object detail text, object descriptions; record default-expression dependencies (after P1-15).
@@ -842,6 +848,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-84 slice 1 merge join (`exec/mergejoin.rs`, stock's state machine incl. mark/restore and read-ahead, inner/left/right/full), merge paths in `plan/joinpath.rs` (explicit Sorts or presorted index scans) chosen by stock's costs, computed sort keys for expression merge clauses, join order satisfying ORDER BY skips the top Sort (no LIMIT yet). `enable_mergejoin` back on in hashjoin/explainanalyze/hashagg/merge tests. `tests/sql/mergejoin.sql` ~120 stmts 0 diffs.
 - P1-54 slice 1 json executor (`exec/jsonfuncs.rs`): json/jsonb SRFs (each/array_elements/object_keys, jsonb_path_query[_tz], populate/to_record[set] with column definition lists), jsonb_path_* scalars, to_json/to_jsonb/row_to_json/array_to_json via ToJsonHooks, json[b]_build_*/object, json[b]_agg/object_agg (+strict/unique, as window fns), jsonb subscripting incl. UPDATE assignment; analyzer: coldef lists (`RangeTblFunction.coldefs`, not yet in stored trees), record SRFs in the select list, `(f(x)).col`, `(x).name` as `name(x)`; anonymous records carry column names (record trailer format changed). `tests/sql/json_exec.sql` 2,495 stmts of json/jsonb/jsonb_jsonpath 0 diffs (both protocols); 27 stmts left (GIN, pg_column_size, row_security_active, jsonpath precision WARNINGs in types).
 - P1-96 MERGE: all WHEN forms (MATCHED / NOT MATCHED [BY TARGET|SOURCE], conditions, DO NOTHING), INSERT forms, stock's analysis errors and per-action ACLs, target joined to source (inner/right/left/full by actions), first matching action wins, triggers in stock's order, constraints, partition routing + cross-partition UPDATE, RETURNING with merge_action(), `MERGE n`, EXPLAIN `Merge on` + ANALYZE Tuples line, PREPARE and PL/pgSQL. `tests/sql/merge.sql` (most of upstream merge.sql) 0 diffs.
 - **pg_regress 40/243** (full `check.sh --regress` after 10 merges: streaming, FKs, extensions/citext, partitioning + pruning, domains/uuidv7, pg_trgm, EXPLAIN ANALYZE, PREPARE, LIKE/COLLATE). Files fail on any missing feature, so the count lags the work.
