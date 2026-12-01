@@ -1020,8 +1020,9 @@ impl CatalogSnapshot {
         for &r in roots {
             w.visit(r, None, 0);
         }
-        let mut plan = DropPlan::default();
-        plan.objects = w.done.into_iter().rev().collect();
+        let mut plan = DropPlan {
+            objects: w.done.into_iter().rev().collect(),
+        };
         // an owner pulled in by an internal root (reported as 'I')
         for (obj, owner) in w.owners {
             if !plan.objects.iter().any(|p| p.0 == owner) {
