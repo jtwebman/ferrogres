@@ -1106,8 +1106,56 @@ pub(crate) fn get_constraintdef(
                 buf.push_str(" NO INHERIT");
             }
         }
-        // ponytail: foreign key (no pg_constraint columns for it yet) and
-        // exclusion constraints print as nothing.
+        b'f' => {
+            let keys = con.conkey.clone().unwrap_or_default();
+            let fkeys = con.confkey.clone().unwrap_or_default();
+            let fcols: Vec<String> = (fkeys.iter())
+                .map(|&k| {
+                    quote(
+                        cat.attribute(con.confrelid, k)
+                            .map_or("???", |a| a.attname.as_str()),
+                    )
+                })
+                .collect();
+            // generate_relation_name
+            let pk = cat.rel(con.confrelid);
+            let nsp = pk
+                .filter(|_| !cat.relation_is_visible(io.sp, con.confrelid))
+                .and_then(|r| cat.namespace(r.relnamespace))
+                .map(|n| match n.nspname.starts_with("pg_temp_") {
+                    true => "pg_temp".to_string(),
+                    false => n.nspname.clone(),
+                });
+            let _ = write!(
+                buf,
+                "FOREIGN KEY ({}) REFERENCES {}({})",
+                cols(&keys).join(", "),
+                quote_qualified(nsp.as_deref(), pk.map_or("???", |r| r.relname.as_str())),
+                fcols.join(", ")
+            );
+            match con.confmatchtype {
+                b'f' => buf.push_str(" MATCH FULL"),
+                b'p' => buf.push_str(" MATCH PARTIAL"),
+                _ => {}
+            }
+            let action = |a: u8| match a {
+                b'r' => Some("RESTRICT"),
+                b'c' => Some("CASCADE"),
+                b'n' => Some("SET NULL"),
+                b'd' => Some("SET DEFAULT"),
+                _ => None,
+            };
+            if let Some(a) = action(con.confupdtype) {
+                let _ = write!(buf, " ON UPDATE {a}");
+            }
+            if let Some(a) = action(con.confdeltype) {
+                let _ = write!(buf, " ON DELETE {a}");
+            }
+            if let Some(c) = con.confdelsetcols.as_ref().filter(|c| !c.is_empty()) {
+                let _ = write!(buf, " ({})", cols(c).join(", "));
+            }
+        }
+        // ponytail: exclusion constraints print as nothing.
         _ => return Ok(None),
     }
     if con.condeferrable {

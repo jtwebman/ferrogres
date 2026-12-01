@@ -568,7 +568,7 @@ impl CatalogSnapshot {
         }
     }
 
-    fn proc_named(&self, name: &str) -> Oid {
+    pub(crate) fn proc_named(&self, name: &str) -> Oid {
         self.procs_named(name)
             .find(|p| p.pronamespace == PG_CATALOG_NAMESPACE)
             .map_or(0, |p| p.oid)

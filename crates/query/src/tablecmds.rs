@@ -306,9 +306,12 @@ enum Work<'a> {
     AddIndex(ast::IndexStmt),
     /// ADD PRIMARY KEY or UNIQUE USING INDEX.
     UsingIndex(ast::Constraint, Oid),
+    /// ADD FOREIGN KEY (or a new column's REFERENCES).
+    AddForeignKey(ast::Constraint),
     DropConstraint {
         name: &'a str,
         missing_ok: bool,
+        cascade: bool,
     },
     ValidateConstraint(&'a str),
     /// INHERIT (`true`) or NO INHERIT of this parent.
@@ -343,6 +346,8 @@ struct Altered<'a> {
     recursing: bool,
     /// New CHECK constraints the rows of a table must satisfy.
     verify: Vec<(Oid, String, Expr)>,
+    /// New FOREIGN KEY constraints the rows must satisfy.
+    verify_fks: Vec<Oid>,
 }
 
 /// `alter_table_type_to_string`.
@@ -567,9 +572,7 @@ fn alter_table_rec(
                             (ADD_INDEX, Work::AddIndex(stmt))
                         }
                     }
-                    ConstrType::Foreign => {
-                        return Err(not_supported("FOREIGN KEY constraints"));
-                    }
+                    ConstrType::Foreign => (ADD_OTHERCONSTR, Work::AddForeignKey((**c).clone())),
                     ConstrType::Exclusion => {
                         return Err(not_supported("exclusion constraints"));
                     }
@@ -582,6 +585,7 @@ fn alter_table_rec(
                 Work::DropConstraint {
                     name: col,
                     missing_ok: cmd.missing_ok,
+                    cascade: cmd.behavior == ast::DropBehavior::Cascade,
                 },
             ),
             T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
@@ -688,6 +692,7 @@ fn alter_table_rec(
         recurse: stmt.relation.inh,
         recursing,
         verify: Vec::new(),
+        verify_fks: Vec::new(),
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -1032,6 +1037,18 @@ fn exec_cmd<'a>(
                     let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
                     passes[8].push(Work::AddIndex(stmt));
                 }
+                // transformFKConstraints: no check if the column starts out NULL.
+                let skip = !def
+                    .constraints
+                    .iter()
+                    .any(|c| c.contype == ConstrType::Default);
+                for mut c in tc.fkeys {
+                    if skip {
+                        c.skip_validation = true;
+                        c.initially_valid = c.is_enforced;
+                    }
+                    passes[10].push(Work::AddForeignKey(c));
+                }
             }
         }
         Work::AddNotNull { col, name } => {
@@ -1172,6 +1189,22 @@ fn exec_cmd<'a>(
                 };
             }
             ctx.xact.command_counter_increment()?;
+            // Foreign keys of other tables referencing the column.
+            let fks = crate::fkeys::dependent_fks(&tab.cur, |f| {
+                f.confrelid == relid
+                    && f.conrelid != relid
+                    && f.confkey.as_ref().is_some_and(|k| k.contains(&a.attnum))
+            });
+            {
+                let cur = copy(&tab.cur);
+                let ccx = Cx { cat: &cur, ..*cx };
+                let col = (1259, relid, a.attnum as i32);
+                if let Some(c) =
+                    crate::fkeys::drop_dependent_fks(&ccx, ctx, col, col, &fks, cascade, notices)?
+                {
+                    tab.cur = c;
+                }
+            }
             // Triggers using the column block the drop or go with it
             // (performDeletion of the column).
             if (tab.cur.triggers(relid).iter())
@@ -1325,7 +1358,27 @@ fn exec_cmd<'a>(
         Work::UsingIndex(c, ix) => {
             tab.cur = crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c)?;
         }
-        Work::DropConstraint { name, missing_ok } => {
+        Work::DropConstraint {
+            name,
+            missing_ok,
+            cascade,
+        } => {
+            // Foreign keys using a PRIMARY KEY or UNIQUE constraint's index.
+            let pk = (tab.cur.constraints_of(relid))
+                .find(|k| k.conname == name && k.contypid == 0 && matches!(k.contype, b'p' | b'u'))
+                .cloned();
+            if let Some(k) = pk {
+                let fks = crate::fkeys::dependent_fks(&tab.cur, |f| f.conindid == k.conindid);
+                let cur = copy(&tab.cur);
+                let ccx = Cx { cat: &cur, ..*cx };
+                let root = (2606, k.oid, 0);
+                let via = (1259, k.conindid, 0);
+                if let Some(c) =
+                    crate::fkeys::drop_dependent_fks(&ccx, ctx, root, via, &fks, cascade, notices)?
+                {
+                    tab.cur = c;
+                }
+            }
             tab.cur = crate::constraints::drop_constraint_rec(
                 ctx,
                 &tab.cur,
@@ -1335,6 +1388,13 @@ fn exec_cmd<'a>(
                 missing_ok,
                 notices,
             )?;
+        }
+        Work::AddForeignKey(c) => {
+            let cur = copy(&tab.cur);
+            let ccx = Cx { cat: &cur, ..*cx };
+            let (next, verify) = crate::fkeys::add_foreign_key(&ccx, ctx, &cur, relid, &c)?;
+            tab.cur = next;
+            tab.verify_fks.extend(verify);
         }
         Work::Trigger {
             name,
@@ -1444,6 +1504,11 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 .collect();
             crate::constraints::verify_checks(&tab.cur, ctx, *rel, &quals)?;
         }
+    }
+    // Foreign keys are checked in a final pass.
+    for &con in &tab.verify_fks {
+        x.command_counter_increment()?;
+        crate::fkeys::validate(ctx, &tab.cur, con)?;
     }
     Ok(())
 }
@@ -1679,9 +1744,35 @@ pub(crate) fn truncate(
     cx: &Cx,
     stmt: &ast::TruncateStmt,
     ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let mut relids: Vec<Oid> = Vec::new();
+    // truncate_check_rel, truncate_check_perms, truncate_check_activity
+    let check = |relid: Oid| -> Result<()> {
+        let rel = cat.rel(relid).unwrap();
+        if !matches!(rel.relkind, b'r' | b'p' | b'f') {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot truncate relation \"%s\"", &rel.relname
+            )
+            .detail(relkind_detail(rel.relkind), vec![]));
+        }
+        crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
+        if is_system_class(cat, relid) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog", &rel.relname
+            ));
+        }
+        if others_temp(cat, ctx, relid) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot truncate temporary tables of other sessions"
+            ));
+        }
+        Ok(())
+    };
     for rv in &stmt.relations {
         let relid = cat
             .range_var_get_relid(
@@ -1705,29 +1796,62 @@ pub(crate) fn truncate(
             if relid != root && others_temp(cat, ctx, relid) {
                 continue;
             }
-            // truncate_check_rel, truncate_check_activity
-            let rel = cat.rel(relid).unwrap();
-            if !matches!(rel.relkind, b'r' | b'p' | b'f') {
-                return Err(error!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "cannot truncate relation \"%s\"", &rel.relname
-                )
-                .detail(relkind_detail(rel.relkind), vec![]));
+            check(relid)?;
+            relids.push(relid);
+        }
+    }
+    // heap_truncate_find_FKs: the tables with foreign keys to `of` that
+    // aren't in `of`, by OID.
+    let referencing = |of: &[Oid]| -> Vec<Oid> {
+        let mut v: Vec<Oid> = (cat.rows.constraint.iter())
+            .filter(|c| c.contype == b'f' && of.contains(&c.confrelid) && !of.contains(&c.conrelid))
+            .map(|c| c.conrelid)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if stmt.behavior == ast::DropBehavior::Cascade {
+        loop {
+            let more = referencing(&relids);
+            if more.is_empty() {
+                break;
             }
-            crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
-            if is_system_class(cat, relid) {
-                return Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied: \"%s\" is a system catalog", &rel.relname
+            for relid in more {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "truncate cascades to table \"%s\"",
+                    cat.rel(relid).map_or("", |r| r.relname.as_str())
                 ));
+                check(relid)?;
+                relids.push(relid);
             }
-            if others_temp(cat, ctx, relid) {
+        }
+    } else {
+        // heap_truncate_check_FKs
+        let oids: Vec<Oid> = (relids.iter().copied())
+            .filter(|&r| {
+                cat.rel(r)
+                    .is_some_and(|r| r.relhastriggers || r.relkind == b'p')
+            })
+            .collect();
+        for &relid in &oids {
+            if let Some(&other) = referencing(&[relid]).iter().find(|o| !oids.contains(o)) {
+                let name = |r: Oid| cat.rel(r).map_or(String::new(), |r| r.relname.clone());
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
-                    "cannot truncate temporary tables of other sessions"
+                    "cannot truncate a table referenced in a foreign key constraint"
+                )
+                .detail(
+                    "Table \"%s\" references \"%s\".",
+                    errors::args![name(other), name(relid)],
+                )
+                .hint(
+                    "Truncate table \"%s\" at the same time, or use TRUNCATE ... CASCADE.",
+                    errors::args![name(other)],
                 ));
             }
-            relids.push(relid);
         }
     }
     // ExecBSTruncateTriggers, all before any truncation
@@ -1760,7 +1884,7 @@ pub(crate) fn truncate(
         ecx.io.cat = &cur;
         let mut after = AfterQueue::default();
         for rt in &trigs {
-            after.add(&ecx, rt, 0, TRUNCATE, None, None, None)?;
+            after.add(&ecx, rt, 0, TRUNCATE, None, None, None, (None, None))?;
         }
         after.fire(&ecx)?;
     }
@@ -1957,6 +2081,8 @@ pub(crate) fn ctas(
 /// dropped.
 pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
+    // AfterTriggerFireDeferred comes first.
+    crate::trigger::fire_deferred(&crate::copy::bare_cx(ctx), true)?;
     let items: Vec<OnCommit> = {
         let mut v = ctx.session.on_commit.borrow_mut();
         v.retain(|i| crate::xid_stands(x, i.xid) && ctx.catalog.rel(i.relid).is_some());

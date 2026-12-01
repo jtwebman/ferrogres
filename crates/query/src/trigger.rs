@@ -5,10 +5,14 @@
 //! table's `TriggerDesc`, [`AfterQueue`] the after-trigger event queue of
 //! one statement (`AfterTriggerSaveEvent` .. `AfterTriggerEndQuery`).
 //!
+//! Deferred constraint triggers wait in the session ([`Deferred`]) for
+//! COMMIT or SET CONSTRAINTS ... IMMEDIATE; RI triggers are
+//! [`crate::ri_triggers`].
+//!
 //! Not here yet: transition tables (REFERENCING: the catalog rows are
-//! made, firing such a trigger is an error), deferred constraint triggers
-//! (an INITIALLY DEFERRED event is an error; SET CONSTRAINTS), row
-//! triggers on partitioned tables, FK (RI) triggers, event triggers.
+//! made, firing such a trigger is an error), row triggers on partitioned
+//! tables, event triggers, savepoints forgetting the deferred events
+//! queued since them.
 
 use crate::QueryCtx;
 use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
@@ -315,6 +319,7 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             oldtable,
             newtable,
             replace,
+            ..Default::default()
         },
     )?;
     Ok(snap)
@@ -722,6 +727,8 @@ struct Trig {
     /// The WHEN condition over the old row then the new one (an error
     /// for what we can't evaluate, raised when it is needed).
     when: Option<std::result::Result<ExprState, PgError>>,
+    /// A foreign key's `RI_FKey_*` trigger.
+    ri: Option<crate::ri_triggers::RiFn>,
 }
 
 /// A table's triggers (`TriggerDesc`), in firing (name) order.
@@ -768,6 +775,7 @@ impl RelTriggers {
                 row: t.clone(),
                 args: t.args(),
                 when,
+                ri: crate::ri_triggers::RiFn::of(cat, t.tgfoid),
             });
         }
         let keep: Vec<usize> = (0..natts).filter(|&i| !attrs[i].attisdropped).collect();
@@ -949,12 +957,75 @@ impl RelTriggers {
 }
 
 /// One queued AFTER trigger call (`AfterTriggerEvent`).
-struct AfterEvent {
+pub(crate) struct AfterEvent {
     rt: Rc<RelTriggers>,
     trig: usize,
     event: i16,
     old: Option<Row>,
     new: Option<Row>,
+    /// The new row's tid (an RI check skips a row that is gone by then).
+    new_tid: Option<storage::Tid>,
+}
+
+impl AfterEvent {
+    /// What the SET CONSTRAINTS state is kept by: the trigger's
+    /// constraint (the trigger itself for a plain one).
+    fn key(&self) -> Oid {
+        let t = &self.rt.trigs[self.trig].row;
+        if t.tgconstraint != 0 {
+            t.tgconstraint
+        } else {
+            t.oid
+        }
+    }
+}
+
+/// The deferred after-trigger events of a transaction and its SET
+/// CONSTRAINTS state (`afterTriggers.events`, `afterTriggers.state`).
+#[derive(Default)]
+pub(crate) struct Deferred {
+    /// The transaction this is about (its start time); anything else is
+    /// left over from an earlier one and forgotten.
+    // ponytail: keyed by transaction start time, not a real transaction
+    // id; two transactions of a session starting in the same microsecond
+    // would share it.
+    xact: i64,
+    events: Vec<AfterEvent>,
+    /// SET CONSTRAINTS ALL.
+    all: Option<bool>,
+    /// SET CONSTRAINTS name: (constraint OID, deferred).
+    by_con: Vec<(Oid, bool)>,
+}
+
+impl Deferred {
+    /// `afterTriggerCheckState`: does a deferrable trigger's event wait
+    /// for commit?
+    fn deferred(&self, key: Oid, initdeferred: bool) -> bool {
+        if let Some(&(_, d)) = self.by_con.iter().find(|c| c.0 == key) {
+            return d;
+        }
+        self.all.unwrap_or(initdeferred)
+    }
+}
+
+/// The session's deferred-trigger state for transaction `x`.
+fn deferred_state<'s>(
+    session: &'s crate::Session,
+    x: &storage::Transaction,
+) -> std::cell::RefMut<'s, Deferred> {
+    let mut d = session.deferred.borrow_mut();
+    if d.xact != x.start_timestamp() {
+        *d = Deferred {
+            xact: x.start_timestamp(),
+            ..Default::default()
+        };
+    }
+    d
+}
+
+/// Whether COMMIT may have deferred trigger events to fire.
+pub(crate) fn has_deferred(session: &crate::Session) -> bool {
+    !session.deferred.borrow().events.is_empty()
 }
 
 /// The AFTER trigger events of one statement, fired when it ends
@@ -964,7 +1035,8 @@ pub(crate) struct AfterQueue(Vec<AfterEvent>);
 
 impl AfterQueue {
     /// `AfterTriggerSaveEvent`: queue the AFTER triggers of `level` (ROW
-    /// or 0) and `event` that are enabled for these rows.
+    /// or 0) and `event` that are enabled for these rows; `tids` are the
+    /// old and new rows'. Deferred ones wait in the session for commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add(
         &mut self,
@@ -975,6 +1047,7 @@ impl AfterQueue {
         old: Option<&Row>,
         new: Option<&Row>,
         updated: Option<&[bool]>,
+        tids: (Option<storage::Tid>, Option<storage::Tid>),
     ) -> Result<()> {
         for (i, t) in rt.trigs.iter().enumerate() {
             if !matches(t.row.tgtype, level, AFTER, event)
@@ -982,33 +1055,155 @@ impl AfterQueue {
             {
                 continue;
             }
-            if t.row.tginitdeferred {
-                return Err(not_supported("deferred constraint triggers"));
+            if let Some(f) = t.ri
+                && event & (UPDATE | DELETE) != 0
+                && !crate::ri_triggers::needed(
+                    cx,
+                    f,
+                    t.row.tgconstraint,
+                    rt.rel.oid,
+                    (old, new),
+                    tids.0,
+                )?
+            {
+                continue;
             }
-            self.0.push(AfterEvent {
+            let ev = AfterEvent {
                 rt: rt.clone(),
                 trig: i,
                 event: level | event,
                 old: old.cloned(),
                 new: new.cloned(),
-            });
+                new_tid: tids.1,
+            };
+            if t.row.tgdeferrable
+                && let Some(env) = cx.io.env
+            {
+                let mut d = deferred_state(env.session, cx.xact);
+                if d.deferred(ev.key(), t.row.tginitdeferred) {
+                    d.events.push(ev);
+                    continue;
+                }
+            }
+            self.0.push(ev);
         }
         Ok(())
     }
 
-    /// `AfterTriggerEndQuery`: fire the queued events.
+    /// `AfterTriggerEndQuery`: fire the queued events, then those the RI
+    /// triggers' statements queued, until none are left.
     pub(crate) fn fire(self, cx: &ExecCx) -> Result<()> {
-        for e in self.0 {
-            e.rt.call(
-                cx,
-                &e.rt.trigs[e.trig],
-                e.event,
-                e.old.as_ref(),
-                e.new.as_ref(),
-            )?;
+        let mut q: std::collections::VecDeque<AfterEvent> = self.0.into();
+        while let Some(e) = q.pop_front() {
+            let t = &e.rt.trigs[e.trig];
+            if let Some(f) = t.ri {
+                let mut spill = AfterQueue::default();
+                crate::ri_triggers::fire(
+                    cx,
+                    f,
+                    t.row.tgconstraint,
+                    (e.old.as_ref(), e.new.as_ref()),
+                    e.new_tid,
+                    &mut spill,
+                )?;
+                q.extend(spill.0);
+                continue;
+            }
+            e.rt.call(cx, t, e.event, e.old.as_ref(), e.new.as_ref())?;
         }
         Ok(())
     }
+}
+
+/// `AfterTriggerFireDeferred` (COMMIT, `all`) or SET CONSTRAINTS ...
+/// IMMEDIATE's firing: the deferred events now due, until none are left.
+pub(crate) fn fire_deferred(cx: &ExecCx, all: bool) -> Result<()> {
+    let Some(env) = cx.io.env else {
+        return Ok(());
+    };
+    loop {
+        let due: Vec<AfterEvent> = {
+            let mut d = deferred_state(env.session, cx.xact);
+            let events = std::mem::take(&mut d.events);
+            let (due, keep): (Vec<_>, Vec<_>) = events
+                .into_iter()
+                .partition(|e| all || !d.deferred(e.key(), e.rt.trigs[e.trig].row.tginitdeferred));
+            d.events = keep;
+            due
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+        AfterQueue(due).fire(cx)?;
+    }
+}
+
+/// SET CONSTRAINTS (`AfterTriggerSetState`).
+pub(crate) fn set_constraints(ctx: &QueryCtx, s: &ast::ConstraintsSetStmt) -> Result<()> {
+    let cat = ctx.catalog;
+    let mut cons: Vec<Oid> = Vec::new();
+    for rv in &s.constraints {
+        if let Some(c) = &rv.catalogname
+            && cat.database(cat.db.oid).is_some_and(|d| d.datname != *c)
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cross-database references are not implemented: \"%s.%s.%s\"",
+                c,
+                rv.schemaname.as_deref().unwrap_or_default(),
+                &rv.relname
+            ));
+        }
+        let path = match &rv.schemaname {
+            Some(n) => (cat.lookup_explicit_namespace(ctx.search_path, n, false)?)
+                .into_iter()
+                .collect(),
+            None => ctx.search_path.path.clone(),
+        };
+        let mut found = false;
+        for nsp in path {
+            for c in (cat.rows.constraint.iter())
+                .filter(|c| c.connamespace == nsp && c.conname == rv.relname)
+            {
+                if c.condeferrable {
+                    cons.push(c.oid);
+                } else if s.deferred {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "constraint \"%s\" is not deferrable", &rv.relname
+                    ));
+                }
+                found = true;
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "constraint \"%s\" does not exist", &rv.relname
+            ));
+        }
+    }
+    {
+        let mut d = deferred_state(ctx.session, ctx.xact);
+        if s.constraints.is_empty() {
+            d.by_con.clear();
+            d.all = Some(s.deferred);
+        } else {
+            for c in cons {
+                match d.by_con.iter_mut().find(|e| e.0 == c) {
+                    Some(e) => e.1 = s.deferred,
+                    None => d.by_con.push((c, s.deferred)),
+                }
+            }
+        }
+    }
+    if !s.deferred {
+        fire_deferred(&crate::copy::bare_cx(ctx), false)?;
+    }
+    Ok(())
 }
 
 /// `suppress_redundant_updates_trigger` (trigfuncs.c): skip an UPDATE

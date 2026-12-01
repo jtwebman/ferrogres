@@ -45,7 +45,7 @@ pub struct UtilityResult {
 
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Explain(_))
+    matches!(stmt, Stmt::Explain(_) | Stmt::ConstraintsSet(_))
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || crate::indexcmds::handles(stmt)
@@ -172,6 +172,15 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     if crate::trigger::handles(stmt) {
         return crate::trigger::run(sql, stmt, ctx);
     }
+    if let Stmt::ConstraintsSet(s) = stmt {
+        crate::trigger::set_constraints(ctx, s)?;
+        return Ok(UtilityResult {
+            tag: "SET CONSTRAINTS".into(),
+            catalog: None,
+            notices: Vec::new(),
+            rows: None,
+        });
+    }
     let tag = command_name(stmt);
     if ctx.read_only {
         return Err(error!(
@@ -197,7 +206,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
-        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
+        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx, n)?),
         Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
             (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?)
         }
@@ -583,10 +592,7 @@ pub(crate) fn column_def(
             }
             // CHECK, PRIMARY KEY and UNIQUE are the caller's (after the table
             // exists); the folded ATTR clauses are gone.
-            ConstrType::Check | ConstrType::Primary | ConstrType::Unique => {}
-            ConstrType::Foreign => {
-                return Err(ps.pos(not_supported("FOREIGN KEY constraints"), c.location));
-            }
+            ConstrType::Check | ConstrType::Primary | ConstrType::Unique | ConstrType::Foreign => {}
             _ => return Err(ps.pos(not_supported("this column constraint"), c.location)),
         }
     }
@@ -807,6 +813,10 @@ pub(crate) fn create_relation(
             if let Some(n) = crate::indexcmds::define_index(&pcx, s, ctx, notices, false)? {
                 snap = n;
             }
+        }
+        if !tcons.fkeys.is_empty() {
+            ctx.xact.command_counter_increment()?;
+            snap = crate::fkeys::add_create_table_fks(cx, ctx, snap, relid, &tcons.fkeys)?;
         }
     }
     register_on_commit(ctx, relid, stmt.oncommit)?;
@@ -1101,6 +1111,29 @@ fn drop_table(
     // depend on these (inheritance children).
     let targets = cat.find_dependent_tables(ctx.xact, &relids)?;
     let table = |r: Oid| Arg::Msg(crate::typecmds::describe(cx, (1259, r, 0)));
+    // Foreign keys referencing them: those of other tables are reported;
+    // all go before the tables.
+    let doomed: Vec<Oid> = targets.iter().map(|t| t.0).collect();
+    let ext_fks = crate::fkeys::dependent_fks(cat, |f| {
+        doomed.contains(&f.confrelid) && !doomed.contains(&f.conrelid)
+    });
+    let all_fks = crate::fkeys::dependent_fks(cat, |f| {
+        doomed.contains(&f.confrelid) && f.conrelid != f.confrelid
+    });
+    let fk_lines = ext_fks.iter().map(|&f| {
+        let con = Arg::Msg(crate::typecmds::describe(cx, (2606, f, 0)));
+        let pk = cat.constraint(f).map_or(0, |c| c.confrelid);
+        Arg::Msg(match stmt.behavior {
+            ast::DropBehavior::Restrict => Msg {
+                id: "%s depends on %s",
+                args: vec![con, table(pk)],
+            },
+            _ => Msg {
+                id: "drop cascades to %s",
+                args: vec![con],
+            },
+        })
+    });
     let lines: Vec<Arg> = (targets.iter().rev())
         .filter_map(|&(r, from)| {
             let from = from?;
@@ -1115,6 +1148,7 @@ fn drop_table(
                 },
             }))
         })
+        .chain(fk_lines)
         .collect();
     if let Some(first) = lines.first() {
         let mut detail = first.clone();
@@ -1160,6 +1194,11 @@ fn drop_table(
         });
     }
     let mut snap: Option<CatalogSnapshot> = None;
+    for f in all_fks {
+        let cur = snap.as_ref().unwrap_or(cat);
+        snap = Some(cur.drop_constraint(ctx.xact, f)?);
+        ctx.xact.command_counter_increment()?;
+    }
     for relid in targets.into_iter().map(|t| t.0) {
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.drop_table(ctx.xact, relid)?;

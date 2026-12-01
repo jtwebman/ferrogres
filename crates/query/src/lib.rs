@@ -84,6 +84,7 @@ mod constraints;
 pub mod copy;
 pub mod exec;
 pub mod explain;
+mod fkeys;
 pub mod funccmds;
 mod grantcmds;
 mod indexcmds;
@@ -93,6 +94,7 @@ pub mod nodes;
 pub mod opcmds;
 pub mod plan;
 pub(crate) mod rewrite;
+mod ri_triggers;
 mod rolecmds;
 pub mod ruleutils;
 mod schemacmds;
@@ -200,6 +202,8 @@ pub struct Session {
     /// `catalog_changed`).
     pub catalog: RefCell<Option<Arc<CatalogSnapshot>>>,
     pub catalog_changed: Cell<bool>,
+    /// Deferred trigger events and SET CONSTRAINTS state.
+    pub(crate) deferred: RefCell<trigger::Deferred>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -263,7 +267,7 @@ impl Session {
 
     /// Whether COMMIT has ON COMMIT work to do ([`utility::pre_commit`]).
     pub fn has_on_commit(&self) -> bool {
-        !self.on_commit.borrow().is_empty()
+        !self.on_commit.borrow().is_empty() || trigger::has_deferred(self)
     }
 
     /// Procedural code changed the catalogs to `c`.

@@ -343,12 +343,15 @@ catalog_row!(/// `pg_attrdef`. `adbin` is the `nodeToString` text of the default
 /// expression; parsing it (readfuncs.c) is the analyzer's job.
 PgAttrdef = 2604; { oid: Oid, adrelid: Oid, adnum: i16, adbin: String });
 
-catalog_row!(/// `pg_constraint`, without FK details. `conbin` is `nodeToString` text.
+catalog_row!(/// `pg_constraint`. `conbin` is `nodeToString` text.
 PgConstraint = 2606; {
     oid: Oid, conname: String, connamespace: Oid, contype: u8, condeferrable: bool,
     condeferred: bool, conenforced: bool, convalidated: bool, conrelid: Oid,
-    contypid: Oid, conindid: Oid, conparentid: Oid, confrelid: Oid, conislocal: bool,
-    coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>, conbin: Option<String>,
+    contypid: Oid, conindid: Oid, conparentid: Oid, confrelid: Oid, confupdtype: u8,
+    confdeltype: u8, confmatchtype: u8, conislocal: bool,
+    coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>,
+    confkey: Option<Vec<i16>>, conpfeqop: Option<Vec<Oid>>, conppeqop: Option<Vec<Oid>>,
+    conffeqop: Option<Vec<Oid>>, confdelsetcols: Option<Vec<i16>>, conbin: Option<String>,
 });
 
 catalog_row!(/// `pg_range`.
