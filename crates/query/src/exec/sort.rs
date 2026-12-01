@@ -13,7 +13,9 @@
 //! and int8/timestamp/timestamptz (`ssup_datum_signed_cmp`), the abbreviated
 //! key for text/varchar/bpchar (C collation) and bytea
 //! (`ssup_datum_unsigned_cmp`). numeric's abbreviation has its own comparator
-//! (never radix), so it can't change the order and isn't ported.
+//! (never radix), so it can't change the order and isn't ported. uuid,
+//! macaddr and inet/cidr also abbreviate to `ssup_datum_unsigned_cmp` in
+//! stock: add them to [`lead_of`] when those types exist.
 //!
 //! Only the in-memory paths: stock switches to an external merge sort (other
 //! tie order) once the input passes `work_mem` (4MB by default, roughly
