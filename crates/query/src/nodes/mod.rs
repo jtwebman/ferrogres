@@ -57,11 +57,11 @@ pub enum Expr {
     Array(ArrayExpr),
     /// `ROW(...)`.
     Row(RowExpr),
-    /// `(composite).field`.
-    FieldSelect(Box<FieldSelect>),
     /// `ROW(...) < ROW(...)` (`<`, `<=`, `>`, `>=` only; `=` and `<>` expand to AND/OR).
     RowCompare(Box<RowCompareExpr>),
     SubscriptingRef(Box<SubscriptingRef>),
+    /// `(composite).field`; read from stored trees (deparse only so far).
+    FieldSelect(Box<FieldSelect>),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
     CoerceToDomain(CoerceToDomain),
@@ -75,6 +75,15 @@ pub enum Expr {
     SubLink(Box<SubLink>),
     /// A [`SubLink`] after planning.
     SubPlan(Box<SubPlan>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldSelect {
+    pub arg: Expr,
+    pub fieldnum: i16,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub resultcollid: Oid,
 }
 
 /// A column of a range table entry. `varattno` < 0 is a system column.
@@ -264,16 +273,6 @@ pub struct RowExpr {
     /// Field names, for `record` only.
     pub colnames: Vec<String>,
     pub location: Loc,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FieldSelect {
-    pub arg: Expr,
-    /// 1-based column of the composite.
-    pub fieldnum: i16,
-    pub resulttype: Oid,
-    pub resulttypmod: i32,
-    pub resultcollid: Oid,
 }
 
 /// Lexicographic comparison of two rows; `rctype` is the strategy
@@ -903,6 +902,8 @@ pub struct CommonTableExpr {
     pub coltypes: Vec<Oid>,
     pub coltypmods: Vec<i32>,
     pub colcollations: Vec<Oid>,
+    /// The WITH item's column alias list.
+    pub aliascolnames: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1045,6 +1046,9 @@ pub struct Query {
     pub window_clause: Vec<WindowClause>,
     /// INSERT ... ON CONFLICT.
     pub on_conflict: Option<Box<OnConflictExpr>>,
+    /// 1-based indexes of the LATERAL range table entries (read from a
+    /// stored tree, for the deparser; analysis doesn't track it yet).
+    pub lateral: Vec<usize>,
 }
 
 /// `OnConflictAction` (DO SELECT isn't supported).

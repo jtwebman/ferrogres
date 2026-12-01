@@ -698,7 +698,9 @@ fn cte(s: &mut Out, c: &CommonTableExpr) {
         CteMaterialize::Always => 1,
         CteMaterialize::Never => 2,
     };
-    let _ = write!(s, " :aliascolnames <> :ctematerialized {m} :ctequery ");
+    s.push_str(" :aliascolnames ");
+    strings(s, &c.aliascolnames);
+    let _ = write!(s, " :ctematerialized {m} :ctequery ");
     // A WITH query sees none of this level's relations.
     let saved = s.levels.last_mut().map(std::mem::take);
     query(s, &c.query, false);

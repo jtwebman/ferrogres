@@ -1844,6 +1844,29 @@ fn ruleutils() {
     assert!(a == b, "ruleutils.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-73 slice 2: `sql/viewdef.sql` (`pg_get_viewdef` in all forms,
+/// `pg_get_ruledef`, `pg_views` over user views and every system view, and
+/// psql's `\d+` on views) through psql on fresh stock and ferrogres folders:
+/// identical output.
+#[test]
+fn viewdef() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "viewdef.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "viewdef.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("pg_stat_activity") && a.contains("CREATE RULE \"_RETURN\""),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "viewdef.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/rows.sql` (P1-42 slice 1: row constructors, composite values and
 /// columns, field selection, row comparisons) through `difftest`, simple
 /// protocol: zero differences.
