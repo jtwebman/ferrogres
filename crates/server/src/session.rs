@@ -627,7 +627,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 result_formats,
             ),
             F::Describe(t, name) => sess.describe_message(out, t, &name),
-            F::Execute { portal, max_rows } => sess.execute_message(out, &portal, max_rows),
+            F::Execute { portal, max_rows } => sess.execute_message(out, &mut c.r, &portal, max_rows),
             // Closing something that doesn't exist is not an error.
             F::Close(t, name) => {
                 sess.close_message(t, &name);

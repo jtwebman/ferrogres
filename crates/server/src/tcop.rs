@@ -279,6 +279,10 @@ fn to_binary(
     typ: u32,
     text: &[u8],
 ) -> Result<Vec<u8>, PgError> {
+    // voidsend sends nothing (pg_proc.dat void_send).
+    if typ == 2278 {
+        return Ok(Vec::new());
+    }
     let Some(io) = cat.type_io(typ) else {
         let name = cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
         return Err(error!(
@@ -379,10 +383,9 @@ pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
 }
 
 impl Session {
-    /// Sends the queued NOTICEs and WARNINGs that `client_min_messages`
-    /// lets through.
-    pub fn send_notices(&mut self, out: &mut Vec<u8>) {
-        let min = match self.guc.enum_str("client_min_messages") {
+    /// `client_min_messages` as a severity.
+    fn min_messages(&self) -> Severity {
+        match self.guc.enum_str("client_min_messages") {
             "debug5" => Severity::Debug5,
             "debug4" => Severity::Debug4,
             "debug3" => Severity::Debug3,
@@ -392,7 +395,75 @@ impl Session {
             "notice" => Severity::Notice,
             "warning" => Severity::Warning,
             _ => Severity::Error,
-        };
+        }
+    }
+
+    /// Runs a planned statement, sending each DataRow as the executor
+    /// produces it (printtup.c `printtup`; pqcomm.c flushes when its 8kB
+    /// buffer fills). A failed send stops the statement.
+    /// `desc`: the RowDescription still to send before the first row.
+    fn stream_plan(
+        &mut self,
+        p: &query::Prepared,
+        formats: &[i16],
+        desc: bool,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+    ) -> Result<(Done, usize), PgError> {
+        self.send_notices(out);
+        let min = self.min_messages();
+        let dt = self.datetime_config();
+        let cat = self.catalog.clone();
+        let cols = p.columns().map(<[Column]>::to_vec);
+        let mut desc = desc;
+        let mut count = 0;
+        let (tag, rest) = self.with_query_ctx(|ctx| {
+            query::execute_with(p, ctx, &mut |row, notices| {
+                for n in notices {
+                    if n.severity >= min || n.severity == Severity::Info {
+                        B::from_error(&n).encode(out);
+                    }
+                }
+                if desc {
+                    if let Some(c) = &cols {
+                        row_description(c, formats).encode(out);
+                    }
+                    desc = false;
+                }
+                let mut row: Row = row.into_iter().map(|v| v.map(String::into_bytes)).collect();
+                if formats.contains(&1) {
+                    for (i, (v, c)) in row.iter_mut().zip(cols.iter().flatten()).enumerate() {
+                        if let Some(t) = v
+                            && format(formats, i) == 1
+                        {
+                            *t = match query::alias_send(p, ctx, c.type_oid, &String::from_utf8_lossy(t))? {
+                                Some(b) => b,
+                                None => to_binary(&cat, &dt, c.type_oid, t)?,
+                            };
+                        }
+                    }
+                }
+                B::DataRow(row).encode(out);
+                count += 1;
+                if out.len() >= 8192 {
+                    io.flush_out(out).map_err(|_| {
+                        error!(sqlstate::CONNECTION_FAILURE, "could not send data to client")
+                    })?;
+                }
+                Ok(())
+            })
+        })?;
+        self.notices.extend(rest);
+        if desc && let Some(c) = &cols {
+            row_description(c, formats).encode(out);
+        }
+        Ok((Done::tag(&tag), count))
+    }
+
+    /// Sends the queued NOTICEs and WARNINGs that `client_min_messages`
+    /// lets through.
+    pub fn send_notices(&mut self, out: &mut Vec<u8>) {
+        let min = self.min_messages();
         let mut all = std::mem::take(&mut self.notices);
         all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
@@ -539,7 +610,7 @@ impl Session {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }
-                self.run_plan(&p)?
+                self.stream_plan(&p, &[], !described, out, io)?.0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
@@ -1389,6 +1460,7 @@ impl Session {
     pub fn execute_message(
         &mut self,
         out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
         name: &[u8],
         max_rows: i32,
     ) -> Result<(), PgError> {
@@ -1417,15 +1489,25 @@ impl Session {
                 lossy(name)
             ));
         }
+        let mut streamed = None;
         if !started {
             self.flags.cancel.store(false, Ordering::SeqCst);
             let d = match &plan {
+                // ponytail: only an unlimited Execute streams; a row limit
+                // buffers the rest in the portal (resuming a live executor
+                // needs a self-referential Node), memory O(result).
+                Some(p) if max_rows <= 0 => {
+                    let (d, n) = self.stream_plan(p, &formats, false, out, io)?;
+                    streamed = Some(n);
+                    d
+                }
                 Some(p) => self.run_plan(p)?,
                 None => self.execute(&sql, &raw.stmt)?,
             };
             self.send_notices(out);
             let mut rows: VecDeque<Row> = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
-            if let Some(cols) = plan.as_ref().and_then(|p| p.columns())
+            if streamed.is_none()
+                && let Some(cols) = plan.as_ref().and_then(|p| p.columns())
                 && formats.contains(&1)
             {
                 let dt = self.datetime_config();
@@ -1446,13 +1528,17 @@ impl Session {
         let (tag, suspended) = match self.portal(name) {
             Some(p) => {
                 let (tag, rows) = p.ran.as_mut().unwrap();
-                let n = if max_rows <= 0 {
+                let n = if let Some(n) = streamed {
+                    n
+                } else if max_rows <= 0 {
                     rows.len()
                 } else {
                     rows.len().min(max_rows as usize)
                 };
-                for r in rows.drain(..n) {
-                    B::DataRow(r).encode(out);
+                if streamed.is_none() {
+                    for r in rows.drain(..n) {
+                        B::DataRow(r).encode(out);
+                    }
                 }
                 // A finished SHOW or SELECT portal can run again (and send
                 // nothing), a utility statement's can't (PORTAL_UTIL_SELECT

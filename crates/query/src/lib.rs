@@ -466,17 +466,26 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
 }
 
 /// Run `p` to completion: the row count and the rows as datums.
-fn run_datums(cx: &exec::ExecCx, p: &Prepared) -> Result<(u64, Vec<exec::expr::Row>)> {
+fn run_datums(
+    cx: &exec::ExecCx,
+    p: &Prepared,
+    sink: &mut dyn FnMut(exec::expr::Row) -> Result<()>,
+) -> Result<u64> {
     if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
-        return exec::modify::run(cx, &p.plan.plan);
+        let (count, rows) = exec::modify::run(cx, &p.plan.plan)?;
+        for r in rows {
+            sink(r)?;
+        }
+        return Ok(count);
     }
     let mut node = exec::init(cx, &p.plan.plan)?;
-    let mut rows = Vec::new();
+    let mut n = 0;
     while let Some(r) = node.next(cx)? {
         cx.check_cancel()?;
-        rows.push(r);
+        n += 1;
+        sink(r)?;
     }
-    Ok((rows.len() as u64, rows))
+    Ok(n)
 }
 
 /// `ExecCheckPermissions`: fails if the current user may not run `p`
@@ -488,12 +497,37 @@ pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    let mut rows = Vec::new();
+    let mut notices = Vec::new();
+    let tag = execute_with(p, ctx, &mut |r, n| {
+        rows.push(r);
+        notices.extend(n);
+        Ok(())
+    })?;
+    notices.extend(tag.1);
+    Ok(QueryResult {
+        columns: p.columns.clone(),
+        rows,
+        tag: tag.0,
+        notices,
+    })
+}
+
+/// Run a prepared statement, handing each row (text format) to `sink` as
+/// the executor produces it, with the WARNINGs raised since the last row.
+/// An error from `sink` (the client went away) stops the statement.
+/// Returns the command tag and the WARNINGs not yet passed to `sink`.
+#[allow(clippy::type_complexity)]
+pub fn execute_with(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
+) -> Result<(String, Vec<PgError>)> {
     aclchk::check(ctx, &p.perms)?;
     let cx = exec_cx(p, ctx);
     let cols = p.columns.as_deref().unwrap_or_default();
-    let (count, datums) = run_datums(&cx, p)?;
-    let mut rows = Vec::with_capacity(datums.len());
-    for r in datums {
+    let mut first = true;
+    let count = run_datums(&cx, p, &mut |r| {
         let mut out = Vec::with_capacity(cols.len());
         for (c, v) in cols.iter().zip(r) {
             out.push(match v {
@@ -501,24 +535,40 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
                 Some(d) => Some(typeio::output(&cx.io, c.type_oid, &d)?),
             });
         }
-        rows.push(out);
-    }
+        let mut n = Vec::new();
+        if first {
+            n = p.notices.take();
+            first = false;
+        }
+        n.extend(cx.notices.take());
+        sink(out, n)
+    })?;
     let tag = match p.query.command_type {
         CmdType::Select => format!("SELECT {count}"),
         CmdType::Insert => format!("INSERT 0 {count}"),
         CmdType::Update => format!("UPDATE {count}"),
         CmdType::Delete => format!("DELETE {count}"),
     };
-    Ok(QueryResult {
-        columns: p.columns.clone(),
-        rows,
-        tag,
-        notices: {
-            let mut n = p.notices.take();
-            n.extend(cx.notices.take());
-            n
-        },
-    })
+    let mut n = p.notices.take();
+    n.extend(cx.notices.take());
+    Ok((tag, n))
+}
+
+/// Binary send (`oidsend`) of the OID alias types, which have no
+/// `type_io` since their text form needs the catalogs; `None` for others.
+// ponytail: text round trip like the server's to_binary; once rows carry
+// Datums this goes away.
+pub fn alias_send(p: &Prepared, ctx: &QueryCtx, typ: Oid, text: &str) -> Result<Option<Vec<u8>>> {
+    use exec::typeio::oid::*;
+    if !matches!(
+        typ,
+        REGPROC | REGPROCEDURE | REGCLASS | REGROLE | REGNAMESPACE | REGTYPE | REGCONFIG | REGDICTIONARY
+    ) {
+        return Ok(None);
+    }
+    let cx = exec_cx(p, ctx);
+    let d = typeio::input(&cx.io, typ, text, -1)?;
+    Ok(Some(d.as_oid().to_be_bytes().to_vec()))
 }
 
 /// Analyze, plan and run `stmt` (which came from the query string `sql`).

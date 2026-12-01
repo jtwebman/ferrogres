@@ -2113,3 +2113,45 @@ fn tsdicts_exec() {
     assert!(sum.statements > 100, "{sum:?}");
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
+
+/// Seconds of CPU the process has used (`ps -o time`: `[[h:]m:]s.hh`).
+fn cpu_time(pid: u32) -> f64 {
+    let o = Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .split(':')
+        .fold(0.0, |a, p| a * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+}
+
+/// A client that goes away mid-result stops the statement (the next send
+/// fails), and rows reach the client before the statement ends.
+#[test]
+fn stops_on_disconnect() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let srv = Server::start(&bin, false, next_tag());
+    let pid = srv.child.as_ref().unwrap().id();
+    let (mut s, mut r) = srv.connect();
+    until_ready(&mut r);
+    F::Query("SELECT i FROM generate_series(1, 1000000000) i".into())
+        .write(&mut s)
+        .unwrap();
+    // Streaming: rows arrive while the statement is still running.
+    let mut rows = 0;
+    while rows < 100_000 {
+        if matches!(wire::read_backend(&mut r).unwrap(), B::DataRow(_)) {
+            rows += 1;
+        }
+    }
+    drop((s, r));
+    std::thread::sleep(Duration::from_millis(1000));
+    let a = cpu_time(pid);
+    std::thread::sleep(Duration::from_millis(500));
+    let b = cpu_time(pid);
+    assert!(b - a < 0.05, "server still busy: {a} -> {b}");
+}
