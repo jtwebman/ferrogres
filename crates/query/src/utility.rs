@@ -43,6 +43,11 @@ pub struct UtilityResult {
 
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
+    crate::funccmds::handles(stmt) || handles_table_utility(stmt)
+}
+
+/// The table statements of [`handles_utility`].
+fn handles_table_utility(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(_) | Stmt::Truncate(_) => true,
         Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
@@ -54,7 +59,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         }
         Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Table,
         Stmt::Select(_) => tablecmds::select_into(stmt).is_some(),
-        _ => crate::funccmds::handles(stmt),
+        _ => false,
     }
 }
 
