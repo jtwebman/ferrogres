@@ -1116,6 +1116,14 @@ impl<'a> Ex<'a> {
                     .map(|e| self.deparse(e, c, sh.lvl, prefix, false))
                     .collect()
             }
+            None if let Plan::Result {
+                tlist, child: None, ..
+            } = sh.p =>
+            {
+                (tlist.iter())
+                    .map(|e| self.deparse(e, sh.p, sh.lvl, prefix, false))
+                    .collect()
+            }
             None => (0..ncols(sh.p))
                 .filter_map(|i| out_col(sh.p, i, sh.lvl))
                 .map(|c| self.deparse_ref(&c, prefix, false))

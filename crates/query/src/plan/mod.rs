@@ -45,6 +45,7 @@
 //! hash/merge joins, no parameterized index scans, constant folding only
 //! of scan quals. EXPLAIN computes the other nodes' costs.
 
+pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 mod inherit;
