@@ -139,6 +139,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::RowCompare(_)
         | Expr::Param(_)
         | Expr::SubLink(_)
+        | Expr::MergeSupportFunc(_)
         | Expr::SubPlan(_) => {}
     }
 }

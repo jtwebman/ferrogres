@@ -96,6 +96,7 @@ pub enum SpiKind {
     Insert,
     Update,
     Delete,
+    Merge,
     Utility,
 }
 
@@ -458,6 +459,7 @@ impl<'a> Spi<'a> {
             let what = match query.command_type {
                 CmdType::Insert => "INSERT",
                 CmdType::Update => "UPDATE",
+                CmdType::Merge => "MERGE",
                 _ => "DELETE",
             };
             return Err(error!(
@@ -482,6 +484,7 @@ impl<'a> Spi<'a> {
             CmdType::Insert => SpiKind::Insert,
             CmdType::Update => SpiKind::Update,
             CmdType::Delete => SpiKind::Delete,
+            CmdType::Merge => SpiKind::Merge,
         };
         let (processed, rows) = if let Plan::ModifyTable { .. } = planned.plan {
             exec::modify::run(&cx, &planned.plan)?

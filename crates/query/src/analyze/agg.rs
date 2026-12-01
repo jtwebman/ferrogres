@@ -256,6 +256,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in trigger WHEN conditions"
             ),
+            ExprKind::MergeWhen => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in MERGE WHEN conditions"
+            ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in transform expressions"
@@ -321,6 +325,9 @@ impl ParseState<'_> {
             }
             ExprKind::TriggerWhen => {
                 Some("window functions are not allowed in trigger WHEN conditions")
+            }
+            ExprKind::MergeWhen => {
+                Some("window functions are not allowed in MERGE WHEN conditions")
             }
             ExprKind::AlterColTransform => {
                 Some("window functions are not allowed in transform expressions")

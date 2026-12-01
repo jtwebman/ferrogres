@@ -182,6 +182,32 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
                     .collect()
             })
         }
+        Some(Stmt::Merge(m)) => {
+            let rel = match q
+                .rtable
+                .get(q.result_relation.wrapping_sub(1))
+                .map(|r| &r.kind)
+            {
+                Some(RteKind::Relation { relid, .. }) => *relid,
+                _ => 0,
+            };
+            let mut s = BTreeSet::new();
+            for w in m.merge_when_clauses.iter().filter(|w| !w.values.is_empty()) {
+                if w.target_list.is_empty() {
+                    s.extend(
+                        cat.columns(rel)
+                            .iter()
+                            .filter(|a| !a.attisdropped)
+                            .map(|a| a.attnum),
+                    );
+                }
+                s.extend(w.target_list.iter().filter_map(|c| {
+                    cat.attribute_by_name(rel, c.name.as_deref()?)
+                        .map(|a| a.attnum)
+                }));
+            }
+            Some(s)
+        }
         _ => None,
     };
     collect_query(q, inserted.as_ref(), &mut p);
@@ -207,6 +233,20 @@ pub fn collect_funcs(q: &Query, p: &mut Perms) {
     });
 }
 
+/// `transformMergeStmt`'s `targetPerms`: what each action needs.
+fn merge_perms(q: &Query) -> u64 {
+    use parser::ast::CmdType as C;
+    q.merge_action_list
+        .iter()
+        .map(|a| match a.command {
+            C::Insert => ACL_INSERT,
+            C::Update => ACL_UPDATE,
+            C::Delete => ACL_DELETE,
+            _ => ACL_SELECT,
+        })
+        .fold(0, |a, b| a | b)
+}
+
 fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
     let mut rels: Vec<Option<RelPerm>> = q
         .rtable
@@ -221,6 +261,7 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
                         CmdType::Update => ACL_UPDATE,
                         CmdType::Delete => ACL_DELETE,
                         CmdType::Select => ACL_SELECT,
+                        CmdType::Merge => merge_perms(q),
                     }
                 } else {
                     ACL_SELECT
@@ -242,6 +283,13 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
                 skip.push(&t.expr);
             } else if let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1)) {
                 r.updated.insert(t.resno);
+            }
+        }
+    }
+    if let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1)) {
+        for a in &q.merge_action_list {
+            if a.command == parser::ast::CmdType::Update {
+                r.updated.extend(a.target_list.iter().map(|t| t.resno));
             }
         }
     }

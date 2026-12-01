@@ -20,7 +20,7 @@ use errors::{Result, error, sqlstate};
 use parser::ast::{self, CoercionForm, Node};
 
 /// Identity and generated columns aren't supported yet.
-fn default_not_supported(name: &str) -> errors::PgError {
+pub(super) fn default_not_supported(name: &str) -> errors::PgError {
     // Our own msgid: stock computes the value.
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -245,12 +245,21 @@ impl ParseState<'_> {
         rc: Option<&ast::ReturningClause>,
         rti: usize,
     ) -> Result<Vec<TargetEntry>> {
+        self.transform_returning_kind(rc, rti, super::ExprKind::Returning)
+    }
+
+    /// [`transform_returning`](Self::transform_returning); MERGE's
+    /// (`kind` MergeReturning) may read the source's columns too.
+    pub(crate) fn transform_returning_kind(
+        &mut self,
+        rc: Option<&ast::ReturningClause>,
+        rti: usize,
+        kind: super::ExprKind,
+    ) -> Result<Vec<TargetEntry>> {
         let Some(rc) = rc else {
             return Ok(Vec::new());
         };
-        let mut list = self.with_kind(super::ExprKind::Returning, |ps| {
-            ps.transform_target_list(&rc.exprs)
-        })?;
+        let mut list = self.with_kind(kind, |ps| ps.transform_target_list(&rc.exprs))?;
         if list.is_empty() {
             let loc = rc
                 .exprs
@@ -268,18 +277,19 @@ impl ParseState<'_> {
         self.mark_target_list_origins(&mut list);
         self.resolve_target_list_unknowns(&mut list)?;
         for te in &list {
-            if let Some(v) = te.expr.vars().into_iter().find(|v| v.varno != rti) {
+            if let Some(v) = (te.expr.vars().into_iter())
+                .find(|v| v.varno != rti && kind != super::ExprKind::MergeReturning)
+            {
                 return Err(self.pos(
                     not_supported("RETURNING of other tables' columns"),
                     v.location.0,
                 ));
             }
             // ctid and tableoid only (no xmin/cmin/... of the new row yet).
-            if let Some(v) = te
-                .expr
-                .vars()
-                .into_iter()
-                .find(|v| v.varattno <= 0 && v.varattno != -1 && v.varattno != -6)
+            if let Some(v) =
+                te.expr.vars().into_iter().find(|v| {
+                    v.varno == rti && v.varattno <= 0 && v.varattno != -1 && v.varattno != -6
+                })
             {
                 return Err(self.pos(not_supported("RETURNING of system columns"), v.location.0));
             }

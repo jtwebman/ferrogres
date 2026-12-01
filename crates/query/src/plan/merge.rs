@@ -1,0 +1,151 @@
+//! MERGE's join (optimizer/prep/prepjointree.c `transform_MERGE_to_join`)
+//! and its target list (preptlist.c `preprocess_targetlist` for MERGE).
+
+use crate::analyze::{null_const, var};
+use crate::exec::typeio::oid::{TID, UNKNOWN};
+use crate::nodes::*;
+use parser::ast::{CmdType as Cmd, JoinType, MergeMatchKind};
+
+const BOOL: storage::Oid = 16;
+
+fn junk(expr: Expr, resno: usize, name: &str) -> TargetEntry {
+    TargetEntry {
+        expr,
+        resno: resno as i16,
+        resname: Some(name.into()),
+        ressortgroupref: 0,
+        resorigtbl: 0,
+        resorigcol: 0,
+        resjunk: true,
+    }
+}
+
+/// An expression non-NULL exactly when the source row is there: the ctid
+/// of a source table that is never NULL-extended inside the source, or a
+/// `true` column added to a source subquery.
+fn source_marker(q: &mut Query, n: &JoinNode) -> Option<Expr> {
+    match n {
+        JoinNode::Join(j) => match j.jointype {
+            JoinType::Inner | JoinType::Left => source_marker(q, &j.larg),
+            JoinType::Right => source_marker(q, &j.rarg),
+            JoinType::Full => None,
+        },
+        &JoinNode::Rel(r) => match &mut q.rtable[r - 1].kind {
+            RteKind::Relation { .. } => Some(var(r, -1, TID, -1, 0)),
+            RteKind::Subquery(sq)
+                if sq.set_operations.is_none() && !sq.target_list.iter().any(|t| t.resjunk) =>
+            {
+                let n = sq.target_list.len() + 1;
+                sq.target_list.push(TargetEntry {
+                    resjunk: false,
+                    ..junk(crate::plan::clauses::bool_const(Some(true)), n, "?column?")
+                });
+                q.rtable[r - 1].eref.colnames.push(String::new());
+                Some(var(r, n as i16, BOOL, -1, 0))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Join the target to the source (outer joins for NOT MATCHED actions)
+/// and make the target list the ModifyTable reads (see [`MergePlan`]).
+pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Query) -> MergePlan {
+    let mut have = [false; 3];
+    for a in &q.merge_action_list {
+        if a.command != Cmd::Nothing {
+            have[a.match_kind as usize] = true;
+        }
+    }
+    let by_source = have[MergeMatchKind::NotMatchedBySource as usize];
+    let by_target = have[MergeMatchKind::NotMatchedByTarget as usize];
+    let jointype = match (by_source, by_target) {
+        (true, true) => JoinType::Full,
+        (true, false) => JoinType::Left,
+        (false, true) => JoinType::Right,
+        (false, false) => JoinType::Inner,
+    };
+    q.rtable.push(RangeTblEntry {
+        kind: RteKind::Join {
+            jointype,
+            aliasvars: Vec::new(),
+        },
+        alias: None,
+        eref: Alias {
+            aliasname: "*MERGE*".into(),
+            colnames: Vec::new(),
+        },
+    });
+    let joinrti = q.rtable.len();
+    let rti = q.result_relation;
+    let source = q.jointree.fromlist.remove(0);
+    let marker = if by_source {
+        source_marker(q, &source)
+    } else {
+        None
+    };
+    let cond = q.merge_join_condition.take();
+    q.jointree = FromExpr {
+        fromlist: vec![JoinNode::Join(Box::new(JoinTree {
+            jointype,
+            larg: JoinNode::Rel(rti),
+            rarg: source,
+            quals: cond.clone(),
+            rtindex: joinrti,
+        }))],
+        quals: None,
+    };
+    let actions = std::mem::take(&mut q.merge_action_list);
+    let join_condition = (by_source && marker.is_none()).then_some(cond).flatten();
+
+    // The target's columns, every other Var the actions and RETURNING
+    // read, the source marker, then the target's ctid.
+    let RteKind::Relation { relid, .. } = q.rte(rti).kind else {
+        unreachable!()
+    };
+    let attrs = cat.columns(relid);
+    let mut tl: Vec<TargetEntry> = attrs
+        .iter()
+        .map(|a| TargetEntry {
+            resjunk: true,
+            ..junk(
+                if a.attisdropped {
+                    null_const(UNKNOWN)
+                } else {
+                    var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+                },
+                a.attnum as usize,
+                &a.attname,
+            )
+        })
+        .collect();
+    let mut cols: Vec<(usize, i16)> = Vec::new();
+    let exprs = actions
+        .iter()
+        .flat_map(|a| a.qual.iter().chain(a.target_list.iter().map(|t| &t.expr)))
+        .chain(q.returning_list.iter().map(|t| &t.expr))
+        .chain(join_condition.iter());
+    for e in exprs {
+        for v in e.vars() {
+            let key = (v.varno, v.varattno);
+            if v.varlevelsup != 0 || (v.varno == rti && v.varattno > 0) || cols.contains(&key) {
+                continue;
+            }
+            cols.push(key);
+            let mut v = v.clone();
+            v.location = Loc(-1);
+            tl.push(junk(Expr::Var(v), tl.len() + 1, "?column?"));
+        }
+    }
+    if let Some(m) = &marker {
+        tl.push(junk(m.clone(), tl.len() + 1, "?column?"));
+    }
+    tl.push(junk(var(rti, -1, TID, -1, 0), tl.len() + 1, "ctid"));
+    q.target_list = tl;
+    MergePlan {
+        actions,
+        cols,
+        source_present: marker,
+        join_condition,
+    }
+}

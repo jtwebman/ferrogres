@@ -2473,3 +2473,26 @@ fn like_collate() {
     );
     assert!(a == b, "like_collate.sql: {}", first_diff(&a, &b));
 }
+
+/// P1-96: `sql/merge.sql` (upstream merge.sql without what needs features
+/// outside MERGE, plus EXPLAIN ANALYZE counters, PREPARE, partitions)
+/// through psql on fresh stock and ferrogres folders: identical output.
+#[test]
+fn merge() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "merge.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "merge.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("MERGE command cannot affect row a second time")
+            && a.contains("Tuples: inserted="),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "merge.sql: {}", first_diff(&a, &b));
+}

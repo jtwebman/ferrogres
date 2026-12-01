@@ -782,6 +782,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Aggref(a) => self.aggref(a),
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
+            Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
             Expr::FieldSelect(fs) => {
                 let need = !matches!(fs.arg, Expr::SubscriptingRef(_) | Expr::FieldSelect(_));
                 if need {

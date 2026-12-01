@@ -1299,6 +1299,6 @@ pub(crate) fn event_of(op: crate::nodes::CmdType) -> i16 {
         crate::nodes::CmdType::Insert => INSERT,
         crate::nodes::CmdType::Update => UPDATE,
         crate::nodes::CmdType::Delete => DELETE,
-        crate::nodes::CmdType::Select => 0,
+        crate::nodes::CmdType::Select | crate::nodes::CmdType::Merge => 0,
     }
 }

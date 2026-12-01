@@ -740,6 +740,7 @@ impl<'a> Ex<'a> {
                 let _ = write!(buf, "nextval({})", n.seqid);
             }
             Expr::SubLink(_) => buf.push_str("(SubLink)"),
+            Expr::MergeSupportFunc(_) => buf.push_str("MERGE_ACTION()"),
             Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
         }
     }

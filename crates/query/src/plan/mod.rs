@@ -60,6 +60,7 @@ pub mod cost;
 pub mod indxpath;
 pub(crate) mod inherit;
 mod joinpath;
+mod merge;
 pub(crate) mod partprune;
 
 use inherit::expand_inherited_tables;
@@ -178,6 +179,9 @@ struct Glob<'a> {
     subplan_names: Vec<String>,
     /// Subplans made so far (orders InitPlans).
     nsubplans: usize,
+    /// The level of the MERGE being planned (its subqueries read
+    /// `MERGE_ACTION()` from it as a parameter).
+    merge_level: Option<usize>,
 }
 
 impl Glob<'_> {
@@ -260,6 +264,7 @@ pub fn plan_with<'a>(
         level_ctes: Vec::new(),
         subplan_names: Vec::new(),
         nsubplans: 0,
+        merge_level: None,
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -460,6 +465,12 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
             }
             return;
         }
+        // replace_outer_merge_support
+        Expr::MergeSupportFunc(_) if g.merge_level.is_some_and(|l| l < g.level()) => {
+            let up = g.level() - g.merge_level.unwrap();
+            *e = g.param_for(up as u32, e.clone());
+            return;
+        }
         _ => {}
     }
     for c in e.children_mut() {
@@ -571,6 +582,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     having_to_where(g.cat, &mut q);
     q.group_clause = preprocess_groupclause(&q);
+    if q.command_type == CmdType::Merge {
+        g.merge_level = Some(g.level());
+    }
     for e in q.exprs_mut() {
         replace_correlation(g, e);
     }
@@ -584,6 +598,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             t.resno = i as i16 + 1;
         }
     }
+    let merge =
+        (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -744,7 +760,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             operation: q.command_type,
             relid,
             rti: q.result_relation,
-            attnums: q.target_list.iter().map(|t| t.resno).collect(),
+            attnums: match q.command_type {
+                CmdType::Merge => Vec::new(),
+                _ => q.target_list.iter().map(|t| t.resno).collect(),
+            },
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),
@@ -759,6 +778,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 })),
                 None => None,
             },
+            merge: merge.map(Box::new),
         };
     }
     Ok((plan, q.rtable.clone()))
