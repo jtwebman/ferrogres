@@ -679,9 +679,7 @@ impl Xact {
         let shared = std::mem::take(&mut self.shared_ddl);
         if let Some(tx) = self.tx.take() {
             match &self.storage {
-                Some(s) if ddl.is_some() || shared => {
-                    s.catalogs.commit(tx, s.db, ddl, shared)?
-                }
+                Some(s) if ddl.is_some() || shared => s.catalogs.commit(tx, s.db, ddl, shared)?,
                 _ => tx.commit()?,
             }
         }

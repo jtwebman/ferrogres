@@ -107,7 +107,10 @@ fn def_oid(d: &DefElem) -> Result<Oid> {
 /// `errdetail_busy_db` (no prepared transactions here).
 fn busy_detail(e: PgError, n: usize) -> PgError {
     if n == 1 {
-        e.detail("There is %d other session using the database.", args![n as i32])
+        e.detail(
+            "There is %d other session using the database.",
+            args![n as i32],
+        )
     } else {
         e.detail(
             "There are %d other sessions using the database.",
@@ -575,9 +578,9 @@ impl Session {
             }
         };
         let x = self.xact.tx()?;
-        let dropped = self
-            .catalog
-            .drop_database(x, &s.dbname, s.missing_ok, user, superuser, &busy)?;
+        let dropped =
+            self.catalog
+                .drop_database(x, &s.dbname, s.missing_ok, user, superuser, &busy)?;
         if !dropped {
             self.notices.push(report!(
                 Notice,
@@ -652,7 +655,10 @@ impl Session {
                 .then(|| self.catalog.authid_by_name(&name))
                 .flatten()
                 .ok_or_else(|| {
-                    error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", &name)
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "role \"%s\" does not exist", &name
+                    )
                 })?;
             if a.rolsuper && !self.superuser {
                 return Err(error!(
@@ -683,8 +689,7 @@ impl Session {
                 self.catalog
                     .alter_database_target(x, name, user, self.superuser)?
             } else {
-                self.catalog
-                    .alter_database_target(x, name, user, true)?
+                self.catalog.alter_database_target(x, name, user, true)?
             };
         }
         if s.role.is_none() && s.database.is_none() && !self.superuser {
@@ -711,10 +716,7 @@ mod tests {
         let a = array_add(&mut g, None, "lc_messages", "C", true).unwrap();
         let a = array_add(&mut g, a, "TIMEZONE", "UTC", true).unwrap();
         let a = array_add(&mut g, a, "lc_messages", "POSIX", true).unwrap();
-        assert_eq!(
-            a.as_deref().unwrap(),
-            ["lc_messages=POSIX", "TimeZone=UTC"]
-        );
+        assert_eq!(a.as_deref().unwrap(), ["lc_messages=POSIX", "TimeZone=UTC"]);
         assert!(array_add(&mut g, a.clone(), "work_mem", "nope", true).is_err());
         assert!(array_add(&mut g, a.clone(), "nosuch", "1", true).is_err());
         let a = array_delete(&mut g, a, "lc_messages", true).unwrap();

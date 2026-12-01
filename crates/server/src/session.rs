@@ -394,16 +394,24 @@ fn startup_switches(s: &str) -> Result<Vec<(String, String)>, PgError> {
         } else if let Some(c) = w.strip_prefix("-c") {
             let v = match c {
                 "" => it.next().ok_or_else(|| {
-                    fatal("invalid command-line argument for server process: %s", w.clone())
-                        .hint("Try \"%s --help\" for more information.", errors::args!["postgres"])
+                    fatal(
+                        "invalid command-line argument for server process: %s",
+                        w.clone(),
+                    )
+                    .hint(
+                        "Try \"%s --help\" for more information.",
+                        errors::args!["postgres"],
+                    )
                 })?,
                 c => c.to_string(),
             };
             (v, false)
         } else {
             return Err(
-                fatal("invalid command-line argument for server process: %s", w)
-                    .hint("Try \"%s --help\" for more information.", errors::args!["postgres"]),
+                fatal("invalid command-line argument for server process: %s", w).hint(
+                    "Try \"%s --help\" for more information.",
+                    errors::args!["postgres"],
+                ),
             );
         };
         match crate::dbcommands::parse_long_option(&opt) {

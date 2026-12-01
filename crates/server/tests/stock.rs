@@ -836,7 +836,10 @@ fn databases() {
         let b = s.spawn(|| ours.psql(&["-a", "-f", "databases.sql"]));
         (a.join().unwrap(), b.join().unwrap())
     });
-    assert!(a.contains("regression_p16e"), "stock output looks wrong:\n{a}");
+    assert!(
+        a.contains("regression_p16e"),
+        "stock output looks wrong:\n{a}"
+    );
     assert!(a == b, "databases.sql: {}", first_diff(&a, &b));
 }
 

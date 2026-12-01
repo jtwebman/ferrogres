@@ -276,14 +276,20 @@ fn check_encoding_locale_matches(
     superuser: bool,
 ) -> Result<()> {
     for (locale, detail) in [
-        (ctype, "The chosen LC_CTYPE setting requires encoding \"%s\"."),
+        (
+            ctype,
+            "The chosen LC_CTYPE setting requires encoding \"%s\".",
+        ),
         (
             collate,
             "The chosen LC_COLLATE setting requires encoding \"%s\".",
         ),
     ] {
         let need = encoding_from_locale(locale);
-        if !(need == encoding || need == SQL_ASCII || need == -1 || encoding == SQL_ASCII && superuser)
+        if !(need == encoding
+            || need == SQL_ASCII
+            || need == -1
+            || encoding == SQL_ASCII && superuser)
         {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
@@ -780,7 +786,10 @@ impl CatalogSnapshot {
         let loc = self.locator(x.cluster(), relid)?;
         let desc = self.tuple_desc(relid);
         let array = |items: Vec<String>| {
-            let elems: Vec<Datum> = items.iter().map(|s| Datum::from_bytes(s.as_bytes())).collect();
+            let elems: Vec<Datum> = items
+                .iter()
+                .map(|s| Datum::from_bytes(s.as_bytes()))
+                .collect();
             Some(make_array(TEXT_OID, 1, &elems, -1, b'i'))
         };
         let tuple_failed = |_| error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated");

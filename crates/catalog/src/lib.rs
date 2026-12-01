@@ -152,7 +152,12 @@ fn row_columns<R: Row>(desc: &[Attr], relname: &str) -> Result<(Vec<usize>, usiz
 }
 
 /// A tuple as `R`; `desc` = the prefix `row_columns` asked for.
-fn to_row<R: Row>(t: &storage::HeapTuple, desc: &[Attr], idx: &[usize], relname: &str) -> Result<R> {
+fn to_row<R: Row>(
+    t: &storage::HeapTuple,
+    desc: &[Attr],
+    idx: &[usize],
+    relname: &str,
+) -> Result<R> {
     let vals = t.deform(desc)?;
     let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
     R::from_values(&picked).map_err(|col| {
