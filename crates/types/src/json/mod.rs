@@ -217,7 +217,8 @@ pub fn builtin_elem(typ: crate::Oid) -> Option<Elem> {
         INTERVAL => (16, false, b'd'),
         TIMETZ => (12, false, b'd'),
         UUID => (16, false, b'c'),
-        TEXT | VARCHAR | BPCHAR | BYTEA | NUMERIC | JSON | JSONB | JSONPATH => (-1, false, b'i'),
+        TEXT | VARCHAR | BPCHAR | BYTEA | NUMERIC | JSON | JSONB | JSONPATH | TSVECTOR
+        | TSQUERY => (-1, false, b'i'),
         _ => return None,
     };
     Some(Elem {

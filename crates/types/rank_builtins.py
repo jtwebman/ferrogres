@@ -59,7 +59,7 @@ def show(rev, path):
 base = implemented(show(BASE, 'crates/types/src/builtins.rs'), show(BASE, 'crates/types/src/lib.rs'))
 # the json/jsonpath registries live in their own files
 now = implemented(''.join(open(f'{repo}/crates/types/src/{f}').read() for f in
-                          ('builtins.rs', 'json/registry.rs', 'jsonpath/registry.rs')),
+                          ('builtins.rs', 'json/registry.rs', 'jsonpath/registry.rs', 'tsearch/registry.rs')),
                   open(f'{repo}/crates/types/src/lib.rs').read())
 
 by_name = collections.defaultdict(set)
@@ -137,7 +137,7 @@ blocked elsewhere:
 - **session/catalog/GUC**: `pg_input_is_valid`/`pg_input_error_info`, `current_setting`,
   `set_config`, `random`/`setseed` (per-session PRNG), `current_database`,
   `pg_backend_pid`, `version`, `reg*` I/O, `format_type`, `pg_get_*def`.
-- **other types**: jsonb, ranges, enums, tsearch. **session state**: `uuidv7` (per-session
+- **other types**: ranges, enums; tsearch functions needing a configuration are in `types::tsearch::registry::builtin_ts`. **session state**: `uuidv7` (per-session
   clock: call `types::uuid::uuidv7*` with a `UuidV7Clock`), `pg_current_xact_id`, `pg_xact_status`, `age`.
 - **big pieces**: regex (Spencer engine port), `to_char`/`to_number` (formatting.c),
   encoding conversion (`convert_to/from`, `length_in_encoding`), Unicode normalization,

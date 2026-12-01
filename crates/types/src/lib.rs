@@ -65,6 +65,7 @@ pub mod pg_lsn;
 pub mod regexp;
 mod strfuncs;
 mod text;
+pub mod tsearch;
 pub mod uuid;
 pub mod varbit;
 pub mod varlena;
@@ -133,6 +134,10 @@ pub mod typoid {
     pub const JSON: Oid = 114;
     pub const JSONB: Oid = 3802;
     pub const JSONPATH: Oid = 4072;
+    pub const TSVECTOR: Oid = 3614;
+    pub const TSQUERY: Oid = 3615;
+    pub const REGCONFIG: Oid = 3734;
+    pub const REGDICTIONARY: Oid = 3769;
 }
 
 /// A value; see the crate docs.
@@ -380,6 +385,7 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
         JSON | JSONB | JSONPATH => return json_io(typ),
+        TSVECTOR | TSQUERY => return tsearch_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
         XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID | MACADDR
         | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
@@ -458,6 +464,30 @@ fn json_io(typ: Oid) -> Option<TypeIo> {
             output_cx: None,
         },
         _ => return jsonpath::type_io(),
+    })
+}
+
+/// tsvector and tsquery I/O (tsearch/).
+fn tsearch_io(typ: Oid) -> Option<TypeIo> {
+    use tsearch::{tsquery, tsvector};
+    Some(if typ == typoid::TSVECTOR {
+        TypeIo {
+            input: |s, _| tsvector::tsvectorin(s).map(Datum::from_bytes),
+            output: |d, _| tsvector::tsvectorout(d.as_bytes()),
+            recv: |b, _| tsvector::tsvectorrecv(b).map(Datum::from_bytes),
+            send: |d| tsvector::tsvectorsend(d.as_bytes()),
+            input_cx: None,
+            output_cx: None,
+        }
+    } else {
+        TypeIo {
+            input: |s, _| tsquery::tsqueryin(s).map(Datum::from_bytes),
+            output: |d, _| tsquery::tsqueryout(d.as_bytes()),
+            recv: |b, _| tsquery::tsqueryrecv(b).map(Datum::from_bytes),
+            send: |d| tsquery::tsquerysend(d.as_bytes()),
+            input_cx: None,
+            output_cx: None,
+        }
     })
 }
 
