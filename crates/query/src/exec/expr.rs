@@ -867,7 +867,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             };
             ExprState::Row {
                 typid: r.row_typeid,
-                trailer: super::record::trailer(cat, &desc),
+                trailer: super::record::trailer_named(cat, &desc, &r.colnames),
                 desc,
                 args: all(&r.args)?,
             }
