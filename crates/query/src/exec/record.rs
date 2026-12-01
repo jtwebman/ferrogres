@@ -152,7 +152,9 @@ pub fn type_of(d: &Datum) -> Option<Oid> {
 
 /// `heap_deform_tuple` of a composite datum; `desc_of` makes the column
 /// descriptors from the type and the trailer's column types.
-fn deform_with(d: &Datum, desc_of: &dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>) -> Result<Record> {
+type DescOf<'a> = &'a dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>;
+
+fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
     let b = d.as_bytes();
     let typid = type_of(d).ok_or_else(corrupt)?;
     let mut tup = vec![0u8; 4];
@@ -160,7 +162,9 @@ fn deform_with(d: &Datum, desc_of: &dyn Fn(Oid, &[u32]) -> Result<Vec<Attr>>) ->
     let natts = (u16::from_le_bytes([tup[18], tup[19]]) & storage::heap::HEAP_NATTS_MASK) as usize;
     let tail = b.len().checked_sub(natts * 4).ok_or_else(corrupt)?;
     let ids: Vec<u32> = b[tail..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let desc = desc_of(typid, &ids)?;
