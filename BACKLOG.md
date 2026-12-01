@@ -395,7 +395,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: queries ordering by non-unique keys (e.g. `select * from onek order by ten`-style on a table we fill) return the same row order as stock.
 
 ### P1-49 planner — presorted aggregate input, sort abbreviation for new types
-- status: doing (agent p1-presorted-agg)
+- status: done (equivalence-class pathkey redundancy, grouping sets presorting, external merge sort left)
 - deps: P1-48
 - owns: crates/query (plan.rs, exec/sort.rs)
 - do: `adjust_group_pathkeys_for_groupagg` (PG16+: sort once on (group keys, agg ORDER BY keys) so aggregates don't re-sort — changes tie order of `string_agg(x order by a) … group by g`); add uuid/macaddr/inet to `sort.rs` `lead_of` (their abbreviation exists in stock, types landed in P1-44); loosen the tie-avoidance workarounds in `crates/server/tests/sql/window.sql`. External merge sort past work_mem belongs with the Phase-3 executor work.
@@ -430,7 +430,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
 
 ### P1-54 query — SQL/JSON and json functions needing the executor
-- status: todo (slices 1+2 done; left: JSON_TABLE (table-function RTE + scan + EXPLAIN + deparse; grammar/AST ready), jspIsMutable, JSON_ARRAY(query) orig_query in views, NULL-input coercion, soft errors for DEFAULT ON ERROR)
+- status: doing (JSON_TABLE, agent p1-jsontable)
 - deps: P1-45, P1-42
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
@@ -668,10 +668,10 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `uuid.sql` matches stock (random values aside: monotonicity/version/timestamp checks).
 
 ### P1-88 portals resume a live executor
-- status: todo
+- status: doing (agent p1-cursors)
 - deps: P1-26
 - owns: crates/query (exec), crates/server (tcop portals)
-- do: extended-protocol Execute with a row limit and cursors (DECLARE/FETCH/MOVE/CLOSE, WITH HOLD) keep a live executor instead of buffering the whole result (needs an owned/self-contained plan state); binary path for limited Execute via `alias_send`.
+- do: SQL cursors DECLARE [BINARY] [ASENSITIVE|INSENSITIVE] [NO] SCROLL CURSOR [WITH|WITHOUT HOLD] FOR …, FETCH/MOVE (all directions, counts, FORWARD/BACKWARD ALL, ABSOLUTE/RELATIVE), CLOSE [ALL], WHERE CURRENT OF, `pg_cursors`, cursors closed/marked failed on subxact abort (P2-7), WITH HOLD materialized at commit; extended-protocol Execute with a row limit and cursors (DECLARE/FETCH/MOVE/CLOSE, WITH HOLD) keep a live executor instead of buffering the whole result (needs an owned/self-contained plan state); binary path for limited Execute via `alias_send`.
 - done when: `portals.sql` core cases match stock and a limited Execute over 1e8 rows keeps memory flat.
 
 ### P1-89 foreign key leftovers
@@ -825,7 +825,7 @@ Test for the phase: data folders swap both ways with stock.
 
 - (old note) P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 ### P2-7 subtransactions, slice 1
-- status: doing (agent p2-subxact)
+- status: todo (slice 1 done; left: cursors closed/failed on subxact abort (needs P1-88), PL/pgSQL cursors in failed blocks, transaction_read_only save/restore in exception blocks, pg_subtrans truncation at checkpoint, record-field-of-PL-call "SQL functions returning rows outside FROM")
 - deps: P1-24, P1-55
 - owns: crates/storage (xact: subxids, pg_subtrans, snapshots), crates/server (xact.rs SAVEPOINT hooks), crates/query (SPI/PL exception-block hooks, catalog snapshot rollback), crates/plpgsql (exception blocks)
 - do: subtransactions like stock (`access/transam/xact.c` StartSubTransaction/CommitSubTransaction/AbortSubTransaction, `subtrans.c`, subxids in snapshots/`XidInMVCCSnapshot`, pg_subtrans pages identical, `pg_xact` sub-committed status, subxid overflow at 64): SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog changes (session catalog snapshot back to the savepoint) and GUC SET LOCAL/temp-table/ON COMMIT state; PL/pgSQL exception blocks run in a subtransaction (drop P1-55's "cannot catch an error after the block made changes"); deferred trigger events and SET CONSTRAINTS state queued after a savepoint dropped on ROLLBACK TO; stock reads our pg_xact/pg_subtrans after shutdown.
@@ -855,6 +855,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-7 slice 1 subtransactions: lazy subxids (parent first), pg_subtrans pages in stock format, 64-subxid cache + overflow, snapshots with subxip/overflow, pg_xact tree status at commit/abort, own released/rolled-back subxacts in visibility; SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog snapshot, SET LOCAL, transaction_read_only; PL/pgSQL exception blocks are subtransactions (old "cannot catch…" error gone); deferred trigger events/SET CONSTRAINTS dropped on rollback. Oracle: stock reads right rows after mixed RELEASE/ROLLBACK TO + shutdown. `tests/sql/subxact.sql` ~800 lines 0 diffs.
+- P1-49 presorted aggregate input (`adjust_group_pathkeys_for_groupagg`, `Aggref.aggpresorted`, computed sort-key columns, enable_presorted_aggregate) + sort abbreviation for uuid/macaddr/inet. `tests/sql/presortagg.sql` ~60 stmts 0 diffs (both protocols).
 - P1-97: unnest(composite[]) expands in FROM (was a panic); per-message `catch_unwind` in `session.rs` turns panics into XX000 + xact abort; extended-protocol Describe of EXPLAIN returns "QUERY PLAN" (text/json/xml); window keys and aggregate ORDER BY deparse like stock; constant `SELECT * FROM (VALUES …)` subqueries pulled up to `Values Scan`. inherit/constfold/uuid/sqljson tests now run in both protocols. `tests/sql/explainfix.sql`.
 - P1-54 slice 2 SQL/JSON (`analyze/sqljson*.rs`, `exec/sqljson.rs`, `jsondeparse.rs`): JSON_OBJECT/ARRAY (+subquery), JSON_OBJECTAGG/ARRAYAGG (ORDER BY, FILTER, OVER), RETURNING … FORMAT JSON, NULL/ABSENT ON NULL, UNIQUE KEYS, IS JSON, JSON()/JSON_SCALAR/JSON_SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, RETURNING coercion, wrappers, quotes, ON EMPTY/ERROR); stored-tree read/write + viewdef/EXPLAIN deparse; convert_to. `tests/sql/sqljson.sql`, `sqljson_queryfuncs.sql` 0 diffs (simple protocol). JSON_TABLE not done. Found: unnest(composite[]) crashes → P1-97.
 - P1-84 slice 1 merge join (`exec/mergejoin.rs`, stock's state machine incl. mark/restore and read-ahead, inner/left/right/full), merge paths in `plan/joinpath.rs` (explicit Sorts or presorted index scans) chosen by stock's costs, computed sort keys for expression merge clauses, join order satisfying ORDER BY skips the top Sort (no LIMIT yet). `enable_mergejoin` back on in hashjoin/explainanalyze/hashagg/merge tests. `tests/sql/mergejoin.sql` ~120 stmts 0 diffs.
