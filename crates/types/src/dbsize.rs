@@ -40,7 +40,9 @@ pub fn pg_size_pretty(mut size: i64) -> Vec<u8> {
 pub fn pg_size_pretty_numeric(size: &[u8]) -> Result<Vec<u8>> {
     let mut size = size.to_vec();
     for (i, &(name, limit, round, _)) in UNITS.iter().enumerate() {
-        if i + 1 == UNITS.len() || numeric_cmp(&numeric_abs(&size), &int8_numeric(limit)) == Ordering::Less {
+        if i + 1 == UNITS.len()
+            || numeric_cmp(&numeric_abs(&size), &int8_numeric(limit)) == Ordering::Less
+        {
             if round {
                 let one = int8_numeric(1);
                 let d = if numeric_cmp(&size, &int8_numeric(0)) != Ordering::Less {
@@ -60,7 +62,13 @@ pub fn pg_size_pretty_numeric(size: &[u8]) -> Result<Vec<u8>> {
 pub fn pg_size_bytes(arg: &[u8]) -> Result<i64> {
     let s = String::from_utf8_lossy(arg);
     let b = s.as_bytes();
-    let invalid = || error!(sqlstate::INVALID_PARAMETER_VALUE, "invalid size: \"%s\"", s.to_string());
+    let invalid = || {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid size: \"%s\"",
+            s.to_string()
+        )
+    };
     let mut start = 0;
     while start < b.len() && is_space(b[start]) {
         start += 1;

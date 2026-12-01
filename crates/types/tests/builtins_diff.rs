@@ -26,7 +26,9 @@ impl Rng {
         xs[self.below(xs.len() as u64) as usize]
     }
     fn string(&mut self, alphabet: &[&str], max: u64) -> String {
-        (0..self.below(max + 1)).map(|_| self.pick(alphabet)).collect()
+        (0..self.below(max + 1))
+            .map(|_| self.pick(alphabet))
+            .collect()
     }
 }
 
@@ -80,15 +82,44 @@ fn arg(r: &mut Rng, k: K) -> (String, Oid, &'static str) {
         K::T2 => (r.string(ALPHA, 2), TEXT_OID, "text"),
         K::Enc => (r.string(ENC, 12), TEXT_OID, "text"),
         K::Fmt => (
-            r.pick(&["hex", "base64", "base64url", "base32hex", "escape", "HEX", "bogus"])
-                .into(),
+            r.pick(&[
+                "hex",
+                "base64",
+                "base64url",
+                "base32hex",
+                "escape",
+                "HEX",
+                "bogus",
+            ])
+            .into(),
             TEXT_OID,
             "text",
         ),
         K::Uni => {
             let pick = &[
-                "\\", "\\", "0", "1", "D", "d", "8", "C", "F", "u", "U", "+", "0", "0", "a", "é",
-                "\\D83D", "\\DE00", "\\u00e9", "\\+01F600", "\\U0001F600", "\\0000", "\\+110000",
+                "\\",
+                "\\",
+                "0",
+                "1",
+                "D",
+                "d",
+                "8",
+                "C",
+                "F",
+                "u",
+                "U",
+                "+",
+                "0",
+                "0",
+                "a",
+                "é",
+                "\\D83D",
+                "\\DE00",
+                "\\u00e9",
+                "\\+01F600",
+                "\\U0001F600",
+                "\\0000",
+                "\\+110000",
             ];
             (r.string(pick, 6), TEXT_OID, "text")
         }
@@ -171,11 +202,50 @@ fn arg(r: &mut Rng, k: K) -> (String, Oid, &'static str) {
         K::F | K::F4 => {
             let v = if r.below(2) == 0 {
                 r.pick(&[
-                    "0", "-0", "1", "-1", "0.5", "-0.5", "2", "3", "30", "45", "60", "90", "120",
-                    "135", "150", "180", "210", "270", "360", "-45", "-90", "1e308", "-1e308",
-                    "1e-308", "5e-324", "Infinity", "-Infinity", "NaN", "0.1", "1.5", "-2.5",
-                    "100", "1e10", "720", "-720", "0.25", "0.75", "1.0000001", "710", "-746",
-                    "1e-200", "1e200", "0.9999", "-0.9999",
+                    "0",
+                    "-0",
+                    "1",
+                    "-1",
+                    "0.5",
+                    "-0.5",
+                    "2",
+                    "3",
+                    "30",
+                    "45",
+                    "60",
+                    "90",
+                    "120",
+                    "135",
+                    "150",
+                    "180",
+                    "210",
+                    "270",
+                    "360",
+                    "-45",
+                    "-90",
+                    "1e308",
+                    "-1e308",
+                    "1e-308",
+                    "5e-324",
+                    "Infinity",
+                    "-Infinity",
+                    "NaN",
+                    "0.1",
+                    "1.5",
+                    "-2.5",
+                    "100",
+                    "1e10",
+                    "720",
+                    "-720",
+                    "0.25",
+                    "0.75",
+                    "1.0000001",
+                    "710",
+                    "-746",
+                    "1e-200",
+                    "1e200",
+                    "0.9999",
+                    "-0.9999",
                 ])
                 .to_string()
             } else {
@@ -189,12 +259,12 @@ fn arg(r: &mut Rng, k: K) -> (String, Oid, &'static str) {
                 (v, FLOAT4, "float4")
             }
         }
-        K::Bool => (
-            r.pick(&["true", "false"]).into(),
-            BOOL,
-            "bool",
+        K::Bool => (r.pick(&["true", "false"]).into(), BOOL, "bool"),
+        K::Char => (
+            r.pick(&["a", "Z", "", "é", "\x7f"]).into(),
+            CHAR,
+            "\"char\"",
         ),
-        K::Char => (r.pick(&["a", "Z", "", "é", "\x7f"]).into(), CHAR, "\"char\""),
     }
 }
 
@@ -475,20 +545,31 @@ fn ours(case: &Case, args: &[(String, Oid)], cfg: &OutputConfig) -> String {
 fn format_against_stock() {
     let Some(mut c) = stock() else { return };
     let mut r = Rng(7);
-    let spec = &["%", "s", "I", "L", "1", "2", "3", "4", "$", "*", "-", "x", " ", "0", "d", "é"];
+    let spec = &[
+        "%", "s", "I", "L", "1", "2", "3", "4", "$", "*", "-", "x", " ", "0", "d", "é",
+    ];
     let (mut fails, mut ok) = (vec![], 0);
     for _ in 0..3000 {
         let fmt = match r.below(3) {
             0 => r.string(spec, 8),
             _ => (0..1 + r.below(3))
-                .map(|_| format!("%{}{}", r.string(&["1$", "-", "*", "5", "2$", "*4$", ""], 2), r.pick(&["s", "I", "L"])))
+                .map(|_| {
+                    format!(
+                        "%{}{}",
+                        r.string(&["1$", "-", "*", "5", "2$", "*4$", ""], 2),
+                        r.pick(&["s", "I", "L"])
+                    )
+                })
                 .collect(),
         };
         let texts: Vec<Option<String>> = (0..3)
             .map(|_| (r.below(5) != 0).then(|| r.string(ALPHA, 4)))
             .collect();
         let width = r.below(14) as i32 - 7;
-        let sql_arg = |t: &Option<String>| t.as_ref().map_or("NULL::text".into(), |v| sql_lit(v, "text"));
+        let sql_arg = |t: &Option<String>| {
+            t.as_ref()
+                .map_or("NULL::text".into(), |v| sql_lit(v, "text"))
+        };
         let sql = format!(
             "select format({}, {}, {}, {}, {width})",
             sql_lit(&fmt, "text"),
@@ -517,9 +598,17 @@ fn format_against_stock() {
             fails.push(format!("{sql}\n  stock: {theirs}\n  ours:  {mine}"));
         }
     }
-    eprintln!("format: 3000 cases, {ok} without error, {} differ", fails.len());
+    eprintln!(
+        "format: 3000 cases, {ok} without error, {} differ",
+        fails.len()
+    );
     assert!(ok > 1000);
-    assert!(fails.is_empty(), "{} differ:\n{}", fails.len(), fails[..fails.len().min(30)].join("\n"));
+    assert!(
+        fails.is_empty(),
+        "{} differ:\n{}",
+        fails.len(),
+        fails[..fails.len().min(30)].join("\n")
+    );
 }
 
 #[test]
@@ -540,7 +629,10 @@ fn random_against_stock() {
     let mut cfg = OutputConfig::default();
     let mut fails = vec![];
     let mut checked = 0;
-    for (round, output) in [ByteaOutput::Hex, ByteaOutput::Escape].into_iter().enumerate() {
+    for (round, output) in [ByteaOutput::Hex, ByteaOutput::Escape]
+        .into_iter()
+        .enumerate()
+    {
         cfg.bytea_output = output;
         let set = if round == 0 { "hex" } else { "escape" };
         query(&mut c, &format!("set bytea_output = {set}"));
@@ -551,13 +643,16 @@ fn random_against_stock() {
             }
             let reps = if case.args.is_empty() { 1 } else { n };
             for _ in 0..reps {
-                let args: Vec<(String, Oid, &str)> = case.args.iter().map(|&k| arg(&mut r, k)).collect();
+                let args: Vec<(String, Oid, &str)> =
+                    case.args.iter().map(|&k| arg(&mut r, k)).collect();
                 let sql = format!("select {}", subst(case.sql, &args));
                 let theirs = query(&mut c, &sql);
-                let plain: Vec<(String, Oid)> = args.iter().map(|(v, t, _)| (v.clone(), *t)).collect();
+                let plain: Vec<(String, Oid)> =
+                    args.iter().map(|(v, t, _)| (v.clone(), *t)).collect();
                 let mine = ours(&case, &plain, &cfg);
                 checked += 1;
-                if mine != theirs && !(APPROX.contains(&case.prosrc) && within_ulp(&mine, &theirs)) {
+                if mine != theirs && !(APPROX.contains(&case.prosrc) && within_ulp(&mine, &theirs))
+                {
                     fails.push(format!("{sql}\n  stock: {theirs}\n  ours:  {mine}"));
                 }
             }

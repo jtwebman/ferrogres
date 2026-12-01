@@ -20,7 +20,10 @@ fn underflow() -> PgError {
     )
 }
 fn out_of_range() -> PgError {
-    error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "input is out of range")
+    error!(
+        sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "input is out of range"
+    )
 }
 fn check_inf(r: f64) -> Result<f64> {
     if r.is_infinite() {
@@ -31,7 +34,11 @@ fn check_inf(r: f64) -> Result<f64> {
 
 pub fn dpow(x: f64, y: f64) -> Result<f64> {
     if x.is_nan() {
-        return Ok(if y.is_nan() || y != 0.0 { f64::NAN } else { 1.0 });
+        return Ok(if y.is_nan() || y != 0.0 {
+            f64::NAN
+        } else {
+            1.0
+        });
     }
     if y.is_nan() {
         return Ok(if x != 1.0 { f64::NAN } else { 1.0 });
@@ -196,7 +203,7 @@ pub fn dcot(x: f64) -> Result<f64> {
 
 // Degree-based trig: exact at the "interesting" angles.
 
-const RADIANS_PER_DEGREE: f64 = 0.0174532925199432957692;
+const RADIANS_PER_DEGREE: f64 = 0.017_453_292_519_943_295; // 0.0174532925199432957692
 
 /// `init_degree_constants` (computed, not folded, like upstream).
 struct Deg {
@@ -468,12 +475,9 @@ pub fn width_bucket_float8(op: f64, b1: f64, b2: f64, count: i32) -> Result<i32>
         return Err(wb("inf"));
     }
     let past_end = || {
-        count.checked_add(1).ok_or_else(|| {
-            error!(
-                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
-                "integer out of range"
-            )
-        })
+        count
+            .checked_add(1)
+            .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))
     };
     // count * fraction, truncated, clamped below count, plus one.
     let bucket = |num: f64, den: f64, half: (f64, f64)| {
@@ -491,7 +495,11 @@ pub fn width_bucket_float8(op: f64, b1: f64, b2: f64, count: i32) -> Result<i32>
         } else if op < b1 {
             Ok(0)
         } else {
-            Ok(bucket(op - b1, b2 - b1, (op / 2.0 - b1 / 2.0, b2 / 2.0 - b1 / 2.0)))
+            Ok(bucket(
+                op - b1,
+                b2 - b1,
+                (op / 2.0 - b1 / 2.0, b2 / 2.0 - b1 / 2.0),
+            ))
         }
     } else if b1 > b2 {
         if op.is_nan() || op > b1 {
@@ -499,7 +507,11 @@ pub fn width_bucket_float8(op: f64, b1: f64, b2: f64, count: i32) -> Result<i32>
         } else if op <= b2 {
             past_end()
         } else {
-            Ok(bucket(b1 - op, b1 - b2, (b1 / 2.0 - op / 2.0, b1 / 2.0 - b2 / 2.0)))
+            Ok(bucket(
+                b1 - op,
+                b1 - b2,
+                (b1 / 2.0 - op / 2.0, b1 / 2.0 - b2 / 2.0),
+            ))
         }
     } else {
         Err(wb("eq"))
@@ -537,18 +549,19 @@ pub fn in_range_int(val: i64, base: i64, offset: i64, sub: bool, less: bool) -> 
     if offset < 0 {
         return Err(invalid_window_size());
     }
-    let sum = base as i128 + if sub { -(offset as i128) } else { offset as i128 };
+    let sum = base as i128
+        + if sub {
+            -(offset as i128)
+        } else {
+            offset as i128
+        };
     let val = val as i128;
     Ok(if less { val <= sum } else { val >= sum })
 }
 
 pub fn int4inc(v: i32) -> Result<i32> {
-    v.checked_add(1).ok_or_else(|| {
-        error!(
-            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
-            "integer out of range"
-        )
-    })
+    v.checked_add(1)
+        .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))
 }
 pub fn int8inc(v: i64) -> Result<i64> {
     v.checked_add(1)

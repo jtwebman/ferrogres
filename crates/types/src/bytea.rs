@@ -97,28 +97,20 @@ fn hex_encode(b: &[u8]) -> String {
 
 /// The UTF8 character starting at `s[0]`, for error messages.
 fn first_char(s: &[u8]) -> &str {
-    let n = s
-        .iter()
-        .skip(1)
-        .take_while(|&&c| c & 0xC0 == 0x80)
-        .count()
-        + 1;
+    let n = s.iter().skip(1).take_while(|&&c| c & 0xC0 == 0x80).count() + 1;
     std::str::from_utf8(&s[..n]).unwrap_or("?")
 }
 
 fn hex_decode(s: &[u8]) -> Result<Vec<u8>> {
     let digit = |i: usize| -> Result<u8> {
-        (s[i] as char)
-            .to_digit(16)
-            .map(|d| d as u8)
-            .ok_or_else(|| {
-                error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "invalid hexadecimal digit: \"%.*s\"",
-                    first_char(&s[i..]).len() as i32,
-                    first_char(&s[i..])
-                )
-            })
+        (s[i] as char).to_digit(16).map(|d| d as u8).ok_or_else(|| {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid hexadecimal digit: \"%.*s\"",
+                first_char(&s[i..]).len() as i32,
+                first_char(&s[i..])
+            )
+        })
     };
     let mut r = Vec::with_capacity(s.len() / 2);
     let mut i = 0;
@@ -526,7 +518,10 @@ fn out_of_range(v: Option<u64>, e: fn() -> PgError) -> Result<u64> {
 }
 pub fn bytea_int2(b: &[u8]) -> Result<i16> {
     out_of_range(bytea_int(b, 2), || {
-        error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range")
+        error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "smallint out of range"
+        )
     })
     .map(|v| v as i16)
 }
@@ -570,7 +565,10 @@ mod tests {
             "invalid input syntax for type bytea"
         );
         assert_eq!(byteaout(b"\x01\\a", ByteaOutput::Hex), "\\x015c61");
-        assert_eq!(byteaout(b"\x01\\a\xff", ByteaOutput::Escape), "\\001\\\\a\\377");
+        assert_eq!(
+            byteaout(b"\x01\\a\xff", ByteaOutput::Escape),
+            "\\001\\\\a\\377"
+        );
         let enc = |d: &[u8], f: &str| String::from_utf8(binary_encode(d, f.as_bytes()).unwrap());
         assert_eq!(enc(b"abc", "base64").unwrap(), "YWJj");
         assert_eq!(enc(b"ab", "base64").unwrap(), "YWI=");

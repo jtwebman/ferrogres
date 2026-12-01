@@ -8,7 +8,8 @@
 use types::*;
 
 fn regress(f: &str) -> String {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../upstream/src/test/regress");
+    let p =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../upstream/src/test/regress");
     std::fs::read_to_string(p.join(f)).unwrap()
 }
 
@@ -79,14 +80,20 @@ fn like_cases() {
     let sql = regress("sql/strings.sql");
     let mut n = 0;
     for line in sql.lines() {
-        let Some(body) = line.strip_prefix("SELECT ") else { continue };
-        let Some(body) = body.strip_suffix(';') else { continue };
+        let Some(body) = line.strip_prefix("SELECT ") else {
+            continue;
+        };
+        let Some(body) = body.strip_suffix(';') else {
+            continue;
+        };
         if !body.contains("LIKE") {
             continue;
         }
         // Split "expr AS alias, expr as alias, ..." at top level.
         for item in body.split(", ") {
-            let Some(i) = item.rfind(" AS ").or_else(|| item.rfind(" as ")) else { continue };
+            let Some(i) = item.rfind(" AS ").or_else(|| item.rfind(" as ")) else {
+                continue;
+            };
             let (expr, alias) = (&item[..i], item[i + 4..].trim_matches('"'));
             let want = match alias.to_ascii_lowercase().as_str() {
                 "true" | "t" => true,
@@ -108,7 +115,9 @@ fn similar_to_escape_cases() {
     let lines: Vec<&str> = out.lines().collect();
     let mut n = 0;
     for (i, line) in lines.iter().enumerate() {
-        let Some(rest) = line.split(" SIMILAR TO ").nth(1) else { continue };
+        let Some(rest) = line.split(" SIMILAR TO ").nth(1) else {
+            continue;
+        };
         if !line.starts_with("EXPLAIN") {
             continue;
         }

@@ -107,7 +107,11 @@ fn match_text(mut t: &[u8], mut p: &[u8], utf8: bool, lower: bool) -> Result<Lik
     while p.first() == Some(&b'%') {
         p = &p[1..];
     }
-    Ok(if p.is_empty() { Like::True } else { Like::Abort })
+    Ok(if p.is_empty() {
+        Like::True
+    } else {
+        Like::Abort
+    })
 }
 
 /// `textlike` (also `bpcharlike`): `s LIKE pat` in UTF8.

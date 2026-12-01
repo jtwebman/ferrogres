@@ -382,7 +382,11 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     }
     /// float8 bytes to hash: -0 and 0 hash alike (caller), NaNs alike.
     fn fbits(v: f64) -> [u8; 8] {
-        if v.is_nan() { f64::NAN.to_le_bytes() } else { v.to_le_bytes() }
+        if v.is_nan() {
+            f64::NAN.to_le_bytes()
+        } else {
+            v.to_le_bytes()
+        }
     }
     add! {
         "hashbool" => f1!(|v: bool| h32(v as u32)), "hashboolextended" => f2!(|v: bool, s| h32x(v as u32, s)),

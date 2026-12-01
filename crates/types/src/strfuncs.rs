@@ -455,7 +455,8 @@ pub fn unistr(s: &[u8]) -> Result<Vec<u8>> {
     let hex = |b: &[u8], at: usize, n: usize| -> Option<u32> {
         let d = b.get(at..at + n)?;
         d.iter().all(u8::is_ascii_hexdigit).then(|| {
-            d.iter().fold(0, |v, &c| v * 16 + (c as char).to_digit(16).unwrap())
+            d.iter()
+                .fold(0, |v, &c| v * 16 + (c as char).to_digit(16).unwrap())
         })
     };
     let mut out = Vec::with_capacity(s.len());
@@ -480,17 +481,28 @@ pub fn unistr(s: &[u8]) -> Result<Vec<u8>> {
         }
         let (cp, len) = if let Some(v) = hex(s, i + 1, 4) {
             (v, 5)
-        } else if let Some(v) = (s.get(i + 1) == Some(&b'u')).then(|| hex(s, i + 2, 4)).flatten() {
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'u'))
+            .then(|| hex(s, i + 2, 4))
+            .flatten()
+        {
             (v, 6)
-        } else if let Some(v) = (s.get(i + 1) == Some(&b'+')).then(|| hex(s, i + 2, 6)).flatten() {
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'+'))
+            .then(|| hex(s, i + 2, 6))
+            .flatten()
+        {
             (v, 8)
-        } else if let Some(v) = (s.get(i + 1) == Some(&b'U')).then(|| hex(s, i + 2, 8)).flatten() {
+        } else if let Some(v) = (s.get(i + 1) == Some(&b'U'))
+            .then(|| hex(s, i + 2, 8))
+            .flatten()
+        {
             (v, 10)
         } else {
-            return Err(error!(sqlstate::SYNTAX_ERROR, "invalid Unicode escape").hint(
-                "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX.",
-                vec![],
-            ));
+            return Err(
+                error!(sqlstate::SYNTAX_ERROR, "invalid Unicode escape").hint(
+                    "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX.",
+                    vec![],
+                ),
+            );
         };
         if cp == 0 || cp > 0x10FFFF {
             return Err(error!(
@@ -540,7 +552,12 @@ pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
         )
         .hint("For a single \"%%\" use \"%%%%\".", vec![])
     };
-    let out_of_range = || error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range");
+    let out_of_range = || {
+        error!(
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "number is out of range"
+        )
+    };
     let arg0 = || {
         error!(
             sqlstate::INVALID_PARAMETER_VALUE,
