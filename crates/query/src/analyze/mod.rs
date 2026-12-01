@@ -275,6 +275,8 @@ pub(crate) enum ExprKind {
     Other,
     SelectTarget,
     Where,
+    /// COPY FROM's WHERE.
+    CopyWhere,
     JoinOn,
     Having,
     Filter,
@@ -307,6 +309,7 @@ impl ExprKind {
             ExprKind::Other => "unrecognized",
             ExprKind::SelectTarget => "SELECT",
             ExprKind::Where => "WHERE",
+            ExprKind::CopyWhere => "COPY FROM WHERE conditions",
             ExprKind::JoinOn => "JOIN/ON",
             ExprKind::Having => "HAVING",
             ExprKind::Filter => "FILTER",

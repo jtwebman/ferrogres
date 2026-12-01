@@ -77,7 +77,9 @@ struct Opts {
     force_quote: ColSel,
     force_notnull: ColSel,
     force_null: ColSel,
+    convert_select: ColSel,
     encoding: Option<String>,
+    force_array: bool,
     on_error: OnError,
     /// 0 = silent, 1 = default, 2 = verbose
     log_verbosity: u8,
@@ -155,8 +157,14 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
     let mut format: Option<Fmt> = None;
     let (mut freeze, mut header_set, mut on_error_set, mut verb_set, mut reject_set) =
         (None, false, false, false, false);
-    let (mut delim, mut null_print, mut default_print, mut quote, mut escape) =
-        (None::<String>, None::<String>, None::<String>, None::<String>, None::<String>);
+    let mut force_array_set = false;
+    let (mut delim, mut null_print, mut default_print, mut quote, mut escape) = (
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<String>,
+    );
     let mut o = Opts {
         format: Fmt::Text,
         freeze: false,
@@ -169,7 +177,9 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         force_quote: ColSel::None,
         force_notnull: ColSel::None,
         force_null: ColSel::None,
+        convert_select: ColSel::None,
         encoding: None,
+        force_array: false,
         on_error: OnError::Stop,
         log_verbosity: 1,
         reject_limit: 0,
@@ -234,6 +244,15 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                 }
                 *slot = col_sel(d).map_err(|e| pos(e, d))?;
             }
+            "convert_selectively" => {
+                if is_set(&o.convert_select) {
+                    return Err(conflicting(d));
+                }
+                o.convert_select = match &d.arg {
+                    None => ColSel::List(Vec::new()),
+                    _ => col_sel(d).map_err(|e| pos(e, d))?,
+                };
+            }
             "encoding" => {
                 if o.encoding.is_some() {
                     return Err(conflicting(d));
@@ -241,7 +260,11 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                 o.encoding = Some(def_string(d)?);
             }
             "force_array" => {
-                def_bool(d)?;
+                if force_array_set {
+                    return Err(conflicting(d));
+                }
+                force_array_set = true;
+                o.force_array = def_bool(d)?;
             }
             "on_error" => {
                 if on_error_set {
@@ -339,7 +362,10 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                     "cannot specify %s in BINARY mode", what
                 )
             } else {
-                error!(sqlstate::SYNTAX_ERROR, "cannot specify %s in JSON mode", what)
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "cannot specify %s in JSON mode", what
+                )
             });
         }
         Ok(())
@@ -402,7 +428,10 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         });
     }
     let requires_csv = |what: &'static str| {
-        error!(sqlstate::FEATURE_NOT_SUPPORTED, "COPY %s requires CSV mode", what)
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY %s requires CSV mode", what
+        )
     };
     if !csv && quote_given {
         return Err(requires_csv("QUOTE"));
@@ -478,6 +507,12 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
             sqlstate::INVALID_PARAMETER_VALUE,
             "FREEZE",
             "COPY TO",
+        ));
+    }
+    if o.format != Fmt::Json && o.force_array {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY %s can only be used with JSON mode", "FORCE_ARRAY"
         ));
     }
     if o.format == Fmt::Json && is_from {
@@ -697,7 +732,8 @@ fn check_file_privs(stmt: &CopyStmt, ctx: &QueryCtx) -> Result<()> {
     }
     // ponytail: only superusers pass; pg_read_server_files and friends
     // need role membership checks.
-    let hint = "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+    let hint =
+        "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
     Err(if stmt.is_program {
         error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -838,7 +874,8 @@ impl Input<'_> {
     /// `CopyReadLineText`: the next line into `self.line`. True at EOF
     /// (end of data or the `\.` marker).
     fn read_line(&mut self, csv: bool, o: &Opts) -> Result<bool> {
-        let (quotec, escapec) = (o.quote, o.escape);
+        let quotec = o.quote;
+        let escapec = if o.quote == o.escape { 0 } else { o.escape };
         let (mut n, mut in_quote, mut last_esc) = (0usize, false, false);
         let cr_error = |csv: bool| {
             if csv {
@@ -1074,7 +1111,11 @@ fn attrs_text(line: &[u8], o: &Opts, ncols: usize, ndef: bool) -> Result<Vec<Fie
         let idx = out.len();
         out.push(if raw == o.null_print.as_bytes() {
             Field::Null
-        } else if idx < ncols && o.default_print.as_deref().is_some_and(|d| raw == d.as_bytes()) {
+        } else if idx < ncols
+            && o.default_print
+                .as_deref()
+                .is_some_and(|d| raw == d.as_bytes())
+        {
             Field::Default
         } else {
             Field::Val(val)
@@ -1134,9 +1175,7 @@ fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
                 }
                 let c = line[cur];
                 cur += 1;
-                if c == escapec
-                    && cur < line.len()
-                    && (line[cur] == escapec || line[cur] == quotec)
+                if c == escapec && cur < line.len() && (line[cur] == escapec || line[cur] == quotec)
                 {
                     val.push(line[cur]);
                     cur += 1;
@@ -1152,7 +1191,11 @@ fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
         let idx = out.len();
         out.push(if !saw_quote && raw == o.null_print.as_bytes() {
             Field::Null
-        } else if idx < ncols && o.default_print.as_deref().is_some_and(|d| raw == d.as_bytes()) {
+        } else if idx < ncols
+            && o.default_print
+                .as_deref()
+                .is_some_and(|d| raw == d.as_bytes())
+        {
             Field::Default
         } else {
             Field::Val(val)
@@ -1182,7 +1225,10 @@ fn to_utf8(b: Vec<u8>) -> Result<String> {
         let bytes = e.as_bytes();
         let from = u.valid_up_to();
         let to = from + u.error_len().unwrap_or(bytes.len() - from);
-        let hex: Vec<String> = bytes[from..to].iter().map(|b| format!("0x{b:02x}")).collect();
+        let hex: Vec<String> = bytes[from..to]
+            .iter()
+            .map(|b| format!("0x{b:02x}"))
+            .collect();
         error!(
             sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
             "invalid byte sequence for encoding \"%s\": %s",
@@ -1355,7 +1401,11 @@ fn copy_from(
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "COPY %s is not supported yet",
-            if o.format == Fmt::Binary { "BINARY" } else { "JSON" }
+            if o.format == Fmt::Binary {
+                "BINARY"
+            } else {
+                "JSON"
+            }
         ));
     }
     let attrs = cat.columns(relid);
@@ -1363,6 +1413,26 @@ fn copy_from(
     let csv = o.format == Fmt::Csv;
     let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
     let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;
+    let convert: Option<Vec<bool>> = match &o.convert_select {
+        ColSel::None => None,
+        sel => {
+            let mut f = vec![false; attrs.len()];
+            if let ColSel::List(l) = sel {
+                for name in l {
+                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
+                        Some(&i) => f[i] = true,
+                        None => {
+                            return Err(error!(
+                                sqlstate::INVALID_COLUMN_REFERENCE,
+                                "selected column \"%s\" not referenced by COPY", name
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(f)
+        }
+    };
     // WHERE
     let layout: Layout = attrs
         .iter()
@@ -1371,7 +1441,36 @@ fn copy_from(
         .collect();
     let where_expr = match &stmt.where_clause {
         Some(w) => {
-            let e = ps.transform_where_clause(Some(w), "WHERE")?;
+            let e = ps.transform_where_clause(Some(w), "COPY FROM WHERE")?;
+            if let Some(e) = &e {
+                for v in e.vars() {
+                    let name = if v.varattno < 0 {
+                        "system"
+                    } else if attrs[v.varattno as usize - 1].attgenerated != 0 {
+                        "generated"
+                    } else {
+                        continue;
+                    };
+                    let a = cat.attribute(relid, v.varattno);
+                    let colname = a.map_or("", |a| a.attname.as_str()).to_string();
+                    return Err(if name == "system" {
+                        error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "system columns are not supported in COPY FROM WHERE conditions"
+                        )
+                        .detail("Column \"%s\" is a system column.", errors::args![colname])
+                    } else {
+                        error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "generated columns are not supported in COPY FROM WHERE conditions"
+                        )
+                        .detail(
+                            "Column \"%s\" is a generated column.",
+                            errors::args![colname],
+                        )
+                    });
+                }
+            }
             e.map(|e| compile(cat, &e, &layout)).transpose()?
         }
         None => None,
@@ -1514,6 +1613,9 @@ fn copy_from(
                         "missing data for column \"%s\"", &a.attname
                     ));
                 };
+                if convert.as_ref().is_some_and(|c| !c[m]) {
+                    continue;
+                }
                 let mut is_default = false;
                 let mut string: Option<String> = match fld {
                     Field::Null => None,
@@ -1549,13 +1651,7 @@ fn copy_from(
                         Ok(d) => row[m] = Some(d),
                         Err(e) if o.on_error == OnError::Stop => return Err(e),
                         Err(_) => {
-                            soft_error(
-                                o,
-                                &wh,
-                                &mut num_errors,
-                                &mut row_erroneous,
-                                notices,
-                            );
+                            soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
                             if o.on_error == OnError::Ignore {
                                 skip = true;
                                 break;
@@ -1808,6 +1904,57 @@ fn out_csv(s: &str, o: &Opts, mut use_quote: bool, single_attr: bool, out: &mut 
     }
 }
 
+/// `escape_json`.
+fn json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
+            }
+            c => out.extend_from_slice(c.to_string().as_bytes()),
+        }
+    }
+    out.push(b'"');
+}
+
+/// `composite_to_json` for one row of text values.
+// ponytail: scalars by type OID only; arrays, composites and timestamptz
+// come out as strings.
+fn json_row(names: &[String], types: &[storage::Oid], row: &[Option<String>], out: &mut Vec<u8>) {
+    out.push(b'{');
+    for (i, (n, v)) in names.iter().zip(row).enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json_str(n, out);
+        out.push(b':');
+        let Some(v) = v else {
+            out.extend_from_slice(b"null");
+            continue;
+        };
+        match types[i] {
+            16 => out.extend_from_slice(if v == "t" { b"true" } else { b"false" }),
+            20 | 21 | 23 | 26 | 700 | 701 | 1700
+                if v.parse::<f64>().is_ok_and(|f| f.is_finite()) =>
+            {
+                out.extend_from_slice(v.as_bytes())
+            }
+            114 | 3802 => out.extend_from_slice(v.as_bytes()),
+            1114 => json_str(&v.replacen(' ', "T", 1), out),
+            _ => json_str(v, out),
+        }
+    }
+    out.push(b'}');
+}
+
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -1821,7 +1968,7 @@ fn copy_to(
 ) -> Result<u64> {
     let cat = ctx.catalog;
     // The rows as text, from the relation or the query.
-    let (names, rows, force_quote) = if let Some(rv) = &stmt.relation {
+    let (names, rows, force_quote, types) = if let Some(rv) = &stmt.relation {
         let mut ps = ParseState::new(cx);
         let nsitem = ps.add_relation(rv)?;
         let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
@@ -1871,10 +2018,17 @@ fn copy_to(
         let nsp = cat
             .namespace(rel.relnamespace)
             .map_or("", |n| n.nspname.as_str());
-        let cols: Vec<String> = attnums.iter().map(|&i| quote_ident(&attrs[i].attname)).collect();
+        let cols: Vec<String> = attnums
+            .iter()
+            .map(|&i| quote_ident(&attrs[i].attname))
+            .collect();
         let sql = format!(
             "SELECT {} FROM {}{}.{}",
-            if cols.is_empty() { "1".into() } else { cols.join(",") },
+            if cols.is_empty() {
+                "1".into()
+            } else {
+                cols.join(",")
+            },
             if rel.relkind == b'p' { "" } else { "ONLY " },
             quote_ident(nsp),
             quote_ident(name)
@@ -1883,13 +2037,14 @@ fn copy_to(
         let mut raws = parser::raw_parser(&sql, Default::default(), &mut notices)?;
         let r = crate::run(&sql, &raws.remove(0), ctx)?;
         let names = attnums.iter().map(|&i| attrs[i].attname.clone()).collect();
+        let types: Vec<storage::Oid> = attnums.iter().map(|&i| attrs[i].atttypid).collect();
         let fq: Vec<bool> = attnums.iter().map(|&i| fq[i]).collect();
         let rows = if attnums.is_empty() {
             r.rows.into_iter().map(|_| Vec::new()).collect()
         } else {
             r.rows
         };
-        (names, rows, fq)
+        (names, rows, fq, types)
     } else {
         let q = stmt.query.as_ref().unwrap();
         let raw = RawStmt {
@@ -1911,21 +2066,22 @@ fn copy_to(
             ));
         };
         let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+        let types: Vec<storage::Oid> = cols.iter().map(|c| c.type_oid).collect();
         let r = crate::execute(&p, ctx)?;
         let fq = force_flags_query(&o.force_quote, &names)?;
-        (names, r.rows, fq)
+        (names, r.rows, fq, types)
     };
     let csv = o.format == Fmt::Csv;
-    if matches!(o.format, Fmt::Binary | Fmt::Json) {
+    if o.format == Fmt::Binary {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "COPY %s is not supported yet",
-            if o.format == Fmt::Binary { "BINARY" } else { "JSON" }
+            "COPY %s is not supported yet", "BINARY"
         ));
     }
+    let json = o.format == Fmt::Json;
     let mut sink = match &stmt.filename {
         None => {
-            fe.copy_out_start(false, names.len())?;
+            fe.copy_out_start(false, if json { 1 } else { names.len() })?;
             Sink::Fe(fe)
         }
         Some(f) if stmt.is_program => Sink::Prog(spawn_program(f, true)?),
@@ -1962,6 +2118,9 @@ fn copy_to(
     };
     let single = names.len() == 1;
     let mut line = Vec::new();
+    if json && o.force_array {
+        sink.send(b"[\n")?;
+    }
     if o.header.lines > 0 {
         for (i, n) in names.iter().enumerate() {
             if i > 0 {
@@ -1980,6 +2139,16 @@ fn copy_to(
     for r in &rows {
         cancel_check(ctx)?;
         line.clear();
+        if json {
+            if o.force_array {
+                line.push(if count == 0 { b' ' } else { b',' });
+            }
+            json_row(&names, &types, r, &mut line);
+            line.push(b'\n');
+            sink.send(&line)?;
+            count += 1;
+            continue;
+        }
         for (i, v) in r.iter().enumerate() {
             if i > 0 {
                 line.push(o.delim);
@@ -1993,6 +2162,9 @@ fn copy_to(
         line.push(b'\n');
         sink.send(&line)?;
         count += 1;
+    }
+    if json && o.force_array {
+        sink.send(b"]\n")?;
     }
     match sink {
         Sink::Fe(fe) => fe.copy_out_end()?,
@@ -2048,7 +2220,12 @@ pub fn handles(stmt: &Stmt) -> bool {
 }
 
 /// `DoCopy`: run a COPY statement. Notices come back in the result.
-pub fn run(sql: &str, stmt: &CopyStmt, ctx: &QueryCtx, fe: &mut dyn Frontend) -> Result<UtilityResult> {
+pub fn run(
+    sql: &str,
+    stmt: &CopyStmt,
+    ctx: &QueryCtx,
+    fe: &mut dyn Frontend,
+) -> Result<UtilityResult> {
     let cx = Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,

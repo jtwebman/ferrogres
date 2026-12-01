@@ -144,7 +144,12 @@ pub(crate) fn check_checks(
 }
 
 /// `ExecConstraints`, NOT NULL part.
-pub(crate) fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<()> {
+pub(crate) fn check_not_null(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+    row: &Row,
+) -> Result<()> {
     for (a, v) in attrs.iter().zip(row) {
         if a.attnotnull && !a.attisdropped && v.is_none() {
             let mut e = error!(
