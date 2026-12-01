@@ -1202,6 +1202,15 @@ impl CatalogSnapshot {
             {
                 deps.entry(g(4)).or_default().push(g(1));
             }
+            // A view's rule on what its query reads: the view depends on it.
+            if g(0) == PG_REWRITE
+                && g(3) == PG_CLASS
+                && deptype == b'n'
+                && let Some(r) = self.rows.rewrite.iter().find(|r| r.oid == g(1))
+                && r.ev_class != g(4)
+            {
+                deps.entry(g(4)).or_default().push(r.ev_class);
+            }
         }
         fn visit(
             deps: &std::collections::HashMap<Oid, Vec<Oid>>,

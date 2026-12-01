@@ -86,7 +86,7 @@ mod inherit;
 mod inline;
 pub mod nodes;
 pub mod plan;
-mod rewrite;
+pub(crate) mod rewrite;
 pub mod spi;
 mod tablecmds;
 pub mod utility;

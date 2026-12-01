@@ -438,3 +438,62 @@ fn rewrite_target_view(
     };
     Ok(())
 }
+
+/// `relation_is_updatable`: the `1 << CmdType` bits of the commands
+/// `reloid` supports (no rules other than views' `_RETURN`, no triggers,
+/// no foreign tables yet). `cols`: only these columns (attnums) count.
+pub(crate) fn relation_is_updatable(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    reloid: Oid,
+    outer: &mut Vec<Oid>,
+    cols: Option<&[i16]>,
+) -> Result<i32> {
+    const ALL_EVENTS: i32 = (1 << 2) | (1 << 3) | (1 << 4);
+    let Some(rel) = cat.rel(reloid) else {
+        return Ok(0);
+    };
+    if outer.contains(&reloid) {
+        return Ok(0);
+    }
+    match rel.relkind {
+        b'r' | b'p' => return Ok(ALL_EVENTS),
+        b'v' => {}
+        _ => return Ok(0),
+    }
+    let vq = view_query(cat, sp, reloid)?;
+    if crate::view::not_auto_updatable(&vq, false).is_some() {
+        return Ok(0);
+    }
+    let [JoinNode::Rel(b)] = vq.jointree.fromlist[..] else {
+        return Ok(0);
+    };
+    // view_cols_are_auto_updatable, as (view attnum, base attnum).
+    let mut updatable: Vec<(i16, i16)> = Vec::new();
+    for t in vq.target_list.iter().filter(|t| !t.resjunk) {
+        if crate::view::col_updatable(b, t).is_none()
+            && let Expr::Var(v) = &t.expr
+            && cols.is_none_or(|c| c.contains(&t.resno))
+        {
+            updatable.push((t.resno, v.varattno));
+        }
+    }
+    let mut events = if updatable.is_empty() {
+        1 << 4
+    } else {
+        ALL_EVENTS
+    };
+    if let RteKind::Relation {
+        relid,
+        relkind: b'v',
+        ..
+    } = vq.rtable[b - 1].kind
+    {
+        let base_cols: Vec<i16> = updatable.iter().map(|c| c.1).collect();
+        outer.push(reloid);
+        let r = relation_is_updatable(cat, sp, relid, outer, Some(&base_cols));
+        outer.pop();
+        events &= r?;
+    }
+    Ok(events)
+}

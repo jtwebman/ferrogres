@@ -136,6 +136,34 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid))))
         }
         // namespace.c (the session checked the temp namespace at statement start)
+        // misc.c
+        "pg_relation_is_updatable" => Scalar(|cx, a| {
+            let oid = a[0].as_ref().unwrap().as_oid();
+            let e = crate::rewrite::relation_is_updatable(
+                cx.io.cat,
+                cx.io.sp,
+                oid,
+                &mut Vec::new(),
+                None,
+            )?;
+            Ok(Some(Datum::from_i32(e)))
+        }),
+        "pg_column_is_updatable" => Scalar(|cx, a| {
+            let oid = a[0].as_ref().unwrap().as_oid();
+            let attnum = a[1].as_ref().unwrap().as_i16();
+            if attnum <= 0 {
+                return Ok(Some(Datum::from_bool(false)));
+            }
+            let e = crate::rewrite::relation_is_updatable(
+                cx.io.cat,
+                cx.io.sp,
+                oid,
+                &mut Vec::new(),
+                Some(&[attnum]),
+            )?;
+            // UPDATE and DELETE both.
+            Ok(Some(Datum::from_bool(e & 20 == 20)))
+        }),
         "pg_my_temp_schema" => Scalar(|cx, _| {
             let t = cx.env()?.session.temp.get();
             Ok(Some(Datum::from_oid(t.map_or(0, |t| t.nsp))))

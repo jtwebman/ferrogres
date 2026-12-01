@@ -1369,8 +1369,11 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{AGGREF :aggfnoid 1}").unwrap_err();
-        assert_eq!(e.message.render(), "node type AGGREF is not supported yet");
+        let e = string_to_node("{FIELDSELECT :arg <>}").unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "node type FIELDSELECT is not supported yet"
+        );
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
             e.message
