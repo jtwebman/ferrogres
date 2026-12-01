@@ -9,6 +9,7 @@ use parser::ast::{self, CoercionForm, JoinType, TableRef};
 use storage::Oid;
 use types::typoid::{INT8, TEXT};
 
+const HASH_AM_OID: Oid = 405;
 const BT_LESS: i16 = 1;
 const BT_EQUAL: i16 = 3;
 const BT_GREATER: i16 = 5;
@@ -645,7 +646,8 @@ impl ParseState<'_> {
         Ok(())
     }
 
-    /// `get_sort_group_operators` via the type's default btree opclass:
+    /// `get_sort_group_operators` via the type's default btree (or, for
+    /// equality, hash) opclass:
     /// `(lt, eq, gt)`.
     fn sort_group_operators(
         &self,
@@ -666,6 +668,17 @@ impl ParseState<'_> {
                 (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
             })
             .unwrap_or((0, 0, 0));
+        // typcache.c: equality from the hash opclass if btree has none.
+        let mut ops = ops;
+        if ops.1 == 0
+            && let Some(o) = cat
+                .default_opclass(t, HASH_AM_OID)?
+                .and_then(|o| cat.opclass(o))
+        {
+            ops.1 = cat
+                .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
+                .map_or(0, |a| a.amopopr);
+        }
         if (need_lt && ops.0 == 0) || (need_gt && ops.2 == 0) {
             return Err(self.pos(
                 error!(

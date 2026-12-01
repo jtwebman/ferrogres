@@ -217,7 +217,13 @@ const QUERIES: &[&str] = &[
     "select max(x), min(x) from (values ('b'), ('a'), (null), ('c')) v(x)",
     "select count(*) from pg_class group by relkind having relkind = 'r'",
     "select 1 from pg_class group by relkind order by 1 limit 1",
+    "select relkind from pg_class group by relkind order by count(*) desc, 1",
+    "select count(*) from pg_class order by count(*)",
+    "select relkind, count(*) from pg_class group by relkind order by relkind using >",
+    "select relkind, max(relnatts) from pg_class group by relkind order by max(relnatts) + 1, 1",
+    "select relnamespace, relkind, count(*) from pg_class group by relkind, relnamespace order by relkind desc, relnamespace",
     // aggregate errors
+    "select count(distinct xmin) from pg_class",
     "select count(*) from pg_class where count(*) > 1",
     "select relname from pg_class group by relkind",
     "select relname, count(*) from pg_class",

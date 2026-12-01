@@ -648,6 +648,36 @@ fn writes() {
     }
 }
 
+/// `sql/aggregates.sql` through `difftest`, simple and extended protocol,
+/// each on fresh folders: zero differences.
+#[test]
+fn aggregates() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/aggregates.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin, if extended { 'b' } else { 'a' });
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "aggregates.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 80, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// Two sessions on each server: uncommitted changes are invisible to the
 /// other session until commit, REPEATABLE READ keeps its snapshot, and a
 /// concurrent update is a serialization failure. Same replies as stock.
