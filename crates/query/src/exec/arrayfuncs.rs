@@ -5,6 +5,7 @@
 //! `types`.
 
 use super::funcs::{FnCx, Native, Rows};
+use super::record;
 use super::typeio::{self, elem_info};
 use errors::{Result, error, sqlstate};
 use storage::Oid;
@@ -89,8 +90,21 @@ pub fn native(prosrc: &str) -> Option<Native> {
             out(shuffle(cx, x, n, false)?, &e)
         }),
         "array_unnest" => Set(|cx, a| {
-            let (x, _) = decode(cx, a[0].as_ref().unwrap())?;
-            Ok(Box::new(x.items.into_iter().map(|v| Ok(vec![v]))))
+            let (x, e) = decode(cx, a[0].as_ref().unwrap())?;
+            // In FROM a composite element is expanded into its columns.
+            let cat = cx.io.cat;
+            let split = !cx.scalar && cat.typ(e.typ).is_some_and(|t| t.typtype == b'c');
+            let width = cat.columns(cat.typ(e.typ).map_or(0, |t| t.typrelid)).len();
+            let rows = x
+                .items
+                .into_iter()
+                .map(|v| match (split, v) {
+                    (true, Some(d)) => Ok(record::deform(cat, &d)?.vals),
+                    (true, None) => Ok(vec![None; width]),
+                    (false, v) => Ok(vec![v]),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
         }),
         "generate_subscripts" | "generate_subscripts_nodir" => Set(generate_subscripts),
         _ => return None,
