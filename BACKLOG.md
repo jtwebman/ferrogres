@@ -430,7 +430,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
 
 ### P1-54 query — SQL/JSON and json functions needing the executor
-- status: doing (slice 1 done; slice 2: SQL/JSON constructors, IS JSON, JSON_EXISTS/QUERY/VALUE, JSON_TABLE — agent p1-sqljson)
+- status: todo (slices 1+2 done; left: JSON_TABLE (table-function RTE + scan + EXPLAIN + deparse; grammar/AST ready), jspIsMutable, JSON_ARRAY(query) orig_query in views, NULL-input coercion, soft errors for DEFAULT ON ERROR)
 - deps: P1-45, P1-42
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
@@ -731,6 +731,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: MERGE INTO target USING source ON cond WHEN MATCHED [AND …] THEN UPDATE/DELETE/DO NOTHING, WHEN NOT MATCHED [BY TARGET] … THEN INSERT, WHEN NOT MATCHED BY SOURCE …, RETURNING with `merge_action()`, OLD/NEW (`parse_merge.c`, `nodeModifyTable.c` ExecMerge), the join planning (target outer-joined to source), triggers/constraints/partition routing/RLS hooks we have, stock's errors (`MERGE command cannot affect row a second time`, …), EXPLAIN (`Merge on t`), PREPARE of MERGE. ~200 regress errors.
 - done when: `merge.sql` core cases match stock.
 
+### P1-97 crash and cross-cutting fixes
+- status: doing (agent p1-fixes)
+- deps: —
+- owns: crates/query, crates/server
+- do: `unnest()` of a composite-type array crashes the server (found by P1-54) — fix and make sure no query input can panic a connection thread (catch_unwind at the connection boundary returning an internal error, like stock's elog(ERROR), if not already); extended-protocol Describe of EXPLAIN returns NoData instead of a "QUERY PLAN" RowDescription (several agents had to run tests simple-only); window-clause deparse parens in EXPLAIN (`PARTITION BY ((i.i % 2))` vs stock); aggregate ORDER BY not shown in EXPLAIN VERBOSE; `FROM (VALUES …) t(a)` should plan as a Values Scan, not a subquery scan.
+- done when: those cases match stock and the affected stock tests can run in both protocols.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -848,6 +855,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-54 slice 2 SQL/JSON (`analyze/sqljson*.rs`, `exec/sqljson.rs`, `jsondeparse.rs`): JSON_OBJECT/ARRAY (+subquery), JSON_OBJECTAGG/ARRAYAGG (ORDER BY, FILTER, OVER), RETURNING … FORMAT JSON, NULL/ABSENT ON NULL, UNIQUE KEYS, IS JSON, JSON()/JSON_SCALAR/JSON_SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, RETURNING coercion, wrappers, quotes, ON EMPTY/ERROR); stored-tree read/write + viewdef/EXPLAIN deparse; convert_to. `tests/sql/sqljson.sql`, `sqljson_queryfuncs.sql` 0 diffs (simple protocol). JSON_TABLE not done. Found: unnest(composite[]) crashes → P1-97.
 - P1-84 slice 1 merge join (`exec/mergejoin.rs`, stock's state machine incl. mark/restore and read-ahead, inner/left/right/full), merge paths in `plan/joinpath.rs` (explicit Sorts or presorted index scans) chosen by stock's costs, computed sort keys for expression merge clauses, join order satisfying ORDER BY skips the top Sort (no LIMIT yet). `enable_mergejoin` back on in hashjoin/explainanalyze/hashagg/merge tests. `tests/sql/mergejoin.sql` ~120 stmts 0 diffs.
 - P1-54 slice 1 json executor (`exec/jsonfuncs.rs`): json/jsonb SRFs (each/array_elements/object_keys, jsonb_path_query[_tz], populate/to_record[set] with column definition lists), jsonb_path_* scalars, to_json/to_jsonb/row_to_json/array_to_json via ToJsonHooks, json[b]_build_*/object, json[b]_agg/object_agg (+strict/unique, as window fns), jsonb subscripting incl. UPDATE assignment; analyzer: coldef lists (`RangeTblFunction.coldefs`, not yet in stored trees), record SRFs in the select list, `(f(x)).col`, `(x).name` as `name(x)`; anonymous records carry column names (record trailer format changed). `tests/sql/json_exec.sql` 2,495 stmts of json/jsonb/jsonb_jsonpath 0 diffs (both protocols); 27 stmts left (GIN, pg_column_size, row_security_active, jsonpath precision WARNINGs in types).
 - P1-96 MERGE: all WHEN forms (MATCHED / NOT MATCHED [BY TARGET|SOURCE], conditions, DO NOTHING), INSERT forms, stock's analysis errors and per-action ACLs, target joined to source (inner/right/left/full by actions), first matching action wins, triggers in stock's order, constraints, partition routing + cross-partition UPDATE, RETURNING with merge_action(), `MERGE n`, EXPLAIN `Merge on` + ANALYZE Tuples line, PREPARE and PL/pgSQL. `tests/sql/merge.sql` (most of upstream merge.sql) 0 diffs.
