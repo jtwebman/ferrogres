@@ -437,7 +437,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: json.sql/jsonb.sql/sqljson*.sql pass through pg_regress (or their remaining diffs are other features).
 
 ### P1-55 PL/pgSQL (pulled forward from Phase 4)
-- status: todo
+- status: doing (agent p1-plpgsql)
 - deps: P1-50
 - owns: crates/plpgsql (new), crates/query (SPI-like interface), crates/parser (PL/pgSQL expression/assign parse modes)
 - do: port `src/pl/plpgsql` (pl_gram.y, pl_scanner.c, pl_comp.c, pl_exec.c, pl_funcs.c): validator at CREATE (stock checks body syntax at CREATE FUNCTION), DO blocks, all statements (assign, IF/CASE/LOOP/WHILE/FOR (int, query, cursor, FOREACH), EXIT/CONTINUE, RETURN [NEXT|QUERY], RAISE with all options, PERFORM, EXECUTE [USING], GET DIAGNOSTICS, cursors, exception blocks with subtransactions → needs P2-7 or a lighter rollback), triggers later (with CREATE TRIGGER), exact error CONTEXT lines (`PL/pgSQL function %s line %d at %s`). Needs the parser's PL/pgSQL parse modes (P1-4b left them out).
