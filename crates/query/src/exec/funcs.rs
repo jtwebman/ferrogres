@@ -602,19 +602,6 @@ fn setseed(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     Ok(Some(Datum::ByVal(0)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Prng;
-
-    /// Stock 19.0: `select setseed(0.5); select random(), random();`
-    #[test]
-    fn prng_matches_stock() {
-        let mut p = Prng::seed((((1u64 << 52) - 1) as f64 * 0.5) as i64 as u64);
-        assert_eq!(p.double().to_string(), "0.9851677175347999");
-        assert_eq!(p.double().to_string(), "0.825301858027981");
-    }
-}
-
 /// The Rust stand-in for a C-language function, by `(probin, prosrc)`:
 /// the regression suite's `regress.so` symbols we have (regress.c).
 pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
@@ -632,4 +619,17 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prng;
+
+    /// Stock 19.0: `select setseed(0.5); select random(), random();`
+    #[test]
+    fn prng_matches_stock() {
+        let mut p = Prng::seed((((1u64 << 52) - 1) as f64 * 0.5) as i64 as u64);
+        assert_eq!(p.double().to_string(), "0.9851677175347999");
+        assert_eq!(p.double().to_string(), "0.825301858027981");
+    }
 }

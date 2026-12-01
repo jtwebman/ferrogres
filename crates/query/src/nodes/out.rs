@@ -384,10 +384,7 @@ fn node(s: &mut String, e: &Expr) {
         }
         Expr::Param(p) => param(s, p),
         // Rejected wherever an expression is stored (DEFAULT, CHECK).
-        Expr::Aggref(_)
-        | Expr::WindowFunc(_)
-        | Expr::SubLink(_)
-        | Expr::SubPlan(_) => {
+        Expr::Aggref(_) | Expr::WindowFunc(_) | Expr::SubLink(_) | Expr::SubPlan(_) => {
             unreachable!("aggregates and subqueries are not stored yet")
         }
     }
@@ -504,8 +501,7 @@ pub fn query_to_string(
     if sublinks {
         return Err(unstorable("subqueries"));
     }
-    if q
-        .jointree
+    if q.jointree
         .fromlist
         .iter()
         .any(|j| !matches!(j, JoinNode::Rel(_)))
@@ -605,9 +601,7 @@ pub fn query_to_string(
     }
     s.push_str(" :quals ");
     opt(&mut s, q.jointree.quals.as_ref());
-    s.push_str(
-        "} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ",
-    );
+    s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
     list(&mut s, &q.target_list, target_entry);
     s.push_str(
         " :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> \

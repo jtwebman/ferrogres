@@ -549,6 +549,7 @@ impl Cx<'_> {
     }
 
     /// `func_get_detail`.
+    #[allow(clippy::too_many_arguments)]
     fn func_get_detail(
         &self,
         funcname: &[String],

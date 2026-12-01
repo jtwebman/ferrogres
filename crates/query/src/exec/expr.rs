@@ -173,9 +173,9 @@ pub enum SetImpl {
 pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
     Ok(match implementation(cat, f.funcid)?.0 {
         Impl::Native(Native::Set(_)) => true,
-        Impl::Sql => cat.proc(f.funcid).is_some_and(|p| {
-            super::sqlfunc::result_columns(cat, p, f.funcresulttype).is_some()
-        }),
+        Impl::Sql => cat
+            .proc(f.funcid)
+            .is_some_and(|p| super::sqlfunc::result_columns(cat, p, f.funcresulttype).is_some()),
         _ => false,
     })
 }
@@ -460,14 +460,16 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             if o.kind == OpKind::Op
                 && let (Impl::Sql, strict) = implementation(cat, o.opfuncid)?
             {
-                return Ok(ExprState::SqlFunc(Box::new(super::sqlfunc::SqlFnCall::new(
-                    o.opfuncid,
-                    o.opresulttype,
-                    o.inputcollid,
-                    strict,
-                    all(&o.args)?,
-                    o.args.iter().map(Expr::typ).collect(),
-                ))));
+                return Ok(ExprState::SqlFunc(Box::new(
+                    super::sqlfunc::SqlFnCall::new(
+                        o.opfuncid,
+                        o.opresulttype,
+                        o.inputcollid,
+                        strict,
+                        all(&o.args)?,
+                        o.args.iter().map(Expr::typ).collect(),
+                    ),
+                )));
             }
             if o.kind == OpKind::Op
                 && let (Impl::Native(Native::Scalar(func)), strict) =

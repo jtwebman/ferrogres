@@ -33,7 +33,11 @@ const MAX_DEPTH: u32 = 40;
 /// The declared result columns of a function returning a row
 /// (`get_func_result_type`): `(type, typmod)` each, `None` for a dropped
 /// column. `None` overall when unknown (RECORD without OUT parameters).
-pub(crate) fn result_columns(cat: &CatalogSnapshot, p: &PgProc, rettype: Oid) -> Option<Vec<Option<(Oid, i32)>>> {
+pub(crate) fn result_columns(
+    cat: &CatalogSnapshot,
+    p: &PgProc,
+    rettype: Oid,
+) -> Option<Vec<Option<(Oid, i32)>>> {
     if let Some(t) = cat.typ(rettype).filter(|t| t.typrelid != 0) {
         return Some(
             cat.columns(t.typrelid)
@@ -101,7 +105,13 @@ pub(crate) fn check_retval(
         .filter(|t| !t.resjunk)
         .enumerate()
         .map(|(i, t)| {
-            crate::analyze::var(1, i as i16 + 1, t.expr.typ(), t.expr.typmod(), t.expr.collation())
+            crate::analyze::var(
+                1,
+                i as i16 + 1,
+                t.expr.typ(),
+                t.expr.typmod(),
+                t.expr.collation(),
+            )
         })
         .collect();
     let coerce = |v: &Expr, t: Oid, typmod: i32| -> Result<Option<Expr>> {
@@ -162,8 +172,9 @@ pub(crate) fn check_retval(
     let mut exprs = Vec::new();
     for (i, v) in vars.iter().enumerate() {
         let Some(&(t, typmod)) = want.next() else {
-            return Err(mismatch(cx, rettype)
-                .detail("Final statement returns too many columns.", vec![]));
+            return Err(
+                mismatch(cx, rettype).detail("Final statement returns too many columns.", vec![])
+            );
         };
         match coerce(v, t, typmod)? {
             Some(e) => exprs.push(e),
@@ -180,12 +191,11 @@ pub(crate) fn check_retval(
         }
     }
     if want.next().is_some() {
-        return Err(mismatch(cx, rettype).detail("Final statement returns too few columns.", vec![]));
+        return Err(
+            mismatch(cx, rettype).detail("Final statement returns too few columns.", vec![])
+        );
     }
-    Ok(Some(Projection {
-        exprs,
-        tuple: true,
-    }))
+    Ok(Some(Projection { exprs, tuple: true }))
 }
 
 /// Add a `CONTEXT` line (errcontext stacks them, innermost first).
@@ -288,7 +298,13 @@ impl Body {
         let mut result = None;
         if i + 1 == self.len() && !self.proc_is_void() {
             let cols = result_columns(cat, &self.proc, self.rettype);
-            let pr = check_retval(&cx, Some(&query), self.rettype, cols.as_deref(), self.proc.prokind)?;
+            let pr = check_retval(
+                &cx,
+                Some(&query),
+                self.rettype,
+                cols.as_deref(),
+                self.proc.prokind,
+            )?;
             if let Some(pr) = pr {
                 let tl = if query.command_type == CmdType::Select {
                     &query.target_list
@@ -409,7 +425,9 @@ impl SqlFnCall {
             collation: self.inputcollid,
         };
         let src = match cat.proc_sqlbody(p.oid) {
-            Some(Some(b)) => Source::Stored(crate::nodes::read::string_to_body(b).map_err(startup)?),
+            Some(Some(b)) => {
+                Source::Stored(crate::nodes::read::string_to_body(b).map_err(startup)?)
+            }
             Some(None) => {
                 return Err(startup(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -470,7 +488,10 @@ impl SqlFnCall {
                 "SQL functions returning rows outside FROM",
             ));
         }
-        Ok(rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()))
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten()))
     }
 
     /// A set-returning (or row-returning) call: all its rows.
@@ -523,7 +544,9 @@ impl SqlFnCall {
                 snap.curcid = cx.xact.command_id(false);
             }
             let last = i + 1 == n;
-            let rows = self.run_statement(&p, cx, &snap, &vals, last && !all).map_err(ctx)?;
+            let rows = self
+                .run_statement(&p, cx, &snap, &vals, last && !all)
+                .map_err(ctx)?;
             if last && let Some((exprs, tuple)) = &p.result {
                 let mut res = Vec::with_capacity(rows.len());
                 // The projection evaluates over the statement's row only.

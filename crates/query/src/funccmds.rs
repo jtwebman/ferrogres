@@ -39,16 +39,46 @@ const INTERNAL: Oid = 2281;
 /// The `regress.so` symbols (src/test/regress/regress.c), for the C
 /// validator.
 const REGRESS_SYMBOLS: &[&str] = &[
-    "interpt_pp", "overpaid", "widget_in", "widget_out", "pt_in_widget", "reverse_name",
-    "trigger_return_old", "int44in", "int44out", "test_canonicalize_path", "make_tuple_indirect",
-    "expanded_record_identity", "expanded_record_info", "expanded_record_field_text",
-    "make_tuple_unversioned", "get_environ", "regress_setenv", "wait_pid", "test_atomic_ops",
-    "test_fdw_handler", "test_fdw_connection", "is_catalog_text_unique_index_oid",
-    "test_support_func", "test_inline_in_from_support_func", "test_opclass_options_func",
-    "test_enc_setup", "test_enc_conversion", "test_bytea_to_text", "test_text_to_bytea",
-    "test_mblen_func", "test_text_to_wchars", "test_wchars_to_text", "test_valid_server_encoding",
-    "binary_coercible", "test_relpath", "test_translation", "test_instr_time",
-    "test_pglz_compress", "test_pglz_decompress", "test_pg_locale_apis",
+    "interpt_pp",
+    "overpaid",
+    "widget_in",
+    "widget_out",
+    "pt_in_widget",
+    "reverse_name",
+    "trigger_return_old",
+    "int44in",
+    "int44out",
+    "test_canonicalize_path",
+    "make_tuple_indirect",
+    "expanded_record_identity",
+    "expanded_record_info",
+    "expanded_record_field_text",
+    "make_tuple_unversioned",
+    "get_environ",
+    "regress_setenv",
+    "wait_pid",
+    "test_atomic_ops",
+    "test_fdw_handler",
+    "test_fdw_connection",
+    "is_catalog_text_unique_index_oid",
+    "test_support_func",
+    "test_inline_in_from_support_func",
+    "test_opclass_options_func",
+    "test_enc_setup",
+    "test_enc_conversion",
+    "test_bytea_to_text",
+    "test_text_to_bytea",
+    "test_mblen_func",
+    "test_text_to_wchars",
+    "test_wchars_to_text",
+    "test_valid_server_encoding",
+    "binary_coercible",
+    "test_relpath",
+    "test_translation",
+    "test_instr_time",
+    "test_pglz_compress",
+    "test_pglz_decompress",
+    "test_pg_locale_apis",
 ];
 
 /// Whether `probin` names the regression suite's `regress` library.
@@ -132,7 +162,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     if writes && ctx.read_only {
         return Err(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
-            "cannot execute %s in a read-only transaction", tag(stmt)
+            "cannot execute %s in a read-only transaction",
+            tag(stmt)
         ));
     }
     match stmt {
@@ -203,12 +234,10 @@ fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
     match r.roletype {
         R::CString => {
             let n = r.rolename.as_deref().unwrap_or_default();
-            ctx.catalog.authid_by_name(n).map(|a| a.oid).ok_or_else(|| {
-                error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "role \"%s\" does not exist", n
-                )
-            })
+            ctx.catalog
+                .authid_by_name(n)
+                .map(|a| a.oid)
+                .ok_or_else(|| error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n))
         }
         R::Public => Err(error!(
             sqlstate::RESERVED_NAME,
@@ -292,11 +321,15 @@ pub(crate) fn format_procedure(cx: &Cx, oid: Oid) -> String {
         .iter()
         .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
         .is_some_and(|f| f.oid == oid);
-    let quote = |s: &str| String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned();
+    let quote =
+        |s: &str| String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned();
     let mut s = if visible {
         quote(&p.proname)
     } else {
-        let nsp = cx.cat.namespace(p.pronamespace).map_or("", |n| n.nspname.as_str());
+        let nsp = cx
+            .cat
+            .namespace(p.pronamespace)
+            .map_or("", |n| n.nspname.as_str());
         format!("{}.{}", quote(nsp), quote(&p.proname))
     };
     let args: Vec<String> = p.proargtypes.iter().map(|&t| cx.format_type(t)).collect();
@@ -432,7 +465,9 @@ fn support(cx: &Cx, ctx: &QueryCtx, d: &DefElem) -> Result<Oid> {
         _ => Vec::new(),
     };
     let nm: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (cands, _) = cx.cat.func_candidates(cx.sp, &nm, Some(1), Default::default())?;
+    let (cands, _) = cx
+        .cat
+        .func_candidates(cx.sp, &nm, Some(1), Default::default())?;
     let found = cands
         .iter()
         .find(|c| c.args == [INTERNAL] && cx.cat.proc(c.oid).is_some_and(|p| p.prokind != b'p'));
@@ -461,7 +496,11 @@ fn support(cx: &Cx, ctx: &QueryCtx, d: &DefElem) -> Result<Oid> {
 }
 
 /// `update_proconfig_value`: `name=value` entries.
-fn proconfig(ctx: &QueryCtx, mut cur: Option<Vec<String>>, set: &[&ast::VariableSetStmt]) -> Result<Option<Vec<String>>> {
+fn proconfig(
+    ctx: &QueryCtx,
+    mut cur: Option<Vec<String>>,
+    set: &[&ast::VariableSetStmt],
+) -> Result<Option<Vec<String>>> {
     use ast::VariableSetKind as K;
     for s in set {
         let name = s.name.clone().unwrap_or_default().to_lowercase();
@@ -547,7 +586,11 @@ fn interpret_parameters(
         )
     };
     for (i, fp) in params.iter().enumerate() {
-        let mode = if fp.mode == M::Default { M::In } else { fp.mode };
+        let mode = if fp.mode == M::Default {
+            M::In
+        } else {
+            fp.mode
+        };
         let t = &fp.arg_type;
         let toid = match lookup_type(cx, t)? {
             Some((o, shell)) => {
@@ -625,7 +668,9 @@ fn interpret_parameters(
             var_count += 1;
             let ok = matches!(
                 toid,
-                catalog::pseudo::ANYARRAY | catalog::pseudo::ANYCOMPATIBLEARRAY | catalog::pseudo::ANY
+                catalog::pseudo::ANYARRAY
+                    | catalog::pseudo::ANYCOMPATIBLEARRAY
+                    | catalog::pseudo::ANY
             ) || cx.cat.element_type(toid) != 0;
             if !ok {
                 return Err(invalid("VARIADIC parameter must be an array", fp.location));
@@ -642,7 +687,11 @@ fn interpret_parameters(
         match fp.name.as_deref().filter(|n| !n.is_empty()) {
             Some(n) => {
                 for prev in &params[..i] {
-                    let pm = if prev.mode == M::Default { M::In } else { prev.mode };
+                    let pm = if prev.mode == M::Default {
+                        M::In
+                    } else {
+                        prev.mode
+                    };
                     let in_ = |m: M| matches!(m, M::In | M::Variadic);
                     let out = |m: M| matches!(m, M::Out | M::Table);
                     if (in_(mode) && out(pm)) || (in_(pm) && out(mode)) {
@@ -713,7 +762,12 @@ fn is_polymorphic(t: Oid) -> bool {
 /// `check_valid_polymorphic_signature` / `check_valid_internal_signature`.
 fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
     use catalog::pseudo::*;
-    let fam1 = |t: Oid| matches!(t, ANYELEMENT | ANYARRAY | ANYNONARRAY | ANYENUM | ANYRANGE | ANYMULTIRANGE);
+    let fam1 = |t: Oid| {
+        matches!(
+            t,
+            ANYELEMENT | ANYARRAY | ANYNONARRAY | ANYENUM | ANYRANGE | ANYMULTIRANGE
+        )
+    };
     let fam2 = |t: Oid| {
         matches!(
             t,
@@ -903,7 +957,9 @@ fn create_function(
                 }
                 *slot = Some(d);
             }
-            "transform" => return Err(cx.pos(crate::analyze::not_supported("TRANSFORM"), d.location)),
+            "transform" => {
+                return Err(cx.pos(crate::analyze::not_supported("TRANSFORM"), d.location));
+            }
             _ => {
                 if !common.take(cx, s.is_procedure, d)? {
                     return Err(error!(
@@ -948,7 +1004,10 @@ fn create_function(
         Some(d) => {
             let c = num_arg(d)?;
             if c <= 0.0 {
-                return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "COST must be positive"));
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "COST must be positive"
+                ));
             }
             c
         }
@@ -958,13 +1017,20 @@ fn create_function(
         Some(d) => {
             let r = num_arg(d)?;
             if r <= 0.0 {
-                return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "ROWS must be positive"
+                ));
             }
             r
         }
         None => -1.0,
     };
-    let support_oid = common.support.map(|d| support(cx, ctx, d)).transpose()?.unwrap_or(0);
+    let support_oid = common
+        .support
+        .map(|d| support(cx, ctx, d))
+        .transpose()?
+        .unwrap_or(0);
     if leakproof && !ctx.superuser {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -974,7 +1040,14 @@ fn create_function(
 
     let params = interpret_parameters(cx, &s.parameters, lang_oid, s.is_procedure, notices)?;
     let (rettype, retset) = if s.is_procedure {
-        (if params.required != 0 { params.required } else { VOID }, false)
+        (
+            if params.required != 0 {
+                params.required
+            } else {
+                VOID
+            },
+            false,
+        )
     } else if let Some(rt) = &s.return_type {
         // compute_return_type
         let names: Vec<&str> = rt.names.iter().map(String::as_str).collect();
@@ -1229,7 +1302,13 @@ fn create_function(
 }
 
 /// ProcedureCreate's checks before replacing `old` with `new`.
-fn check_replace(cx: &Cx, ctx: &QueryCtx, old: &PgProc, new: &ProcDef, params: &Params) -> Result<()> {
+fn check_replace(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    old: &PgProc,
+    new: &ProcDef,
+    params: &Params,
+) -> Result<()> {
     check_owner(ctx, old)?;
     if old.prokind != new.kind {
         let detail = match old.prokind {
@@ -1250,7 +1329,12 @@ fn check_replace(cx: &Cx, ctx: &QueryCtx, old: &PgProc, new: &ProcDef, params: &
     } else {
         "DROP FUNCTION"
     };
-    let hint = |e: PgError| e.hint("Use %s %s first.", args![dropcmd, format_procedure(cx, old.oid)]);
+    let hint = |e: PgError| {
+        e.hint(
+            "Use %s %s first.",
+            args![dropcmd, format_procedure(cx, old.oid)],
+        )
+    };
     if new.rettype != old.prorettype || new.retset != old.proretset {
         let e = if new.kind == b'p' {
             error!(
@@ -1344,15 +1428,19 @@ fn check_replace(cx: &Cx, ctx: &QueryCtx, old: &PgProc, new: &ProcDef, params: &
 
 /// The language validators (`fmgr_internal_validator`,
 /// `fmgr_c_validator`, `fmgr_sql_validator`).
-fn validate(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, oid: Oid, body: Option<&Vec<Query>>) -> Result<()> {
+fn validate(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    oid: Oid,
+    body: Option<&Vec<Query>>,
+) -> Result<()> {
     let p = cat.proc(oid).unwrap();
     match p.prolang {
         INTERNAL_LANGUAGE_ID => {
-            let known = cat
-                .rows
-                .proc
-                .iter()
-                .any(|q| q.prolang == INTERNAL_LANGUAGE_ID && q.oid < 16384 && q.prosrc == p.prosrc);
+            let known = cat.rows.proc.iter().any(|q| {
+                q.prolang == INTERNAL_LANGUAGE_ID && q.oid < 16384 && q.prosrc == p.prosrc
+            });
             if !known {
                 return Err(error!(
                     sqlstate::UNDEFINED_FUNCTION,
@@ -1375,7 +1463,13 @@ fn validate(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, oid: Oid, body: Opti
     Ok(())
 }
 
-fn sql_validator(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, p: &PgProc, body: Option<&Vec<Query>>) -> Result<()> {
+fn sql_validator(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    p: &PgProc,
+    body: Option<&Vec<Query>>,
+) -> Result<()> {
     let vcx = Cx {
         cat,
         sp: cx.sp,
@@ -1471,12 +1565,24 @@ fn sql_validator(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, p: &PgProc, bod
         return Ok(());
     }
     let cols = result_columns(cat, p, p.prorettype);
-    check_retval(&vcx, queries.last(), p.prorettype, cols.as_deref(), p.prokind).map_err(context)?;
+    check_retval(
+        &vcx,
+        queries.last(),
+        p.prorettype,
+        cols.as_deref(),
+        p.prokind,
+    )
+    .map_err(context)?;
     Ok(())
 }
 
 /// `LookupFuncWithArgs`. `Ok(None)` only if `missing_ok`.
-fn lookup_func_with_args(cx: &Cx, objtype: ObjectType, f: &ObjectWithArgs, missing_ok: bool) -> Result<Option<Oid>> {
+fn lookup_func_with_args(
+    cx: &Cx,
+    objtype: ObjectType,
+    f: &ObjectWithArgs,
+    missing_ok: bool,
+) -> Result<Option<Oid>> {
     let cat = cx.cat;
     let what = match objtype {
         ObjectType::Procedure => "procedure",
@@ -1519,38 +1625,43 @@ fn lookup_func_with_args(cx: &Cx, objtype: ObjectType, f: &ObjectWithArgs, missi
     let names: Vec<&str> = f.objname.iter().map(String::as_str).collect();
     let nargs = (!f.args_unspecified).then_some(argoids.len());
     // LookupFuncNameInternal: Err(()) = ambiguous.
-    let lookup = |kind: ObjectType, include_out: bool| -> Result<std::result::Result<Option<Oid>, ()>> {
-        let opts = catalog::FuncOpts {
-            include_out_arguments: include_out,
-            missing_ok,
-            ..Default::default()
-        };
-        let (cands, _) = cat.func_candidates(cx.sp, &names, nargs, opts)?;
-        let mut result = None;
-        for c in cands {
-            if nargs.is_some() && c.args != argoids {
-                continue;
-            }
-            if c.oid == 0 {
-                return Ok(Err(()));
-            }
-            let pk = cat.proc(c.oid).map_or(0, |p| p.prokind);
-            let ok = match kind {
-                ObjectType::Function | ObjectType::Aggregate => pk != b'p',
-                ObjectType::Procedure => pk == b'p',
-                _ => true,
+    let lookup =
+        |kind: ObjectType, include_out: bool| -> Result<std::result::Result<Option<Oid>, ()>> {
+            let opts = catalog::FuncOpts {
+                include_out_arguments: include_out,
+                missing_ok,
+                ..Default::default()
             };
-            if !ok {
-                continue;
+            let (cands, _) = cat.func_candidates(cx.sp, &names, nargs, opts)?;
+            let mut result = None;
+            for c in cands {
+                if nargs.is_some() && c.args != argoids {
+                    continue;
+                }
+                if c.oid == 0 {
+                    return Ok(Err(()));
+                }
+                let pk = cat.proc(c.oid).map_or(0, |p| p.prokind);
+                let ok = match kind {
+                    ObjectType::Function | ObjectType::Aggregate => pk != b'p',
+                    ObjectType::Procedure => pk == b'p',
+                    _ => true,
+                };
+                if !ok {
+                    continue;
+                }
+                if result.is_some() {
+                    return Ok(Err(()));
+                }
+                result = Some(c.oid);
             }
-            if result.is_some() {
-                return Ok(Err(()));
-            }
-            result = Some(c.oid);
-        }
-        Ok(Ok(result))
+            Ok(Ok(result))
+        };
+    let first_kind = if f.args_unspecified {
+        objtype
+    } else {
+        ObjectType::Routine
     };
-    let first_kind = if f.args_unspecified { objtype } else { ObjectType::Routine };
     let mut res = lookup(first_kind, false)?;
     let modes_given = f.objfuncargs.iter().any(|a| a.mode != M::Default);
     if matches!(objtype, ObjectType::Procedure | ObjectType::Routine)
@@ -1575,10 +1686,18 @@ fn lookup_func_with_args(cx: &Cx, objtype: ObjectType, f: &ObjectWithArgs, missi
             let pk = cat.proc(oid).map_or(0, |p| p.prokind);
             match objtype {
                 ObjectType::Function if pk == b'p' => {
-                    return Err(error!(sqlstate::WRONG_OBJECT_TYPE, "%s is not a function", sig()));
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "%s is not a function",
+                        sig()
+                    ));
                 }
                 ObjectType::Procedure if pk != b'p' => {
-                    return Err(error!(sqlstate::WRONG_OBJECT_TYPE, "%s is not a procedure", sig()));
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "%s is not a procedure",
+                        sig()
+                    ));
                 }
                 _ => {}
             }
@@ -1666,7 +1785,9 @@ fn describe(cx: &Cx, class: Oid, obj: Oid, sub: i32) -> Msg {
         PG_CLASS => {
             let name = cat.rel(obj).map_or(String::new(), |r| r.relname.clone());
             if sub != 0 {
-                let col = cat.attribute(obj, sub as i16).map_or(String::new(), |a| a.attname.clone());
+                let col = cat
+                    .attribute(obj, sub as i16)
+                    .map_or(String::new(), |a| a.attname.clone());
                 Msg {
                     id: "column %s of table %s",
                     args: args![col, name],
@@ -1744,8 +1865,14 @@ fn drop_functions(
                     "cannot drop %s because other objects depend on it",
                     Arg::Msg(what.clone())
                 )
-                .detail("%s depends on %s", vec![Arg::Msg(dep), Arg::Msg(describe(cx, PG_PROC, obj, 0))])
-                .hint("Use DROP ... CASCADE to drop the dependent objects too.", vec![]));
+                .detail(
+                    "%s depends on %s",
+                    vec![Arg::Msg(dep), Arg::Msg(describe(cx, PG_PROC, obj, 0))],
+                )
+                .hint(
+                    "Use DROP ... CASCADE to drop the dependent objects too.",
+                    vec![],
+                ));
             }
             if c != PG_PROC {
                 return Err(crate::analyze::not_supported(
@@ -1832,7 +1959,10 @@ fn does_not_exist_skipping(cx: &Cx, t: ObjectType, owa: &ObjectWithArgs) -> PgEr
             if let Some(s) = schema_missing(&tn.names) {
                 return skip("schema \"%s\" does not exist, skipping", args![s]);
             }
-            return skip("type \"%s\" does not exist, skipping", args![type_name_to_string(tn)]);
+            return skip(
+                "type \"%s\" does not exist, skipping",
+                args![type_name_to_string(tn)],
+            );
         }
     }
     let id = match t {
@@ -1840,7 +1970,12 @@ fn does_not_exist_skipping(cx: &Cx, t: ObjectType, owa: &ObjectWithArgs) -> PgEr
         ObjectType::Routine => "routine %s(%s) does not exist, skipping",
         _ => "function %s(%s) does not exist, skipping",
     };
-    let argl: Vec<String> = owa.objargs.iter().flatten().map(type_name_to_string).collect();
+    let argl: Vec<String> = owa
+        .objargs
+        .iter()
+        .flatten()
+        .map(type_name_to_string)
+        .collect();
     skip(id, args![owa.objname.join("."), argl.join(",")])
 }
 
@@ -1853,10 +1988,12 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     if p.prokind == b'a' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "\"%s\" is an aggregate function",
-            &p.proname
+            "\"%s\" is an aggregate function", &p.proname
         )
-        .hint("Use ALTER AGGREGATE to change owner of aggregate functions.", vec![]));
+        .hint(
+            "Use ALTER AGGREGATE to change owner of aggregate functions.",
+            vec![],
+        ));
     }
     let is_procedure = p.prokind == b'p';
     let mut c = Common::default();
@@ -1892,14 +2029,20 @@ fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result
     if let Some(d) = c.cost {
         let v = num_arg(d)?;
         if v <= 0.0 {
-            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "COST must be positive"));
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "COST must be positive"
+            ));
         }
         vals.push(("procost", Some(Datum::from_f32(v as f32))));
     }
     if let Some(d) = c.rows {
         let v = num_arg(d)?;
         if v <= 0.0 {
-            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "ROWS must be positive"
+            ));
         }
         if !p.proretset {
             return Err(error!(
@@ -1992,7 +2135,10 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
     }
     let e = cx.parse_proc_call(fc, fargs)?;
     let Expr::Func(mut f) = e else {
-        return Err(error!(sqlstate::INTERNAL_ERROR, "CALL did not produce a function call"));
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "CALL did not produce a function call"
+        ));
     };
     let p = cat.proc(f.funcid).unwrap().clone();
     // Drop the OUT arguments (they only select the procedure); renumber
@@ -2032,13 +2178,12 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
 
 /// CALL (`ExecuteCallStmt`): the OUT parameters' values as one row, if
 /// the procedure has any.
-#[allow(clippy::type_complexity)]
 fn call(
     cx: &Cx,
     fc: &ast::FuncCall,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
-) -> Result<Option<(Vec<Column>, Vec<Vec<Option<String>>>)>> {
+) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
     let (f, p) = analyze_call(cx, fc)?;
     if p.prolang != SQL_LANGUAGE_ID {
@@ -2071,8 +2216,15 @@ fn call(
 }
 
 /// Run procedure call `f`: its result row (OUT values), and notices.
-fn run_call(ctx: &QueryCtx, f: &FuncExpr) -> Result<(Option<Vec<Option<types::Datum>>>, Vec<PgError>)> {
-    use crate::exec::{ExecCx, expr::compile, typeio::{Env, IoCx}};
+fn run_call(
+    ctx: &QueryCtx,
+    f: &FuncExpr,
+) -> Result<(Option<crate::exec::expr::Row>, Vec<PgError>)> {
+    use crate::exec::{
+        ExecCx,
+        expr::compile,
+        typeio::{Env, IoCx},
+    };
     let cat = ctx.catalog;
     let exprs = crate::exec::expr::expand_function_arguments(cat, f)?;
     let layout = crate::exec::expr::Layout::new();
@@ -2081,7 +2233,14 @@ fn run_call(ctx: &QueryCtx, f: &FuncExpr) -> Result<(Option<Vec<Option<types::Da
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<Vec<_>>>()?;
     let argtypes = exprs.iter().map(Expr::typ).collect();
-    let call = crate::exec::sqlfunc::SqlFnCall::new(f.funcid, f.funcresulttype, f.inputcollid, false, args, argtypes);
+    let call = crate::exec::sqlfunc::SqlFnCall::new(
+        f.funcid,
+        f.funcresulttype,
+        f.inputcollid,
+        false,
+        args,
+        argtypes,
+    );
     let planned = crate::plan::Planned {
         plan: crate::nodes::Plan::Result {
             tlist: Vec::new(),
@@ -2102,7 +2261,14 @@ fn run_call(ctx: &QueryCtx, f: &FuncExpr) -> Result<(Option<Vec<Option<types::Da
             role: ctx.role,
         }),
     };
-    let mut ecx = ExecCx::new(ctx.xact.cluster(), ctx.xact, ctx.snapshot, io, ctx.cancel, &planned);
+    let mut ecx = ExecCx::new(
+        ctx.xact.cluster(),
+        ctx.xact,
+        ctx.snapshot,
+        io,
+        ctx.cancel,
+        &planned,
+    );
     ecx.xact_snapshot = ctx.xact_snapshot;
     ecx.read_only = ctx.read_only;
     let row = if f.funcresulttype == RECORD {

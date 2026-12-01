@@ -22,9 +22,11 @@ impl ParseState<'_> {
             Node::AConst(c) => self.make_const(c),
             Node::ColumnRef(c) => match self.transform_column_ref(c) {
                 Err(e)
-                    if matches!(e.code, sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE)
-                        && let Some(p) =
-                            self.cx.params.and_then(|fp| fp.column_ref(self.cx.cat, c)) =>
+                    if matches!(
+                        e.code,
+                        sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
+                    ) && let Some(p) =
+                        self.cx.params.and_then(|fp| fp.column_ref(self.cx.cat, c)) =>
                 {
                     Ok(p)
                 }

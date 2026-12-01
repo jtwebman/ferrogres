@@ -35,7 +35,12 @@ pub(crate) fn inline_query(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query
     Ok(())
 }
 
-fn inline_expr(cat: &CatalogSnapshot, sp: &SearchPath, e: &mut Expr, active: &mut Vec<Oid>) -> Result<()> {
+fn inline_expr(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    e: &mut Expr,
+    active: &mut Vec<Oid>,
+) -> Result<()> {
     if let Expr::SubLink(s) = e {
         inline_query(cat, sp, &mut s.subselect)?;
     }
@@ -71,7 +76,8 @@ fn inline_expr(cat: &CatalogSnapshot, sp: &SearchPath, e: &mut Expr, active: &mu
     if active.contains(&funcid) {
         return Ok(());
     }
-    if let Some(mut new) = inline_function(cat, sp, funcid, rettype, (collid, inputcollid), &args)? {
+    if let Some(mut new) = inline_function(cat, sp, funcid, rettype, (collid, inputcollid), &args)?
+    {
         active.push(funcid);
         let r = inline_expr(cat, sp, &mut new, active);
         active.pop();

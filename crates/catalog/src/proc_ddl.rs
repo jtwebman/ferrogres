@@ -76,9 +76,33 @@ fn text_array(v: &[String]) -> Datum {
 
 /// The pg_proc values of `d` (all but `oid`, `proowner`, `proacl`).
 fn proc_vals(d: &ProcDef) -> Vals {
-    let oidv = |v: &[Oid]| make_array(26, 0, &v.iter().map(|&o| Datum::from_oid(o)).collect::<Vec<_>>(), 4, b'i');
-    let oida = |v: &[Oid]| make_array(26, 1, &v.iter().map(|&o| Datum::from_oid(o)).collect::<Vec<_>>(), 4, b'i');
-    let chara = |v: &[u8]| make_array(18, 1, &v.iter().map(|&c| Datum::from_char(c)).collect::<Vec<_>>(), 1, b'c');
+    let oidv = |v: &[Oid]| {
+        make_array(
+            26,
+            0,
+            &v.iter().map(|&o| Datum::from_oid(o)).collect::<Vec<_>>(),
+            4,
+            b'i',
+        )
+    };
+    let oida = |v: &[Oid]| {
+        make_array(
+            26,
+            1,
+            &v.iter().map(|&o| Datum::from_oid(o)).collect::<Vec<_>>(),
+            4,
+            b'i',
+        )
+    };
+    let chara = |v: &[u8]| {
+        make_array(
+            18,
+            1,
+            &v.iter().map(|&c| Datum::from_char(c)).collect::<Vec<_>>(),
+            1,
+            b'c',
+        )
+    };
     vec![
         ("proname", name(&d.name)),
         ("pronamespace", oid(d.namespace)),
@@ -140,7 +164,10 @@ fn proc_deps(d: &ProcDef) -> Vec<(Oid, Oid, i32)> {
 }
 
 /// The `prosqlbody` of every pg_proc row that has one.
-pub(crate) fn read_sqlbodies(c: &Cluster, s: &CatalogSnapshot) -> Result<HashMap<Oid, Option<String>>> {
+pub(crate) fn read_sqlbodies(
+    c: &Cluster,
+    s: &CatalogSnapshot,
+) -> Result<HashMap<Oid, Option<String>>> {
     let desc = s.tuple_desc(PG_PROC);
     let Some(i) = desc.iter().position(|a| a.name == "prosqlbody") else {
         return Ok(HashMap::new());
@@ -257,7 +284,11 @@ impl CatalogSnapshot {
     }
 
     /// The pg_proc tuple of `proc`: its TID and all its values.
-    fn proc_tuple(&self, x: &Transaction, proc: Oid) -> Result<((u32, u16), Vec<Option<Datum>>)> {
+    fn proc_tuple(
+        &self,
+        x: &Transaction,
+        proc: Oid,
+    ) -> Result<(storage::heap::Tid, Vec<Option<Datum>>)> {
         let desc = self.tuple_desc(PG_PROC);
         let snap = x.snapshot();
         for t in x.scan(self.locator(x.cluster(), PG_PROC)?, &snap)? {
@@ -275,12 +306,18 @@ impl CatalogSnapshot {
         let desc = self.tuple_desc(PG_PROC);
         let (tid, mut values) = self.proc_tuple(x, proc)?;
         for (n, v) in vals {
-            let i = desc.iter().position(|a| a.name == *n).expect("pg_proc column");
+            let i = desc
+                .iter()
+                .position(|a| a.name == *n)
+                .expect("pg_proc column");
             values[i] = v.clone();
         }
         let loc = self.locator(x.cluster(), PG_PROC)?;
         if heapam::update(x, loc, tid, &desc, &values)?.is_err() {
-            return Err(error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"));
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "tuple concurrently updated"
+            ));
         }
         let picked: Vec<Option<Datum>> = PgProc::COLUMNS
             .iter()
@@ -309,7 +346,9 @@ impl CatalogSnapshot {
         let row = self.update_proc_row(x, proc, &proc_vals(d))?;
         // deleteDependencyRecordsFor(..., skipExtensionDeps = true)
         self.delete_where(x, PG_DEPEND, 7, |v| {
-            o_(v, 0) == PG_PROC && o_(v, 1) == proc && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
+            o_(v, 0) == PG_PROC
+                && o_(v, 1) == proc
+                && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
         })?;
         let w = Writer { snap: self, x };
         for r in proc_deps(d) {
@@ -321,7 +360,10 @@ impl CatalogSnapshot {
     /// ALTER FUNCTION ... (options), RENAME, SET SCHEMA: set these pg_proc
     /// columns. A new `pronamespace` moves the namespace dependency too.
     pub fn alter_proc(&self, x: &Transaction, proc: Oid, vals: &Vals) -> Result<CatalogSnapshot> {
-        let old = self.proc(proc).ok_or_else(|| cache_lookup_failed(proc))?.clone();
+        let old = self
+            .proc(proc)
+            .ok_or_else(|| cache_lookup_failed(proc))?
+            .clone();
         let row = self.update_proc_row(x, proc, vals)?;
         if row.pronamespace != old.pronamespace {
             self.delete_where(x, PG_DEPEND, 5, |v| {
@@ -352,7 +394,12 @@ impl CatalogSnapshot {
             let v = t?.deform(&desc)?;
             if o_(&v, 3) == PG_PROC && o_(&v, 4) == proc {
                 let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
-                out.push((o_(&v, 0), o_(&v, 1), sub, v[6].as_ref().map_or(0, |d| d.as_char())));
+                out.push((
+                    o_(&v, 0),
+                    o_(&v, 1),
+                    sub,
+                    v[6].as_ref().map_or(0, |d| d.as_char()),
+                ));
             }
         }
         Ok(out)
@@ -368,7 +415,9 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_DEPEND, 5, |v| {
             (o_(v, 0) == PG_PROC && o_(v, 1) == proc) || (o_(v, 3) == PG_PROC && o_(v, 4) == proc)
         })?;
-        self.delete_where(x, PG_DESCRIPTION, 2, |v| o_(v, 0) == proc && o_(v, 1) == PG_PROC)?;
+        self.delete_where(x, PG_DESCRIPTION, 2, |v| {
+            o_(v, 0) == proc && o_(v, 1) == PG_PROC
+        })?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             o_(v, 0) == self.db.oid && o_(v, 1) == PG_PROC && o_(v, 2) == proc
         })?;

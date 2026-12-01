@@ -22,6 +22,9 @@ use errors::{PgError, Result, error, report, sqlstate};
 use parser::ast::{self, ConstrType, ObjectType, Stmt, TableElt};
 use storage::Oid;
 
+/// Result columns and text-format rows.
+pub type ResultRows = (Vec<crate::Column>, Vec<Vec<Option<String>>>);
+
 /// A finished utility statement.
 pub struct UtilityResult {
     pub tag: String,
@@ -29,7 +32,7 @@ pub struct UtilityResult {
     pub catalog: Option<CatalogSnapshot>,
     pub notices: Vec<PgError>,
     /// Rows to send (CALL with OUT parameters).
-    pub rows: Option<(Vec<crate::Column>, Vec<Vec<Option<String>>>)>,
+    pub rows: Option<ResultRows>,
 }
 
 /// Whether [`utility`] runs `stmt`.
