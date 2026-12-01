@@ -1,6 +1,6 @@
 //! LZ4 block decompression: `LZ4_decompress_safe` and
-//! `LZ4_decompress_safe_partial` of liblz4 (lib/lz4.c
-//! `LZ4_decompress_generic`, no dictionary), which stock links for
+//! `LZ4_decompress_safe_partial`, matching liblz4 1.11.1 (lib/lz4.c
+//! `LZ4_decompress_generic`, no dictionary), the library stock links for
 //! `lz4`-compressed TOAST values (src/backend/access/common/
 //! toast_compression.c). No dependency on liblz4.
 //!
@@ -10,20 +10,19 @@
 //! match. The last sequence is literals only.
 //!
 //! Which malformed inputs fail depends on liblz4's exact control flow: a
-//! "fast loop" while the output has 64 bytes to spare, a "safe loop" with a
-//! two-stage shortcut after that, and end-of-block rules (the last 5 output
-//! bytes are literals, the last match starts 12 bytes before the end). So
-//! this follows that flow step by step (with indices instead of pointers,
-//! exact copies instead of wild copies, which produce the same bytes) and
-//! is checked against liblz4 itself (see the `lz4_vs_liblz4` notes in the
-//! tests). Data liblz4 decodes, this decodes to the same bytes; data it
-//! rejects, this rejects.
+//! "fast loop" while the output has 64 bytes to spare and the input 17, a
+//! "safe loop" with a two-stage shortcut after that, and end-of-block rules
+//! (the last 5 output bytes are literals, the last match starts 12 bytes
+//! before the end). So this follows that flow step by step, with indices
+//! instead of pointers and exact copies instead of wild copies (same
+//! bytes). `crates/types/tests/compress_oracle.rs` checks it against the
+//! real library: what liblz4 decodes, this decodes to the same bytes; what
+//! it rejects, this rejects. liblz4's error codes (-1/-2/-3) are all `None`
+//! here: stock only checks for < 0.
 
 const MINMATCH: i64 = 4;
 const LASTLITERALS: i64 = 5;
 const MFLIMIT: i64 = 12;
-/// `MATCH_SAFEGUARD_DISTANCE` = 2 * WILDCOPYLENGTH - MINMATCH.
-const MATCH_SAFEGUARD_DISTANCE: i64 = 12;
 const FASTLOOP_SAFE_DISTANCE: i64 = 64;
 const RUN_MASK: i64 = 15;
 const ML_MASK: i64 = 15;
@@ -40,41 +39,17 @@ pub fn decompress_safe_partial(src: &[u8], target: usize, capacity: usize) -> Op
     generic(src, target.min(capacity), true)
 }
 
-/// Where the safe loop starts: at a token, or at one of the labels the
-/// fast loop jumps to.
-enum Entry {
-    Token,
-    /// `safe_literal_copy`: token read, literal length decoded.
-    Literals {
-        token: u8,
-        length: i64,
-    },
-    /// `_copy_match`: offset read, match length nibble not yet extended.
-    CopyMatch {
-        mat: i64,
-        length: i64,
-    },
-    /// `safe_match_copy`: full match length (MINMATCH included).
-    MatchCopy {
-        mat: i64,
-        length: i64,
-    },
-}
-
-/// `read_variable_length`: 255-continued length bytes; `None` =
-/// `rvl_error` (read past `ilimit`).
-fn read_variable_length(src: &[u8], ip: &mut i64, ilimit: i64, initial_check: bool) -> Option<i64> {
-    if initial_check && *ip >= ilimit {
-        return None;
-    }
+/// `read_variable_length`: 255-continued length bytes, none read at or
+/// past `ilimit`; `None` = `rvl_error`.
+fn read_variable_length(src: &[u8], ip: &mut i64, ilimit: i64) -> Option<i64> {
     let mut length = 0;
     loop {
+        if *ip >= ilimit {
+            return None;
+        }
         let s = *src.get(usize::try_from(*ip).ok()?)? as i64;
         *ip += 1;
         length += s;
-        if *ip > ilimit {
-            return None;
-        }
         if s != 255 {
             return Some(length);
         }
@@ -94,11 +69,11 @@ fn copy_literals(out: &mut [u8], op: i64, src: &[u8], ip: i64, n: i64) -> Option
     Some(())
 }
 
-/// Copy a match of `n` bytes from `out[mat..]` to `out[op..]`, forward
-/// byte by byte where they overlap (offset 0 writes zeros, as liblz4's
-/// offset < 8 path does after zeroing the first word).
+/// Copy a match of `n` bytes from `out[mat..]` to `out[op..]`, forward byte
+/// by byte where they overlap; offset 0 writes zeros (as every liblz4 copy
+/// path does, e.g. `LZ4_copyMatchExact`).
 fn copy_match(out: &mut [u8], op: i64, mat: i64, n: i64) -> Option<()> {
-    let (o, m, n) = (op as usize, mat as usize, n as usize);
+    let (o, m, n) = (op as usize, usize::try_from(mat).ok()?, n as usize);
     if o + n > out.len() || m > o {
         return None;
     }
@@ -112,6 +87,13 @@ fn copy_match(out: &mut [u8], op: i64, mat: i64, n: i64) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// A match decoded by the fast loop, handed to the safe loop's
+/// `safe_match_copy` (offset not validated yet).
+struct Handover {
+    mat: i64,
+    ml: i64,
 }
 
 fn generic(src: &[u8], output_size: usize, partial: bool) -> Option<Vec<u8>> {
@@ -131,162 +113,134 @@ fn generic(src: &[u8], output_size: usize, partial: bool) -> Option<Vec<u8>> {
     let shortoend = oend - 14 - 18;
     let byte = |ip: i64| src.get(usize::try_from(ip).ok()?).copied();
 
-    // Fast loop: while the output has FASTLOOP_SAFE_DISTANCE to spare.
-    let mut entry = Entry::Token;
+    // Fast loop: while output has FASTLOOP_SAFE_DISTANCE to spare and input
+    // isn't close to its end. Hands over at a sequence start or a match.
+    let mut handover = None;
     if oend - op >= FASTLOOP_SAFE_DISTANCE {
-        entry = loop {
+        loop {
             let token = byte(ip)?;
             ip += 1;
-            let mut length = (token >> 4) as i64;
-            if length == RUN_MASK {
-                length += read_variable_length(src, &mut ip, iend - RUN_MASK, true)?;
-                let cpy = op + length;
-                if cpy > oend - 32 || ip + length > iend - 32 {
-                    break Entry::Literals { token, length };
+            let mut ll = (token >> 4) as i64;
+            if ip > iend - (16 + 1) {
+                ip -= 1; // the safe loop restarts this sequence
+                break;
+            }
+            if ll == RUN_MASK {
+                let token_pos = ip - 1;
+                ll += read_variable_length(src, &mut ip, iend - RUN_MASK)?;
+                let cpy = op + ll;
+                if cpy > oend - 64 || ip + ll > iend - 64 {
+                    ip = token_pos;
+                    break;
                 }
-                copy_literals(&mut out, op, src, ip, length)?;
-                ip += length;
+                copy_literals(&mut out, op, src, ip, ll)?;
+                ip += ll;
                 op = cpy;
             } else {
-                if ip > iend - (16 + 1) {
-                    break Entry::Literals { token, length };
-                }
-                copy_literals(&mut out, op, src, ip, length)?;
-                ip += length;
-                op += length;
+                copy_literals(&mut out, op, src, ip, ll)?;
+                ip += ll;
+                op += ll;
             }
             let offset = le16(src, ip)?;
             ip += 2;
             let mat = op - offset;
-            let mut length = (token & 0x0f) as i64;
-            if length == ML_MASK {
-                length += read_variable_length(src, &mut ip, iend - LASTLITERALS + 1, false)?;
-                length += MINMATCH;
-                if mat < 0 {
-                    return None; // offset outside buffers
-                }
-                if op + length >= oend - FASTLOOP_SAFE_DISTANCE {
-                    break Entry::MatchCopy { mat, length };
-                }
-            } else {
-                length += MINMATCH;
-                if op + length >= oend - FASTLOOP_SAFE_DISTANCE {
-                    break Entry::MatchCopy { mat, length };
-                }
-                if mat >= 0 && offset >= 8 {
-                    copy_match(&mut out, op, mat, length)?;
-                    op += length;
-                    continue;
-                }
+            let mut ml = (token & 0x0f) as i64;
+            if ml == ML_MASK {
+                ml += read_variable_length(src, &mut ip, iend - (1 + LASTLITERALS))?;
             }
-            if mat < 0 {
-                return None;
-            }
-            copy_match(&mut out, op, mat, length)?;
-            op += length;
-        };
-    }
-
-    // Safe loop.
-    loop {
-        let (token, mut length) = match entry {
-            Entry::Token => {
-                let token = byte(ip)?;
-                ip += 1;
-                let mut length = (token >> 4) as i64;
-                // Two-stage shortcut: short literals and a short match with
-                // room to spare.
-                if length != RUN_MASK && ip < shortiend && op <= shortoend {
-                    copy_literals(&mut out, op, src, ip, length)?;
-                    op += length;
-                    ip += length;
-                    let length = (token & 0x0f) as i64;
-                    let offset = le16(src, ip)?;
-                    ip += 2;
-                    let mat = op - offset;
-                    if length != ML_MASK && offset >= 8 && mat >= 0 {
-                        copy_match(&mut out, op, mat, length + MINMATCH)?;
-                        op += length + MINMATCH;
-                        entry = Entry::Token;
-                        continue;
-                    }
-                    entry = Entry::CopyMatch { mat, length };
-                    continue;
-                }
-                if length == RUN_MASK {
-                    length += read_variable_length(src, &mut ip, iend - RUN_MASK, true)?;
-                }
-                (token, length)
-            }
-            Entry::Literals { token, length } => (token, length),
-            Entry::CopyMatch { mat, mut length } => {
-                if length == ML_MASK {
-                    length += read_variable_length(src, &mut ip, iend - LASTLITERALS + 1, false)?;
-                }
-                entry = Entry::MatchCopy {
-                    mat,
-                    length: length + MINMATCH,
-                };
-                continue;
-            }
-            Entry::MatchCopy { mat, length } => {
-                if mat < 0 {
-                    return None; // offset outside buffers
-                }
-                let cpy = op + length;
-                if partial && cpy > oend - MATCH_SAFEGUARD_DISTANCE {
-                    // Partial decode stops wherever the output fills.
-                    let mlen = length.min(oend - op);
-                    copy_match(&mut out, op, mat, mlen)?;
-                    op += mlen;
-                    if op == oend {
-                        break;
-                    }
-                    entry = Entry::Token;
-                    continue;
-                }
-                if cpy > oend - MATCH_SAFEGUARD_DISTANCE && cpy > oend - LASTLITERALS {
-                    return None; // the last LASTLITERALS bytes must be literals
-                }
-                copy_match(&mut out, op, mat, length)?;
-                op = cpy;
-                entry = Entry::Token;
-                continue;
-            }
-        };
-
-        // safe_literal_copy
-        let mut cpy = op + length;
-        if cpy > oend - MFLIMIT || ip + length > iend - (2 + 1 + LASTLITERALS) {
-            if partial {
-                if ip + length > iend {
-                    length = iend - ip;
-                    cpy = op + length;
-                }
-                if cpy > oend {
-                    cpy = oend;
-                    length = oend - op;
-                }
-            } else if ip + length != iend || cpy > oend {
-                return None; // should have been the last run of literals
-            }
-            copy_literals(&mut out, op, src, ip, length)?;
-            ip += length;
-            op += length;
-            if !partial || cpy == oend || ip >= iend - 2 {
+            ml += MINMATCH;
+            if op + ml >= oend - FASTLOOP_SAFE_DISTANCE {
+                handover = Some(Handover { mat, ml });
                 break;
             }
-        } else {
-            copy_literals(&mut out, op, src, ip, length)?;
-            ip += length;
-            op = cpy;
+            if (token & 0x0f) as i64 != ML_MASK && offset >= 8 && mat >= 0 {
+                copy_match(&mut out, op, mat, ml)?;
+                op += ml;
+                continue;
+            }
+            if mat < 0 {
+                return None; // offset outside buffers
+            }
+            copy_match(&mut out, op, mat, ml)?;
+            op += ml;
         }
-        let offset = le16(src, ip)?;
-        ip += 2;
-        entry = Entry::CopyMatch {
-            mat: op - offset,
-            length: (token & 0x0f) as i64,
+    }
+
+    // Safe loop: the rest of the block, never past oend or iend.
+    loop {
+        let (mat, mut ml) = match handover.take() {
+            Some(h) => (h.mat, h.ml),
+            None => {
+                let token = byte(ip)?;
+                ip += 1;
+                let mut ll = (token >> 4) as i64;
+                let (mat, ml);
+                if ll != RUN_MASK && ip < shortiend && op <= shortoend {
+                    // Two-stage shortcut: short literals, then a short
+                    // non-overlapping match, with room to spare.
+                    copy_literals(&mut out, op, src, ip, ll)?;
+                    op += ll;
+                    ip += ll;
+                    let offset = le16(src, ip)?;
+                    ip += 2;
+                    mat = op - offset;
+                    ml = (token & 0x0f) as i64;
+                    if ml != ML_MASK && offset >= 8 && mat >= 0 {
+                        copy_match(&mut out, op, mat, ml + MINMATCH)?;
+                        op += ml + MINMATCH;
+                        continue;
+                    }
+                } else {
+                    if ll == RUN_MASK {
+                        ll += read_variable_length(src, &mut ip, iend - RUN_MASK)?;
+                    }
+                    let cpy = op + ll;
+                    if cpy > oend - MFLIMIT || ip + ll > iend - (2 + 1 + LASTLITERALS) {
+                        // Must be the block's last literals; partial
+                        // decoding may also stop within them.
+                        if partial {
+                            ll = ll.min(iend - ip).min(oend - op);
+                        } else if ip + ll != iend || cpy > oend {
+                            return None;
+                        }
+                        copy_literals(&mut out, op, src, ip, ll)?;
+                        ip += ll;
+                        op += ll;
+                        if !partial || op == oend || ip >= iend - 2 {
+                            break;
+                        }
+                    } else {
+                        copy_literals(&mut out, op, src, ip, ll)?;
+                        ip += ll;
+                        op = cpy;
+                    }
+                    let offset = le16(src, ip)?;
+                    ip += 2;
+                    mat = op - offset;
+                    ml = (token & 0x0f) as i64;
+                }
+                let mut ml = ml;
+                if ml == ML_MASK {
+                    ml += read_variable_length(src, &mut ip, iend - (1 + LASTLITERALS))?;
+                }
+                (mat, ml + MINMATCH)
+            }
         };
+        // safe_match_copy
+        if mat < 0 {
+            return None; // offset outside buffers
+        }
+        if op + ml > oend - LASTLITERALS {
+            if !partial {
+                return None; // the last LASTLITERALS bytes must be literals
+            }
+            ml = ml.min(oend - op);
+        }
+        copy_match(&mut out, op, mat, ml)?;
+        op += ml;
+        if op == oend {
+            break; // partial decoding: output full
+        }
     }
     out.truncate(op as usize);
     Some(out)
