@@ -594,7 +594,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-62
 - owns: crates/types, crates/catalog, crates/query (typecmds), crates/server (binary I/O)
-- do: `unsafe use of new value of enum type` check; binary protocol for ranges/multiranges/enums through `type_io`; CREATE TYPE base types (INPUT/OUTPUT …) and CREATE DOMAIN (domain cast execution exists since P1-31); `anycompatiblerange`/`anycompatiblemultirange` resolution; ALTER TYPE rename/owner/schema/attributes; catalog lookups in index order where stock relies on it (pg_enum by (typid, sortorder)).
+- do: `unsafe use of new value of enum type` check; binary protocol for ranges/multiranges/enums through `type_io`; CREATE TYPE base types (INPUT/OUTPUT …) (CREATE DOMAIN → P1-91); `anycompatiblerange`/`anycompatiblemultirange` resolution; ALTER TYPE rename/owner/schema/attributes; catalog lookups in index order where stock relies on it (pg_enum by (typid, sortorder)).
 - done when: `enum.sql`/`rangetypes.sql`/`domain.sql` hunks left are other features.
 
 ### P1-78 CREATE/ALTER/DROP SCHEMA, COMMENT ON
@@ -647,7 +647,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `join.sql` explain (costs off) blocks match for shapes we can produce.
 
 ### P1-85 CREATE EXTENSION + citext (contrib)
-- status: todo
+- status: doing (agent p1-extension)
 - deps: P1-50, P1-62, P2-4a
 - owns: crates/query (extension DDL), crates/catalog (pg_extension, pg_depend 'e'), new crate `crates/contrib` (or one module per extension)
 - do: CREATE/ALTER/DROP EXTENSION (`extension.c`: control files from stock's `share/extension`, run the SQL script with `@extschema@`, pg_extension rows, member dependencies, `pg_available_extensions`), with built-in Rust impls registered for the C symbols the script's `CREATE FUNCTION … LANGUAGE C` names (like regress.so). First extension: citext (type, I/O, comparisons, btree/hash opclasses, functions). The owner uses citext/pg_trgm/pgvector/PostGIS daily — keep this early.
@@ -661,7 +661,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
 
 ### P1-87 uuidv7 / uuidv4 wired in
-- status: todo
+- status: doing (agent p1-domains, with P1-91)
 - deps: P1-44
 - owns: crates/query (session fns), crates/types (uuid)
 - do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
@@ -680,6 +680,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (fkeys, ri_triggers), crates/catalog
 - do: ALTER CONSTRAINT (DEFERRABLE, ENFORCED/NOT ENFORCED adding/dropping triggers; ~25 upstream diffs), ROLLBACK TO dropping deferred events (P2-7), ALTER COLUMN TYPE on FK columns re-adding the constraint, FKs on partitioned tables and PERIOD keys, FOR KEY SHARE locks (P2-5), SET CONSTRAINTS WARNING outside a block, deferred queue keyed by a real per-xact id, image-equality for changed-key detection, RI plan cache.
 - done when: `foreign_key.sql` non-partition hunks left are other features.
+
+### P1-90 declarative partitioning, slice 1
+- status: doing (agent p1-partitions)
+- deps: P1-61, P2-4a, P1-30
+- owns: crates/catalog (pg_partitioned_table, relpartbound, pg_inherits), crates/query (partition DDL, tuple routing, partition expansion in the planner)
+- do: CREATE TABLE … PARTITION BY RANGE/LIST/HASH (keys incl. expressions, opclass), CREATE TABLE … PARTITION OF … FOR VALUES … / DEFAULT, ATTACH/DETACH PARTITION, partition bound validation and overlap errors (`partbounds.c`), relpartbound stored like stock, tuple routing on INSERT/COPY (`execPartition.c`) with stock's errors (`no partition of relation "%s" found for row`), UPDATE moving rows across partitions, scans of the parent expand to partitions (Append like inheritance), indexes on partitioned tables cascading to partitions, psql `\d` for partitioned tables. Pruning (plan-time/runtime) is slice 2. ~1,560 regress errors are "partitioned tables is not supported yet".
+- done when: core non-pruning cases of `create_table.sql`/`insert.sql`/`partition_info.sql` partition sections match stock.
+
+### P1-91 CREATE DOMAIN
+- status: doing (agent p1-domains)
+- deps: P1-62, P1-31
+- owns: crates/catalog (pg_type typtype d, pg_constraint domain constraints), crates/query (typecmds domain DDL, coercion)
+- do: CREATE DOMAIN (NOT NULL, CHECK, DEFAULT, COLLATE, over base/array/range/composite types), ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT incl. checking existing data), DROP DOMAIN [CASCADE]; pg_type/pg_constraint/pg_depend rows identical to stock (`typecmds.c` DefineDomain/AlterDomain*); domain constraints enforced on INSERT/UPDATE/COPY/casts/function args with stock's errors (`value for domain %s violates check constraint "%s"`). Split out of P1-77. ~280 regress errors.
+- done when: `domain.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
