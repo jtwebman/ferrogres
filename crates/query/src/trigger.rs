@@ -719,8 +719,9 @@ fn matches(tgtype: i16, level: i16, timing: i16, event: i16) -> bool {
 struct Trig {
     row: PgTrigger,
     args: Vec<String>,
-    /// The WHEN condition over the old row then the new one.
-    when: Option<ExprState>,
+    /// The WHEN condition over the old row then the new one (an error
+    /// for what we can't evaluate, raised when it is needed).
+    when: Option<std::result::Result<ExprState, PgError>>,
 }
 
 /// A table's triggers (`TriggerDesc`), in firing (name) order.
@@ -760,7 +761,7 @@ impl RelTriggers {
                     cat,
                     &crate::nodes::read::string_to_node(q)?,
                     &layout,
-                )?),
+                )),
                 None => None,
             };
             trigs.push(Trig {
@@ -826,6 +827,7 @@ impl RelTriggers {
             }
         }
         if let Some(w) = &t.when {
+            let w = w.as_ref().map_err(Clone::clone)?;
             let mut both = old.cloned().unwrap_or_else(|| vec![None; self.natts]);
             both.extend(new.cloned().unwrap_or_else(|| vec![None; self.natts]));
             let oid = Some(types::Datum::from_oid(self.rel.oid));
