@@ -110,7 +110,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     }
     let mut notices = Vec::new();
     let catalog = match stmt {
-        Stmt::Define(d) => Some(define_operator(&cx, ctx, d, &mut notices)?),
+        Stmt::Define(d) => Some(define_operator(&cx, ctx, d)?),
         Stmt::AlterOperator(a) => Some(alter_operator(&cx, ctx, a)?),
         Stmt::CreateOpClass(c) => Some(define_opclass(&cx, ctx, c)?),
         Stmt::CreateOpFamily(f) => Some(define_opfamily(&cx, ctx, f)?),
@@ -269,6 +269,12 @@ fn lookup_oper_name(
     if missing_ok {
         return Ok(None);
     }
+    if right == 0 {
+        return Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "postfix operators are not supported"
+        ));
+    }
     Err(error!(
         sqlstate::UNDEFINED_FUNCTION,
         "operator does not exist: %s",
@@ -401,12 +407,7 @@ struct OprParams {
     canhash: bool,
 }
 
-fn define_operator(
-    cx: &Cx,
-    ctx: &QueryCtx,
-    d: &ast::DefineStmt,
-    notices: &mut Vec<PgError>,
-) -> Result<CatalogSnapshot> {
+fn define_operator(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSnapshot> {
     let (ns, oprname) = creation_namespace(cx, &d.defnames)?;
     check_schema_create(cx.cat, ctx, ns)?;
     let (mut canmerge, mut canhash) = (false, false);
@@ -441,7 +442,8 @@ fn define_operator(
             "hashes" => canhash = crate::copy::def_bool(defel)?,
             "merges" => canmerge = crate::copy::def_bool(defel)?,
             "sort1" | "sort2" | "ltcmp" | "gtcmp" => canmerge = true,
-            other => notices.push(report!(
+            // sent even if the statement fails later
+            other => ctx.session.notices.borrow_mut().push(report!(
                 Warning,
                 sqlstate::SYNTAX_ERROR,
                 "operator attribute \"%s\" not recognized",
