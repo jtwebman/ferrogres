@@ -44,6 +44,7 @@ fn parse_type(t: &str) -> Option<(Oid, i32)> {
         "oid" => (typoid::OID, -1),
         "\"char\"" => (typoid::CHAR, -1),
         "char" | "character" => (typoid::BPCHAR, 5),
+        "bytea" => (typoid::BYTEA, -1),
         "bpchar" => (typoid::BPCHAR, -1),
         "varchar" | "character varying" => (typoid::VARCHAR, -1),
         _ => {
@@ -56,8 +57,13 @@ fn parse_type(t: &str) -> Option<(Oid, i32)> {
     })
 }
 
-/// A leading SQL string literal: `'..''..'` -> (contents, rest).
+/// A leading SQL string literal: `'..''..'`, or `E'..'` with backslash
+/// escapes (`\\`, `\'`, octal `\ddd`) -> (contents, rest).
 fn literal(s: &str) -> Option<(String, &str)> {
+    let (e, s) = match s.strip_prefix('E') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
     let mut chars = s.strip_prefix('\'')?.char_indices().peekable();
     let mut out = String::new();
     while let Some((i, c)) = chars.next() {
@@ -68,6 +74,22 @@ fn literal(s: &str) -> Option<(String, &str)> {
             } else {
                 return Some((out, &s[i + 2..]));
             }
+        } else if e && c == '\\' {
+            let (_, n) = chars.next()?;
+            let Some(mut v) = n.to_digit(8) else {
+                out.push(n);
+                continue;
+            };
+            for _ in 0..2 {
+                match chars.peek().and_then(|&(_, d)| d.to_digit(8)) {
+                    Some(d) => {
+                        v = v * 8 + d;
+                        chars.next();
+                    }
+                    None => break,
+                }
+            }
+            out.push(char::from_u32(v)?);
         } else {
             out.push(c);
         }
@@ -242,6 +264,14 @@ fn run_file(name: &str, run: &mut Run) -> usize {
             cfg.extra_float_digits = v.trim_end_matches(';').parse().unwrap();
             continue;
         }
+        if let Some(v) = line.strip_prefix("SET bytea_output TO ") {
+            cfg.bytea_output = if v.starts_with("escape") {
+                ByteaOutput::Escape
+            } else {
+                ByteaOutput::Hex
+            };
+            continue;
+        }
         if line.starts_with("RESET extra_float_digits") {
             cfg = OutputConfig::default();
             continue;
@@ -269,7 +299,10 @@ fn run_file(name: &str, run: &mut Run) -> usize {
             continue;
         }
         // Bit-pattern tables: " \x3ddb7cdfd9d7bdbb |                   1e-10 | ..."
-        if let Some(r) = line.strip_prefix(" \\x").filter(|r| r.contains('|')) {
+        if let Some(r) = line
+            .strip_prefix(" \\x")
+            .filter(|r| r.contains('|') && name.starts_with("float"))
+        {
             let cols: Vec<&str> = r.split('|').map(str::trim).collect();
             let (bits, flt) = (cols[0], cols[1]);
             let (got, back) = if bits.len() == 8 {
@@ -381,6 +414,7 @@ fn upstream_expected_files() {
     let mut counts = vec![];
     for name in [
         "boolean", "int2", "int4", "int8", "float4", "float8", "text", "char", "varchar", "name",
+        "strings",
     ] {
         counts.push((name, run_file(name, &mut run)));
     }
