@@ -94,6 +94,7 @@ impl ParseState<'_> {
             }
             TableRef::RangeFunction(_) => Err(not_supported("functions in FROM")),
             TableRef::JoinExpr(j) => self.transform_join(j),
+            _ => Err(not_supported("this FROM item")),
         }
     }
 

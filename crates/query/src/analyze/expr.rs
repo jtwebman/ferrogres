@@ -138,9 +138,7 @@ impl ParseState<'_> {
                 ),
                 d.location,
             )),
-            Node::NamedArgExpr(_) | Node::DefElem(_) | Node::List(_) => {
-                Err(not_supported("this expression"))
-            }
+            _ => Err(not_supported("this expression")),
         }
     }
 

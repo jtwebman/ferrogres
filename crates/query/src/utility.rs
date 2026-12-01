@@ -124,6 +124,9 @@ fn create_table(
             TableElt::Constraint(c) => {
                 return Err(ps.pos(not_supported("table constraints"), c.location));
             }
+            TableElt::TableLikeClause(l) => {
+                return Err(ps.pos(not_supported("LIKE"), l.relation.location));
+            }
         };
         // transformColumnType
         let (typid, typmod) = ps.typename_type_id_and_mod(&col.type_name)?;
@@ -341,8 +344,18 @@ fn drop_table(
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let mut relids = Vec::new();
-    for names in &stmt.objects {
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for obj in &stmt.objects {
+        // DROP TABLE objects are name lists (List of String).
+        let ast::Node::List(names) = obj else {
+            return Err(not_supported("this DROP target"));
+        };
+        let names: Vec<&str> = names
+            .iter()
+            .filter_map(|n| match n {
+                ast::Node::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
         let (schema, relname) = cat.deconstruct_qualified_name(&names)?;
         let nsp = match schema {
             Some(s) => cat.lookup_explicit_namespace(cx.sp, s, true)?,
