@@ -336,6 +336,152 @@ fn check_default_partition_contents(
     Ok(())
 }
 
+/// ALTER INDEX ... ATTACH PARTITION (`ATExecAttachPartitionIdx`).
+pub(crate) fn alter_index_attach(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &ast::AlterTableStmt,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let pidx = named_rel(cx, cat, &stmt.relation)?;
+    let prel = cat.rel(pidx).unwrap();
+    if prel.relkind != b'I' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "ALTER action %s cannot be performed on relation \"%s\"", "ATTACH PARTITION", &prel.relname
+        )
+        .detail(crate::tablecmds::relkind_detail(prel.relkind), vec![]));
+    }
+    let mut snap = CatalogSnapshot::new(cat.db, cat.rows.clone());
+    let x = ctx.xact;
+    for cmd in &stmt.cmds {
+        let Some(ast::Node::PartitionCmd(pc)) = &cmd.def else {
+            continue;
+        };
+        let rv = &pc.name;
+        let Some(cidx) = snap.range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            true,
+        )?
+        else {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "index \"%s\" does not exist", &rv.relname
+            ));
+        };
+        let crel = snap.rel(cidx).unwrap().clone();
+        if !matches!(crel.relkind, b'i' | b'I') {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "\"%s\" is not an index", &rv.relname
+            ));
+        }
+        let pind = snap.index(pidx).unwrap().clone();
+        let cind = snap.index(cidx).unwrap().clone();
+        let (ptbl, ctbl) = (pind.indrelid, cind.indrelid);
+        let fail = |detail: &'static str, args: Vec<errors::Arg>, code| {
+            error!(
+                code,
+                "cannot attach index \"%s\" as a partition of index \"%s\"",
+                &crel.relname,
+                &prel.relname
+            )
+            .detail(detail, args)
+        };
+        let cur = snap.inheritance_parents(cidx).first().copied();
+        if cur == Some(pidx) {
+            snap = validate_partitioned_index(x, snap, pidx)?;
+            continue;
+        }
+        // refuseDupeIndexAttach
+        if let Some(other) = snap
+            .indexes_of(ctbl)
+            .map(|i| i.indexrelid)
+            .find(|&i| snap.inheritance_parents(i).first() == Some(&pidx))
+        {
+            let oname = snap.rel(other).unwrap().relname.clone();
+            let tname = snap.rel(ctbl).unwrap().relname.clone();
+            return Err(fail(
+                "Another index \"%s\" is already attached for partition \"%s\".",
+                errors::args![oname, tname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        if cur.is_some() {
+            return Err(fail(
+                "Index \"%s\" is already attached to another index.",
+                errors::args![&crel.relname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        let key = part::part_key(&snap, ptbl)?;
+        if !part::part_desc(&snap, &key, ptbl)?.oids.contains(&ctbl) {
+            let tname = snap.rel(ptbl).unwrap().relname.clone();
+            return Err(fail(
+                "Index \"%s\" is not an index on any partition of table \"%s\".",
+                errors::args![&crel.relname, tname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        let map = crate::plan::inherit::translation(&snap, ptbl, ctbl)?;
+        if !crate::indexcmds::same_index(&snap, &cind, &pind, &map, ptbl, ctbl)? {
+            return Err(fail(
+                "The index definitions do not match.",
+                vec![],
+                sqlstate::INVALID_OBJECT_DEFINITION,
+            ));
+        }
+        let con_of = |s: &CatalogSnapshot, i: Oid| {
+            s.rows
+                .constraint
+                .iter()
+                .any(|c| c.conindid == i && matches!(c.contype, b'p' | b'u'))
+        };
+        if con_of(&snap, pidx) && !con_of(&snap, cidx) {
+            let tname = snap.rel(ptbl).unwrap().relname.clone();
+            return Err(fail(
+                "The index \"%s\" belongs to a constraint in table \"%s\" but no constraint exists for index \"%s\".",
+                errors::args![&prel.relname, tname, &crel.relname],
+                sqlstate::INVALID_OBJECT_DEFINITION,
+            ));
+        }
+        snap = snap.attach_index(x, cidx, pidx, ctbl)?;
+        x.command_counter_increment()?;
+        snap = validate_partitioned_index(x, snap, pidx)?;
+    }
+    Ok(Some(snap))
+}
+
+/// `validatePartitionedIndex`: a partitioned index is valid once every
+/// partition has a valid index attached (then perhaps its parent too).
+fn validate_partitioned_index(
+    x: &storage::Transaction,
+    mut snap: CatalogSnapshot,
+    pidx: Oid,
+) -> Result<CatalogSnapshot> {
+    let tbl = snap.index(pidx).unwrap().indrelid;
+    let valid = snap
+        .inheritance_children(pidx)
+        .iter()
+        .filter(|&&c| snap.index(c).is_some_and(|i| i.indisvalid))
+        .count();
+    let key = part::part_key(&snap, tbl)?;
+    let nparts = part::part_desc(&snap, &key, tbl)?.oids.len();
+    if valid == nparts && !snap.index(pidx).unwrap().indisvalid {
+        snap = snap.set_index_valid(x, pidx, true)?;
+        x.command_counter_increment()?;
+        if snap.rel(pidx).is_some_and(|r| r.relispartition)
+            && let Some(&up) = snap.inheritance_parents(pidx).first()
+        {
+            return validate_partitioned_index(x, snap, up);
+        }
+    }
+    Ok(snap)
+}
+
 /// The table an ATTACH/DETACH names (`table_openrv`).
 fn named_rel(cx: &Cx, cat: &CatalogSnapshot, rv: &ast::RangeVar) -> Result<Oid> {
     Ok(cat

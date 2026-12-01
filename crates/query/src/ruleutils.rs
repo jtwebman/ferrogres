@@ -1003,10 +1003,11 @@ fn partition_ancestors(cat: &CatalogSnapshot, mut relid: Oid) -> Vec<Oid> {
     out
 }
 
-/// `check_rel_can_be_partition`.
+/// `check_rel_can_be_partition`: a partition, or a partitioned table or
+/// index.
 fn can_be_partition(cat: &CatalogSnapshot, relid: Oid) -> bool {
     cat.rel(relid)
-        .is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I' | b'f'))
+        .is_some_and(|r| r.relispartition || matches!(r.relkind, b'p' | b'I'))
 }
 
 /// `pg_get_expr_worker`: the text is a stored node tree (an expression or

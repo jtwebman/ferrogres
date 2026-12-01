@@ -844,7 +844,7 @@ pub(crate) fn attach_or_clone_index(
 }
 
 /// `CompareIndexInfo`: index `c` of `child` is `p` of `parent`.
-fn same_index(
+pub(crate) fn same_index(
     cat: &CatalogSnapshot,
     c: &catalog::PgIndex,
     p: &catalog::PgIndex,

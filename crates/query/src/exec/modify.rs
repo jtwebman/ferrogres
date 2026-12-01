@@ -391,8 +391,22 @@ fn conflict_target<'p>(
             .map(|(i, _)| i)
             .collect()
     } else {
+        // A partition's arbiters: its partitions of the parent's.
+        let cat = cx.io.cat;
+        let ancestors = |mut i: storage::Oid| {
+            let mut v = vec![i];
+            while let Some(&p) = cat.inheritance_parents(i).first() {
+                v.push(p);
+                i = p;
+            }
+            v
+        };
         (plan.arbiters.iter())
-            .filter_map(|o| main.indexes.iter().position(|ix| ix.oid == *o))
+            .filter_map(|o| {
+                main.indexes
+                    .iter()
+                    .position(|ix| ix.oid == *o || ancestors(ix.oid).contains(o))
+            })
             .collect()
     };
     Ok(Conflict {
@@ -582,12 +596,6 @@ pub(crate) fn run_into(
     let partitioned = main.rel.relkind == b'p';
     let mut router = None;
     if partitioned && *operation == CmdType::Insert {
-        if on_conflict.is_some() {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "INSERT ... ON CONFLICT into a partitioned table is not supported yet"
-            ));
-        }
         router = Some(crate::partition::Router::new(cat, *relid)?);
     }
     let attrs = main.attrs;
@@ -627,9 +635,29 @@ pub(crate) fn run_into(
         _ => assigned.clone(),
     };
     let conflict = match on_conflict {
-        Some(oc) if *operation == CmdType::Insert => Some(conflict_target(cx, oc, &main, *rti)?),
+        Some(oc) if *operation == CmdType::Insert && !partitioned => {
+            Some(conflict_target(cx, oc, &main, *rti)?)
+        }
         _ => None,
     };
+    // Per partition (ExecInitPartitionInfo's ON CONFLICT part).
+    let mut leaf_conflicts: Vec<(storage::Oid, Conflict)> = Vec::new();
+    if let (Some(oc), true) = (on_conflict, partitioned && *operation == CmdType::Insert) {
+        for leaf in crate::plan::inherit::partition_leaves(cat, *relid)? {
+            let map = crate::plan::inherit::translation(cat, *relid, leaf)?;
+            if oc.action == OnConflictKind::Update
+                && map.iter().enumerate().any(|(i, &m)| m != i as i16 + 1)
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "INSERT ... ON CONFLICT DO UPDATE into partitions with other column orders is not supported yet"
+                ));
+            }
+            ensure_target(cx, &mut others, *relid, leaf, *operation)?;
+            let t = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
+            leaf_conflicts.push((leaf, conflict_target(cx, oc, &t, *rti)?));
+        }
+    }
     // fireBSTriggers
     let event = crate::trigger::event_of(*operation);
     let upd = Some(&updated[..]);
@@ -854,7 +882,8 @@ pub(crate) fn run_into(
         }
         // ExecCheckIndexConstraints: a live row with the same key in an
         // arbiter index means no insertion.
-        if let Some(c) = &conflict {
+        let leaf_conflict = leaf_conflicts.iter().find(|l| l.0 == tableoid).map(|l| &l.1);
+        if let Some(c) = conflict.as_ref().or(leaf_conflict) {
             let mut hit = None;
             for &i in &c.arbiters {
                 if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {

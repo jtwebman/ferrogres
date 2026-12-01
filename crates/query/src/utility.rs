@@ -67,7 +67,13 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
         Stmt::Create(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
         Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
         Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Table | ObjectType::View),
-        Stmt::AlterTable(a) => a.objtype == ObjectType::Table,
+        Stmt::AlterTable(a) => {
+            a.objtype == ObjectType::Table
+                || (a.objtype == ObjectType::Index
+                    && a.cmds
+                        .iter()
+                        .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
+        }
         Stmt::Rename(r) => {
             matches!(r.rename_type, ObjectType::Table | ObjectType::View)
                 || (r.rename_type == ObjectType::Column
@@ -135,6 +141,7 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::CreateTableAs(_) => "CREATE TABLE AS",
         Stmt::Select(_) => "SELECT INTO",
         Stmt::Truncate(_) => "TRUNCATE TABLE",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Index => "ALTER INDEX",
         _ => "ALTER TABLE",
     }
 }
@@ -208,6 +215,10 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::View(v) => (tag.to_string(), crate::view::create_view(&cx, v, ctx, n)?),
         Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
         Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Index => (
+            tag.to_string(),
+            crate::partcmds::alter_index_attach(&cx, ctx, a)?,
+        ),
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),

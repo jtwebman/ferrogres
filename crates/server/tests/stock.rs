@@ -1942,6 +1942,31 @@ fn ruleutils() {
     assert!(a == b, "ruleutils.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-90: `sql/partition.sql` (declarative partitioning: PARTITION BY /
+/// PARTITION OF, bound errors, pg_partitioned_table/relpartbound/pg_inherits/
+/// pg_depend rows, tuple routing for INSERT/COPY/UPDATE/ON CONFLICT, scans
+/// and EXPLAIN without pruning, ATTACH/DETACH, partitioned indexes, psql
+/// `\d`, upstream's partition_info.sql) through psql on fresh stock and
+/// ferrogres folders: identical output.
+#[test]
+fn partition() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "partition.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "partition.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("Partition constraint:") && a.contains("Partitioned index"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "partition.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-73 slice 2: `sql/viewdef.sql` (`pg_get_viewdef` in all forms,
 /// `pg_get_ruledef`, `pg_views` over user views and every system view, and
 /// psql's `\d+` on views) through psql on fresh stock and ferrogres folders:
