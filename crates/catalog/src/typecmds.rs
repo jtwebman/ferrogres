@@ -72,6 +72,37 @@ impl CatalogSnapshot {
         n
     }
 
+    /// `moveArrayTypeName`: rename `typ` if it is a type's automatic array
+    /// type so `typname` is free; `None` if it isn't one.
+    pub fn move_array_type_name(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        typname: &str,
+        ns: Oid,
+    ) -> Result<Option<CatalogSnapshot>> {
+        let Some(t) = self.typ(typ) else {
+            return Ok(None);
+        };
+        let elem = self.element_type(typ);
+        if elem == 0 || self.typ(elem).is_none_or(|e| e.typarray != typ) {
+            return Ok(None);
+        }
+        let newname = self.make_array_type_name(typname, ns);
+        let _ = t;
+        let row = self.update_catalog_row::<PgType>(
+            x,
+            PG_TYPE,
+            typ,
+            &vec![("typname", name(&newname))],
+        )?;
+        let mut rows = self.rows.clone();
+        if let Some(r) = rows.typ.iter_mut().find(|r| r.oid == typ) {
+            *r = row;
+        }
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
+
     /// `makeMultirangeTypeName`.
     pub fn multirange_type_name(&self, rangename: &str, nsp: Oid) -> Result<String> {
         let mut buf = match rangename.find("range") {
@@ -873,37 +904,60 @@ impl CatalogSnapshot {
     ) -> Result<(DropPlan, Vec<(ObjAddr, ObjAddr)>)> {
         let deps = self.all_deps(x)?;
         let mut plan = DropPlan::default();
-        let mut blocked = Vec::new();
+        let mut blocked: Vec<(ObjAddr, ObjAddr)> = Vec::new();
         for &r in roots {
             plan.objects.push((r, None, 0));
         }
+        let refs = |refd: ObjAddr, obj: ObjAddr| {
+            refd == obj || (obj.2 == 0 && refd.0 == obj.0 && refd.1 == obj.1)
+        };
         let mut i = 0;
-        while i < plan.objects.len() {
-            let obj = plan.objects[i].0;
-            for &(dep, refd, ty) in &deps {
-                let hit = refd == obj || (obj.2 == 0 && refd.0 == obj.0 && refd.1 == obj.1);
-                if !hit || plan.objects.iter().any(|p| p.0 == dep) {
-                    continue;
-                }
-                match ty {
-                    b'a' | b'i' => plan.objects.push((dep, Some(obj), ty)),
-                    b'n' => {
-                        if cascade {
-                            plan.objects.push((dep, Some(obj), ty));
-                        } else {
-                            blocked.push((dep, obj));
-                        }
+        loop {
+            // automatic and internal dependents, and the objects `obj`
+            // is an internal part of
+            while i < plan.objects.len() {
+                let obj = plan.objects[i].0;
+                for &(dep, refd, ty) in &deps {
+                    if matches!(ty, b'a' | b'i')
+                        && refs(refd, obj)
+                        && !plan.objects.iter().any(|p| p.0 == dep)
+                    {
+                        plan.objects.push((dep, Some(obj), ty));
                     }
-                    _ => {}
+                    if dep == obj && ty == b'i' && !plan.objects.iter().any(|p| p.0 == refd) {
+                        plan.objects.push((refd, Some(obj), b'I'));
+                    }
+                }
+                i += 1;
+            }
+            // normal dependents that aren't going anyway
+            let mut grew = false;
+            for k in 0..plan.objects.len() {
+                let obj = plan.objects[k].0;
+                for &(dep, refd, ty) in &deps {
+                    if ty != b'n' || !refs(refd, obj) || plan.objects.iter().any(|p| p.0 == dep) {
+                        continue;
+                    }
+                    // an object that is internally part of another is
+                    // dropped (or blocks the drop) as that owner
+                    let dep = deps
+                        .iter()
+                        .find(|d| d.0 == dep && d.2 == b'i')
+                        .map_or(dep, |d| d.1);
+                    if plan.objects.iter().any(|p| p.0 == dep) {
+                        continue;
+                    }
+                    if cascade {
+                        plan.objects.push((dep, Some(obj), b'n'));
+                        grew = true;
+                    } else if !blocked.iter().any(|b| b.0 == dep && b.1 == obj) {
+                        blocked.push((dep, obj));
+                    }
                 }
             }
-            // an object that is internally part of another goes with it
-            for &(dep, refd, ty) in &deps {
-                if dep == obj && ty == b'i' && !plan.objects.iter().any(|p| p.0 == refd) {
-                    plan.objects.push((refd, Some(obj), b'I'));
-                }
+            if !grew {
+                break;
             }
-            i += 1;
         }
         Ok((plan, blocked))
     }
@@ -926,6 +980,7 @@ impl CatalogSnapshot {
                 continue; // the whole table goes anyway
             }
             snap = snap.drop_column(x, p.0.1, p.0.2 as i16)?;
+            x.command_counter_increment()?;
         }
         for p in &plan.objects {
             if !matches!(p.0.0, PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF)
@@ -947,10 +1002,12 @@ impl CatalogSnapshot {
             } else if cur.rel(r).is_some() {
                 cur = cur.drop_table(x, r)?;
             }
+            x.command_counter_increment()?;
         }
         for &p in &procs {
             if cur.proc(p).is_some() {
                 cur = cur.drop_proc(x, p)?;
+                x.command_counter_increment()?;
             }
         }
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
@@ -958,7 +1015,12 @@ impl CatalogSnapshot {
         cur.delete_where(x, PG_ENUM, 2, |v| types.contains(&o(v, 1)))?;
         cur.delete_where(x, PG_RANGE, 1, |v| types.contains(&o(v, 0)))?;
         cur.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
-        let doomed: Vec<(Oid, Oid)> = plan.objects.iter().map(|p| (p.0.0, p.0.1)).collect();
+        let doomed: Vec<(Oid, Oid)> = plan
+            .objects
+            .iter()
+            .filter(|p| p.0.2 == 0)
+            .map(|p| (p.0.0, p.0.1))
+            .collect();
         cur.delete_where(x, PG_DEPEND, 5, |v| {
             doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
         })?;

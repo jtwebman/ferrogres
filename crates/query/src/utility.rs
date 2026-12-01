@@ -526,13 +526,32 @@ pub(crate) fn create_composite(
     let mut made = None;
     let (ns, _) = creation_namespace(cx, ctx, &c.typevar, &mut made)
         .map_err(|e| cx.pos(e, c.typevar.location))?;
-    if cx.cat.typ_by_name(&c.typevar.relname, ns).is_some() {
+    if let Some(t) = cx.cat.typ_by_name(&c.typevar.relname, ns) {
+        let _ = t;
+        // an automatic array type of that name is renamed instead
+        if let Some(moved) = crate::typecmds::make_room(cx.cat, ctx, &c.typevar.relname, ns)? {
+            let cx2 = Cx {
+                cat: &moved,
+                sp: cx.sp,
+                dt: cx.dt,
+                sql: cx.sql,
+                params: None,
+            };
+            let stmt = composite_stmt(c);
+            let r = create_relation(&cx2, &stmt, ctx, notices, b'c')?;
+            return Ok(r);
+        }
         return Err(error!(
             sqlstate::DUPLICATE_OBJECT,
             "type \"%s\" already exists", &c.typevar.relname
         ));
     }
-    let stmt = ast::CreateStmt {
+    create_relation(cx, &composite_stmt(c), ctx, notices, b'c')
+}
+
+/// The CREATE TABLE `DefineCompositeType` makes of `c`.
+fn composite_stmt(c: &ast::CompositeTypeStmt) -> ast::CreateStmt {
+    ast::CreateStmt {
         relation: c.typevar.clone(),
         table_elts: c
             .coldeflist
@@ -549,8 +568,7 @@ pub(crate) fn create_composite(
         oncommit: OnCommitAction::Noop,
         tablespacename: None,
         access_method: None,
-    };
-    create_relation(cx, &stmt, ctx, notices, b'c')
+    }
 }
 
 /// `DefineRelation` for relkind `kind`: `r`, or `c` (a composite type).

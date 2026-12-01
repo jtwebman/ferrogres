@@ -252,7 +252,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "multirange_overright_range", "multirange_overright_multirange",
         "multirange_union", "multirange_minus", "multirange_intersect",
         "multirange_cmp", "multirange_lt", "multirange_le", "multirange_ge", "multirange_gt",
-        "hash_multirange",
+        "hash_multirange", "multirange_intersect_agg_transfn",
         "enum_eq", "enum_ne", "enum_lt", "enum_le", "enum_ge", "enum_gt", "enum_cmp",
         "enum_smaller", "enum_larger", "hashenum", "enum_first", "enum_last",
         "enum_range_bounds", "enum_range_all",
@@ -277,6 +277,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             } else {
                 mr::mr_minus(&i, &m1, &m2)?
             };
+            let res = mr::canonicalize(&i, res)?;
             let v: Vec<_> = if res.is_empty() {
                 vec![]
             } else {
@@ -463,7 +464,7 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
             }
             mrenc(mr::mr_minus(&i, &x, &y)?)
         }
-        "multirange_intersect" => mrenc(mr::mr_intersect(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?),
+        "multirange_intersect" | "multirange_intersect_agg_transfn" => mrenc(mr::mr_intersect(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?),
         // range/multirange operands in any mix
         _ => {
             let x = members(cx, a, 0, &i)?;

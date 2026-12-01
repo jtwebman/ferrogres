@@ -1059,6 +1059,31 @@ fn with_builtin<R>(typ: Oid, f: impl FnOnce(&RangeInfo, Oid) -> Result<R>) -> Re
     f(&info, multi)
 }
 
+/// `range_agg` / `multirange_agg` over the built-in range types: the
+/// multirange of `inputs` (ranges, or multiranges when `from_multi`; an
+/// empty multirange counts as one empty range), `None` if there are none.
+pub fn builtin_range_agg(typ: Oid, from_multi: bool, inputs: &[Datum]) -> Result<Option<Datum>> {
+    use crate::multirange as mr;
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    with_builtin(typ, |i, multi| {
+        let mut all = Vec::new();
+        for d in inputs {
+            if from_multi {
+                let m = mr::decode(d.as_bytes(), i)?;
+                if m.is_empty() {
+                    all.push(Range::empty());
+                }
+                all.extend(m);
+            } else {
+                all.push(Range::decode(d.as_bytes(), i)?);
+            }
+        }
+        mr::make_multirange(multi, i, all).map(Some)
+    })
+}
+
 /// The comparison, equality and hash functions of range, multirange and
 /// enum types as plain built-ins, for sort keys, hashing and the like,
 /// which call functions without a catalog. Ranges: the built-in types only.
@@ -1088,6 +1113,18 @@ pub fn sort_builtin(prosrc: &str) -> Option<crate::Builtin> {
     }
     b! {
         "range_cmp" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_i32(range_cmp(i, x, y)?))),
+        "range_intersect_agg_transfn" => |a: &[Datum]| {
+            with_builtin(range_typid(a[0].as_bytes()), |i, _| {
+                let r = range_intersect(i, &Range::decode(a[0].as_bytes(), i)?, &Range::decode(a[1].as_bytes(), i)?)?;
+                Ok(r.encode(i))
+            })
+        },
+        "multirange_intersect_agg_transfn" => |a: &[Datum]| {
+            with_builtin(mr::multirange_typid(a[0].as_bytes()), |i, multi| {
+                let r = mr::mr_intersect(i, &mr::decode(a[0].as_bytes(), i)?, &mr::decode(a[1].as_bytes(), i)?)?;
+                mr::make_multirange(multi, i, r)
+            })
+        },
         "range_eq" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_eq(i, x, y)?))),
         "range_ne" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(!range_eq(i, x, y)?))),
         "range_lt" => |a: &[Datum]| rng(a, |i, x, y| Ok(Datum::from_bool(range_cmp(i, x, y)? < 0))),
@@ -1113,6 +1150,8 @@ pub fn sort_builtin(prosrc: &str) -> Option<crate::Builtin> {
         "enum_le" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() <= a[1].as_oid())),
         "enum_ge" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() >= a[1].as_oid())),
         "enum_gt" => |a: &[Datum]| Ok(Datum::from_bool(a[0].as_oid() > a[1].as_oid())),
+        "enum_smaller" => |a: &[Datum]| Ok(if a[0].as_oid() <= a[1].as_oid() { a[0].clone() } else { a[1].clone() }),
+        "enum_larger" => |a: &[Datum]| Ok(if a[0].as_oid() >= a[1].as_oid() { a[0].clone() } else { a[1].clone() }),
         "enum_cmp" => |a: &[Datum]| Ok(Datum::from_i32(a[0].as_oid().cmp(&a[1].as_oid()) as i32)),
         "hashenum" => |a: &[Datum]| {
             Ok(Datum::from_i32(hashfn::hash_bytes(&a[0].as_oid().to_le_bytes()) as i32))

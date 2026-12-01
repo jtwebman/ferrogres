@@ -96,28 +96,55 @@ fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
     Ok((ns, name.to_string()))
 }
 
+/// What `DefineEnum` and friends do about an existing type of the name:
+/// move an automatic array type out of the way (`moveArrayTypeName`), else
+/// fail. A shell type is left for the caller.
+pub(crate) fn make_room(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    name: &str,
+    ns: Oid,
+) -> Result<Option<CatalogSnapshot>> {
+    match cat.typ_by_name(name, ns) {
+        Some(t) if t.typisdefined => {
+            match cat.move_array_type_name(ctx.xact, t.oid, name, ns)? {
+                Some(s) => {
+                    ctx.xact.command_counter_increment()?;
+                    Ok(Some(s))
+                }
+                None => Err(already_exists(name)),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn already_exists(name: &str) -> PgError {
     error!(sqlstate::DUPLICATE_OBJECT, "type \"%s\" already exists", name)
 }
 
 fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<CatalogSnapshot> {
     let (ns, name) = creation_namespace(cx, &s.type_name)?;
-    if cx.cat.typ_by_name(&name, ns).is_some() {
+    let moved = make_room(cx.cat, ctx, &name, ns)?;
+    let cat = moved.as_ref().unwrap_or(cx.cat);
+    if cat.typ_by_name(&name, ns).is_some() {
         return Err(already_exists(&name));
     }
-    Ok(cx.cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?.1)
+    Ok(cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?.1)
 }
 
 /// `DefineType` for `CREATE TYPE name;`.
 fn define_type(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSnapshot> {
     let (ns, name) = creation_namespace(cx, &d.defnames)?;
-    if cx.cat.typ_by_name(&name, ns).is_some() {
+    let moved = make_room(cx.cat, ctx, &name, ns)?;
+    let cat = moved.as_ref().unwrap_or(cx.cat);
+    if cat.typ_by_name(&name, ns).is_some() {
         return Err(already_exists(&name));
     }
     if !d.definition.is_empty() {
         return Err(not_supported("CREATE TYPE with a base type definition"));
     }
-    Ok(cx.cat.create_shell_type(ctx.xact, &name, ns, ctx.role)?.1)
+    Ok(cat.create_shell_type(ctx.xact, &name, ns, ctx.role)?.1)
 }
 
 /// `defGetQualifiedName`.
@@ -179,13 +206,14 @@ fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgError {
 
 /// `DefineRange`.
 fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<CatalogSnapshot> {
-    let cat = cx.cat;
     let (ns, name) = creation_namespace(cx, &s.type_name)?;
-    let shell = match cat.typ_by_name(&name, ns) {
+    let mut moved = make_room(cx.cat, ctx, &name, ns)?;
+    let shell = match moved.as_ref().unwrap_or(cx.cat).typ_by_name(&name, ns) {
         Some(t) if t.typisdefined => return Err(already_exists(&name)),
         Some(t) => Some(t.oid),
         None => None,
     };
+    let cat = cx.cat;
     let mut subtype = None;
     let (mut opc, mut coll, mut canon, mut diff, mut mr) = (None, None, None, None, None);
     for d in &s.params {
@@ -381,10 +409,11 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
         None => 0,
     };
     if let Some((n, mns)) = &mr
-        && cat.typ_by_name(n, *mns).is_some_and(|t| t.typisdefined)
+        && let Some(m2) = make_room(moved.as_ref().unwrap_or(cx.cat), ctx, n, *mns)?
     {
-        return Err(already_exists(n));
+        moved = Some(m2);
     }
+    let cat = moved.as_ref().unwrap_or(cx.cat);
     let def = RangeDef {
         name,
         namespace: ns,

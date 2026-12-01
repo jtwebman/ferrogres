@@ -87,6 +87,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         // float4/float8 work (see exec::expr). Real numeric is Phase 3.
         NUMERIC => Ok(Datum::from_bytes(s.as_bytes())),
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
+        REGTYPE => regtypein(cx, s).map(Datum::from_oid),
         // int2vectorin / oidvectorin: space-separated, lower bound 0.
         // ponytail: errors quote the bad number, not the rest of the string.
         INT2VECTOR => {
@@ -233,6 +234,29 @@ fn array_input(cx: &IoCx, elem: Oid, s: &str, typmod: i32) -> Result<Datum> {
 fn array_out(cx: &IoCx, elem: Oid, d: &Datum) -> Result<String> {
     let e = elem_info(cx.cat, elem)?;
     types::array::array_out(d.as_bytes(), &e, &mut |v| output(cx, elem, v))
+}
+
+/// `regtypein` (regproc.c): a type OID, or a name as `parseTypeString` reads it.
+fn regtypein(cx: &IoCx, s: &str) -> Result<Oid> {
+    if s == "-" {
+        return Ok(0);
+    }
+    let t = s.trim();
+    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
+        return types::oidin(t);
+    }
+    let tn = parser::raw_parse_type_name(t, Default::default())?;
+    let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+    match cx
+        .cat
+        .lookup_type_name(cx.sp, &names, !tn.array_bounds.is_empty(), true)?
+    {
+        Some(o) => Ok(o),
+        None => Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "type \"%s\" does not exist", t
+        )),
+    }
 }
 
 /// `regclassin` (regproc.c).

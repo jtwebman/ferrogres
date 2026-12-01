@@ -35,6 +35,9 @@ enum Trans {
     /// `array_agg_transfn` (`elem`: the input type) or, with `arrays`,
     /// `array_agg_array_transfn` (`elem`: the inputs' element type).
     ArrayAgg { elem: Elem, arrays: bool },
+    /// `range_agg_transfn` / `multirange_agg_transfn` (`typ`: the input type,
+    /// a built-in range or multirange type): collect the inputs.
+    RangeAgg { typ: Oid, elem: Elem, from_multi: bool },
 }
 
 enum Final {
@@ -60,6 +63,7 @@ enum Final {
     },
     StringAgg,
     ArrayAgg,
+    RangeAgg,
 }
 
 #[derive(Clone)]
@@ -140,6 +144,11 @@ impl ArrayBuild {
         items.extend(x.items);
         self.n += 1;
         Ok(())
+    }
+
+    /// The inputs added.
+    pub(crate) fn into_items(self) -> Vec<Option<Datum>> {
+        self.items.unwrap_or_default()
     }
 
     /// `makeArrayResult`: `None` if nothing was added.
@@ -231,6 +240,14 @@ impl AggRun {
                     arrays,
                 }
             }
+            src @ ("range_agg_transfn" | "multirange_agg_transfn") => {
+                let t = cat.base_type(a.aggargtypes.first().copied().unwrap_or(0));
+                Trans::RangeAgg {
+                    typ: t,
+                    elem: super::typeio::elem_info(cat, t)?,
+                    from_multi: src == "multirange_agg_transfn",
+                }
+            }
             _ => {
                 let (f, strict) = function(cat, agg.aggtransfn)?;
                 if agg.aggtranstype == INTERNAL {
@@ -250,6 +267,7 @@ impl AggRun {
             (_, "interval_sum") => Final::IntervalSum,
             (_, "string_agg_finalfn" | "bytea_string_agg_finalfn") => Final::StringAgg,
             (_, "array_agg_finalfn" | "array_agg_array_finalfn") => Final::ArrayAgg,
+            (_, "range_agg_finalfn") => Final::RangeAgg,
             (_, "numeric_var_pop" | "numeric_poly_var_pop") => Final::NumVar {
                 samp: false,
                 sqrt: false,
@@ -300,6 +318,7 @@ impl AggRun {
             Trans::IntervalAgg => matches!(fin, Final::IntervalAvg | Final::IntervalSum),
             Trans::StringAgg => matches!(fin, Final::StringAgg),
             Trans::ArrayAgg { .. } => matches!(fin, Final::ArrayAgg),
+            Trans::RangeAgg { .. } => matches!(fin, Final::RangeAgg),
         };
         if !ok {
             return Err(not_implemented(cat, agg.aggfinalfn));
@@ -356,7 +375,7 @@ impl AggRun {
             Trans::Float => State::Float([0.0; 3]),
             Trans::IntervalAgg => State::Interval(Default::default()),
             Trans::StringAgg => State::Str(None),
-            Trans::ArrayAgg { .. } => State::Arr(ArrayBuild::default()),
+            Trans::ArrayAgg { .. } | Trans::RangeAgg { .. } => State::Arr(ArrayBuild::default()),
         }
     }
 
@@ -467,6 +486,11 @@ impl AggRun {
             (Trans::ArrayAgg { elem, arrays }, State::Arr(b)) => {
                 b.add(elem, *arrays, a[0].clone())?
             }
+            (Trans::RangeAgg { elem, .. }, State::Arr(b)) => {
+                if a[0].is_some() {
+                    b.add(elem, false, a[0].clone())?
+                }
+            }
             _ => unreachable!("state of another transition"),
         }
         Ok(())
@@ -508,6 +532,13 @@ impl AggRun {
                     unreachable!()
                 };
                 b.finish(elem)?
+            }
+            (Final::RangeAgg, State::Arr(b)) => {
+                let Trans::RangeAgg { typ, from_multi, .. } = &self.trans else {
+                    unreachable!()
+                };
+                let items: Vec<Datum> = b.into_items().into_iter().flatten().collect();
+                types::range::builtin_range_agg(*typ, *from_multi, &items)?
             }
             _ => unreachable!("final function of another transition"),
         })
