@@ -57,8 +57,11 @@ impl Parser<'_, '_> {
         if query.is_none() {
             prog_loc = -1;
             // copy_delimiter: [USING] DELIMITERS Sconst
-            if self.kw2(K::USING, K::DELIMITERS)? {
+            if self.kw(K::USING)? {
                 prog_loc = self.skip()?;
+                if !self.kw(K::DELIMITERS)? {
+                    return self.syntax_error();
+                }
             }
             if self.kw(K::DELIMITERS)? {
                 let l = self.skip()?;
@@ -136,7 +139,7 @@ impl Parser<'_, '_> {
                     _ if self.starts_boolean_or_string()? => {
                         Some(Node::String(self.opt_boolean_or_string()?))
                     }
-                    _ if self.starts_numeric()? => Some(self.numeric_only_value()?),
+                    _ if self.starts_numeric_loose()? => Some(self.numeric_only_value()?),
                     _ => None,
                 };
                 v.push(defelem(&name, arg, loc));
@@ -197,7 +200,7 @@ impl Parser<'_, '_> {
                     let arg = if self.eat(T::Ch('*'))? {
                         Node::AStar
                     } else {
-                        Node::List(self.column_list()?.into_iter().map(Node::String).collect())
+                        Node::List(self.name_list()?.into_iter().map(Node::String).collect())
                     };
                     d(name, Some(arg))
                 }
@@ -215,7 +218,7 @@ impl Parser<'_, '_> {
     /// PreparableStmt: SelectStmt | InsertStmt | UpdateStmt | DeleteStmt | MergeStmt
     pub(crate) fn preparable_stmt(&mut self) -> Result<Stmt> {
         match self.tok()? {
-            T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::Ch('(') => {
+            T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::WithLa | T::Ch('(') => {
                 self.select_or_with_stmt()
             }
             T::Kw(K::INSERT) => Ok(Stmt::Insert(Box::new(self.insert_stmt(None)?))),
@@ -298,8 +301,8 @@ impl Parser<'_, '_> {
             T::Ch('(')
                 if !matches!(
                     self.tok_n(1)?,
-                    T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::Ch('(')
-                ) =>
+                    T::Kw(K::SELECT | K::TABLE | K::WITH) | T::WithLa | T::Ch('(')
+                ) && !(self.tok_n(1)? == T::Kw(K::VALUES) && self.tok_n(2)? == T::Ch('(')) =>
             {
                 options = self.utility_option_list()?;
             }
@@ -748,17 +751,13 @@ impl Parser<'_, '_> {
                 let relation = self.qualified_name()?;
                 let va_cols = self.opt_name_list()?;
                 s.relation = Some(VacuumRelation { relation, va_cols });
-                if self.kw2(K::USING, K::INDEX)? {
-                    self.skip()?;
-                    self.skip()?;
+                if self.kw_then(K::USING, K::INDEX)? {
                     s.usingindex = true;
                     if is_col_id(self.tok()?) {
                         s.indexname = Some(self.name()?);
                     }
                 }
-            } else if self.kw2(K::USING, K::INDEX)? {
-                self.skip()?;
-                self.skip()?;
+            } else if self.kw_then(K::USING, K::INDEX)? {
                 s.usingindex = true;
             }
             return Ok(Stmt::Repack(Box::new(s)));

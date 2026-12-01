@@ -677,7 +677,7 @@ impl Parser<'_, '_> {
     pub(crate) fn create_user_mapping_stmt(&mut self) -> Result<Stmt> {
         self.expect_kw(K::USER)?;
         self.expect_kw(K::MAPPING)?;
-        let if_not_exists = self.opt_if_not_exists()?;
+        let if_not_exists = if self.kw_then(K::IF_P, K::NOT)? { self.expect_kw(K::EXISTS)?; true } else { false };
         self.expect_kw(K::FOR)?;
         let user = self.auth_ident()?;
         self.expect_kw(K::SERVER)?;

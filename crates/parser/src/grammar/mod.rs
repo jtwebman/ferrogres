@@ -60,6 +60,8 @@ pub fn raw_parser(
         buf: VecDeque::new(),
         last: (0, 0),
         create_loc: -1,
+        expr_start: -1,
+        in_schema: false,
         notices,
     };
     p.stmtmulti()
@@ -196,6 +198,10 @@ pub(crate) struct Parser<'a, 'n> {
     last: (usize, usize),
     /// Location of the current CREATE keyword (for errors at @1).
     create_loc: Loc,
+    /// First-token location of the expression an infix operator extends.
+    expr_start: Loc,
+    /// Parsing a CREATE SCHEMA element (no CREATE TABLE AS).
+    in_schema: bool,
     notices: &'n mut Vec<PgError>,
 }
 
@@ -400,7 +406,7 @@ impl<'a> Parser<'a, '_> {
         let t = self.tok()?;
         let n = self.tok_n(1)?;
         Ok(match t {
-            T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::Ch('(') => {
+            T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::WithLa | T::Ch('(') => {
                 self.select_or_with_stmt()?
             }
             T::Kw(K::INSERT) => Stmt::Insert(Box::new(self.insert_stmt(None)?)),
@@ -422,7 +428,7 @@ impl<'a> Parser<'a, '_> {
                 | K::RELEASE
                 | K::PREPARE,
             ) => Stmt::Transaction(self.transaction_stmt()?),
-            T::Kw(K::SET) if n == T::Kw(K::CONSTRAINTS) => self.constraints_set_stmt()?,
+            T::Kw(K::SET) if n == T::Kw(K::CONSTRAINTS) && !matches!(self.tok_n(2)?, T::Kw(K::TO | K::FROM) | T::Ch('=' | '.')) => self.constraints_set_stmt()?,
             T::Kw(K::SET) => Stmt::VariableSet(self.variable_set_stmt()?),
             T::Kw(K::RESET) => Stmt::VariableSet(self.variable_reset_stmt()?),
             T::Kw(K::SHOW) => Stmt::VariableShow(self.variable_show_stmt()?),

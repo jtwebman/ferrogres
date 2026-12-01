@@ -155,7 +155,7 @@ impl Parser<'_, '_> {
             };
             self.expect_kw(K::FIRST_P)?;
             self.expect_kw(K::BY)?;
-            let search_col_list = self.column_list()?;
+            let search_col_list = self.name_list()?;
             self.expect_kw(K::SET)?;
             let search_seq_column = self.col_id()?;
             Some(CTESearchClause {
@@ -169,7 +169,7 @@ impl Parser<'_, '_> {
         };
         let cycle_clause = if self.kw(K::CYCLE)? {
             let location = self.skip()?;
-            let cycle_col_list = self.column_list()?;
+            let cycle_col_list = self.name_list()?;
             self.expect_kw(K::SET)?;
             let cycle_mark_column = self.col_id()?;
             let (value, default) = if self.eat_kw(K::TO)? {
@@ -631,7 +631,7 @@ impl Parser<'_, '_> {
         };
         self.skip()?;
         let wins = |m: &'static str| errmsg(errors::sqlstate::WINDOWING_ERROR, m, Vec::new());
-        let mut w = if self.kw(K::BETWEEN)? {
+        let mut w = if self.kw(K::BETWEEN)? && !matches!(self.tok_n(1)?, T::Typecast | T::Kw(K::PRECEDING | K::FOLLOWING) | T::Ch('.' | '[')) {
             self.skip()?;
             let l1 = self.loc()?;
             let mut n1 = self.frame_bound()?;

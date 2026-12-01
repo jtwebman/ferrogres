@@ -111,11 +111,10 @@ impl Parser<'_, '_> {
 
     /// opt_on_conflict
     fn opt_on_conflict(&mut self) -> Result<Option<Box<OnConflictClause>>> {
-        if !self.kw2(K::ON, K::CONFLICT)? {
+        let location = self.loc()?;
+        if !self.kw_then(K::ON, K::CONFLICT)? {
             return Ok(None);
         }
-        let location = self.skip()?;
-        self.skip()?;
         let infer = match self.tok()? {
             T::Ch('(') => {
                 let location = self.skip()?;

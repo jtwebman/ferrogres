@@ -89,6 +89,15 @@ impl Parser<'_, '_> {
         Ok(self.tok()? == T::Kw(a) && self.tok_n(1)? == T::Kw(b))
     }
 
+    /// `a b` where `a` can only start `a b`: consumes `a` and expects `b`.
+    pub(crate) fn kw_then(&mut self, a: K, b: K) -> Result<bool> {
+        if self.eat_kw(a)? {
+            self.expect_kw(b)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// `IF_P EXISTS`
     pub(crate) fn opt_if_exists(&mut self) -> Result<bool> {
         if self.kw2(K::IF_P, K::EXISTS)? {
@@ -266,6 +275,11 @@ impl Parser<'_, '_> {
         })
     }
 
+    /// Can NumericOnly start here (a sign counts, as bison shifts it)?
+    pub(crate) fn starts_numeric_loose(&mut self) -> Result<bool> {
+        Ok(matches!(self.tok()?, T::IConst(_) | T::FConst | T::Ch('+' | '-')))
+    }
+
     /// opt_boolean_or_string: TRUE | FALSE | ON | NonReservedWord_or_Sconst
     pub(crate) fn opt_boolean_or_string(&mut self) -> Result<String> {
         match self.tok()? {
@@ -376,7 +390,7 @@ impl Parser<'_, '_> {
 
     /// opt_definition: WITH definition | empty
     pub(crate) fn opt_definition(&mut self) -> Result<Vec<DefElem>> {
-        if self.tok()? == T::Kw(K::WITH) && self.tok_n(1)? == T::Ch('(') {
+        if self.tok()? == T::Kw(K::WITH) {
             self.skip()?;
             return self.definition();
         }
@@ -434,7 +448,7 @@ impl Parser<'_, '_> {
 
     /// opt_reloptions: WITH reloptions | empty
     pub(crate) fn opt_reloptions(&mut self) -> Result<Vec<DefElem>> {
-        if self.tok()? == T::Kw(K::WITH) && self.tok_n(1)? == T::Ch('(') {
+        if self.tok()? == T::Kw(K::WITH) {
             self.skip()?;
             return self.reloptions();
         }
@@ -487,7 +501,7 @@ impl Parser<'_, '_> {
         };
         let arg = if self.starts_boolean_or_string()? {
             Some(Node::String(self.opt_boolean_or_string()?))
-        } else if self.starts_numeric()? {
+        } else if self.starts_numeric_loose()? {
             Some(self.numeric_only_value()?)
         } else {
             None
@@ -660,6 +674,15 @@ impl Parser<'_, '_> {
 
     /// function_with_argtypes: func_name func_args | type_func_name_keyword | ColId [indirection]
     pub(crate) fn function_with_argtypes(&mut self) -> Result<ObjectWithArgs> {
+        let t = self.tok()?;
+        if (is_col_id(t) || is_type_function_name(t)) && !matches!(self.tok_n(1)?, T::Ch('(' | '.' | '[')) {
+            // type_func_name_keyword | ColId
+            return Ok(ObjectWithArgs {
+                objname: vec![name_text(self.next()?)],
+                args_unspecified: true,
+                ..ObjectWithArgs::default()
+            });
+        }
         let objname = self.func_name_list()?;
         if self.tok()? == T::Ch('(') {
             let args = self.func_args()?;
@@ -743,7 +766,7 @@ impl Parser<'_, '_> {
             let firsto = &ordered[0];
             if ordered.len() != 1
                 || firsto.mode != FunctionParameterMode::Variadic
-                || lastd.arg_type != firsto.arg_type
+                || !same_type(&lastd.arg_type, &firsto.arg_type)
             {
                 return Err(errors::error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -815,6 +838,27 @@ impl Parser<'_, '_> {
         let first = self.name()?;
         self.attrs(first)
     }
+}
+
+/// equal() on TypeNames: locations don't count.
+fn same_type(a: &TypeName, b: &TypeName) -> bool {
+    let strip = |t: &TypeName| TypeName {
+        location: -1,
+        // ponytail: only constant typmods lose their location; others compare as-is.
+        typmods: t
+            .typmods
+            .iter()
+            .map(|m| match m {
+                Node::AConst(c) => Node::AConst(AConst {
+                    location: -1,
+                    ..c.clone()
+                }),
+                m => m.clone(),
+            })
+            .collect(),
+        ..t.clone()
+    };
+    strip(a) == strip(b)
 }
 
 /// extractArgTypes: the types of the input parameters.

@@ -145,7 +145,7 @@ impl Parser<'_, '_> {
     pub(crate) fn common_func_opt_item(&mut self) -> Result<Option<DefElem>> {
         let loc = self.loc()?;
         let d = |name: &str, arg: Node| Ok(Some(defelem(name, Some(arg), loc)));
-        let n = self.tok_n(1)?;
+
         match self.tok()? {
             T::Kw(K::CALLED) => {
                 self.skip()?;
@@ -186,9 +186,9 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 d("leakproof", Node::Boolean(true))
             }
-            T::Kw(K::NOT) if n == T::Kw(K::LEAKPROOF) => {
+            T::Kw(K::NOT) => {
                 self.skip()?;
-                self.skip()?;
+                self.expect_kw(K::LEAKPROOF)?;
                 d("leakproof", Node::Boolean(false))
             }
             T::Kw(K::COST) => {
@@ -224,11 +224,9 @@ impl Parser<'_, '_> {
         if self.kw(K::RETURN)? {
             return Ok(Some(Node::Stmt(Box::new(self.return_stmt()?))));
         }
-        if !self.kw2(K::BEGIN_P, K::ATOMIC)? {
+        if !self.kw_then(K::BEGIN_P, K::ATOMIC)? {
             return Ok(None);
         }
-        self.skip()?;
-        self.skip()?;
         let mut stmts = Vec::new();
         loop {
             match self.tok()? {

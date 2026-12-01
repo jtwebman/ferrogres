@@ -147,10 +147,10 @@ impl Parser<'_, '_> {
                 let behavior = self.opt_drop_behavior()?;
                 return Ok(Stmt::DropOwned(Box::new(DropOwnedStmt { roles, behavior })));
             }
-            T::Kw(K::USER) if n == T::Kw(K::MAPPING) => {
+            T::Kw(K::USER) if n == T::Kw(K::MAPPING) && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P)) => {
                 self.skip()?;
                 self.skip()?;
-                let missing_ok = self.opt_if_exists()?;
+                let missing_ok = self.kw_then(K::IF_P, K::EXISTS)?;
                 self.expect_kw(K::FOR)?;
                 let user = self.auth_ident()?;
                 self.expect_kw(K::SERVER)?;
@@ -296,12 +296,12 @@ impl Parser<'_, '_> {
                 (owa_nodes(v), O::Operator, missing_ok)
             }
             T::Kw(K::CAST) => {
-                let missing_ok = self.opt_if_exists()?;
+                let missing_ok = self.kw_then(K::IF_P, K::EXISTS)?;
                 let (a, b) = self.cast_types()?;
                 (vec![Node::List(vec![a, b])], O::Cast, missing_ok)
             }
             T::Kw(K::TRANSFORM) => {
-                let missing_ok = self.opt_if_exists()?;
+                let missing_ok = self.kw_then(K::IF_P, K::EXISTS)?;
                 self.expect_kw(K::FOR)?;
                 let t = self.typename()?;
                 self.expect_kw(K::LANGUAGE)?;
@@ -401,7 +401,8 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 let name = self.name()?;
                 self.expect_kw(K::ON)?;
-                if self.eat_kw(K::DOMAIN_P)? {
+                if self.kw(K::DOMAIN_P)? && is_col_id(self.tok_n(1)?) {
+                    self.skip()?;
                     let loc = self.loc()?;
                     let tn = TypeName {
                         names: self.any_name()?,
@@ -507,9 +508,7 @@ impl Parser<'_, '_> {
         let mut grant_option = false;
         let mut role_opt = Vec::new();
         if !is_grant {
-            if self.kw2(K::GRANT, K::OPTION)? {
-                self.skip()?;
-                self.skip()?;
+            if self.kw_then(K::GRANT, K::OPTION)? {
                 self.expect_kw(K::FOR)?;
                 grant_option = true;
             } else if is_col_id(self.tok()?) && self.tok_n(1)? == T::Kw(K::OPTION) {
@@ -688,12 +687,12 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 (G::Object, O::Sequence, rels(self)?)
             }
-            T::Kw(K::FOREIGN) if matches!(n, T::Kw(K::DATA_P | K::SERVER)) => {
+            T::Kw(K::FOREIGN) => {
                 self.skip()?;
                 if self.eat_kw(K::SERVER)? {
                     (G::Object, O::ForeignServer, names(self)?)
                 } else {
-                    self.skip()?;
+                    self.expect_kw(K::DATA_P)?;
                     self.expect_kw(K::WRAPPER)?;
                     (G::Object, O::Fdw, names(self)?)
                 }
@@ -781,14 +780,7 @@ impl Parser<'_, '_> {
     fn grantee_list(&mut self) -> Result<Vec<RoleSpec>> {
         let mut v = Vec::new();
         loop {
-            if self.kw(K::GROUP_P)? {
-                let n = self.tok_n(1)?;
-                if is_non_reserved_word(n)
-                    || matches!(n, T::Kw(K::CURRENT_ROLE | K::CURRENT_USER | K::SESSION_USER))
-                {
-                    self.skip()?;
-                }
-            }
+            self.eat_kw(K::GROUP_P)?;
             v.push(self.role_spec()?);
             if !self.eat(T::Ch(','))? {
                 return Ok(v);
@@ -825,10 +817,8 @@ impl Parser<'_, '_> {
             _ => return self.syntax_error(),
         };
         self.skip()?;
-        let grant_option = !is_grant && self.kw2(K::GRANT, K::OPTION)?;
+        let grant_option = !is_grant && self.kw_then(K::GRANT, K::OPTION)?;
         if grant_option {
-            self.skip()?;
-            self.skip()?;
             self.expect_kw(K::FOR)?;
         }
         let (privileges, _) = self.privileges(false)?;
@@ -892,7 +882,7 @@ impl Parser<'_, '_> {
             T::Kw(K::USER) => RoleStmtType::User,
             _ => RoleStmtType::Group,
         };
-        if stmt_type == RoleStmtType::User && self.tok_n(1)? == T::Kw(K::MAPPING) {
+        if stmt_type == RoleStmtType::User && self.tok_n(1)? == T::Kw(K::MAPPING) && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P)) {
             return self.create_user_mapping_stmt();
         }
         self.skip()?;

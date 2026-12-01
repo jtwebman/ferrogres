@@ -168,7 +168,7 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 self.alter_database_stmt()
             }
-            T::Kw(K::USER) if n == T::Kw(K::MAPPING) => {
+            T::Kw(K::USER) if n == T::Kw(K::MAPPING) && self.tok_n(2)? == T::Kw(K::FOR) => {
                 self.skip()?;
                 self.skip()?;
                 self.expect_kw(K::FOR)?;
@@ -486,7 +486,7 @@ impl Parser<'_, '_> {
                 return self.syntax_error();
             }
             // RENAME opt_column name TO name; COLUMN may itself be the name.
-            if self.kw(K::COLUMN)? && self.tok_n(1)? != T::Kw(K::TO) {
+            if self.kw(K::COLUMN)? {
                 self.skip()?;
             }
             let sub = self.name()?;
@@ -683,7 +683,7 @@ impl Parser<'_, '_> {
                     return Ok(x);
                 }
                 // DROP opt_column [IF EXISTS] ColId; COLUMN may be the name.
-                if self.kw(K::COLUMN)? && is_col_id(self.tok_n(1)?) {
+                if self.kw(K::COLUMN)? {
                     self.skip()?;
                 }
                 let missing_ok = self.opt_if_exists()?;
@@ -896,7 +896,7 @@ impl Parser<'_, '_> {
     fn alter_column_cmd(&mut self) -> Result<AlterTableCmd> {
         use AlterTableType as A;
         // COLUMN may itself be the column name.
-        if self.kw(K::COLUMN)? && (is_col_id(self.tok_n(1)?) || matches!(self.tok_n(1)?, T::IConst(_))) {
+        if self.kw(K::COLUMN)? {
             self.skip()?;
         }
         if let T::IConst(num) = self.tok()? {
@@ -1074,7 +1074,7 @@ impl Parser<'_, '_> {
             match self.tok()? {
                 T::Kw(K::RESTART) => {
                     self.skip()?;
-                    if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric()? {
+                    if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric_loose()? {
                         self.opt_with()?;
                         let n = self.numeric_only_value()?;
                         v.push(defelem("restart", Some(n), loc));
@@ -1123,7 +1123,7 @@ impl Parser<'_, '_> {
             (T::Kw(K::ADD_P), T::Kw(K::VALUE_P)) => {
                 self.skip()?;
                 self.skip()?;
-                let skip_if = self.opt_if_not_exists()?;
+                let skip_if = if self.kw_then(K::IF_P, K::NOT)? { self.expect_kw(K::EXISTS)?; true } else { false };
                 let new_val = self.sconst()?.0;
                 let (neighbor, after) = if self.eat_kw(K::BEFORE)? {
                     (Some(self.sconst()?.0), false)
@@ -1420,6 +1420,10 @@ impl Parser<'_, '_> {
                     Some(sub),
                     newname,
                 ));
+            }
+            (T::Kw(K::DROP), _) => {
+                self.skip()?;
+                return self.syntax_error();
             }
             (T::Kw(K::RENAME | K::OWNER | K::SET), _) => {
                 return self.alter_tail(

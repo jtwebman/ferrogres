@@ -56,7 +56,7 @@ impl Parser<'_, '_> {
             T::Kw(K::FUNCTION | K::PROCEDURE) => return self.create_function_stmt(replace),
             T::Kw(K::AGGREGATE) => return self.create_aggregate_stmt(replace),
             T::Kw(K::TRIGGER) => return self.create_trig_stmt(replace, false),
-            T::Kw(K::CONSTRAINT) if self.tok_n(1)? == T::Kw(K::TRIGGER) => {
+            T::Kw(K::CONSTRAINT) => {
                 self.skip()?;
                 return self.create_trig_stmt(replace, true);
             }
@@ -225,17 +225,24 @@ impl Parser<'_, '_> {
 
     /// At '(' after CREATE TABLE name: is it CTAS's opt_column_list?
     fn ctas_column_list(&mut self) -> Result<bool> {
-        Ok(is_col_id(self.tok_n(1)?) && matches!(self.tok_n(2)?, T::Ch(',' | ')')))
+        Ok(!self.in_schema && is_col_id(self.tok_n(1)?) && matches!(self.tok_n(2)?, T::Ch(',' | ')')))
     }
 
     /// CreateAsStmt after `CREATE OptTemp TABLE [IF NOT EXISTS] qualified_name`.
     fn create_as_rest(&mut self, rel: RangeVar, if_not_exists: bool) -> Result<Stmt> {
+        if self.in_schema {
+            return self.syntax_error();
+        }
         let mut into = self.into_target(rel, true)?;
         self.expect_kw(K::AS)?;
-        let query = self.select_stmt()?;
+        let query = if self.kw(K::EXECUTE)? {
+            Stmt::Execute(Box::new(self.execute_rest()?))
+        } else {
+            Stmt::Select(Box::new(self.select_stmt()?))
+        };
         into.skip_data = !self.opt_with_data()?;
         Ok(Stmt::CreateTableAs(Box::new(CreateTableAsStmt {
-            query: Box::new(Stmt::Select(Box::new(query))),
+            query: Box::new(query),
             into,
             objtype: ObjectType::Table,
             is_select_into: false,
@@ -265,21 +272,10 @@ impl Parser<'_, '_> {
 
     /// opt_with_data: WITH DATA | WITH NO DATA | empty
     pub(crate) fn opt_with_data(&mut self) -> Result<bool> {
-        if self.kw(K::WITH)? {
-            match self.tok_n(1)? {
-                T::Kw(K::DATA_P) => {
-                    self.skip()?;
-                    self.skip()?;
-                    return Ok(true);
-                }
-                T::Kw(K::NO) => {
-                    self.skip()?;
-                    self.skip()?;
-                    self.expect_kw(K::DATA_P)?;
-                    return Ok(false);
-                }
-                _ => {}
-            }
+        if self.eat_kw(K::WITH)? {
+            let no = self.eat_kw(K::NO)?;
+            self.expect_kw(K::DATA_P)?;
+            return Ok(!no);
         }
         Ok(true)
     }
@@ -327,11 +323,9 @@ impl Parser<'_, '_> {
 
     /// OnCommitOption
     fn on_commit_option(&mut self) -> Result<OnCommitAction> {
-        if !self.kw2(K::ON, K::COMMIT)? {
+        if !self.kw_then(K::ON, K::COMMIT)? {
             return Ok(OnCommitAction::Noop);
         }
-        self.skip()?;
-        self.skip()?;
         Ok(match self.tok()? {
             T::Kw(K::DROP) => {
                 self.skip()?;
@@ -670,10 +664,8 @@ impl Parser<'_, '_> {
 
     /// OptConsTableSpace: USING INDEX TABLESPACE name
     fn opt_cons_table_space(&mut self) -> Result<Option<String>> {
-        if self.kw2(K::USING, K::INDEX)? && self.tok_n(2)? == T::Kw(K::TABLESPACE) {
-            self.skip()?;
-            self.skip()?;
-            self.skip()?;
+        if self.kw_then(K::USING, K::INDEX)? {
+            self.expect_kw(K::TABLESPACE)?;
             return Ok(Some(self.name()?));
         }
         Ok(None)
@@ -710,10 +702,9 @@ impl Parser<'_, '_> {
         };
         let (mut upd, mut del) = (None, None);
         while self.kw(K::ON)? {
-            let loc = self.loc()?;
-            match self.tok_n(1)? {
+            let loc = self.skip()?;
+            match self.tok()? {
                 T::Kw(K::UPDATE) if upd.is_none() => {
-                    self.skip()?;
                     self.skip()?;
                     let a = self.key_action()?;
                     if !a.cols.is_empty() {
@@ -733,10 +724,9 @@ impl Parser<'_, '_> {
                 }
                 T::Kw(K::DELETE_P) if del.is_none() => {
                     self.skip()?;
-                    self.skip()?;
                     del = Some(self.key_action()?);
                 }
-                _ => break,
+                _ => return self.syntax_error(),
             }
         }
         Ok((upd.unwrap_or_else(none), del.unwrap_or_else(none)))
@@ -1045,7 +1035,7 @@ impl Parser<'_, '_> {
                 self.expect_kw(K::KEY)?;
                 let mut c = constraint(ConstrType::Foreign, loc);
                 self.expect(T::Ch('('))?;
-                c.fk_attrs = self.name_list()?;
+                c.fk_attrs = self.name_list_before_period()?;
                 if let Some(p) = self.optional_period_name()? {
                     c.fk_attrs.push(p);
                     c.fk_with_period = true;
@@ -1054,7 +1044,7 @@ impl Parser<'_, '_> {
                 self.expect_kw(K::REFERENCES)?;
                 c.pktable = Some(self.qualified_name()?);
                 if self.eat(T::Ch('('))? {
-                    c.pk_attrs = self.name_list()?;
+                    c.pk_attrs = self.name_list_before_period()?;
                     if let Some(p) = self.optional_period_name()? {
                         c.pk_attrs.push(p);
                         c.pk_with_period = true;
@@ -1086,6 +1076,18 @@ impl Parser<'_, '_> {
             }
             _ => self.syntax_error(),
         }
+    }
+
+    /// columnList that stops before `, PERIOD col`.
+    fn name_list_before_period(&mut self) -> Result<Vec<String>> {
+        let mut v = vec![self.col_id()?];
+        while self.tok()? == T::Ch(',')
+            && !(self.tok_n(1)? == T::Kw(K::PERIOD) && is_col_id(self.tok_n(2)?))
+        {
+            self.skip()?;
+            v.push(self.col_id()?);
+        }
+        Ok(v)
     }
 
     /// optionalPeriodName: ',' PERIOD columnElem
@@ -1135,9 +1137,7 @@ impl Parser<'_, '_> {
 
     /// opt_no_inherit: NO INHERIT
     fn opt_no_inherit(&mut self) -> Result<bool> {
-        if self.kw2(K::NO, K::INHERIT)? {
-            self.skip()?;
-            self.skip()?;
+        if self.kw_then(K::NO, K::INHERIT)? {
             return Ok(true);
         }
         Ok(false)
@@ -1147,20 +1147,7 @@ impl Parser<'_, '_> {
     fn partition_spec(&mut self) -> Result<PartitionSpec> {
         let location = self.expect_kw(K::PARTITION)?;
         self.expect_kw(K::BY)?;
-        let (strategy, sloc) = self.col_id_loc()?;
-        let strategy = match strategy.to_ascii_lowercase().as_str() {
-            "list" => PARTITION_STRATEGY_LIST,
-            "range" => PARTITION_STRATEGY_RANGE,
-            "hash" => PARTITION_STRATEGY_HASH,
-            _ => {
-                return Err(errors::error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "unrecognized partitioning strategy \"%s\"",
-                    strategy
-                )
-                .position(self.pos(sloc)));
-            }
-        };
+        let (strategy_name, sloc) = self.col_id_loc()?;
         self.expect(T::Ch('('))?;
         let mut part_params = Vec::new();
         loop {
@@ -1190,6 +1177,21 @@ impl Parser<'_, '_> {
             }
         }
         self.expect(T::Ch(')'))?;
+        // parsePartitionStrategy runs when the rule is reduced.
+        let strategy = strategy_name;
+        let strategy = match strategy.to_ascii_lowercase().as_str() {
+            "list" => PARTITION_STRATEGY_LIST,
+            "range" => PARTITION_STRATEGY_RANGE,
+            "hash" => PARTITION_STRATEGY_HASH,
+            _ => {
+                return Err(errors::error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "unrecognized partitioning strategy \"%s\"",
+                    strategy
+                )
+                .position(self.pos(sloc)));
+            }
+        };
         Ok(PartitionSpec {
             strategy,
             part_params,
@@ -1551,7 +1553,10 @@ impl Parser<'_, '_> {
                     self.skip()?;
                     d("minvalue", None)
                 }
-                _ => return Ok(None),
+                _ => {
+                    self.skip()?;
+                    return self.syntax_error();
+                }
             },
             T::Kw(K::INCREMENT) => {
                 self.skip()?;
@@ -1591,7 +1596,7 @@ impl Parser<'_, '_> {
             }
             T::Kw(K::RESTART) => {
                 self.skip()?;
-                if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric()? {
+                if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric_loose()? {
                     self.opt_with()?;
                     d("restart", Some(self.numeric_only_value()?))
                 } else {
@@ -2022,7 +2027,7 @@ impl Parser<'_, '_> {
             self.opt_equal()?;
             let arg = if self.eat_kw(K::DEFAULT)? {
                 None
-            } else if self.starts_numeric()? {
+            } else if self.starts_numeric_loose()? {
                 Some(self.numeric_only_value()?)
             } else {
                 Some(Node::String(self.opt_boolean_or_string()?))
@@ -2113,18 +2118,17 @@ impl Parser<'_, '_> {
                 | K::RECURSIVE
                 | K::OR,
             ) => true,
-            T::Kw(K::CONSTRAINT) => self.tok_n(2)? == T::Kw(K::TRIGGER),
+            T::Kw(K::CONSTRAINT) => true,
             _ => false,
         };
         if !ok {
             self.skip()?;
             return self.syntax_error();
         }
-        let s = self.create_stmt()?;
-        if matches!(s, Stmt::CreateTableAs(_)) {
-            return self.syntax_error();
-        }
-        Ok(s)
+        self.in_schema = true;
+        let s = self.create_stmt();
+        self.in_schema = false;
+        s
     }
 }
 

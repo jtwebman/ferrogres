@@ -109,6 +109,12 @@ pub(crate) fn starts_expr(t: T, b: bool) -> bool {
     }
 }
 
+/// Can `t` start a c_expr (an operand without prefix operators)?
+pub(crate) fn starts_c_expr(t: T) -> bool {
+    starts_expr(t, true)
+        && !matches!(t, T::Ch('+' | '-') | T::Op | T::Kw(K::OPERATOR | K::NOT | K::DEFAULT | K::UNIQUE))
+}
+
 fn all_op_text(t: &Token) -> Option<String> {
     Some(match &t.kind {
         TokenKind::Op(s) => s.clone(),
@@ -276,6 +282,11 @@ fn string_const_cast(s: String, location: Loc, t: TypeName) -> Node {
     type_cast(string_const(s, location), t, -1)
 }
 
+/// gram.y's @1 for an expression: its first token if known, else exprLocation.
+fn lhs_start(lhs: &Node, start: Loc) -> Loc {
+    if start >= 0 { start } else { lhs.location() }
+}
+
 fn interval_mask(mask: i32, loc: Loc) -> Node {
     int_const(mask, loc)
 }
@@ -291,14 +302,16 @@ impl Parser<'_, '_> {
 
     /// An a_expr that may stop where `top` allows another reading.
     pub(crate) fn a_expr_top(&mut self, top: Top) -> Result<Node> {
+        let start = self.loc()?;
         let lhs = self.prefix_expr(false)?;
-        self.expr_rest(lhs, 0, false, top)
+        self.expr_rest_at(lhs, 0, false, top, start)
     }
 
     /// An expression whose operators all bind tighter than `min` (b_expr if `b`).
     fn expr(&mut self, min: u8, b: bool) -> Result<Node> {
+        let start = self.loc()?;
         let lhs = self.prefix_expr(b)?;
-        self.expr_rest(lhs, min, b, Top::None)
+        self.expr_rest_at(lhs, min, b, Top::None, start)
     }
 
     /// Prefix operators, else c_expr.
@@ -321,9 +334,24 @@ impl Parser<'_, '_> {
                 let e = self.expr(P_NOT, false)?;
                 Ok(not_expr(e, loc))
             }
+            T::Kw(K::UNIQUE) if !b => {
+                let loc = self.skip()?;
+                self.opt_unique_null_treatment()?;
+                self.select_with_parens()?;
+                Err(errors::error!(
+                    errors::sqlstate::FEATURE_NOT_SUPPORTED,
+                    "UNIQUE predicate is not yet implemented"
+                )
+                .position(self.pos(loc)))
+            }
             T::Kw(K::DEFAULT) if !b => {
                 let location = self.skip()?;
                 Ok(Node::SetToDefault(SetToDefault { location }))
+            }
+            _ if !b => {
+                let start = self.loc()?;
+                let e = self.c_expr()?;
+                self.opt_overlaps(e, start)
             }
             _ => self.c_expr(),
         }
@@ -372,7 +400,20 @@ impl Parser<'_, '_> {
 
     /// The operator-precedence loop: extend `lhs` with operators that bind
     /// at least as tight as `min`.
-    fn expr_rest(&mut self, mut lhs: Node, min: u8, b: bool, top: Top) -> Result<Node> {
+    fn expr_rest(&mut self, lhs: Node, min: u8, b: bool, top: Top) -> Result<Node> {
+        let start = lhs.location();
+        self.expr_rest_at(lhs, min, b, top, start)
+    }
+
+    /// [`Self::expr_rest`] with the location of the expression's first token (gram.y's @1).
+    fn expr_rest_at(
+        &mut self,
+        mut lhs: Node,
+        min: u8,
+        b: bool,
+        top: Top,
+        start: Loc,
+    ) -> Result<Node> {
         loop {
             let t = self.tok()?;
             let Some(p) = infix_prec(t, b) else {
@@ -388,6 +429,7 @@ impl Parser<'_, '_> {
                 }
                 _ => {}
             }
+            self.expr_start = start;
             lhs = self.infix(lhs, t, p, b)?;
         }
     }
@@ -565,6 +607,67 @@ impl Parser<'_, '_> {
                 };
                 self.nonassoc(P_IS, b)?;
                 Ok(op(kind, "=", Some(lhs), Some(r), location))
+            }
+            T::Kw(K::DOCUMENT_P) => {
+                self.skip()?;
+                let x = Node::XmlExpr(Box::new(XmlExpr {
+                    op: XmlExprOp::Document,
+                    name: None,
+                    named_args: Vec::new(),
+                    args: vec![lhs],
+                    xmloption: XmlOptionType::Document,
+                    indent: false,
+                    location,
+                }));
+                self.nonassoc(P_IS, b)?;
+                Ok(if not { not_expr(x, location) } else { x })
+            }
+            T::Kw(k @ (K::NORMALIZED | K::NFC | K::NFD | K::NFKC | K::NFKD)) if !b => {
+                let floc = self.skip()?;
+                let mut args = vec![lhs];
+                if k != K::NORMALIZED {
+                    self.expect_kw(K::NORMALIZED)?;
+                    args.push(string_const(k.text().to_uppercase(), floc));
+                }
+                let f = sys_func("is_normalized", args, CoercionForm::SqlSyntax, location);
+                self.nonassoc(P_IS, b)?;
+                Ok(if not { not_expr(f, location) } else { f })
+            }
+            T::Kw(K::JSON) if !b => {
+                self.skip()?;
+                let item_type = match self.tok()? {
+                    T::Kw(K::VALUE_P) => Some(JsonValueType::Any),
+                    T::Kw(K::ARRAY) => Some(JsonValueType::Array),
+                    T::Kw(K::OBJECT_P) => Some(JsonValueType::Object),
+                    T::Kw(K::SCALAR) => Some(JsonValueType::Scalar),
+                    _ => None,
+                };
+                if item_type.is_some() {
+                    self.skip()?;
+                }
+                let unique_keys = match self.tok()? {
+                    T::Kw(k @ (K::WITH | K::WITHOUT)) => {
+                        self.skip()?;
+                        self.expect_kw(K::UNIQUE)?;
+                        self.eat_kw(K::KEYS)?;
+                        k == K::WITH
+                    }
+                    _ => false,
+                };
+                let start = lhs_start(&lhs, self.expr_start);
+                let p = Node::JsonIsPredicate(Box::new(JsonIsPredicate {
+                    expr: lhs,
+                    format: JsonFormat {
+                        format_type: JsonFormatType::Default,
+                        encoding: JsonEncoding::Default,
+                        location: -1,
+                    },
+                    item_type: item_type.unwrap_or(JsonValueType::Any),
+                    unique_keys,
+                    location: start,
+                }));
+                self.nonassoc(P_IS, b)?;
+                Ok(if not { not_expr(p, start) } else { p })
             }
             _ => self.syntax_error(),
         }
@@ -744,6 +847,9 @@ impl Parser<'_, '_> {
                 }))
             }
             T::Kw(k) if self.common_subexpr_start(k)? => self.func_expr_common_subexpr(),
+            T::Kw(K::JSON_OBJECTAGG | K::JSON_ARRAYAGG) if self.tok_n(1)? == T::Ch('(') => {
+                self.json_aggregate_expr()
+            }
             T::Kw(k) if self.const_typename_start(k)? => self.const_typename_literal(),
             _ if is_col_id(t) || is_type_function_name(t) => self.name_expr(),
             _ => self.syntax_error(),
@@ -1093,6 +1199,10 @@ impl Parser<'_, '_> {
     }
 
     /// func_arg_expr: a_expr | param_name (:= | =>) a_expr
+    pub(crate) fn func_arg_expr_pub(&mut self) -> Result<Node> {
+        self.func_arg_expr()
+    }
+
     fn func_arg_expr(&mut self) -> Result<Node> {
         if is_type_function_name(self.tok()?)
             && matches!(self.tok_n(1)?, T::ColonEquals | T::EqualsGreater)
@@ -1144,6 +1254,7 @@ impl Parser<'_, '_> {
             | K::NORMALIZE
             | K::GROUPING
             | K::MERGE_ACTION => self.tok_n(1)? == T::Ch('('),
+            k if super::xmljson::is_xml_json_func(k) => self.tok_n(1)? == T::Ch('('),
             _ => false,
         })
     }
@@ -1186,6 +1297,9 @@ impl Parser<'_, '_> {
                 return Ok(svf(with_n, n));
             }
             _ => {}
+        }
+        if super::xmljson::is_xml_json_func(k) {
+            return self.xml_json_func(k, loc);
         }
         if k == K::COLLATION {
             self.expect_kw(K::FOR)?;
@@ -1800,5 +1914,43 @@ impl Parser<'_, '_> {
             }
             _ => self.syntax_error(),
         }
+    }
+}
+
+impl Parser<'_, '_> {
+    /// `row OVERLAPS row`, if `e` is a row constructor starting at `start`
+    /// and OVERLAPS follows.
+    fn opt_overlaps(&mut self, e: Node, start: Loc) -> Result<Node> {
+        let Node::RowExpr(l) = &e else {
+            return Ok(e);
+        };
+        if l.location != start || self.tok()? != T::Kw(K::OVERLAPS) {
+            return Ok(e);
+        }
+        let oloc = self.skip()?;
+        let rstart = self.loc()?;
+        let r = match self.tok()? {
+            T::Kw(K::ROW) | T::Ch('(') => self.c_expr()?,
+            _ => return self.syntax_error(),
+        };
+        let Node::RowExpr(r) = r else {
+            return self.syntax_error();
+        };
+        if r.location != rstart {
+            return self.syntax_error();
+        }
+        let Node::RowExpr(l) = e else { unreachable!() };
+        let err = |p: &Self, m: &'static str, loc| {
+            Err(errmsg(errors::sqlstate::SYNTAX_ERROR, m, Vec::new()).position(p.pos(loc)))
+        };
+        if l.args.len() != 2 {
+            return err(self, "wrong number of parameters on left side of OVERLAPS expression", start);
+        }
+        if r.args.len() != 2 {
+            return err(self, "wrong number of parameters on right side of OVERLAPS expression", rstart);
+        }
+        let mut args = l.args;
+        args.extend(r.args);
+        Ok(sys_func("overlaps", args, CoercionForm::SqlSyntax, oloc))
     }
 }
