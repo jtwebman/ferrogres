@@ -378,6 +378,8 @@ pub(crate) enum ExprKind {
     IndexPredicate,
     CheckConstraint,
     TriggerWhen,
+    PartitionBound,
+    PartitionExpression,
 }
 
 impl ExprKind {
@@ -406,6 +408,8 @@ impl ExprKind {
             ExprKind::IndexPredicate => "index predicate",
             ExprKind::CheckConstraint => "CHECK",
             ExprKind::TriggerWhen => "WHEN",
+            ExprKind::PartitionBound => "partition bound",
+            ExprKind::PartitionExpression => "PARTITION BY",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -501,6 +505,14 @@ impl ParseState<'_> {
             ExprKind::IndexExpression => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in index expressions"
+            ),
+            ExprKind::PartitionBound => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in partition bound"
+            ),
+            ExprKind::PartitionExpression => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in partition key expressions"
             ),
             ExprKind::IndexPredicate => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

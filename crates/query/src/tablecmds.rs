@@ -142,6 +142,25 @@ fn copy(cat: &CatalogSnapshot) -> CatalogSnapshot {
 
 // --- running internal plans ---
 
+/// Output and execution settings for DDL against catalogs `cat`.
+pub(crate) fn ddl_io<'a>(cat: &'a CatalogSnapshot, ctx: &'a QueryCtx) -> IoCx<'a> {
+    IoCx {
+        cat,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        dt: ctx.dt,
+        env: Some(Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+            superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
+            cancel: ctx.cancel,
+        }),
+    }
+}
+
 /// Run `plan` (no parameters, no WITH) against catalogs `cat` with a
 /// fresh snapshot of the transaction: the result rows.
 pub(crate) fn run_plan(
@@ -158,21 +177,7 @@ pub(crate) fn run_plan(
         levels: Vec::new(),
     };
     let snapshot = ctx.xact.snapshot();
-    let io = IoCx {
-        cat,
-        sp: ctx.search_path,
-        cfg: ctx.output,
-        dt: ctx.dt,
-        env: Some(Env {
-            guc: ctx.guc,
-            session: ctx.session,
-            role: ctx.role,
-            superuser: ctx.superuser,
-            xact: ctx.xact,
-            read_only: ctx.read_only,
-            cancel: ctx.cancel,
-        }),
-    };
+    let io = ddl_io(cat, ctx);
     let cx = crate::exec::ExecCx::new(
         ctx.xact.cluster(),
         ctx.xact,
@@ -192,7 +197,7 @@ pub(crate) fn run_plan(
 
 /// `tlist` over every row of table `relid` (as `cat` describes it), the
 /// table's columns as `Var(1, attnum)`.
-fn scan_table(
+pub(crate) fn scan_table(
     cat: &CatalogSnapshot,
     ctx: &QueryCtx,
     relid: Oid,
@@ -327,6 +332,8 @@ enum Work<'a> {
         fires: u8,
         skip_system: bool,
     },
+    /// ATTACH PARTITION (`true`) or DETACH PARTITION.
+    Partition(&'a ast::PartitionCmd, bool),
 }
 
 /// ALTER TABLE's state across passes (`AlteredTableInfo`).
@@ -367,6 +374,9 @@ fn cmd_name(t: T) -> &'static str {
         T::ValidateConstraint => "VALIDATE CONSTRAINT",
         T::AddInherit => "INHERIT",
         T::DropInherit => "NO INHERIT",
+        T::AttachPartition => "ATTACH PARTITION",
+        T::DetachPartition => "DETACH PARTITION",
+        T::DetachPartitionFinalize => "DETACH PARTITION ... FINALIZE",
         T::EnableTrig => "ENABLE TRIGGER",
         T::EnableAlwaysTrig => "ENABLE ALWAYS TRIGGER",
         T::EnableReplicaTrig => "ENABLE REPLICA TRIGGER",
@@ -477,7 +487,36 @@ fn alter_table_rec(
     const MISC: usize = 11;
     let mut ps = ParseState::new(cx);
     for cmd in &stmt.cmds {
-        if rel.relkind != b'r' && cmd.subtype != T::ChangeOwner {
+        let part_cmd = matches!(
+            cmd.subtype,
+            T::AttachPartition | T::DetachPartition | T::DetachPartitionFinalize
+        );
+        // ATSimplePermissions: what partitioned tables take.
+        let partitioned_ok = rel.relkind == b'p'
+            && (part_cmd
+                || matches!(
+                    cmd.subtype,
+                    T::AddColumn
+                        | T::ColumnDefault
+                        | T::DropColumn
+                        | T::DropConstraint
+                        | T::ValidateConstraint
+                        | T::EnableTrig
+                        | T::EnableAlwaysTrig
+                        | T::EnableReplicaTrig
+                        | T::DisableTrig
+                        | T::EnableTrigAll
+                        | T::DisableTrigAll
+                        | T::EnableTrigUser
+                        | T::DisableTrigUser
+                )
+                || (cmd.subtype == T::AddConstraint
+                    && matches!(&cmd.def, Some(Node::Constraint(c))
+                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
+                            && c.indexname.is_none())));
+        if (part_cmd && rel.relkind != b'p')
+            || (rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner)
+        {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "ALTER action %s cannot be performed on relation \"%s\"",
@@ -506,6 +545,12 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ADD COLUMN"));
                 };
+                if rel.relispartition && !recursing {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot add column to a partition"
+                    ));
+                }
                 (
                     ADD_COL,
                     Work::AddColumn {
@@ -546,7 +591,16 @@ fn alter_table_rec(
                     ConstrType::Unique | ConstrType::Primary => {
                         let primary = c.contype == ConstrType::Primary;
                         let rv = crate::constraints::rangevar_of(cat, relid);
-                        if primary && !cat.inheritance_children(relid).is_empty() {
+                        // ponytail: NOT NULL doesn't recurse to partitions
+                        // yet, so their key columns must have it already.
+                        let has_nn = c.keys.iter().all(|k| {
+                            cat.attribute_by_name(relid, k)
+                                .is_some_and(|a| a.attnotnull)
+                        });
+                        if primary
+                            && !cat.inheritance_children(relid).is_empty()
+                            && !(rel.relkind == b'p' && has_nn)
+                        {
                             return Err(not_supported(
                                 "PRIMARY KEY on a table with inheritance children",
                             ));
@@ -615,6 +669,15 @@ fn alter_table_rec(
                     );
                     return Err(ps.pos(e, def.location));
                 }
+                if crate::partition::key_uses(cat, relid, attnum)? {
+                    let e = error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "cannot alter column \"%s\" because it is part of the partition key of relation \"%s\"",
+                        col,
+                        &rel.relname
+                    );
+                    return Err(ps.pos(e, def.location));
+                }
                 (
                     ALTER_TYPE,
                     Work::AlterType {
@@ -650,6 +713,12 @@ fn alter_table_rec(
             T::AddInherit | T::DropInherit => match &cmd.def {
                 Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
+            },
+            T::AttachPartition | T::DetachPartition => match &cmd.def {
+                Some(Node::PartitionCmd(pc)) if !pc.concurrent => {
+                    (MISC, Work::Partition(pc, cmd.subtype == T::AttachPartition))
+                }
+                _ => return Err(not_supported("DETACH PARTITION CONCURRENTLY")),
             },
             T::EnableTrig
             | T::EnableAlwaysTrig
@@ -1169,6 +1238,14 @@ fn exec_cmd<'a>(
                     "cannot drop inherited column \"%s\"", col
                 ));
             }
+            if crate::partition::key_uses(&tab.cur, relid, a.attnum)? {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop column \"%s\" because it is part of the partition key of relation \"%s\"",
+                    col,
+                    &relname
+                ));
+            }
             // The children's column goes too if this was its only source.
             for child in tab.cur.inheritance_children(relid) {
                 let Some(ca) = tab.cur.attribute_by_name(child, col).cloned() else {
@@ -1327,6 +1404,12 @@ fn exec_cmd<'a>(
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;
         }
+        Work::Partition(pc, attach) => {
+            tab.cur = match attach {
+                true => crate::partcmds::attach_partition(cx, ctx, &tab.cur, relid, pc)?,
+                false => crate::partcmds::detach_partition(cx, ctx, &tab.cur, relid, pc)?,
+            };
+        }
         Work::Inherit(rv, add) => {
             tab.cur = match add {
                 true => crate::inherit::add_inherit(cx, ctx, &tab.cur, relid, rv)?,
@@ -1443,6 +1526,11 @@ fn exec_cmd<'a>(
 fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     let relid = tab.relid;
     let x = ctx.xact;
+    // ATRewriteTables: a partitioned table has no rows of its own (its
+    // partitions were altered and checked themselves).
+    if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
+        return Ok(());
+    }
     if tab.rewrite {
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
             && others_temp(tab.old, ctx, relid)
@@ -1806,6 +1894,16 @@ pub(crate) fn truncate(
             .unwrap();
         // ExecuteTruncate: the inheritance children too, unless ONLY.
         let root = relid;
+        if !rv.inh && cat.rel(relid).is_some_and(|r| r.relkind == b'p') {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot truncate only a partitioned table"
+            )
+            .hint(
+                "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+                vec![],
+            ));
+        }
         let members = match rv.inh {
             true => cat.find_all_inheritors(relid),
             false => vec![relid],
@@ -1890,6 +1988,10 @@ pub(crate) fn truncate(
     }
     let mut cur = copy(cat);
     for relid in relids {
+        // ExecuteTruncateGuts: partitioned tables have no storage.
+        if cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+            continue;
+        }
         if files_are_new(ctx, relid) {
             cur.truncate_in_place(ctx.xact, relid)?;
         } else {

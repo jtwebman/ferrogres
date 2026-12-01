@@ -69,7 +69,13 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
         Stmt::Create(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
         Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
         Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Table | ObjectType::View),
-        Stmt::AlterTable(a) => a.objtype == ObjectType::Table,
+        Stmt::AlterTable(a) => {
+            a.objtype == ObjectType::Table
+                || (a.objtype == ObjectType::Index
+                    && a.cmds
+                        .iter()
+                        .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
+        }
         Stmt::Rename(r) => {
             matches!(r.rename_type, ObjectType::Table | ObjectType::View)
                 || (r.rename_type == ObjectType::Column
@@ -137,6 +143,7 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::CreateTableAs(_) => "CREATE TABLE AS",
         Stmt::Select(_) => "SELECT INTO",
         Stmt::Truncate(_) => "TRUNCATE TABLE",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Index => "ALTER INDEX",
         _ => "ALTER TABLE",
     }
 }
@@ -216,6 +223,10 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::View(v) => (tag.to_string(), crate::view::create_view(&cx, v, ctx, n)?),
         Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
         Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Index => (
+            tag.to_string(),
+            crate::partcmds::alter_index_attach(&cx, ctx, a)?,
+        ),
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
@@ -739,11 +750,32 @@ pub(crate) fn create_relation(
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
     let mut tcons = crate::constraints::TableConstraints::default();
+    // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
+    let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
+    let kind = if stmt.partspec.is_some() { b'p' } else { kind };
+    if kind == b'p' && !stmt.inh_relations.is_empty() && stmt.partbound.is_none() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot create partitioned table as inheritance child"
+        ));
+    }
+    if kind == b'p' && rv.relpersistence == b'u' {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "partitioned tables cannot be unlogged"
+        ));
+    }
     for elt in &stmt.table_elts {
         let col = match elt {
+            TableElt::ColumnDef(c) if stmt.partbound.is_some() && c.type_name.names.is_empty() => {
+                let folded = crate::constraints::constraint_attrs(cx, &c.constraints)?;
+                crate::constraints::collect_column(cx, &c.colname, &folded, &mut tcons)?;
+                part_opts.push(c);
+                continue;
+            }
             TableElt::ColumnDef(c) => c,
             TableElt::Constraint(c) => {
-                if kind != b'r' {
+                if !matches!(kind, b'r' | b'p') {
                     return Err(ps.pos(not_supported("table constraints"), c.location));
                 }
                 crate::constraints::collect_table(cx, c, &mut tcons)?;
@@ -765,13 +797,60 @@ pub(crate) fn create_relation(
     }
     // DefineRelation
     check_on_commit(stmt.oncommit, persistence)?;
-    if stmt.partspec.is_some() || stmt.partbound.is_some() {
-        return Err(not_supported("partitioned tables"));
-    }
     let options = reloptions(&[], &stmt.options, false)?;
+    // partitioned_table_reloptions
+    if kind == b'p' && !options.is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot specify storage parameters for a partitioned table"
+        )
+        .hint(
+            "Specify storage parameters for its leaf partitions instead.",
+            vec![],
+        ));
+    }
     let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
-    let mut m =
-        crate::inherit::merge_attributes(cx, ctx, &stmt.inh_relations, columns, persistence)?;
+    let mut m = crate::inherit::merge_attributes(
+        cx,
+        ctx,
+        &stmt.inh_relations,
+        columns,
+        persistence,
+        stmt.partbound.is_some(),
+    )?;
+    // MergeAttributes: a partition's column options.
+    for (i, o) in part_opts.iter().enumerate() {
+        if part_opts[i + 1..].iter().any(|r| r.colname == o.colname) {
+            return Err(error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column \"%s\" specified more than once", &o.colname
+            ));
+        }
+    }
+    for o in part_opts {
+        let Some(c) = m.columns.iter_mut().find(|c| c.name == o.colname) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" does not exist", &o.colname
+            ));
+        };
+        for k in &o.constraints {
+            match k.contype {
+                ConstrType::NotNull => c.not_null = true,
+                ConstrType::Default => {
+                    if let Some(raw) = &k.raw_expr {
+                        let d = cook_default(&mut ps, raw, &c.name, c.typid, c.typmod)?;
+                        c.default_deps = match &d {
+                            Some(e) => expr_references(cx.cat, e)?,
+                            None => Vec::new(),
+                        };
+                        c.default = d.as_ref().map(node_to_string);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // transformIndexConstraints: PRIMARY KEY columns are NOT NULL.
     let table_rv = ast::RangeVar {
         catalogname: None,
@@ -802,7 +881,11 @@ pub(crate) fn create_relation(
         kind,
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
-    if kind == b'r' {
+    if stmt.partbound.is_some() || stmt.partspec.is_some() {
+        ctx.xact.command_counter_increment()?;
+        snap = crate::partcmds::define_partitioning(cx, ctx, stmt, snap, relid)?;
+    }
+    if matches!(kind, b'r' | b'p') {
         // DefineRelation: the inherited CHECKs, the table's own, then the
         // indexes of PRIMARY KEY and UNIQUE constraints.
         ctx.xact.command_counter_increment()?;
@@ -1218,6 +1301,10 @@ fn drop_table(
     }
     for relid in targets.into_iter().map(|t| t.0) {
         let cur = snap.as_ref().unwrap_or(cat);
+        // A partition already went with its parent.
+        if cur.rel(relid).is_none() {
+            continue;
+        }
         let next = cur.drop_table(ctx.xact, relid)?;
         ctx.xact.command_counter_increment()?;
         snap = Some(next);

@@ -18,7 +18,7 @@
 use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
 use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan};
-use crate::trigger::{AfterQueue, BEFORE, INSTEAD, ROW, RelTriggers, UPDATE};
+use crate::trigger::{AfterQueue, BEFORE, DELETE, INSERT, INSTEAD, ROW, RelTriggers, UPDATE};
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
 use std::collections::HashSet;
@@ -149,6 +149,65 @@ pub(crate) fn check_checks(
     Ok(())
 }
 
+/// `ExecConstraints` of a row routed to (or updated in) a child: the
+/// failing row is shown in the statement's table's columns.
+pub(crate) fn in_root(cx: &ExecCx, e: PgError, attrs: &[PgAttribute], row: &Row) -> PgError {
+    if e.code != sqlstate::CHECK_VIOLATION && e.code != sqlstate::NOT_NULL_VIOLATION {
+        return e;
+    }
+    match row_description(cx, attrs, row) {
+        Ok(d) => e.detail("Failing row contains %s.", errors::args![d]),
+        Err(_) => e,
+    }
+}
+
+/// `row` of a child (its columns by `map`, per parent column) in the
+/// parent's columns.
+pub(crate) fn to_root(map: &[i16], row: &Row) -> Row {
+    map.iter()
+        .map(|&m| {
+            if m > 0 {
+                row[m as usize - 1].clone()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// `ExecPartitionCheck`: `row` (in `t`'s columns) fits `t`'s partition
+/// constraint (NULL passes).
+fn part_ok(cx: &ExecCx, t: &Target, row: &Row) -> Result<bool> {
+    match &t.part_check {
+        None => Ok(true),
+        Some(c) => Ok(c.eval(row, cx, None)?.is_none_or(|v| v.as_bool())),
+    }
+}
+
+/// `ExecPartitionCheckEmitError`, the row shown in `attrs`' columns.
+pub(crate) fn partition_error(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+    row: &Row,
+) -> Result<PgError> {
+    let mut e = error!(
+        sqlstate::CHECK_VIOLATION,
+        "new row for relation \"%s\" violates partition constraint", &rel.relname
+    )
+    .detail(
+        "Failing row contains %s.",
+        errors::args![row_description(cx, attrs, row)?],
+    );
+    e.schema = cx
+        .io
+        .cat
+        .namespace(rel.relnamespace)
+        .map(|n| n.nspname.clone());
+    e.table = Some(rel.relname.clone());
+    Ok(e)
+}
+
 /// `ExecConstraints`, NOT NULL part.
 pub(crate) fn check_not_null(
     cx: &ExecCx,
@@ -180,6 +239,11 @@ pub(crate) fn check_not_null(
         }
     }
     Ok(())
+}
+
+/// A value as error details show it: at most 64 bytes, then `...`.
+pub(crate) fn clip64(s: String) -> String {
+    clip(s, 64)
 }
 
 /// At most `max` bytes (on a character boundary), then `...`.
@@ -249,6 +313,8 @@ struct Target<'c> {
     map: Option<Vec<i16>>,
     indexes: Vec<crate::indexcmds::IndexInfo>,
     trigs: Option<Rc<RelTriggers>>,
+    /// A partition's constraint (`ExecPartitionCheck`), when written.
+    part_check: Option<ExprState>,
 }
 
 fn target<'c>(
@@ -264,9 +330,34 @@ fn target<'c>(
             "could not open relation with OID %u", relid
         )
     })?;
-    check_writable(rel)?;
     let attrs = cat.columns(relid);
+    let part_check = match operation {
+        CmdType::Delete => None,
+        _ if rel.relispartition => crate::partition::partition_check(cat, relid)?,
+        _ => None,
+    };
+    if rel.relkind == b'p' {
+        // A partitioned table: rows go to its partitions.
+        return Ok(Target {
+            rel,
+            attrs,
+            desc: attrs.iter().map(PgAttribute::attr).collect(),
+            loc: storage::RelFileLocator {
+                spc: 0,
+                db: 0,
+                rel: 0,
+                backend: None,
+            },
+            checks: Vec::new(),
+            map,
+            indexes: Vec::new(),
+            trigs: RelTriggers::load(cx, relid)?,
+            part_check,
+        });
+    }
+    check_writable(rel)?;
     Ok(Target {
+        part_check,
         rel,
         attrs,
         desc: attrs.iter().map(PgAttribute::attr).collect(),
@@ -331,8 +422,22 @@ fn conflict_target<'p>(
             .map(|(i, _)| i)
             .collect()
     } else {
+        // A partition's arbiters: its partitions of the parent's.
+        let cat = cx.io.cat;
+        let ancestors = |mut i: storage::Oid| {
+            let mut v = vec![i];
+            while let Some(&p) = cat.inheritance_parents(i).first() {
+                v.push(p);
+                i = p;
+            }
+            v
+        };
         (plan.arbiters.iter())
-            .filter_map(|o| main.indexes.iter().position(|ix| ix.oid == *o))
+            .filter_map(|o| {
+                main.indexes
+                    .iter()
+                    .position(|ix| ix.oid == *o || ancestors(ix.oid).contains(o))
+            })
             .collect()
     };
     Ok(Conflict {
@@ -508,14 +613,21 @@ pub(crate) fn run_into(
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
         return run_view(cx, plan);
     }
-    let main = target(cx, *relid, *operation, None)?;
+    let main = Rc::new(target(cx, *relid, *operation, None)?);
     // The inheritance children, by OID (ExecInitModifyTable).
-    let mut others = Vec::new();
+    let mut others: Vec<(storage::Oid, Rc<Target>)> = Vec::new();
     for c in children.iter().filter(|c| c.relid != *relid) {
         others.push((
             c.relid,
-            target(cx, c.relid, *operation, Some(c.attmap.clone()))?,
+            Rc::new(target(cx, c.relid, *operation, Some(c.attmap.clone()))?),
         ));
+    }
+    // Tuple routing (ExecSetupPartitionTupleRouting): INSERT into a
+    // partitioned table, or an UPDATE moving rows between its partitions.
+    let partitioned = main.rel.relkind == b'p';
+    let mut router = None;
+    if partitioned && *operation == CmdType::Insert {
+        router = Some(crate::partition::Router::new(cat, *relid)?);
     }
     let attrs = main.attrs;
     // RETURNING reads the row, then ctid and tableoid.
@@ -554,9 +666,29 @@ pub(crate) fn run_into(
         _ => assigned.clone(),
     };
     let conflict = match on_conflict {
-        Some(oc) if *operation == CmdType::Insert => Some(conflict_target(cx, oc, &main, *rti)?),
+        Some(oc) if *operation == CmdType::Insert && !partitioned => {
+            Some(conflict_target(cx, oc, &main, *rti)?)
+        }
         _ => None,
     };
+    // Per partition (ExecInitPartitionInfo's ON CONFLICT part).
+    let mut leaf_conflicts: Vec<(storage::Oid, Conflict)> = Vec::new();
+    if let (Some(oc), true) = (on_conflict, partitioned && *operation == CmdType::Insert) {
+        for leaf in crate::plan::inherit::partition_leaves(cat, *relid)? {
+            let map = crate::plan::inherit::translation(cat, *relid, leaf)?;
+            if oc.action == OnConflictKind::Update
+                && map.iter().enumerate().any(|(i, &m)| m != i as i16 + 1)
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "INSERT ... ON CONFLICT DO UPDATE into partitions with other column orders is not supported yet"
+                ));
+            }
+            ensure_target(cx, &mut others, *relid, leaf, *operation)?;
+            let t = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
+            leaf_conflicts.push((leaf, conflict_target(cx, oc, &t, *rti)?));
+        }
+    }
     // fireBSTriggers
     let event = crate::trigger::event_of(*operation);
     let upd = Some(&updated[..]);
@@ -594,10 +726,24 @@ pub(crate) fn run_into(
                 (row, Some(tid_of(&ctid)), tableoid)
             }
         };
-        let t = match others.iter().find(|o| o.0 == tableoid) {
-            Some((_, t)) => t,
-            None => &main,
+        // ExecFindPartition: a partition written directly is checked
+        // before routing.
+        let (tableoid, routed) = match &router {
+            Some(r) if *operation == CmdType::Insert => {
+                if main.rel.relispartition && !part_ok(cx, &main, &row)? {
+                    return Err(partition_error(cx, main.rel, attrs, &row)?);
+                }
+                let (leaf, lrow) = r.route(cx, &row)?;
+                ensure_target(cx, &mut others, *relid, leaf, *operation)?;
+                (leaf, Some(lrow))
+            }
+            _ => (tableoid, None),
         };
+        let tt: Rc<Target> = match others.iter().find(|o| o.0 == tableoid) {
+            Some((_, t)) => t.clone(),
+            None => main.clone(),
+        };
+        let t: &Target = &tt;
         if *operation != CmdType::Delete {
             for ((a, v), &new) in attrs.iter().zip(&row).zip(&assigned) {
                 if new
@@ -639,9 +785,9 @@ pub(crate) fn run_into(
         };
         // The row to write and, writing into a child, the row in the
         // statement's table's columns (for RETURNING).
-        let (mut wrow, mut prow) = match child_row {
-            Some(full) => (full, Some(row)),
-            None => (row, None),
+        let (mut wrow, mut prow) = match (child_row, routed) {
+            (Some(full), _) | (None, Some(full)) => (full, Some(row)),
+            (None, None) => (row, None),
         };
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
@@ -666,13 +812,127 @@ pub(crate) fn run_into(
             }
         }
         let wrow = wrow;
+        // ExecUpdate: a row no longer in its partition moves
+        // (ExecCrossPartitionUpdate), unless there's nowhere to move it.
+        if *operation == CmdType::Update && !part_ok(cx, t, &wrow)? {
+            let (sa, sr) = match &prow {
+                Some(p) => (attrs, p),
+                None => (t.attrs, &wrow),
+            };
+            if !partitioned || std::ptr::eq(t, &*main) {
+                return Err(partition_error(cx, t.rel, sa, sr)?);
+            }
+            let root_row = sr.clone();
+            let otid = old.unwrap();
+            if let Some(rt) = trig
+                && rt.has_row(DELETE)
+            {
+                let Some(o) = fetch_row(cx, t, otid)? else {
+                    continue;
+                };
+                if !rt.before_row(cx, BEFORE, DELETE, Some(&o), None, None)? {
+                    continue;
+                }
+            }
+            let old_full = fetch_row(cx, t, otid)?;
+            match heapam::delete(cx.xact, t.loc, otid)? {
+                Ok(_) => {}
+                Err(TmFailure::SelfModified { .. }) if mine.contains(&(t.rel.oid, otid)) => {
+                    continue;
+                }
+                Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
+            }
+            mine.insert((t.rel.oid, otid));
+            if let Some(rt) = trig {
+                after.add(
+                    cx,
+                    rt,
+                    ROW,
+                    DELETE,
+                    old_full.as_ref(),
+                    None,
+                    None,
+                    (Some(otid), None),
+                )?;
+            }
+            if router.is_none() {
+                router = Some(crate::partition::Router::new(cat, *relid)?);
+            }
+            if main.rel.relispartition && !part_ok(cx, &main, &root_row)? {
+                return Err(partition_error(cx, main.rel, attrs, &root_row)?);
+            }
+            let (leaf, mut lrow) = router.as_ref().unwrap().route(cx, &root_row)?;
+            ensure_target(cx, &mut others, *relid, leaf, *operation)?;
+            let dt = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
+            if let Some(rt) = &dt.trigs
+                && !rt.before_row(cx, BEFORE, INSERT, None, Some(&mut lrow), None)?
+            {
+                continue;
+            }
+            let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
+            check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
+            check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
+                .map_err(|e| in_root(cx, e, attrs, &rr))?;
+            let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
+            mine.insert((dt.rel.oid, ntid));
+            crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
+            if let Some(rt) = &dt.trigs {
+                after.add(
+                    cx,
+                    rt,
+                    ROW,
+                    INSERT,
+                    None,
+                    Some(&lrow),
+                    None,
+                    (None, Some(ntid)),
+                )?;
+            }
+            count += 1;
+            if !ret.is_empty() {
+                let map = dt.map.as_deref().unwrap_or(&[]);
+                let mut r: Row = (0..attrs.len())
+                    .map(|i| match map.get(i) {
+                        Some(&m) if m > 0 => lrow[m as usize - 1].clone(),
+                        _ => None,
+                    })
+                    .collect();
+                r.push(Some(tid_datum(ntid)));
+                r.push(Some(Datum::from_oid(leaf)));
+                out.push(
+                    ret.iter()
+                        .map(|e| e.eval(&r, cx, None))
+                        .collect::<Result<Row>>()?,
+                );
+            }
+            continue;
+        }
         if *operation != CmdType::Delete {
-            check_not_null(cx, t.rel, t.attrs, &wrow)?;
-            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow)?;
+            let shown = |e| match &prow {
+                Some(p) => in_root(cx, e, attrs, p),
+                None => e,
+            };
+            check_not_null(cx, t.rel, t.attrs, &wrow).map_err(shown)?;
+            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow).map_err(shown)?;
+        }
+        // ExecInsert: a partition written directly (or reached by routing
+        // with BEFORE ROW triggers) must take the row.
+        if *operation == CmdType::Insert
+            && (router.is_none() || trig.is_some_and(|rt| rt.has_row(INSERT)))
+            && !part_ok(cx, t, &wrow)?
+        {
+            return Err(match &prow {
+                Some(p) => partition_error(cx, t.rel, attrs, p)?,
+                None => partition_error(cx, t.rel, t.attrs, &wrow)?,
+            });
         }
         // ExecCheckIndexConstraints: a live row with the same key in an
         // arbiter index means no insertion.
-        if let Some(c) = &conflict {
+        let leaf_conflict = leaf_conflicts
+            .iter()
+            .find(|l| l.0 == tableoid)
+            .map(|l| &l.1);
+        if let Some(c) = conflict.as_ref().or(leaf_conflict) {
             let mut hit = None;
             for &i in &c.arbiters {
                 if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {
@@ -792,6 +1052,27 @@ pub(crate) fn run_into(
         after.add(cx, rt, 0, event, None, None, upd, (None, None))?;
     }
     Ok((count, out))
+}
+
+/// Open partition `leaf` for writing (once), its columns mapped from
+/// `root`'s.
+fn ensure_target<'c>(
+    cx: &ExecCx<'c>,
+    others: &mut Vec<(storage::Oid, Rc<Target<'c>>)>,
+    root: storage::Oid,
+    leaf: storage::Oid,
+    operation: CmdType,
+) -> Result<()> {
+    if others.iter().any(|o| o.0 == leaf) {
+        return Ok(());
+    }
+    let map = crate::plan::inherit::translation(cx.io.cat, root, leaf)?;
+    let op = match operation {
+        CmdType::Delete => CmdType::Insert,
+        o => o,
+    };
+    others.push((leaf, Rc::new(target(cx, leaf, op, Some(map))?)));
+    Ok(())
 }
 
 /// INSERT, UPDATE or DELETE on a view with INSTEAD OF triggers

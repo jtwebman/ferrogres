@@ -307,6 +307,10 @@ fn merge_existing(
     if c.is_no_inherit {
         noinherit = true;
     }
+    // A partition's inherited constraint has one parent and is never local.
+    if cat.rel(relid).is_some_and(|r| r.relispartition) {
+        (local, inh) = (false, 1);
+    }
     let validated = (c.is_enforced && !con.conenforced).then_some(true);
     let next = cat.set_constraint_state(ctx.xact, con.oid, (local, inh, noinherit), validated)?;
     ctx.xact.command_counter_increment()?;

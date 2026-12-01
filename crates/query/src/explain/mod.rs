@@ -330,6 +330,10 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                     top = Some(&**child);
                 }
             }
+            // setrefs.c removes an Append of one partition.
+            Plan::Append {
+                apprelid, children, ..
+            } if *apprelid > 0 && children.len() == 1 => p = &children[0],
             _ => break,
         }
     }
@@ -545,7 +549,11 @@ impl<'a> Ex<'a> {
             Plan::ModifyTable { rti, .. } => {
                 used.insert((lvl, *rti));
             }
-            Plan::Append { apprelid, .. } if *apprelid > 0 => {
+            // A one-partition Append is removed (setrefs.c), the parent
+            // with it.
+            Plan::Append {
+                apprelid, children, ..
+            } if *apprelid > 0 && children.len() > 1 => {
                 used.insert((lvl, *apprelid));
             }
             Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),

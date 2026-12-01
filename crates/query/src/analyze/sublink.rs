@@ -22,6 +22,25 @@ impl ParseState<'_> {
         rowcompare: Option<(&Node, &[String], i32)>,
     ) -> Result<Expr> {
         let location = rowcompare.map_or(s.location, |r| r.2);
+        if matches!(
+            self.expr_kind,
+            ExprKind::PartitionBound | ExprKind::PartitionExpression
+        ) {
+            let m = if self.expr_kind == ExprKind::PartitionBound {
+                "cannot use subquery in partition bound"
+            } else {
+                "cannot use subquery in partition key expression"
+            };
+            return Err(self.pos(
+                errors::PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    m,
+                    vec![],
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::ColumnDefault {
             return Err(self.pos(
                 error!(

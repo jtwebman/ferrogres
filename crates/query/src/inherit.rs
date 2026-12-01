@@ -60,6 +60,7 @@ pub(crate) fn merge_attributes(
     supers: &[ast::RangeVar],
     columns: Vec<ColumnDef>,
     persistence: u8,
+    is_partition: bool,
 ) -> Result<Merged> {
     let cat = cx.cat;
     // Sent also if the statement fails.
@@ -108,37 +109,59 @@ pub(crate) fn merge_attributes(
     for &parent in &parents {
         let rel = cat.rel(parent).unwrap();
         let name = rel.relname.as_str();
-        if rel.relkind == b'p' {
+        if rel.relkind == b'p' && !is_partition {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "cannot inherit from partitioned table \"%s\"", name
             ));
         }
-        if rel.relispartition {
+        if rel.relispartition && !is_partition {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "cannot inherit from partition \"%s\"", name
             ));
         }
-        if rel.relkind != b'r' && rel.relkind != b'f' {
+        if !matches!(rel.relkind, b'r' | b'f' | b'p') {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "inherited relation \"%s\" is not a table or foreign table", name
             ));
         }
-        if persistence != b't' && rel.relpersistence == b't' {
+        if is_partition && rel.relpersistence != b't' && persistence == b't' {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
-                "cannot inherit from temporary relation \"%s\"", name
+                "cannot create a temporary relation as partition of permanent relation \"%s\"",
+                name
             ));
+        }
+        if persistence != b't' && rel.relpersistence == b't' {
+            return Err(if is_partition {
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot create a permanent relation as partition of temporary relation \"%s\"",
+                    name
+                )
+            } else {
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot inherit from temporary relation \"%s\"", name
+                )
+            });
         }
         if rel.relpersistence == b't'
             && ctx.session.temp_namespace(ctx.xact) != Some(rel.relnamespace)
         {
-            return Err(error!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "cannot inherit from temporary relation of another session"
-            ));
+            return Err(if is_partition {
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot create as partition of temporary relation of another session"
+                )
+            } else {
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot inherit from temporary relation of another session"
+                )
+            });
         }
         if !crate::aclchk::owns(ctx, rel.relowner) {
             return Err(error!(
@@ -501,6 +524,14 @@ pub(crate) fn add_inherit(
             "relation \"%s\" would be inherited from more than once", &p.relname
         ));
     }
+    merge_into_existing(cat, child, parent)?;
+    cat.add_inheritance(ctx.xact, child, parent)
+}
+
+/// `MergeAttributesIntoExisting` + `MergeConstraintsIntoExisting`: the
+/// checks that `child` can become a child of `parent`.
+pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid) -> Result<()> {
+    let c = cat.rel(child).unwrap();
     // MergeAttributesIntoExisting
     for pa in cat.columns(parent).iter().filter(|a| !a.attisdropped) {
         let name = pa.attname.as_str();
@@ -606,7 +637,7 @@ pub(crate) fn add_inherit(
             ));
         }
     }
-    cat.add_inheritance(ctx.xact, child, parent)
+    Ok(())
 }
 
 /// ALTER TABLE ... NO INHERIT (`ATExecDropInherit` + `RemoveInheritance`).

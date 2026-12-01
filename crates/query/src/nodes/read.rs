@@ -24,6 +24,56 @@ pub fn string_to_list(s: &str) -> Result<Vec<Expr>> {
     Ok(l)
 }
 
+/// `stringToNode` of `pg_class.relpartbound`.
+pub fn string_to_partbound(s: &str) -> Result<PartitionBoundSpec> {
+    let mut r = Reader { s, pos: 0 };
+    r.expect("{")?;
+    r.expect("PARTITIONBOUNDSPEC")?;
+    let strategy = r.field("strategy")?.bytes().next().unwrap_or(0);
+    let is_default = r.boolean("is_default")?;
+    let modulus = r.int("modulus")?;
+    let remainder = r.int("remainder")?;
+    fn konst(r: &mut Reader) -> Result<Const> {
+        match r.expr()? {
+            Expr::Const(c) => Ok(c),
+            _ => Err(r.bad()),
+        }
+    }
+    fn datum(r: &mut Reader) -> Result<PartitionRangeDatum> {
+        r.expect("{")?;
+        r.expect("PARTITIONRANGEDATUM")?;
+        let kind = r.int("kind")?;
+        let value = match r.node_field("value")? {
+            Some(Expr::Const(c)) => Some(c),
+            None => None,
+            Some(_) => return Err(r.bad()),
+        };
+        let location = r.location()?;
+        r.expect("}")?;
+        Ok(PartitionRangeDatum {
+            kind,
+            value,
+            location,
+        })
+    }
+    let listdatums = r.list_field("listdatums", konst)?;
+    let lowerdatums = r.list_field("lowerdatums", datum)?;
+    let upperdatums = r.list_field("upperdatums", datum)?;
+    let location = r.location()?;
+    r.expect("}")?;
+    r.end()?;
+    Ok(PartitionBoundSpec {
+        strategy,
+        is_default,
+        modulus,
+        remainder,
+        listdatums,
+        lowerdatums,
+        upperdatums,
+        location,
+    })
+}
+
 struct Reader<'a> {
     s: &'a str,
     pos: usize,

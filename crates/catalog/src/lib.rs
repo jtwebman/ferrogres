@@ -38,6 +38,7 @@ mod extension;
 mod index;
 mod namespace;
 mod opcmds;
+mod partition;
 mod proc_ddl;
 mod roles;
 mod rows;
@@ -62,6 +63,7 @@ pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
+pub use partition::PartitionKeyDef;
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
@@ -111,6 +113,7 @@ pub struct Rows {
     pub db_role_setting: Vec<PgDbRoleSetting>,
     pub language: Vec<PgLanguage>,
     pub inherits: Vec<PgInherits>,
+    pub partitioned_table: Vec<PgPartitionedTable>,
     pub range: Vec<PgRange>,
     pub enums: Vec<PgEnum>,
     pub ts_parser: Vec<PgTsParser>,
@@ -166,6 +169,7 @@ pub struct CatalogSnapshot {
     con_rel: Multi<Oid>,
     inh_parent: Multi<Oid>,
     inh_rel: Multi<Oid>,
+    part_rel: Ix<Oid>,
     rng_type: Ix<Oid>,
     rng_multi: Ix<Oid>,
     enum_oid: Ix<Oid>,
@@ -322,6 +326,7 @@ impl CatalogSnapshot {
         rows.db_role_setting = get(c, &s)?;
         rows.language = get(c, &s)?;
         rows.inherits = get(c, &s)?;
+        rows.partitioned_table = get(c, &s)?;
         rows.range = get(c, &s)?;
         rows.enums = get(c, &s)?;
         rows.ts_parser = get(c, &s)?;
@@ -447,6 +452,7 @@ impl CatalogSnapshot {
             con_rel: multi(&r.constraint, |c| c.conrelid),
             inh_parent: multi(&r.inherits, |i| i.inhparent),
             inh_rel: multi(&r.inherits, |i| i.inhrelid),
+            part_rel: ix(&r.partitioned_table, |p| p.partrelid),
             rng_type: ix(&r.range, |g| g.rngtypid),
             rng_multi: ix(&r.range, |g| g.rngmultitypid),
             enum_oid: ix(&r.enums, |e| e.oid),
@@ -703,6 +709,17 @@ impl CatalogSnapshot {
     }
     pub fn trigger(&self, oid: Oid) -> Option<&PgTrigger> {
         get(&self.rows.trigger, &self.trig_oid, &oid)
+    }
+    /// PARTRELID: a partitioned table's partition key.
+    pub fn partitioned_table(&self, relid: Oid) -> Option<&PgPartitionedTable> {
+        get(&self.rows.partitioned_table, &self.part_rel, &relid)
+    }
+    /// `get_partition_parent`: a partition's parent.
+    pub fn partition_parent(&self, child: Oid) -> Option<Oid> {
+        if !self.rel(child).is_some_and(|r| r.relispartition) {
+            return None;
+        }
+        self.inheritance_parents(child).first().copied()
     }
     /// The direct parents of `child`, by `inhseqno`.
     pub fn inheritance_parents(&self, child: Oid) -> Vec<Oid> {

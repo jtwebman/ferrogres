@@ -19,7 +19,7 @@
 //! the caller (the query crate's `cookDefault`).
 //! Inheritance (pg_inherits, `attinhcount`, inherited NOT NULL constraints)
 //! comes merged from the caller (the query crate's `MergeAttributes`).
-//! No ACLs, partitioning, CHECK/UNIQUE/PK/FK constraints,
+//! Partition keys and bounds are `crate::partition`'s. No ACLs, CHECK/UNIQUE/PK/FK constraints,
 //! tablespaces, or `IF NOT EXISTS`
 //! (check `rel_by_name` first). A same-named auto-generated array type is an
 //! error instead of being renamed (`moveArrayTypeName`).
@@ -45,6 +45,7 @@ pub(crate) const PG_DEPEND: Oid = 2608;
 pub(crate) const PG_DESCRIPTION: Oid = 2609;
 pub(crate) const PG_INDEX: Oid = 2610;
 pub(crate) const PG_INHERITS: Oid = 2611;
+pub(crate) const PG_PARTITIONED_TABLE: Oid = 3350;
 pub(crate) const PG_STATISTIC: Oid = 2619;
 pub(crate) const PG_REWRITE: Oid = 2618;
 pub(crate) const PG_COLLATION: Oid = 3456;
@@ -105,8 +106,9 @@ pub struct CreateTable {
     /// The parents' NOT NULL constraints, `(attnum here, name)`
     /// (MergeAttributes' `supnotnulls`).
     pub inherited_not_nulls: Vec<(i16, String)>,
-    /// `relkind`: `r`, or `c` for a composite type (`CREATE TYPE ... AS (...)`,
-    /// no storage, no system columns).
+    /// `relkind`: `r`, `p` (partitioned: no storage), or `c` for a
+    /// composite type (`CREATE TYPE ... AS (...)`, no storage, no system
+    /// columns).
     pub kind: u8,
 }
 
@@ -491,7 +493,7 @@ pub(crate) fn class_vals(c: &ClassRow) -> Vals {
         ("relam", oid(c.am)),
         (
             "relfilenode",
-            oid(if matches!(c.kind, b'c' | b'v') {
+            oid(if matches!(c.kind, b'c' | b'v' | b'p' | b'I') {
                 0
             } else {
                 c.oid
@@ -1021,7 +1023,11 @@ impl CatalogSnapshot {
             hasindex: false,
             kind,
             natts: atts.len() as i16,
-            replident: if kind == b'r' { b'd' } else { b'n' },
+            replident: if matches!(kind, b'r' | b'p') {
+                b'd'
+            } else {
+                b'n'
+            },
             frozenxid: if kind == b'r' { recent_xmin } else { 0 },
             minmxid: if kind == b'r' { minmxid } else { 0 },
             persistence,
@@ -1064,7 +1070,7 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        if kind == b'r' {
+        if matches!(kind, b'r' | b'p') {
             system_columns(&w, &mut rows, relid)?;
         }
 
@@ -1134,15 +1140,20 @@ impl CatalogSnapshot {
             )?;
         }
 
-        // StoreCatalogInheritance
+        // StoreCatalogInheritance: a partition's dependency on its parent
+        // is automatic (child_dependency_type).
         for (seq, &parent) in def.parents.iter().enumerate() {
+            let deptype = match self.rel(parent) {
+                Some(p) if p.relkind == b'p' => b'a',
+                _ => b'n',
+            };
             rows.inherits.push(w.insert_row(vec![
                 ("inhrelid", oid(relid)),
                 ("inhparent", oid(parent)),
                 ("inhseqno", int4(seq as i32 + 1)),
                 ("inhdetachpending", boolean(false)),
             ])?);
-            w.depend((PG_CLASS, relid, 0), (PG_CLASS, parent, 0), b'n')?;
+            w.depend((PG_CLASS, relid, 0), (PG_CLASS, parent, 0), deptype)?;
             self.set_has_subclass(x, &mut rows, parent)?;
         }
 
@@ -1287,7 +1298,7 @@ impl CatalogSnapshot {
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        if !matches!(rel.relkind, b'r' | b'v' | b'S') {
+        if !matches!(rel.relkind, b'r' | b'v' | b'S' | b'p') {
             // ponytail: no "Use DROP ... to remove" hint (DropErrorMsgWrongType's table).
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1316,7 +1327,10 @@ impl CatalogSnapshot {
         while i < doomed.len() {
             let obj = doomed[i];
             for &(c, o, rc, ro, t) in &deps {
-                if (rc, ro) == obj && matches!(t, b'a' | b'i') && !doomed.contains(&(c, o)) {
+                if (rc, ro) == obj
+                    && matches!(t, b'a' | b'i' | b'P' | b'S')
+                    && !doomed.contains(&(c, o))
+                {
                     doomed.push((c, o));
                 }
             }
@@ -1377,7 +1391,10 @@ impl CatalogSnapshot {
         );
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         for r in &rels {
-            if self.rel(*r).is_some_and(|c| c.relkind != b'v') {
+            if self
+                .rel(*r)
+                .is_some_and(|c| !matches!(c.relkind, b'v' | b'p' | b'I'))
+            {
                 x.drop_storage(self.locator(x.cluster(), *r)?);
             }
         }
@@ -1387,6 +1404,7 @@ impl CatalogSnapshot {
         self.delete_where(x, crate::PG_SEQUENCE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_STATISTIC, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_INHERITS, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_PARTITIONED_TABLE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
         self.delete_where(x, PG_CONSTRAINT, 1, |v| cons.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRDEF, 1, |v| defs.contains(&o(v, 0)))?;
@@ -1404,6 +1422,15 @@ impl CatalogSnapshot {
         })?;
 
         let mut rows = self.rows.clone();
+        // heap_drop_with_catalog: a dropped default partition is no
+        // longer its parent's.
+        for p in &self.rows.partitioned_table {
+            if p.partdefid != 0 && rels.contains(&p.partdefid) && !rels.contains(&p.partrelid) {
+                self.set_default_partition(x, &mut rows, p.partrelid, 0)?;
+            }
+        }
+        rows.partitioned_table
+            .retain(|p| !rels.contains(&p.partrelid));
         rows.class.retain(|c| !rels.contains(&c.oid));
         rows.attribute.retain(|a| !rels.contains(&a.attrelid));
         rows.acls

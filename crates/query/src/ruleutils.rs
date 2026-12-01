@@ -836,6 +836,185 @@ fn looks_like_function(e: &Expr) -> bool {
     }
 }
 
+/// `get_range_partbound_string`.
+pub(crate) fn range_partbound_string(io: &IoCx, datums: &[PartitionRangeDatum]) -> String {
+    let mut d = Dp::new(io, Pretty::flags(false));
+    d.buf.push('(');
+    for (i, x) in datums.iter().enumerate() {
+        if i > 0 {
+            d.buf.push_str(", ");
+        }
+        match (x.kind, &x.value) {
+            (RANGE_MINVALUE, _) => d.buf.push_str("MINVALUE"),
+            (RANGE_MAXVALUE, _) => d.buf.push_str("MAXVALUE"),
+            (_, Some(c)) => d.constant(c, -1),
+            _ => {}
+        }
+    }
+    d.buf.push(')');
+    d.buf
+}
+
+/// `get_rule_expr` of a `PartitionBoundSpec`.
+pub(crate) fn partbound_def(io: &IoCx, spec: &PartitionBoundSpec) -> String {
+    if spec.is_default {
+        return "DEFAULT".into();
+    }
+    match spec.strategy {
+        b'h' => format!(
+            "FOR VALUES WITH (modulus {}, remainder {})",
+            spec.modulus, spec.remainder
+        ),
+        b'l' => {
+            let mut d = Dp::new(io, Pretty::flags(false));
+            d.buf.push_str("FOR VALUES IN (");
+            for (i, c) in spec.listdatums.iter().enumerate() {
+                if i > 0 {
+                    d.buf.push_str(", ");
+                }
+                d.constant(c, -1);
+            }
+            d.buf.push(')');
+            d.buf
+        }
+        _ => format!(
+            "FOR VALUES FROM {} TO {}",
+            range_partbound_string(io, &spec.lowerdatums),
+            range_partbound_string(io, &spec.upperdatums)
+        ),
+    }
+}
+
+/// `get_opclass_name`: ` name` unless `opc` is the default for `typ`.
+fn opclass_name(io: &IoCx, opc: Oid, typ: Oid, buf: &mut String) -> Result<()> {
+    let cat = io.cat;
+    if let Some(oc) = cat.opclass(opc)
+        && cat.default_opclass(typ, oc.opcmethod)? != Some(opc)
+    {
+        if oc.opcnamespace == PG_CATALOG_NSP || io.sp.path.contains(&oc.opcnamespace) {
+            let _ = write!(buf, " {}", quote(&oc.opcname));
+        } else {
+            let n = cat
+                .namespace(oc.opcnamespace)
+                .map_or("", |n| n.nspname.as_str());
+            let _ = write!(buf, " {}.{}", quote(n), quote(&oc.opcname));
+        }
+    }
+    Ok(())
+}
+
+/// `pg_get_partkeydef_worker`.
+pub(crate) fn get_partkeydef(
+    io: &IoCx,
+    relid: Oid,
+    attrs_only: bool,
+    pretty: Pretty,
+) -> Result<Option<String>> {
+    let cat = io.cat;
+    let Some(p) = cat.partitioned_table(relid) else {
+        return Ok(None);
+    };
+    let exprs = match &p.partexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let mut exprs = exprs.iter();
+    let mut buf = String::new();
+    if !attrs_only {
+        buf.push_str(match p.partstrat {
+            b'h' => "HASH",
+            b'l' => "LIST",
+            _ => "RANGE",
+        });
+        buf.push_str(" (");
+    }
+    for keyno in 0..p.partnatts as usize {
+        if keyno > 0 {
+            buf.push_str(", ");
+        }
+        let attnum = p.partattrs[keyno];
+        let (keytype, keycoll);
+        if attnum != 0 {
+            let Some(a) = cat.attribute(relid, attnum) else {
+                return Ok(None);
+            };
+            buf.push_str(&quote(&a.attname));
+            keytype = a.atttypid;
+            keycoll = a.attcollation;
+        } else {
+            let Some(k) = exprs.next() else {
+                return Ok(None);
+            };
+            let s = deparse_expression(io, k, relid, pretty);
+            if looks_like_function(k) {
+                buf.push_str(&s);
+            } else {
+                let _ = write!(buf, "({s})");
+            }
+            keytype = k.typ();
+            keycoll = k.collation();
+        }
+        let partcoll = p.partcollation[keyno];
+        if !attrs_only && partcoll != 0 && partcoll != keycoll {
+            let _ = write!(
+                buf,
+                " COLLATE {}",
+                generate_collation_name(cat, io.sp, partcoll)
+            );
+        }
+        if !attrs_only {
+            opclass_name(io, p.partclass[keyno], keytype, &mut buf)?;
+        }
+    }
+    if !attrs_only {
+        buf.push(')');
+    }
+    Ok(Some(buf))
+}
+
+/// `pg_get_partkeydef_columns(relid, true)`.
+pub(crate) fn partkey_columns(io: &IoCx, relid: Oid) -> String {
+    get_partkeydef(io, relid, true, Pretty::flags(true))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// `pg_get_partition_constraintdef`.
+fn get_partition_constraintdef(io: &IoCx, relid: Oid) -> Result<Option<String>> {
+    if io.cat.rel(relid).is_none_or(|r| !r.relispartition) {
+        return Ok(None);
+    }
+    let q = crate::partition::partition_qual(io.cat, relid)?;
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let e = crate::partition::ands_explicit(q);
+    Ok(Some(deparse_expression(
+        io,
+        &e,
+        relid,
+        Pretty::flags(false),
+    )))
+}
+
+/// `get_partition_ancestors`: parent, grandparent, ...
+fn partition_ancestors(cat: &CatalogSnapshot, mut relid: Oid) -> Vec<Oid> {
+    let mut out = Vec::new();
+    while let Some(p) = cat.partition_parent(relid) {
+        out.push(p);
+        relid = p;
+    }
+    out
+}
+
+/// `check_rel_can_be_partition`: a partition, or a partitioned table or
+/// index.
+fn can_be_partition(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    cat.rel(relid)
+        .is_some_and(|r| r.relispartition || matches!(r.relkind, b'p' | b'I'))
+}
+
 /// `pg_get_expr_worker`: the text is a stored node tree (an expression or
 /// a list of them).
 pub(crate) fn get_expr(
@@ -846,6 +1025,10 @@ pub(crate) fn get_expr(
 ) -> Result<Option<String>> {
     if relid != 0 && io.cat.rel(relid).is_none() {
         return Ok(None);
+    }
+    if text.starts_with("{PARTITIONBOUNDSPEC") {
+        let b = crate::nodes::read::string_to_partbound(text)?;
+        return Ok(Some(partbound_def(io, &b)));
     }
     let es = if text.trim_start().starts_with('(') {
         crate::nodes::read::string_to_list(text)?
@@ -1326,22 +1509,64 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 .rel(id)
                 .map(|_| Datum::from_bool(cx.io.cat.relation_is_visible(cx.io.sp, id))))
         }),
-        // partition.c: no partitions yet, so a relation is its own only ancestor.
+        // partitionfuncs.c pg_partition_ancestors: the relation, then its
+        // ancestors.
         "pg_partition_ancestors" => crate::exec::funcs::Native::Set(|cx, a| {
+            let cat = cx.io.cat;
             let id = a[0].as_ref().map(|d| d.as_oid());
-            let ok = id.is_some_and(|i| {
-                cx.io
-                    .cat
-                    .rel(i)
-                    .is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I'))
-            });
-            let rows: Vec<Result<Vec<Option<Datum>>>> = if ok {
-                vec![Ok(vec![Some(Datum::from_oid(id.unwrap()))])]
-            } else {
-                vec![Ok(vec![None])]
+            let rows: Vec<Result<Vec<Option<Datum>>>> = match id {
+                Some(i) if can_be_partition(cat, i) => std::iter::once(i)
+                    .chain(partition_ancestors(cat, i))
+                    .map(|o| Ok(vec![Some(Datum::from_oid(o))]))
+                    .collect(),
+                _ => Vec::new(),
             };
             Ok(Box::new(rows.into_iter()))
         }),
+        // partitionfuncs.c pg_partition_tree: (relid, parentrelid, isleaf, level).
+        "pg_partition_tree" => crate::exec::funcs::Native::Set(|cx, a| {
+            let cat = cx.io.cat;
+            let id = a[0].as_ref().map(|d| d.as_oid());
+            let rows: Vec<Result<Vec<Option<Datum>>>> = match id {
+                Some(root) if can_be_partition(cat, root) => cat
+                    .find_all_inheritors(root)
+                    .into_iter()
+                    .map(|o| {
+                        let level = partition_ancestors(cat, o)
+                            .iter()
+                            .position(|&p| p == root)
+                            .map_or(0, |n| n + 1);
+                        let leaf = cat
+                            .rel(o)
+                            .is_some_and(|r| !matches!(r.relkind, b'p' | b'I'));
+                        Ok(vec![
+                            Some(Datum::from_oid(o)),
+                            cat.partition_parent(o).map(Datum::from_oid),
+                            Some(Datum::from_bool(leaf)),
+                            Some(Datum::from_i32(level as i32)),
+                        ])
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Ok(Box::new(rows.into_iter()))
+        }),
+        "pg_get_partkeydef" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(get_partkeydef(
+                cx.io,
+                r.as_oid(),
+                false,
+                Pretty::flags(false),
+            ))
+        }),
+        "pg_get_partition_constraintdef" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(get_partition_constraintdef(cx.io, r.as_oid()))
+        }),
+        "satisfies_hash_partition" => {
+            Scalar(|cx, a| crate::partition::satisfies_hash(cx.io.cat, a))
+        }
         // publicationcmds.c: there are no publications yet.
         "pg_relation_is_publishable" => Scalar(|cx, a| {
             Ok(a[0]
@@ -1351,8 +1576,17 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         }),
         // No extended statistics objects can exist yet (no CREATE STATISTICS).
         "pg_get_statisticsobjdef_columns" => Scalar(|_, _| Ok(None)),
-        // partition.c: only a partition has a root.
-        "pg_partition_root" => Scalar(|_, _| Ok(None)),
+        // partitionfuncs.c pg_partition_root.
+        "pg_partition_root" => Scalar(|cx, a| {
+            let cat = cx.io.cat;
+            let Some(r) = &a[0] else { return Ok(None) };
+            let id = r.as_oid();
+            if !can_be_partition(cat, id) {
+                return Ok(None);
+            }
+            let root = partition_ancestors(cat, id).last().copied().unwrap_or(id);
+            Ok(Some(Datum::from_oid(root)))
+        }),
         _ => return None,
     })
 }

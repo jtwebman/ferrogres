@@ -236,6 +236,14 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in index expressions"
             ),
+            ExprKind::PartitionBound => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in partition bound"
+            ),
+            ExprKind::PartitionExpression => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in partition key expressions"
+            ),
             ExprKind::IndexPredicate => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in index predicates"
@@ -300,6 +308,10 @@ impl ParseState<'_> {
             }
             ExprKind::IndexExpression => {
                 Some("window functions are not allowed in index expressions")
+            }
+            ExprKind::PartitionBound => Some("window functions are not allowed in partition bound"),
+            ExprKind::PartitionExpression => {
+                Some("window functions are not allowed in partition key expressions")
             }
             ExprKind::IndexPredicate => {
                 Some("window functions are not allowed in index predicates")

@@ -95,6 +95,8 @@ mod inherit;
 mod inline;
 pub mod nodes;
 pub mod opcmds;
+pub(crate) mod partcmds;
+pub(crate) mod partition;
 pub mod plan;
 pub(crate) mod rewrite;
 mod ri_triggers;

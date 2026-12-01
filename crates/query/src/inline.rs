@@ -40,6 +40,16 @@ pub(crate) fn inline_query(
     Ok(())
 }
 
+/// Inline the SQL functions `e` calls (`expression_planner`'s part).
+pub(crate) fn inline_one(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    e: &mut Expr,
+) -> Result<()> {
+    inline_expr(cat, sp, dt, e, &mut Vec::new())
+}
+
 fn inline_expr(
     cat: &CatalogSnapshot,
     sp: &SearchPath,

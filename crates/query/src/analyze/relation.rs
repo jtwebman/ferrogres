@@ -635,6 +635,15 @@ impl ParseState<'_> {
                 loc,
             ));
         }
+        if self.expr_kind == super::ExprKind::PartitionBound {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use column reference in partition bound expression"
+                ),
+                loc,
+            ));
+        }
         let strs: Vec<Option<&str>> = cref
             .fields
             .iter()

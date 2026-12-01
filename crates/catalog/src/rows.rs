@@ -246,6 +246,7 @@ PgClass = 1259; {
     relhassubclass: bool, relrowsecurity: bool, relforcerowsecurity: bool,
     relispopulated: bool, relreplident: u8, relispartition: bool, relrewrite: Oid,
     relfrozenxid: u32, relminmxid: u32, reloptions: Option<Vec<String>>,
+    relpartbound: Option<String>,
 });
 
 catalog_row!(/// `pg_attribute`. `attmissingval` is the raw one-element array; see
@@ -362,6 +363,12 @@ PgRange = 3541; {
 
 catalog_row!(/// `pg_enum`.
 PgEnum = 3501; { oid: Oid, enumtypid: Oid, enumsortorder: f32, enumlabel: String });
+
+catalog_row!(/// `pg_partitioned_table`.
+PgPartitionedTable = 3350; {
+    partrelid: Oid, partstrat: u8, partnatts: i16, partdefid: Oid, partattrs: Vec<i16>,
+    partclass: Vec<Oid>, partcollation: Vec<Oid>, partexprs: Option<String>,
+});
 
 catalog_row!(/// `pg_inherits`.
 PgInherits = 2611; { inhrelid: Oid, inhparent: Oid, inhseqno: i32, inhdetachpending: bool });

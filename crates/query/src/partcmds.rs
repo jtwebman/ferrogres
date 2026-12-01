@@ -1,0 +1,717 @@
+//! Partitioning DDL: CREATE TABLE ... PARTITION BY / PARTITION OF
+//! (tablecmds.c `DefineRelation`'s partition parts, `transformPartitionSpec`,
+//! `ComputePartitionAttrs`), ALTER TABLE ATTACH/DETACH PARTITION
+//! (`ATExecAttachPartition`, `ATExecDetachPartition`) and
+//! partbounds.c `check_default_partition_contents`.
+
+use crate::QueryCtx;
+use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::{Cx, ExprKind, ParseState};
+use crate::nodes::out::{list_to_string, partbound_to_string};
+use crate::nodes::*;
+use crate::partition::{self as part, BTREE_AM, HASH_AM, PartKey};
+use catalog::{CatalogSnapshot, PartitionKeyDef};
+use errors::{Result, error, sqlstate};
+use parser::ast;
+use storage::Oid;
+
+/// `PARTITION_MAX_KEYS`.
+const PARTITION_MAX_KEYS: usize = 32;
+
+fn sub_cx<'a>(cx: &'a Cx, cat: &'a CatalogSnapshot) -> Cx<'a> {
+    Cx {
+        cat,
+        sp: cx.sp,
+        sql: cx.sql,
+        dt: cx.dt,
+        params: None,
+        warnings: Default::default(),
+    }
+}
+
+/// `DefineRelation` after `heap_create_with_catalog`: the partition bound
+/// (checked against the parent's other partitions and the default
+/// partition's rows), then the partition key. `snap` has the new table.
+pub(crate) fn define_partitioning(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &ast::CreateStmt,
+    mut snap: CatalogSnapshot,
+    relid: Oid,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let relname = stmt.relation.relname.as_str();
+    if let Some(bound) = &stmt.partbound {
+        let parent = snap.inheritance_parents(relid)[0];
+        let prel = snap.rel(parent).unwrap();
+        if prel.relkind != b'p' {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "\"%s\" is not partitioned", &prel.relname
+            ));
+        }
+        let spec = {
+            let pcx = sub_cx(cx, &snap);
+            let mut ps = ParseState::new(&pcx);
+            let key = part::part_key(&snap, parent)?;
+            let desc = part::part_desc(&snap, &key, parent)?;
+            let spec = part::transform_bound(&mut ps, ctx, parent, &key, bound)?;
+            part::check_new_bound(&ps, ctx, relname, &key, &desc, &spec)?;
+            if let Some(def) = desc.default_oid() {
+                check_default_partition_contents(&snap, ctx, parent, &key, def, &spec)?;
+            }
+            spec
+        };
+        snap = snap.store_partition_bound(
+            x,
+            relid,
+            parent,
+            &partbound_to_string(&spec),
+            spec.is_default,
+        )?;
+        x.command_counter_increment()?;
+    }
+    if let Some(spec) = &stmt.partspec {
+        let k = {
+            let pcx = sub_cx(cx, &snap);
+            compute_partition_attrs(&pcx, relid, spec)?
+        };
+        snap = snap.store_partition_key(x, relid, &k)?;
+        x.command_counter_increment()?;
+    }
+    // The parent's indexes, made on the new partition.
+    if stmt.partbound.is_some() {
+        let parent = snap.inheritance_parents(relid)[0];
+        let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+        for i in idxs {
+            snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
+        }
+    }
+    Ok(snap)
+}
+
+/// `transformPartitionSpec` + `ComputePartitionAttrs`.
+fn compute_partition_attrs(
+    cx: &Cx,
+    relid: Oid,
+    spec: &ast::PartitionSpec,
+) -> Result<PartitionKeyDef> {
+    let cat = cx.cat;
+    if spec.part_params.len() > PARTITION_MAX_KEYS {
+        return Err(error!(
+            sqlstate::TOO_MANY_COLUMNS,
+            "cannot partition using more than %d columns", PARTITION_MAX_KEYS as i32
+        ));
+    }
+    if spec.strategy == ast::PARTITION_STRATEGY_LIST && spec.part_params.len() != 1 {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "cannot use \"list\" partition strategy with more than one column"
+        ));
+    }
+    let mut ps = ParseState::new(cx);
+    let ns = ps.add_relation(&crate::constraints::rangevar_of(cat, relid))?;
+    ps.namespace.push(ns);
+    // transformPartitionSpec: the expressions first.
+    let mut cooked: Vec<Option<Expr>> = Vec::new();
+    for p in &spec.part_params {
+        cooked.push(match &p.expr {
+            Some(raw) => {
+                let mut e = ps
+                    .with_kind(ExprKind::PartitionExpression, |ps| ps.transform_expr(raw))
+                    .map_err(|mut e| {
+                        // transformPartitionSpec has no query text.
+                        e.position = None;
+                        e
+                    })?;
+                assign_expr_collations(cat, &mut e);
+                Some(e)
+            }
+            None => None,
+        });
+    }
+    let hash = spec.strategy == ast::PARTITION_STRATEGY_HASH;
+    let mut k = PartitionKeyDef {
+        strategy: spec.strategy,
+        attrs: Vec::new(),
+        opclass: Vec::new(),
+        collation: Vec::new(),
+        exprs: None,
+        expr_deps: Vec::new(),
+    };
+    let mut exprs: Vec<Expr> = Vec::new();
+    for (i, (p, e)) in spec.part_params.iter().zip(cooked).enumerate() {
+        let (attnum, atttype, mut attcoll);
+        match (&p.name, e) {
+            (Some(n), _) => {
+                let a = cat
+                    .attributes(relid)
+                    .iter()
+                    .find(|a| a.attname == *n && !a.attisdropped)
+                    .ok_or_else(|| {
+                        ps.pos(
+                            error!(
+                                sqlstate::UNDEFINED_COLUMN,
+                                "column \"%s\" named in partition key does not exist", n
+                            ),
+                            p.location,
+                        )
+                    })?;
+                if a.attnum <= 0 {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::INVALID_OBJECT_DEFINITION,
+                            "cannot use system column \"%s\" in partition key", n
+                        ),
+                        p.location,
+                    ));
+                }
+                if a.attgenerated != 0 {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::INVALID_OBJECT_DEFINITION,
+                            "cannot use generated column in partition key"
+                        )
+                        .detail("Column \"%s\" is a generated column.", errors::args![n]),
+                        p.location,
+                    ));
+                }
+                (attnum, atttype, attcoll) = (a.attnum, a.atttypid, a.attcollation);
+            }
+            (None, Some(mut e)) => {
+                atttype = e.typ();
+                attcoll = e.collation();
+                if let Some(t) = cat.typ(atttype)
+                    && t.typtype == b'p'
+                {
+                    return Err(error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "partition key column %s has pseudo-type %s",
+                        (i + 1).to_string(),
+                        cx.format_type(atttype)
+                    ));
+                }
+                while let Expr::Collate(c) = e {
+                    e = *c.arg;
+                }
+                if e.vars().iter().any(|v| v.varattno < 0) {
+                    return Err(error!(
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        "partition key expressions cannot contain system column references"
+                    ));
+                }
+                match &e {
+                    Expr::Var(v) if v.varattno > 0 => attnum = v.varattno,
+                    _ => {
+                        attnum = 0;
+                        // expression_planner first: SQL functions inlined.
+                        let mut planned = e.clone();
+                        crate::inline::inline_one(cat, cx.sp, cx.dt, &mut planned)?;
+                        if crate::indexcmds::is_mutable(cat, &planned) {
+                            return Err(error!(
+                                sqlstate::INVALID_OBJECT_DEFINITION,
+                                "functions in partition key expression must be marked IMMUTABLE"
+                            ));
+                        }
+                        // expression_planner would fold it to a Const.
+                        if e.vars().is_empty() {
+                            return Err(error!(
+                                sqlstate::INVALID_OBJECT_DEFINITION,
+                                "cannot use constant expression as partition key"
+                            ));
+                        }
+                        k.expr_deps
+                            .extend(crate::indexcmds::deps_of(cat, relid, &e)?);
+                        exprs.push(e);
+                    }
+                }
+            }
+            (None, None) => unreachable!("partition element without name or expression"),
+        }
+        if !p.collation.is_empty() {
+            attcoll = crate::indexcmds::collation_oid(cat, &p.collation)?;
+        }
+        let collatable = cat.typ(atttype).is_some_and(|t| t.typcollation != 0);
+        if collatable {
+            if attcoll == 0 {
+                return Err(error!(
+                    sqlstate::INDETERMINATE_COLLATION,
+                    "could not determine which collation to use for partition expression"
+                )
+                .hint(
+                    "Use the COLLATE clause to set the collation explicitly.",
+                    vec![],
+                ));
+            }
+        } else if attcoll != 0 {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "collations are not supported by type %s",
+                cx.format_type(atttype)
+            ));
+        }
+        let (am, amname) = if hash {
+            (HASH_AM, "hash")
+        } else {
+            (BTREE_AM, "btree")
+        };
+        let opclass = if p.opclass.is_empty() {
+            cat.default_opclass(atttype, am)?.ok_or_else(|| {
+                let hint = if hash {
+                    "You must specify a hash operator class or define a default hash operator class for the data type."
+                } else {
+                    "You must specify a btree operator class or define a default btree operator class for the data type."
+                };
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "data type %s has no default operator class for access method \"%s\"",
+                    cx.format_type(atttype),
+                    amname
+                )
+                .hint(hint, vec![])
+            })?
+        } else {
+            crate::indexcmds::resolve_opclass_am(cx, &p.opclass, atttype, am, amname)?
+        };
+        k.attrs.push(attnum);
+        k.opclass.push(opclass);
+        k.collation.push(attcoll);
+    }
+    if !exprs.is_empty() {
+        k.exprs = Some(list_to_string(&exprs));
+    }
+    k.expr_deps.sort_unstable();
+    k.expr_deps.dedup();
+    Ok(k)
+}
+
+/// Every leaf partition of `relid` (itself if it isn't partitioned).
+fn leaves(cat: &CatalogSnapshot, relid: Oid) -> Vec<Oid> {
+    cat.find_all_inheritors(relid)
+        .into_iter()
+        .filter(|&r| cat.rel(r).is_some_and(|c| c.relkind == b'r'))
+        .collect()
+}
+
+/// Whether some row of `relid`'s leaves makes `qual` (over `over`'s
+/// columns, Vars of table 1) false (`ExecCheck`: NULL passes).
+fn violated(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    over: Oid,
+    relid: Oid,
+    qual: &Expr,
+) -> Result<bool> {
+    for leaf in leaves(cat, relid) {
+        let mut q = qual.clone();
+        part::map_vars(cat, &mut q, over, leaf)?;
+        let rows = crate::tablecmds::scan_table(cat, ctx, leaf, vec![q])?;
+        if rows
+            .iter()
+            .any(|r| r[0].as_ref().is_some_and(|d| !d.as_bool()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `check_default_partition_contents`: no row of the default partition
+/// may belong to the new partition.
+fn check_default_partition_contents(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    parent: Oid,
+    key: &PartKey,
+    def: Oid,
+    spec: &PartitionBoundSpec,
+) -> Result<()> {
+    let q = part::qual_from_bound(cat, parent, key, spec)?;
+    // get_proposed_default_constraint
+    let not = Expr::Bool(BoolExpr {
+        boolop: ast::BoolExprType::Not,
+        args: vec![part::ands_explicit(q)],
+        location: Loc(-1),
+    });
+    if violated(cat, ctx, parent, def, &not)? {
+        let rel = cat.rel(def).unwrap();
+        let mut e = error!(
+            sqlstate::CHECK_VIOLATION,
+            "updated partition constraint for default partition \"%s\" would be violated by some row",
+            &rel.relname
+        );
+        e.schema = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
+        e.table = Some(rel.relname.clone());
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// ALTER INDEX ... ATTACH PARTITION (`ATExecAttachPartitionIdx`).
+pub(crate) fn alter_index_attach(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &ast::AlterTableStmt,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let pidx = named_rel(cx, cat, &stmt.relation)?;
+    let prel = cat.rel(pidx).unwrap();
+    if prel.relkind != b'I' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "ALTER action %s cannot be performed on relation \"%s\"",
+            "ATTACH PARTITION",
+            &prel.relname
+        )
+        .detail(crate::tablecmds::relkind_detail(prel.relkind), vec![]));
+    }
+    let mut snap = CatalogSnapshot::new(cat.db, cat.rows.clone());
+    let x = ctx.xact;
+    for cmd in &stmt.cmds {
+        let Some(ast::Node::PartitionCmd(pc)) = &cmd.def else {
+            continue;
+        };
+        let rv = &pc.name;
+        let Some(cidx) = snap.range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            true,
+        )?
+        else {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "index \"%s\" does not exist", &rv.relname
+            ));
+        };
+        let crel = snap.rel(cidx).unwrap().clone();
+        if !matches!(crel.relkind, b'i' | b'I') {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "\"%s\" is not an index", &rv.relname
+            ));
+        }
+        let pind = snap.index(pidx).unwrap().clone();
+        let cind = snap.index(cidx).unwrap().clone();
+        let (ptbl, ctbl) = (pind.indrelid, cind.indrelid);
+        let fail = |detail: &'static str, args: Vec<errors::Arg>, code| {
+            error!(
+                code,
+                "cannot attach index \"%s\" as a partition of index \"%s\"",
+                &crel.relname,
+                &prel.relname
+            )
+            .detail(detail, args)
+        };
+        let cur = snap.inheritance_parents(cidx).first().copied();
+        if cur == Some(pidx) {
+            snap = validate_partitioned_index(x, snap, pidx)?;
+            continue;
+        }
+        // refuseDupeIndexAttach
+        if let Some(other) = snap
+            .indexes_of(ctbl)
+            .map(|i| i.indexrelid)
+            .find(|&i| snap.inheritance_parents(i).first() == Some(&pidx))
+        {
+            let oname = snap.rel(other).unwrap().relname.clone();
+            let tname = snap.rel(ctbl).unwrap().relname.clone();
+            return Err(fail(
+                "Another index \"%s\" is already attached for partition \"%s\".",
+                errors::args![oname, tname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        if cur.is_some() {
+            return Err(fail(
+                "Index \"%s\" is already attached to another index.",
+                errors::args![&crel.relname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        let key = part::part_key(&snap, ptbl)?;
+        if !part::part_desc(&snap, &key, ptbl)?.oids.contains(&ctbl) {
+            let tname = snap.rel(ptbl).unwrap().relname.clone();
+            return Err(fail(
+                "Index \"%s\" is not an index on any partition of table \"%s\".",
+                errors::args![&crel.relname, tname],
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ));
+        }
+        let map = crate::plan::inherit::translation(&snap, ptbl, ctbl)?;
+        if !crate::indexcmds::same_index(&snap, &cind, &pind, &map, ptbl, ctbl)? {
+            return Err(fail(
+                "The index definitions do not match.",
+                vec![],
+                sqlstate::INVALID_OBJECT_DEFINITION,
+            ));
+        }
+        let con_of = |s: &CatalogSnapshot, i: Oid| {
+            s.rows
+                .constraint
+                .iter()
+                .any(|c| c.conindid == i && matches!(c.contype, b'p' | b'u'))
+        };
+        if con_of(&snap, pidx) && !con_of(&snap, cidx) {
+            let tname = snap.rel(ptbl).unwrap().relname.clone();
+            return Err(fail(
+                "The index \"%s\" belongs to a constraint in table \"%s\" but no constraint exists for index \"%s\".",
+                errors::args![&prel.relname, tname, &crel.relname],
+                sqlstate::INVALID_OBJECT_DEFINITION,
+            ));
+        }
+        snap = snap.attach_index(x, cidx, pidx, ctbl)?;
+        x.command_counter_increment()?;
+        snap = validate_partitioned_index(x, snap, pidx)?;
+    }
+    Ok(Some(snap))
+}
+
+/// `validatePartitionedIndex`: a partitioned index is valid once every
+/// partition has a valid index attached (then perhaps its parent too).
+fn validate_partitioned_index(
+    x: &storage::Transaction,
+    mut snap: CatalogSnapshot,
+    pidx: Oid,
+) -> Result<CatalogSnapshot> {
+    let tbl = snap.index(pidx).unwrap().indrelid;
+    let valid = snap
+        .inheritance_children(pidx)
+        .iter()
+        .filter(|&&c| snap.index(c).is_some_and(|i| i.indisvalid))
+        .count();
+    let key = part::part_key(&snap, tbl)?;
+    let nparts = part::part_desc(&snap, &key, tbl)?.oids.len();
+    if valid == nparts && !snap.index(pidx).unwrap().indisvalid {
+        snap = snap.set_index_valid(x, pidx, true)?;
+        x.command_counter_increment()?;
+        if snap.rel(pidx).is_some_and(|r| r.relispartition)
+            && let Some(&up) = snap.inheritance_parents(pidx).first()
+        {
+            return validate_partitioned_index(x, snap, up);
+        }
+    }
+    Ok(snap)
+}
+
+/// The table an ATTACH/DETACH names (`table_openrv`).
+fn named_rel(cx: &Cx, cat: &CatalogSnapshot, rv: &ast::RangeVar) -> Result<Oid> {
+    Ok(cat
+        .range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            false,
+        )?
+        .unwrap())
+}
+
+fn violation(cat: &CatalogSnapshot, leaf: Oid, default: bool) -> errors::PgError {
+    let r = cat.rel(leaf).unwrap();
+    let mut err = if default {
+        error!(
+            sqlstate::CHECK_VIOLATION,
+            "updated partition constraint for default partition \"%s\" would be violated by some row",
+            &r.relname
+        )
+    } else {
+        error!(
+            sqlstate::CHECK_VIOLATION,
+            "partition constraint of relation \"%s\" is violated by some row", &r.relname
+        )
+    };
+    err.schema = cat.namespace(r.relnamespace).map(|n| n.nspname.clone());
+    err.table = Some(r.relname.clone());
+    err
+}
+
+/// ALTER TABLE ... ATTACH PARTITION (`ATExecAttachPartition`).
+pub(crate) fn attach_partition(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    cmd: &ast::PartitionCmd,
+) -> Result<CatalogSnapshot> {
+    let pcx = sub_cx(cx, cat);
+    let mut ps = ParseState::new(&pcx);
+    let key = part::part_key(cat, parent)?;
+    let spec = part::transform_bound(&mut ps, ctx, parent, &key, cmd.bound.as_ref().unwrap())?;
+    let desc = part::part_desc(cat, &key, parent)?;
+    let child = named_rel(cx, cat, &cmd.name)?;
+    let p = cat.rel(parent).unwrap();
+    let c = cat.rel(child).unwrap();
+    if !matches!(c.relkind, b'r' | b'p' | b'f') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "ALTER action %s cannot be performed on relation \"%s\"",
+            "ATTACH PARTITION",
+            &c.relname
+        )
+        .detail(crate::tablecmds::relkind_detail(c.relkind), vec![]));
+    }
+    if !crate::aclchk::owns(ctx, c.relowner) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of table %s", &c.relname
+        ));
+    }
+    if c.relispartition {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is already a partition", &c.relname
+        ));
+    }
+    if c.reloftype != 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a typed table as partition"
+        ));
+    }
+    if !cat.inheritance_parents(child).is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach inheritance child as partition"
+        ));
+    }
+    if c.relkind == b'r' && !cat.inheritance_children(child).is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach inheritance parent as partition"
+        ));
+    }
+    if cat.find_all_inheritors(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::DUPLICATE_TABLE,
+            "circular inheritance not allowed"
+        )
+        .detail(
+            "\"%s\" is already a child of \"%s\".",
+            errors::args![&p.relname, &c.relname],
+        ));
+    }
+    if p.relpersistence != b't' && c.relpersistence == b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a temporary relation as partition of permanent relation \"%s\"",
+            &p.relname
+        ));
+    }
+    if p.relpersistence == b't' && c.relpersistence != b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot attach a permanent relation as partition of temporary relation \"%s\"",
+            &p.relname
+        ));
+    }
+    for a in cat.columns(child).iter().filter(|a| !a.attisdropped) {
+        if a.attidentity != 0 {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "table \"%s\" being attached contains an identity column \"%s\"",
+                &c.relname,
+                &a.attname
+            )
+            .detail(
+                "The new partition may not contain an identity column.",
+                vec![],
+            ));
+        }
+        if cat.attribute_by_name(parent, &a.attname).is_none() {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "table \"%s\" contains column \"%s\" not found in parent \"%s\"",
+                &c.relname,
+                &a.attname,
+                &p.relname
+            )
+            .detail(
+                "The new partition may contain only the columns present in parent.",
+                vec![],
+            ));
+        }
+    }
+    part::check_new_bound(&ps, ctx, &c.relname, &key, &desc, &spec)?;
+    crate::inherit::merge_into_existing(cat, child, parent)?;
+    let x = ctx.xact;
+    let mut snap = cat.attach_partition(
+        x,
+        child,
+        parent,
+        &partbound_to_string(&spec),
+        spec.is_default,
+    )?;
+    x.command_counter_increment()?;
+    // AttachPartitionEnsureIndexes
+    let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+    for i in idxs {
+        snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
+    }
+    // The new partition's rows must fit (QueuePartitionConstraintValidation),
+    // and the default partition's must not now belong here.
+    let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
+    let mut q = bound_qual.clone();
+    q.extend(part::partition_qual(&snap, parent)?);
+    if !q.is_empty() {
+        let e = part::ands_explicit(q);
+        for leaf in leaves(&snap, child) {
+            if violated(&snap, ctx, parent, leaf, &e)? {
+                return Err(violation(&snap, leaf, false));
+            }
+        }
+    }
+    if let Some(def) = desc.default_oid() {
+        let not = Expr::Bool(BoolExpr {
+            boolop: ast::BoolExprType::Not,
+            args: vec![part::ands_explicit(bound_qual)],
+            location: Loc(-1),
+        });
+        for leaf in leaves(&snap, def) {
+            if violated(&snap, ctx, parent, leaf, &not)? {
+                return Err(violation(&snap, leaf, true));
+            }
+        }
+    }
+    Ok(snap)
+}
+
+/// ALTER TABLE ... DETACH PARTITION (`ATExecDetachPartition`,
+/// `DetachPartitionFinalize`).
+pub(crate) fn detach_partition(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent: Oid,
+    cmd: &ast::PartitionCmd,
+) -> Result<CatalogSnapshot> {
+    let child = named_rel(cx, cat, &cmd.name)?;
+    if !cat.inheritance_parents(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"%s\" is not a partition of relation \"%s\"",
+            cat.rel(child).map_or("", |r| r.relname.as_str()),
+            cat.rel(parent).map_or("", |r| r.relname.as_str())
+        ));
+    }
+    let x = ctx.xact;
+    let mut snap = cat.detach_partition(x, child, parent)?;
+    x.command_counter_increment()?;
+    // DetachPartitionFinalize: the partition's indexes are its own again.
+    let pidx: Vec<Oid> = cat.indexes_of(parent).map(|i| i.indexrelid).collect();
+    let attached: Vec<Oid> = cat
+        .indexes_of(child)
+        .map(|i| i.indexrelid)
+        .filter(|&i| {
+            cat.inheritance_parents(i)
+                .first()
+                .is_some_and(|p| pidx.contains(p))
+        })
+        .collect();
+    for i in attached {
+        snap = snap.detach_index(x, i)?;
+        x.command_counter_increment()?;
+    }
+    Ok(snap)
+}

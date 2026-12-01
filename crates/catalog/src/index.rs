@@ -65,6 +65,12 @@ pub struct CreateIndex {
     pub tablespace: Oid,
     /// A PRIMARY KEY or UNIQUE constraint this index implements.
     pub constraint: Option<crate::IndexConstraint>,
+    /// On a partitioned table: a partitioned index (relkind `I`, no
+    /// storage).
+    pub partitioned: bool,
+    /// An index partition: the parent index and its constraint, if any
+    /// (`parentIndexRelid`, `parentConstraintId`).
+    pub parent: Option<(Oid, Option<Oid>)>,
 }
 
 /// `object_address_comparator` order: OID descending, then class, then
@@ -88,7 +94,13 @@ impl CatalogSnapshot {
         def: &CreateIndex,
     ) -> Result<(Oid, CatalogSnapshot)> {
         let heap = self.rel_row(def.heap)?.clone();
-        let backend = self.locator(x.cluster(), def.heap)?.backend;
+        let backend = if def.partitioned {
+            (heap.relpersistence == b't')
+                .then(|| self.temp_backend(heap.relnamespace))
+                .flatten()
+        } else {
+            self.locator(x.cluster(), def.heap)?.backend
+        };
         let ioid = self.new_relfilenode(x, backend)?;
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
@@ -103,7 +115,7 @@ impl CatalogSnapshot {
             tuples: 0.0,
             toastrelid: 0,
             hasindex: false,
-            kind: b'i',
+            kind: if def.partitioned { b'I' } else { b'i' },
             natts: def.columns.len() as i16,
             replident: b'n',
             frozenxid: 0,
@@ -188,25 +200,38 @@ impl CatalogSnapshot {
                 .iter()
                 .map(|c| c.attnum)
                 .collect();
-            rows.constraint
-                .push(w.insert_row(crate::constraint::constraint_vals(
-                    con,
-                    &c.name,
-                    heap.relnamespace,
-                    if c.primary { b'p' } else { b'u' },
-                    (c.deferrable, c.initdeferred),
-                    (true, true),
-                    def.heap,
-                    ioid,
-                    (true, 0, true),
-                    &keys,
-                    None,
-                ))?);
+            let parent_con = def.parent.and_then(|p| p.1);
+            let mut vals = crate::constraint::constraint_vals(
+                con,
+                &c.name,
+                heap.relnamespace,
+                if c.primary { b'p' } else { b'u' },
+                (c.deferrable, c.initdeferred),
+                (true, true),
+                def.heap,
+                ioid,
+                match parent_con {
+                    Some(_) => (false, 1, false),
+                    None => (true, 0, true),
+                },
+                &keys,
+                None,
+            );
+            if let Some(pc) = parent_con {
+                for v in vals.iter_mut().filter(|v| v.0 == "conparentid") {
+                    v.1 = oid(pc);
+                }
+            }
+            rows.constraint.push(w.insert_row(vals)?);
             let cme = (PG_CONSTRAINT, con, 0);
             for col in &def.columns {
                 w.depend(cme, (PG_CLASS, def.heap, col.attnum as i32), b'a')?;
             }
             w.depend(me, cme, b'i')?;
+            if let Some(pc) = parent_con {
+                w.depend(cme, (PG_CONSTRAINT, pc, 0), b'P')?;
+                w.depend(cme, (PG_CLASS, def.heap, 0), b'S')?;
+            }
         } else {
             let mut cols: Vec<(Oid, Oid, i32)> = (def.columns.iter())
                 .filter(|c| c.attnum != 0)
@@ -219,6 +244,10 @@ impl CatalogSnapshot {
             for d in cols {
                 w.depend(me, d, b'a')?;
             }
+        }
+        if let Some((pidx, _)) = def.parent {
+            w.depend(me, (PG_CLASS, pidx, 0), b'P')?;
+            w.depend(me, (PG_CLASS, def.heap, 0), b'S')?;
         }
         let mut normal: Vec<(Oid, Oid, i32)> = (keys.iter())
             .filter(|c| c.collation != 0 && c.collation != DEFAULT_COLLATION_OID)
@@ -243,6 +272,25 @@ impl CatalogSnapshot {
             for d in other {
                 w.depend(me, d, b'n')?;
             }
+        }
+        if let Some((pidx, _)) = def.parent {
+            // index_create: StoreSingleInheritance, relispartition.
+            rows.inherits.push(w.insert_row(vec![
+                ("inhrelid", oid(ioid)),
+                ("inhparent", oid(pidx)),
+                ("inhseqno", int4(1)),
+                ("inhdetachpending", boolean(false)),
+            ])?);
+            self.set_has_subclass(x, &mut rows, pidx)?;
+            x.command_counter_increment()?;
+            let snap = CatalogSnapshot::new(self.db, rows);
+            rows = snap.rows.clone();
+            snap.update_class(x, &mut rows, ioid, |_, e| {
+                e.set("relispartition", boolean(true))
+            })?;
+        }
+        if def.partitioned {
+            return Ok((ioid, CatalogSnapshot::new(self.db, rows)));
         }
         let loc = RelFileLocator {
             spc: if def.tablespace == 0 {
@@ -300,8 +348,8 @@ impl CatalogSnapshot {
             update_stats = false;
         }
         let c = x.cluster();
-        let loc = self.locator(c, relid)?;
         let (pages, allvisible, allfrozen) = if update_stats {
+            let loc = self.locator(c, relid)?;
             let n = c.nblocks(loc)? as i32;
             let (v, f) = if rel.relkind == b'i' {
                 (0, 0)
@@ -337,6 +385,112 @@ impl CatalogSnapshot {
                     e.set("relallfrozen", int4(allfrozen));
                 }
             })?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `pg_index.indisvalid` (a partitioned index made with ONLY is
+    /// invalid until every partition has its index).
+    pub fn set_index_valid(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        valid: bool,
+    ) -> Result<CatalogSnapshot> {
+        let new = self.update::<PgIndex>(
+            x,
+            |i| i.indexrelid == index,
+            |_, e| e.set("indisvalid", boolean(valid)),
+        )?;
+        let mut rows = self.rows.clone();
+        crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `IndexSetParentIndex` + `ConstraintSetParentConstraint`: index
+    /// `child` (of table `table`) becomes a partition of index `parent`,
+    /// its constraint (if both have one) of the parent's.
+    pub fn attach_index(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+        table: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        rows.inherits.push(w.insert_row(vec![
+            ("inhrelid", oid(child)),
+            ("inhparent", oid(parent)),
+            ("inhseqno", int4(1)),
+            ("inhdetachpending", boolean(false)),
+        ])?);
+        self.set_has_subclass(x, &mut rows, parent)?;
+        self.update_class(x, &mut rows, child, |_, e| {
+            e.set("relispartition", boolean(true))
+        })?;
+        w.depend((PG_CLASS, child, 0), (PG_CLASS, parent, 0), b'P')?;
+        w.depend((PG_CLASS, child, 0), (PG_CLASS, table, 0), b'S')?;
+        let con_of = |i: Oid| {
+            self.rows
+                .constraint
+                .iter()
+                .find(|c| c.conindid == i && matches!(c.contype, b'p' | b'u'))
+                .map(|c| c.oid)
+        };
+        if let (Some(cc), Some(pc)) = (con_of(child), con_of(parent)) {
+            let new = self.update::<crate::PgConstraint>(
+                x,
+                |c| c.oid == cc,
+                |_, e| {
+                    e.set("conparentid", oid(pc));
+                    e.set("conislocal", boolean(false));
+                    e.set("coninhcount", int2(1));
+                    e.set("connoinherit", boolean(false));
+                },
+            )?;
+            crate::tablecmds::swap_in(&mut rows.constraint, new, |r| r.oid);
+            w.depend((PG_CONSTRAINT, cc, 0), (PG_CONSTRAINT, pc, 0), b'P')?;
+            w.depend((PG_CONSTRAINT, cc, 0), (PG_CLASS, table, 0), b'S')?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `IndexSetParentIndex(child, InvalidOid)` (DETACH PARTITION): the
+    /// index and its constraint are their table's own again.
+    pub fn detach_index(&self, x: &Transaction, child: Oid) -> Result<CatalogSnapshot> {
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_INHERITS, 1, |v| o(v, 0) == child)?;
+        let mut rows = self.rows.clone();
+        rows.inherits.retain(|i| i.inhrelid != child);
+        self.update_class(x, &mut rows, child, |_, e| {
+            e.set("relispartition", boolean(false))
+        })?;
+        let con = (self.rows.constraint.iter())
+            .find(|c| c.conindid == child && c.conparentid != 0)
+            .map(|c| c.oid);
+        let dep = |v: &[Option<Datum>], class: Oid, obj: Oid| {
+            o(v, 0) == class
+                && o(v, 1) == obj
+                && v[6]
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.as_char(), b'P' | b'S'))
+        };
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            dep(v, PG_CLASS, child) || con.is_some_and(|c| dep(v, PG_CONSTRAINT, c))
+        })?;
+        if let Some(cc) = con {
+            let new = self.update::<crate::PgConstraint>(
+                x,
+                |c| c.oid == cc,
+                |_, e| {
+                    e.set("conparentid", oid(0));
+                    e.set("conislocal", boolean(true));
+                    e.set("coninhcount", int2(0));
+                    e.set("connoinherit", boolean(true));
+                },
+            )?;
+            crate::tablecmds::swap_in(&mut rows.constraint, new, |r| r.oid);
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
@@ -443,8 +597,22 @@ impl CatalogSnapshot {
 
     /// `index_drop`: the index's rows; its file goes at commit.
     pub fn drop_index(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        // A partitioned index takes its partitions along.
+        if self.rel(index).is_some_and(|r| r.relkind == b'I') {
+            let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
+            for child in self.inheritance_children(index) {
+                cur = cur.drop_index(x, child)?;
+                x.command_counter_increment()?;
+            }
+            return cur.drop_index_rows(x, index);
+        }
         x.drop_storage(self.locator(x.cluster(), index)?);
+        self.drop_index_rows(x, index)
+    }
+
+    fn drop_index_rows(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_INHERITS, 1, |v| o(v, 0) == index)?;
         let me = |v: &[Option<Datum>], c: usize| o(v, c) == PG_CLASS && o(v, c + 1) == index;
         self.delete_where(x, PG_CLASS, 1, |v| o(v, 0) == index)?;
         self.delete_where(x, PG_ATTRIBUTE, 1, |v| o(v, 0) == index)?;
@@ -455,6 +623,7 @@ impl CatalogSnapshot {
             o(v, 0) == index && o(v, 1) == PG_CLASS
         })?;
         let mut rows = self.rows.clone();
+        rows.inherits.retain(|i| i.inhrelid != index);
         rows.class.retain(|c| c.oid != index);
         rows.attribute.retain(|a| a.attrelid != index);
         rows.index.retain(|i| i.indexrelid != index);
