@@ -619,10 +619,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             params: RefCell::new(Vec::new()),
         };
         let mode = e.mode;
-        let plan = self
-            .spi
-            .prepare(&e.query, mode, Some(&hooks))
-            .map_err(|err| spi_error(err, mode, &e.query))?;
+        let plan = self.spi.prepare(&e.query, mode, Some(&hooks))?;
         let mut params = hooks.params.take();
         params.sort();
         params.dedup();
@@ -656,7 +653,11 @@ impl<'f, 'a> Estate<'f, 'a> {
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
         let params = self.param_values(&p)?;
         let simple = p.simple;
-        let r = self.spi_call(mode, &q, !simple, |s| s.spi.execute(&p.plan, &params, limit))?;
+        // ponytail: stock folds constant simple expressions at plan time,
+        // inside SPI (so its context line); we only run them. A simple
+        // expression without variables stands in for "folded".
+        let spi_ctx = !simple || p.params.is_empty();
+        let r = self.spi_call(mode, &q, spi_ctx, |s| s.spi.execute(&p.plan, &params, limit))?;
         Ok((r, simple))
     }
 

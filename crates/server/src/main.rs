@@ -299,13 +299,20 @@ fn bind_unix(path: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
+/// A connection thread. Its stack is bigger than the 2 MB default:
+/// nested function calls (PL/pgSQL, SQL functions) recurse through the
+/// executor. Untouched stack pages cost nothing.
+fn spawn_session(f: impl FnOnce() + Send + 'static) {
+    let _ = thread::Builder::new().stack_size(64 << 20).spawn(f);
+}
+
 fn accept_tcp(l: TcpListener, shared: Arc<Shared>) {
     for s in l.incoming() {
         let Ok(s) = s else { continue };
         let _ = s.set_nodelay(true);
         let Ok(w) = s.try_clone() else { continue };
         let shared = shared.clone();
-        thread::spawn(move || {
+        spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
@@ -319,7 +326,7 @@ fn accept_unix(l: UnixListener, shared: Arc<Shared>) {
         let Ok(s) = s else { continue };
         let Ok(w) = s.try_clone() else { continue };
         let shared = shared.clone();
-        thread::spawn(move || {
+        spawn_session(move || {
             let wake = Box::new(move || {
                 let _ = w.shutdown(Shutdown::Read);
             });
