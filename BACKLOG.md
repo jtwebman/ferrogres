@@ -255,14 +255,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `date.sql`, `time.sql`, `timestamp.sql`, `timestamptz.sql`, `interval.sql` cases match stock (mostly; list gaps).
 
 ### P1-29 sequences, serial, identity
-- status: doing (agent p1-sequences)
+- status: done (\d needs COLLATE + P1-73; constant folding → P1-25)
 - deps: P1-24, P1-15
 - owns: crates/catalog, crates/storage (sequence relation pages), crates/query
 - do: CREATE/ALTER/DROP SEQUENCE, sequence relation format identical to stock (one-tuple heap page + pg_sequence), nextval/currval/setval/lastval (non-transactional), serial/bigserial, identity columns, `OWNED BY` dependencies.
 - done when: `sequence.sql` core cases match stock.
 
 ### P1-30 CREATE TABLE constraints (CHECK now, UNIQUE/PK/FK with btree)
-- status: doing (agent p1-constraints)
+- status: done (leftovers → P1-81; FK → P2-4c)
 - deps: P1-15
 - owns: crates/catalog, crates/query
 - do: CHECK constraints in CREATE TABLE / ALTER TABLE ADD|DROP CONSTRAINT (catalog rows, naming like `ChooseConstraintName`, relchecks, dependencies, NOT VALID/VALIDATE, NO INHERIT, inherited CHECKs for P1-61 children); PRIMARY KEY / UNIQUE [NULLS NOT DISTINCT] via the P2-4a btree (`index_constraint_create`, pg_constraint + index rows identical to stock, ALTER TABLE ADD PRIMARY KEY USING INDEX, `relhasindex`); ON CONFLICT DO NOTHING/UPDATE (`ExecOnConflictUpdate`, arbiter inference). FOREIGN KEY waits for triggers (P1-65) → P2-4c.
@@ -542,7 +542,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 10 runs in a row pass while another check.sh runs in parallel.
 
 ### P1-70 date/time leftovers
-- status: todo
+- status: doing (agent p1-datetime-left)
 - deps: P1-38
 - owns: crates/query, crates/plpgsql (comp.rs dt), crates/difftest
 - do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
@@ -563,10 +563,10 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
 
 ### P1-73 ruleutils — pg_get_viewdef and friends
-- status: todo
+- status: doing (agent p1-ruleutils: `\d` slice first)
 - deps: P1-31
 - owns: crates/query (new ruleutils module)
-- do: query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
+- do: psql `\d`/`\d+` on tables/indexes/views/sequences must work (it calls these plus pg_get_statisticsobjdef etc. — check its queries in `upstream/src/bin/psql/describe.c`). query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
 - done when: `select * from pg_views` and `pg_get_viewdef` over every system view match stock.
 
 ### P1-74 views leftovers and rules
@@ -618,6 +618,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: COMMENT on collations, conversions, opclasses/opfamilies, text search objects, extensions, FDW objects, publications, large objects, triggers, rules, policies as those catalogs land; FK clauses in CREATE SCHEMA's embedded CREATE TABLE (with P2-4c); `DROP SCHEMA information_schema CASCADE` (drop_table refuses its relations as system catalogs).
 - done when: every COMMENT ON line in the suite matches stock.
 
+### P1-81 constraint leftovers
+- status: todo
+- deps: P1-30
+- owns: crates/catalog, crates/query (tablecmds, ON CONFLICT)
+- do: ALTER TABLE … ALTER CONSTRAINT (ENFORCED/NOT ENFORCED, DEFERRABLE), deferred unique checks (`unique_key_recheck`, with P1-65 triggers), EXCLUDE constraints (needs gist → Phase 4, btree-only EXCLUDE first), PK on tables with inheritance children, rebuild constraints/indexes on ALTER COLUMN TYPE, predicate-implication arbiter inference (`predicate_implied_by`), `excluded.*`, `RETURNING old/new`, multi-column `SET (a, b) = (…)` in UPDATE, ON CONFLICT on views/partitions, lock waits (P2-5).
+- done when: `constraints.sql`/`insert_conflict.sql` hunks left are other features.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -660,7 +667,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: stock opens an index we built and returns the same rows via index scans (and we read stock-built indexes back — fuzz/oracle tests); unique violations match stock.
 
 ### P2-4b planner — index scans
-- status: doing (agent p2-indexscan)
+- status: doing (agent p2-indexscan, resuming branch `p2-indexscan`)
 - deps: P2-4a, P1-52
 - owns: crates/query (plan, exec index scan nodes)
 - do: IndexScan/IndexOnlyScan/BitmapHeapScan+BitmapIndexScan paths with costsize.c/selfuncs.c costs (btcostestimate, default selectivities until P2-9 stats), ORDER BY via index, `enable_*` GUCs, EXPLAIN output.
@@ -703,6 +710,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-29 sequences: CREATE/ALTER/DROP SEQUENCE (all options, OWNED BY, TEMP/UNLOGGED, RENAME/SET SCHEMA/OWNER/SET LOGGED), relkind S page byte-identical (stock reads ours and vice versa), nextval/currval/setval/lastval non-transactional with per-session state in `query::Session`, ACLs, DISCARD SEQUENCES; serial/smallserial/bigserial, GENERATED AS IDENTITY (+ OVERRIDING, ADD/SET/DROP IDENTITY), pg_get_serial_sequence, format_type, pg_sequences/information_schema.sequences match stock. Domain columns now output/describe as their base type. `tests/sql/sequences.sql` 267 stmts 0 diffs. Gaps: `\d` (COLLATE), `precheck_consts` stand-in for constant folding (`ponytail:`, P1-25), identity nextval does an ACL check stock skips.
+- P1-30 constraints: CHECK (column/table, ADD/DROP/VALIDATE, NOT VALID, NO INHERIT, inherited + merge notices, verified against existing rows), PRIMARY KEY/UNIQUE [NULLS NOT DISTINCT] [INCLUDE] incl. `ADD … USING INDEX`, DEFERRABLE stored (not enforced deferred); pg_constraint/pg_index/pg_depend identical; DROP COLUMN drops constraints/indexes; INSERT … ON CONFLICT DO NOTHING/UPDATE/SELECT with stock arbiter inference, EXCLUDED, RETURNING, EXPLAIN lines. DML RETURNING now sends RowDescription after execution like stock. `storage::nbtree::find_conflict`. `tests/sql/constraints.sql` 0 diffs. Leftovers → P1-81.
 - **pg_regress 34/243.** P2-4a btree (`storage::nbtree`): stock on-disk format (metapage, high keys, suffix-truncated pivots, posting lists/dedup, stock split-point choice — `pg_qsort` ported so ties split the same), bulk build, inserts with splits/new roots/posting splits, unique check (dirty-snapshot visibility, HOT chains), `BtScan` scan API. Oracle test: 6 builds + 30k out-of-order inserts byte-identical to stock; stock's `bt_index_parent_check(heapallindexed)` passes on ours. CREATE [UNIQUE] INDEX (names, opclass, collate, DESC/NULLS, INCLUDE, expressions, partial, fillfactor/dedup), DROP INDEX, REINDEX INDEX/TABLE, TRUNCATE; INSERT/UPDATE/COPY maintain indexes. `tests/sql/indexes.sql` 83 stmts 0 diffs. Gaps: no HOT, no catalog indexes (DML on catalogs still refused), text compares bytes for all collations, no lock waits → P2-4e/P2-4c/P2-5.
 - P1-78 CREATE SCHEMA (IF NOT EXISTS, AUTHORIZATION, embedded elements in stock order), ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] with stock DETAIL/NOTICE order; COMMENT ON ~20 object kinds (pg_description/pg_shdescription identical; obj_/col_/shobj_description work); comments removed on DROP. `find_dependent_objects` is now a depth-first walk in stock's report order. Search path is recomputed after DDL. `tests/sql/schemas.sql` ~200 stmts 0 diffs. Leftovers → P1-75, P1-80.
 - P1-63 CREATE/ALTER/DROP OPERATOR (shell operators for COMMUTATOR/NEGATOR, all checks), OPERATOR CLASS/FAMILY for btree/hash (support-fn signature checks, hard/soft member deps per amadjustmembers); pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc/pg_depend identical to stock; user operators run SQL/PL/pgSQL fns. DROP FUNCTION now uses the shared `typecmds::perform_deletion`. test_setup's hash opclasses work. `tests/sql/opcmds.sql` ~230 stmts 0 diffs. **pg_regress 33/243.** Leftovers → P1-79.

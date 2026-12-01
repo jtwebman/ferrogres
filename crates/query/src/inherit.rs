@@ -3,11 +3,13 @@
 //! `MergeChildAttribute`) and the parents' checks of `DefineRelation`.
 //! The pg_inherits rows are written by `catalog::ddl`.
 //!
-//! Not here: CHECK constraints (we have no CHECK DDL yet), storage and
-//! compression clauses, generated and identity columns, partitions.
+//! Not here: storage and compression clauses, generated and identity
+//! columns, partitions.
 
 use crate::QueryCtx;
 use crate::analyze::{Cx, format_type_with_typemod};
+use crate::nodes::Expr;
+use crate::nodes::out::node_to_string;
 use crate::nodes::read::string_to_node;
 use crate::utility::expr_references;
 use catalog::{CatalogSnapshot, ColumnDef};
@@ -21,6 +23,34 @@ pub(crate) struct Merged {
     pub parents: Vec<Oid>,
     /// The parents' NOT NULL constraints, `(attnum here, name)`.
     pub not_nulls: Vec<(i16, String)>,
+    /// The parents' CHECK constraints (`MergeCheckConstraint`).
+    pub checks: Vec<InhCheck>,
+}
+
+/// An inherited CHECK constraint, its columns numbered as in the child.
+pub(crate) struct InhCheck {
+    pub name: String,
+    pub expr: Expr,
+    pub enforced: bool,
+    pub inhcount: i16,
+}
+
+/// `map_variable_attnos`: renumber the Vars of table 1; `true` if there
+/// is a whole-row one.
+fn map_attnos(e: &mut Expr, map: &[i16]) -> bool {
+    let mut whole = false;
+    if let Expr::Var(v) = e {
+        if v.varattno == 0 {
+            return true;
+        }
+        if v.varattno > 0 {
+            v.varattno = map[v.varattno as usize - 1];
+        }
+    }
+    for c in e.children_mut() {
+        whole |= map_attnos(c, map);
+    }
+    whole
 }
 
 /// `DefineRelation`'s parent lookups, then `MergeAttributes`.
@@ -59,6 +89,7 @@ pub(crate) fn merge_attributes(
             columns,
             parents,
             not_nulls: Vec::new(),
+            checks: Vec::new(),
         });
     }
     for (i, c) in columns.iter().enumerate() {
@@ -73,6 +104,7 @@ pub(crate) fn merge_attributes(
     // Per inherited column: its default so far, `Err` if they conflict.
     let mut defaults: Vec<Option<std::result::Result<String, ()>>> = Vec::new();
     let mut not_nulls = Vec::new();
+    let mut checks: Vec<InhCheck> = Vec::new();
     for &parent in &parents {
         let rel = cat.rel(parent).unwrap();
         let name = rel.relname.as_str();
@@ -187,6 +219,47 @@ pub(crate) fn merge_attributes(
                 };
             }
         }
+        // The parent's CHECK constraints, renumbered; identically named
+        // ones are merged (MergeCheckConstraint).
+        let mut cks: Vec<_> = cat
+            .constraints_of(parent)
+            .filter(|c| c.contype == b'c' && !c.connoinherit)
+            .collect();
+        cks.sort_by_key(|c| c.oid);
+        for c in cks {
+            let mut expr = string_to_node(c.conbin.as_deref().unwrap_or_default())?;
+            if map_attnos(&mut expr, &map) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot convert whole-row table reference"
+                )
+                .detail(
+                    "Constraint \"%s\" contains a whole-row reference to table \"%s\".",
+                    errors::args![&c.conname, name],
+                ));
+            }
+            match checks.iter_mut().find(|k| k.name == c.conname) {
+                Some(k) if node_to_string(&k.expr) == node_to_string(&expr) => {
+                    k.inhcount += 1;
+                    if !k.enforced && c.conenforced {
+                        k.enforced = true;
+                    }
+                }
+                Some(_) => {
+                    return Err(error!(
+                        sqlstate::DUPLICATE_OBJECT,
+                        "check constraint name \"%s\" appears multiple times but with different expressions",
+                        &c.conname
+                    ));
+                }
+                None => checks.push(InhCheck {
+                    name: c.conname.clone(),
+                    expr,
+                    enforced: c.conenforced,
+                    inhcount: 1,
+                }),
+            }
+        }
         // RelationGetNotNullConstraints(cooked, no NO INHERIT ones)
         let mut nn: Vec<_> = cat
             .constraints_of(parent)
@@ -298,6 +371,7 @@ pub(crate) fn merge_attributes(
         columns: inh,
         parents,
         not_nulls,
+        checks,
     })
 }
 
@@ -460,7 +534,50 @@ pub(crate) fn add_inherit(
             ));
         }
     }
-    // MergeConstraintsIntoExisting (NOT NULL; we have no CHECK DDL)
+    // MergeConstraintsIntoExisting: CHECK constraints by name
+    let mut pchecks: Vec<_> = cat
+        .constraints_of(parent)
+        .filter(|k| k.contype == b'c' && !k.connoinherit)
+        .collect();
+    pchecks.sort_by_key(|k| k.oid);
+    for pc in pchecks {
+        let Some(cc) = cat
+            .constraints_of(child)
+            .find(|k| k.contype == b'c' && k.conname == pc.conname)
+        else {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "child table is missing constraint \"%s\"", &pc.conname
+            ));
+        };
+        if !same_expr(
+            pc.conbin.as_deref().unwrap_or_default(),
+            cc.conbin.as_deref().unwrap_or_default(),
+        )? {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "child table \"%s\" has different definition for check constraint \"%s\"",
+                &c.relname,
+                &pc.conname
+            ));
+        }
+        if cc.connoinherit {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "constraint \"%s\" conflicts with non-inherited constraint on child table \"%s\"",
+                &cc.conname,
+                &c.relname
+            ));
+        }
+        if pc.convalidated && cc.conenforced && !cc.convalidated {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "constraint \"%s\" conflicts with NOT VALID constraint on child table \"%s\"",
+                &cc.conname,
+                &c.relname
+            ));
+        }
+    }
     let mut pcons: Vec<_> = cat
         .constraints_of(parent)
         .filter(|k| k.contype == b'n' && !k.connoinherit)

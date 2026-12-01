@@ -240,6 +240,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in index predicates"
             ),
+            ExprKind::CheckConstraint => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in check constraints"
+            ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in transform expressions"
@@ -295,6 +299,9 @@ impl ParseState<'_> {
             }
             ExprKind::IndexPredicate => {
                 Some("window functions are not allowed in index predicates")
+            }
+            ExprKind::CheckConstraint => {
+                Some("window functions are not allowed in check constraints")
             }
             ExprKind::AlterColTransform => {
                 Some("window functions are not allowed in transform expressions")

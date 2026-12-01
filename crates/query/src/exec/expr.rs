@@ -40,6 +40,9 @@ pub enum ExprState {
     },
     /// CURRENT_DATE, LOCALTIMESTAMP(p), ...
     DateTimeValue(parser::ast::SqlValueFunctionOp, i32),
+    /// An identity column's `nextval` (`ExecEvalNextValueExpr`): the
+    /// sequence and the column type.
+    NextValue(Oid, Oid),
     /// A function from [`super::funcs`].
     Native(Box<NativeCall>),
     Distinct(Builtin, Box<[ExprState; 2]>),
@@ -697,7 +700,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             })),
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
-        Expr::NextValue(_) => return Err(crate::analyze::not_supported("sequences")),
+        Expr::NextValue(n) => ExprState::NextValue(n.seqid, n.type_id),
         Expr::Aggref(_) => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -787,6 +790,14 @@ impl ExprState {
                     vals.push(v);
                 }
                 f(&vals, io.dt)?
+            }
+            ExprState::NextValue(seqid, typid) => {
+                let v = super::seqfuncs::nextval_internal(&cx.io, *seqid, false)?;
+                Some(match *typid {
+                    21 => Datum::from_i16(v as i16),
+                    23 => Datum::from_i32(v as i32),
+                    _ => Datum::from_i64(v),
+                })
             }
             ExprState::DateTimeValue(op, typmod) => {
                 // ExecEvalSQLValueFunction

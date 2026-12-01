@@ -975,6 +975,14 @@ impl CatalogSnapshot {
             }
             fn visit(&mut self, obj: ObjAddr, from: Option<ObjAddr>, kind: u8) {
                 if self.has(obj) {
+                    // dependency flags are ORed: an automatic or internal one
+                    // (a CHECK constraint on a column has both that and a
+                    // normal one) wins over a normal one
+                    if kind != b'n'
+                        && let Some(d) = self.done.iter_mut().find(|d| d.0 == obj && d.2 == b'n')
+                    {
+                        d.2 = kind;
+                    }
                     return;
                 }
                 // part of another object: that one goes (or blocks) instead
@@ -1094,6 +1102,15 @@ impl CatalogSnapshot {
         let mut cur = snap;
         // dependents first: a table or view that something else still
         // needs is retried after the rest
+        // defaults that used a dropped object go (RemoveAttrDefaultById)
+        for d in ids(PG_ATTRDEF) {
+            if let Some(a) = cur.rows.attrdef.iter().find(|a| a.oid == d).cloned()
+                && cur.rel(a.adrelid).is_some()
+            {
+                cur = cur.set_default(x, a.adrelid, a.adnum, None)?;
+                x.command_counter_increment()?;
+            }
+        }
         let mut pending = rels.clone();
         while !pending.is_empty() {
             let mut left = Vec::new();
@@ -1101,7 +1118,10 @@ impl CatalogSnapshot {
             for &r in &pending {
                 if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
                     cur = cur.drop_composite_class(x, r)?;
-                } else if cur.rel(r).is_some_and(|c| matches!(c.relkind, b'r' | b'v')) {
+                } else if cur
+                    .rel(r)
+                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'S'))
+                {
                     // (TOAST tables and indexes go with their table)
                     match cur.drop_table(x, r) {
                         Ok(c) => cur = c,

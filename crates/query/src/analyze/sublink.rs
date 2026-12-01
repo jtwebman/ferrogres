@@ -49,6 +49,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == ExprKind::CheckConstraint {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in check constraint"
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::CopyWhere {
             return Err(self.pos(
                 error!(

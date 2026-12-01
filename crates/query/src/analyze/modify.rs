@@ -32,8 +32,11 @@ impl super::Cx<'_> {
     /// `build_column_default` (rewriteHandler.c): column `a`'s default,
     /// coerced to its type, or `None` if it has none.
     pub(crate) fn column_default(&self, a: &PgAttribute) -> Result<Option<Expr>> {
-        if a.attidentity != 0 || a.attgenerated != 0 {
+        if a.attgenerated != 0 {
             return Err(default_not_supported(&a.attname));
+        }
+        if a.attidentity != 0 {
+            return super::identity::next_value(self.cat, a).map(Some);
         }
         if !a.atthasdef {
             return Ok(None);
@@ -334,6 +337,95 @@ pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Exp
     Ok(Expr::SubscriptingRef(r))
 }
 
+impl ParseState<'_> {
+    /// `transformUpdateTargetList`: the new values of `targets` as `(attnum,
+    /// value)`; `alias` is the target's name (for the SET hint).
+    pub(crate) fn transform_update_set(
+        &mut self,
+        targets: &[ast::ResTarget],
+        rti: usize,
+        relname: &str,
+        alias: &str,
+        attrs: &[PgAttribute],
+    ) -> Result<Vec<(i16, Expr)>> {
+        let mut exprs = Vec::new();
+        for t in targets {
+            exprs.push(match t.val.as_ref().expect("SET without a value") {
+                Node::SetToDefault(_) => None,
+                n => {
+                    Some(self.with_kind(super::ExprKind::UpdateSource, |ps| ps.transform_expr(n))?)
+                }
+            });
+        }
+        let mut set: Vec<(i16, Expr)> = Vec::new();
+        for (t, e) in targets.iter().zip(exprs) {
+            let name = t.name.as_deref().unwrap_or("");
+            let att = attrs.iter().find(|a| !a.attisdropped && a.attname == name);
+            let sys = ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"].contains(&name);
+            let Some(a) = att else {
+                if sys {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot assign to system column \"%s\"", name
+                        ),
+                        t.location,
+                    ));
+                }
+                let mut e = error!(
+                    sqlstate::UNDEFINED_COLUMN,
+                    "column \"%s\" of relation \"%s\" does not exist", name, relname
+                );
+                if !t.indirection.is_empty() && name == alias {
+                    e = e.hint(
+                        "SET target columns cannot be qualified with the relation name.",
+                        vec![],
+                    );
+                }
+                return Err(self.pos(e, t.location));
+            };
+            let e = match e {
+                Some(e) => e,
+                None if !t.indirection.is_empty() => {
+                    let msg = if matches!(t.indirection[0], ast::IndirectionEl::AIndices(_)) {
+                        "cannot set an array element to DEFAULT"
+                    } else {
+                        "cannot set a subfield to DEFAULT"
+                    };
+                    return Err(self.pos(
+                        errors::PgError::new(
+                            errors::Severity::Error,
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            msg,
+                            vec![],
+                        ),
+                        t.location,
+                    ));
+                }
+                None => self
+                    .cx
+                    .column_default(a)?
+                    .unwrap_or_else(|| null_const(UNKNOWN)),
+            };
+            let mut base = var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
+            if let Expr::Var(v) = &mut base {
+                v.location = Loc(t.location);
+            }
+            super::identity::check_update(a, &e)?;
+            let e = self.transform_assigned_target(e, name, a, &t.indirection, base, t.location)?;
+            // process_matched_tle
+            match set.iter().position(|s| s.0 == a.attnum) {
+                Some(i) => {
+                    let prior = std::mem::replace(&mut set[i].1, null_const(UNKNOWN));
+                    set[i].1 = merge_assignment(prior, e, name)?;
+                }
+                None => set.push((a.attnum, e)),
+            }
+        }
+        Ok(set)
+    }
+}
+
 /// `transformUpdateStmt`.
 pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> Result<Query> {
     let mut ps = ParseState::new(cx);
@@ -349,75 +441,18 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
 
     // transformUpdateTargetList: the expressions first, then the columns.
     let attrs = cx.cat.columns(relid).to_vec();
-    let relname = cx.cat.rel(relid).map_or("", |r| r.relname.as_str());
-    let mut exprs = Vec::new();
-    for t in &stmt.target_list {
-        exprs.push(match t.val.as_ref().expect("SET without a value") {
-            Node::SetToDefault(_) => None,
-            n => Some(ps.with_kind(super::ExprKind::UpdateSource, |ps| ps.transform_expr(n))?),
-        });
-    }
-    let mut set: Vec<(i16, Expr)> = Vec::new();
-    for (t, e) in stmt.target_list.iter().zip(exprs) {
-        let name = t.name.as_deref().unwrap_or("");
-        let att = attrs.iter().find(|a| !a.attisdropped && a.attname == name);
-        let sys = ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"].contains(&name);
-        let Some(a) = att else {
-            if sys {
-                return Err(ps.pos(
-                    error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "cannot assign to system column \"%s\"", name
-                    ),
-                    t.location,
-                ));
-            }
-            let mut e = error!(
-                sqlstate::UNDEFINED_COLUMN,
-                "column \"%s\" of relation \"%s\" does not exist", name, relname
-            );
-            if !t.indirection.is_empty() && name == target.names.aliasname {
-                e = e.hint(
-                    "SET target columns cannot be qualified with the relation name.",
-                    vec![],
-                );
-            }
-            return Err(ps.pos(e, t.location));
-        };
-        let e = match e {
-            Some(e) => e,
-            None if !t.indirection.is_empty() => {
-                let msg = if matches!(t.indirection[0], ast::IndirectionEl::AIndices(_)) {
-                    "cannot set an array element to DEFAULT"
-                } else {
-                    "cannot set a subfield to DEFAULT"
-                };
-                return Err(ps.pos(
-                    errors::PgError::new(
-                        errors::Severity::Error,
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        msg,
-                        vec![],
-                    ),
-                    t.location,
-                ));
-            }
-            None => cx.column_default(a)?.unwrap_or_else(|| null_const(UNKNOWN)),
-        };
-        let mut base = var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
-        if let Expr::Var(v) = &mut base {
-            v.location = Loc(t.location);
-        }
-        let e = ps.transform_assigned_target(e, name, a, &t.indirection, base, t.location)?;
-        // process_matched_tle
-        match set.iter().position(|s| s.0 == a.attnum) {
-            Some(i) => {
-                let prior = std::mem::replace(&mut set[i].1, null_const(UNKNOWN));
-                set[i].1 = merge_assignment(prior, e, name)?;
-            }
-            None => set.push((a.attnum, e)),
-        }
-    }
+    let relname = cx
+        .cat
+        .rel(relid)
+        .map_or("", |r| r.relname.as_str())
+        .to_string();
+    let set = ps.transform_update_set(
+        &stmt.target_list,
+        rti,
+        &relname,
+        &target.names.aliasname,
+        &attrs,
+    )?;
     if let Some(a) = attrs.iter().find(|a| a.attgenerated != 0) {
         // Stored generated columns are recomputed on every update.
         return Err(default_not_supported(&a.attname));

@@ -201,6 +201,15 @@ impl CatalogSnapshot {
     fn inherited_not_nulls(&self, child: Oid, parent: Oid) -> Vec<Oid> {
         let mut out = Vec::new();
         for pc in self.constraints_of(parent) {
+            // CHECK constraints match by name.
+            if pc.contype == b'c'
+                && !pc.connoinherit
+                && let Some(c) = self
+                    .constraints_of(child)
+                    .find(|c| c.contype == b'c' && c.conname == pc.conname)
+            {
+                out.push(c.oid);
+            }
             if pc.contype != b'n' || pc.connoinherit {
                 continue;
             }
@@ -659,7 +668,12 @@ impl CatalogSnapshot {
     }
 
     /// Delete a constraint row and its dependency/comment rows.
-    fn remove_constraint(&self, x: &Transaction, rows: &mut crate::Rows, con: Oid) -> Result<()> {
+    pub(crate) fn remove_constraint(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        con: Oid,
+    ) -> Result<()> {
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         self.delete_where(x, PG_CONSTRAINT, 1, |v| o(v, 0) == con)?;
         self.forget_objects(x, &[(PG_CONSTRAINT, con, 0)])?;
@@ -720,9 +734,47 @@ impl CatalogSnapshot {
     /// marked dropped and renamed `........pg.dropped.N........`. Other
     /// dependents (indexes, views, ...) aren't supported yet.
     pub fn drop_column(&self, x: &Transaction, relid: Oid, attnum: i16) -> Result<CatalogSnapshot> {
+        // CHECK, PRIMARY KEY and UNIQUE constraints on the column, and the
+        // plain indexes using it, depend on it automatically.
+        let deps = self.column_dependents(x, relid, attnum)?;
+        let mut cons: Vec<Oid> = Vec::new();
+        let mut idxs: Vec<Oid> = Vec::new();
+        for &(class, obj, _) in &deps {
+            if class == PG_CONSTRAINT
+                && self.constraint(obj).is_some_and(|k| k.contype != b'n')
+                && !cons.contains(&obj)
+            {
+                cons.push(obj);
+            }
+            if class == PG_CLASS
+                && self.rel(obj).is_some_and(|r| r.relkind == b'i')
+                && !idxs.contains(&obj)
+            {
+                idxs.push(obj);
+            }
+        }
+        if !cons.is_empty() || !idxs.is_empty() {
+            let mut snap = CatalogSnapshot::new(self.db, self.rows.clone());
+            for con in cons {
+                snap = snap.drop_constraint(x, con)?;
+                x.command_counter_increment()?;
+            }
+            for ix in idxs {
+                if snap.rel(ix).is_some() {
+                    snap = snap.drop_index(x, ix)?;
+                    x.command_counter_increment()?;
+                }
+            }
+            return snap.drop_column(x, relid, attnum);
+        }
         let mut rows = self.rows.clone();
+        // sequences the column owns (serial, identity) go with it
+        let mut owned_seqs = Vec::new();
         for (class, obj, _) in self.column_dependents(x, relid, attnum)? {
             match class {
+                PG_CLASS if self.rel(obj).is_some_and(|r| r.relkind == b'S') => {
+                    owned_seqs.push(obj);
+                }
                 PG_ATTRDEF => {
                     self.remove_default(x, &mut rows, relid, attnum)?;
                 }
@@ -765,7 +817,15 @@ impl CatalogSnapshot {
                 e.set("attfdwoptions", None);
             },
         )?;
-        Ok(CatalogSnapshot::new(self.db, rows))
+        let mut snap = CatalogSnapshot::new(self.db, rows);
+        if !owned_seqs.is_empty() {
+            x.command_counter_increment()?;
+            for seq in owned_seqs {
+                snap = snap.drop_table(x, seq)?;
+                x.command_counter_increment()?;
+            }
+        }
+        Ok(snap)
     }
 
     /// RENAME COLUMN (`renameatt_internal`).

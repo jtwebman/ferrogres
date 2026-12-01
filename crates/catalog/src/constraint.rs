@@ -1,0 +1,262 @@
+//! CHECK, PRIMARY KEY and UNIQUE constraint rows (pg_constraint.c
+//! `CreateConstraintEntry`, heap.c `StoreRelCheck`/`SetRelationNumChecks`/
+//! `MergeWithExistingConstraint`, index.c `index_constraint_create`,
+//! tablecmds.c `ATExecDropConstraint`/`ATExecValidateConstraint`).
+//!
+//! The query crate cooks the expressions, picks names and checks for
+//! conflicts; these write the rows. A deferrable constraint gets no
+//! `unique_key_recheck` trigger (there are no triggers yet).
+
+use crate::ddl::*;
+use crate::index::sort_deps;
+use crate::rows::make_array;
+use crate::tablecmds::swap_in;
+use crate::{CatalogSnapshot, PgConstraint};
+use errors::Result;
+use storage::{Oid, Transaction};
+use types::Datum;
+
+/// A CHECK constraint, cooked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewCheck {
+    pub name: String,
+    /// `nodeToString` of the expression.
+    pub conbin: String,
+    /// The columns the expression uses (`conkey`), in first-use order.
+    pub conkey: Vec<i16>,
+    /// What the expression uses, `(classid, objid, objsubid)`.
+    pub deps: Vec<(Oid, Oid, i32)>,
+    pub is_local: bool,
+    pub inhcount: i16,
+    pub no_inherit: bool,
+    pub enforced: bool,
+    pub validated: bool,
+}
+
+/// A PRIMARY KEY or UNIQUE constraint on a new or existing index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexConstraint {
+    pub name: String,
+    pub primary: bool,
+    pub deferrable: bool,
+    pub initdeferred: bool,
+}
+
+/// The pg_constraint row of a CHECK, PRIMARY KEY or UNIQUE constraint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn constraint_vals(
+    con: Oid,
+    conname: &str,
+    nsp: Oid,
+    contype: u8,
+    (deferrable, deferred): (bool, bool),
+    (enforced, validated): (bool, bool),
+    relid: Oid,
+    indid: Oid,
+    (islocal, inhcount, noinherit): (bool, i16, bool),
+    conkey: &[i16],
+    conbin: Option<&str>,
+) -> Vals {
+    let keys: Vec<Datum> = conkey.iter().map(|&k| Datum::from_i16(k)).collect();
+    vec![
+        ("oid", oid(con)),
+        ("conname", name(conname)),
+        ("connamespace", oid(nsp)),
+        ("contype", ch(contype)),
+        ("condeferrable", boolean(deferrable)),
+        ("condeferred", boolean(deferred)),
+        ("conenforced", boolean(enforced)),
+        ("convalidated", boolean(validated)),
+        ("conrelid", oid(relid)),
+        ("contypid", oid(0)),
+        ("conindid", oid(indid)),
+        ("conparentid", oid(0)),
+        ("confrelid", oid(0)),
+        ("confupdtype", ch(b' ')),
+        ("confdeltype", ch(b' ')),
+        ("confmatchtype", ch(b' ')),
+        ("conislocal", boolean(islocal)),
+        ("coninhcount", int2(inhcount)),
+        ("connoinherit", boolean(noinherit)),
+        ("conperiod", boolean(false)),
+        (
+            "conkey",
+            (!conkey.is_empty()).then(|| make_array(21, 1, &keys, 2, b's')),
+        ),
+        ("confkey", None),
+        ("conpfeqop", None),
+        ("conppeqop", None),
+        ("conffeqop", None),
+        ("confdelsetcols", None),
+        ("conexclop", None),
+        ("conbin", conbin.and_then(text)),
+    ]
+}
+
+impl CatalogSnapshot {
+    /// `StoreRelCheck` + `SetRelationNumChecks`: the row, its dependencies
+    /// (auto on the columns, normal on what the expression uses) and
+    /// `relchecks`.
+    pub fn add_check(&self, x: &Transaction, relid: Oid, c: &NewCheck) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?;
+        let nsp = rel.relnamespace;
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let con = self.new_oid(x, |o| self.constraint(o).is_some())?;
+        rows.constraint.push(w.insert_row(constraint_vals(
+            con,
+            &c.name,
+            nsp,
+            b'c',
+            (false, false),
+            (c.enforced, c.validated),
+            relid,
+            0,
+            (c.is_local, c.inhcount, c.no_inherit),
+            &c.conkey,
+            Some(&c.conbin),
+        ))?);
+        let me = (PG_CONSTRAINT, con, 0);
+        if c.conkey.is_empty() {
+            w.depend(me, (PG_CLASS, relid, 0), b'a')?;
+        }
+        for &k in &c.conkey {
+            w.depend(me, (PG_CLASS, relid, k as i32), b'a')?;
+        }
+        let mut deps = c.deps.clone();
+        sort_deps(&mut deps);
+        for d in deps {
+            w.depend(me, d, b'n')?;
+        }
+        self.update_class(x, &mut rows, relid, |r, e| {
+            e.set("relchecks", int2(r.relchecks + 1))
+        })?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Change a constraint's inheritance state and flags (what merging a
+    /// definition into an existing constraint does).
+    pub fn set_constraint_state(
+        &self,
+        x: &Transaction,
+        con: Oid,
+        (islocal, inhcount, noinherit): (bool, i16, bool),
+        validated: Option<bool>,
+    ) -> Result<CatalogSnapshot> {
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| c.oid == con,
+            |_, e| {
+                e.set("conislocal", boolean(islocal));
+                e.set("coninhcount", int2(inhcount));
+                e.set("connoinherit", boolean(noinherit));
+                if let Some(v) = validated {
+                    e.set("convalidated", boolean(v));
+                }
+            },
+        )?;
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.constraint, new, |r| r.oid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// VALIDATE CONSTRAINT's catalog part (`convalidated`).
+    pub fn validate_constraint(&self, x: &Transaction, con: Oid) -> Result<CatalogSnapshot> {
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| c.oid == con,
+            |_, e| e.set("convalidated", boolean(true)),
+        )?;
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.constraint, new, |r| r.oid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `RemoveConstraintById` + `index_drop` of a CHECK, PRIMARY KEY or
+    /// UNIQUE constraint: the row, its dependencies and comments, the
+    /// index it owns, `relchecks`.
+    pub fn drop_constraint(&self, x: &Transaction, con: Oid) -> Result<CatalogSnapshot> {
+        let c = self
+            .constraint(con)
+            .ok_or_else(|| crate::lookup_failed(con))?
+            .clone();
+        let mut rows = self.rows.clone();
+        self.remove_constraint(x, &mut rows, con)?;
+        if c.contype == b'c' {
+            self.update_class(x, &mut rows, c.conrelid, |r, e| {
+                e.set("relchecks", int2(r.relchecks - 1))
+            })?;
+        }
+        let snap = CatalogSnapshot::new(self.db, rows);
+        if c.conindid != 0 {
+            return snap.drop_index(x, c.conindid);
+        }
+        Ok(snap)
+    }
+
+    /// `index_constraint_create` for an existing unique index (ADD
+    /// CONSTRAINT ... USING INDEX): the index's automatic dependencies go,
+    /// it is renamed to the constraint's name and marked primary or
+    /// deferrable as asked.
+    pub fn constraint_using_index(
+        &self,
+        x: &Transaction,
+        index: Oid,
+        c: &IndexConstraint,
+    ) -> Result<CatalogSnapshot> {
+        let ind = self
+            .index(index)
+            .ok_or_else(|| crate::lookup_failed(index))?
+            .clone();
+        let rel = self.rel_row(ind.indrelid)?;
+        let nsp = rel.relnamespace;
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        // REMOVE_OLD_DEPS
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            o(v, 0) == PG_CLASS
+                && o(v, 1) == index
+                && o(v, 3) == PG_CLASS
+                && v[6].as_ref().is_some_and(|d| d.as_char() == b'a')
+        })?;
+        let con = self.new_oid(x, |o| self.constraint(o).is_some())?;
+        let keys: Vec<i16> = ind.indkey[..ind.indnkeyatts as usize].to_vec();
+        rows.constraint.push(w.insert_row(constraint_vals(
+            con,
+            &c.name,
+            nsp,
+            if c.primary { b'p' } else { b'u' },
+            (c.deferrable, c.initdeferred),
+            (true, true),
+            ind.indrelid,
+            index,
+            (true, 0, true),
+            &keys,
+            None,
+        ))?);
+        let me = (PG_CONSTRAINT, con, 0);
+        for &k in &ind.indkey {
+            w.depend(me, (PG_CLASS, ind.indrelid, k as i32), b'a')?;
+        }
+        w.depend((PG_CLASS, index, 0), me, b'i')?;
+        let new = self.update::<crate::PgIndex>(
+            x,
+            |i| i.indexrelid == index,
+            |_, e| {
+                if c.primary {
+                    e.set("indisprimary", boolean(true));
+                }
+                if c.deferrable {
+                    e.set("indimmediate", boolean(false));
+                }
+            },
+        )?;
+        swap_in(&mut rows.index, new, |r| r.indexrelid);
+        let snap = CatalogSnapshot::new(self.db, rows);
+        if c.name != self.rel_row(index)?.relname {
+            return snap.rename_relation(x, index, &c.name);
+        }
+        Ok(snap)
+    }
+}

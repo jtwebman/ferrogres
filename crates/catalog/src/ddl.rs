@@ -276,12 +276,23 @@ pub(crate) fn clip(s: &str, mut n: usize) -> &str {
 
 /// indexcmds.c `makeObjectName`.
 pub(crate) fn make_object_name(name1: &str, name2: &str, label: &str) -> String {
-    let avail = NAMEDATALEN - 1 - (1 + label.len() + 1);
+    let overhead =
+        if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
+    let avail = NAMEDATALEN - 1 - overhead;
     let (mut n1, mut n2) = (name1.len(), name2.len());
     while n1 + n2 > avail {
         if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }
-    format!("{}_{}_{}", clip(name1, n1), clip(name2, n2), label)
+    let mut s = clip(name1, n1).to_string();
+    if !name2.is_empty() {
+        s.push('_');
+        s.push_str(clip(name2, n2));
+    }
+    if !label.is_empty() {
+        s.push('_');
+        s.push_str(label);
+    }
+    s
 }
 
 /// The system columns every heap has (heap.c `SysAtt`): name, attnum,
@@ -328,7 +339,7 @@ pub(crate) fn build_empty_btree(
 }
 
 /// The system columns' pg_attribute rows.
-fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Result<()> {
+pub(crate) fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Result<()> {
     for (n, num, typid, len, byval, align) in SYSTEM_COLUMNS {
         rows.attribute.push(w.insert_row(attribute_vals(
             rel,
@@ -1276,7 +1287,7 @@ impl CatalogSnapshot {
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        if !matches!(rel.relkind, b'r' | b'v') {
+        if !matches!(rel.relkind, b'r' | b'v' | b'S') {
             // ponytail: no "Use DROP ... to remove" hint (DropErrorMsgWrongType's table).
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1366,6 +1377,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_CLASS, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRIBUTE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_INDEX, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, crate::PG_SEQUENCE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_STATISTIC, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_INHERITS, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;

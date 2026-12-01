@@ -30,6 +30,7 @@
 
 mod acl;
 mod aclcheck;
+mod constraint;
 mod database;
 mod ddl;
 mod index;
@@ -39,6 +40,7 @@ mod proc_ddl;
 mod roles;
 mod rows;
 mod schema;
+mod sequence;
 mod tablecmds;
 mod tablespace;
 mod typecmds;
@@ -46,6 +48,7 @@ mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
+pub use constraint::{IndexConstraint, NewCheck};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
@@ -57,6 +60,7 @@ pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
 pub use schema::object_is_pinned;
+pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
@@ -105,6 +109,10 @@ pub struct Rows {
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
+    /// Identity columns' sequences (`getIdentitySequence`): the
+    /// `pg_depend` internal dependencies of sequences on columns, as
+    /// `(sequence, table, attnum)`.
+    pub identity_seqs: Vec<(Oid, Oid, i16)>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -299,6 +307,7 @@ impl CatalogSnapshot {
         rows.rewrite = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
+        rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
 
@@ -318,6 +327,10 @@ impl CatalogSnapshot {
             a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
         });
         rows.index.sort_by_key(|i| i.indexrelid);
+        if !rows.identity_seqs.is_empty() {
+            let have: std::collections::HashSet<Oid> = rows.class.iter().map(|c| c.oid).collect();
+            rows.identity_seqs.retain(|s| have.contains(&s.0));
+        }
         let r = &rows;
 
         // Built-in function registry.

@@ -9,6 +9,7 @@ pub mod funcs;
 mod indexscan;
 pub mod modify;
 pub mod rangefuncs;
+pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
 pub mod typeio;

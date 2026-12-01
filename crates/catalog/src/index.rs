@@ -63,11 +63,13 @@ pub struct CreateIndex {
     pub pred_deps: Vec<(Oid, Oid, i32)>,
     pub options: Vec<String>,
     pub tablespace: Oid,
+    /// A PRIMARY KEY or UNIQUE constraint this index implements.
+    pub constraint: Option<crate::IndexConstraint>,
 }
 
 /// `object_address_comparator` order: OID descending, then class, then
 /// sub-id.
-fn sort_deps(v: &mut Vec<(Oid, Oid, i32)>) {
+pub(crate) fn sort_deps(v: &mut Vec<(Oid, Oid, i32)>) {
     v.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then(a.0.cmp(&b.0))
@@ -148,9 +150,15 @@ impl CatalogSnapshot {
             ("indnkeyatts", int2(def.nkeyatts as i16)),
             ("indisunique", boolean(def.unique)),
             ("indnullsnotdistinct", boolean(def.nulls_not_distinct)),
-            ("indisprimary", boolean(false)),
+            (
+                "indisprimary",
+                boolean(def.constraint.as_ref().is_some_and(|c| c.primary)),
+            ),
             ("indisexclusion", boolean(false)),
-            ("indimmediate", boolean(true)),
+            (
+                "indimmediate",
+                boolean(def.constraint.as_ref().is_none_or(|c| !c.deferrable)),
+            ),
             ("indisclustered", boolean(false)),
             ("indisvalid", boolean(true)),
             ("indcheckxmin", boolean(false)),
@@ -172,16 +180,45 @@ impl CatalogSnapshot {
         ])?);
         // Dependencies, in index_create's order.
         let me = (PG_CLASS, ioid, 0);
-        let mut cols: Vec<(Oid, Oid, i32)> = (def.columns.iter())
-            .filter(|c| c.attnum != 0)
-            .map(|c| (PG_CLASS, def.heap, c.attnum as i32))
-            .collect();
-        if cols.is_empty() {
-            cols.push((PG_CLASS, def.heap, 0));
-        }
-        sort_deps(&mut cols);
-        for d in cols {
-            w.depend(me, d, b'a')?;
+        if let Some(c) = &def.constraint {
+            // index_constraint_create: the constraint depends on the
+            // columns, the index on the constraint.
+            let con = self.new_oid(x, |o| self.constraint(o).is_some())?;
+            let keys: Vec<i16> = def.columns[..def.nkeyatts]
+                .iter()
+                .map(|c| c.attnum)
+                .collect();
+            rows.constraint
+                .push(w.insert_row(crate::constraint::constraint_vals(
+                    con,
+                    &c.name,
+                    heap.relnamespace,
+                    if c.primary { b'p' } else { b'u' },
+                    (c.deferrable, c.initdeferred),
+                    (true, true),
+                    def.heap,
+                    ioid,
+                    (true, 0, true),
+                    &keys,
+                    None,
+                ))?);
+            let cme = (PG_CONSTRAINT, con, 0);
+            for col in &def.columns {
+                w.depend(cme, (PG_CLASS, def.heap, col.attnum as i32), b'a')?;
+            }
+            w.depend(me, cme, b'i')?;
+        } else {
+            let mut cols: Vec<(Oid, Oid, i32)> = (def.columns.iter())
+                .filter(|c| c.attnum != 0)
+                .map(|c| (PG_CLASS, def.heap, c.attnum as i32))
+                .collect();
+            if cols.is_empty() {
+                cols.push((PG_CLASS, def.heap, 0));
+            }
+            sort_deps(&mut cols);
+            for d in cols {
+                w.depend(me, d, b'a')?;
+            }
         }
         let mut normal: Vec<(Oid, Oid, i32)> = (keys.iter())
             .filter(|c| c.collation != 0 && c.collation != DEFAULT_COLLATION_OID)

@@ -14,7 +14,7 @@
 
 use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
-use crate::nodes::{CmdType, Expr, Plan};
+use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan};
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
 use storage::{Attr, Tid, TmFailure, heapam};
@@ -279,6 +279,150 @@ fn target<'c>(
     })
 }
 
+/// INSERT ... ON CONFLICT, ready to run.
+struct Conflict<'p> {
+    plan: &'p OnConflictPlan,
+    /// The arbiters, as positions in the target's `indexes`.
+    arbiters: Vec<usize>,
+    /// DO UPDATE SET: column position and value over `[old row, EXCLUDED row]`.
+    set: Vec<(usize, ExprState)>,
+    where_clause: Option<ExprState>,
+}
+
+fn conflict_target<'p>(
+    cx: &ExecCx,
+    plan: &'p OnConflictPlan,
+    main: &Target,
+    rti: usize,
+) -> Result<Conflict<'p>> {
+    let cat = cx.io.cat;
+    let attrs = main.attrs;
+    let mut layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((rti, a.attnum), i))
+        .collect();
+    for (i, a) in attrs.iter().enumerate() {
+        layout.insert((plan.excl_rel_index, a.attnum), attrs.len() + i);
+    }
+    let arbiters = if plan.arbiters.is_empty() {
+        (main.indexes.iter().enumerate())
+            .filter(|(_, ix)| ix.bt.unique)
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        (plan.arbiters.iter())
+            .filter_map(|o| main.indexes.iter().position(|ix| ix.oid == *o))
+            .collect()
+    };
+    Ok(Conflict {
+        plan,
+        arbiters,
+        set: plan
+            .set
+            .iter()
+            .map(|(n, e)| Ok((*n as usize - 1, compile(cat, e, &layout)?)))
+            .collect::<Result<_>>()?,
+        where_clause: plan
+            .where_clause
+            .as_ref()
+            .map(|e| compile(cat, e, &layout))
+            .transpose()?,
+    })
+}
+
+/// `ExecOnConflictSelect`: the existing row, if the WHERE condition holds.
+fn select_row(
+    cx: &ExecCx,
+    t: &Target,
+    c: &Conflict,
+    tup: storage::heap::HeapTuple,
+    excluded: &Row,
+) -> Result<Option<(Row, Tid)>> {
+    let natts = tup.natts();
+    let tid = tup.tid;
+    let mut old = tup.deform(cx.cluster, &t.desc)?;
+    for (i, v) in old.iter_mut().enumerate().skip(natts) {
+        *v = t.attrs[i].missing_value();
+    }
+    let mut both = old.clone();
+    both.extend(excluded.iter().cloned());
+    if let Some(w) = &c.where_clause
+        && !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool())
+    {
+        return Ok(None);
+    }
+    Ok(Some((old, tid)))
+}
+
+/// `ExecOnConflictUpdate`: the row at `tid` conflicts with the proposed
+/// `excluded`; the updated row and its tid, or `None` if the WHERE
+/// condition says to leave it. (No lock waits: single session only.)
+fn on_conflict_update(
+    cx: &ExecCx,
+    t: &Target,
+    c: &Conflict,
+    tid: Tid,
+    excluded: &Row,
+) -> Result<Option<(Row, Tid)>> {
+    let select = c.plan.action == OnConflictKind::Select;
+    let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
+        // Not visible to the snapshot: made by this command (a second
+        // proposed row for the same key), or by a transaction we'd have to
+        // wait for.
+        let raw = heapam::read_tuple(cx.cluster, t.loc, tid)?;
+        let ours = raw.as_ref().is_some_and(|r| {
+            cx.xact.is_current(r.xmin) && r.cmin(cx.xact) >= cx.xact.command_id(false)
+        });
+        // DO SELECT without a row lock reads it anyway.
+        if select && ours && c.plan.lock_strength == 0 {
+            return select_row(cx, t, c, raw.unwrap(), excluded);
+        }
+        if ours {
+            return Err(error!(
+                sqlstate::CARDINALITY_VIOLATION,
+                "ON CONFLICT DO %s command cannot affect row a second time",
+                if select { "SELECT" } else { "UPDATE" }
+            )
+            .hint(
+                "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+                vec![],
+            ));
+        }
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not update a row a concurrent transaction is changing: waiting for it is not supported yet"
+        ));
+    };
+    if select {
+        return select_row(cx, t, c, tup, excluded);
+    }
+    let natts = tup.natts();
+    let mut old = tup.deform(cx.cluster, &t.desc)?;
+    for (i, v) in old.iter_mut().enumerate().skip(natts) {
+        *v = t.attrs[i].missing_value();
+    }
+    let mut both = old.clone();
+    both.extend(excluded.iter().cloned());
+    if let Some(w) = &c.where_clause
+        && !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool())
+    {
+        return Ok(None);
+    }
+    let mut new = old;
+    for (i, e) in &c.set {
+        new[*i] = e.eval(&both, cx, None)?;
+    }
+    check_not_null(cx, t.rel, t.attrs, &new)?;
+    check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
+    let newtid = match heapam::update(cx.xact, t.loc, tid, &t.desc, &new)? {
+        Ok(n) => n,
+        Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
+    };
+    crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &new, newtid)?;
+    Ok(Some((new, newtid)))
+}
+
 /// Run a `Plan::ModifyTable`: the number of rows written and the
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
@@ -290,6 +434,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         returning,
         child,
         children,
+        on_conflict,
     } = plan
     else {
         unreachable!("not a ModifyTable")
@@ -337,6 +482,10 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             .map(|(a, e)| !matches!(e, Expr::Var(v) if v.varno == *rti && v.varattno == a.attnum))
             .collect(),
         _ => vec![false; attrs.len()],
+    };
+    let conflict = match on_conflict {
+        Some(oc) if *operation == CmdType::Insert => Some(conflict_target(cx, oc, &main, *rti)?),
+        _ => None,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -406,6 +555,35 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         if *operation != CmdType::Delete {
             check_not_null(cx, t.rel, t.attrs, wrow)?;
             check_checks(cx, t.rel, t.attrs, &t.checks, wrow)?;
+        }
+        // ExecCheckIndexConstraints: a live row with the same key in an
+        // arbiter index means no insertion.
+        if let Some(c) = &conflict {
+            let mut hit = None;
+            for &i in &c.arbiters {
+                if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], wrow)? {
+                    hit = Some(h);
+                    break;
+                }
+            }
+            if let Some(h) = hit {
+                if c.plan.action != OnConflictKind::Nothing
+                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, wrow)?
+                {
+                    count += 1;
+                    if !ret.is_empty() {
+                        let mut r = new;
+                        r.push(Some(tid_datum(ntid)));
+                        r.push(Some(Datum::from_oid(tableoid)));
+                        out.push(
+                            ret.iter()
+                                .map(|e| e.eval(&r, cx, None))
+                                .collect::<Result<Row>>()?,
+                        );
+                    }
+                }
+                continue;
+            }
         }
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, wrow)?),

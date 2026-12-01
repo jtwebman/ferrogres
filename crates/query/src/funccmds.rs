@@ -2331,6 +2331,8 @@ pub(crate) fn run_call(
             session: ctx.session,
             role: ctx.role,
             superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
         }),
     };
     let mut ecx = ExecCx::new(
