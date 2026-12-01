@@ -67,7 +67,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: round-trip tests for every message; malformed input returns an error, never panics; `PgError` → ErrorResponse/NoticeResponse encoding.
 
 ### P1-2 server — accept connections
-- status: todo
+- status: done
 - deps: P1-1
 - owns: crates/server
 - do: binary `ferrogres`: `-D datadir -p port -k socketdir -c name=value`. Listens on TCP and the Unix socket (`.s.PGSQL.<port>`), thread per connection, refuses SSL/GSS with `N`, trust auth, sends the same ParameterStatus set as stock Postgres 20 (check with a stock server), BackendKeyData, ReadyForQuery; simple-query loop that answers every query with an ERROR for now; Terminate; cancel requests; clean shutdown on SIGINT/SIGTERM. Session state struct with GUC values (`SET`/`SHOW` come with P1-8).
