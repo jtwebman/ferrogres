@@ -27,6 +27,8 @@ use types::Datum;
 
 const BTREE_AM: Oid = 403;
 const HASH_AM: Oid = 405;
+const GIST_AM: Oid = 783;
+const GIN_AM: Oid = 2742;
 const BOOL: Oid = 16;
 const INT2: Oid = 21;
 const INT4: Oid = 23;
@@ -1175,6 +1177,16 @@ fn am_props(cx: &Cx, am: Oid) -> Result<AmProps> {
     match am {
         BTREE_AM => Ok(p(5, 6, 5, true, false)),
         HASH_AM => Ok(p(1, 3, 3, false, true)),
+        // gist.c / ginutil.c (the AMs themselves are Phase 4)
+        GIST_AM => Ok(AmProps {
+            canorderbyop: true,
+            storage: true,
+            ..p(0, 12, 10, false, false)
+        }),
+        GIN_AM => Ok(AmProps {
+            storage: true,
+            ..p(0, 7, 7, false, false)
+        }),
         _ => Err(not_supported("operator classes for this access method")),
     }
 }

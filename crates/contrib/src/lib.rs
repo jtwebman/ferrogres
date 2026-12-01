@@ -3,6 +3,9 @@
 //! an extension's script. One module per extension.
 
 mod citext;
+mod pg_trgm;
+
+pub use pg_trgm::{SET_LIMIT_GUC, ThresholdFn, guc_fn as trgm_guc_fn};
 
 use types::Builtin;
 
@@ -11,13 +14,14 @@ use types::Builtin;
 pub fn lookup(module: &str, symbol: &str) -> Option<Builtin> {
     match module {
         "citext" => citext::lookup(symbol),
+        "pg_trgm" => pg_trgm::lookup(symbol),
         _ => None,
     }
 }
 
 /// Whether `module` is a library we implement.
 pub fn is_module(module: &str) -> bool {
-    matches!(module, "citext")
+    matches!(module, "citext" | "pg_trgm")
 }
 
 /// The library's file name without directory and extension.

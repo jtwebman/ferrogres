@@ -929,6 +929,9 @@ fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 /// the regression suite's `regress.so` symbols we have (regress.c).
 pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
     let lib = p.probin.as_deref()?;
+    if super::super::funccmds::library_stem(lib) == "pg_trgm" {
+        return trgm_function(&p.prosrc);
+    }
     if !super::super::funccmds::is_regress_library(lib) {
         return None;
     }
@@ -997,6 +1000,47 @@ fn canonicalize_paths() {
     ] {
         assert_eq!(canonicalize_path(i), o, "{i}");
     }
+}
+
+/// contrib/pg_trgm functions that read or set the threshold GUCs. A
+/// placeholder GUC holds the text; unset means the boot value.
+// ponytail: no range check (0..1) on SET: the placeholder has no definition.
+fn trgm_function(symbol: &str) -> Option<Native> {
+    fn threshold(cx: &FnCx, guc: &str, boot: f64) -> Result<f64> {
+        let g = cx.env()?.guc.guc();
+        Ok(g.get(guc).and_then(|v| v.parse().ok()).unwrap_or(boot))
+    }
+    fn call(cx: &FnCx, a: &[Option<Datum>], symbol: &str) -> Result<Option<Datum>> {
+        let (guc, boot, f) = contrib::trgm_guc_fn(symbol).expect("pg_trgm symbol");
+        let args: Option<Vec<Datum>> = a.iter().cloned().collect();
+        let Some(args) = args else { return Ok(None) };
+        f(&args, threshold(cx, guc, boot)?).map(Some)
+    }
+    /// `set_limit`: SetConfigOption, then the value read back.
+    fn set_limit(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+        let Some(v) = &a[0] else { return Ok(None) };
+        let (guc, boot) = contrib::SET_LIMIT_GUC;
+        cx.env()?.guc.guc().set(
+            guc,
+            Some(&v.as_f32().to_string()),
+            guc::Context::Userset,
+            guc::Source::Session,
+            guc::Action::Set,
+        )?;
+        Ok(Some(Datum::from_f32(threshold(cx, guc, boot)? as f32)))
+    }
+    Some(Native::Scalar(match symbol {
+        "set_limit" => set_limit,
+        "show_limit" => |cx, a| call(cx, a, "show_limit"),
+        "similarity_op" => |cx, a| call(cx, a, "similarity_op"),
+        "word_similarity_op" => |cx, a| call(cx, a, "word_similarity_op"),
+        "word_similarity_commutator_op" => |cx, a| call(cx, a, "word_similarity_commutator_op"),
+        "strict_word_similarity_op" => |cx, a| call(cx, a, "strict_word_similarity_op"),
+        "strict_word_similarity_commutator_op" => {
+            |cx, a| call(cx, a, "strict_word_similarity_commutator_op")
+        }
+        _ => return None,
+    }))
 }
 
 #[cfg(test)]
