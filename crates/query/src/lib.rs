@@ -86,6 +86,7 @@ pub mod nodes;
 pub mod plan;
 pub mod spi;
 mod tablecmds;
+mod vacuum;
 pub mod utility;
 
 use catalog::{CatalogSnapshot, SearchPath};

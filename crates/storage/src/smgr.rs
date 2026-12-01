@@ -120,6 +120,11 @@ impl Smgr {
         Smgr { root: root.into() }
     }
 
+    /// The data folder.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     fn open(&self, path: &str) -> io::Result<File> {
         File::open(self.root.join(path))
     }

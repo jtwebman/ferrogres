@@ -7,15 +7,11 @@
 //! option names. Like `database.rs`, lookups are MVCC scans of the shared
 //! catalog, so other sessions' tablespaces are seen.
 //!
-//! ponytail: no `pg_shdepend` 'tablespace' rows for relations placed in a
-//! tablespace; DROP TABLESPACE looks at this database's `pg_class` only
-//! (other databases' relations show up as "is not empty" via their
-//! directories). Add with the shared-dependency code.
 
 use crate::ddl::{Writer, ch, int4, name, oid};
 use crate::tablecmds::swap_in;
 use crate::{CatalogSnapshot, PgTablespace};
-use errors::{Result, args, error, sqlstate};
+use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
 use types::Datum;
 
@@ -23,8 +19,6 @@ const PG_TABLESPACE: Oid = 1213;
 const PG_AUTHID: Oid = 1260;
 const PG_SHDEPEND: Oid = 1214;
 const BOOTSTRAP_SUPERUSERID: Oid = 10;
-/// `MAX_REPORTED_DEPS` (pg_shdepend.c).
-const MAX_REPORTED_DEPS: usize = 100;
 
 impl CatalogSnapshot {
     /// `get_tablespace_oid` / TABLESPACEOID lookups by name.
@@ -37,15 +31,15 @@ impl CatalogSnapshot {
     }
 
     /// CREATE TABLESPACE after the caller's checks: the `pg_tablespace`
-    /// row, the owner dependency and the directories. `options` are
-    /// validated `name=value` items.
+    /// row, the owner dependency and the directories. `options` makes the
+    /// validated `name=value` items, once the OID is taken (as stock).
     pub fn create_tablespace(
         &self,
         x: &Transaction,
         spcname: &str,
         owner: Oid,
         location: &str,
-        options: &[String],
+        options: impl FnOnce() -> Result<Vec<String>>,
     ) -> Result<Oid> {
         if self.tablespace_by_name(x, spcname)?.is_some() {
             return Err(error!(
@@ -58,6 +52,7 @@ impl CatalogSnapshot {
             .map(|r| r.1.oid)
             .collect();
         let spcoid = self.new_oid(x, |o| used.contains(&o))?;
+        let options = options()?;
         let w = Writer { snap: self, x };
         w.insert(
             PG_TABLESPACE,
@@ -66,7 +61,7 @@ impl CatalogSnapshot {
                 ("spcname", name(spcname)),
                 ("spcowner", oid(owner)),
                 ("spcacl", None),
-                ("spcoptions", crate::ddl::text_array(options)),
+                ("spcoptions", crate::ddl::text_array(&options)),
             ],
         )?;
         // recordDependencyOnOwner (the bootstrap superuser is pinned).
@@ -90,39 +85,6 @@ impl CatalogSnapshot {
 
     /// DROP TABLESPACE after the caller's existence and owner checks.
     pub fn drop_tablespace(&self, x: &Transaction, spc: &PgTablespace) -> Result<()> {
-        // checkSharedDependencies, this database only.
-        let mut deps: Vec<String> = self
-            .rows
-            .class
-            .iter()
-            .filter(|r| r.reltablespace == spc.oid)
-            .map(|r| {
-                let kind = match r.relkind {
-                    b'i' | b'I' => "index",
-                    b'S' => "sequence",
-                    b'v' => "view",
-                    b'm' => "materialized view",
-                    b'f' => "foreign table",
-                    b'c' => "composite type",
-                    _ => "table",
-                };
-                format!("tablespace for {kind} {}", r.relname)
-            })
-            .collect();
-        if !deps.is_empty() {
-            let n = deps.len();
-            deps.truncate(MAX_REPORTED_DEPS);
-            let mut detail = deps.join("\n");
-            if n > MAX_REPORTED_DEPS {
-                detail.push_str(&format!("\nand {} other objects", n - MAX_REPORTED_DEPS));
-            }
-            return Err(error!(
-                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                "tablespace \"%s\" cannot be dropped because some objects depend on it",
-                &spc.spcname
-            )
-            .detail("%s", args![detail.as_str()]));
-        }
         self.delete_where(x, PG_TABLESPACE, 1, |v| {
             v[0].as_ref().map(|d| d.as_oid()) == Some(spc.oid)
         })?;

@@ -76,7 +76,7 @@ fn my_temp(cat: &CatalogSnapshot, ctx: &QueryCtx) -> Option<(Oid, Oid)> {
 }
 
 /// A temporary relation of another session?
-fn others_temp(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid) -> bool {
+pub(crate) fn others_temp(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid) -> bool {
     let Some(r) = cat.rel(relid) else {
         return false;
     };
@@ -326,7 +326,7 @@ fn cmd_name(t: T) -> &'static str {
 }
 
 /// `get_rolespec_oid`.
-fn role_oid(cat: &CatalogSnapshot, ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
+pub(crate) fn role_oid(cat: &CatalogSnapshot, ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
     use ast::RoleSpecType as R;
     let name = match r.roletype {
         R::CString => r.rolename.clone().unwrap_or_default(),

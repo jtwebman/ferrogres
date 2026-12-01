@@ -44,6 +44,7 @@ pub struct UtilityResult {
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_))
+        || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || handles_table_utility(stmt)
 }
@@ -77,9 +78,18 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
     tablecmds::analyze_ctas(&cx, stmt)
 }
 
+/// The `PreventInTransactionBlock` name of a statement that can't run
+/// in a transaction block or a function (VACUUM, CREATE/DROP TABLESPACE).
+pub fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
+    crate::vacuum::top_level_only(stmt)
+}
+
 /// `CreateCommandName`.
 fn command_name(stmt: &Stmt) -> &'static str {
     match stmt {
+        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
+            crate::vacuum::tag(stmt)
+        }
         Stmt::Create(_) => "CREATE TABLE",
         Stmt::Drop(_) => "DROP TABLE",
         Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
@@ -121,6 +131,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
         Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
+        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
+            (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?)
+        }
         _ => unreachable!(),
     };
     Ok(UtilityResult {

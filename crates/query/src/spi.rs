@@ -499,6 +499,13 @@ impl<'a> Spi<'a> {
                 "this statement is not supported in procedural code yet"
             ));
         }
+        // PreventInTransactionBlock(isTopLevel = false)
+        if let Some(n) = crate::utility::top_level_only(&raw.stmt) {
+            return Err(error!(
+                sqlstate::ACTIVE_SQL_TRANSACTION,
+                "%s cannot be executed from a function or procedure", n
+            ));
+        }
         if self.readonly_func {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
