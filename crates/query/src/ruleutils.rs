@@ -1033,6 +1033,30 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
                 .rel(id)
                 .map(|_| Datum::from_bool(cx.io.cat.relation_is_visible(cx.io.sp, id))))
         }),
+        // partition.c: no partitions yet, so a relation is its own only ancestor.
+        "pg_partition_ancestors" => crate::exec::funcs::Native::Set(|cx, a| {
+            let id = a[0].as_ref().map(|d| d.as_oid());
+            let ok = id.is_some_and(|i| {
+                cx.io.cat.rel(i).is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I'))
+            });
+            let rows: Vec<Result<Vec<Option<Datum>>>> = if ok {
+                vec![Ok(vec![Some(Datum::from_oid(id.unwrap()))])]
+            } else {
+                vec![Ok(vec![None])]
+            };
+            Ok(Box::new(rows.into_iter()))
+        }),
+        // publicationcmds.c: there are no publications yet.
+        "pg_relation_is_publishable" => Scalar(|cx, a| {
+            Ok(a[0]
+                .as_ref()
+                .and_then(|d| cx.io.cat.rel(d.as_oid()))
+                .map(|_| Datum::from_bool(false)))
+        }),
+        // No extended statistics objects can exist yet (no CREATE STATISTICS).
+        "pg_get_statisticsobjdef_columns" => Scalar(|_, _| Ok(None)),
+        // partition.c: only a partition has a root.
+        "pg_partition_root" => Scalar(|_, _| Ok(None)),
         _ => return None,
     })
 }
