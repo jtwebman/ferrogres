@@ -685,6 +685,11 @@ impl Session {
     /// CREATE TABLE, DROP TABLE: the session uses the new catalogs right
     /// away; others see them after commit.
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
+        // VACUUM, CREATE/DROP TABLESPACE: PreventInTransactionBlock
+        // (tiny hook here: the block state lives in the session).
+        if let Some(n) = query::utility::top_level_only(stmt) {
+            self.xact.prevent_in_block(n)?;
+        }
         let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))?;
         self.notices.extend(r.notices);
         self.ddl_done(r.catalog)?;

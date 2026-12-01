@@ -44,6 +44,7 @@ pub struct UtilityResult {
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_))
+        || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || handles_table_utility(stmt)
 }
@@ -78,9 +79,18 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
     tablecmds::analyze_ctas(&cx, stmt)
 }
 
+/// The `PreventInTransactionBlock` name of a statement that can't run
+/// in a transaction block or a function (VACUUM, CREATE/DROP TABLESPACE).
+pub fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
+    crate::vacuum::top_level_only(stmt)
+}
+
 /// `CreateCommandName`.
 fn command_name(stmt: &Stmt) -> &'static str {
     match stmt {
+        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
+            crate::vacuum::tag(stmt)
+        }
         Stmt::Create(_) => "CREATE TABLE",
         Stmt::Drop(_) => "DROP TABLE",
         Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
@@ -123,6 +133,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
         Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
+        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
+            (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?)
+        }
         _ => unreachable!(),
     };
     Ok(UtilityResult {
@@ -537,6 +550,7 @@ fn create_table(
         return Err(not_supported("partitioned tables"));
     }
     let options = reloptions(&[], &stmt.options, false)?;
+    let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
@@ -544,11 +558,58 @@ fn create_table(
         columns,
         persistence,
         options,
+        tablespace,
     };
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;
     register_on_commit(ctx, relid, stmt.oncommit)?;
     tablecmds::note_created(ctx, relid)?;
     Ok(Some(snap))
+}
+
+/// The tablespace for a new table (tablecmds.c `DefineRelation`,
+/// tablespace.c `GetDefaultTablespace`): 0 for the database's default.
+// ponytail: temp tables always use the default tablespace (no temp_tablespaces).
+fn relation_tablespace(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    name: Option<&str>,
+    persistence: u8,
+) -> Result<Oid> {
+    let db_spc = cx.cat.db.tablespace;
+    let found = match name {
+        Some(n) => Some(cx.cat.tablespace_by_name(ctx.xact, n)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "tablespace \"%s\" does not exist", n
+            )
+        })?),
+        None => {
+            let d = ctx.guc.guc().get("default_tablespace").unwrap_or_default();
+            if d.is_empty() || persistence == b't' {
+                None
+            } else {
+                cx.cat.tablespace_by_name(ctx.xact, &d)?
+            }
+        }
+    };
+    let Some(t) = found else { return Ok(0) };
+    if t.oid == db_spc {
+        return Ok(0);
+    }
+    // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
+    if !ctx.superuser && t.spcowner != ctx.role {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied for tablespace %s", &t.spcname
+        ));
+    }
+    if t.oid == storage::smgr::GLOBAL_TABLESPACE {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "only shared relations can be placed in pg_global tablespace"
+        ));
+    }
+    Ok(t.oid)
 }
 
 /// `cookDefault`. `None` for a NULL constant, which is no default at all

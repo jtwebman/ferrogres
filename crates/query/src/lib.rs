@@ -88,6 +88,7 @@ pub mod plan;
 pub mod spi;
 mod tablecmds;
 pub mod utility;
+mod vacuum;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};

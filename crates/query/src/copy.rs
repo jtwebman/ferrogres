@@ -102,10 +102,10 @@ fn def_string(d: &DefElem) -> Result<String> {
 }
 
 /// `defGetBoolean`.
-fn def_bool(d: &DefElem) -> Result<bool> {
+pub(crate) fn def_bool(d: &DefElem) -> Result<bool> {
     let bad = || {
         error!(
-            sqlstate::INVALID_PARAMETER_VALUE,
+            sqlstate::SYNTAX_ERROR,
             "%s requires a Boolean value", &d.defname
         )
     };

@@ -88,6 +88,8 @@ pub struct CreateTable {
     pub persistence: u8,
     /// `reloptions` (`name=value` items, already validated), if any.
     pub options: Vec<String>,
+    /// `reltablespace`: 0 for the database's default tablespace.
+    pub tablespace: Oid,
 }
 
 /// `pg_class.reloptions` / `attoptions` from `name=value` items.
@@ -281,6 +283,8 @@ pub(crate) struct NewToast {
     pub persistence: u8,
     pub frozenxid: u32,
     pub minmxid: u32,
+    /// The parent's `reltablespace`.
+    pub tablespace: Oid,
 }
 
 /// An index build on an empty heap: the metapage, also in the init fork
@@ -425,6 +429,7 @@ struct ClassRow<'a> {
     minmxid: u32,
     persistence: u8,
     options: Option<Datum>,
+    tablespace: Oid,
 }
 
 fn class_vals(c: &ClassRow) -> Vals {
@@ -437,7 +442,7 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("relowner", oid(c.owner)),
         ("relam", oid(c.am)),
         ("relfilenode", oid(c.oid)),
-        ("reltablespace", oid(0)),
+        ("reltablespace", oid(c.tablespace)),
         ("relpages", int4(c.pages)),
         ("reltuples", Some(Datum::from_f32(c.tuples))),
         ("relallvisible", int4(0)),
@@ -583,8 +588,13 @@ impl CatalogSnapshot {
         backend: Option<u32>,
     ) -> Result<()> {
         let x = w.x;
+        let spc = if t.tablespace == 0 {
+            self.db.tablespace
+        } else {
+            t.tablespace
+        };
         let loc = |rel| RelFileLocator {
-            spc: self.db.tablespace,
+            spc,
             db: self.db.oid,
             rel,
             backend,
@@ -610,6 +620,7 @@ impl CatalogSnapshot {
             minmxid: t.minmxid,
             persistence: t.persistence,
             options: None,
+            tablespace: t.tablespace,
         }))?);
         let toast_cols: [(&str, Oid, i16, bool); 3] = [
             ("chunk_id", 26, 4, true),
@@ -639,6 +650,7 @@ impl CatalogSnapshot {
                     minmxid: 0,
                     persistence: t.persistence,
                     options: None,
+                    tablespace: t.tablespace,
                 }))?);
             }
             for (i, &(n, typid, len, byval)) in cols.iter().enumerate() {
@@ -794,8 +806,13 @@ impl CatalogSnapshot {
         let type_used = |o| self.typ(o).is_some();
         let array_oid = self.new_oid(x, type_used)?;
         let type_oid = self.new_oid(x, |o| type_used(o) || o == array_oid)?;
+        let spc = if def.tablespace == 0 {
+            self.db.tablespace
+        } else {
+            def.tablespace
+        };
         let loc = |rel| RelFileLocator {
-            spc: self.db.tablespace,
+            spc,
             db: self.db.oid,
             rel,
             backend,
@@ -922,6 +939,7 @@ impl CatalogSnapshot {
             minmxid,
             persistence,
             options: text_array(&def.options),
+            tablespace: def.tablespace,
         }))?);
 
         // pg_attribute: user columns (with the attribute version), then the
@@ -1031,6 +1049,7 @@ impl CatalogSnapshot {
                 persistence,
                 frozenxid: recent_xmin,
                 minmxid,
+                tablespace: def.tablespace,
             };
             self.create_toast(&w, &mut rows, relid, &t, backend)?;
         }
