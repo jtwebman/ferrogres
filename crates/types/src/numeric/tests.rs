@@ -42,3 +42,26 @@ fn basic_values() {
     assert_eq!(hash_numeric(&n("0")), -1);
     assert_eq!(hash_numeric(&n("1.0")), hash_numeric(&n("1")));
 }
+
+#[test]
+fn aggregates() {
+    let o = |r: Result<Option<Vec<u8>>>| r.unwrap().map(|b| numeric_out(&b));
+    let mut a = NumericAggState::new(true);
+    let mut b = NumericAggState::new(true);
+    for v in ["1.5", "2", "-3.25"] {
+        a.accum(&n(v));
+    }
+    b.accum_i64(10);
+    a.combine(&b);
+    assert_eq!(o(a.sum()).unwrap(), "10.25");
+    assert_eq!(o(a.avg()).unwrap(), "2.5625000000000000");
+    // Removing the only input with the max dscale fails (moving aggregates
+    // then restart); others can go.
+    assert!(!a.discard(&n("-3.25")));
+    assert!(a.discard(&n("2")));
+    assert_eq!(o(NumericAggState::new(false).sum()), None);
+    let mut s = NumericAggState::new(true);
+    s.accum(&n("NaN"));
+    assert_eq!(o(s.variance(false)).unwrap(), "NaN");
+    assert_eq!(o(s.variance(true)), None);
+}
