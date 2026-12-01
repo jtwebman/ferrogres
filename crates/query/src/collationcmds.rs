@@ -546,6 +546,7 @@ fn refresh_version(
         c.colllocale.clone()
     };
     let new = actual_version(cat, c.collprovider, loc.as_deref().unwrap_or_default())?;
+    #[allow(clippy::needless_late_init)]
     let vals: Vec<(&'static str, Option<types::Datum>)>;
     match (&c.collversion, &new) {
         (Some(_), None) | (None, Some(_)) => {

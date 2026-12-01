@@ -62,6 +62,7 @@ fn source(cx: &Cx, l: &TableLikeClause, missing_ok: bool) -> Result<Option<Oid>>
 
 /// The identity columns a LIKE ... INCLUDING IDENTITY copies, for
 /// `generateSerialExtraStmts`: `(column, type, sequence options, attidentity)`.
+#[allow(clippy::type_complexity)]
 pub(crate) fn identity_columns(
     cx: &Cx,
     ctx: &QueryCtx,
