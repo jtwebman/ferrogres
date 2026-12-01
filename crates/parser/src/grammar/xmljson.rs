@@ -867,9 +867,9 @@ impl Parser<'_, '_> {
         self.expect(T::Ch(','))?;
         let ploc = self.loc()?;
         let path = self.a_expr()?;
-        let (name, name_location) = if self.eat_kw(K::AS)? {
-            let (n, l) = self.col_id_loc()?;
-            (Some(n), l)
+        let (name, name_location) = if self.kw(K::AS)? {
+            let l = self.skip()?;
+            (Some(self.col_id()?), l)
         } else {
             (None, -1)
         };

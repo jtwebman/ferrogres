@@ -1218,7 +1218,9 @@ impl Parser<'_, '_> {
             });
         }
         self.expect_kw(K::FOR)?;
-        let vloc = self.expect_kw(K::VALUES)?;
+        self.expect_kw(K::VALUES)?;
+        // @3: the WITH / IN / FROM after VALUES.
+        let vloc = self.loc()?;
         let mut b = PartitionBoundSpec {
             location: vloc,
             ..PartitionBoundSpec::default()
