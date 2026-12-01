@@ -37,11 +37,6 @@ FIRST = {"select", "values", "table", "insert", "update", "delete", "begin", "st
 DDL = re.compile(r"(?is)(create\s+((global|local)\s+)?(temp|temporary|unlogged\s+)?\s*table\s+(?!.*\bas\b)"
                  r"|drop\s+(table|sequence|view|index|materialized\s+view|foreign\s+table|collation"
                  r"|conversion|statistics)\b)")
-# 42601 errors raised after parsing (by analysis or execution), not by gram.y
-NOT_GRAMMAR = ("jsonpath", "NO INHERIT decl", "too many dotted names", "DEFAULT is not allowed",
-               "each UNION query", "conflicting NULL/NOT NULL", "tsvector", "RN", "argument name",
-               "positional argument", "surrogate pair", "invalid Unicode escape", "LAST is allowed",
-               "is not allowed in root", "conflicting not-null")
 
 
 class Conn:
@@ -146,6 +141,7 @@ def in_subset(s):
     m = re.match(r"\(|[A-Za-z_]+", body)
     w = m.group(0).lower() if m else ""
     ok = bool(DDL.match(body)) if w in ("create", "drop") else w in FIRST
+    ok = ok or "--all" in sys.argv
     return ok and not re.search(r"(?<![:\w]):['\"A-Za-z_{]", s) and "\0" not in s and "\t" not in s
 
 
@@ -170,7 +166,7 @@ def run_stock(stmts):
         c.q("BEGIN")
         e = c.q(st)
         c.q("ROLLBACK")
-        out.append(None if e is None else (e.get("C"), e.get("M"), int(e.get("P", "0"))))
+        out.append(None if e is None else (e.get("C"), e.get("M"), int(e.get("P", "0")), e.get("F")))
     Conn("postgres").q("DROP DATABASE IF EXISTS ferro_parser_check")
     return out
 
@@ -195,12 +191,8 @@ def grammar_error(s):
     """A stock error that gram.y (or scan.l) raised: (message, position) or None."""
     if s is None:
         return None
-    code, msg, pos = s
-    if code == "42601" and not any(x in msg for x in NOT_GRAMMAR):
-        return (msg, pos)
-    if msg.startswith(("precision for type float", "current database cannot be changed")):
-        return (msg, pos)
-    return None
+    code, msg, pos, file = s
+    return (msg, pos) if file in ("gram.y", "scan.l", "parser.c") else None
 
 
 def main():
@@ -226,6 +218,14 @@ def main():
         for i in cats[k][:lim]:
             print("----", allst[i][0]); print(allst[i][1][:400])
             print("  ours :", ours[i]); print("  stock:", stock[i])
+    if "--freq" in args:  # we_reject grouped by leading words
+        freq = {}
+        for i in cats["we_reject"]:
+            body = re.sub(r"/\*.*?\*/", "", re.sub(r"--[^\n]*", "", allst[i][1]), flags=re.S)
+            w = " ".join(re.findall(r"[A-Za-z_]+|\(", body)[:2]).lower()
+            freq[w] = freq.get(w, 0) + 1
+        for w, n in sorted(freq.items(), key=lambda x: -x[1])[:60]:
+            print(f"{n:6} {w}")
     if "--write" in args:
         write(stmts, cases, stock, ours, len(stmts))
 

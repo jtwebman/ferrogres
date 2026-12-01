@@ -1,26 +1,10 @@
-//! INSERT, UPDATE, DELETE, CREATE TABLE, DROP, transaction statements,
+//! Transaction statements,
 //! SET / RESET / SHOW.
 
 use super::expr::{a_const, int_const, negate_float, string_const};
 use super::*;
 use errors::sqlstate;
 
-fn constraint(contype: ConstrType, location: Loc) -> Constraint {
-    Constraint {
-        contype,
-        conname: None,
-        deferrable: false,
-        initdeferred: false,
-        is_enforced: false,
-        skip_validation: false,
-        initially_valid: false,
-        is_no_inherit: false,
-        raw_expr: None,
-        nulls_not_distinct: false,
-        keys: Vec::new(),
-        location,
-    }
-}
 
 fn set_stmt(kind: VariableSetKind, name: &str, args: Vec<Node>, location: Loc) -> VariableSetStmt {
     VariableSetStmt {
@@ -40,452 +24,6 @@ fn var_name_follows(t: T) -> bool {
 }
 
 impl Parser<'_, '_> {
-    /// returning_clause: RETURNING target_list
-    fn returning_clause(&mut self) -> Result<Option<ReturningClause>> {
-        if self.eat_kw(K::RETURNING)? {
-            Ok(Some(ReturningClause {
-                exprs: self.target_list()?,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// InsertStmt: INSERT INTO insert_target insert_rest returning_clause
-    pub(crate) fn insert_stmt(&mut self) -> Result<InsertStmt> {
-        self.expect_kw(K::INSERT)?;
-        self.expect_kw(K::INTO)?;
-        let mut relation = self.qualified_name()?;
-        if self.eat_kw(K::AS)? {
-            relation.alias = Some(Alias {
-                aliasname: self.col_id()?,
-                colnames: Vec::new(),
-            });
-        }
-        let mut cols = Vec::new();
-        let select_stmt = if self.tok()? == T::Kw(K::DEFAULT) {
-            self.skip()?;
-            self.expect_kw(K::VALUES)?;
-            None
-        } else {
-            // '(' starts either a select_with_parens or the column list.
-            let columns = self.tok()? == T::Ch('(')
-                && !match self.tok_n(1)? {
-                    T::Kw(K::SELECT | K::TABLE) | T::Ch('(') => true,
-                    T::Kw(K::VALUES) => self.tok_n(2)? == T::Ch('('),
-                    _ => false,
-                };
-            if columns {
-                self.skip()?;
-                cols.push(self.target_column()?);
-                while self.eat(T::Ch(','))? {
-                    cols.push(self.target_column()?);
-                }
-                self.expect(T::Ch(')'))?;
-            }
-            Some(self.select_stmt()?)
-        };
-        Ok(InsertStmt {
-            relation,
-            cols,
-            select_stmt,
-            returning_clause: self.returning_clause()?,
-        })
-    }
-
-    /// relation_expr_opt_alias: relation_expr [[AS] ColId]; a bare SET is never an alias.
-    fn relation_expr_opt_alias(&mut self) -> Result<RangeVar> {
-        let mut r = self.relation_expr()?;
-        let t = self.tok()?;
-        if self.eat_kw(K::AS)? || (is_col_id(t) && t != T::Kw(K::SET)) {
-            r.alias = Some(Alias {
-                aliasname: self.col_id()?,
-                colnames: Vec::new(),
-            });
-        }
-        Ok(r)
-    }
-
-    /// UpdateStmt: UPDATE relation_expr_opt_alias SET set_clause_list from_clause where returning
-    pub(crate) fn update_stmt(&mut self) -> Result<UpdateStmt> {
-        self.expect_kw(K::UPDATE)?;
-        let relation = self.relation_expr_opt_alias()?;
-        self.expect_kw(K::SET)?;
-        let mut target_list = Vec::new();
-        loop {
-            let mut t = self.target_column()?;
-            self.expect(T::Ch('='))?;
-            t.val = Some(self.a_expr()?);
-            target_list.push(t);
-            if !self.eat(T::Ch(','))? {
-                break;
-            }
-        }
-        let from_clause = if self.eat_kw(K::FROM)? {
-            self.from_list()?
-        } else {
-            Vec::new()
-        };
-        Ok(UpdateStmt {
-            relation,
-            target_list,
-            from_clause,
-            where_clause: self.where_clause()?,
-            returning_clause: self.returning_clause()?,
-        })
-    }
-
-    /// DeleteStmt: DELETE FROM relation_expr_opt_alias using_clause where returning
-    pub(crate) fn delete_stmt(&mut self) -> Result<DeleteStmt> {
-        self.expect_kw(K::DELETE_P)?;
-        self.expect_kw(K::FROM)?;
-        let relation = self.relation_expr_opt_alias()?;
-        let using_clause = if self.eat_kw(K::USING)? {
-            self.from_list()?
-        } else {
-            Vec::new()
-        };
-        Ok(DeleteStmt {
-            relation,
-            using_clause,
-            where_clause: self.where_clause()?,
-            returning_clause: self.returning_clause()?,
-        })
-    }
-
-    /// CreateStmt: CREATE OptTemp TABLE [IF NOT EXISTS] qualified_name '(' OptTableElementList ')' OptInherit
-    pub(crate) fn create_stmt(&mut self) -> Result<CreateStmt> {
-        self.expect_kw(K::CREATE)?;
-        let persistence = self.opt_temp()?;
-        self.expect_kw(K::TABLE)?;
-        let if_not_exists = self.tok()? == T::Kw(K::IF_P) && self.tok_n(1)? == T::Kw(K::NOT);
-        if if_not_exists {
-            self.skip()?;
-            self.skip()?;
-            self.expect_kw(K::EXISTS)?;
-        }
-        let mut relation = self.qualified_name()?;
-        relation.relpersistence = persistence;
-        self.expect(T::Ch('('))?;
-        let mut table_elts = Vec::new();
-        if is_col_id(self.tok()?) && matches!(self.tok_n(1)?, T::Ch(',' | ')')) {
-            // `(a, b)`: CREATE TABLE AS's opt_column_list (not supported yet).
-            self.name_list()?;
-            self.expect(T::Ch(')'))?;
-            return self.syntax_error();
-        }
-        if self.tok()? != T::Ch(')') {
-            loop {
-                table_elts.push(self.table_element()?);
-                if !self.eat(T::Ch(','))? {
-                    break;
-                }
-            }
-        }
-        self.expect(T::Ch(')'))?;
-        let mut inh_relations = Vec::new();
-        if self.eat_kw(K::INHERITS)? {
-            self.expect(T::Ch('('))?;
-            loop {
-                inh_relations.push(self.qualified_name()?);
-                if !self.eat(T::Ch(','))? {
-                    break;
-                }
-            }
-            self.expect(T::Ch(')'))?;
-        }
-        Ok(CreateStmt {
-            relation,
-            table_elts,
-            inh_relations,
-            if_not_exists,
-        })
-    }
-
-    /// OptTemp
-    fn opt_temp(&mut self) -> Result<u8> {
-        let loc = self.loc()?;
-        Ok(match self.tok()? {
-            T::Kw(K::TEMPORARY | K::TEMP) => {
-                self.skip()?;
-                RELPERSISTENCE_TEMP
-            }
-            T::Kw(k @ (K::LOCAL | K::GLOBAL)) => {
-                self.skip()?;
-                if !self.eat_kw(K::TEMPORARY)? {
-                    self.expect_kw(K::TEMP)?;
-                }
-                if k == K::GLOBAL {
-                    let w = errors::report!(
-                        Warning,
-                        sqlstate::WARNING,
-                        "GLOBAL is deprecated in temporary table creation"
-                    )
-                    .position(self.pos(loc));
-                    self.warn(w);
-                }
-                RELPERSISTENCE_TEMP
-            }
-            T::Kw(K::UNLOGGED) => {
-                self.skip()?;
-                RELPERSISTENCE_UNLOGGED
-            }
-            _ => RELPERSISTENCE_PERMANENT,
-        })
-    }
-
-    /// TableElement: columnDef | TableConstraint
-    fn table_element(&mut self) -> Result<TableElt> {
-        match self.tok()? {
-            T::Kw(K::CONSTRAINT | K::CHECK | K::UNIQUE | K::PRIMARY) => {
-                Ok(TableElt::Constraint(self.table_constraint()?))
-            }
-            _ => Ok(TableElt::ColumnDef(self.column_def()?)),
-        }
-    }
-
-    /// TableConstraint: [CONSTRAINT name] ConstraintElem
-    fn table_constraint(&mut self) -> Result<Constraint> {
-        let loc = self.loc()?;
-        let conname = if self.eat_kw(K::CONSTRAINT)? {
-            Some(self.col_id()?)
-        } else {
-            None
-        };
-        let eloc = self.loc()?;
-        let mut c = match self.tok()? {
-            T::Kw(K::CHECK) => {
-                self.skip()?;
-                let mut c = constraint(ConstrType::Check, eloc);
-                c.raw_expr = Some(self.paren_a_expr()?);
-                c.is_no_inherit = self.opt_no_inherit()?;
-                c.is_enforced = true;
-                c.initially_valid = true;
-                c
-            }
-            T::Kw(K::UNIQUE) => {
-                self.skip()?;
-                let mut c = constraint(ConstrType::Unique, eloc);
-                c.nulls_not_distinct = !self.opt_unique_null_treatment()?;
-                c.keys = self.column_list()?;
-                c
-            }
-            T::Kw(K::PRIMARY) => {
-                self.skip()?;
-                self.expect_kw(K::KEY)?;
-                let mut c = constraint(ConstrType::Primary, eloc);
-                c.keys = self.column_list()?;
-                c
-            }
-            _ => return self.syntax_error(),
-        };
-        if conname.is_some() {
-            c.conname = conname;
-            c.location = loc;
-        }
-        Ok(c)
-    }
-
-    /// '(' columnList ')'
-    fn column_list(&mut self) -> Result<Vec<String>> {
-        self.expect(T::Ch('('))?;
-        let v = self.name_list()?;
-        self.expect(T::Ch(')'))?;
-        Ok(v)
-    }
-
-    fn paren_a_expr(&mut self) -> Result<Node> {
-        self.expect(T::Ch('('))?;
-        let e = self.a_expr()?;
-        self.expect(T::Ch(')'))?;
-        Ok(e)
-    }
-
-    /// opt_unique_null_treatment: true unless NULLS NOT DISTINCT
-    fn opt_unique_null_treatment(&mut self) -> Result<bool> {
-        if !self.eat_kw(K::NULLS_P)? {
-            return Ok(true);
-        }
-        let not = self.eat_kw(K::NOT)?;
-        self.expect_kw(K::DISTINCT)?;
-        Ok(!not)
-    }
-
-    /// opt_no_inherit: NO INHERIT
-    fn opt_no_inherit(&mut self) -> Result<bool> {
-        if self.eat_kw(K::NO)? {
-            self.expect_kw(K::INHERIT)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// columnDef: ColId Typename ColQualList (SplitColQualList applied)
-    fn column_def(&mut self) -> Result<ColumnDef> {
-        let (colname, location) = self.col_id_loc()?;
-        let type_name = self.typename()?;
-        let mut constraints = Vec::new();
-        let mut colls: Vec<CollateClause> = Vec::new();
-        loop {
-            let loc = self.loc()?;
-            match self.tok()? {
-                T::Kw(K::CONSTRAINT) => {
-                    self.skip()?;
-                    let name = self.col_id()?;
-                    let Some(mut c) = self.col_constraint_elem()? else {
-                        return self.syntax_error();
-                    };
-                    c.conname = Some(name);
-                    c.location = loc;
-                    constraints.push(c);
-                }
-                T::Kw(K::COLLATE) => {
-                    self.skip()?;
-                    colls.push(CollateClause {
-                        arg: None,
-                        collname: self.any_name()?,
-                        location: loc,
-                    });
-                }
-                _ => match self.col_constraint_elem()? {
-                    Some(c) => constraints.push(c),
-                    None => break,
-                },
-            }
-        }
-        if colls.len() > 1 {
-            return Err(errors::error!(
-                sqlstate::SYNTAX_ERROR,
-                "multiple COLLATE clauses not allowed"
-            )
-            .position(self.pos(colls[1].location)));
-        }
-        Ok(ColumnDef {
-            colname,
-            type_name,
-            is_local: true,
-            coll_clause: colls.pop(),
-            constraints,
-            location,
-        })
-    }
-
-    /// ColConstraintElem, or None if the current token doesn't start one.
-    fn col_constraint_elem(&mut self) -> Result<Option<Constraint>> {
-        let loc = self.loc()?;
-        let c = match self.tok()? {
-            T::Kw(K::NOT) => {
-                // NOT also starts NOT DEFERRABLE / NOT ENFORCED (not supported yet)
-                self.skip()?;
-                self.expect_kw(K::NULL_P)?;
-                let mut c = constraint(ConstrType::NotNull, loc);
-                c.is_no_inherit = self.opt_no_inherit()?;
-                c.is_enforced = true;
-                c.initially_valid = true;
-                c
-            }
-            T::Kw(K::NULL_P) => {
-                self.skip()?;
-                constraint(ConstrType::Null, loc)
-            }
-            T::Kw(K::UNIQUE) => {
-                self.skip()?;
-                let mut c = constraint(ConstrType::Unique, loc);
-                c.nulls_not_distinct = !self.opt_unique_null_treatment()?;
-                c
-            }
-            T::Kw(K::PRIMARY) => {
-                self.skip()?;
-                self.expect_kw(K::KEY)?;
-                constraint(ConstrType::Primary, loc)
-            }
-            T::Kw(K::CHECK) => {
-                self.skip()?;
-                let mut c = constraint(ConstrType::Check, loc);
-                c.raw_expr = Some(self.paren_a_expr()?);
-                c.is_no_inherit = self.opt_no_inherit()?;
-                c.is_enforced = true;
-                c.initially_valid = true;
-                c
-            }
-            T::Kw(K::DEFAULT) => {
-                self.skip()?;
-                let mut c = constraint(ConstrType::Default, loc);
-                c.raw_expr = Some(self.b_expr()?);
-                c
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(c))
-    }
-
-    /// DropStmt: DROP object_type_any_name [IF EXISTS] any_name_list opt_drop_behavior
-    pub(crate) fn drop_stmt(&mut self) -> Result<DropStmt> {
-        use ObjectType as O;
-        self.expect_kw(K::DROP)?;
-        let t = self.tok()?;
-        let remove_type = match t {
-            T::Kw(K::TABLE) => O::Table,
-            T::Kw(K::SEQUENCE) => O::Sequence,
-            T::Kw(K::VIEW) => O::View,
-            T::Kw(K::INDEX) => O::Index,
-            T::Kw(K::COLLATION) => O::Collation,
-            T::Kw(K::CONVERSION_P) => O::Conversion,
-            T::Kw(K::STATISTICS) => O::StatisticExt,
-            // Two-word types: the shared skip() below consumes the last word.
-            T::Kw(K::MATERIALIZED) => {
-                self.skip()?;
-                if self.tok()? != T::Kw(K::VIEW) {
-                    return self.syntax_error();
-                }
-                O::Matview
-            }
-            T::Kw(K::FOREIGN) => {
-                self.skip()?;
-                if self.tok()? != T::Kw(K::TABLE) {
-                    return self.syntax_error();
-                }
-                O::ForeignTable
-            }
-            T::Kw(K::TEXT_P) => {
-                self.skip()?;
-                self.expect_kw(K::SEARCH)?;
-                match self.tok()? {
-                    T::Kw(K::PARSER) => O::TsParser,
-                    T::Kw(K::DICTIONARY) => O::TsDictionary,
-                    T::Kw(K::TEMPLATE) => O::TsTemplate,
-                    T::Kw(K::CONFIGURATION) => O::TsConfiguration,
-                    _ => return self.syntax_error(),
-                }
-            }
-            _ => return self.syntax_error(),
-        };
-        self.skip()?;
-        let concurrent = remove_type == O::Index && self.eat_kw(K::CONCURRENTLY)?;
-        let missing_ok = self.tok()? == T::Kw(K::IF_P) && self.tok_n(1)? == T::Kw(K::EXISTS);
-        if missing_ok {
-            self.skip()?;
-            self.skip()?;
-        }
-        let mut objects = vec![self.any_name()?];
-        while self.eat(T::Ch(','))? {
-            objects.push(self.any_name()?);
-        }
-        let behavior = if self.eat_kw(K::CASCADE)? {
-            DropBehavior::Cascade
-        } else {
-            self.eat_kw(K::RESTRICT)?;
-            DropBehavior::Restrict
-        };
-        Ok(DropStmt {
-            objects,
-            remove_type,
-            behavior,
-            missing_ok,
-            concurrent,
-        })
-    }
-
     /// TransactionStmt and TransactionStmtLegacy (BEGIN, END).
     pub(crate) fn transaction_stmt(&mut self) -> Result<TransactionStmt> {
         use TransactionStmtKind as Tk;
@@ -684,14 +222,27 @@ impl Parser<'_, '_> {
         Ok(s)
     }
 
+    /// set_rest
+    pub(crate) fn set_rest(&mut self) -> Result<VariableSetStmt> {
+        self.set_rest_impl(false)
+    }
+
+    /// set_rest_more (FunctionSetResetClause): no transaction modes.
+    pub(crate) fn set_rest_more(&mut self) -> Result<VariableSetStmt> {
+        self.set_rest_impl(true)
+    }
+
     /// set_rest / set_rest_more / generic_set
-    fn set_rest(&mut self) -> Result<VariableSetStmt> {
+    fn set_rest_impl(&mut self, more: bool) -> Result<VariableSetStmt> {
         use VariableSetKind as V;
         let n = self.tok_n(1)?;
         let special = !var_name_follows(n);
         match self.tok()? {
             T::Kw(K::TRANSACTION) if special => {
                 self.skip()?;
+                if more && !self.kw(K::SNAPSHOT)? {
+                    return self.syntax_error();
+                }
                 if self.eat_kw(K::SNAPSHOT)? {
                     let (s, l) = self.sconst()?;
                     return Ok(set_stmt(
@@ -706,7 +257,7 @@ impl Parser<'_, '_> {
                 s.jumble_args = true;
                 return Ok(s);
             }
-            T::Kw(K::SESSION) if n == T::Kw(K::CHARACTERISTICS) => {
+            T::Kw(K::SESSION) if n == T::Kw(K::CHARACTERISTICS) && !more => {
                 self.skip()?;
                 self.skip()?;
                 self.expect_kw(K::AS)?;
@@ -802,6 +353,24 @@ impl Parser<'_, '_> {
             _ => {}
         }
         // generic_set | var_name FROM CURRENT_P
+        let name = self.var_name()?;
+        if self.eat_kw(K::FROM)? {
+            self.expect_kw(K::CURRENT_P)?;
+            return Ok(set_stmt(V::Current, &name, Vec::new(), -1));
+        }
+        self.generic_set_rest(name)
+    }
+
+    /// generic_set
+    pub(crate) fn generic_set(&mut self) -> Result<VariableSetStmt> {
+        let name = self.var_name()?;
+        self.generic_set_rest(name)
+    }
+
+    /// generic_set after var_name.
+    fn generic_set_rest(&mut self, name: String) -> Result<VariableSetStmt> {
+        use VariableSetKind as V;
+| var_name FROM CURRENT_P
         let name = self.var_name()?;
         if self.eat_kw(K::FROM)? {
             self.expect_kw(K::CURRENT_P)?;
@@ -953,6 +522,22 @@ impl Parser<'_, '_> {
             _ => self.var_name()?,
         };
         Ok(set_stmt(V::Reset, &name, Vec::new(), -1))
+    }
+
+    /// generic_reset: var_name | ALL
+    pub(crate) fn generic_reset(&mut self) -> Result<VariableSetStmt> {
+        if self.eat_kw(K::ALL)? {
+            return Ok(VariableSetStmt {
+                kind: VariableSetKind::ResetAll,
+                name: None,
+                args: Vec::new(),
+                jumble_args: false,
+                is_local: false,
+                location: -1,
+            });
+        }
+        let name = self.var_name()?;
+        Ok(set_stmt(VariableSetKind::Reset, &name, Vec::new(), -1))
     }
 
     /// Skip two tokens, return `name`.

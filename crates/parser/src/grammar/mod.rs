@@ -379,16 +379,21 @@ impl<'a> Parser<'a, '_> {
     }
 
     /// stmt (plus TransactionStmtLegacy): dispatch on the first token.
-    fn stmt(&mut self) -> Result<Stmt> {
-        Ok(match self.tok()? {
-            T::Kw(K::SELECT | K::VALUES | K::TABLE) | T::Ch('(') => {
-                Stmt::Select(Box::new(self.select_stmt()?))
+    pub(crate) fn stmt(&mut self) -> Result<Stmt> {
+        let t = self.tok()?;
+        let n = self.tok_n(1)?;
+        Ok(match t {
+            T::Kw(K::SELECT | K::VALUES | K::TABLE | K::WITH) | T::Ch('(') => {
+                self.select_or_with_stmt()?
             }
-            T::Kw(K::INSERT) => Stmt::Insert(Box::new(self.insert_stmt()?)),
-            T::Kw(K::UPDATE) => Stmt::Update(Box::new(self.update_stmt()?)),
-            T::Kw(K::DELETE_P) => Stmt::Delete(Box::new(self.delete_stmt()?)),
-            T::Kw(K::CREATE) => Stmt::Create(Box::new(self.create_stmt()?)),
-            T::Kw(K::DROP) => Stmt::Drop(self.drop_stmt()?),
+            T::Kw(K::INSERT) => Stmt::Insert(Box::new(self.insert_stmt(None)?)),
+            T::Kw(K::UPDATE) => Stmt::Update(Box::new(self.update_stmt(None)?)),
+            T::Kw(K::DELETE_P) => Stmt::Delete(Box::new(self.delete_stmt(None)?)),
+            T::Kw(K::MERGE) => Stmt::Merge(Box::new(self.merge_stmt(None)?)),
+            T::Kw(K::CREATE) => self.create_stmt()?,
+            T::Kw(K::ALTER) => self.alter_stmt()?,
+            T::Kw(K::DROP) => self.drop_stmt()?,
+            T::Kw(K::PREPARE) if n != T::Kw(K::TRANSACTION) => self.prepare_stmt()?,
             T::Kw(
                 K::ABORT_P
                 | K::BEGIN_P
@@ -400,9 +405,35 @@ impl<'a> Parser<'a, '_> {
                 | K::RELEASE
                 | K::PREPARE,
             ) => Stmt::Transaction(self.transaction_stmt()?),
+            T::Kw(K::SET) if n == T::Kw(K::CONSTRAINTS) => self.constraints_set_stmt()?,
             T::Kw(K::SET) => Stmt::VariableSet(self.variable_set_stmt()?),
             T::Kw(K::RESET) => Stmt::VariableSet(self.variable_reset_stmt()?),
             T::Kw(K::SHOW) => Stmt::VariableShow(self.variable_show_stmt()?),
+            T::Kw(K::GRANT | K::REVOKE) => self.grant_stmt()?,
+            T::Kw(K::COPY) => self.copy_stmt()?,
+            T::Kw(K::VACUUM) => self.vacuum_stmt()?,
+            T::Kw(K::ANALYZE | K::ANALYSE) => self.analyze_stmt()?,
+            T::Kw(K::EXPLAIN) => self.explain_stmt()?,
+            T::Kw(K::CLUSTER | K::REPACK) => self.repack_stmt()?,
+            T::Kw(K::REINDEX) => self.reindex_stmt()?,
+            T::Kw(K::TRUNCATE) => self.truncate_stmt()?,
+            T::Kw(K::COMMENT) => self.comment_stmt()?,
+            T::Kw(K::SECURITY) => self.sec_label_stmt()?,
+            T::Kw(K::LOCK_P) => self.lock_stmt()?,
+            T::Kw(K::EXECUTE) => self.execute_stmt()?,
+            T::Kw(K::DEALLOCATE) => self.deallocate_stmt()?,
+            T::Kw(K::DECLARE) => self.declare_cursor_stmt()?,
+            T::Kw(K::FETCH | K::MOVE) => self.fetch_stmt()?,
+            T::Kw(K::CLOSE) => self.close_portal_stmt()?,
+            T::Kw(K::LISTEN | K::UNLISTEN | K::NOTIFY | K::LOAD | K::CHECKPOINT | K::DISCARD) => {
+                self.misc_stmt()?
+            }
+            T::Kw(K::DO) => self.do_stmt()?,
+            T::Kw(K::CALL) => self.call_stmt()?,
+            T::Kw(K::REFRESH) => self.refresh_mat_view_stmt()?,
+            T::Kw(K::REASSIGN) => self.reassign_owned_stmt()?,
+            T::Kw(K::IMPORT_P) => self.import_foreign_schema_stmt()?,
+            T::Kw(K::WAIT) => self.wait_stmt()?,
             _ => return self.syntax_error(),
         })
     }

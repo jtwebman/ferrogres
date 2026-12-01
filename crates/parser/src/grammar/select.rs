@@ -772,7 +772,7 @@ impl Parser<'_, '_> {
     }
 
     /// makeRangeVar / makeRangeVarFromQualifiedName
-    fn qualified_name_from(
+    pub(crate) fn qualified_name_from(
         &self,
         name: String,
         ind: Vec<IndirectionEl>,
