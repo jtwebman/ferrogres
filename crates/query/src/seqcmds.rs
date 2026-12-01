@@ -1353,6 +1353,19 @@ fn alter_table_identity(
     if cx.cat.rel(relid).unwrap().relkind != b'r' {
         return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
     }
+    // Only statements that touch identity or serial columns run step by
+    // step; the rest keep tablecmds' phases.
+    let needs = stmt.cmds.iter().any(|c| match c.subtype {
+        T::AddIdentity | T::SetIdentity | T::DropIdentity => true,
+        T::AddColumn => matches!(&c.def, Some(Node::ColumnDef(d)) if is_identity_or_serial(d)),
+        _ => cx
+            .cat
+            .attribute_by_name(relid, c.name.as_deref().unwrap_or_default())
+            .is_some_and(|a| a.attidentity != 0),
+    });
+    if !needs {
+        return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
+    }
     check_alter_target(cx, ctx, relid, false)?;
     let mut cur: Option<CatalogSnapshot> = None;
     for cmd in &stmt.cmds {
