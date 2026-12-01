@@ -430,7 +430,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
 
 ### P1-54 query — SQL/JSON and json functions needing the executor
-- status: doing (slice 1: json SRFs/builders/aggregates/subscripting, agent p1-json-exec; SQL/JSON constructors+JSON_TABLE later)
+- status: doing (slice 1 done; slice 2: SQL/JSON constructors, IS JSON, JSON_EXISTS/QUERY/VALUE, JSON_TABLE — agent p1-sqljson)
 - deps: P1-45, P1-42
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
@@ -842,6 +842,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-54 slice 1 json executor (`exec/jsonfuncs.rs`): json/jsonb SRFs (each/array_elements/object_keys, jsonb_path_query[_tz], populate/to_record[set] with column definition lists), jsonb_path_* scalars, to_json/to_jsonb/row_to_json/array_to_json via ToJsonHooks, json[b]_build_*/object, json[b]_agg/object_agg (+strict/unique, as window fns), jsonb subscripting incl. UPDATE assignment; analyzer: coldef lists (`RangeTblFunction.coldefs`, not yet in stored trees), record SRFs in the select list, `(f(x)).col`, `(x).name` as `name(x)`; anonymous records carry column names (record trailer format changed). `tests/sql/json_exec.sql` 2,495 stmts of json/jsonb/jsonb_jsonpath 0 diffs (both protocols); 27 stmts left (GIN, pg_column_size, row_security_active, jsonpath precision WARNINGs in types).
 - P1-96 MERGE: all WHEN forms (MATCHED / NOT MATCHED [BY TARGET|SOURCE], conditions, DO NOTHING), INSERT forms, stock's analysis errors and per-action ACLs, target joined to source (inner/right/left/full by actions), first matching action wins, triggers in stock's order, constraints, partition routing + cross-partition UPDATE, RETURNING with merge_action(), `MERGE n`, EXPLAIN `Merge on` + ANALYZE Tuples line, PREPARE and PL/pgSQL. `tests/sql/merge.sql` (most of upstream merge.sql) 0 diffs.
 - **pg_regress 40/243** (full `check.sh --regress` after 10 merges: streaming, FKs, extensions/citext, partitioning + pruning, domains/uuidv7, pg_trgm, EXPLAIN ANALYZE, PREPARE, LIKE/COLLATE). Files fail on any missing feature, so the count lags the work.
 - P1-95 column COLLATE (CREATE/ALTER TABLE, `\d`), explicit-collation mismatch error, pg_collation_for; CREATE TABLE LIKE (`query/likeclause.rs`: defaults, identity, constraints, indexes, comments; named NOT NULL kept); CREATE/ALTER/DROP COLLATION + regcollation, pg_collation_actual_version; ALTER OWNER resolves the role first like stock. `tests/sql/like_collate.sql` 0 diffs. Non-C locales still compare as C.
