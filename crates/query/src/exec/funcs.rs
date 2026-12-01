@@ -45,7 +45,11 @@ impl<'b> FnCx<'_, 'b> {
 
     /// A variadic "any" call's arguments from `first` on: with `VARIADIC`
     /// the array's elements and their type, `None` if the array is NULL.
-    pub(super) fn variadic_args(&self, a: &[Option<Datum>], first: usize) -> Result<Option<(Row, Vec<Oid>)>> {
+    pub(super) fn variadic_args(
+        &self,
+        a: &[Option<Datum>],
+        first: usize,
+    ) -> Result<Option<(Row, Vec<Oid>)>> {
         if !self.variadic {
             return Ok(Some((a[first..].to_vec(), self.argtypes[first..].to_vec())));
         }

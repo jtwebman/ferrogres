@@ -1115,7 +1115,11 @@ impl ParseState<'_> {
         let mut upper = Vec::new();
         for a in ind {
             if a.is_slice || a.uidx.is_none() {
-                let loc = a.uidx.as_ref().or(a.lidx.as_ref()).map_or(-1, |n| n.location());
+                let loc = a
+                    .uidx
+                    .as_ref()
+                    .or(a.lidx.as_ref())
+                    .map_or(-1, |n| n.location());
                 return Err(self.pos(
                     error!(
                         sqlstate::DATATYPE_MISMATCH,
@@ -1129,7 +1133,10 @@ impl ParseState<'_> {
             let target = if t != UNKNOWN {
                 let mut found = UNKNOWN;
                 for tg in [INT4, TEXT] {
-                    if self.cx.can_coerce_type(&[t], &[tg], CoercionContext::Implicit) {
+                    if self
+                        .cx
+                        .can_coerce_type(&[t], &[tg], CoercionContext::Implicit)
+                    {
                         if found != UNKNOWN {
                             return Err(self.pos(
                                 error!(

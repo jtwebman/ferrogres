@@ -87,7 +87,7 @@ impl ToJsonHooks for Hooks<'_, '_> {
             )
         })?;
         let (f, _) = super::expr::function(cat, c.castfunc)?;
-        Ok(String::from_utf8_lossy(f(&[d.clone()])?.as_bytes()).into_owned())
+        Ok(String::from_utf8_lossy(f(std::slice::from_ref(d))?.as_bytes()).into_owned())
     }
 }
 
@@ -205,12 +205,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let Some(args) = any_args(cx, a)? else {
                 return Ok(None);
             };
-            jb(&tj::jsonb_build_object(
-                &args,
-                false,
-                false,
-                &Hooks(cx.io),
-            )?)
+            jb(&tj::jsonb_build_object(&args, false, false, &Hooks(cx.io))?)
         }),
         "jsonb_build_array_noargs" => Scalar(|_, _| jb(&Jv::Array(vec![]))),
         "jsonb_build_object_noargs" => Scalar(|_, _| jb(&Jv::Object(vec![]))),
@@ -268,23 +263,43 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "jsonb_array_elements_text" => Set(|_, a| {
             let v = jf::array_elements_text(&jv(a, 0)?)?;
-            rows(v.into_iter().map(|x| vec![opt_text(x)]).collect::<Vec<Row>>())
+            rows(
+                v.into_iter()
+                    .map(|x| vec![opt_text(x)])
+                    .collect::<Vec<Row>>(),
+            )
         }),
         "json_array_elements" => Set(|_, a| {
             let v = tj::funcs::array_elements(str_of(arg(a, 0)), false)?;
-            rows(v.into_iter().map(|x| vec![opt_text(x)]).collect::<Vec<Row>>())
+            rows(
+                v.into_iter()
+                    .map(|x| vec![opt_text(x)])
+                    .collect::<Vec<Row>>(),
+            )
         }),
         "json_array_elements_text" => Set(|_, a| {
             let v = tj::funcs::array_elements(str_of(arg(a, 0)), true)?;
-            rows(v.into_iter().map(|x| vec![opt_text(x)]).collect::<Vec<Row>>())
+            rows(
+                v.into_iter()
+                    .map(|x| vec![opt_text(x)])
+                    .collect::<Vec<Row>>(),
+            )
         }),
         "jsonb_object_keys" => Set(|_, a| {
             let v = jf::object_keys(&jv(a, 0)?)?;
-            rows(v.into_iter().map(|k| vec![Some(text(k))]).collect::<Vec<Row>>())
+            rows(
+                v.into_iter()
+                    .map(|k| vec![Some(text(k))])
+                    .collect::<Vec<Row>>(),
+            )
         }),
         "json_object_keys" => Set(|_, a| {
             let v = tj::funcs::object_keys(str_of(arg(a, 0)))?;
-            rows(v.into_iter().map(|k| vec![Some(text(k))]).collect::<Vec<Row>>())
+            rows(
+                v.into_iter()
+                    .map(|k| vec![Some(text(k))])
+                    .collect::<Vec<Row>>(),
+            )
         }),
         // populate_record_worker with soft errors: false instead of raising
         "jsonb_populate_record_valid" => Scalar(|cx, a| {
@@ -324,14 +339,8 @@ fn json_each(a: &[Option<Datum>], as_text: bool) -> Result<Rows> {
 /// `jsonb_path_query[_tz]`.
 fn path_query(cx: &FnCx, a: &[Option<Datum>], tz: bool) -> Result<Rows> {
     let silent = arg(a, 3).as_bool();
-    let items = types::jsonpath::exec::path_query(
-        arg(a, 0),
-        arg(a, 1),
-        arg(a, 2),
-        silent,
-        tz,
-        cx.io.dt,
-    )?;
+    let items =
+        types::jsonpath::exec::path_query(arg(a, 0), arg(a, 1), arg(a, 2), silent, tz, cx.io.dt)?;
     rows(
         items
             .iter()
@@ -502,7 +511,10 @@ impl Js {
                     Err(param_err("cannot call %s on a scalar", funcname))
                 }
             }
-            Js::V(Jv::Object(p)) => Ok(p.iter().map(|(k, v)| (k.clone(), Js::V(v.clone()))).collect()),
+            Js::V(Jv::Object(p)) => Ok(p
+                .iter()
+                .map(|(k, v)| (k.clone(), Js::V(v.clone())))
+                .collect()),
             Js::V(Jv::Array(_)) => Err(param_err("cannot call %s on an array", funcname)),
             Js::V(_) => Err(param_err("cannot call %s on a scalar", funcname)),
         }
@@ -597,7 +609,11 @@ fn populate_field(
 }
 
 fn malformed_array() -> PgError {
-    error!(sqlstate::INVALID_TEXT_REPRESENTATION, "malformed JSON array").detail(
+    error!(
+        sqlstate::INVALID_TEXT_REPRESENTATION,
+        "malformed JSON array"
+    )
+    .detail(
         "Multidimensional arrays must have sub-arrays with matching dimensions.",
         vec![],
     )
@@ -613,8 +629,10 @@ fn populate_array(
 ) -> Result<Option<Datum>> {
     let et = io.cat.element_type(typid);
     if !js.is_array() {
-        return Err(error!(sqlstate::INVALID_TEXT_REPRESENTATION, "expected JSON array")
-            .hint("See the value of key \"%s\".", errors::args![colname]));
+        return Err(
+            error!(sqlstate::INVALID_TEXT_REPRESENTATION, "expected JSON array")
+                .hint("See the value of key \"%s\".", errors::args![colname]),
+        );
     }
     // The nesting depth is that of the first elements.
     let mut ndims = 1;
@@ -685,12 +703,7 @@ fn populate_array(
 }
 
 /// `populate_composite`: `defaultval` supplies the fields the JSON lacks.
-fn populate_composite(
-    io: &IoCx,
-    typid: Oid,
-    js: &Js,
-    defaultval: Option<&Datum>,
-) -> Result<Datum> {
+fn populate_composite(io: &IoCx, typid: Oid, js: &Js, defaultval: Option<&Datum>) -> Result<Datum> {
     let fields = js.object("populate_composite")?;
     let row = RowDesc::of(io, typid, defaultval)?;
     populate_record_value(io, &row, defaultval, &fields)
@@ -776,7 +789,11 @@ fn populate_record_value(
             vals[i] = None;
             continue;
         }
-        let f = fields.iter().rev().find(|(k, _)| *k == at.name).map(|x| &x.1);
+        let f = fields
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == at.name)
+            .map(|x| &x.1);
         if defaultval.is_some() && f.is_none() {
             continue;
         }
@@ -822,9 +839,15 @@ fn target(cx: &FnCx, funcname: &str, base: Option<&Datum>) -> Result<Target> {
                 );
                 let args = errors::args![n as i32, cx.coldefs.len() as i32];
                 return Err(if n == 1 {
-                    e.detail("Returned row contains %d attribute, but query expects %d.", args)
+                    e.detail(
+                        "Returned row contains %d attribute, but query expects %d.",
+                        args,
+                    )
                 } else {
-                    e.detail("Returned row contains %d attributes, but query expects %d.", args)
+                    e.detail(
+                        "Returned row contains %d attributes, but query expects %d.",
+                        args,
+                    )
                 });
             }
             for (i, (a, c)) in row.desc.iter().zip(cx.coldefs).enumerate() {
@@ -863,12 +886,7 @@ fn input_js(a: &[Option<Datum>], i: usize, is_jsonb: bool) -> Result<Js> {
 
 /// One output row for `fields`: the record's columns, or (`scalar`) the
 /// record itself.
-fn record_row(
-    cx: &FnCx,
-    t: &Target,
-    base: Option<&Datum>,
-    fields: &[(String, Js)],
-) -> Result<Row> {
+fn record_row(cx: &FnCx, t: &Target, base: Option<&Datum>, fields: &[(String, Js)]) -> Result<Row> {
     let io = cx.io;
     match t {
         Target::Coldefs(cols) => {
@@ -906,7 +924,12 @@ fn null_row(cx: &FnCx, t: &Target, base: Option<&Datum>) -> Result<Row> {
 }
 
 /// `json[b]_populate_record` (`have_base`) and `json[b]_to_record`.
-fn populate_record(cx: &FnCx, a: &[Option<Datum>], is_jsonb: bool, have_base: bool) -> Result<Rows> {
+fn populate_record(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    is_jsonb: bool,
+    have_base: bool,
+) -> Result<Rows> {
     let funcname = match (is_jsonb, have_base) {
         (false, true) => "json_populate_record",
         (true, true) => "jsonb_populate_record",

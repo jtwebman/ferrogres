@@ -275,7 +275,10 @@ impl SetCall {
                 let rf = rf.clone();
                 Box::new(rows.map(move |r| {
                     Ok(vec![Some(super::record::form(
-                        rf.typid, &rf.desc, &rf.trailer, &r?,
+                        rf.typid,
+                        &rf.desc,
+                        &rf.trailer,
+                        &r?,
                     )?)])
                 }))
             }
@@ -441,6 +444,10 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
 pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
     match implementation(cat, funcid)? {
         (Impl::Builtin(f), strict) => Ok((f, strict)),
+        // json/jsonb comparison and hashing: registered in the full form too
+        (Impl::Full(_), strict) if cat.builtin(funcid).is_some() => {
+            Ok((cat.builtin(funcid).unwrap(), strict))
+        }
         // range and enum comparisons: the catalog-free versions
         (_, strict)
             if cat
@@ -884,13 +891,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 slice: !r.reflowerindexpr.is_empty(),
                 assign: r.refassgnexpr.as_ref().map(c).transpose()?,
                 elem: elem_info(cat, r.refelemtype)?,
-                jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript) == Some(JSONB_SUBSCRIPT_HANDLER))
-                    .then(|| {
-                        r.refupperindexpr
-                            .iter()
-                            .map(|e| e.as_ref().is_some_and(|e| e.typ() == types::typoid::INT4))
-                            .collect()
-                    }),
+                jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript)
+                    == Some(JSONB_SUBSCRIPT_HANDLER))
+                .then(|| {
+                    r.refupperindexpr
+                        .iter()
+                        .map(|e| e.as_ref().is_some_and(|e| e.typ() == types::typoid::INT4))
+                        .collect()
+                }),
             }))
         }
         Expr::CoerceToDomain(d) => {
@@ -1475,10 +1483,7 @@ impl SubscriptState {
                 Some(v) => path.push(String::from_utf8_lossy(v.as_bytes()).into_owned()),
             }
         }
-        let src = container
-            .as_ref()
-            .map(jsonb::from_datum)
-            .transpose()?;
+        let src = container.as_ref().map(jsonb::from_datum).transpose()?;
         let Some(assign) = &self.assign else {
             let v = src.unwrap();
             return jf::get_path(&v, &path)
