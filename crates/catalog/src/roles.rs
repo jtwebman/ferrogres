@@ -205,6 +205,7 @@ impl CatalogSnapshot {
 
     /// A new `pg_auth_members` row and its `pg_shdepend` entry on the
     /// grantor (`AddRoleMems`).
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_auth_member(
         &self,
         x: &Transaction,
@@ -271,6 +272,7 @@ impl CatalogSnapshot {
 
     /// `shdepAddDependency` / `shdepDropDependency` for roles named in an
     /// ACL (`updateAclDependencies`).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_acl_dependencies(
         &self,
         x: &Transaction,
@@ -431,7 +433,7 @@ impl CatalogSnapshot {
         Ok(self
             .scan_raw(x, PG_SHDEPEND, 7)?
             .into_iter()
-            .filter(|v| o(&v, 4) == PG_AUTHID && o(&v, 5) == role)
+            .filter(|v| o(v, 4) == PG_AUTHID && o(v, 5) == role)
             .map(|v| {
                 (
                     o(&v, 0),
