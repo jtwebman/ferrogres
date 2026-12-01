@@ -201,6 +201,15 @@ impl CatalogSnapshot {
     fn inherited_not_nulls(&self, child: Oid, parent: Oid) -> Vec<Oid> {
         let mut out = Vec::new();
         for pc in self.constraints_of(parent) {
+            // CHECK constraints match by name.
+            if pc.contype == b'c'
+                && !pc.connoinherit
+                && let Some(c) = self
+                    .constraints_of(child)
+                    .find(|c| c.contype == b'c' && c.conname == pc.conname)
+            {
+                out.push(c.oid);
+            }
             if pc.contype != b'n' || pc.connoinherit {
                 continue;
             }
@@ -659,7 +668,12 @@ impl CatalogSnapshot {
     }
 
     /// Delete a constraint row and its dependency/comment rows.
-    fn remove_constraint(&self, x: &Transaction, rows: &mut crate::Rows, con: Oid) -> Result<()> {
+    pub(crate) fn remove_constraint(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        con: Oid,
+    ) -> Result<()> {
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         self.delete_where(x, PG_CONSTRAINT, 1, |v| o(v, 0) == con)?;
         self.forget_objects(x, &[(PG_CONSTRAINT, con, 0)])?;

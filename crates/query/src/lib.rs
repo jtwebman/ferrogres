@@ -80,6 +80,7 @@
 pub mod aclchk;
 pub mod analyze;
 mod comment;
+mod constraints;
 pub mod copy;
 pub mod exec;
 pub mod explain;

@@ -65,7 +65,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     };
     let mut notices = Vec::new();
     let catalog = match stmt {
-        Stmt::Index(s) => define_index(&cx, s, ctx, &mut notices)?,
+        Stmt::Index(s) => define_index(&cx, s, ctx, &mut notices, false)?,
         Stmt::Reindex(s) => reindex(&cx, s, ctx, &mut notices)?,
         Stmt::Drop(d) => drop_index(&cx, d, ctx, &mut notices)?,
         _ => unreachable!(),
@@ -96,12 +96,20 @@ fn choose_relation_name(
     name2: &str,
     label: &str,
     nsp: Oid,
+    isconstraint: bool,
 ) -> String {
     let mut pass = 0;
     let mut modlabel = label.to_string();
     loop {
         let n = catalog_make_object_name(name1, name2, &modlabel);
-        if cat.rel_by_name(&n, nsp).is_none() {
+        if cat.rel_by_name(&n, nsp).is_none()
+            && !(isconstraint
+                && cat
+                    .rows
+                    .constraint
+                    .iter()
+                    .any(|k| k.conname == n && k.connamespace == nsp))
+        {
             return n;
         }
         pass += 1;
@@ -263,7 +271,7 @@ fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
 
 /// What an expression or predicate depends on: the table's columns and
 /// the rest (`find_expr_references_walker`).
-fn deps_of(cat: &CatalogSnapshot, relid: Oid, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
+pub(crate) fn deps_of(cat: &CatalogSnapshot, relid: Oid, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
     let mut out = crate::utility::expr_references(cat, e)?;
     for v in e.vars() {
         out.push((PG_CLASS, relid, v.varattno as i32));
@@ -274,11 +282,13 @@ fn deps_of(cat: &CatalogSnapshot, relid: Oid, e: &Expr) -> Result<Vec<(Oid, Oid,
 }
 
 /// `DefineIndex` (no constraint).
-fn define_index(
+/// `alter`: an ALTER TABLE ADD CONSTRAINT (`is_alter_table`).
+pub(crate) fn define_index(
     cx: &Cx,
     stmt: &ast::IndexStmt,
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
+    alter: bool,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
@@ -332,8 +342,8 @@ fn define_index(
             "cannot create indexes on temporary tables of other sessions"
         ));
     }
-    if stmt.primary || stmt.isconstraint || !stmt.exclude_op_names.is_empty() {
-        return Err(not_supported("index constraints"));
+    if !stmt.exclude_op_names.is_empty() || stmt.iswithoutoverlaps {
+        return Err(not_supported("exclusion constraints"));
     }
     let namespace = rel.relnamespace;
     let tablespace = crate::utility::relation_tablespace(
@@ -345,12 +355,24 @@ fn define_index(
     let colnames = index_column_names(&all);
     let name = match &stmt.idxname {
         Some(n) => n.clone(),
+        None if stmt.primary => {
+            choose_relation_name(cat, &rel.relname, "", "pkey", namespace, true)
+        }
+        None if stmt.isconstraint => choose_relation_name(
+            cat,
+            &rel.relname,
+            &index_name_addition(&colnames),
+            "key",
+            namespace,
+            true,
+        ),
         None => choose_relation_name(
             cat,
             &rel.relname,
             &index_name_addition(&colnames),
             "idx",
             namespace,
+            false,
         ),
     };
     let am = stmt.access_method.as_deref().unwrap_or("btree");
@@ -586,6 +608,38 @@ fn define_index(
         }
         columns.push(col);
     }
+    if stmt.primary {
+        // index_check_primary_key
+        if alter && cat.indexes_of(relid).any(|i| i.indisprimary) {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "multiple primary keys for table \"%s\" are not allowed", &rel.relname
+            ));
+        }
+        if stmt.nulls_not_distinct {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "primary keys cannot use NULLS NOT DISTINCT indexes"
+            ));
+        }
+        for c in &columns[..nkey] {
+            if c.attnum == 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "primary keys cannot be expressions"
+                ));
+            }
+            if let Some(a) = cat.attribute(relid, c.attnum)
+                && c.attnum > 0
+                && !a.attnotnull
+            {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "primary key column \"%s\" is not marked NOT NULL", &a.attname
+                ));
+            }
+        }
+    }
     // index_create: the name must be free.
     if cat.rel_by_name(&name, namespace).is_some() {
         if stmt.if_not_exists {
@@ -616,7 +670,7 @@ fn define_index(
         None => Vec::new(),
     };
     let def = CreateIndex {
-        name,
+        name: name.clone(),
         heap: relid,
         columns,
         nkeyatts: nkey,
@@ -628,6 +682,12 @@ fn define_index(
         pred_deps,
         options,
         tablespace,
+        constraint: stmt.isconstraint.then(|| catalog::IndexConstraint {
+            name: name.clone(),
+            primary: stmt.primary,
+            deferrable: stmt.deferrable,
+            initdeferred: stmt.initdeferred,
+        }),
     };
     let x = ctx.xact;
     let (index, snap) = cat.create_index(x, &def)?;

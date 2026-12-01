@@ -144,7 +144,11 @@ fn copy(cat: &CatalogSnapshot) -> CatalogSnapshot {
 
 /// Run `plan` (no parameters, no WITH) against catalogs `cat` with a
 /// fresh snapshot of the transaction: the result rows.
-fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec<Option<Datum>>>> {
+pub(crate) fn run_plan(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    plan: Plan,
+) -> Result<Vec<Vec<Option<Datum>>>> {
     let planned = crate::plan::Planned {
         plan,
         nparams: 0,

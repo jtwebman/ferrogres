@@ -276,12 +276,23 @@ pub(crate) fn clip(s: &str, mut n: usize) -> &str {
 
 /// indexcmds.c `makeObjectName`.
 pub(crate) fn make_object_name(name1: &str, name2: &str, label: &str) -> String {
-    let avail = NAMEDATALEN - 1 - (1 + label.len() + 1);
+    let overhead =
+        if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
+    let avail = NAMEDATALEN - 1 - overhead;
     let (mut n1, mut n2) = (name1.len(), name2.len());
     while n1 + n2 > avail {
         if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
     }
-    format!("{}_{}_{}", clip(name1, n1), clip(name2, n2), label)
+    let mut s = clip(name1, n1).to_string();
+    if !name2.is_empty() {
+        s.push('_');
+        s.push_str(clip(name2, n2));
+    }
+    if !label.is_empty() {
+        s.push('_');
+        s.push_str(label);
+    }
+    s
 }
 
 /// The system columns every heap has (heap.c `SysAtt`): name, attnum,

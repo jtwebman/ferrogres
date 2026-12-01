@@ -346,6 +346,7 @@ pub(crate) enum ExprKind {
     WindowFrameGroups,
     IndexExpression,
     IndexPredicate,
+    CheckConstraint,
 }
 
 impl ExprKind {
@@ -372,6 +373,7 @@ impl ExprKind {
             ExprKind::ColumnDefault => "DEFAULT",
             ExprKind::IndexExpression => "index expression",
             ExprKind::IndexPredicate => "index predicate",
+            ExprKind::CheckConstraint => "CHECK",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -471,6 +473,10 @@ impl ParseState<'_> {
             ExprKind::IndexPredicate => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in index predicates"
+            ),
+            ExprKind::CheckConstraint => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in check constraints"
             ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
