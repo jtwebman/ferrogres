@@ -53,9 +53,16 @@ pub fn handles(stmt: &Stmt) -> bool {
         | Stmt::CreateOpFamily(_)
         | Stmt::AlterOpFamily(_) => true,
         Stmt::Drop(d) => is_op_type(d.remove_type),
-        Stmt::Rename(r) => matches!(r.rename_type, ObjectType::Opclass | ObjectType::Opfamily),
-        Stmt::AlterOwner(a) => is_op_type(a.object_type),
-        Stmt::AlterObjectSchema(a) => is_op_type(a.object_type),
+        Stmt::Rename(r) => {
+            matches!(r.rename_type, ObjectType::Opclass | ObjectType::Opfamily)
+                || crate::tsearchcmds::is_ts_type(r.rename_type)
+        }
+        Stmt::AlterOwner(a) => {
+            is_op_type(a.object_type) || crate::tsearchcmds::is_ts_type(a.object_type)
+        }
+        Stmt::AlterObjectSchema(a) => {
+            is_op_type(a.object_type) || crate::tsearchcmds::is_ts_type(a.object_type)
+        }
         _ => false,
     }
 }
@@ -72,6 +79,15 @@ fn tag(stmt: &Stmt) -> &'static str {
         "ALTER OPERATOR FAMILY",
     ];
     match stmt {
+        Stmt::Rename(r) if crate::tsearchcmds::is_ts_type(r.rename_type) => {
+            crate::tsearchcmds::alter_tag(r.rename_type)
+        }
+        Stmt::AlterOwner(a) if crate::tsearchcmds::is_ts_type(a.object_type) => {
+            crate::tsearchcmds::alter_tag(a.object_type)
+        }
+        Stmt::AlterObjectSchema(a) if crate::tsearchcmds::is_ts_type(a.object_type) => {
+            crate::tsearchcmds::alter_tag(a.object_type)
+        }
         Stmt::Define(_) => "CREATE OPERATOR",
         Stmt::AlterOperator(_) => "ALTER OPERATOR",
         Stmt::CreateOpClass(_) => "CREATE OPERATOR CLASS",
@@ -132,7 +148,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 // --- lookups ----------------------------------------------------------------
 
 /// `NameListToString`.
-fn name_list(n: &[String]) -> String {
+pub(crate) fn name_list(n: &[String]) -> String {
     n.join(".")
 }
 
@@ -144,12 +160,12 @@ fn oid_datum(o: Oid) -> Option<Datum> {
     Some(Datum::from_oid(o))
 }
 
-fn names_ref(n: &[String]) -> Vec<&str> {
+pub(crate) fn names_ref(n: &[String]) -> Vec<&str> {
     n.iter().map(String::as_str).collect()
 }
 
 /// `QualifiedNameGetCreationNamespace`.
-fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
+pub(crate) fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
     let (schema, name) = cx.cat.deconstruct_qualified_name(&names_ref(names))?;
     let ns = match schema {
         Some(s) => cx.cat.lookup_explicit_namespace(cx.sp, s, false)?.unwrap(),
@@ -165,7 +181,7 @@ fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
 
 /// `object_aclcheck(NamespaceRelationId, ns, GetUserId(), ACL_CREATE)`
 /// and the error for a denial.
-fn check_schema_create(cat: &CatalogSnapshot, ctx: &QueryCtx, ns: Oid) -> Result<()> {
+pub(crate) fn check_schema_create(cat: &CatalogSnapshot, ctx: &QueryCtx, ns: Oid) -> Result<()> {
     if ctx.superuser
         || ctx.session.temp_namespace(ctx.xact) == Some(ns)
         || cat.object_aclcheck(PG_NAMESPACE_RELID, ns, ctx.role, ACL_CREATE)
@@ -196,7 +212,7 @@ fn check_type_usage(cx: &Cx, ctx: &QueryCtx, typ: Oid) -> Result<()> {
 }
 
 /// `LookupFuncName` with exact argument types.
-fn lookup_func_name(
+pub(crate) fn lookup_func_name(
     cx: &Cx,
     names: &[String],
     argtypes: &[Oid],
@@ -233,7 +249,7 @@ fn lookup_func_name(
     }
 }
 
-fn rettype(cat: &CatalogSnapshot, f: Oid) -> Oid {
+pub(crate) fn rettype(cat: &CatalogSnapshot, f: Oid) -> Oid {
     cat.proc(f).map_or(0, |p| p.prorettype)
 }
 
@@ -1872,13 +1888,13 @@ fn alter_opfamily(
 
 // --- DROP -----------------------------------------------------------------------
 
-fn schema_missing(cx: &Cx, names: &[String]) -> Option<String> {
+pub(crate) fn schema_missing(cx: &Cx, names: &[String]) -> Option<String> {
     (names.len() >= 2)
         .then(|| names[names.len() - 2].clone())
         .filter(|s| cx.cat.namespace_by_name(s).is_none() && s != "pg_temp")
 }
 
-fn skip(id: &'static str, a: Vec<Arg>) -> PgError {
+pub(crate) fn skip(id: &'static str, a: Vec<Arg>) -> PgError {
     PgError::new(
         errors::Severity::Notice,
         sqlstate::SUCCESSFUL_COMPLETION,
@@ -1916,7 +1932,7 @@ fn operator_skipping(cx: &Cx, owa: &ObjectWithArgs) -> PgError {
     )
 }
 
-fn names_of(n: &Node) -> Vec<String> {
+pub(crate) fn names_of(n: &Node) -> Vec<String> {
     match n {
         Node::List(l) => l
             .iter()
@@ -2047,6 +2063,22 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
             objtype: t,
         }));
     }
+    if let Some(class) = crate::tsearchcmds::class_of(t) {
+        let names = names_of(obj);
+        let Some(id) = crate::tsearchcmds::lookup(cx, class, &names, missing_ok)? else {
+            return Ok(None);
+        };
+        let (name, ns, owner) = crate::tsearchcmds::row_info(cx.cat, class, id);
+        return Ok(Some(Target {
+            class,
+            id,
+            name,
+            ns,
+            owner,
+            am: 0,
+            objtype: t,
+        }));
+    }
     let list = names_of(obj);
     let am = index_am_oid(cx, &list[0])?;
     let class = if t == ObjectType::Opclass {
@@ -2077,6 +2109,15 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
 
 /// `IsThereOpClassInNamespace` / `IsThereOpFamilyInNamespace`.
 fn check_no_opcf_conflict(cx: &Cx, t: &Target, name: &str, ns: Oid) -> Result<()> {
+    if crate::tsearchcmds::is_ts_class(t.class) {
+        return if crate::tsearchcmds::exists_in(cx.cat, t.class, name, ns) {
+            Err(crate::tsearchcmds::namespace_conflict(
+                cx.cat, t.class, name, ns,
+            ))
+        } else {
+            Ok(())
+        };
+    }
     let exists = if t.class == PG_OPCLASS {
         cx.cat.opclass_by_name(t.am, name, ns).is_some()
     } else {
@@ -2105,6 +2146,21 @@ fn check_no_opcf_conflict(cx: &Cx, t: &Target, name: &str, ns: Oid) -> Result<()
     })
 }
 
+/// `alter_op_object` or `alter_ts_object` by class.
+fn alter_any(
+    cat: &CatalogSnapshot,
+    x: &storage::Transaction,
+    class: Oid,
+    id: Oid,
+    vals: &Vec<(&'static str, Option<Datum>)>,
+) -> Result<CatalogSnapshot> {
+    if crate::tsearchcmds::is_ts_class(class) {
+        cat.alter_ts_object(x, class, id, vals)
+    } else {
+        cat.alter_op_object(x, class, id, vals)
+    }
+}
+
 fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapshot> {
     let obj = r
         .object
@@ -2112,18 +2168,28 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
         .ok_or_else(|| not_supported("this ALTER"))?;
     let t = alter_target(cx, r.rename_type, obj, false)?.unwrap();
     if !ctx.superuser {
+        if crate::tsearchcmds::is_ts_class(t.class) && t.owner == 0 {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be superuser to rename %s",
+                Arg::Msg(crate::tsearchcmds::describe(cx, t.class, t.id))
+            ));
+        }
         if !cx.cat.has_privs_of_role(ctx.role, t.owner) {
             return Err(crate::aclchk::not_owner_error(t.objtype, &t.name));
         }
         check_schema_create(cx.cat, ctx, t.ns)?;
     }
     check_no_opcf_conflict(cx, &t, &r.newname, t.ns)?;
-    let col = if t.class == PG_OPCLASS {
+    let col = if crate::tsearchcmds::is_ts_class(t.class) {
+        crate::tsearchcmds::columns(t.class).0
+    } else if t.class == PG_OPCLASS {
         "opcname"
     } else {
         "opfname"
     };
-    cx.cat.alter_op_object(
+    alter_any(
+        cx.cat,
         ctx.xact,
         t.class,
         t.id,
@@ -2180,12 +2246,18 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         }
     }
     let col = match t.class {
+        c if crate::tsearchcmds::is_ts_class(c) => crate::tsearchcmds::columns(c).2,
         PG_OPERATOR => "oprowner",
         PG_OPCLASS => "opcowner",
         _ => "opfowner",
     };
-    cx.cat
-        .alter_op_object(ctx.xact, t.class, t.id, &vec![(col, oid_datum(new))])
+    alter_any(
+        cx.cat,
+        ctx.xact,
+        t.class,
+        t.id,
+        &vec![(col, oid_datum(new))],
+    )
 }
 
 fn alter_schema(
@@ -2220,10 +2292,21 @@ fn alter_schema(
     if new == t.ns {
         return Ok(None);
     }
+    if !ctx.superuser && crate::tsearchcmds::is_ts_class(t.class) && t.owner == 0 {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to set schema of %s",
+            Arg::Msg(crate::tsearchcmds::describe(cx, t.class, t.id))
+        ));
+    }
     if !ctx.superuser && !cx.cat.has_privs_of_role(ctx.role, t.owner) {
         return Err(crate::aclchk::not_owner_error(t.objtype, &t.name));
     }
     let col = match t.class {
+        c if crate::tsearchcmds::is_ts_class(c) => {
+            check_no_opcf_conflict(cx, &t, &t.name, new)?;
+            crate::tsearchcmds::columns(c).1
+        }
         PG_OPERATOR => {
             let o = cx.cat.oper(t.id).unwrap();
             if cx
@@ -2257,7 +2340,8 @@ fn alter_schema(
             "opfnamespace"
         }
     };
-    Ok(Some(cx.cat.alter_op_object(
+    Ok(Some(alter_any(
+        cx.cat,
         ctx.xact,
         t.class,
         t.id,

@@ -100,6 +100,7 @@ mod seqcmds;
 pub mod spi;
 mod tablecmds;
 pub(crate) mod trigger;
+pub mod tsearchcmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;

@@ -83,11 +83,11 @@ fn oper_vals(o: &PgOperator) -> Vals {
     ]
 }
 
-fn o_(v: &[Option<Datum>], i: usize) -> Oid {
+pub(crate) fn o_(v: &[Option<Datum>], i: usize) -> Oid {
     v[i].as_ref().map_or(0, |d| d.as_oid())
 }
 
-fn replace<T>(v: &mut [T], hit: impl Fn(&T) -> bool, new: T) {
+pub(crate) fn replace<T>(v: &mut [T], hit: impl Fn(&T) -> bool, new: T) {
     if let Some(r) = v.iter_mut().find(|r| hit(r)) {
         *r = new;
     }
@@ -95,7 +95,7 @@ fn replace<T>(v: &mut [T], hit: impl Fn(&T) -> bool, new: T) {
 
 /// `recordDependencyOnOwner` (class, object, owner), skipping the
 /// bootstrap superuser.
-fn owner_dep(w: &Writer, class: Oid, objid: Oid, owner: Oid) -> Result<()> {
+pub(crate) fn owner_dep(w: &Writer, class: Oid, objid: Oid, owner: Oid) -> Result<()> {
     if owner == BOOTSTRAP_SUPERUSERID {
         return Ok(());
     }
@@ -115,7 +115,7 @@ fn owner_dep(w: &Writer, class: Oid, objid: Oid, owner: Oid) -> Result<()> {
 }
 
 /// `record_object_address_dependencies`: sorted, without duplicates.
-fn record_deps(
+pub(crate) fn record_deps(
     w: &Writer,
     class: Oid,
     objid: Oid,
