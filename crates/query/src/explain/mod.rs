@@ -279,6 +279,8 @@ struct Shown<'a> {
     proj: Option<(&'a [Expr], &'a Plan, usize)>,
     /// Quals of projections folded into this node.
     quals: Vec<At<'a>>,
+    /// The root of the query level a folded Subquery Scan led into.
+    top: Option<&'a Plan>,
 }
 
 fn has_vars(e: &Expr) -> bool {
@@ -292,6 +294,7 @@ fn has_vars(e: &Expr) -> bool {
 fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let mut proj = None;
     let mut quals = Vec::new();
+    let mut top = None;
     loop {
         match p {
             Plan::Result {
@@ -307,7 +310,10 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 qual, child, level, ..
             } if qual.is_empty() => {
                 p = child;
-                lvl = level.unwrap_or(lvl);
+                if let Some(l) = level {
+                    lvl = *l;
+                    top = Some(&**child);
+                }
             }
             _ => break,
         }
@@ -317,6 +323,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
         lvl,
         proj,
         quals,
+        top,
     }
 }
 
@@ -372,6 +379,8 @@ pub(crate) struct Ex<'a> {
     /// (level, rti) → (tuples, rows) of costed table scans.
     rels: RefCell<HashMap<(usize, usize), (f64, f64)>>,
     worktables: RefCell<HashMap<usize, f64>>,
+    /// The root plan of each query level (where InitPlans are charged).
+    roots: HashSet<*const Plan>,
 }
 
 impl<'a> Ex<'a> {
@@ -398,7 +407,10 @@ impl<'a> Ex<'a> {
             memo: RefCell::default(),
             rels: RefCell::default(),
             worktables: RefCell::default(),
+            roots: HashSet::new(),
         };
+        ex.roots.insert(&p.plan as *const Plan);
+        ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
         // ExplainPreScanNode: the entries scans read.
         let mut used = HashSet::new();
         let top = p.levels.len().saturating_sub(1);
@@ -425,11 +437,40 @@ impl<'a> Ex<'a> {
                 ex.names.insert((lvl, i + 1), n);
             }
         }
+        ex.nestloop_params(&p.plan, top);
+        for (i, c) in p.ctes.iter().enumerate() {
+            ex.nestloop_params(c, p.cte_info.get(i).map_or(top, |c| c.1));
+        }
         ex
+    }
+
+    /// What each nested loop parameter prints as (they can show up in
+    /// nodes above the loop, through a LATERAL subquery's outputs).
+    fn nestloop_params(&self, p: &'a Plan, lvl: usize) {
+        let sh = shown(p, lvl);
+        if let Plan::NestLoop { params, outer, .. } = sh.p {
+            for (id, e) in params {
+                let s = self.referent(e, outer, sh.lvl);
+                self.params.borrow_mut().insert(*id, s);
+            }
+        }
+        let mut sps = Vec::new();
+        for e in self.node_exprs(&sh) {
+            subplans(e.0, &mut sps);
+        }
+        for sp in sps {
+            self.nestloop_params(&sp.plan, sp.level);
+        }
+        for (c, l, _) in self.children(&sh) {
+            self.nestloop_params(c, l);
+        }
     }
 
     fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
         let sh = shown(p, lvl);
+        if let Some(t) = sh.top {
+            self.roots.insert(t as *const Plan);
+        }
         let (p, lvl) = (sh.p, sh.lvl);
         match p {
             Plan::SeqScan { scanrelid, .. }
@@ -466,9 +507,13 @@ impl<'a> Ex<'a> {
                 let s = format!("({kind} {}).col{}", sp.plan_name, i + 1);
                 self.params.borrow_mut().insert(*id, s);
             }
+            self.roots.insert(&*sp.plan as *const Plan);
             self.prescan(&sp.plan, sp.level, used);
         }
         for c in self.children(&sh) {
+            if let Plan::SubqueryScan { level: Some(_), .. } = sh.p {
+                self.roots.insert(c.0 as *const Plan);
+            }
             self.prescan(c.0, c.1, used);
         }
     }
@@ -611,7 +656,7 @@ impl<'a> Ex<'a> {
         let sh = shown(child, lvl);
         keys.map(|(col, sk)| {
             let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
-                Some(c) => self.deparse(&c.expr, c.ctx, c.lvl, prefix, true),
+                Some(c) => self.deparse_ref(&c, prefix, true),
                 None => "?".into(),
             };
             if let Some(k) = sk {
@@ -674,6 +719,16 @@ impl<'a> Ex<'a> {
                     .rel(*relid)
                     .and_then(|r| self.cat.namespace(r.relnamespace))
                     .map(|n| n.nspname.clone())
+            }
+            Plan::FunctionScan { functions, .. } if self.opts.verbose && objectname.is_some() => {
+                match &functions[0].funcexpr {
+                    Expr::Func(fe) => self
+                        .cat
+                        .proc(fe.funcid)
+                        .and_then(|p| self.cat.namespace(p.pronamespace))
+                        .map(|n| n.nspname.clone()),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -749,6 +804,8 @@ impl<'a> Ex<'a> {
                 Plan::Agg { group, .. } if group.is_empty() => {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
+                // create_group_path: grouping without aggregates
+                Plan::Agg { aggs, .. } if aggs.is_empty() => ("Group".into(), "Group", None, None),
                 Plan::Agg { .. } => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
                 Plan::SetOp { .. } => ("SetOp".into(), "SetOp", Some("Sorted"), None),
                 Plan::ModifyTable { operation, .. } => {
@@ -951,7 +1008,7 @@ impl<'a> Ex<'a> {
                 .collect(),
             None => (0..ncols(sh.p))
                 .filter_map(|i| out_col(sh.p, i, sh.lvl))
-                .map(|c| self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+                .map(|c| self.deparse_ref(&c, prefix, false))
                 .collect(),
         };
         if !items.is_empty() {
@@ -1138,7 +1195,7 @@ impl<'a> Ex<'a> {
             .qual_cost(self.cat, sp.testexpr.iter(), &|s| self.subplan_cost(s));
         let run = e.total - e.startup;
         if is_init_plan(sp) {
-            c.startup += e.total;
+            // charged to the level's root (SS_charge_for_initplans)
             return c;
         }
         match sp.sub_link_type {
@@ -1180,6 +1237,7 @@ impl<'a> Ex<'a> {
     }
 
     fn est_bounded(&self, raw: &'a Plan, lvl: usize, bound: Option<f64>) -> Est {
+        let lvl0 = lvl;
         let sh = shown(raw, lvl);
         let (p, lvl) = (sh.p, sh.lvl);
         let cp = self.cp;
@@ -1276,7 +1334,7 @@ impl<'a> Ex<'a> {
             Plan::CteScan { cte, qual, .. } => {
                 let (_, l) = self.p.cte_info[*cte];
                 let c = self.est(&self.p.ctes[*cte], l);
-                let mut e = scan(qual, c.rows, 0.0, 0.0);
+                let mut e = scan(qual, c.rows, cp.cpu_tuple_cost, 0.0);
                 e.width = c.width;
                 e
             }
@@ -1284,7 +1342,7 @@ impl<'a> Ex<'a> {
                 wt, qual, ncols, ..
             } => {
                 let rows = self.worktables.borrow().get(wt).copied().unwrap_or(10.0);
-                let mut e = scan(qual, rows, 0.0, 0.0);
+                let mut e = scan(qual, rows, cp.cpu_tuple_cost, 0.0);
                 e.width = 4 * *ncols as i32;
                 e
             }
@@ -1376,6 +1434,15 @@ impl<'a> Ex<'a> {
                         rows: 1.0,
                         width: 0,
                     }
+                } else if aggs.is_empty() {
+                    // cost_group
+                    let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
+                    Est {
+                        startup: input.startup,
+                        total: input.total + cp.cpu_operator_cost * input.rows * group.len() as f64,
+                        rows: ng,
+                        width: 0,
+                    }
                 } else {
                     let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
                     let total = input.total
@@ -1419,7 +1486,14 @@ impl<'a> Ex<'a> {
             }
             Plan::Unique { keys, child } => {
                 let input = self.est(child, lvl);
-                let ng = self.groups(child, lvl, keys.iter().map(|k| k.col), input.rows);
+                // A UNION's groups are taken to be all its input rows.
+                let union = matches!(shown(child, lvl).p, Plan::Sort { child, .. }
+                    if matches!(shown(child, lvl).p, Plan::Append { children } if children.len() > 1));
+                let ng = if union {
+                    input.rows
+                } else {
+                    self.groups(child, lvl, keys.iter().map(|k| k.col), input.rows)
+                };
                 Est {
                     startup: input.startup,
                     total: input.total + cp.cpu_operator_cost * input.rows * keys.len() as f64,
@@ -1439,23 +1513,27 @@ impl<'a> Ex<'a> {
             }
             Plan::SetOp {
                 op,
+                all,
                 left,
                 right,
                 keys,
-                ..
             } => {
+                // generate_nonunion_paths + create_setop_path (sorted)
                 let l = self.est(left, lvl);
                 let r = self.est(right, lvl);
+                let groups = self.groups(left, lvl, 0..keys.len(), l.rows);
+                let rows = match (op, all) {
+                    (SetOpKind::Except, true) => l.rows,
+                    (SetOpKind::Intersect, true) => l.rows.min(r.rows),
+                    _ => groups,
+                };
                 Est {
                     startup: l.startup + r.startup,
                     total: l.total
                         + r.total
-                        + cp.cpu_operator_cost * (l.rows + r.rows) * keys.len() as f64,
-                    rows: if *op == SetOpKind::Intersect {
-                        l.rows.min(r.rows)
-                    } else {
-                        l.rows
-                    },
+                        + cp.cpu_operator_cost * (l.rows + r.rows) * keys.len() as f64
+                        + cp.cpu_operator_cost * rows,
+                    rows,
                     width: l.width,
                 }
             }
@@ -1560,7 +1638,30 @@ impl<'a> Ex<'a> {
             e.total += tc.startup + tc.per_tuple * e.rows;
             e.width = self.width(tl);
         }
+        for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
+            if let Some(r) = r
+                && self.roots.contains(&(r as *const Plan))
+            {
+                let c = self.initplan_charge(r, l);
+                e.startup += c;
+                e.total += c;
+            }
+        }
         e
+    }
+
+    /// `SS_charge_for_initplans`: the cost of the level's InitPlans.
+    fn initplan_charge(&self, root: &'a Plan, lvl: usize) -> f64 {
+        let mut c = 0.0;
+        for &id in &self.p.levels[lvl].ctes {
+            c += self.est(&self.p.ctes[id], self.p.cte_info[id].1).total;
+        }
+        let mut inits = Vec::new();
+        self.init_plans(root, lvl, &mut inits);
+        for sp in inits {
+            c += self.est(&sp.plan, sp.level).total;
+        }
+        c
     }
 
     /// `estimate_num_groups` over output columns `cols` of `child`.

@@ -326,6 +326,31 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     Ok(())
 }
 
+/// `preprocess_groupclause`: GROUP BY items in ORDER BY's order where
+/// that is a prefix, so the grouping sort serves the ORDER BY too.
+fn preprocess_groupclause(q: &Query) -> Vec<SortGroupClause> {
+    let mut out: Vec<SortGroupClause> = Vec::new();
+    for sc in &q.sort_clause {
+        match q.group_clause.iter().find(|gc| *gc == sc) {
+            Some(gc) => out.push(gc.clone()),
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        return q.group_clause.clone();
+    }
+    for gc in &q.group_clause {
+        if out.contains(gc) {
+            continue;
+        }
+        if gc.sortop == 0 {
+            return q.group_clause.clone();
+        }
+        out.push(gc.clone());
+    }
+    out
+}
+
 /// `subquery_planner`'s HAVING clauses without aggregates, volatile
 /// functions or subqueries are WHERE clauses (also kept in HAVING if there
 /// is no GROUP BY).
@@ -504,6 +529,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
         }
     }
     having_to_where(g.cat, &mut q);
+    q.group_clause = preprocess_groupclause(&q);
     for e in q.exprs_mut() {
         replace_correlation(g, e);
     }
@@ -619,6 +645,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
 
     // The order the rows are in so far (sort clauses), for ORDER BY.
     let mut sorted: Vec<&SortGroupClause> = Vec::new();
+    if q.set_operations.is_none() && !q.has_window_funcs {
+        sorted = q.group_clause.iter().collect();
+    }
     if !q.distinct_clause.is_empty() {
         // create_final_distinct_paths, sorted: DISTINCT ON sorts by the
         // ORDER BY if that is longer.
@@ -924,18 +953,22 @@ impl Planner<'_, '_> {
             .map(|t| &t.expr)
             .chain(&q.having_qual)
             .collect();
-        let mut vars: Vec<&Var> = Vec::new();
-        for v in upper.iter().flat_map(|e| e.vars()) {
-            // A grouped column is read as its group key (upper_expr).
-            let grouped = groups.iter().any(|g| {
-                matches!(g, Expr::Var(x) if x.varno == v.varno && x.varattno == v.varattno && x.varlevelsup == v.varlevelsup)
-            });
-            if !grouped
+        // The columns read above the Agg other than through group keys,
+        // and the aggregates' arguments.
+        let mut found = Vec::new();
+        let mut computed: Vec<Expr> = Vec::new();
+        for e in &upper {
+            computed.push(upper_expr(e, &groups, &mut found));
+        }
+        computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
+        let mut vars: Vec<Var> = Vec::new();
+        for v in computed.iter().flat_map(|e| e.vars()) {
+            if v.varno != AGG_VARNO
                 && !vars
                     .iter()
                     .any(|x| x.varno == v.varno && x.varattno == v.varattno)
             {
-                vars.push(v);
+                vars.push(v.clone());
             }
         }
         if groups.iter().any(|g| has_srf(g)) {
@@ -944,7 +977,7 @@ impl Planner<'_, '_> {
             ));
         }
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
-        input_tlist.extend(vars.iter().map(|&v| Expr::Var(v.clone())));
+        input_tlist.extend(vars.iter().map(|v| Expr::Var(v.clone())));
         let mut input = Plan::Result {
             tlist: input_tlist,
             qual: top_quals,
@@ -1212,12 +1245,18 @@ impl Planner<'_, '_> {
             });
         }
         let keys = self.set_op_keys(op)?;
+        let sorted = |child: Plan| {
+            Box::new(Plan::Sort {
+                keys: keys.clone(),
+                child: Box::new(child),
+            })
+        };
         Ok(Plan::SetOp {
             op: op.op,
             all: op.all,
-            keys,
-            left: Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?),
-            right: Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
+            keys: keys.clone(),
+            left: sorted(self.set_op_child(&op.larg, &op.larg_tlist)?),
+            right: sorted(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
         })
     }
 

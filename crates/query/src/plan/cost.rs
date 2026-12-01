@@ -515,7 +515,10 @@ mod tests {
         assert_eq!(f(p.sort(scan, None)), "88.17..91.35 rows=1270");
         let top3 = p.sort(scan, Some(3.0));
         assert_eq!(f(top3), "39.11..42.29 rows=1270");
-        assert_eq!(f(p.limit(top3, None, Some(Some(3.0)))), "39.11..39.12 rows=3");
+        assert_eq!(
+            f(p.limit(top3, None, Some(Some(3.0)))),
+            "39.11..39.12 rows=3"
+        );
         assert_eq!(clamp_row_est(1270.0 * DEFAULT_EQ_SEL), 6.0);
     }
 }

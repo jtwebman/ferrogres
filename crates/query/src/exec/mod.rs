@@ -964,9 +964,8 @@ impl<'a> SetOp<'a> {
                     side.push(r);
                 }
             }
+            // The planner sorted both inputs on `keys`.
             let [l, r] = sides;
-            let l = sort::sort_rows(l, &self.keys)?;
-            let r = sort::sort_rows(r, &self.keys)?;
             let mut out = Vec::new();
             let (mut i, mut j) = (0, 0);
             while i < l.len() {

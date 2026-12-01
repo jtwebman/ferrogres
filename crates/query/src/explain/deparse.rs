@@ -173,6 +173,20 @@ impl<'a> Ex<'a> {
         Def::Rte(lvl, varno)
     }
 
+    /// A child's output column as an upper node's tlist refers to it
+    /// (parenthesized unless it is a plain column).
+    pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {
+        let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, showimplicit);
+        let paren = match &*c.expr {
+            Expr::Var(v) => matches!(
+                self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
+                Def::Aggref(..) | Def::Window(..)
+            ),
+            _ => true,
+        };
+        if paren { format!("({s})") } else { s }
+    }
+
     /// `deparse_expression(expr, context, useprefix, showimplicit)`.
     pub(super) fn deparse(
         &self,
@@ -297,7 +311,9 @@ impl<'a> Ex<'a> {
         prefix: bool,
     ) {
         match self.resolve(varno, attno, ctx, lvl) {
-            Def::Expr(c) => self.expr(buf, &c.expr, c.ctx, c.lvl, prefix, false),
+            // get_variable: a reference to a child's computed output
+            // column is parenthesized.
+            Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
             Def::Aggref(a, ctx, lvl) => self.aggref(buf, a, ctx, lvl, prefix),
             Def::Window(w, ctx, lvl) => self.window_func(buf, w, ctx, lvl, prefix),
             Def::Rte(lvl, varno) => {
