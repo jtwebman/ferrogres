@@ -617,8 +617,63 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
             let ok = cx.io.cat.is_binary_coercible(s.as_oid(), t.as_oid());
             Ok(Some(Datum::from_bool(ok)))
         }),
+        // The same bytes under the other type.
+        "test_bytea_to_text" | "test_text_to_bytea" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        "test_canonicalize_path" => Native::Scalar(|_, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            let p = String::from_utf8_lossy(d.as_bytes());
+            Ok(Some(text(canonicalize_path(&p).into_bytes())))
+        }),
         _ => return None,
     })
+}
+
+/// src/port/path.c `canonicalize_path` (Unix): no repeated or trailing
+/// separators, no `.` components, `..` folded where it can be.
+fn canonicalize_path(p: &str) -> String {
+    if p.is_empty() {
+        return String::new();
+    }
+    let abs = p.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|l| *l != "..") {
+                    out.pop();
+                } else if !abs {
+                    out.push("..");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    let s = out.join("/");
+    if abs {
+        format!("/{s}")
+    } else if s.is_empty() {
+        ".".into()
+    } else {
+        s
+    }
+}
+
+#[test]
+fn canonicalize_paths() {
+    for (i, o) in [
+        ("/", "/"),
+        ("/./abc/def/", "/abc/def"),
+        ("/./../../abc/def/", "/abc/def"),
+        ("/abc/def/../../..", "/"),
+        ("./", "."),
+        ("abc/../", "."),
+        ("../abc/..", ".."),
+        ("../abc/../../def/ghi", "../../def/ghi"),
+        ("./abc/./def/.././ghi/../../../jkl/mno", "../jkl/mno"),
+    ] {
+        assert_eq!(canonicalize_path(i), o, "{i}");
+    }
 }
 
 #[cfg(test)]

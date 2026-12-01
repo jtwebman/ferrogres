@@ -2290,7 +2290,7 @@ mod tests {
         // "even" is at 5 in the body; the literal opens at byte 35.
         assert_eq!(transpose(sql, "not even SQL", 5), Some(41));
         let sql = "create function f() returns int as $$select 1 +$$ language sql";
-        assert_eq!(transpose(sql, "select 1 +", 10), Some(46));
+        assert_eq!(transpose(sql, "select 1 +", 10), Some(47));
         let sql = "create function f() returns text as 'select ''x'' foo' language sql";
         assert_eq!(transpose(sql, "select 'x' foo", 12), Some(51));
     }
