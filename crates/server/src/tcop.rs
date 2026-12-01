@@ -532,7 +532,9 @@ impl Session {
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
                 self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
                 self.send_notices(out);
-                if let Some(cols) = p.columns() {
+                if let Some(cols) = p.columns()
+                    && !p.modifies()
+                {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }

@@ -324,6 +324,13 @@ impl Prepared {
     pub fn columns(&self) -> Option<&[Column]> {
         self.columns.as_deref()
     }
+
+    /// INSERT, UPDATE or DELETE: stock runs these to completion before
+    /// sending any RETURNING rows (`PORTAL_ONE_RETURNING`), so a failure
+    /// comes before the row description.
+    pub fn modifies(&self) -> bool {
+        matches!(self.plan.plan, nodes::Plan::ModifyTable { .. })
+    }
 }
 
 /// Whether this crate runs `stmt` through [`prepare`]/[`execute`] (SELECT,

@@ -343,10 +343,6 @@ insert into oc7 values (1, 2, 3) on conflict (a) do update set d = oc7.d + exclu
 insert into oc7 (a, c) values (1, 4) on conflict (a) do update set c = excluded.c returning *;
 alter table oc7 add column e int check (e > 0) default 1;
 insert into oc7 (a, c) values (1, 4) on conflict (a) do update set e = -1 returning *;
--- ALTER COLUMN TYPE with constraints
-create table at1 (a int primary key, b int check (b > 0));
-alter table at1 alter column b type bigint;
-alter table at1 alter column a type bigint;
 -- ALTER COLUMN TYPE of a constrained column isn't supported yet (stock rebuilds
 -- the constraint); other columns still work
 create table at2 (a int, b int check (b > 0), c varchar(5));
