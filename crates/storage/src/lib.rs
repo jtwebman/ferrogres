@@ -182,6 +182,11 @@ impl Cluster {
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
         HeapScan::new(self, rel, heap::Vis::Latest)
     }
+
+    /// `RelationGetNumberOfBlocks`: the main fork's length in blocks.
+    pub fn nblocks(&self, rel: RelFileLocator) -> Result<u32> {
+        self.buffers.lock().nblocks(&self.smgr, rel, Fork::Main)
+    }
 }
 
 /// CRC-32C (Castagnoli), as `INIT_CRC32C`/`COMP_CRC32C`/`FIN_CRC32C` in

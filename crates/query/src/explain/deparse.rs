@@ -1,0 +1,719 @@
+//! Expressions of a plan as EXPLAIN prints them: ruleutils.c's
+//! `deparse_expression` over a plan's deparse context
+//! (`set_deparse_context_plan`), without pretty-printing.
+//!
+//! Vars are resolved through the plan: a table column prints as
+//! `alias.column`; a column of a node's input (an aggregate's result, a
+//! group key, a subquery's output column whose Subquery Scan EXPLAIN
+//! leaves out) prints as the expression that computes it.
+
+use super::Ex;
+use crate::nodes::*;
+use parser::ast::{BoolExprType, BoolTestType, CoercionForm, MinMaxOp, NullTestType};
+use std::borrow::Cow;
+use std::fmt::Write;
+
+fn quote(s: &str) -> String {
+    guc::quote_identifier(s, false)
+}
+
+/// `simple_quote_literal`.
+fn quote_literal(buf: &mut String, s: &str) {
+    buf.push('\'');
+    for c in s.chars() {
+        if c == '\'' || c == '\\' {
+            buf.push(c);
+        }
+        buf.push(c);
+    }
+    buf.push('\'');
+}
+
+/// A plan's output column as an expression and the node (and query
+/// level) it is evaluated over.
+pub(super) struct Col<'a> {
+    pub expr: Cow<'a, Expr>,
+    pub ctx: &'a Plan,
+    pub lvl: usize,
+}
+
+/// How a Var resolves.
+enum Def<'a> {
+    /// A range table entry's column.
+    Rte(usize, usize),
+    Expr(Col<'a>),
+    Aggref(&'a Aggref, &'a Plan, usize),
+    Window(&'a WindowFunc, &'a Plan, usize),
+}
+
+/// The plan's children at the same query level.
+pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
+    match p {
+        Plan::Result { child, .. }
+        | Plan::ProjectSet { child, .. }
+        | Plan::FunctionScan { child, .. } => child.iter().map(|c| &**c).collect(),
+        Plan::NestLoop { outer, inner, .. } => vec![outer, inner],
+        Plan::Unique { child, .. }
+        | Plan::Sort { child, .. }
+        | Plan::Limit { child, .. }
+        | Plan::Agg { child, .. }
+        | Plan::WindowAgg { child, .. }
+        | Plan::ModifyTable { child, .. } => vec![child],
+        Plan::SubqueryScan {
+            child, level: None, ..
+        } => vec![child],
+        Plan::Append { children } => children.iter().collect(),
+        Plan::SetOp { left, right, .. } => vec![left, right],
+        Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
+        _ => Vec::new(),
+    }
+}
+
+/// The first node in `p`'s subtree (this level) that `f` accepts.
+fn find<'a>(p: &'a Plan, f: &dyn Fn(&Plan) -> bool) -> Option<&'a Plan> {
+    if f(p) {
+        return Some(p);
+    }
+    same_level_children(p).into_iter().find_map(|c| find(c, f))
+}
+
+fn scanrelid(p: &Plan) -> Option<usize> {
+    match p {
+        Plan::SeqScan { scanrelid, .. }
+        | Plan::ValuesScan { scanrelid, .. }
+        | Plan::SubqueryScan { scanrelid, .. }
+        | Plan::CteScan { scanrelid, .. }
+        | Plan::WorkTableScan { scanrelid, .. }
+        | Plan::FunctionScan { scanrelid, .. } => Some(*scanrelid),
+        _ => None,
+    }
+}
+
+/// Output column `i` (0-based) of `p`.
+pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
+    match p {
+        Plan::Result { tlist, child, .. } => Some(Col {
+            expr: Cow::Borrowed(tlist.get(i)?),
+            ctx: child.as_deref().unwrap_or(p),
+            lvl,
+        }),
+        Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
+            out_col(child, i, lvl)
+        }
+        Plan::Append { children } => out_col(children.first()?, i, lvl),
+        Plan::SetOp { left, .. } => out_col(left, i, lvl),
+        Plan::RecursiveUnion { nonrec, .. } => out_col(nonrec, i, lvl),
+        _ => {
+            let (varno, attno) = *p.layout().get(i)?;
+            Some(Col {
+                expr: Cow::Owned(crate::analyze::var(varno, attno, 0, -1, 0)),
+                ctx: p,
+                lvl,
+            })
+        }
+    }
+}
+
+impl<'a> Ex<'a> {
+    /// What Var `(varno, attno)` evaluated over `ctx` is.
+    fn resolve(&self, varno: usize, attno: i16, ctx: &'a Plan, lvl: usize) -> Def<'a> {
+        let a = attno as usize;
+        if varno == AGG_VARNO {
+            if let Some(Plan::Agg {
+                group, aggs, child, ..
+            }) = find(ctx, &|p| matches!(p, Plan::Agg { .. }))
+            {
+                if a <= group.len() {
+                    if let Some(c) = out_col(child, a - 1, lvl) {
+                        return Def::Expr(c);
+                    }
+                } else if let Some(ag) = aggs.get(a - group.len() - 1) {
+                    return Def::Aggref(ag, child, lvl);
+                }
+            }
+        } else if varno == WINDOW_VARNO {
+            if let Some(Plan::WindowAgg {
+                funcs, ids, child, ..
+            }) = find(
+                ctx,
+                &|p| matches!(p, Plan::WindowAgg { ids, .. } if ids.contains(&attno)),
+            ) {
+                let k = ids.iter().position(|&i| i == attno).unwrap_or(0);
+                return Def::Window(&funcs[k], child, lvl);
+            }
+        } else if varno == WINKEY_VARNO {
+            if let Some(Plan::WindowAgg { child, .. }) =
+                find(ctx, &|p| matches!(p, Plan::WindowAgg { .. }))
+                && let Some(c) = out_col(child, a - 1, lvl)
+            {
+                return Def::Expr(c);
+            }
+        } else if varno > WINDOW_VARNO && varno <= PROJSET_VARNO {
+            if let Some(Plan::ProjectSet { srfs, child, .. }) = find(
+                ctx,
+                &|p| matches!(p, Plan::ProjectSet { varno: v, .. } if *v == varno),
+            ) && let Some(e) = srfs.get(a - 1)
+            {
+                let ctx = child.as_deref().unwrap_or(ctx);
+                return Def::Expr(Col {
+                    expr: Cow::Borrowed(e),
+                    ctx,
+                    lvl,
+                });
+            }
+        } else if let Some(Plan::SubqueryScan {
+            qual, child, level, ..
+        }) = find(ctx, &|p| scanrelid(p) == Some(varno))
+            && (qual.is_empty() || varno == SETOP_VARNO)
+            && a > 0
+            && let Some(c) = out_col(child, a - 1, level.unwrap_or(lvl))
+        {
+            return Def::Expr(c);
+        }
+        Def::Rte(lvl, varno)
+    }
+
+    /// A child's output column as an upper node's tlist refers to it
+    /// (parenthesized unless it is a plain column).
+    pub(super) fn deparse_ref(&self, c: &Col<'a>, prefix: bool, showimplicit: bool) -> String {
+        let s = self.deparse(&c.expr, c.ctx, c.lvl, prefix, showimplicit);
+        let paren = match &*c.expr {
+            Expr::Var(v) => matches!(
+                self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
+                Def::Aggref(..) | Def::Window(..)
+            ),
+            _ => true,
+        };
+        if paren { format!("({s})") } else { s }
+    }
+
+    /// `deparse_expression(expr, context, useprefix, showimplicit)`.
+    pub(super) fn deparse(
+        &self,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        showimplicit: bool,
+    ) -> String {
+        let mut buf = String::new();
+        self.expr(&mut buf, e, ctx, lvl, prefix, showimplicit);
+        buf
+    }
+
+    fn list(&self, buf: &mut String, es: &[Expr], ctx: &'a Plan, lvl: usize, prefix: bool) {
+        for (i, e) in es.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            self.expr(buf, e, ctx, lvl, prefix, true);
+        }
+    }
+
+    fn func_name(&self, f: storage::Oid) -> String {
+        self.cat
+            .proc(f)
+            .map_or_else(|| "???".into(), |p| quote(&p.proname))
+    }
+
+    fn type_name(&self, t: storage::Oid, typmod: i32) -> String {
+        let cx = crate::analyze::Cx {
+            cat: self.cat,
+            sp: self.sp,
+            sql: "",
+            params: None,
+        };
+        crate::analyze::format_type_with_typemod(&cx, t, typmod)
+    }
+
+    /// `get_coercion_expr`.
+    #[allow(clippy::too_many_arguments)]
+    fn coercion(
+        &self,
+        buf: &mut String,
+        arg: &Expr,
+        t: storage::Oid,
+        typmod: i32,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        match arg {
+            Expr::Const(c) if c.consttype == t && c.consttypmod == -1 => self.constant(buf, c, -1),
+            _ => {
+                buf.push('(');
+                self.expr(buf, arg, ctx, lvl, prefix, false);
+                buf.push(')');
+            }
+        }
+        let _ = write!(buf, "::{}", self.type_name(t, typmod));
+    }
+
+    /// `get_const_expr`.
+    fn constant(&self, buf: &mut String, c: &Const, showtype: i32) {
+        let Some(d) = &c.value else {
+            buf.push_str("NULL");
+            if showtype >= 0 {
+                let _ = write!(buf, "::{}", self.type_name(c.consttype, c.consttypmod));
+            }
+            return;
+        };
+        let ext = if c.consttype == crate::exec::typeio::oid::UNKNOWN {
+            String::from_utf8_lossy(d.as_bytes())
+                .trim_end_matches('\0')
+                .to_string()
+        } else {
+            crate::exec::typeio::output(&self.io, c.consttype, d).unwrap_or_default()
+        };
+        let mut needlabel = false;
+        match c.consttype {
+            types::typoid::INT4 => {
+                if ext.starts_with('-') {
+                    let _ = write!(buf, "'{ext}'");
+                    needlabel = true;
+                } else {
+                    buf.push_str(&ext);
+                }
+            }
+            1700 => {
+                if ext.starts_with(|ch: char| ch.is_ascii_digit()) && ext.contains(['e', 'E', '.'])
+                {
+                    buf.push_str(&ext);
+                } else {
+                    let _ = write!(buf, "'{ext}'");
+                    needlabel = true;
+                }
+            }
+            types::typoid::BOOL => buf.push_str(if ext == "t" { "true" } else { "false" }),
+            _ => quote_literal(buf, &ext),
+        }
+        if showtype < 0 {
+            return;
+        }
+        match c.consttype {
+            types::typoid::BOOL | crate::exec::typeio::oid::UNKNOWN => needlabel = false,
+            types::typoid::INT4 => {}
+            1700 => needlabel |= c.consttypmod >= 0,
+            _ => needlabel = true,
+        }
+        if needlabel || showtype > 0 {
+            let _ = write!(buf, "::{}", self.type_name(c.consttype, c.consttypmod));
+        }
+    }
+
+    fn var(
+        &self,
+        buf: &mut String,
+        varno: usize,
+        attno: i16,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        match self.resolve(varno, attno, ctx, lvl) {
+            // get_variable: a reference to a child's computed output
+            // column is parenthesized.
+            Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
+            Def::Aggref(a, ctx, lvl) => self.aggref(buf, a, ctx, lvl, prefix),
+            Def::Window(w, ctx, lvl) => self.window_func(buf, w, ctx, lvl, prefix),
+            Def::Rte(lvl, varno) => {
+                let rte = self
+                    .p
+                    .levels
+                    .get(lvl)
+                    .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
+                let refname = self
+                    .names
+                    .get(&(lvl, varno))
+                    .cloned()
+                    .or_else(|| rte.and_then(|r| r.refname.clone()));
+                let attname = match attno {
+                    0 => None,
+                    a if a < 0 => Some(
+                        match a {
+                            -1 => "ctid",
+                            -2 => "xmin",
+                            -3 => "cmin",
+                            -4 => "xmax",
+                            -5 => "cmax",
+                            _ => "tableoid",
+                        }
+                        .to_string(),
+                    ),
+                    a => Some(
+                        rte.and_then(|r| r.colnames.get(a as usize - 1))
+                            .cloned()
+                            .unwrap_or_else(|| "?column?".into()),
+                    ),
+                };
+                if let Some(r) = &refname
+                    && (prefix || attname.is_none())
+                {
+                    buf.push_str(&quote(r));
+                    buf.push('.');
+                }
+                match attname {
+                    Some(a) => buf.push_str(&quote(&a)),
+                    None => buf.push('*'),
+                }
+            }
+        }
+    }
+
+    /// `get_agg_expr`.
+    fn aggref(&self, buf: &mut String, a: &Aggref, ctx: &'a Plan, lvl: usize, prefix: bool) {
+        let _ = write!(buf, "{}(", self.func_name(a.aggfnoid));
+        if !a.aggdistinct.is_empty() {
+            buf.push_str("DISTINCT ");
+        }
+        if a.aggstar {
+            buf.push('*');
+        } else {
+            for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                self.expr(buf, &t.expr, ctx, lvl, prefix, true);
+            }
+        }
+        // ponytail: an aggregate's ORDER BY isn't shown.
+        buf.push(')');
+        if let Some(f) = &a.aggfilter {
+            buf.push_str(" FILTER (WHERE ");
+            self.expr(buf, f, ctx, lvl, prefix, false);
+            buf.push(')');
+        }
+    }
+
+    /// `get_windowfunc_expr`.
+    fn window_func(
+        &self,
+        buf: &mut String,
+        w: &WindowFunc,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        let _ = write!(buf, "{}(", self.func_name(w.winfnoid));
+        if w.winstar {
+            buf.push('*');
+        } else {
+            self.list(buf, &w.args, ctx, lvl, prefix);
+        }
+        buf.push(')');
+        if let Some(f) = &w.aggfilter {
+            buf.push_str(" FILTER (WHERE ");
+            self.expr(buf, f, ctx, lvl, prefix, false);
+            buf.push(')');
+        }
+        let _ = write!(buf, " OVER {}", quote(&self.window_name(w.winref)));
+    }
+
+    fn opname(&self, opno: storage::Oid) -> String {
+        self.cat
+            .oper(opno)
+            .map_or_else(|| "???".into(), |o| o.oprname.clone())
+    }
+
+    /// `get_rule_expr`.
+    fn expr(
+        &self,
+        buf: &mut String,
+        e: &Expr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        showimplicit: bool,
+    ) {
+        match e {
+            Expr::Var(v) => self.var(buf, v.varno, v.varattno, ctx, lvl, prefix),
+            Expr::Const(c) => self.constant(buf, c, 0),
+            Expr::Param(p) => {
+                if p.paramkind == ParamKind::Exec
+                    && let Some(s) = self.params.borrow().get(&p.paramid)
+                {
+                    buf.push_str(s);
+                } else {
+                    let _ = write!(buf, "${}", p.paramid);
+                }
+            }
+            Expr::Aggref(a) => self.aggref(buf, a, ctx, lvl, prefix),
+            Expr::WindowFunc(w) => self.window_func(buf, w, ctx, lvl, prefix),
+            Expr::Func(f) => match f.funcformat {
+                CoercionForm::ImplicitCast if !showimplicit => {
+                    self.expr(buf, &f.args[0], ctx, lvl, prefix, false)
+                }
+                CoercionForm::ExplicitCast | CoercionForm::ImplicitCast => {
+                    let typmod = e.typmod();
+                    self.coercion(buf, &f.args[0], f.funcresulttype, typmod, ctx, lvl, prefix)
+                }
+                _ => {
+                    let _ = write!(buf, "{}(", self.func_name(f.funcid));
+                    if f.funcvariadic {
+                        let (last, rest) = f.args.split_last().expect("variadic arg");
+                        self.list(buf, rest, ctx, lvl, prefix);
+                        if !rest.is_empty() {
+                            buf.push_str(", ");
+                        }
+                        buf.push_str("VARIADIC ");
+                        self.expr(buf, last, ctx, lvl, prefix, true);
+                    } else {
+                        self.list(buf, &f.args, ctx, lvl, prefix);
+                    }
+                    buf.push(')');
+                }
+            },
+            Expr::NamedArg(n) => {
+                let _ = write!(buf, "{} => ", quote(&n.name));
+                self.expr(buf, &n.arg, ctx, lvl, prefix, showimplicit);
+            }
+            Expr::Op(o) => match o.kind {
+                OpKind::Op => {
+                    buf.push('(');
+                    if let [a, b] = o.args.as_slice() {
+                        self.expr(buf, a, ctx, lvl, prefix, true);
+                        let _ = write!(buf, " {} ", self.opname(o.opno));
+                        self.expr(buf, b, ctx, lvl, prefix, true);
+                    } else {
+                        let _ = write!(buf, "{} ", self.opname(o.opno));
+                        self.expr(buf, &o.args[0], ctx, lvl, prefix, true);
+                    }
+                    buf.push(')');
+                }
+                OpKind::Distinct => {
+                    buf.push('(');
+                    self.expr(buf, &o.args[0], ctx, lvl, prefix, true);
+                    buf.push_str(" IS DISTINCT FROM ");
+                    self.expr(buf, &o.args[1], ctx, lvl, prefix, true);
+                    buf.push(')');
+                }
+                OpKind::NullIf => {
+                    buf.push_str("NULLIF(");
+                    self.list(buf, &o.args, ctx, lvl, prefix);
+                    buf.push(')');
+                }
+            },
+            Expr::ScalarArrayOp(s) => {
+                buf.push('(');
+                self.expr(buf, &s.args[0], ctx, lvl, prefix, true);
+                let _ = write!(
+                    buf,
+                    " {} {} (",
+                    self.opname(s.opno),
+                    if s.use_or { "ANY" } else { "ALL" }
+                );
+                self.expr(buf, &s.args[1], ctx, lvl, prefix, true);
+                buf.push_str("))");
+            }
+            Expr::Bool(b) => {
+                buf.push('(');
+                if b.boolop == BoolExprType::Not {
+                    buf.push_str("NOT ");
+                    self.expr(buf, &b.args[0], ctx, lvl, prefix, false);
+                } else {
+                    let sep = if b.boolop == BoolExprType::And {
+                        " AND "
+                    } else {
+                        " OR "
+                    };
+                    for (i, a) in b.args.iter().enumerate() {
+                        if i > 0 {
+                            buf.push_str(sep);
+                        }
+                        self.expr(buf, a, ctx, lvl, prefix, false);
+                    }
+                }
+                buf.push(')');
+            }
+            Expr::Relabel(r) => {
+                if r.relabelformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(buf, &r.arg, ctx, lvl, prefix, false);
+                } else {
+                    self.coercion(buf, &r.arg, r.resulttype, r.resulttypmod, ctx, lvl, prefix);
+                }
+            }
+            Expr::CoerceViaIO(c) => {
+                if c.coerceformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(buf, &c.arg, ctx, lvl, prefix, false);
+                } else {
+                    self.coercion(buf, &c.arg, c.resulttype, -1, ctx, lvl, prefix);
+                }
+            }
+            Expr::ArrayCoerce(c) => {
+                self.coercion(buf, &c.arg, c.resulttype, c.resulttypmod, ctx, lvl, prefix)
+            }
+            Expr::CoerceToDomain(c) => {
+                if c.coercionformat == CoercionForm::ImplicitCast && !showimplicit {
+                    self.expr(buf, &c.arg, ctx, lvl, prefix, false);
+                } else {
+                    self.coercion(buf, &c.arg, c.resulttype, c.resulttypmod, ctx, lvl, prefix);
+                }
+            }
+            Expr::Case(c) => {
+                buf.push_str("CASE");
+                if let Some(a) = &c.arg {
+                    buf.push(' ');
+                    self.expr(buf, a, ctx, lvl, prefix, true);
+                }
+                for w in &c.args {
+                    let mut test = &w.expr;
+                    if c.arg.is_some()
+                        && let Expr::Op(o) = test
+                        && o.args.len() == 2
+                        && matches!(strip_implicit(&o.args[0]), Expr::CaseTest(_))
+                    {
+                        test = &o.args[1];
+                    }
+                    buf.push_str(" WHEN ");
+                    self.expr(buf, test, ctx, lvl, prefix, false);
+                    buf.push_str(" THEN ");
+                    self.expr(buf, &w.result, ctx, lvl, prefix, true);
+                }
+                buf.push_str(" ELSE ");
+                self.expr(buf, &c.defresult, ctx, lvl, prefix, true);
+                buf.push_str(" END");
+            }
+            Expr::CaseTest(_) => buf.push_str("CASE_TEST_EXPR"),
+            Expr::Coalesce(c) => {
+                buf.push_str("COALESCE(");
+                self.list(buf, &c.args, ctx, lvl, prefix);
+                buf.push(')');
+            }
+            Expr::MinMax(m) => {
+                buf.push_str(if m.op == MinMaxOp::IsGreatest {
+                    "GREATEST("
+                } else {
+                    "LEAST("
+                });
+                self.list(buf, &m.args, ctx, lvl, prefix);
+                buf.push(')');
+            }
+            Expr::Array(a) => {
+                buf.push_str("ARRAY[");
+                self.list(buf, &a.elements, ctx, lvl, prefix);
+                buf.push(']');
+                if a.elements.is_empty() {
+                    let _ = write!(buf, "::{}", self.type_name(a.array_typeid, -1));
+                }
+            }
+            Expr::SubscriptingRef(s) => {
+                let simple = matches!(s.refexpr, Expr::Var(_));
+                if !simple {
+                    buf.push('(');
+                }
+                self.expr(buf, &s.refexpr, ctx, lvl, prefix, showimplicit);
+                if !simple {
+                    buf.push(')');
+                }
+                for (i, u) in s.refupperindexpr.iter().enumerate() {
+                    buf.push('[');
+                    if let Some(Some(l)) = s.reflowerindexpr.get(i) {
+                        self.expr(buf, l, ctx, lvl, prefix, false);
+                    }
+                    if !s.reflowerindexpr.is_empty() {
+                        buf.push(':');
+                    }
+                    if let Some(u) = u {
+                        self.expr(buf, u, ctx, lvl, prefix, false);
+                    }
+                    buf.push(']');
+                }
+            }
+            Expr::NullTest(n) => {
+                buf.push('(');
+                self.expr(buf, &n.arg, ctx, lvl, prefix, true);
+                buf.push_str(match n.nulltesttype {
+                    NullTestType::IsNull => " IS NULL",
+                    NullTestType::IsNotNull => " IS NOT NULL",
+                });
+                buf.push(')');
+            }
+            Expr::BooleanTest(b) => {
+                buf.push('(');
+                self.expr(buf, &b.arg, ctx, lvl, prefix, false);
+                buf.push_str(match b.booltesttype {
+                    BoolTestType::IsTrue => " IS TRUE",
+                    BoolTestType::IsNotTrue => " IS NOT TRUE",
+                    BoolTestType::IsFalse => " IS FALSE",
+                    BoolTestType::IsNotFalse => " IS NOT FALSE",
+                    BoolTestType::IsUnknown => " IS UNKNOWN",
+                    BoolTestType::IsNotUnknown => " IS NOT UNKNOWN",
+                });
+                buf.push(')');
+            }
+            Expr::CoerceToDomainValue(_) => buf.push_str("VALUE"),
+            Expr::SqlValueFunction(s) => {
+                use parser::ast::SqlValueFunctionOp as S;
+                let m = s.typmod;
+                let _ = match s.op {
+                    S::CurrentDate => write!(buf, "CURRENT_DATE"),
+                    S::CurrentTime => write!(buf, "CURRENT_TIME"),
+                    S::CurrentTimeN => write!(buf, "CURRENT_TIME({m})"),
+                    S::CurrentTimestamp => write!(buf, "CURRENT_TIMESTAMP"),
+                    S::CurrentTimestampN => write!(buf, "CURRENT_TIMESTAMP({m})"),
+                    S::Localtime => write!(buf, "LOCALTIME"),
+                    S::LocaltimeN => write!(buf, "LOCALTIME({m})"),
+                    S::Localtimestamp => write!(buf, "LOCALTIMESTAMP"),
+                    S::LocaltimestampN => write!(buf, "LOCALTIMESTAMP({m})"),
+                    S::CurrentRole => write!(buf, "CURRENT_ROLE"),
+                    S::CurrentUser => write!(buf, "CURRENT_USER"),
+                    S::User => write!(buf, "USER"),
+                    S::SessionUser => write!(buf, "SESSION_USER"),
+                    S::CurrentCatalog => write!(buf, "CURRENT_CATALOG"),
+                    _ => write!(buf, "CURRENT_SCHEMA"),
+                };
+            }
+            Expr::NextValue(n) => {
+                let _ = write!(buf, "nextval({})", n.seqid);
+            }
+            Expr::SubLink(_) => buf.push_str("(SubLink)"),
+            Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
+        }
+    }
+
+    /// The SubPlan case of `get_rule_expr`, or the Param an InitPlan's
+    /// result becomes.
+    fn subplan_ref(&self, buf: &mut String, sp: &SubPlan, ctx: &'a Plan, lvl: usize, prefix: bool) {
+        let init = super::is_init_plan(sp);
+        if init && sp.testexpr.is_none() {
+            let _ = write!(buf, "(InitPlan {}).col1", sp.plan_name);
+            return;
+        }
+        if init {
+            self.expr(
+                buf,
+                sp.testexpr.as_ref().expect("testexpr"),
+                ctx,
+                lvl,
+                prefix,
+                false,
+            );
+            return;
+        }
+        buf.push_str(match sp.sub_link_type {
+            SubLinkType::Exists => "EXISTS(",
+            SubLinkType::All => "(ALL ",
+            SubLinkType::Any => "(ANY ",
+            SubLinkType::Array => "ARRAY(",
+            _ => "(",
+        });
+        match &sp.testexpr {
+            Some(t) => self.expr(buf, t, ctx, lvl, prefix, false),
+            None => {
+                let _ = write!(buf, "SubPlan {}", sp.plan_name);
+            }
+        }
+        buf.push(')');
+    }
+}
+
+fn strip_implicit(e: &Expr) -> &Expr {
+    match e {
+        Expr::Relabel(r) if r.relabelformat == CoercionForm::ImplicitCast => strip_implicit(&r.arg),
+        Expr::CoerceViaIO(c) if c.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit(&c.arg)
+        }
+        Expr::Func(f) if f.funcformat == CoercionForm::ImplicitCast => strip_implicit(&f.args[0]),
+        _ => e,
+    }
+}
