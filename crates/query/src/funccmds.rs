@@ -1,0 +1,2102 @@
+//! CREATE [OR REPLACE] FUNCTION/PROCEDURE, ALTER FUNCTION, DROP FUNCTION/
+//! PROCEDURE/ROUTINE, CALL and DO: src/backend/commands/functioncmds.c
+//! (`CreateFunction`, `interpret_function_parameter_list`,
+//! `compute_function_attributes`, `interpret_AS_clause`, `AlterFunction`,
+//! `ExecuteCallStmt`), catalog/pg_proc.c (`ProcedureCreate`'s checks and
+//! the language validators), parser/parse_func.c `LookupFuncWithArgs`,
+//! commands/dropcmds.c and alter.c. The rows are written by
+//! `catalog::proc_ddl`; SQL bodies run in [`crate::exec::sqlfunc`].
+//!
+//! Not here yet: shell types, TRANSFORM, `%TYPE` arguments, ACLs (every
+//! check acts as superuser or owner), PL/pgSQL validation (bodies are
+//! stored unchecked), DO (needs PL/pgSQL), DROP ... CASCADE of anything
+//! but functions.
+
+use crate::analyze::{Cx, ExprKind, FnParams, ParseState};
+use crate::exec::sqlfunc::{add_context, check_retval, result_columns};
+use crate::nodes::{Expr, FuncExpr, Query, RteKind, walk_expr};
+use crate::utility::UtilityResult;
+use crate::{Column, QueryCtx};
+use catalog::{CatalogSnapshot, PgProc, ProcDef, SQL_LANGUAGE_ID};
+use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
+use parser::ast::{
+    self, DefElem, FunctionParameterMode as M, Node, ObjectType, ObjectWithArgs, Stmt, TypeName,
+};
+use storage::Oid;
+
+const FUNC_MAX_ARGS: usize = 100;
+const INTERNAL_LANGUAGE_ID: Oid = 12;
+const C_LANGUAGE_ID: Oid = 13;
+const PG_TYPE: Oid = 1247;
+const PG_PROC: Oid = 1255;
+const PG_CLASS: Oid = 1259;
+const PG_ATTRDEF: Oid = 2604;
+const VOID: Oid = 2278;
+const RECORD: Oid = catalog::pseudo::RECORD;
+const RECORDARRAY: Oid = catalog::pseudo::RECORDARRAY;
+const INTERNAL: Oid = 2281;
+
+/// The `regress.so` symbols (src/test/regress/regress.c), for the C
+/// validator.
+const REGRESS_SYMBOLS: &[&str] = &[
+    "interpt_pp", "overpaid", "widget_in", "widget_out", "pt_in_widget", "reverse_name",
+    "trigger_return_old", "int44in", "int44out", "test_canonicalize_path", "make_tuple_indirect",
+    "expanded_record_identity", "expanded_record_info", "expanded_record_field_text",
+    "make_tuple_unversioned", "get_environ", "regress_setenv", "wait_pid", "test_atomic_ops",
+    "test_fdw_handler", "test_fdw_connection", "is_catalog_text_unique_index_oid",
+    "test_support_func", "test_inline_in_from_support_func", "test_opclass_options_func",
+    "test_enc_setup", "test_enc_conversion", "test_bytea_to_text", "test_text_to_bytea",
+    "test_mblen_func", "test_text_to_wchars", "test_wchars_to_text", "test_valid_server_encoding",
+    "binary_coercible", "test_relpath", "test_translation", "test_instr_time",
+    "test_pglz_compress", "test_pglz_decompress", "test_pg_locale_apis",
+];
+
+/// Whether `probin` names the regression suite's `regress` library.
+pub(crate) fn is_regress_library(lib: &str) -> bool {
+    let file = lib.rsplit('/').next().unwrap_or(lib);
+    let stem = file.split('.').next().unwrap_or(file);
+    stem == "regress"
+}
+
+fn routine_type(t: ObjectType) -> bool {
+    matches!(
+        t,
+        ObjectType::Function | ObjectType::Procedure | ObjectType::Routine
+    )
+}
+
+/// Whether [`run`] handles `stmt`.
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::CreateFunction(_) | Stmt::AlterFunction(_) | Stmt::Call(_) | Stmt::Do(_) => true,
+        Stmt::Drop(d) => routine_type(d.remove_type),
+        Stmt::Rename(r) => routine_type(r.rename_type),
+        Stmt::AlterOwner(a) => routine_type(a.object_type),
+        Stmt::AlterObjectSchema(a) => routine_type(a.object_type),
+        _ => false,
+    }
+}
+
+/// The command tag of a statement [`run`] handles.
+pub fn tag(stmt: &Stmt) -> &'static str {
+    let kind = |t: ObjectType| match t {
+        ObjectType::Procedure => 1,
+        ObjectType::Routine => 2,
+        _ => 0,
+    };
+    let pick = |t, v: [&'static str; 3]| v[kind(t)];
+    match stmt {
+        Stmt::CreateFunction(c) if c.is_procedure => "CREATE PROCEDURE",
+        Stmt::CreateFunction(_) => "CREATE FUNCTION",
+        Stmt::Call(_) => "CALL",
+        Stmt::Do(_) => "DO",
+        Stmt::Drop(d) => pick(
+            d.remove_type,
+            ["DROP FUNCTION", "DROP PROCEDURE", "DROP ROUTINE"],
+        ),
+        Stmt::AlterFunction(a) => pick(
+            a.objtype,
+            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+        ),
+        Stmt::Rename(r) => pick(
+            r.rename_type,
+            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+        ),
+        Stmt::AlterOwner(a) => pick(
+            a.object_type,
+            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+        ),
+        Stmt::AlterObjectSchema(a) => pick(
+            a.object_type,
+            ["ALTER FUNCTION", "ALTER PROCEDURE", "ALTER ROUTINE"],
+        ),
+        _ => "???",
+    }
+}
+
+/// Run a function statement in `ctx.xact`.
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        sql,
+        params: None,
+    };
+    let mut r = UtilityResult {
+        tag: tag(stmt).into(),
+        catalog: None,
+        notices: Vec::new(),
+        rows: None,
+    };
+    let writes = !matches!(stmt, Stmt::Call(_) | Stmt::Do(_));
+    if writes && ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag(stmt)
+        ));
+    }
+    match stmt {
+        Stmt::CreateFunction(c) => {
+            r.catalog = Some(create_function(&cx, c, ctx, &mut r.notices)?);
+        }
+        Stmt::Drop(d) => r.catalog = drop_functions(&cx, d, ctx, &mut r.notices)?,
+        Stmt::AlterFunction(a) => r.catalog = Some(alter_function(&cx, a, ctx)?),
+        Stmt::Rename(rn) => {
+            let Some(Node::ObjectWithArgs(owa)) = &rn.object else {
+                return Err(crate::analyze::not_supported("this ALTER"));
+            };
+            let oid = lookup_func_with_args(&cx, rn.rename_type, owa, false)?.unwrap();
+            let p = ctx.catalog.proc(oid).unwrap();
+            check_owner(ctx, p)?;
+            check_no_conflict(&cx, &rn.newname, &p.proargtypes, p.pronamespace)?;
+            let vals = vec![("proname", name_datum(&rn.newname))];
+            r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
+        }
+        Stmt::AlterOwner(a) => {
+            let Some(Node::ObjectWithArgs(owa)) = &a.object else {
+                return Err(crate::analyze::not_supported("this ALTER"));
+            };
+            let oid = lookup_func_with_args(&cx, a.object_type, owa, false)?.unwrap();
+            check_owner(ctx, ctx.catalog.proc(oid).unwrap())?;
+            let role = role_oid(ctx, &a.newowner)?;
+            let vals = vec![("proowner", Some(types::Datum::from_oid(role)))];
+            r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
+        }
+        Stmt::AlterObjectSchema(a) => {
+            let Some(Node::ObjectWithArgs(owa)) = &a.object else {
+                return Err(crate::analyze::not_supported("this ALTER"));
+            };
+            let Some(oid) = lookup_func_with_args(&cx, a.object_type, owa, a.missing_ok)? else {
+                return Ok(r);
+            };
+            let p = ctx.catalog.proc(oid).unwrap();
+            check_owner(ctx, p)?;
+            let nsp = ctx
+                .catalog
+                .lookup_explicit_namespace(ctx.search_path, &a.newschema, false)?
+                .unwrap();
+            if nsp != p.pronamespace {
+                check_no_conflict(&cx, &p.proname, &p.proargtypes, nsp)?;
+                let vals = vec![("pronamespace", Some(types::Datum::from_oid(nsp)))];
+                r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
+            }
+        }
+        Stmt::Call(c) => r.rows = call(&cx, &c.funccall, ctx, &mut r.notices)?,
+        Stmt::Do(_) => {
+            // Our own msgid: stock runs the block in PL/pgSQL.
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DO is not supported yet (needs PL/pgSQL)"
+            ));
+        }
+        _ => unreachable!(),
+    }
+    Ok(r)
+}
+
+fn name_datum(s: &str) -> Option<types::Datum> {
+    Some(types::Datum::from_bytes(types::namein(s)))
+}
+
+fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
+    use ast::RoleSpecType as R;
+    match r.roletype {
+        R::CString => {
+            let n = r.rolename.as_deref().unwrap_or_default();
+            ctx.catalog.authid_by_name(n).map(|a| a.oid).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "role \"%s\" does not exist", n
+                )
+            })
+        }
+        R::Public => Err(error!(
+            sqlstate::RESERVED_NAME,
+            "role name \"%s\" is reserved", "public"
+        )),
+        _ => Ok(ctx.role),
+    }
+}
+
+/// `object_ownercheck` for a function.
+fn check_owner(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
+    if ctx.superuser || p.proowner == ctx.role {
+        return Ok(());
+    }
+    let what = if p.prokind == b'p' {
+        "must be owner of procedure %s"
+    } else {
+        "must be owner of function %s"
+    };
+    Err(PgError::new(
+        errors::Severity::Error,
+        sqlstate::INSUFFICIENT_PRIVILEGE,
+        what,
+        args![&p.proname],
+    ))
+}
+
+/// `IsThereFunctionInNamespace`.
+fn check_no_conflict(cx: &Cx, name: &str, argtypes: &[Oid], nsp: Oid) -> Result<()> {
+    if cx.cat.proc_by_signature(name, argtypes, nsp).is_some() {
+        let nspname = cx.cat.namespace(nsp).map_or("", |n| n.nspname.as_str());
+        let sig = func_signature(cx, &[name.to_string()], argtypes);
+        return Err(error!(
+            sqlstate::DUPLICATE_FUNCTION,
+            "function %s already exists in schema \"%s\"", sig, nspname
+        ));
+    }
+    Ok(())
+}
+
+/// `TypeNameToString`.
+fn type_name_to_string(t: &TypeName) -> String {
+    let mut s = t.names.join(".");
+    if t.pct_type {
+        s.push_str("%TYPE");
+    }
+    if !t.array_bounds.is_empty() {
+        s.push_str("[]");
+    }
+    s
+}
+
+/// `func_signature_string`.
+fn func_signature(cx: &Cx, name: &[String], argtypes: &[Oid]) -> String {
+    let args: Vec<String> = argtypes.iter().map(|&t| cx.format_type(t)).collect();
+    format!("{}({})", name.join("."), args.join(", "))
+}
+
+/// `LookupTypeName` for a parameter: the type and whether it's a shell.
+fn lookup_type(cx: &Cx, t: &TypeName) -> Result<Option<(Oid, bool)>> {
+    if t.pct_type {
+        return Err(crate::analyze::not_supported("%TYPE"));
+    }
+    let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+    let typ = cx
+        .cat
+        .lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), false)
+        .map_err(|e| cx.pos(e, t.location))?;
+    Ok(typ.map(|o| (o, !cx.cat.typ(o).is_some_and(|t| t.typisdefined))))
+}
+
+/// `format_procedure`: `name(argtypes)`, the name qualified if the
+/// function isn't visible.
+pub(crate) fn format_procedure(cx: &Cx, oid: Oid) -> String {
+    let Some(p) = cx.cat.proc(oid) else {
+        return oid.to_string();
+    };
+    let visible = cx
+        .sp
+        .path
+        .iter()
+        .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
+        .is_some_and(|f| f.oid == oid);
+    let quote = |s: &str| String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned();
+    let mut s = if visible {
+        quote(&p.proname)
+    } else {
+        let nsp = cx.cat.namespace(p.pronamespace).map_or("", |n| n.nspname.as_str());
+        format!("{}.{}", quote(nsp), quote(&p.proname))
+    };
+    let args: Vec<String> = p.proargtypes.iter().map(|&t| cx.format_type(t)).collect();
+    s.push('(');
+    s.push_str(&args.join(","));
+    s.push(')');
+    s
+}
+
+/// `errorConflictingDefElem`.
+fn conflicting(cx: &Cx, d: &DefElem) -> PgError {
+    cx.pos(
+        error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+        d.location,
+    )
+}
+
+/// The options CREATE and ALTER FUNCTION share
+/// (`compute_common_attribute`).
+#[derive(Default)]
+struct Common<'a> {
+    volatility: Option<&'a DefElem>,
+    strict: Option<&'a DefElem>,
+    security: Option<&'a DefElem>,
+    leakproof: Option<&'a DefElem>,
+    set: Vec<&'a ast::VariableSetStmt>,
+    cost: Option<&'a DefElem>,
+    rows: Option<&'a DefElem>,
+    support: Option<&'a DefElem>,
+    parallel: Option<&'a DefElem>,
+}
+
+impl<'a> Common<'a> {
+    /// `Ok(false)` if `d` isn't a common option.
+    fn take(&mut self, cx: &Cx, is_procedure: bool, d: &'a DefElem) -> Result<bool> {
+        let slot = match d.defname.as_str() {
+            "volatility" => &mut self.volatility,
+            "strict" => &mut self.strict,
+            "security" => {
+                if self.security.is_some() {
+                    return Err(conflicting(cx, d));
+                }
+                self.security = Some(d);
+                return Ok(true);
+            }
+            "leakproof" => &mut self.leakproof,
+            "set" => {
+                if let Some(Node::Stmt(s)) = &d.arg
+                    && let Stmt::VariableSet(v) = &**s
+                {
+                    self.set.push(v);
+                }
+                return Ok(true);
+            }
+            "cost" => &mut self.cost,
+            "rows" => &mut self.rows,
+            "support" => &mut self.support,
+            "parallel" => &mut self.parallel,
+            _ => return Ok(false),
+        };
+        if is_procedure {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "invalid attribute in procedure definition"
+                ),
+                d.location,
+            ));
+        }
+        if slot.is_some() {
+            return Err(conflicting(cx, d));
+        }
+        *slot = Some(d);
+        Ok(true)
+    }
+}
+
+fn str_arg(d: &DefElem) -> &str {
+    match &d.arg {
+        Some(Node::String(s)) => s,
+        _ => "",
+    }
+}
+
+fn bool_arg(d: &DefElem) -> bool {
+    matches!(d.arg, Some(Node::Boolean(true)) | Some(Node::Integer(1..)))
+}
+
+/// `defGetNumeric`.
+fn num_arg(d: &DefElem) -> Result<f64> {
+    match &d.arg {
+        Some(Node::Integer(i)) => Ok(*i as f64),
+        Some(Node::Float(f)) => Ok(f.parse().unwrap_or(0.0)),
+        _ => Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "%s requires a numeric value", &d.defname
+        )),
+    }
+}
+
+/// `interpret_func_volatility` / `interpret_func_parallel`.
+fn volatility(d: &DefElem) -> u8 {
+    match str_arg(d) {
+        "immutable" => b'i',
+        "stable" => b's',
+        _ => b'v',
+    }
+}
+
+fn parallel(d: &DefElem) -> Result<u8> {
+    match str_arg(d) {
+        "safe" => Ok(b's'),
+        "unsafe" => Ok(b'u'),
+        "restricted" => Ok(b'r'),
+        _ => Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE"
+        )),
+    }
+}
+
+/// `interpret_func_support`.
+fn support(cx: &Cx, ctx: &QueryCtx, d: &DefElem) -> Result<Oid> {
+    let names: Vec<String> = match &d.arg {
+        Some(Node::List(l)) => l
+            .iter()
+            .filter_map(|n| match n {
+                Node::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        Some(Node::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let nm: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (cands, _) = cx.cat.func_candidates(cx.sp, &nm, Some(1), Default::default())?;
+    let found = cands
+        .iter()
+        .find(|c| c.args == [INTERNAL] && cx.cat.proc(c.oid).is_some_and(|p| p.prokind != b'p'));
+    let Some(f) = found else {
+        return Err(error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "function %s does not exist",
+            func_signature(cx, &names, &[INTERNAL])
+        ));
+    };
+    if cx.cat.proc(f.oid).map(|p| p.prorettype) != Some(INTERNAL) {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "support function %s must return type %s",
+            names.join("."),
+            "internal"
+        ));
+    }
+    if !ctx.superuser {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to specify a support function"
+        ));
+    }
+    Ok(f.oid)
+}
+
+/// `update_proconfig_value`: `name=value` entries.
+fn proconfig(ctx: &QueryCtx, mut cur: Option<Vec<String>>, set: &[&ast::VariableSetStmt]) -> Result<Option<Vec<String>>> {
+    use ast::VariableSetKind as K;
+    for s in set {
+        let name = s.name.clone().unwrap_or_default().to_lowercase();
+        if s.kind == K::ResetAll {
+            cur = None;
+            continue;
+        }
+        let value = if matches!(s.kind, K::Value | K::Multi) {
+            let mut a = Vec::new();
+            for n in &s.args {
+                a.push(match n {
+                    Node::AConst(ast::AConst { val, .. }) => match val {
+                        None => guc::SetArg::Null,
+                        Some(ast::Value::Integer(i)) => guc::SetArg::Int(*i),
+                        Some(ast::Value::Float(f)) => guc::SetArg::Float(f.clone()),
+                        Some(ast::Value::String(s) | ast::Value::BitString(s)) => {
+                            guc::SetArg::Str(s.clone())
+                        }
+                        Some(ast::Value::Boolean(b)) => guc::SetArg::Str(b.to_string()),
+                    },
+                    _ => return Err(crate::analyze::not_supported("this SET value")),
+                });
+            }
+            ctx.guc.guc().flatten_set_args(&name, &a)?
+        } else {
+            None
+        };
+        let mut v: Vec<String> = cur.take().unwrap_or_default();
+        v.retain(|e| e.split('=').next() != Some(name.as_str()));
+        if let Some(val) = value {
+            v.push(format!("{name}={val}"));
+        }
+        cur = (!v.is_empty()).then_some(v);
+    }
+    Ok(cur)
+}
+
+/// What `interpret_function_parameter_list` produces.
+struct Params {
+    in_types: Vec<Oid>,
+    in_names: Vec<Option<String>>,
+    all_types: Vec<Oid>,
+    modes: Vec<u8>,
+    names: Vec<String>,
+    have_names: bool,
+    defaults: Vec<Expr>,
+    variadic: Oid,
+    out_count: usize,
+    /// `requiredResultType`.
+    required: Oid,
+}
+
+fn interpret_parameters(
+    cx: &Cx,
+    params: &[ast::FunctionParameter],
+    lang: Oid,
+    is_procedure: bool,
+    notices: &mut Vec<PgError>,
+) -> Result<Params> {
+    let mut p = Params {
+        in_types: Vec::new(),
+        in_names: Vec::new(),
+        all_types: Vec::new(),
+        modes: Vec::new(),
+        names: Vec::new(),
+        have_names: false,
+        defaults: Vec::new(),
+        variadic: 0,
+        out_count: 0,
+        required: 0,
+    };
+    let mut var_count = 0;
+    let mut have_defaults = false;
+    let invalid = |msg: &'static str, loc| {
+        cx.pos(
+            PgError::new(
+                errors::Severity::Error,
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                msg,
+                vec![],
+            ),
+            loc,
+        )
+    };
+    for (i, fp) in params.iter().enumerate() {
+        let mode = if fp.mode == M::Default { M::In } else { fp.mode };
+        let t = &fp.arg_type;
+        let toid = match lookup_type(cx, t)? {
+            Some((o, shell)) => {
+                if shell {
+                    if lang == SQL_LANGUAGE_ID {
+                        return Err(cx.pos(
+                            error!(
+                                sqlstate::INVALID_FUNCTION_DEFINITION,
+                                "SQL function cannot accept shell type %s",
+                                type_name_to_string(t)
+                            ),
+                            t.location,
+                        ));
+                    }
+                    notices.push(cx.pos(
+                        report!(
+                            Notice,
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "argument type %s is only a shell",
+                            type_name_to_string(t)
+                        ),
+                        t.location,
+                    ));
+                }
+                o
+            }
+            None => {
+                return Err(cx.pos(
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type %s does not exist",
+                        type_name_to_string(t)
+                    ),
+                    t.location,
+                ));
+            }
+        };
+        if t.setof {
+            return Err(invalid(
+                if is_procedure {
+                    "procedures cannot accept set arguments"
+                } else {
+                    "functions cannot accept set arguments"
+                },
+                fp.location,
+            ));
+        }
+        let is_input = !matches!(mode, M::Out | M::Table);
+        if is_input {
+            if var_count > 0 {
+                return Err(invalid(
+                    "VARIADIC parameter must be the last input parameter",
+                    fp.location,
+                ));
+            }
+            p.in_types.push(toid);
+            p.in_names.push(fp.name.clone().filter(|n| !n.is_empty()));
+        }
+        if !matches!(mode, M::In | M::Variadic) {
+            if is_procedure {
+                if var_count > 0 {
+                    return Err(invalid(
+                        "VARIADIC parameter must be the last parameter",
+                        fp.location,
+                    ));
+                }
+                p.required = RECORD;
+            } else if p.out_count == 0 {
+                p.required = toid;
+            }
+            p.out_count += 1;
+        }
+        if mode == M::Variadic {
+            p.variadic = toid;
+            var_count += 1;
+            let ok = matches!(
+                toid,
+                catalog::pseudo::ANYARRAY | catalog::pseudo::ANYCOMPATIBLEARRAY | catalog::pseudo::ANY
+            ) || cx.cat.element_type(toid) != 0;
+            if !ok {
+                return Err(invalid("VARIADIC parameter must be an array", fp.location));
+            }
+        }
+        p.all_types.push(toid);
+        p.modes.push(match mode {
+            M::Out => b'o',
+            M::InOut => b'b',
+            M::Variadic => b'v',
+            M::Table => b't',
+            _ => b'i',
+        });
+        match fp.name.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => {
+                for prev in &params[..i] {
+                    let pm = if prev.mode == M::Default { M::In } else { prev.mode };
+                    let in_ = |m: M| matches!(m, M::In | M::Variadic);
+                    let out = |m: M| matches!(m, M::Out | M::Table);
+                    if (in_(mode) && out(pm)) || (in_(pm) && out(mode)) {
+                        continue;
+                    }
+                    if prev.name.as_deref() == Some(n) {
+                        return Err(cx.pos(
+                            error!(
+                                sqlstate::INVALID_FUNCTION_DEFINITION,
+                                "parameter name \"%s\" used more than once", n
+                            ),
+                            fp.location,
+                        ));
+                    }
+                }
+                p.names.push(n.to_string());
+                p.have_names = true;
+            }
+            None => p.names.push(String::new()),
+        }
+        if let Some(d) = &fp.defexpr {
+            if !is_input {
+                return Err(invalid(
+                    "only input parameters can have default values",
+                    fp.location,
+                ));
+            }
+            let mut ps = ParseState::new(cx);
+            let e = ps.with_kind(ExprKind::ColumnDefault, |ps| ps.transform_expr(d))?;
+            let mut e = cx.coerce_to_specific_type(e, toid, "DEFAULT")?;
+            crate::analyze::collate::assign_expr_collations(cx.cat, &mut e);
+            if !e.vars().is_empty() {
+                return Err(cx.pos(
+                    error!(
+                        sqlstate::INVALID_COLUMN_REFERENCE,
+                        "cannot use table references in parameter default value"
+                    ),
+                    fp.location,
+                ));
+            }
+            p.defaults.push(e);
+            have_defaults = true;
+        } else {
+            if is_input && have_defaults {
+                return Err(invalid(
+                    "input parameters after one with a default value must also have defaults",
+                    fp.location,
+                ));
+            }
+            if is_procedure && have_defaults {
+                return Err(invalid(
+                    "procedure OUT parameters cannot appear after one with a default value",
+                    fp.location,
+                ));
+            }
+        }
+    }
+    if p.out_count > 1 {
+        p.required = RECORD;
+    }
+    Ok(p)
+}
+
+fn is_polymorphic(t: Oid) -> bool {
+    crate::analyze::is_polymorphic(t)
+}
+
+/// `check_valid_polymorphic_signature` / `check_valid_internal_signature`.
+fn check_signature(cx: &Cx, ret: Oid, args: &[Oid]) -> Result<()> {
+    use catalog::pseudo::*;
+    let fam1 = |t: Oid| matches!(t, ANYELEMENT | ANYARRAY | ANYNONARRAY | ANYENUM | ANYRANGE | ANYMULTIRANGE);
+    let fam2 = |t: Oid| {
+        matches!(
+            t,
+            ANYCOMPATIBLE
+                | ANYCOMPATIBLEARRAY
+                | ANYCOMPATIBLENONARRAY
+                | ANYCOMPATIBLERANGE
+                | ANYCOMPATIBLEMULTIRANGE
+        )
+    };
+    let detail: Option<&'static str> = if matches!(ret, ANYRANGE | ANYMULTIRANGE) {
+        (!args.iter().any(|&a| matches!(a, ANYRANGE | ANYMULTIRANGE))).then_some(
+            "A result of type %s requires at least one input of type anyrange or anymultirange.",
+        )
+    } else if matches!(ret, ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE) {
+        (!args.iter().any(|&a| matches!(a, ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE))).then_some(
+            "A result of type %s requires at least one input of type anycompatiblerange or anycompatiblemultirange.",
+        )
+    } else if fam1(ret) {
+        (!args.iter().any(|&a| fam1(a))).then_some(
+            "A result of type %s requires at least one input of type anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange.",
+        )
+    } else if fam2(ret) {
+        (!args.iter().any(|&a| fam2(a))).then_some(
+            "A result of type %s requires at least one input of type anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange.",
+        )
+    } else {
+        None
+    };
+    if let Some(d) = detail {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "cannot determine result data type"
+        )
+        .detail(
+            "%s",
+            vec![Arg::Msg(Msg {
+                id: d,
+                args: args![cx.format_type(ret)],
+            })],
+        ));
+    }
+    if ret == INTERNAL && !args.contains(&INTERNAL) {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "unsafe use of pseudo-type \"internal\""
+        )
+        .detail(
+            "%s",
+            vec![Arg::Msg(Msg::new(
+                "A result of type internal requires at least one input of type internal.",
+            ))],
+        ));
+    }
+    Ok(())
+}
+
+/// The objects a SQL body's queries use (`collectDependenciesOfExpr`).
+fn query_deps(cat: &CatalogSnapshot, qs: &[Query], out: &mut Vec<(Oid, Oid, i32)>) -> Result<()> {
+    for q in qs {
+        for rte in &q.rtable {
+            if let RteKind::Relation { relid, .. } = rte.kind {
+                out.push((PG_CLASS, relid, 0));
+            }
+        }
+        let mut err = None;
+        for e in q.exprs() {
+            walk_expr(e, 0, &mut |e, depth| {
+                match e {
+                    Expr::Var(v) if v.varlevelsup == depth && depth == 0 => {
+                        if let Some(RteKind::Relation { relid, .. }) =
+                            q.rtable.get(v.varno - 1).map(|r| &r.kind)
+                        {
+                            out.push((PG_CLASS, *relid, v.varattno as i32));
+                        }
+                    }
+                    Expr::Param(p) => out.push((PG_TYPE, p.paramtype, 0)),
+                    _ => {}
+                }
+                true
+            });
+            match crate::utility::expr_references(cat, e) {
+                Ok(v) => out.extend(v),
+                Err(x) => err = Some(x),
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `function_parse_error_transpose` + `match_prosrc_to_query`: an error
+/// position in `prosrc` as one in the CREATE statement `sql`, or none.
+fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
+    let mut found = None;
+    let b = sql.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        let rest = &sql[i + 1..];
+        let m = if c == b'$' && rest.starts_with(prosrc) && rest[prosrc.len()..].starts_with('$') {
+            Some(pos)
+        } else if c == b'\'' {
+            // A quoted literal: '' and \ take two characters each.
+            let mut lit = rest.chars().peekable();
+            let mut newcp = pos as i64;
+            let mut cursor = pos as i64;
+            let mut ok = true;
+            for pc in prosrc.chars() {
+                cursor -= 1;
+                let mut lc = lit.next();
+                if lc == Some('\\') || (lc == Some('\'') && lit.peek() == Some(&'\'')) {
+                    lc = lit.next();
+                    if cursor > 0 {
+                        newcp += 1;
+                    }
+                } else if lc == Some('\'') {
+                    ok = false;
+                    break;
+                }
+                if lc != Some(pc) {
+                    ok = false;
+                    break;
+                }
+            }
+            let closes = ok && lit.next() == Some('\'') && lit.peek() != Some(&'\'');
+            closes.then_some(newcp as u32)
+        } else {
+            None
+        };
+        if !sql.is_char_boundary(i + 1) {
+            continue;
+        }
+        if let Some(m) = m {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(sql[..i + 1].chars().count() as u32 + m);
+        }
+    }
+    found
+}
+
+/// CREATE [OR REPLACE] FUNCTION / PROCEDURE.
+fn create_function(
+    cx: &Cx,
+    s: &ast::CreateFunctionStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    // QualifiedNameGetCreationNamespace
+    let names: Vec<&str> = s.funcname.iter().map(String::as_str).collect();
+    let (schema, funcname) = cat.deconstruct_qualified_name(&names)?;
+    let namespace = match schema {
+        Some(sch) => cat.lookup_explicit_namespace(cx.sp, sch, false)?.unwrap(),
+        None => cx.sp.creation.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_SCHEMA,
+                "no schema has been selected to create in"
+            )
+        })?,
+    };
+
+    // compute_function_attributes
+    let (mut as_item, mut lang_item, mut window_item) = (None, None, None);
+    let mut common = Common::default();
+    for d in &s.options {
+        match d.defname.as_str() {
+            "as" | "language" | "window" => {
+                let slot = match d.defname.as_str() {
+                    "as" => &mut as_item,
+                    "language" => &mut lang_item,
+                    _ => &mut window_item,
+                };
+                if slot.is_some() {
+                    return Err(conflicting(cx, d));
+                }
+                if d.defname == "window" && s.is_procedure {
+                    return Err(cx.pos(
+                        error!(
+                            sqlstate::INVALID_FUNCTION_DEFINITION,
+                            "invalid attribute in procedure definition"
+                        ),
+                        d.location,
+                    ));
+                }
+                *slot = Some(d);
+            }
+            "transform" => return Err(cx.pos(crate::analyze::not_supported("TRANSFORM"), d.location)),
+            _ => {
+                if !common.take(cx, s.is_procedure, d)? {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "option \"%s\" not recognized", &d.defname
+                    ));
+                }
+            }
+        }
+    }
+    let lang_name = match lang_item {
+        Some(d) => str_arg(d).to_string(),
+        None if s.sql_body.is_some() => "sql".into(),
+        None => {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "no language specified"
+            ));
+        }
+    };
+    let lang = cat.language_by_name(&lang_name).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "language \"%s\" does not exist", &lang_name
+        )
+    })?;
+    let lang_oid = lang.oid;
+    if !lang.lanpltrusted && !ctx.superuser {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied for language %s", &lang_name
+        ));
+    }
+    let is_window = window_item.is_some_and(bool_arg);
+    let strict = common.strict.is_some_and(bool_arg);
+    let secdef = common.security.is_some_and(bool_arg);
+    let leakproof = common.leakproof.is_some_and(bool_arg);
+    let volatile = common.volatility.map_or(b'v', volatility);
+    let par = common.parallel.map(parallel).transpose()?.unwrap_or(b'u');
+    let config = proconfig(ctx, None, &common.set)?;
+    let mut cost = match common.cost {
+        Some(d) => {
+            let c = num_arg(d)?;
+            if c <= 0.0 {
+                return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "COST must be positive"));
+            }
+            c
+        }
+        None => -1.0,
+    };
+    let mut rows = match common.rows {
+        Some(d) => {
+            let r = num_arg(d)?;
+            if r <= 0.0 {
+                return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
+            }
+            r
+        }
+        None => -1.0,
+    };
+    let support_oid = common.support.map(|d| support(cx, ctx, d)).transpose()?.unwrap_or(0);
+    if leakproof && !ctx.superuser {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "only superuser can define a leakproof function"
+        ));
+    }
+
+    let params = interpret_parameters(cx, &s.parameters, lang_oid, s.is_procedure, notices)?;
+    let (rettype, retset) = if s.is_procedure {
+        (if params.required != 0 { params.required } else { VOID }, false)
+    } else if let Some(rt) = &s.return_type {
+        // compute_return_type
+        let names: Vec<&str> = rt.names.iter().map(String::as_str).collect();
+        let t = cat
+            .lookup_type_name(cx.sp, &names, !rt.array_bounds.is_empty(), false)
+            .map_err(|e| cx.pos(e, rt.location))?;
+        let t = match t {
+            Some(t) => {
+                if !cat.typ(t).is_some_and(|t| t.typisdefined) {
+                    if lang_oid == SQL_LANGUAGE_ID {
+                        return Err(error!(
+                            sqlstate::INVALID_FUNCTION_DEFINITION,
+                            "SQL function cannot return shell type %s",
+                            type_name_to_string(rt)
+                        ));
+                    }
+                    notices.push(report!(
+                        Notice,
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "return type %s is only a shell",
+                        type_name_to_string(rt)
+                    ));
+                }
+                t
+            }
+            None => {
+                let shell = !rt.pct_type
+                    && rt.array_bounds.is_empty()
+                    && rt.typmods.is_empty()
+                    && (lang_oid == INTERNAL_LANGUAGE_ID || lang_oid == C_LANGUAGE_ID);
+                if shell {
+                    return Err(crate::analyze::not_supported("shell types"));
+                }
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "type \"%s\" does not exist",
+                    type_name_to_string(rt)
+                ));
+            }
+        };
+        if params.required != 0 && t != params.required {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "function result type must be %s because of OUT parameters",
+                cx.format_type(params.required)
+            ));
+        }
+        (t, rt.setof)
+    } else if params.required != 0 {
+        (params.required, false)
+    } else {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "function result type must be specified"
+        ));
+    };
+
+    // interpret_AS_clause
+    let as_list: Vec<String> = match as_item.and_then(|d| d.arg.as_ref()) {
+        Some(Node::List(l)) => l
+            .iter()
+            .filter_map(|n| match n {
+                Node::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if s.sql_body.is_none() && as_item.is_none() {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "no function body specified"
+        ));
+    }
+    if s.sql_body.is_some() && as_item.is_some() {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "duplicate function body specified"
+        ));
+    }
+    if s.sql_body.is_some() && lang_oid != SQL_LANGUAGE_ID {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "inline SQL function body only valid for language SQL"
+        ));
+    }
+    let fparams = FnParams {
+        fname: funcname.to_string(),
+        argtypes: params.in_types.clone(),
+        argnames: params.in_names.clone(),
+        collation: 0,
+    };
+    let (prosrc, probin, body_queries) = if lang_oid == C_LANGUAGE_ID {
+        let probin = as_list.first().cloned().unwrap_or_default();
+        let src = match as_list.get(1) {
+            Some(s) if s != "-" => s.clone(),
+            _ => funcname.to_string(),
+        };
+        (src, Some(probin), None)
+    } else if let Some(body) = &s.sql_body {
+        if params.in_types.iter().any(|&t| is_polymorphic(t)) {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "SQL function with unquoted function body cannot have polymorphic arguments"
+            ));
+        }
+        let bcx = Cx {
+            cat,
+            sp: cx.sp,
+            sql: cx.sql,
+            params: Some(&fparams),
+        };
+        let (stmts, is_list): (Vec<&Stmt>, bool) = match body {
+            Node::Stmt(st) => (vec![&**st], false),
+            Node::List(l) => match l.first() {
+                Some(Node::List(inner)) => (
+                    inner
+                        .iter()
+                        .filter_map(|n| match n {
+                            Node::Stmt(s) => Some(&**s),
+                            _ => None,
+                        })
+                        .collect(),
+                    true,
+                ),
+                _ => (Vec::new(), true),
+            },
+            _ => (Vec::new(), true),
+        };
+        let mut qs = Vec::new();
+        for st in stmts {
+            qs.push(crate::analyze::analyze(&bcx, st)?);
+        }
+        (String::new(), None, Some((qs, is_list)))
+    } else {
+        if as_list.len() != 1 {
+            return Err(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "only one AS item needed for language \"%s\"", &lang_name
+            ));
+        }
+        let mut src = as_list[0].clone();
+        if lang_oid == INTERNAL_LANGUAGE_ID && src.is_empty() {
+            src = funcname.to_string();
+        }
+        (src, None, None)
+    };
+    if cost < 0.0 {
+        cost = if lang_oid == INTERNAL_LANGUAGE_ID || lang_oid == C_LANGUAGE_ID {
+            1.0
+        } else {
+            100.0
+        };
+    }
+    if rows < 0.0 {
+        rows = if retset { 1000.0 } else { 0.0 };
+    } else if !retset {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "ROWS is not applicable when function does not return a set"
+        ));
+    }
+    let sqlbody = match &body_queries {
+        Some((qs, false)) => Some(crate::nodes::out::query_to_string(cat, &qs[0], true)?),
+        Some((qs, true)) => Some(crate::nodes::out::body_to_string(cat, qs)?),
+        None => None,
+    };
+
+    // ProcedureCreate
+    if params.in_types.len() > FUNC_MAX_ARGS {
+        return Err(error!(
+            sqlstate::TOO_MANY_ARGUMENTS,
+            "functions cannot have more than %d arguments", FUNC_MAX_ARGS as i32
+        ));
+    }
+    check_signature(cx, rettype, &params.in_types)?;
+    let has_modes = params.out_count > 0 || params.variadic != 0;
+    if has_modes {
+        for (i, &t) in params.all_types.iter().enumerate() {
+            if !matches!(params.modes[i], b'i' | b'v') {
+                check_signature(cx, t, &params.in_types)?;
+            }
+        }
+    }
+    let provariadic = match params.variadic {
+        0 => 0,
+        catalog::pseudo::ANY => catalog::pseudo::ANY,
+        catalog::pseudo::ANYARRAY => catalog::pseudo::ANYELEMENT,
+        catalog::pseudo::ANYCOMPATIBLEARRAY => catalog::pseudo::ANYCOMPATIBLE,
+        t => cat.element_type(t),
+    };
+    let kind = if s.is_procedure {
+        b'p'
+    } else if is_window {
+        b'w'
+    } else {
+        b'f'
+    };
+    let mut expr_deps = Vec::new();
+    for d in &params.defaults {
+        expr_deps.extend(crate::utility::expr_references(cat, d)?);
+    }
+    if let Some((qs, _)) = &body_queries {
+        query_deps(cat, qs, &mut expr_deps)?;
+    }
+    let def = ProcDef {
+        name: funcname.to_string(),
+        namespace,
+        owner: ctx.role,
+        lang: lang_oid,
+        cost: cost as f32,
+        rows: rows as f32,
+        variadic: provariadic,
+        support: support_oid,
+        kind,
+        secdef,
+        leakproof,
+        strict,
+        retset,
+        volatile,
+        parallel: par,
+        rettype,
+        argtypes: params.in_types.clone(),
+        allargtypes: has_modes.then(|| params.all_types.clone()),
+        argmodes: has_modes.then(|| params.modes.clone()),
+        argnames: params.have_names.then(|| params.names.clone()),
+        ndefaults: params.defaults.len() as i16,
+        argdefaults: (!params.defaults.is_empty())
+            .then(|| crate::nodes::out::list_to_string(&params.defaults)),
+        prosrc,
+        probin,
+        sqlbody,
+        config,
+        expr_deps,
+    };
+    let (oid, snap) = match cat.proc_by_signature(funcname, &params.in_types, namespace) {
+        Some(old) => {
+            if !s.replace {
+                return Err(error!(
+                    sqlstate::DUPLICATE_FUNCTION,
+                    "function \"%s\" already exists with same argument types", funcname
+                ));
+            }
+            check_replace(cx, ctx, old, &def, &params)?;
+            (old.oid, cat.replace_proc(ctx.xact, old.oid, &def)?)
+        }
+        None => cat.create_proc(ctx.xact, &def)?,
+    };
+    ctx.xact.command_counter_increment()?;
+    validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0))?;
+    Ok(snap)
+}
+
+/// ProcedureCreate's checks before replacing `old` with `new`.
+fn check_replace(cx: &Cx, ctx: &QueryCtx, old: &PgProc, new: &ProcDef, params: &Params) -> Result<()> {
+    check_owner(ctx, old)?;
+    if old.prokind != new.kind {
+        let detail = match old.prokind {
+            b'a' => Some("\"%s\" is an aggregate function."),
+            b'f' => Some("\"%s\" is a function."),
+            b'p' => Some("\"%s\" is a procedure."),
+            b'w' => Some("\"%s\" is a window function."),
+            _ => None,
+        };
+        let mut e = error!(sqlstate::WRONG_OBJECT_TYPE, "cannot change routine kind");
+        if let Some(d) = detail {
+            e = e.detail(d, args![&new.name]);
+        }
+        return Err(e);
+    }
+    let dropcmd = if new.kind == b'p' {
+        "DROP PROCEDURE"
+    } else {
+        "DROP FUNCTION"
+    };
+    let hint = |e: PgError| e.hint("Use %s %s first.", args![dropcmd, format_procedure(cx, old.oid)]);
+    if new.rettype != old.prorettype || new.retset != old.proretset {
+        let e = if new.kind == b'p' {
+            error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "cannot change whether a procedure has output parameters"
+            )
+        } else {
+            error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "cannot change return type of existing function"
+            )
+        };
+        return Err(hint(e));
+    }
+    if new.rettype == RECORD {
+        let outs = |modes: Option<&[u8]>, types: Option<&[Oid]>| -> Vec<Oid> {
+            match (modes, types) {
+                (Some(m), Some(t)) => m
+                    .iter()
+                    .zip(t)
+                    .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
+                    .map(|(_, &t)| t)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let names = |modes: Option<&[u8]>, n: Option<&[String]>| -> Vec<String> {
+            match (modes, n) {
+                (Some(m), Some(n)) => m
+                    .iter()
+                    .zip(n)
+                    .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
+                    .map(|(_, n)| n.clone())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let old_t = outs(old.proargmodes.as_deref(), old.proallargtypes.as_deref());
+        let new_t = outs(new.argmodes.as_deref(), new.allargtypes.as_deref());
+        let old_n = names(old.proargmodes.as_deref(), old.proargnames.as_deref());
+        let new_n = names(new.argmodes.as_deref(), new.argnames.as_deref());
+        // build_function_result_tupdesc: one OUT column is not a row type.
+        let rowtype = |t: &Vec<Oid>| t.len() > 1 || (new.kind == b'p' && !t.is_empty());
+        let differ = rowtype(&old_t) != rowtype(&new_t)
+            || (rowtype(&old_t) && (old_t != new_t || old_n != new_n));
+        if differ {
+            return Err(hint(
+                error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "cannot change return type of existing function"
+                )
+                .detail("Row type defined by OUT parameters is different.", vec![]),
+            ));
+        }
+    }
+    if old.proargnames.is_some() {
+        let old_names = crate::exec::sqlfunc::input_arg_names(old);
+        for (j, n) in old_names.iter().enumerate() {
+            let Some(n) = n else { continue };
+            if params.in_names.get(j).and_then(|x| x.as_deref()) != Some(n.as_str()) {
+                return Err(hint(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "cannot change name of input parameter \"%s\"", n
+                )));
+            }
+        }
+    }
+    if old.pronargdefaults != 0 {
+        if (new.ndefaults) < old.pronargdefaults {
+            return Err(hint(error!(
+                sqlstate::INVALID_FUNCTION_DEFINITION,
+                "cannot remove parameter defaults from existing function"
+            )));
+        }
+        let olds = match &old.proargdefaults {
+            Some(s) => crate::nodes::read::string_to_list(s)?,
+            None => Vec::new(),
+        };
+        let skip = params.defaults.len() - olds.len();
+        for (o, n) in olds.iter().zip(&params.defaults[skip..]) {
+            if o.typ() != n.typ() {
+                return Err(hint(error!(
+                    sqlstate::INVALID_FUNCTION_DEFINITION,
+                    "cannot change data type of existing parameter default value"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The language validators (`fmgr_internal_validator`,
+/// `fmgr_c_validator`, `fmgr_sql_validator`).
+fn validate(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, oid: Oid, body: Option<&Vec<Query>>) -> Result<()> {
+    let p = cat.proc(oid).unwrap();
+    match p.prolang {
+        INTERNAL_LANGUAGE_ID => {
+            let known = cat
+                .rows
+                .proc
+                .iter()
+                .any(|q| q.prolang == INTERNAL_LANGUAGE_ID && q.oid < 16384 && q.prosrc == p.prosrc);
+            if !known {
+                return Err(error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "there is no built-in function named \"%s\"", &p.prosrc
+                ));
+            }
+        }
+        C_LANGUAGE_ID => {
+            let lib = p.probin.as_deref().unwrap_or_default();
+            if is_regress_library(lib) && !REGRESS_SYMBOLS.contains(&p.prosrc.as_str()) {
+                return Err(error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not find function \"%s\" in file \"%s\"", &p.prosrc, lib
+                ));
+            }
+        }
+        SQL_LANGUAGE_ID => sql_validator(cx, ctx, cat, p, body)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sql_validator(cx: &Cx, ctx: &QueryCtx, cat: &CatalogSnapshot, p: &PgProc, body: Option<&Vec<Query>>) -> Result<()> {
+    let vcx = Cx {
+        cat,
+        sp: cx.sp,
+        sql: cx.sql,
+        params: None,
+    };
+    let typtype = |t: Oid| cat.typ(t).map_or(0, |t| t.typtype);
+    if typtype(p.prorettype) == b'p'
+        && p.prorettype != RECORD
+        && p.prorettype != VOID
+        && !is_polymorphic(p.prorettype)
+    {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "SQL functions cannot return type %s",
+            vcx.format_type(p.prorettype)
+        ));
+    }
+    let mut haspoly = false;
+    let all = p.proallargtypes.as_ref().unwrap_or(&p.proargtypes);
+    for (i, &t) in all.iter().enumerate() {
+        if typtype(t) != b'p' {
+            continue;
+        }
+        if is_polymorphic(t) {
+            haspoly = true;
+            continue;
+        }
+        let mode = p.proargmodes.as_ref().map_or(b'i', |m| m[i]);
+        if matches!(t, RECORD | RECORDARRAY) && matches!(mode, b'o' | b't') {
+            continue;
+        }
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "SQL functions cannot have arguments of type %s",
+            vcx.format_type(t)
+        ));
+    }
+    if !ctx.guc.guc().bool("check_function_bodies") {
+        return Ok(());
+    }
+    let context = |e: PgError| {
+        add_context(
+            e,
+            Msg {
+                id: "SQL function \"%s\"",
+                args: args![&p.proname],
+            },
+        )
+    };
+    let queries = match body {
+        Some(qs) => qs.clone(),
+        None => {
+            let src = &p.prosrc;
+            let fix = |mut e: PgError| match e.position {
+                Some(pos) => {
+                    e.position = transpose(cx.sql, src, pos);
+                    e
+                }
+                None => context(e),
+            };
+            let raws = parser::raw_parser(src, Default::default(), &mut Vec::new()).map_err(fix)?;
+            if haspoly {
+                return Ok(());
+            }
+            let fparams = FnParams {
+                fname: p.proname.clone(),
+                argtypes: p.proargtypes.clone(),
+                argnames: crate::exec::sqlfunc::input_arg_names(p),
+                collation: 0,
+            };
+            let bcx = Cx {
+                cat,
+                sp: cx.sp,
+                sql: src,
+                params: Some(&fparams),
+            };
+            let mut qs = Vec::new();
+            for r in &raws {
+                if !crate::handles(&r.stmt) {
+                    // ponytail: stock analyzes utility statements too.
+                    continue;
+                }
+                qs.push(crate::analyze::analyze(&bcx, &r.stmt).map_err(fix)?);
+            }
+            if qs.len() != raws.len() {
+                return Ok(());
+            }
+            qs
+        }
+    };
+    if haspoly {
+        return Ok(());
+    }
+    let cols = result_columns(cat, p, p.prorettype);
+    check_retval(&vcx, queries.last(), p.prorettype, cols.as_deref(), p.prokind).map_err(context)?;
+    Ok(())
+}
+
+/// `LookupFuncWithArgs`. `Ok(None)` only if `missing_ok`.
+fn lookup_func_with_args(cx: &Cx, objtype: ObjectType, f: &ObjectWithArgs, missing_ok: bool) -> Result<Option<Oid>> {
+    let cat = cx.cat;
+    let what = match objtype {
+        ObjectType::Procedure => "procedure",
+        ObjectType::Routine => "routine",
+        _ => "function",
+    };
+    if f.objargs.len() > FUNC_MAX_ARGS {
+        return Err(if objtype == ObjectType::Procedure {
+            error!(
+                sqlstate::TOO_MANY_ARGUMENTS,
+                "procedures cannot have more than %d arguments", FUNC_MAX_ARGS as i32
+            )
+        } else {
+            error!(
+                sqlstate::TOO_MANY_ARGUMENTS,
+                "functions cannot have more than %d arguments", FUNC_MAX_ARGS as i32
+            )
+        });
+    }
+    let mut argoids = Vec::new();
+    for t in &f.objargs {
+        let Some(t) = t else { continue };
+        let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+        let found = cat.lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), missing_ok)?;
+        match found {
+            Some(o) => argoids.push(o),
+            None if missing_ok => return Ok(None),
+            None => {
+                return Err(cx.pos(
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type \"%s\" does not exist",
+                        type_name_to_string(t)
+                    ),
+                    t.location,
+                ));
+            }
+        }
+    }
+    let names: Vec<&str> = f.objname.iter().map(String::as_str).collect();
+    let nargs = (!f.args_unspecified).then_some(argoids.len());
+    // LookupFuncNameInternal: Err(()) = ambiguous.
+    let lookup = |kind: ObjectType, include_out: bool| -> Result<std::result::Result<Option<Oid>, ()>> {
+        let opts = catalog::FuncOpts {
+            include_out_arguments: include_out,
+            missing_ok,
+            ..Default::default()
+        };
+        let (cands, _) = cat.func_candidates(cx.sp, &names, nargs, opts)?;
+        let mut result = None;
+        for c in cands {
+            if nargs.is_some() && c.args != argoids {
+                continue;
+            }
+            if c.oid == 0 {
+                return Ok(Err(()));
+            }
+            let pk = cat.proc(c.oid).map_or(0, |p| p.prokind);
+            let ok = match kind {
+                ObjectType::Function | ObjectType::Aggregate => pk != b'p',
+                ObjectType::Procedure => pk == b'p',
+                _ => true,
+            };
+            if !ok {
+                continue;
+            }
+            if result.is_some() {
+                return Ok(Err(()));
+            }
+            result = Some(c.oid);
+        }
+        Ok(Ok(result))
+    };
+    let first_kind = if f.args_unspecified { objtype } else { ObjectType::Routine };
+    let mut res = lookup(first_kind, false)?;
+    let modes_given = f.objfuncargs.iter().any(|a| a.mode != M::Default);
+    if matches!(objtype, ObjectType::Procedure | ObjectType::Routine)
+        && !f.objfuncargs.is_empty()
+        && res.is_ok()
+        && !modes_given
+    {
+        match lookup(objtype, true)? {
+            Ok(Some(p)) => {
+                res = match res {
+                    Ok(Some(o)) if o != p => Err(()),
+                    _ => Ok(Some(p)),
+                }
+            }
+            Err(()) => res = Err(()),
+            Ok(None) => {}
+        }
+    }
+    let sig = || func_signature(cx, &f.objname, &argoids);
+    match res {
+        Ok(Some(oid)) => {
+            let pk = cat.proc(oid).map_or(0, |p| p.prokind);
+            match objtype {
+                ObjectType::Function if pk == b'p' => {
+                    return Err(error!(sqlstate::WRONG_OBJECT_TYPE, "%s is not a function", sig()));
+                }
+                ObjectType::Procedure if pk != b'p' => {
+                    return Err(error!(sqlstate::WRONG_OBJECT_TYPE, "%s is not a procedure", sig()));
+                }
+                _ => {}
+            }
+            Ok(Some(oid))
+        }
+        Ok(None) if missing_ok => Ok(None),
+        Ok(None) => {
+            let nl = f.objname.join(".");
+            Err(match (objtype, f.args_unspecified) {
+                (ObjectType::Procedure, true) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not find a procedure named \"%s\"", nl
+                ),
+                (ObjectType::Procedure, false) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "procedure %s does not exist",
+                    sig()
+                ),
+                (_, true) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not find a function named \"%s\"", nl
+                ),
+                (_, false) => error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "function %s does not exist",
+                    sig()
+                ),
+            })
+        }
+        Err(()) => {
+            let nl = f.objname.join(".");
+            let (msg, hint) = match what {
+                "procedure" => (
+                    "procedure name \"%s\" is not unique",
+                    "Specify the argument list to select the procedure unambiguously.",
+                ),
+                "routine" => (
+                    "routine name \"%s\" is not unique",
+                    "Specify the argument list to select the routine unambiguously.",
+                ),
+                _ => (
+                    "function name \"%s\" is not unique",
+                    "Specify the argument list to select the function unambiguously.",
+                ),
+            };
+            let mut e = PgError::new(
+                errors::Severity::Error,
+                sqlstate::AMBIGUOUS_FUNCTION,
+                msg,
+                args![nl],
+            );
+            if f.args_unspecified {
+                e = e.hint(hint, vec![]);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// `getObjectDescription` for what can depend on a function.
+fn describe(cx: &Cx, class: Oid, obj: Oid, sub: i32) -> Msg {
+    let cat = cx.cat;
+    match class {
+        PG_PROC => Msg {
+            id: "function %s",
+            args: args![format_procedure(cx, obj)],
+        },
+        PG_ATTRDEF => {
+            let d = cat.rows.attrdef.iter().find(|d| d.oid == obj);
+            let rel = d.and_then(|d| cat.rel(d.adrelid));
+            let col = d
+                .and_then(|d| cat.attribute(d.adrelid, d.adnum))
+                .map_or(String::new(), |a| a.attname.clone());
+            Msg {
+                id: "default value for column %s of %s",
+                args: vec![
+                    Arg::from(col),
+                    Arg::Msg(Msg {
+                        id: "table %s",
+                        args: args![rel.map_or(String::new(), |r| r.relname.clone())],
+                    }),
+                ],
+            }
+        }
+        PG_CLASS => {
+            let name = cat.rel(obj).map_or(String::new(), |r| r.relname.clone());
+            if sub != 0 {
+                let col = cat.attribute(obj, sub as i16).map_or(String::new(), |a| a.attname.clone());
+                Msg {
+                    id: "column %s of table %s",
+                    args: args![col, name],
+                }
+            } else {
+                Msg {
+                    id: "table %s",
+                    args: args![name],
+                }
+            }
+        }
+        _ => Msg {
+            id: "object %u of catalog %u",
+            args: args![obj, class],
+        },
+    }
+}
+
+/// DROP FUNCTION / PROCEDURE / ROUTINE (`RemoveObjects` +
+/// `performMultipleDeletions`).
+fn drop_functions(
+    cx: &Cx,
+    stmt: &ast::DropStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut oids = Vec::new();
+    for obj in &stmt.objects {
+        let Node::ObjectWithArgs(owa) = obj else {
+            return Err(crate::analyze::not_supported("this DROP target"));
+        };
+        match lookup_func_with_args(cx, stmt.remove_type, owa, stmt.missing_ok)? {
+            Some(oid) => {
+                let p = cat.proc(oid).unwrap();
+                if stmt.remove_type == ObjectType::Function && p.prokind == b'a' {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "\"%s\" is an aggregate function",
+                        owa.objname.join(".")
+                    )
+                    .hint("Use DROP AGGREGATE to drop aggregate functions.", vec![]));
+                }
+                check_owner(ctx, p)?;
+                if !oids.contains(&oid) {
+                    oids.push(oid);
+                }
+            }
+            None => notices.push(does_not_exist_skipping(cx, stmt.remove_type, owa)),
+        }
+    }
+    if oids.is_empty() {
+        return Ok(None);
+    }
+    // Everything that would go: the functions, and with CASCADE what
+    // depends on them.
+    let mut doomed: Vec<(Oid, Oid, i32)> = oids.iter().map(|&o| (PG_PROC, o, 0)).collect();
+    let mut i = 0;
+    let mut cascaded = Vec::new();
+    while i < doomed.len() {
+        let (class, obj, _) = doomed[i];
+        i += 1;
+        if class != PG_PROC {
+            continue;
+        }
+        for (c, o, sub, _) in cat.proc_dependents(ctx.xact, obj)? {
+            if doomed.iter().any(|d| d.0 == c && d.1 == o) {
+                continue;
+            }
+            if stmt.behavior == ast::DropBehavior::Restrict {
+                let what = describe(cx, PG_PROC, oids[0], 0);
+                let dep = describe(cx, c, o, sub);
+                return Err(error!(
+                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop %s because other objects depend on it",
+                    Arg::Msg(what.clone())
+                )
+                .detail("%s depends on %s", vec![Arg::Msg(dep), Arg::Msg(describe(cx, PG_PROC, obj, 0))])
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", vec![]));
+            }
+            if c != PG_PROC {
+                return Err(crate::analyze::not_supported(
+                    "DROP ... CASCADE of objects other than functions",
+                ));
+            }
+            cascaded.push(describe(cx, c, o, sub));
+            doomed.push((c, o, sub));
+        }
+    }
+    match cascaded.len() {
+        0 => {}
+        1 => notices.push(report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "drop cascades to %s",
+            Arg::Msg(cascaded[0].clone())
+        )),
+        n => {
+            let lines: Vec<Arg> = cascaded
+                .iter()
+                .map(|m| {
+                    Arg::Msg(Msg {
+                        id: "drop cascades to %s",
+                        args: vec![Arg::Msg(m.clone())],
+                    })
+                })
+                .collect();
+            let mut detail = lines[0].clone();
+            for l in &lines[1..] {
+                detail = Arg::Msg(Msg {
+                    id: "%s\n%s",
+                    args: vec![detail, l.clone()],
+                });
+            }
+            notices.push(
+                report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "drop cascades to %d other objects",
+                    n as i32
+                )
+                .detail("%s", vec![detail]),
+            );
+        }
+    }
+    let mut snap: Option<CatalogSnapshot> = None;
+    for (_, o, _) in doomed {
+        let cur = snap.as_ref().unwrap_or(cat);
+        let next = cur.drop_proc(ctx.xact, o)?;
+        snap = Some(next);
+    }
+    Ok(snap)
+}
+
+/// `does_not_exist_skipping` for routines.
+fn does_not_exist_skipping(cx: &Cx, t: ObjectType, owa: &ObjectWithArgs) -> PgError {
+    let skip = |id: &'static str, a: Vec<Arg>| {
+        PgError::new(
+            errors::Severity::Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            id,
+            a,
+        )
+    };
+    let schema_missing = |names: &[String]| -> Option<String> {
+        (names.len() >= 2)
+            .then(|| names[names.len() - 2].clone())
+            .filter(|s| cx.cat.namespace_by_name(s).is_none())
+    };
+    if let Some(s) = schema_missing(&owa.objname) {
+        return skip("schema \"%s\" does not exist, skipping", args![s]);
+    }
+    for tn in owa.objargs.iter().flatten() {
+        let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+        if cx
+            .cat
+            .lookup_type_name(cx.sp, &names, !tn.array_bounds.is_empty(), true)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            if let Some(s) = schema_missing(&tn.names) {
+                return skip("schema \"%s\" does not exist, skipping", args![s]);
+            }
+            return skip("type \"%s\" does not exist, skipping", args![type_name_to_string(tn)]);
+        }
+    }
+    let id = match t {
+        ObjectType::Procedure => "procedure %s(%s) does not exist, skipping",
+        ObjectType::Routine => "routine %s(%s) does not exist, skipping",
+        _ => "function %s(%s) does not exist, skipping",
+    };
+    let argl: Vec<String> = owa.objargs.iter().flatten().map(type_name_to_string).collect();
+    skip(id, args![owa.objname.join("."), argl.join(",")])
+}
+
+/// ALTER FUNCTION ... actions (`AlterFunction`).
+fn alter_function(cx: &Cx, a: &ast::AlterFunctionStmt, ctx: &QueryCtx) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let oid = lookup_func_with_args(cx, a.objtype, &a.func, false)?.unwrap();
+    let p = cat.proc(oid).unwrap();
+    check_owner(ctx, p)?;
+    if p.prokind == b'a' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is an aggregate function",
+            &p.proname
+        )
+        .hint("Use ALTER AGGREGATE to change owner of aggregate functions.", vec![]));
+    }
+    let is_procedure = p.prokind == b'p';
+    let mut c = Common::default();
+    for d in &a.actions {
+        if !c.take(cx, is_procedure, d)? {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "option \"%s\" not recognized", &d.defname
+            ));
+        }
+    }
+    use types::Datum;
+    let mut vals: Vec<(&'static str, Option<Datum>)> = Vec::new();
+    if let Some(d) = c.volatility {
+        vals.push(("provolatile", Some(Datum::from_char(volatility(d)))));
+    }
+    if let Some(d) = c.strict {
+        vals.push(("proisstrict", Some(Datum::from_bool(bool_arg(d)))));
+    }
+    if let Some(d) = c.security {
+        vals.push(("prosecdef", Some(Datum::from_bool(bool_arg(d)))));
+    }
+    if let Some(d) = c.leakproof {
+        let v = bool_arg(d);
+        if v && !ctx.superuser {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "only superuser can define a leakproof function"
+            ));
+        }
+        vals.push(("proleakproof", Some(Datum::from_bool(v))));
+    }
+    if let Some(d) = c.cost {
+        let v = num_arg(d)?;
+        if v <= 0.0 {
+            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "COST must be positive"));
+        }
+        vals.push(("procost", Some(Datum::from_f32(v as f32))));
+    }
+    if let Some(d) = c.rows {
+        let v = num_arg(d)?;
+        if v <= 0.0 {
+            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
+        }
+        if !p.proretset {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "ROWS is not applicable when function does not return a set"
+            ));
+        }
+        vals.push(("prorows", Some(Datum::from_f32(v as f32))));
+    }
+    if let Some(d) = c.support {
+        let s = support(cx, ctx, d)?;
+        vals.push(("prosupport", Some(Datum::from_oid(s))));
+    }
+    if let Some(d) = c.parallel {
+        vals.push(("proparallel", Some(Datum::from_char(parallel(d)?))));
+    }
+    if !c.set.is_empty() {
+        // ponytail: proconfig isn't loaded in the snapshot; ALTER ... SET
+        // replaces whatever was there.
+        let cfg = proconfig(ctx, None, &c.set)?;
+        let arr = cfg.map(|v| {
+            let e: Vec<Datum> = v.iter().map(|s| Datum::from_bytes(s.as_bytes())).collect();
+            catalog::make_array(25, 1, &e, -1, b'i')
+        });
+        vals.push(("proconfig", arr));
+    }
+    cat.alter_proc(ctx.xact, oid, &vals)
+}
+
+/// CALL (`transformCallStmt` + `ExecuteCallStmt`): the OUT parameters'
+/// values as one row, if the procedure has any.
+#[allow(clippy::type_complexity)]
+fn call(
+    cx: &Cx,
+    fc: &ast::FuncCall,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<(Vec<Column>, Vec<Vec<Option<String>>>)>> {
+    let cat = cx.cat;
+    let mut ps = ParseState::new(cx);
+    let mut fargs = Vec::new();
+    for a in &fc.args {
+        fargs.push(match a {
+            Node::NamedArgExpr(na) => Expr::NamedArg(Box::new(crate::nodes::NamedArgExpr {
+                arg: ps.transform_expr(&na.arg)?,
+                name: na.name.clone(),
+                argnumber: -1,
+                location: crate::nodes::Loc(na.location),
+            })),
+            a => ps.transform_expr(a)?,
+        });
+    }
+    let e = cx.parse_proc_call(fc, fargs)?;
+    let Expr::Func(mut f) = e else {
+        return Err(error!(sqlstate::INTERNAL_ERROR, "CALL did not produce a function call"));
+    };
+    let p = cat.proc(f.funcid).unwrap().clone();
+    // Drop the OUT arguments (they only select the procedure); renumber
+    // named ones to input positions.
+    if let Some(modes) = &p.proargmodes {
+        let in_index: Vec<Option<usize>> = modes
+            .iter()
+            .scan(0usize, |k, m| {
+                Some(if *m == b'o' {
+                    None
+                } else {
+                    *k += 1;
+                    Some(*k - 1)
+                })
+            })
+            .collect();
+        let mut args = Vec::new();
+        for (i, a) in f.args.into_iter().enumerate() {
+            match a {
+                Expr::NamedArg(mut n) => {
+                    if let Some(Some(j)) = in_index.get(n.argnumber as usize) {
+                        n.argnumber = *j as i32;
+                        args.push(Expr::NamedArg(n));
+                    }
+                }
+                a => {
+                    if matches!(in_index.get(i), Some(Some(_))) {
+                        args.push(a);
+                    }
+                }
+            }
+        }
+        f.args = args;
+    }
+    if p.prolang != SQL_LANGUAGE_ID {
+        let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "functions in language \"%s\" are not supported yet", lang
+        ));
+    }
+    let r = run_call(ctx, &f)?;
+    notices.extend(r.1);
+    if p.prorettype != RECORD {
+        return Ok(None);
+    }
+    let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+        return Ok(None);
+    };
+    let mut cols = Vec::new();
+    for (i, m) in modes.iter().enumerate() {
+        if matches!(m, b'o' | b'b') {
+            let t = types[i];
+            let name = p
+                .proargnames
+                .as_ref()
+                .and_then(|n| n.get(i))
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("column{}", cols.len() + 1));
+            cols.push(Column {
+                name,
+                table_oid: 0,
+                column: 0,
+                type_oid: t,
+                type_size: cat.typ(t).map_or(-1, |t| t.typlen),
+                type_modifier: -1,
+            });
+        }
+    }
+    let io = crate::exec::typeio::IoCx {
+        cat,
+        sp: cx.sp,
+        cfg: ctx.output,
+        env: None,
+    };
+    let row = r.0.unwrap_or_else(|| vec![None; cols.len()]);
+    let mut out = Vec::new();
+    for (c, v) in cols.iter().zip(row) {
+        out.push(match v {
+            Some(d) => Some(crate::exec::typeio::output(&io, c.type_oid, &d)?),
+            None => None,
+        });
+    }
+    Ok(Some((cols, vec![out])))
+}
+
+/// Run procedure call `f`: its result row (OUT values), and notices.
+fn run_call(ctx: &QueryCtx, f: &FuncExpr) -> Result<(Option<Vec<Option<types::Datum>>>, Vec<PgError>)> {
+    use crate::exec::{ExecCx, expr::compile, typeio::{Env, IoCx}};
+    let cat = ctx.catalog;
+    let exprs = crate::exec::expr::expand_function_arguments(cat, f)?;
+    let layout = crate::exec::expr::Layout::new();
+    let args = exprs
+        .iter()
+        .map(|e| compile(cat, e, &layout))
+        .collect::<Result<Vec<_>>>()?;
+    let argtypes = exprs.iter().map(Expr::typ).collect();
+    let call = crate::exec::sqlfunc::SqlFnCall::new(f.funcid, f.funcresulttype, f.inputcollid, false, args, argtypes);
+    let planned = crate::plan::Planned {
+        plan: crate::nodes::Plan::Result {
+            tlist: Vec::new(),
+            qual: Vec::new(),
+            child: None,
+        },
+        nparams: 0,
+        ctes: Vec::new(),
+        nworktables: 0,
+    };
+    let io = IoCx {
+        cat,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        env: Some(Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+        }),
+    };
+    let mut ecx = ExecCx::new(ctx.xact.cluster(), ctx.xact, ctx.snapshot, io, ctx.cancel, &planned);
+    ecx.xact_snapshot = ctx.xact_snapshot;
+    ecx.read_only = ctx.read_only;
+    let row = if f.funcresulttype == RECORD {
+        call.rows(&[], &ecx)?.into_iter().next()
+    } else {
+        call.eval(&[], &ecx)?;
+        None
+    };
+    Ok((row, ecx.notices.take()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transpose;
+
+    #[test]
+    fn transpose_positions() {
+        let sql = "CREATE FUNCTION f() RETURNS int AS 'not even SQL' LANGUAGE sql";
+        // "even" is at 5 in the body; the literal opens at byte 35.
+        assert_eq!(transpose(sql, "not even SQL", 5), Some(41));
+        let sql = "create function f() returns int as $$select 1 +$$ language sql";
+        assert_eq!(transpose(sql, "select 1 +", 10), Some(46));
+        let sql = "create function f() returns text as 'select ''x'' foo' language sql";
+        assert_eq!(transpose(sql, "select 'x' foo", 12), Some(51));
+    }
+}

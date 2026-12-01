@@ -76,6 +76,10 @@ pub enum ExprState {
     BoolTest(Box<ExprState>, BoolTestType),
     /// `PARAM_EXEC` parameter `n`.
     Param(usize),
+    /// `PARAM_EXTERN` parameter `n` (1-based).
+    ExtParam(usize),
+    /// A SQL-language function.
+    SqlFunc(Box<super::sqlfunc::SqlFnCall>),
     SubPlan(Box<SubPlanState>),
 }
 
@@ -122,7 +126,7 @@ pub struct NativeCall {
 /// A compiled set-returning (or record-returning) call: ProjectSet and
 /// FunctionScan run these.
 pub struct SetCall {
-    pub f: SetFn,
+    pub f: SetImpl,
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
@@ -142,19 +146,46 @@ impl SetCall {
         if self.strict && vals.iter().any(Option::is_none) {
             return Ok(Box::new(std::iter::empty()));
         }
+        let f = match &self.f {
+            SetImpl::Native(f) => f,
+            SetImpl::Sql(s) => {
+                let rows = s.rows(row, cx)?;
+                return Ok(Box::new(rows.into_iter().map(Ok)));
+            }
+        };
         let cx = FnCx {
             io,
             argtypes: &self.argtypes,
             variadic: self.variadic,
         };
-        (self.f)(&cx, &vals)
+        f(&cx, &vals)
     }
+}
+
+/// How a set-returning call runs.
+pub enum SetImpl {
+    Native(SetFn),
+    Sql(Box<super::sqlfunc::SqlFnCall>),
+}
+
+/// A FROM function that gives rows (a set, or several columns) rather
+/// than one value.
+pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
+    Ok(match implementation(cat, f.funcid)?.0 {
+        Impl::Native(Native::Set(_)) => true,
+        Impl::Sql => cat.proc(f.funcid).is_some_and(|p| {
+            super::sqlfunc::result_columns(cat, p, f.funcresulttype).is_some()
+        }),
+        _ => false,
+    })
 }
 
 /// How a function runs.
 pub enum Impl {
     Builtin(Builtin),
     Native(Native),
+    /// LANGUAGE sql ([`super::sqlfunc`]).
+    Sql,
 }
 
 /// Where each `(varno, attno)` sits in the input row.
@@ -196,6 +227,25 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
             "cache lookup failed for function %u", funcid
         )
     })?;
+    if p.prolang == catalog::SQL_LANGUAGE_ID {
+        return Ok((Impl::Sql, p.proisstrict));
+    }
+    if p.prolang == catalog::C_LANGUAGE_ID {
+        return match super::funcs::c_function(p) {
+            Some(n) => Ok((Impl::Native(n), p.proisstrict)),
+            None => Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "C-language function %s is not implemented", &p.proname
+            )),
+        };
+    }
+    if p.prolang != catalog::INTERNAL_LANGUAGE_ID {
+        let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "functions in language \"%s\" are not supported yet", lang
+        ));
+    }
     let f = match cat.builtin(funcid).or_else(|| local_builtin(&p.prosrc)) {
         Some(f) => Impl::Builtin(f),
         None => match super::funcs::native(&p.prosrc) {
@@ -243,12 +293,33 @@ fn call_args(
 pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) -> Result<SetCall> {
     let (imp, strict) = implementation(cat, f.funcid)?;
     let (args, argtypes) = call_args(cat, f, layout)?;
-    let Impl::Native(Native::Set(set)) = imp else {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "function %s is not implemented yet",
-            cat.proc(f.funcid).map_or("", |p| p.proname.as_str())
-        ));
+    let set = match imp {
+        Impl::Native(Native::Set(set)) => SetImpl::Native(set),
+        Impl::Sql => {
+            // The call evaluates its arguments itself.
+            let call = super::sqlfunc::SqlFnCall::new(
+                f.funcid,
+                f.funcresulttype,
+                f.inputcollid,
+                false,
+                args,
+                argtypes.clone(),
+            );
+            return Ok(SetCall {
+                f: SetImpl::Sql(Box::new(call)),
+                strict: false,
+                args: Vec::new(),
+                argtypes,
+                variadic: f.funcvariadic,
+            });
+        }
+        _ => {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "function %s is not implemented yet",
+                cat.proc(f.funcid).map_or("", |p| p.proname.as_str())
+            ));
+        }
     };
     Ok(SetCall {
         f: set,
@@ -358,6 +429,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             let (imp, strict) = implementation(cat, f.funcid)?;
             let (args, argtypes) = call_args(cat, f, layout)?;
             match imp {
+                Impl::Sql => ExprState::SqlFunc(Box::new(super::sqlfunc::SqlFnCall::new(
+                    f.funcid,
+                    f.funcresulttype,
+                    f.inputcollid,
+                    strict,
+                    args,
+                    argtypes,
+                ))),
                 Impl::Builtin(func) => ExprState::Func {
                     f: func,
                     strict,
@@ -378,6 +457,18 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             }
         }
         Expr::Op(o) => {
+            if o.kind == OpKind::Op
+                && let (Impl::Sql, strict) = implementation(cat, o.opfuncid)?
+            {
+                return Ok(ExprState::SqlFunc(Box::new(super::sqlfunc::SqlFnCall::new(
+                    o.opfuncid,
+                    o.opresulttype,
+                    o.inputcollid,
+                    strict,
+                    all(&o.args)?,
+                    o.args.iter().map(Expr::typ).collect(),
+                ))));
+            }
             if o.kind == OpKind::Op
                 && let (Impl::Native(Native::Scalar(func)), strict) =
                     implementation(cat, o.opfuncid)?
@@ -511,6 +602,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         }
         Expr::BooleanTest(b) => ExprState::BoolTest(Box::new(c(&b.arg)?), b.booltesttype),
         Expr::Param(p) if p.paramkind == ParamKind::Exec => ExprState::Param(p.paramid),
+        Expr::Param(p) if p.paramkind == ParamKind::Extern => ExprState::ExtParam(p.paramid),
         Expr::Param(_) | Expr::SubLink(_) => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -740,6 +832,8 @@ impl ExprState {
                 }))
             }
             ExprState::Param(n) => cx.params.borrow()[*n].clone(),
+            ExprState::ExtParam(n) => cx.ext_params.get(*n - 1).cloned().flatten(),
+            ExprState::SqlFunc(f) => f.eval(row, cx)?,
             ExprState::SubPlan(sp) => sp.eval(row, cx)?,
         })
     }

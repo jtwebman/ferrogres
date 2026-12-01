@@ -475,7 +475,14 @@ impl Session {
                 self.catalog = c;
             }
         }
-        Ok(Done::tag(&r.tag))
+        let rows = r.rows.map(|(cols, rows)| {
+            let rows = rows
+                .into_iter()
+                .map(|row| row.into_iter().map(|v| v.map(String::into_bytes)).collect())
+                .collect();
+            (cols, rows)
+        });
+        Ok(Done { tag: r.tag, rows })
     }
 
     /// `PortalRun` of a planned statement.

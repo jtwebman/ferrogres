@@ -556,13 +556,14 @@ impl Cx<'_> {
         argnames: &[&str],
         argtypes: &[Oid],
         expand_variadic: bool,
+        include_out_arguments: bool,
         flags: &mut u32,
     ) -> Result<FuncDetail> {
         let names = self.names(funcname);
         let opts = FuncOpts {
             expand_variadic,
             expand_defaults: true,
-            include_out_arguments: false,
+            include_out_arguments,
             missing_ok: false,
         };
         let (raw, f) = self.cat.func_candidates_named(
@@ -647,7 +648,21 @@ impl Cx<'_> {
     /// `ParseFuncOrColumn` for function-call syntax (`fargs` analyzed). An
     /// aggregate comes back as an `Aggref` with its arguments in `args` and
     /// nothing else of `transformAggregateCall` done.
-    pub fn parse_func(&self, fc: &ast::FuncCall, mut fargs: Vec<Expr>) -> Result<Expr> {
+    pub fn parse_func(&self, fc: &ast::FuncCall, fargs: Vec<Expr>) -> Result<Expr> {
+        self.parse_func_or_proc(fc, fargs, false)
+    }
+
+    /// [`parse_func`](Self::parse_func) for CALL's procedure call.
+    pub(crate) fn parse_proc_call(&self, fc: &ast::FuncCall, fargs: Vec<Expr>) -> Result<Expr> {
+        self.parse_func_or_proc(fc, fargs, true)
+    }
+
+    fn parse_func_or_proc(
+        &self,
+        fc: &ast::FuncCall,
+        mut fargs: Vec<Expr>,
+        proc_call: bool,
+    ) -> Result<Expr> {
         let location = fc.location;
         let funcname = &fc.funcname;
         let pos = |e: PgError| self.pos(e, location);
@@ -686,12 +701,45 @@ impl Cx<'_> {
                 &argnames,
                 &actual,
                 !fc.func_variadic,
+                proc_call,
                 &mut flags,
             )
             .map_err(pos)?;
         let sig = || self.func_signature(funcname, &actual, &argnames);
         let nl = || name_list(funcname);
-        if let FuncDetail::Found { kind: b'p', .. } = detail {
+        if proc_call {
+            match detail {
+                FuncDetail::Found { kind: b'p', .. } => {}
+                FuncDetail::Found { .. } | FuncDetail::Coercion(_) => {
+                    return Err(pos(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "%s is not a procedure",
+                        sig()
+                    )
+                    .hint("To call a function, use SELECT.", vec![])));
+                }
+                FuncDetail::Multiple => {
+                    return Err(pos(error!(
+                        sqlstate::AMBIGUOUS_FUNCTION,
+                        "procedure %s is not unique",
+                        sig()
+                    )
+                    .detail("Could not choose a best candidate procedure.", vec![])
+                    .hint("You might need to add explicit type casts.", vec![])));
+                }
+                FuncDetail::NotFound => {
+                    let e = error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "procedure %s does not exist",
+                        sig()
+                    );
+                    return Err(pos(proc_lookup_failure_details(e, flags)));
+                }
+            }
+        }
+        if let FuncDetail::Found { kind: b'p', .. } = detail
+            && !proc_call
+        {
             return Err(pos(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "%s is a procedure",
@@ -1078,6 +1126,33 @@ fn oper_lookup_failure_details(e: PgError, flags: u32, unary: bool) -> PgError {
     } else {
         e.detail(
             "No operator of that name accepts the given argument types.",
+            vec![],
+        )
+        .hint("You might need to add explicit type casts.", vec![])
+    }
+}
+
+/// `func_lookup_failure_details` for CALL (the common cases).
+fn proc_lookup_failure_details(e: PgError, flags: u32) -> PgError {
+    if flags & fgc::NAME_VISIBLE == 0 {
+        if flags & fgc::SCHEMA_GIVEN != 0 {
+            e
+        } else if flags & fgc::NAME_EXISTS == 0 {
+            e.detail("There is no procedure of that name.", vec![])
+        } else {
+            e.detail(
+                "A procedure of that name exists, but it is not in the search_path.",
+                vec![],
+            )
+        }
+    } else if flags & fgc::ARGCOUNT_MATCH == 0 {
+        e.detail(
+            "No procedure of that name accepts the given number of arguments.",
+            vec![],
+        )
+    } else {
+        e.detail(
+            "No procedure of that name accepts the given argument types.",
             vec![],
         )
         .hint("You might need to add explicit type casts.", vec![])

@@ -33,6 +33,7 @@ mod target;
 
 pub(crate) use clause::ordering_op_properties;
 pub use coerce::CoercionContext;
+pub(crate) use coerce::is_polymorphic;
 
 use crate::exec::typeio::{self, IoCx, oid::UNKNOWN};
 use crate::nodes::*;

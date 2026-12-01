@@ -7,6 +7,7 @@ pub mod expr;
 pub mod funcs;
 pub mod modify;
 mod sort;
+pub mod sqlfunc;
 pub mod typeio;
 pub mod window;
 
@@ -38,6 +39,9 @@ pub struct ExecCx<'a> {
     pub notices: RefCell<Vec<PgError>>,
     /// `PARAM_EXEC` values (`es_param_exec_vals`).
     pub params: RefCell<Vec<Option<Datum>>>,
+    /// `PARAM_EXTERN` values (`es_param_list_info`): a SQL function's
+    /// arguments, `$1` first.
+    pub ext_params: Vec<Option<Datum>>,
     /// The materialized WITH queries' plans and their rows so far.
     pub cte_plans: &'a [Plan],
     pub ctes: Vec<RefCell<CteState<'a>>>,
@@ -73,6 +77,7 @@ impl<'a> ExecCx<'a> {
             cancel,
             notices: Default::default(),
             params: RefCell::new(vec![None; p.nparams]),
+            ext_params: Vec::new(),
             cte_plans: &p.ctes,
             ctes: p.ctes.iter().map(|_| Default::default()).collect(),
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
@@ -557,11 +562,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             for f in functions {
                 let call = match &f.funcexpr {
                     crate::nodes::Expr::Func(fe)
-                        if fe.funcretset
-                            || matches!(
-                                expr::implementation(cat, fe.funcid)?.0,
-                                expr::Impl::Native(funcs::Native::Set(_))
-                            ) =>
+                        if fe.funcretset || expr::returns_rows(cat, fe)? =>
                     {
                         FromCall::Set(expr::compile_set_call(cat, fe, &l)?)
                     }

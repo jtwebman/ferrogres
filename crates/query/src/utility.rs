@@ -28,16 +28,22 @@ pub struct UtilityResult {
     /// The catalogs after this statement, if it changed them.
     pub catalog: Option<CatalogSnapshot>,
     pub notices: Vec<PgError>,
+    /// Rows to send (CALL with OUT parameters).
+    pub rows: Option<(Vec<crate::Column>, Vec<Vec<Option<String>>>)>,
 }
 
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Create(_))
         || matches!(stmt, Stmt::Drop(d) if d.remove_type == ObjectType::Table)
+        || crate::funccmds::handles(stmt)
 }
 
 /// Run CREATE TABLE or DROP TABLE in `ctx.xact`.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if crate::funccmds::handles(stmt) {
+        return crate::funccmds::run(sql, stmt, ctx);
+    }
     let tag = match stmt {
         Stmt::Create(_) => "CREATE TABLE",
         _ => "DROP TABLE",
@@ -58,6 +64,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         tag: tag.into(),
         catalog: None,
         notices: Vec::new(),
+        rows: None,
     };
     match stmt {
         Stmt::Create(c) => r.catalog = create_table(&cx, c, ctx, &mut r.notices)?,
@@ -252,7 +259,7 @@ fn cook_default(
 /// `find_expr_references_walker` + `eliminate_duplicate_dependencies`
 /// (dependency.c) for an expression without Vars: the objects it uses,
 /// `(classid, objid, objsubid)`, sorted.
-fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
+pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
     const PG_TYPE: Oid = 1247;
     const PG_PROC: Oid = 1255;
     const PG_CLASS: Oid = 1259;

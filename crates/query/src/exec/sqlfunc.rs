@@ -1,0 +1,605 @@
+//! SQL-language functions (src/backend/executor/functions.c `fmgr_sql`,
+//! `check_sql_fn_retval`). A call keeps its function's body, parsed,
+//! analyzed and planned statement by statement on first use, for as long as
+//! the compiled expression lives (one statement of the caller), and runs
+//! the statements in order with the arguments as `PARAM_EXTERN` values.
+//! The result is the final statement's first row (or all its rows, for a
+//! set-returning function), coerced to the declared result type.
+//!
+//! Not here yet: inlining (`inline_function`), lazy evaluation of SETOF
+//! results (they are materialized), composite results outside FROM, SET
+//! clauses (`proconfig`) and SECURITY DEFINER at call time, utility
+//! statements in bodies.
+
+use super::ExecCx;
+use super::expr::{ExprState, Row, compile, layout_of};
+use super::typeio::IoCx;
+use crate::analyze::{CoercionContext, Cx, FnParams, format_type_be};
+use crate::nodes::*;
+use catalog::{CatalogSnapshot, PgProc};
+use errors::{Arg, Msg, PgError, Result, error, sqlstate};
+use parser::ast::{CoercionForm, RawStmt};
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+use storage::Oid;
+use types::Datum;
+
+const VOID: Oid = 2278;
+const RECORD: Oid = catalog::pseudo::RECORD;
+/// ponytail: nesting limit instead of `check_stack_depth`; connection
+/// threads have the default 2 MB stack.
+const MAX_DEPTH: u32 = 40;
+
+/// The declared result columns of a function returning a row
+/// (`get_func_result_type`): `(type, typmod)` each, `None` for a dropped
+/// column. `None` overall when unknown (RECORD without OUT parameters).
+pub(crate) fn result_columns(cat: &CatalogSnapshot, p: &PgProc, rettype: Oid) -> Option<Vec<Option<(Oid, i32)>>> {
+    if let Some(t) = cat.typ(rettype).filter(|t| t.typrelid != 0) {
+        return Some(
+            cat.columns(t.typrelid)
+                .iter()
+                .map(|a| (!a.attisdropped).then_some((a.atttypid, a.atttypmod)))
+                .collect(),
+        );
+    }
+    if rettype != RECORD {
+        return None;
+    }
+    let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+        return None;
+    };
+    let outs: Vec<_> = modes
+        .iter()
+        .zip(types)
+        .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
+        .map(|(_, &t)| Some((t, -1)))
+        .collect();
+    (!outs.is_empty()).then_some(outs)
+}
+
+/// The function's result as computed from the final statement's row.
+pub(crate) struct Projection {
+    /// One expression per result column, over the final statement's
+    /// non-junk columns as Vars `(1, i)`.
+    pub exprs: Vec<Expr>,
+    /// Several columns (a row) rather than one value.
+    pub tuple: bool,
+}
+
+fn mismatch(cx: &Cx, rettype: Oid) -> PgError {
+    error!(
+        sqlstate::INVALID_FUNCTION_DEFINITION,
+        "return type mismatch in function declared to return %s",
+        cx.format_type(rettype)
+    )
+}
+
+/// `check_sql_fn_retval` for the final statement `last` (`None`: empty
+/// body). `None` for a VOID function. `cols`: see [`result_columns`].
+pub(crate) fn check_retval(
+    cx: &Cx,
+    last: Option<&Query>,
+    rettype: Oid,
+    cols: Option<&[Option<(Oid, i32)>]>,
+    prokind: u8,
+) -> Result<Option<Projection>> {
+    if rettype == VOID {
+        return Ok(None);
+    }
+    let tlist = match last {
+        Some(q) if q.command_type == CmdType::Select => &q.target_list,
+        Some(q) if !q.returning_list.is_empty() => &q.returning_list,
+        _ => {
+            return Err(mismatch(cx, rettype).detail(
+                "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.",
+                vec![],
+            ));
+        }
+    };
+    let vars: Vec<Expr> = tlist
+        .iter()
+        .filter(|t| !t.resjunk)
+        .enumerate()
+        .map(|(i, t)| {
+            crate::analyze::var(1, i as i16 + 1, t.expr.typ(), t.expr.typmod(), t.expr.collation())
+        })
+        .collect();
+    let coerce = |v: &Expr, t: Oid, typmod: i32| -> Result<Option<Expr>> {
+        let mut e = cx.coerce_to_target_type(
+            v.clone(),
+            v.typ(),
+            t,
+            typmod,
+            CoercionContext::Assignment,
+            CoercionForm::ImplicitCast,
+            -1,
+        )?;
+        if let Some(e) = &mut e {
+            crate::analyze::collate::assign_expr_collations(cx.cat, e);
+        }
+        Ok(e)
+    };
+    let typtype = cx.cat.typ(rettype).map_or(0, |t| t.typtype);
+    if matches!(typtype, b'b' | b'd' | b'e' | b'r' | b'm') {
+        if vars.len() != 1 {
+            return Err(mismatch(cx, rettype)
+                .detail("Final statement must return exactly one column.", vec![]));
+        }
+        return match coerce(&vars[0], rettype, -1)? {
+            Some(e) => Ok(Some(Projection {
+                exprs: vec![e],
+                tuple: false,
+            })),
+            None => Err(mismatch(cx, rettype).detail(
+                "Actual return type is %s.",
+                vec![Arg::from(cx.format_type(vars[0].typ()))],
+            )),
+        };
+    }
+    if typtype != b'c' && rettype != RECORD {
+        return Err(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "return type %s is not supported for SQL functions",
+            cx.format_type(rettype)
+        ));
+    }
+    if vars.len() == 1
+        && prokind != b'p'
+        && let Some(e) = coerce(&vars[0], rettype, -1)?
+    {
+        return Ok(Some(Projection {
+            exprs: vec![e],
+            tuple: false,
+        }));
+    }
+    let Some(cols) = cols else {
+        return Ok(Some(Projection {
+            exprs: vars,
+            tuple: true,
+        }));
+    };
+    let mut want = cols.iter().flatten();
+    let mut exprs = Vec::new();
+    for (i, v) in vars.iter().enumerate() {
+        let Some(&(t, typmod)) = want.next() else {
+            return Err(mismatch(cx, rettype)
+                .detail("Final statement returns too many columns.", vec![]));
+        };
+        match coerce(v, t, typmod)? {
+            Some(e) => exprs.push(e),
+            None => {
+                return Err(mismatch(cx, rettype).detail(
+                    "Final statement returns %s instead of %s at column %d.",
+                    vec![
+                        Arg::from(cx.format_type(v.typ())),
+                        Arg::from(cx.format_type(t)),
+                        Arg::from(i as i32 + 1),
+                    ],
+                ));
+            }
+        }
+    }
+    if want.next().is_some() {
+        return Err(mismatch(cx, rettype).detail("Final statement returns too few columns.", vec![]));
+    }
+    Ok(Some(Projection {
+        exprs,
+        tuple: true,
+    }))
+}
+
+/// Add a `CONTEXT` line (errcontext stacks them, innermost first).
+pub(crate) fn add_context(mut e: PgError, m: Msg) -> PgError {
+    e.context = Some(match e.context.take() {
+        None => m,
+        Some(old) => Msg {
+            id: "%s\n%s",
+            args: vec![Arg::Msg(old), Arg::Msg(m)],
+        },
+    });
+    e
+}
+
+/// Where a body comes from.
+enum Source {
+    /// `prosrc`, parsed.
+    Text(String, Vec<RawStmt>),
+    /// `prosqlbody`, read.
+    Stored(Vec<Query>),
+}
+
+/// One prepared statement of a body.
+struct Prepared {
+    planned: crate::plan::Planned,
+    command: CmdType,
+    /// For the final statement: the result columns, compiled over its row.
+    result: Option<(Vec<ExprState>, bool)>,
+}
+
+/// A function's body for one set of argument types (`SQLFunctionCache`).
+struct Body {
+    proc: PgProc,
+    params: FnParams,
+    rettype: Oid,
+    src: Source,
+    stmts: RefCell<Vec<Rc<Prepared>>>,
+    readonly: bool,
+}
+
+impl Body {
+    fn len(&self) -> usize {
+        match &self.src {
+            Source::Text(_, s) => s.len(),
+            Source::Stored(q) => q.len(),
+        }
+    }
+
+    fn statement_context(&self, i: usize) -> Msg {
+        Msg {
+            id: "SQL function \"%s\" statement %d",
+            args: vec![Arg::from(&self.proc.proname), Arg::from(i as i32 + 1)],
+        }
+    }
+
+    /// Statement `i` (0-based), analyzed and planned on first use
+    /// (`prepare_next_query`).
+    fn prepare(&self, i: usize, io: &IoCx) -> Result<Rc<Prepared>> {
+        if let Some(p) = self.stmts.borrow().get(i) {
+            return Ok(p.clone());
+        }
+        let cat = io.cat;
+        let sql = match &self.src {
+            Source::Text(t, _) => t.as_str(),
+            Source::Stored(_) => "",
+        };
+        let cx = Cx {
+            cat,
+            sp: io.sp,
+            sql,
+            params: Some(&self.params),
+        };
+        let mut query = match &self.src {
+            Source::Text(_, raws) => {
+                let raw = &raws[i];
+                if !crate::handles(&raw.stmt) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "utility statements in SQL functions are not supported yet"
+                    ));
+                }
+                crate::analyze::analyze(&cx, &raw.stmt).map_err(|mut e| {
+                    e.position = None; // internalerrposition: no field for it
+                    e
+                })?
+            }
+            Source::Stored(qs) => qs[i].clone(),
+        };
+        if self.readonly && query.command_type != CmdType::Select {
+            let what = match query.command_type {
+                CmdType::Insert => "INSERT",
+                CmdType::Update => "UPDATE",
+                _ => "DELETE",
+            };
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not allowed in a non-volatile function", what
+            ));
+        }
+        let mut result = None;
+        if i + 1 == self.len() && !self.proc_is_void() {
+            let cols = result_columns(cat, &self.proc, self.rettype);
+            let pr = check_retval(&cx, Some(&query), self.rettype, cols.as_deref(), self.proc.prokind)?;
+            if let Some(pr) = pr {
+                let tl = if query.command_type == CmdType::Select {
+                    &query.target_list
+                } else {
+                    &query.returning_list
+                };
+                // Var (1, k) is the k-th non-junk column of the row.
+                let keys: Vec<(usize, i16)> = tl
+                    .iter()
+                    .scan(0i16, |k, t| {
+                        Some(if t.resjunk {
+                            (0, -1)
+                        } else {
+                            *k += 1;
+                            (1, *k)
+                        })
+                    })
+                    .collect();
+                let layout = layout_of(&keys);
+                let exprs = pr
+                    .exprs
+                    .iter()
+                    .map(|e| compile(cat, e, &layout))
+                    .collect::<Result<Vec<_>>>()?;
+                result = Some((exprs, pr.tuple));
+            }
+        }
+        crate::analyze::collate::assign_query_collations(cat, &mut query);
+        let planned = crate::plan::plan(cat, &query)?;
+        let p = Rc::new(Prepared {
+            planned,
+            command: query.command_type,
+            result,
+        });
+        self.stmts.borrow_mut().push(p.clone());
+        Ok(p)
+    }
+
+    fn proc_is_void(&self) -> bool {
+        self.rettype == VOID
+    }
+}
+
+/// A compiled call of a SQL function.
+pub struct SqlFnCall {
+    pub funcid: Oid,
+    /// The resolved result type (`funcresulttype`).
+    pub rettype: Oid,
+    pub inputcollid: Oid,
+    pub strict: bool,
+    pub args: Vec<ExprState>,
+    pub argtypes: Vec<Oid>,
+    body: OnceCell<Rc<Body>>,
+}
+
+impl SqlFnCall {
+    pub fn new(
+        funcid: Oid,
+        rettype: Oid,
+        inputcollid: Oid,
+        strict: bool,
+        args: Vec<ExprState>,
+        argtypes: Vec<Oid>,
+    ) -> SqlFnCall {
+        SqlFnCall {
+            funcid,
+            rettype,
+            inputcollid,
+            strict,
+            args,
+            argtypes,
+            body: OnceCell::new(),
+        }
+    }
+
+    /// `init_sql_fcache` / `sql_compile_callback`.
+    fn body(&self, io: &IoCx) -> Result<Rc<Body>> {
+        if let Some(b) = self.body.get() {
+            return Ok(b.clone());
+        }
+        let cat = io.cat;
+        let p = cat.proc(self.funcid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for function %u", self.funcid
+            )
+        })?;
+        let startup = |e: PgError| {
+            add_context(
+                e,
+                Msg {
+                    id: "SQL function \"%s\" during startup",
+                    args: vec![Arg::from(&p.proname)],
+                },
+            )
+        };
+        let mut argtypes = p.proargtypes.clone();
+        for (i, t) in argtypes.iter_mut().enumerate() {
+            if crate::analyze::is_polymorphic(*t) {
+                match self.argtypes.get(i) {
+                    Some(&a) if a != 0 && !crate::analyze::is_polymorphic(a) => *t = a,
+                    _ => {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "could not determine actual type of argument declared %s",
+                            format_type_be(cat, io.sp, *t)
+                        ));
+                    }
+                }
+            }
+        }
+        let argnames = input_arg_names(p);
+        let params = FnParams {
+            fname: p.proname.clone(),
+            argtypes,
+            argnames,
+            collation: self.inputcollid,
+        };
+        let src = match cat.proc_sqlbody(p.oid) {
+            Some(Some(b)) => Source::Stored(crate::nodes::read::string_to_body(b).map_err(startup)?),
+            Some(None) => {
+                return Err(startup(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "reading a compressed or TOASTed function body is not supported yet"
+                )));
+            }
+            None => {
+                let raws = parser::raw_parser(&p.prosrc, Default::default(), &mut Vec::new())
+                    .map_err(|mut e| {
+                        e.position = None;
+                        startup(e)
+                    })?;
+                Source::Text(p.prosrc.clone(), raws)
+            }
+        };
+        let b = Rc::new(Body {
+            proc: p.clone(),
+            params,
+            rettype: self.rettype,
+            src,
+            stmts: RefCell::new(Vec::new()),
+            readonly: p.provolatile != b'v',
+        });
+        if b.len() == 0 {
+            let cx = Cx {
+                cat,
+                sp: io.sp,
+                sql: "",
+                params: None,
+            };
+            let cols = result_columns(cat, p, self.rettype);
+            check_retval(&cx, None, self.rettype, cols.as_deref(), p.prokind).map_err(startup)?;
+        }
+        Ok(self.body.get_or_init(|| b).clone())
+    }
+
+    /// Evaluate the arguments; `None` if strict and one is NULL.
+    fn arg_values(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Row>> {
+        let mut vals = Vec::with_capacity(self.args.len());
+        for a in &self.args {
+            let v = a.eval(row, cx, None)?;
+            if v.is_none() && self.strict {
+                return Ok(None);
+            }
+            vals.push(v);
+        }
+        Ok(Some(vals))
+    }
+
+    /// A scalar call: the first result row's value, NULL if none.
+    pub fn eval(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Datum>> {
+        let Some(vals) = self.arg_values(row, cx)? else {
+            return Ok(None);
+        };
+        let (rows, tuple) = self.run(vals, cx, false)?;
+        if tuple {
+            return Err(crate::analyze::not_supported(
+                "SQL functions returning rows outside FROM",
+            ));
+        }
+        Ok(rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()))
+    }
+
+    /// A set-returning (or row-returning) call: all its rows.
+    pub fn rows(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Vec<Row>> {
+        let Some(vals) = self.arg_values(row, cx)? else {
+            return Ok(Vec::new());
+        };
+        Ok(self.run(vals, cx, true)?.0)
+    }
+
+    /// `fmgr_sql`: run every statement; the final one's projected rows
+    /// (only the first unless `all`), and whether they are whole rows.
+    fn run(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        let session = cx.io.env.map(|e| e.session);
+        let depth = session.map_or(0, |s| s.sql_depth.get());
+        if depth >= MAX_DEPTH {
+            return Err(error!(sqlstate::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
+                .hint(
+                    "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
+                    vec![Arg::from(2048)],
+                ));
+        }
+        if let Some(s) = session {
+            s.sql_depth.set(depth + 1);
+        }
+        let r = self.run_inner(vals, cx, all);
+        if let Some(s) = session {
+            s.sql_depth.set(depth);
+        }
+        r
+    }
+
+    fn run_inner(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        let body = self.body(&cx.io)?;
+        let n = body.len();
+        let mut snap = cx.snapshot.clone();
+        let mut fresh = false;
+        let mut out = (Vec::new(), false);
+        for i in 0..n {
+            let ctx = |e| add_context(e, body.statement_context(i));
+            let p = body.prepare(i, &cx.io).map_err(ctx)?;
+            if !body.readonly {
+                // CommandCounterIncrement, then a new snapshot (READ
+                // COMMITTED) or the old one with the new command id.
+                cx.xact.command_counter_increment().map_err(ctx)?;
+                if !fresh && !cx.xact_snapshot {
+                    snap = cx.xact.snapshot();
+                }
+                fresh = true;
+                snap.curcid = cx.xact.command_id(false);
+            }
+            let last = i + 1 == n;
+            let rows = self.run_statement(&p, cx, &snap, &vals, last && !all).map_err(ctx)?;
+            if last && let Some((exprs, tuple)) = &p.result {
+                let mut res = Vec::with_capacity(rows.len());
+                // The projection evaluates over the statement's row only.
+                let io = IoCx {
+                    cat: cx.io.cat,
+                    sp: cx.io.sp,
+                    cfg: cx.io.cfg,
+                    env: cx.io.env,
+                };
+                let pcx = ExecCx::new(cx.cluster, cx.xact, &snap, io, cx.cancel, &p.planned);
+                for r in rows {
+                    let v = exprs
+                        .iter()
+                        .map(|e| e.eval(&r, &pcx, None))
+                        .collect::<Result<Row>>()
+                        .map_err(ctx)?;
+                    res.push(v);
+                }
+                out = (res, *tuple);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run one prepared statement with the arguments as parameters; its
+    /// rows (just the first if `first_only`).
+    fn run_statement(
+        &self,
+        p: &Prepared,
+        cx: &ExecCx,
+        snap: &storage::Snapshot,
+        vals: &Row,
+        first_only: bool,
+    ) -> Result<Vec<Row>> {
+        let io = IoCx {
+            cat: cx.io.cat,
+            sp: cx.io.sp,
+            cfg: cx.io.cfg,
+            env: cx.io.env,
+        };
+        let mut ecx = ExecCx::new(cx.cluster, cx.xact, snap, io, cx.cancel, &p.planned);
+        ecx.xact_snapshot = cx.xact_snapshot;
+        ecx.read_only = cx.read_only;
+        ecx.ext_params = vals.clone();
+        let rows = if p.command != CmdType::Select {
+            super::modify::run(&ecx, &p.planned.plan)?.1
+        } else {
+            let mut node = super::init(&ecx, &p.planned.plan)?;
+            let mut rows = Vec::new();
+            while let Some(r) = node.next(&ecx)? {
+                ecx.check_cancel()?;
+                rows.push(r);
+                if first_only {
+                    break;
+                }
+            }
+            rows
+        };
+        cx.notices.borrow_mut().extend(ecx.notices.take());
+        Ok(rows)
+    }
+}
+
+/// `get_func_input_arg_names`: the names of the input parameters, `None`
+/// for unnamed ones.
+pub(crate) fn input_arg_names(p: &PgProc) -> Vec<Option<String>> {
+    let Some(names) = &p.proargnames else {
+        return vec![None; p.proargtypes.len()];
+    };
+    names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            p.proargmodes
+                .as_ref()
+                .is_none_or(|m| matches!(m.get(*i), Some(b'i' | b'b' | b'v')))
+        })
+        .map(|(_, n)| (!n.is_empty()).then(|| n.clone()))
+        .collect()
+}

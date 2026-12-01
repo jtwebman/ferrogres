@@ -614,3 +614,22 @@ mod tests {
         assert_eq!(p.double().to_string(), "0.825301858027981");
     }
 }
+
+/// The Rust stand-in for a C-language function, by `(probin, prosrc)`:
+/// the regression suite's `regress.so` symbols we have (regress.c).
+pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
+    let lib = p.probin.as_deref()?;
+    if !super::super::funccmds::is_regress_library(lib) {
+        return None;
+    }
+    Some(match p.prosrc.as_str() {
+        "binary_coercible" => Native::Scalar(|cx, a| {
+            let (Some(s), Some(t)) = (&a[0], &a[1]) else {
+                return Ok(None);
+            };
+            let ok = cx.io.cat.is_binary_coercible(s.as_oid(), t.as_oid());
+            Ok(Some(Datum::from_bool(ok)))
+        }),
+        _ => return None,
+    })
+}

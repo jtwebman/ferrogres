@@ -78,6 +78,7 @@
 
 pub mod analyze;
 pub mod exec;
+pub mod funccmds;
 pub mod nodes;
 pub mod plan;
 pub mod utility;
@@ -140,6 +141,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// How deeply SQL-language function calls are nested right now.
+    pub(crate) sql_depth: Cell<u32>,
 }
 
 impl Session {
@@ -147,6 +150,7 @@ impl Session {
         Session {
             backend_pid,
             prng: Cell::new(None),
+            sql_depth: Cell::new(0),
         }
     }
 }
