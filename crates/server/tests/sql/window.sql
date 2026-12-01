@@ -302,3 +302,27 @@ select i, (select max(i + x) over () from (values (1), (2)) v(x) limit 1) from t
 select i, sum((select 10)) over (order by i), rank() over (partition by (select t.g) order by i) from t order by i;
 select g, i, sum(i) over (partition by g order by i range between unbounded preceding and current row exclude current row) from t order by g, i;
 select i, count(*) over (order by i rows between current row and current row), first_value(i) over (order by i rows between current row and current row exclude current row) from t order by i;
+-- placement in other statements, argument coercion
+create table x1 (a int default row_number() over ());
+create table x2 (a int);
+insert into x2 values (row_number() over ());
+insert into x2 values (1), (rank() over ());
+update x2 set a = 1 where rank() over () > 1;
+select count(*) filter (where row_number() over () > 1) from x2;
+select * from x2 join x2 y using (a) where false;
+select a from x2 group by a having sum(a) over () > 1;
+select a, sum(a) over (order by a) from x2 limit row_number() over ();
+select a from x2 offset rank() over ();
+select sum(a) over (order by a rows between (select a from x2 limit 1) preceding and current row) from x2;
+select row_number() over (order by a) from x2 group by a order by row_number() over (order by a) desc;
+select a, row_number() over (partition by a order by a) from x2 group by a;
+select lag(a, 1, 'x') over () from x2;
+select nth_value(a, 1.5) over () from x2;
+select first_value(*) over () from x2;
+select count(*) over (), count(*) over () from x2;
+select rank() over (order by a) filter (where a > 1) from x2;
+select sum(a) over (order by a range between unbounded preceding and unbounded following exclude ties) from x2;
+select (select rank() over (order by x2.a)) from x2;
+select (select sum(x2.a) over ()) from x2;
+select row_number() over (order by a nulls first, a desc) from x2;
+select row_number() over (partition by a, a order by a, a desc) from x2;
