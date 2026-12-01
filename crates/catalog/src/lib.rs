@@ -56,6 +56,7 @@ pub struct Rows {
     pub attribute: Vec<PgAttribute>,
     pub typ: Vec<PgType>,
     pub proc: Vec<PgProc>,
+    pub aggregate: Vec<PgAggregate>,
     pub operator: Vec<PgOperator>,
     pub cast: Vec<PgCast>,
     pub attrdef: Vec<PgAttrdef>,
@@ -92,6 +93,7 @@ pub struct CatalogSnapshot {
     proc_oid: Ix<Oid>,
     /// `proname` → procs in PROCNAMEARGSNSP order (args, then namespace).
     proc_name: Multi<String>,
+    agg_fn: Ix<Oid>,
     oper_oid: Ix<Oid>,
     /// `oprname` → operators in OPERNAMENSP order (left, right, namespace).
     oper_name: Multi<String>,
@@ -209,6 +211,7 @@ impl CatalogSnapshot {
         rows.namespace = get(c, &s)?;
         rows.typ = get(c, &s)?;
         rows.proc = get(c, &s)?;
+        rows.aggregate = get(c, &s)?;
         rows.operator = get(c, &s)?;
         rows.cast = get(c, &s)?;
         rows.attrdef = get(c, &s)?;
@@ -279,6 +282,7 @@ impl CatalogSnapshot {
             type_name_nsp: ix(&r.typ, |t| (t.typname.clone(), t.typnamespace)),
             proc_oid: ix(&r.proc, |p| p.oid),
             proc_name: multi(&r.proc, |p| p.proname.clone()),
+            agg_fn: ix(&r.aggregate, |a| a.aggfnoid),
             oper_oid: ix(&r.operator, |o| o.oid),
             oper_name: multi(&r.operator, |o| o.oprname.clone()),
             oper_key: ix(&r.operator, |o| {
@@ -415,6 +419,10 @@ impl CatalogSnapshot {
     /// PROCNAMEARGSNSP list by name only, in index order.
     pub fn procs_named(&self, name: &str) -> impl Iterator<Item = &PgProc> {
         list(&self.rows.proc, &self.proc_name, name)
+    }
+    /// AGGFNOID
+    pub fn aggregate(&self, aggfnoid: Oid) -> Option<&PgAggregate> {
+        get(&self.rows.aggregate, &self.agg_fn, &aggfnoid)
     }
     /// OPEROID
     pub fn oper(&self, oid: Oid) -> Option<&PgOperator> {

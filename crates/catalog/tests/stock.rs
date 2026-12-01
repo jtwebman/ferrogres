@@ -61,6 +61,7 @@ const CATALOGS: &[&str] = &[
     "pg_attribute",
     "pg_type",
     "pg_proc",
+    "pg_aggregate",
     "pg_operator",
     "pg_cast",
     "pg_attrdef",
@@ -83,6 +84,7 @@ const DUMPS: &[&str] = &[
     "select oid, proname, pronamespace, proargtypes, prorettype, prolang, prosrc, proallargtypes, proargmodes from pg_proc",
     "select attrelid, attnum, attname, atttypid, attnotnull, atthasdef, atthasmissing, attisdropped from pg_attribute",
     "select oid, conname, contype, conrelid, conkey from pg_constraint",
+    "select aggfnoid::oid, aggkind, aggtransfn::oid, aggfinalfn::oid, aggsortop, aggtranstype, agginitval from pg_aggregate",
     "select adrelid, adnum, adbin from pg_attrdef",
     "select oid, opcmethod, opcintype from pg_opclass where opcdefault",
     "select oid, rolname, rolsuper from pg_authid",
@@ -403,6 +405,7 @@ fn row_counts_match() {
         r.attribute.len(),
         r.typ.len(),
         r.proc.len(),
+        r.aggregate.len(),
         r.operator.len(),
         r.cast.len(),
         r.attrdef.len(),
@@ -547,6 +550,23 @@ fn dumps_match() {
                 .map(|k| {
                     let (n, t) = (&k.conname, ch(k.contype));
                     format!("{}|{n}|{t}|{}|{}", k.oid, k.conrelid, opt(&k.conkey))
+                })
+                .collect(),
+            "pg_aggregate" => r
+                .aggregate
+                .iter()
+                .map(|a| c.aggregate(a.aggfnoid).unwrap())
+                .map(|a| {
+                    format!(
+                        "{}|{}|{}|{}|{}|{}|{}",
+                        a.aggfnoid,
+                        ch(a.aggkind),
+                        a.aggtransfn,
+                        a.aggfinalfn,
+                        a.aggsortop,
+                        a.aggtranstype,
+                        a.agginitval.as_deref().unwrap_or("")
+                    )
                 })
                 .collect(),
             "pg_attrdef" => r

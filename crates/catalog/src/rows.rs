@@ -298,6 +298,15 @@ PgOperator = 2617; {
     oprcom: Oid, oprnegate: Oid, oprcode: Oid, oprrest: Oid, oprjoin: Oid,
 });
 
+catalog_row!(/// `pg_aggregate`. `agginitval` is the transition state's initial value
+/// as text (the transition type's input function reads it), NULL for none.
+PgAggregate = 2600; {
+    aggfnoid: Oid, aggkind: u8, aggnumdirectargs: i16, aggtransfn: Oid, aggfinalfn: Oid,
+    aggcombinefn: Oid, aggserialfn: Oid, aggdeserialfn: Oid, aggfinalextra: bool,
+    aggfinalmodify: u8, aggsortop: Oid, aggtranstype: Oid, aggtransspace: i32,
+    agginitval: Option<String>,
+});
+
 catalog_row!(/// `pg_cast`.
 PgCast = 2605; {
     oid: Oid, castsource: Oid, casttarget: Oid, castfunc: Oid, castcontext: u8,
