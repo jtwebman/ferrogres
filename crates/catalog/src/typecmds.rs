@@ -982,7 +982,11 @@ impl CatalogSnapshot {
                     && from != Some(owner)
                 {
                     if self.roots.contains(&obj) {
-                        self.owners.push((obj, owner));
+                        // can't drop it alone: the caller reports the owner
+                        if !self.roots.contains(&owner) {
+                            self.owners.push((obj, owner));
+                            return;
+                        }
                     } else if !self.has(owner) {
                         self.visit(owner, from, kind);
                         return;

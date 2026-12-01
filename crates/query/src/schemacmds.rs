@@ -256,7 +256,7 @@ fn lookup_schema(
             if let Some(n) = notices {
                 n.push(report!(
                     Notice,
-                    sqlstate::UNDEFINED_SCHEMA,
+                    sqlstate::SUCCESSFUL_COMPLETION,
                     "schema \"%s\" does not exist, skipping",
                     name
                 ));
