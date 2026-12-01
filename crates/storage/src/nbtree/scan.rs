@@ -68,12 +68,22 @@ fn commute(s: u16) -> u16 {
 
 impl<'a> BtScan<'a> {
     pub fn new(c: &'a Cluster, ix: &'a BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
-        Self::with(crate::ClusterRef::Borrowed(c), Cow::Borrowed(ix), keys, backward)
+        Self::with(
+            crate::ClusterRef::Borrowed(c),
+            Cow::Borrowed(ix),
+            keys,
+            backward,
+        )
     }
 
     /// [`BtScan::new`] over an index descriptor the scan owns.
     pub fn owned(c: &'a Cluster, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
-        Self::with(crate::ClusterRef::Borrowed(c), Cow::Owned(ix), keys, backward)
+        Self::with(
+            crate::ClusterRef::Borrowed(c),
+            Cow::Owned(ix),
+            keys,
+            backward,
+        )
     }
 
     fn with(

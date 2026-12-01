@@ -2270,6 +2270,7 @@ pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
     let x = ctx.xact;
     // AfterTriggerFireDeferred comes first.
     crate::trigger::fire_deferred(&crate::copy::bare_cx(ctx), true)?;
+    crate::portalcmds::pre_commit(ctx)?;
     let items: Vec<OnCommit> = {
         let mut v = ctx.session.on_commit.borrow_mut();
         v.retain(|i| crate::xid_stands(x, i.xid) && ctx.catalog.rel(i.relid).is_some());

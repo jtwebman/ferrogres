@@ -131,7 +131,26 @@ impl<'a> ExecCx<'a> {
     }
 }
 
+/// What a portal keeps of its [`ExecCx`] between calls (the parts that
+/// don't borrow): see [`ExecCx::swap_state`].
+#[derive(Default)]
+pub struct ExecState {
+    params: RefCell<Vec<Option<Datum>>>,
+    ext_params: Vec<Option<Datum>>,
+    ctes: Vec<RefCell<CteState>>,
+    worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+}
+
 impl ExecCx<'_> {
+    /// Trade this state's run-time parts for `s`'s: a portal moves its
+    /// saved state into a fresh context to resume, then back out.
+    pub fn swap_state(&mut self, s: &mut ExecState) {
+        std::mem::swap(&mut self.params, &mut s.params);
+        std::mem::swap(&mut self.ext_params, &mut s.ext_params);
+        std::mem::swap(&mut self.ctes, &mut s.ctes);
+        std::mem::swap(&mut self.worktables, &mut s.worktables);
+    }
+
     /// `CHECK_FOR_INTERRUPTS` for a query cancel.
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(AtOrd::Relaxed) {
@@ -159,6 +178,8 @@ pub enum Node {
         cols: Vec<i16>,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
+        /// The tuple returned last (`ss_ScanTupleSlot`'s).
+        last: Option<storage::Tid>,
     },
     IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
@@ -451,6 +472,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
                 cols: cols.clone(),
                 missing,
                 qual: quals(qual, &layout_of(&plan.layout()))?,
+                last: None,
             }
         }
         Plan::IndexScan { .. } => {
@@ -831,6 +853,21 @@ impl<'a> Node {
     }
 
     /// `ExecProcNode`: the next row, or `None` at the end.
+    /// The table row the scan under Result, Limit, SubqueryScan and
+    /// Append nodes returned last (execCurrent.c `search_plan_tree`), for
+    /// `WHERE CURRENT OF`.
+    pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
+        match self {
+            Node::SeqScan { relid, last, .. } => last.map(|t| (*relid, t)),
+            Node::IndexScan(n) => n.current_tid(),
+            Node::Result { child: Some(c), .. } => c.current_tid(),
+            Node::Limit { child, .. } | Node::Subquery { child, .. } => child.current_tid(),
+            Node::Append { children, cur } => children.get(*cur)?.current_tid(),
+            Node::Instr(i) => i.inner.current_tid(),
+            _ => None,
+        }
+    }
+
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Node::Result {
@@ -861,10 +898,12 @@ impl<'a> Node {
                 cols,
                 missing,
                 qual: q,
+                last,
             } => loop {
                 cx.check_cancel()?;
                 let t = scan.next().transpose();
                 cx.notices.borrow_mut().append(&mut scan.notices);
+                *last = None;
                 let Some(t) = t? else {
                     return Ok(None);
                 };
@@ -894,6 +933,7 @@ impl<'a> Node {
                     })
                     .collect();
                 if qual(q, &row, cx)? {
+                    *last = Some(t.tid);
                     return Ok(Some(row));
                 }
             },

@@ -50,6 +50,9 @@ pub struct Portal {
     params: Vec<Option<types::Datum>>,
     /// Command tag and rows not sent yet, once it ran (Execute with a row limit).
     ran: Option<(String, VecDeque<Row>)>,
+    /// A SELECT run by Execute with a row limit: its executor, resumed
+    /// by the next Execute.
+    live: Option<query::portalcmds::Portal>,
     done: bool,
     /// [`crate::xact::Xact::generation`] at creation.
     generation: u64,
@@ -176,6 +179,8 @@ fn frontend_tag(m: &wire::FrontendMessage) -> u8 {
 struct Done {
     tag: String,
     rows: Option<(Vec<Column>, Vec<Row>)>,
+    /// The rows are in binary format (FETCH from a BINARY cursor).
+    binary: bool,
 }
 
 impl Done {
@@ -183,6 +188,7 @@ impl Done {
         Done {
             tag: tag.into(),
             rows: None,
+            binary: false,
         }
     }
 }
@@ -399,6 +405,27 @@ impl Session {
         out: &mut Vec<u8>,
         io: &mut dyn ClientIo,
     ) -> Result<(Done, usize), PgError> {
+        self.stream_rows(p, formats, desc, out, io, &mut |ctx, sink| {
+            query::execute_params(p, ctx, ext, sink)
+        })
+    }
+
+    /// [`Self::stream_plan`] of the rows `run` hands its sink (a fresh
+    /// run, or a resumed portal's next rows); `run` returns the command
+    /// tag and the WARNINGs not sent yet.
+    #[allow(clippy::type_complexity)]
+    fn stream_rows(
+        &mut self,
+        p: &query::Prepared,
+        formats: &[i16],
+        desc: bool,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+        run: &mut dyn FnMut(
+            &query::QueryCtx,
+            query::portalcmds::Sink,
+        ) -> Result<(String, Vec<PgError>), PgError>,
+    ) -> Result<(Done, usize), PgError> {
         self.send_notices(out);
         let min = self.min_messages();
         let dt = self.datetime_config();
@@ -407,7 +434,7 @@ impl Session {
         let mut desc = desc;
         let mut count = 0;
         let (tag, rest) = self.with_query_ctx(|ctx| {
-            query::execute_params(p, ctx, ext, &mut |row, notices| {
+            run(ctx, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
@@ -617,7 +644,8 @@ impl Session {
             self.send_notices(out);
             if let Some((cols, rows)) = done.rows {
                 if !described {
-                    row_description(&cols, &[]).encode(out);
+                    let binary: &[i16] = if done.binary { &[1] } else { &[] };
+                    row_description(&cols, binary).encode(out);
                 }
                 for r in rows {
                     B::DataRow(r).encode(out);
@@ -749,6 +777,7 @@ impl Session {
             dt: &dt,
         };
         *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
+        self.query.xact_gen.set(self.xact.generation);
         let r = f(&ctx);
         // DDL run by procedural code (PL/pgSQL) changed the catalogs.
         if let Some(c) = self.query.take_changed_catalog() {
@@ -780,7 +809,11 @@ impl Session {
                 .collect();
             (cols, rows)
         });
-        Ok(Done { tag: r.tag, rows })
+        Ok(Done {
+            tag: r.tag,
+            rows,
+            binary: false,
+        })
     }
 
     /// The session uses catalogs changed by DDL from now on.
@@ -833,6 +866,7 @@ impl Session {
         Ok(Done {
             tag: r.tag,
             rows: r.columns.map(|c| (c, rows)),
+            binary: false,
         })
     }
 
@@ -882,12 +916,52 @@ impl Session {
                 Ok(Done {
                     tag: "SHOW".into(),
                     rows: Some((self.show_columns(&s.name)?, rows)),
+                    binary: false,
                 })
             }
+            Stmt::DeclareCursor(d)
+                if d.options & parser::ast::CURSOR_OPT_HOLD == 0 && !self.xact.in_block() =>
+            {
+                Err(error!(
+                    sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                    "%s can only be used in transaction blocks", "DECLARE CURSOR"
+                ))
+            }
+            Stmt::Fetch(f) => self.fetch_stmt(f),
             s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
             _ => Err(not_implemented()),
         }
+    }
+
+    /// FETCH/MOVE (`PerformPortalFetch`): a BINARY cursor's rows go out
+    /// in binary format.
+    fn fetch_stmt(&mut self, f: &parser::ast::FetchStmt) -> Result<Done, PgError> {
+        let (r, binary) = self.with_query_ctx(|ctx| query::portalcmds::fetch(f, ctx))?;
+        self.notices.extend(r.notices);
+        let dt = self.datetime_config();
+        let mut rows = None;
+        if let Some((cols, text)) = r.rows {
+            let mut out = Vec::with_capacity(text.len());
+            for row in text {
+                let mut o: Row = Vec::with_capacity(row.len());
+                for (v, c) in row.into_iter().zip(&cols) {
+                    o.push(match v {
+                        Some(t) if binary => {
+                            Some(to_binary(&self.catalog, &dt, c.type_oid, t.as_bytes())?)
+                        }
+                        v => v.map(String::into_bytes),
+                    });
+                }
+                out.push(o);
+            }
+            rows = Some((cols, out));
+        }
+        Ok(Done {
+            tag: r.tag,
+            rows,
+            binary,
+        })
     }
 
     /// SHOW's result columns (`GetPGVariableResultDesc`).
@@ -1464,6 +1538,7 @@ impl Session {
                 formats: result_formats,
                 params,
                 ran: None,
+                live: None,
                 done: false,
                 generation,
             },
@@ -1543,6 +1618,14 @@ impl Session {
                 lossy(name)
             ));
         }
+        let live = self.portal(name).is_some_and(|p| p.live.is_some());
+        if let Some(p) = &plan
+            && !p.modifies()
+            && !started
+            && (max_rows > 0 || live)
+        {
+            return self.execute_live(out, io, name, p, &ext, &formats, max_rows);
+        }
         let mut streamed = None;
         if !started {
             self.flags.cancel.store(false, Ordering::SeqCst);
@@ -1621,6 +1704,58 @@ impl Session {
             self.xact.pipelining = true;
         }
         B::CommandComplete(tag.into_bytes()).encode(out);
+        Ok(())
+    }
+
+    /// Execute of a SELECT portal a few rows at a time: start its executor
+    /// the first time, then resume it (`PortalRun` with `max_rows`).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_live(
+        &mut self,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+        name: &[u8],
+        p: &Rc<query::Prepared>,
+        ext: &[Option<types::Datum>],
+        formats: &[i16],
+        max_rows: i32,
+    ) -> Result<(), PgError> {
+        let mut live = match self.portal(name).and_then(|po| po.live.take()) {
+            Some(l) => l,
+            None => {
+                self.flags.cancel.store(false, Ordering::SeqCst);
+                self.with_query_ctx(|ctx| {
+                    query::portalcmds::Portal::start(
+                        ctx,
+                        p.clone(),
+                        ext.to_vec(),
+                        parser::ast::CURSOR_OPT_NO_SCROLL,
+                    )
+                })?
+            }
+        };
+        let count = if max_rows <= 0 {
+            parser::ast::FETCH_ALL
+        } else {
+            max_rows as i64
+        };
+        let r = self.stream_rows(p, formats, false, out, io, &mut |ctx, sink| {
+            let n = live.run_select(ctx, true, count, Some(sink))?;
+            Ok((format!("SELECT {n}"), Vec::new()))
+        });
+        let at_end = live.at_end();
+        if let Some(po) = self.portal(name) {
+            po.live = Some(live);
+        }
+        let (done, _) = r?;
+        self.send_notices(out);
+        self.xact.pipelining = true;
+        if !at_end {
+            B::PortalSuspended.encode(out);
+            return Ok(());
+        }
+        self.xact.command_counter_increment()?;
+        B::CommandComplete(done.tag.into_bytes()).encode(out);
         Ok(())
     }
 

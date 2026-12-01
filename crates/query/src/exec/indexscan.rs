@@ -376,6 +376,8 @@ pub struct IndexScanNode {
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
     cur: Option<BtScan<'static>>,
+    /// The heap row returned last.
+    last: Option<storage::Tid>,
 }
 
 impl<'a> IndexScanNode {
@@ -405,7 +407,12 @@ impl<'a> IndexScanNode {
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
             cur: None,
+            last: None,
         })
+    }
+
+    pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
+        self.last.map(|t| (self.heap.relid, t))
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
@@ -417,6 +424,7 @@ impl<'a> IndexScanNode {
             self.recheck = re;
             self.sets = sets.into_iter();
         }
+        self.last = None;
         loop {
             cx.check_cancel()?;
             if self.cur.is_none() {
@@ -451,6 +459,7 @@ impl<'a> IndexScanNode {
                 }
             }
             if ok && qual(&self.filter, &row, cx)? {
+                self.last = Some(tid);
                 return Ok(Some(row));
             }
         }

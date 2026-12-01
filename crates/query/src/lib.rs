@@ -102,6 +102,7 @@ pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
 pub mod plan;
+pub mod portalcmds;
 pub mod preparecmds;
 pub(crate) mod rewrite;
 mod ri_triggers;
@@ -223,6 +224,11 @@ pub struct Session {
     /// The named prepared statements (prepare.c `prepared_queries`), those
     /// of SQL PREPARE and of the extended protocol's Parse alike.
     pub prepared: RefCell<std::collections::BTreeMap<String, preparecmds::PreparedStmt>>,
+    /// The SQL cursors (portalmem.c `PortalHashTable`'s visible ones).
+    pub(crate) cursors: RefCell<std::collections::BTreeMap<String, portalcmds::Cursor>>,
+    /// Which top-level transaction this is (the server bumps it at each
+    /// transaction end): cursors from an ended one are gone.
+    pub xact_gen: Cell<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -286,7 +292,9 @@ impl Session {
 
     /// Whether COMMIT has ON COMMIT work to do ([`utility::pre_commit`]).
     pub fn has_on_commit(&self) -> bool {
-        !self.on_commit.borrow().is_empty() || trigger::has_deferred(self)
+        !self.on_commit.borrow().is_empty()
+            || trigger::has_deferred(self)
+            || portalcmds::has_unheld(self)
     }
 
     /// Procedural code changed the catalogs to `c`.
@@ -622,13 +630,7 @@ pub fn execute_params(
     let cols = p.columns.as_deref().unwrap_or_default();
     let mut first = true;
     let count = run_datums(&cx, p, &mut |r| {
-        let mut out = Vec::with_capacity(cols.len());
-        for (c, v) in cols.iter().zip(r) {
-            out.push(match v {
-                None => None,
-                Some(d) => Some(typeio::output(&cx.io, c.type_oid, &d)?),
-            });
-        }
+        let out = output_row(&cx.io, cols, r)?;
         let mut n = Vec::new();
         if first {
             n = p.notices.take();
@@ -647,6 +649,19 @@ pub fn execute_params(
     let mut n = p.notices.take();
     n.extend(cx.notices.take());
     Ok((tag, n))
+}
+
+/// A row in text format (printtup.c), the columns `cols`; trailing
+/// values beyond them (junk) are dropped.
+fn output_row(io: &IoCx, cols: &[Column], r: exec::expr::Row) -> Result<Vec<Option<String>>> {
+    let mut out = Vec::with_capacity(cols.len());
+    for (c, v) in cols.iter().zip(r) {
+        out.push(match v {
+            None => None,
+            Some(d) => Some(typeio::output(io, c.type_oid, &d)?),
+        });
+    }
+    Ok(out)
 }
 
 /// Binary send (`oidsend`) of the OID alias types, which have no

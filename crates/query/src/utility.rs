@@ -47,6 +47,7 @@ pub struct UtilityResult {
 pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_) | Stmt::ConstraintsSet(_))
         || crate::preparecmds::handles(stmt)
+        || crate::portalcmds::handles(stmt)
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || crate::extension::handles(stmt)
@@ -154,6 +155,9 @@ fn command_name(stmt: &Stmt) -> &'static str {
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     if let Stmt::Explain(e) = stmt {
         return crate::explain::explain(sql, e, ctx);
+    }
+    if crate::portalcmds::handles(stmt) {
+        return crate::portalcmds::run(sql, stmt, ctx);
     }
     if crate::preparecmds::handles(stmt) {
         return crate::preparecmds::run(sql, stmt, ctx);

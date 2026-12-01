@@ -15,20 +15,24 @@ struct Col {
     leaf: Option<(usize, usize)>,
 }
 
-/// FOR UPDATE and friends can't go with set operations.
-fn locking_not_allowed(l: &[ast::LockingClause]) -> Result<()> {
+/// `LCS_asString`.
+pub(crate) fn lcs_as_string(s: ast::LockClauseStrength) -> &'static str {
     use ast::LockClauseStrength::*;
-    let Some(c) = l.first() else {
-        return Ok(());
-    };
-    // LCS_asString
-    let s = match c.strength {
+    match s {
         None => "FOR some",
         ForKeyShare => "FOR KEY SHARE",
         ForShare => "FOR SHARE",
         ForNoKeyUpdate => "FOR NO KEY UPDATE",
         ForUpdate => "FOR UPDATE",
+    }
+}
+
+/// FOR UPDATE and friends can't go with set operations.
+fn locking_not_allowed(l: &[ast::LockingClause]) -> Result<()> {
+    let Some(c) = l.first() else {
+        return Ok(());
     };
+    let s = lcs_as_string(c.strength);
     Err(error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
         "%s is not allowed with UNION/INTERSECT/EXCEPT", s

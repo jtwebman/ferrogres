@@ -218,6 +218,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         "show_all_settings" => Set(show_all_settings),
+        "pg_cursor" => Set(|cx, _| {
+            let e = cx.env()?;
+            Ok(crate::portalcmds::cursors(e.session, e.xact))
+        }),
         "pg_prepared_statement" => {
             Set(|cx, _| Ok(crate::preparecmds::statements(cx.env()?.session)))
         }
