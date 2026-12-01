@@ -511,8 +511,13 @@ impl Db {
                             d: v.d.clone(),
                         }
                     } else {
-                        // Literal input takes the typmod directly.
-                        let tm = if ctx == Ctx::Implicit { -1 } else { typmod };
+                        // coerce_type: input with typmod -1 (interval
+                        // excepted), then the length coercion
+                        let tm = if ctx != Ctx::Implicit && to == 1186 {
+                            typmod
+                        } else {
+                            -1
+                        };
                         let r = self.input(&s, to, tm)?;
                         if tm == typmod {
                             return Ok(r);

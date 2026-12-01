@@ -956,7 +956,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         // uuid
         cmp!(B, B, |x: &[u8], y: &[u8]| x.cmp(y); "uuid_eq" "uuid_ne" "uuid_lt" "uuid_le" "uuid_gt" "uuid_ge" "uuid_cmp");
         add! {
-            "uuid_cmp" => f2!(memcmp),
+            // uuid_cmp: memcmp of a constant 16 bytes, which the compiler
+            // inlines to -1/0/1 (cmp! above)
             "uuid_hash" => f1!(|u: B| hashfn::hash_bytes(u) as i32),
             "uuid_hash_extended" => f2!(|u: B, s: i64| hashfn::hash_bytes_extended(u, s as u64) as i64),
             "uuid_send" => f1!(|u: B| u.to_vec()), "uuid_bytea" => f1!(|u: B| u.to_vec()),
