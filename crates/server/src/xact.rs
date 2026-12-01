@@ -239,9 +239,13 @@ impl Xact {
 
     /// A DDL statement changed the catalogs from `base` (what it ran on)
     /// to `ours`.
-    pub fn set_catalog(&mut self, base: Arc<CatalogSnapshot>, ours: CatalogSnapshot) {
+    pub fn set_catalog(
+        &mut self,
+        base: Arc<CatalogSnapshot>,
+        ours: impl Into<Arc<CatalogSnapshot>>,
+    ) {
         let base = self.ddl.take().map_or(base, |(b, _)| b);
-        self.ddl = Some((base, Arc::new(ours)));
+        self.ddl = Some((base, ours.into()));
     }
 
     fn cur(&self) -> &Level {

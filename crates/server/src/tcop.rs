@@ -355,6 +355,7 @@ impl Session {
             _ => Severity::Error,
         };
         let mut all = std::mem::take(&mut self.notices);
+        all.append(&mut self.query.notices.take());
         all.append(&mut self.xact.notices);
         all.append(&mut self.guc.take_messages());
         for n in all {
@@ -592,7 +593,15 @@ impl Session {
             guc: &guc,
             session: &self.query,
         };
-        f(&ctx)
+        *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
+        let r = f(&ctx);
+        // DDL run by procedural code (PL/pgSQL) changed the catalogs.
+        if let Some(c) = self.query.take_changed_catalog() {
+            self.xact.set_catalog(self.catalog.clone(), c.clone());
+            self.catalog = c;
+            self.search_path = None;
+        }
+        r
     }
 
     /// CREATE TABLE, DROP TABLE: the session uses the new catalogs right

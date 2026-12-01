@@ -26,6 +26,7 @@ mod expr;
 mod setop;
 mod sublink;
 pub(crate) use expr::parse_type_string;
+pub use expr::type_name_type_id_and_mod;
 mod func;
 mod modify;
 mod relation;
@@ -52,8 +53,48 @@ pub struct Cx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub sp: &'a SearchPath,
     pub sql: &'a str,
-    /// Analyzing a SQL function body: its parameters (`$n` and names).
-    pub params: Option<&'a FnParams>,
+    /// Name resolution hooks (a SQL function's parameters, PL/pgSQL
+    /// variables): `p_pre_columnref_hook` and friends.
+    pub params: Option<&'a dyn ParamHooks>,
+}
+
+/// `ParserSetupHook`'s callbacks (parse_node.h `p_pre_columnref_hook`,
+/// `p_post_columnref_hook`, `p_paramref_hook`): resolve names and `$n`
+/// that aren't table columns, typically to `PARAM_EXTERN` Params.
+pub trait ParamHooks {
+    /// Before normal column resolution; `Some` wins.
+    fn pre_column_ref(&self, _cx: &Cx, _cref: &ast::ColumnRef) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+    /// After it, with what it found (`None`: no such column). `Some`
+    /// replaces the result (the hook raises any ambiguity error itself).
+    fn post_column_ref(
+        &self,
+        cx: &Cx,
+        cref: &ast::ColumnRef,
+        found: Option<&Expr>,
+    ) -> Result<Option<Expr>>;
+    /// `$n`; `None`: there is no such parameter.
+    fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>>;
+}
+
+impl ParamHooks for FnParams {
+    fn post_column_ref(
+        &self,
+        cx: &Cx,
+        cref: &ast::ColumnRef,
+        found: Option<&Expr>,
+    ) -> Result<Option<Expr>> {
+        Ok(match found {
+            Some(_) => None,
+            None => self.column_ref(cx.cat, cref),
+        })
+    }
+
+    fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>> {
+        Ok((number >= 1 && (number as usize) <= self.argtypes.len())
+            .then(|| self.param(cx.cat, number as usize, location)))
+    }
 }
 
 /// A SQL function's parameters as its body sees them (functions.c
@@ -509,6 +550,7 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
         Stmt::Update(u) => modify::transform_update_stmt(cx, u),
         Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
         Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
+        Stmt::PLAssign(a) => transform_pl_assign_stmt(ParseState::new(cx), a),
         _ => Err(not_supported("this statement")),
     }
 }
@@ -590,11 +632,137 @@ pub(crate) fn transform_select(ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
     if !s.values_lists.is_empty() {
         return transform_values_clause(ps, s);
     }
-    transform_select_stmt(ps, s)
+    transform_select_stmt(ps, s, None)
+}
+
+/// `transformPLAssignStmt`'s passthrough: the target and the indirection
+/// still to apply.
+struct Assign<'s> {
+    stmt: &'s ast::PLAssignStmt,
+    target: Expr,
+    indirection: &'s [ast::IndirectionEl],
+}
+
+/// `transformPLAssignStmt`: the value as a one-column SELECT, coerced to
+/// the target variable's type (or assigned into its element).
+fn transform_pl_assign_stmt(mut ps: ParseState, a: &ast::PLAssignStmt) -> Result<Query> {
+    let mut fields = vec![ast::ColumnField::String(a.name.clone())];
+    let mut ind = &a.indirection[..];
+    let mut n = a.nnames;
+    while n > 1 {
+        match ind.first() {
+            Some(ast::IndirectionEl::String(s)) => fields.push(ast::ColumnField::String(s.clone())),
+            Some(_) => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "invalid name count in PLAssignStmt"
+                ));
+            }
+            None => break,
+        }
+        ind = &ind[1..];
+        n -= 1;
+    }
+    let cref = ast::ColumnRef {
+        fields,
+        location: a.location,
+    };
+    let target = ps.transform_expr(&ast::Node::ColumnRef(cref))?;
+    ps.resolve_unknowns = false;
+    transform_select_stmt(
+        ps,
+        &a.val,
+        Some(Assign {
+            stmt: a,
+            target,
+            indirection: ind,
+        }),
+    )
+}
+
+/// `transformPLAssignStmtTarget`.
+fn pl_assign_target(ps: &mut ParseState, tl: &mut [TargetEntry], a: Assign) -> Result<()> {
+    if tl.len() != 1 {
+        let n = tl.len() as i32;
+        return Err(if n == 1 {
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "assignment source returned %d column", n
+            )
+        } else {
+            error!(
+                sqlstate::SYNTAX_ERROR,
+                "assignment source returned %d columns", n
+            )
+        });
+    }
+    let (ttype, ttypmod) = (a.target.typ(), a.target.typmod());
+    let e = std::mem::replace(&mut tl[0].expr, null_const(UNKNOWN));
+    let t = e.typ();
+    let loc = e.location();
+    tl[0].expr = if !a.indirection.is_empty() {
+        let att = catalog::PgAttribute {
+            attrelid: 0,
+            attname: a.stmt.name.clone(),
+            atttypid: ttype,
+            attlen: -1,
+            attnum: 0,
+            atttypmod: ttypmod,
+            attndims: 0,
+            attbyval: false,
+            attalign: b'i',
+            attstorage: b'x',
+            attcompression: 0,
+            attnotnull: false,
+            atthasdef: false,
+            atthasmissing: false,
+            attidentity: 0,
+            attgenerated: 0,
+            attisdropped: false,
+            attislocal: true,
+            attinhcount: 0,
+            attcollation: a.target.collation(),
+            attmissingval: None,
+        };
+        let tloc = a.target.location();
+        ps.transform_assigned_target(e, &a.stmt.name, &att, a.indirection, a.target, tloc)?
+    } else if ttype != t && ps.cx.type_is_rowtype(ttype) && ps.cx.type_is_rowtype(t) {
+        e
+    } else {
+        match ps.cx.coerce_to_target_type(
+            e,
+            t,
+            ttype,
+            ttypmod,
+            CoercionContext::Plpgsql,
+            ast::CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(e) => e,
+            None => {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "variable \"%s\" is of type %s but expression is of type %s",
+                        &a.stmt.name,
+                        ps.cx.format_type(ttype),
+                        ps.cx.format_type(t)
+                    )
+                    .hint("You will need to rewrite or cast the expression.", vec![]),
+                    loc,
+                ));
+            }
+        }
+    };
+    Ok(())
 }
 
 /// `transformSelectStmt`.
-fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
+fn transform_select_stmt(
+    mut ps: ParseState,
+    s: &ast::SelectStmt,
+    assign: Option<Assign>,
+) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);
     if let Some(w) = &s.with_clause {
@@ -606,6 +774,9 @@ fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Quer
         ps.transform_target_list(&s.target_list)
     })?;
     ps.mark_target_list_origins(&mut q.target_list);
+    if let Some(a) = assign {
+        pl_assign_target(&mut ps, &mut q.target_list, a)?;
+    }
     let quals = ps.transform_where_clause(s.where_clause.as_ref(), "WHERE")?;
     q.having_qual = ps.transform_where_clause(s.having_clause.as_ref(), "HAVING")?;
     q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;

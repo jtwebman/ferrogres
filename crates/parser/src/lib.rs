@@ -10,7 +10,7 @@ mod keywords;
 mod lexer;
 mod lookahead;
 
-pub use grammar::raw_parser;
+pub use grammar::{RawParseMode, raw_parse_type_name, raw_parser, raw_parser_mode};
 pub use keywords::{Keyword, KeywordCategory};
 pub use lexer::{
     BackslashQuote, Lexer, LexerOptions, NAMEDATALEN, Token, TokenKind, char_position,

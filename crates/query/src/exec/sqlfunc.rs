@@ -26,9 +26,12 @@ use types::Datum;
 
 const VOID: Oid = 2278;
 const RECORD: Oid = catalog::pseudo::RECORD;
-/// ponytail: nesting limit instead of `check_stack_depth`; connection
-/// threads have the default 2 MB stack.
-const MAX_DEPTH: u32 = 40;
+/// `check_stack_depth` for nested function calls: the stack used since
+/// the outermost call. Our frames are bigger than C's, so the limit is
+/// `max_stack_depth` (2 MB) times 10 (about stock's depth for PL/pgSQL
+/// recursion); connection threads have 64 MB.
+/// ponytail: fixed 2048kB, read the GUC when someone sets it.
+const MAX_STACK: usize = 2048 * 1024 * 10;
 
 /// The declared result columns of a function returning a row
 /// (`get_func_result_type`): `(type, typmod)` each, `None` for a dropped
@@ -507,21 +510,50 @@ impl SqlFnCall {
     fn run(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
         let session = cx.io.env.map(|e| e.session);
         let depth = session.map_or(0, |s| s.sql_depth.get());
-        if depth >= MAX_DEPTH {
-            return Err(error!(sqlstate::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
-                .hint(
-                    "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
-                    vec![Arg::from(2048)],
-                ));
-        }
+        let here = &depth as *const u32 as usize;
         if let Some(s) = session {
+            if depth == 0 {
+                s.stack_base.set(here);
+            }
+            if s.stack_base.get().abs_diff(here) > MAX_STACK {
+                return Err(error!(sqlstate::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded")
+                    .hint(
+                        "Increase the configuration parameter \"max_stack_depth\" (currently %dkB), after ensuring the platform's stack depth limit is adequate.",
+                        vec![Arg::from(2048)],
+                    ));
+            }
             s.sql_depth.set(depth + 1);
         }
-        let r = self.run_inner(vals, cx, all);
+        let prolang = cx.io.cat.proc(self.funcid).map_or(0, |p| p.prolang);
+        let r = if prolang != catalog::SQL_LANGUAGE_ID {
+            self.run_pl(prolang, vals, cx, all)
+        } else {
+            self.run_inner(vals, cx, all)
+        };
         if let Some(s) = session {
             s.sql_depth.set(depth);
         }
         r
+    }
+
+    /// A function in a procedural language: its handler runs it.
+    fn run_pl(&self, prolang: Oid, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        let cat = cx.io.cat;
+        let session = cx.io.env.map(|e| e.session);
+        let Some(h) = crate::spi::language_handler(cat, session, prolang) else {
+            let lang = cat.language(prolang).map_or("", |l| l.lanname.as_str());
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "functions in language \"%s\" are not supported yet", lang
+            ));
+        };
+        let f = crate::spi::FnCall {
+            funcid: self.funcid,
+            rettype: self.rettype,
+            inputcollid: self.inputcollid,
+            argtypes: &self.argtypes,
+        };
+        h.call(cx, &f, vals, all)
     }
 
     fn run_inner(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {

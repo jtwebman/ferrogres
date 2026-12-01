@@ -158,6 +158,7 @@ fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec
             guc: ctx.guc,
             session: ctx.session,
             role: ctx.role,
+            superuser: ctx.superuser,
         }),
     };
     let cx = crate::exec::ExecCx::new(

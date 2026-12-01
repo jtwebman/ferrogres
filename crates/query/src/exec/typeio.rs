@@ -50,6 +50,7 @@ pub struct Env<'a> {
     pub session: &'a crate::Session,
     /// The current user.
     pub role: Oid,
+    pub superuser: bool,
 }
 
 fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors::PgError {

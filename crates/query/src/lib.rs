@@ -83,6 +83,7 @@ pub mod funccmds;
 mod inline;
 pub mod nodes;
 pub mod plan;
+pub mod spi;
 mod tablecmds;
 pub mod utility;
 
@@ -92,6 +93,7 @@ use exec::typeio::{self, Env, IoCx};
 use nodes::{CmdType, Query};
 use parser::ast::{RawStmt, Stmt};
 use std::cell::{Cell, RefCell, RefMut};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use storage::{Oid, Snapshot, Transaction};
 use types::OutputConfig;
@@ -137,7 +139,7 @@ impl GucCell for RefCell<&mut guc::Guc> {
 
 /// What this crate keeps per session between statements; the session
 /// owns one and lends it to every [`QueryCtx`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Session {
     /// `pg_backend_pid()`.
     pub backend_pid: i32,
@@ -146,6 +148,8 @@ pub struct Session {
     pub(crate) prng: Cell<Option<[u64; 2]>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
+    /// A stack address of the outermost function call (`stack_base_ptr`).
+    pub(crate) stack_base: Cell<usize>,
     /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
     pub proc_number: u32,
     /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
@@ -157,6 +161,18 @@ pub struct Session {
     /// Relations whose files this transaction made (`rd_createSubid`,
     /// `rd_newRelfilelocatorSubid`): TRUNCATE empties those in place.
     pub(crate) new_files: RefCell<Vec<(Oid, storage::TransactionId)>>,
+    /// The procedural language (PL/pgSQL) handler, if the server has one.
+    pub pl: Option<&'static dyn spi::ProcLanguage>,
+    /// Its per-session state (compiled functions, cursors).
+    pub pl_state: RefCell<Option<Box<dyn std::any::Any>>>,
+    /// Notices raised by procedural code (RAISE), to send to the client
+    /// when the statement ends, also if it fails.
+    pub notices: RefCell<Vec<PgError>>,
+    /// The session's catalogs: set by the server before each statement;
+    /// DDL run by procedural code replaces them (and sets
+    /// `catalog_changed`).
+    pub catalog: RefCell<Option<Arc<CatalogSnapshot>>>,
+    pub catalog_changed: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,16 +195,19 @@ pub(crate) fn xid_stands(x: &Transaction, xid: storage::TransactionId) -> bool {
     x.is_current(xid) || x.cluster().xid_did_commit(xid).unwrap_or(false)
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("backend_pid", &self.backend_pid)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
     pub fn new(backend_pid: i32) -> Session {
         Session {
             backend_pid,
-            prng: Cell::new(None),
-            sql_depth: Cell::new(0),
-            proc_number: 0,
-            temp: Cell::new(None),
-            on_commit: RefCell::default(),
-            new_files: RefCell::default(),
+            ..Default::default()
         }
     }
 
@@ -218,6 +237,20 @@ impl Session {
     /// Whether COMMIT has ON COMMIT work to do ([`utility::pre_commit`]).
     pub fn has_on_commit(&self) -> bool {
         !self.on_commit.borrow().is_empty()
+    }
+
+    /// Procedural code changed the catalogs to `c`.
+    pub fn set_catalog(&self, c: Arc<CatalogSnapshot>) {
+        *self.catalog.borrow_mut() = Some(c);
+        self.catalog_changed.set(true);
+    }
+
+    /// The catalogs procedural code changed to during the last statement.
+    pub fn take_changed_catalog(&self) -> Option<Arc<CatalogSnapshot>> {
+        if !self.catalog_changed.replace(false) {
+            return None;
+        }
+        self.catalog.borrow().clone()
     }
 }
 
@@ -331,6 +364,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             guc: ctx.guc,
             session: ctx.session,
             role: ctx.role,
+            superuser: ctx.superuser,
         }),
     };
     let mut cx = exec::ExecCx::new(

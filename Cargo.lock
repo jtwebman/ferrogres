@@ -41,6 +41,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plpgsql"
+version = "0.1.0"
+dependencies = [
+ "catalog",
+ "errors",
+ "guc",
+ "parser",
+ "query",
+ "storage",
+ "types",
+]
+
+[[package]]
 name = "query"
 version = "0.1.0"
 dependencies = [
@@ -66,6 +79,7 @@ dependencies = [
  "errors",
  "guc",
  "parser",
+ "plpgsql",
  "query",
  "storage",
  "wire",

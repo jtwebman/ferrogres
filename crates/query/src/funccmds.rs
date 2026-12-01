@@ -8,9 +8,9 @@
 //! `catalog::proc_ddl`; SQL bodies run in [`crate::exec::sqlfunc`].
 //!
 //! Not here yet: shell types, TRANSFORM, `%TYPE` arguments, ACLs (every
-//! check acts as superuser or owner), PL/pgSQL validation (bodies are
-//! stored unchecked), DO (needs PL/pgSQL), DROP ... CASCADE of anything
-//! but functions.
+//! check acts as superuser or owner), DROP ... CASCADE of anything but
+//! functions. PL/pgSQL (validator, DO, calls) is the session's
+//! [`crate::spi::ProcLanguage`] handler.
 
 use crate::analyze::{Cx, ExprKind, FnParams, ParseState};
 use crate::exec::sqlfunc::{add_context, check_retval, result_columns};
@@ -213,16 +213,49 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             }
         }
         Stmt::Call(c) => r.rows = call(&cx, &c.funccall, ctx, &mut r.notices)?,
-        Stmt::Do(_) => {
-            // Our own msgid: stock runs the block in PL/pgSQL.
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "DO is not supported yet (needs PL/pgSQL)"
-            ));
-        }
+        Stmt::Do(d) => do_stmt(&cx, d, ctx)?,
         _ => unreachable!(),
     }
     Ok(r)
+}
+
+/// DO (`ExecuteDoStmt`).
+fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
+    let (mut code, mut language) = (None, None);
+    for a in &d.args {
+        let slot = if a.defname == "as" {
+            &mut code
+        } else {
+            &mut language
+        };
+        if slot.is_some() {
+            return Err(conflicting(cx, a));
+        }
+        *slot = Some(str_arg(a));
+    }
+    let Some(code) = code else {
+        return Err(error!(sqlstate::SYNTAX_ERROR, "no inline code specified"));
+    };
+    let language = language.unwrap_or("plpgsql");
+    let Some(lang) = cx.cat.rows.language.iter().find(|l| l.lanname == language) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "language \"%s\" does not exist", language
+        ));
+    };
+    if lang.laninline == 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "language \"%s\" does not support inline code execution", &lang.lanname
+        ));
+    }
+    match crate::spi::language_handler(cx.cat, Some(ctx.session), lang.oid) {
+        Some(h) => h.inline(ctx, cx.sql, code),
+        None => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "functions in language \"%s\" are not supported yet", &lang.lanname
+        )),
+    }
 }
 
 fn name_datum(s: &str) -> Option<types::Datum> {
@@ -311,7 +344,7 @@ fn lookup_type(cx: &Cx, t: &TypeName) -> Result<Option<(Oid, bool)>> {
 
 /// `format_procedure`: `name(argtypes)`, the name qualified if the
 /// function isn't visible.
-pub(crate) fn format_procedure(cx: &Cx, oid: Oid) -> String {
+pub fn format_procedure(cx: &Cx, oid: Oid) -> String {
     let Some(p) = cx.cat.proc(oid) else {
         return oid.to_string();
     };
@@ -874,7 +907,7 @@ fn query_deps(cat: &CatalogSnapshot, qs: &[Query], out: &mut Vec<(Oid, Oid, i32)
 
 /// `function_parse_error_transpose` + `match_prosrc_to_query`: an error
 /// position in `prosrc` as one in the CREATE statement `sql`, or none.
-fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
+pub fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
     let mut found = None;
     let b = sql.as_bytes();
     for (i, &c) in b.iter().enumerate() {
@@ -1512,7 +1545,11 @@ fn validate(
             }
         }
         SQL_LANGUAGE_ID => sql_validator(cx, ctx, cat, p, body)?,
-        _ => {}
+        lang => {
+            if let Some(h) = crate::spi::language_handler(cat, Some(ctx.session), lang) {
+                h.validate(ctx, cat, cx.sql, oid)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2135,18 +2172,23 @@ pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Opt
         sql,
         params: None,
     };
-    let (_, p) = analyze_call(&cx, fc)?;
-    Ok(out_columns(ctx.catalog, &p))
+    let (f, p) = analyze_call(&cx, fc)?;
+    out_columns(ctx.catalog, &p, &f)
 }
 
 /// The OUT/INOUT parameters as result columns, if it returns a record.
-fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
+pub(crate) fn out_columns(
+    cat: &CatalogSnapshot,
+    p: &PgProc,
+    f: &FuncExpr,
+) -> Result<Option<Vec<Column>>> {
     if p.prorettype != RECORD {
-        return None;
+        return Ok(None);
     }
     let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
-        return None;
+        return Ok(None);
     };
+    let types = resolve_out_types(cat, modes, types, f)?;
     let mut cols = Vec::new();
     for (i, m) in modes.iter().enumerate() {
         if matches!(m, b'o' | b'b') {
@@ -2168,11 +2210,78 @@ fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
             });
         }
     }
-    Some(cols)
+    Ok(Some(cols))
+}
+
+/// The procedure's argument types with polymorphic ones resolved from
+/// the call's input arguments.
+// matches src/backend/utils/fmgr/funcapi.c resolve_polymorphic_argtypes
+// ponytail: element and array kinds only (no range catalog yet).
+fn resolve_out_types(
+    cat: &CatalogSnapshot,
+    modes: &[u8],
+    types: &[Oid],
+    f: &FuncExpr,
+) -> Result<Vec<Oid>> {
+    // (family, is_array) of a polymorphic type.
+    let kind = |t: Oid| match t {
+        2283 | 2776 | 3500 => Some((0, false)),
+        2277 => Some((0, true)),
+        5077 | 5079 => Some((1, false)),
+        5078 => Some((1, true)),
+        _ => None,
+    };
+    if !types.iter().any(|&t| kind(t).is_some()) {
+        return Ok(types.to_vec());
+    }
+    let inputs: Vec<Oid> = crate::exec::expr::expand_function_arguments(cat, f)?
+        .iter()
+        .map(Expr::typ)
+        .collect();
+    let mut elem = [0 as Oid; 2];
+    let mut arr = [0 as Oid; 2];
+    let mut k = 0;
+    for (m, &t) in modes.iter().zip(types) {
+        if *m == b'o' {
+            continue;
+        }
+        let a = inputs.get(k).copied().unwrap_or(0);
+        k += 1;
+        match kind(t) {
+            Some((fam, false)) if elem[fam] == 0 => elem[fam] = a,
+            Some((fam, true)) if arr[fam] == 0 => arr[fam] = a,
+            _ => {}
+        }
+    }
+    for fam in 0..2 {
+        if elem[fam] == 0 && arr[fam] != 0 {
+            elem[fam] = cat.element_type(cat.base_type(arr[fam]));
+        }
+        if arr[fam] == 0 && elem[fam] != 0 {
+            arr[fam] = cat.typ(elem[fam]).map_or(0, |t| t.typarray);
+        }
+    }
+    Ok(types
+        .iter()
+        .map(|&t| match kind(t) {
+            Some((fam, false)) if elem[fam] != 0 => elem[fam],
+            Some((fam, true)) if arr[fam] != 0 => arr[fam],
+            _ => t,
+        })
+        .collect())
 }
 
 /// `transformCallStmt`: the procedure call with only its input arguments.
-fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
+pub(crate) fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
+    analyze_call_out(cx, fc).map(|(f, p, _)| (f, p))
+}
+
+/// `transformCallStmt`: the call, the procedure, and the arguments in
+/// OUT and INOUT positions (`CallStmt.outargs`), in argument order.
+pub(crate) fn analyze_call_out(
+    cx: &Cx,
+    fc: &ast::FuncCall,
+) -> Result<(FuncExpr, PgProc, Vec<Expr>)> {
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let mut fargs = Vec::new();
@@ -2195,6 +2304,24 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
         ));
     };
     let p = cat.proc(f.funcid).unwrap().clone();
+    let mut outargs = Vec::new();
+    if let Some(modes) = &p.proargmodes {
+        let mut slots: Vec<Option<Expr>> = vec![None; modes.len()];
+        for (i, a) in f.args.iter().enumerate() {
+            let (at, e) = match a {
+                Expr::NamedArg(n) => (n.argnumber as usize, &n.arg),
+                e => (i, e),
+            };
+            if let Some(s) = slots.get_mut(at) {
+                *s = Some(e.clone());
+            }
+        }
+        for (m, s) in modes.iter().zip(slots) {
+            if matches!(m, b'o' | b'b') {
+                outargs.extend(s);
+            }
+        }
+    }
     // Drop the OUT arguments (they only select the procedure); renumber
     // named ones to input positions.
     if let Some(modes) = &p.proargmodes {
@@ -2227,7 +2354,7 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
         }
         f.args = args;
     }
-    Ok((f, p))
+    Ok((f, p, outargs))
 }
 
 /// CALL (`ExecuteCallStmt`): the OUT parameters' values as one row, if
@@ -2240,16 +2367,9 @@ fn call(
 ) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
     let (f, p) = analyze_call(cx, fc)?;
-    if p.prolang != SQL_LANGUAGE_ID {
-        let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "functions in language \"%s\" are not supported yet", lang
-        ));
-    }
-    let r = run_call(ctx, &f)?;
+    let r = run_call(ctx, &f, &[])?;
     notices.extend(r.1);
-    let Some(cols) = out_columns(cat, &p) else {
+    let Some(cols) = out_columns(cat, &p, &f)? else {
         return Ok(None);
     };
     let io = crate::exec::typeio::IoCx {
@@ -2270,9 +2390,10 @@ fn call(
 }
 
 /// Run procedure call `f`: its result row (OUT values), and notices.
-fn run_call(
+pub(crate) fn run_call(
     ctx: &QueryCtx,
     f: &FuncExpr,
+    params: &[Option<types::Datum>],
 ) -> Result<(Option<crate::exec::expr::Row>, Vec<PgError>)> {
     use crate::exec::{
         ExecCx,
@@ -2313,6 +2434,7 @@ fn run_call(
             guc: ctx.guc,
             session: ctx.session,
             role: ctx.role,
+            superuser: ctx.superuser,
         }),
     };
     let mut ecx = ExecCx::new(
@@ -2325,6 +2447,7 @@ fn run_call(
     );
     ecx.xact_snapshot = ctx.xact_snapshot;
     ecx.read_only = ctx.read_only;
+    ecx.ext_params = params.to_vec();
     let row = if f.funcresulttype == RECORD {
         call.rows(&[], &ecx)?.into_iter().next()
     } else {

@@ -147,6 +147,10 @@ pub struct PgError {
     pub context: Option<Msg>,
     /// 1-based character position in the query text (protocol field `P`).
     pub position: Option<u32>,
+    /// A position in `internal_query` (`p`), and that internally generated
+    /// query (`q`), e.g. a PL/pgSQL function body or expression.
+    pub internal_position: Option<u32>,
+    pub internal_query: Option<String>,
     pub schema: Option<String>,
     pub table: Option<String>,
     pub column: Option<String>,
@@ -166,6 +170,8 @@ impl PgError {
             hint: None,
             context: None,
             position: None,
+            internal_position: None,
+            internal_query: None,
             schema: None,
             table: None,
             column: None,

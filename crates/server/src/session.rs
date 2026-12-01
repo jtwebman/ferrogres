@@ -341,6 +341,7 @@ fn run<S: Read + Write>(
         shared: shared.clone(),
         timer: None,
     };
+    sess.query.pl = Some(&plpgsql::HANDLER);
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
     shared.sessions.lock().unwrap().insert(

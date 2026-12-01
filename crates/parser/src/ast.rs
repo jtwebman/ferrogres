@@ -144,6 +144,19 @@ pub enum Stmt {
     Wait(Box<WaitStmt>),
     /// Only inside a CREATE FUNCTION body.
     Return(Box<ReturnStmt>),
+    /// Only from [`crate::raw_parser_mode`]'s PL/pgSQL assignment modes.
+    PLAssign(Box<PLAssignStmt>),
+}
+
+/// `name [indirection] := expr` (`PLAssignStmt`): a PL/pgSQL assignment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PLAssignStmt {
+    pub name: String,
+    pub indirection: Vec<IndirectionEl>,
+    /// How many names of `name` + `indirection` make up the variable.
+    pub nnames: i32,
+    pub val: Box<SelectStmt>,
+    pub location: Loc,
 }
 
 /// An expression node (`Node *` in expression position).
