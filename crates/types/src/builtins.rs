@@ -715,6 +715,26 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         "btnamecmp" => f2!(memcmp), // strncmp of NUL-padded names
     }
+
+    // arrays (arrayfuncs.c), over the built-in element types
+    {
+        use array::*;
+        add! {
+            "array_eq" => (|a: &[Datum]| Ok(Datum::from_bool(array_eq(&a[0], &a[1])?))) as Builtin,
+            "array_ne" => (|a: &[Datum]| Ok(Datum::from_bool(!array_eq(&a[0], &a[1])?))) as Builtin,
+            "array_lt" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_lt()))) as Builtin,
+            "array_le" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_le()))) as Builtin,
+            "array_gt" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_gt()))) as Builtin,
+            "array_ge" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_ge()))) as Builtin,
+            "btarraycmp" => (|a: &[Datum]| Ok(Datum::from_i32(array_cmp(&a[0], &a[1])? as i32))) as Builtin,
+            "array_larger" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_gt() { a[0].clone() } else { a[1].clone() })) as Builtin,
+            "array_smaller" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_lt() { a[0].clone() } else { a[1].clone() })) as Builtin,
+            "hash_array" => (|a: &[Datum]| Ok(Datum::from_i32(hash_array(&a[0])? as i32))) as Builtin,
+            "arrayoverlap" => (|a: &[Datum]| Ok(Datum::from_bool(array_contain_compare(&a[0], &a[1], false)?))) as Builtin,
+            "arraycontains" => (|a: &[Datum]| Ok(Datum::from_bool(array_contain_compare(&a[1], &a[0], true)?))) as Builtin,
+            "arraycontained" => (|a: &[Datum]| Ok(Datum::from_bool(array_contain_compare(&a[0], &a[1], true)?))) as Builtin,
+        }
+    }
     m
 });
 

@@ -40,6 +40,7 @@ use std::sync::Arc;
 pub use errors::{PgError, Result};
 use errors::{error, sqlstate};
 
+pub mod array;
 mod boolean;
 mod builtins;
 mod bytea;
