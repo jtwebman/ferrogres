@@ -1254,6 +1254,96 @@ fn regexp_substr_datums(a: &[Datum]) -> Result<Option<Vec<u8>>> {
     )
 }
 
+/// The regexp.c functions by `prosrc`, run against the caller's
+/// per-session [`regexp::RegexCache`]. `a` holds only non-NULL arguments
+/// (all of them are strict); `None` if `name` isn't one of these.
+pub fn regexp_call(
+    name: &str,
+    c: &mut regexp::RegexCache,
+    a: &[Datum],
+) -> Option<Result<Option<Datum>>> {
+    use regexp::*;
+    let (s, p) = (
+        a.first().map(Datum::as_bytes),
+        a.get(1).map(Datum::as_bytes),
+    );
+    let (s, p) = (s.unwrap_or(b""), p.unwrap_or(b""));
+    let r: Result<Option<Datum>> = match name {
+        "textregexeq" => textregexeq(c, s, p).map(|b| Some(Datum::from_bool(b))),
+        "textregexne" => textregexeq(c, s, p).map(|b| Some(Datum::from_bool(!b))),
+        "texticregexeq" => texticregexeq(c, s, p).map(|b| Some(Datum::from_bool(b))),
+        "texticregexne" => texticregexeq(c, s, p).map(|b| Some(Datum::from_bool(!b))),
+        "nameregexeq" => textregexeq(c, name_str(s), p).map(|b| Some(Datum::from_bool(b))),
+        "nameregexne" => textregexeq(c, name_str(s), p).map(|b| Some(Datum::from_bool(!b))),
+        "nameicregexeq" => texticregexeq(c, name_str(s), p).map(|b| Some(Datum::from_bool(b))),
+        "nameicregexne" => texticregexeq(c, name_str(s), p).map(|b| Some(Datum::from_bool(!b))),
+        "textregexsubstr" => textregexsubstr(c, s, p).map(|r| r.map(Datum::from_bytes)),
+        "textregexreplace_noopt" => {
+            textregexreplace_noopt(c, s, p, a[2].as_bytes()).map(|r| Some(Datum::from_bytes(r)))
+        }
+        "textregexreplace" => textregexreplace(c, s, p, a[2].as_bytes(), a[3].as_bytes())
+            .map(|r| Some(Datum::from_bytes(r))),
+        "textregexreplace_extended"
+        | "textregexreplace_extended_no_flags"
+        | "textregexreplace_extended_no_n" => textregexreplace_extended(
+            c,
+            s,
+            p,
+            a[2].as_bytes(),
+            a[3].as_i32(),
+            a.get(4).map(Datum::as_i32),
+            re_text(a, 5),
+        )
+        .map(|r| Some(Datum::from_bytes(r))),
+        "regexp_count" | "regexp_count_no_start" | "regexp_count_no_flags" => {
+            regexp_count(c, s, p, re_int(a, 2), re_text(a, 3)).map(|n| Some(Datum::from_i32(n)))
+        }
+        "regexp_instr"
+        | "regexp_instr_no_start"
+        | "regexp_instr_no_n"
+        | "regexp_instr_no_endoption"
+        | "regexp_instr_no_flags"
+        | "regexp_instr_no_subexpr" => regexp_instr(
+            c,
+            s,
+            p,
+            re_int(a, 2),
+            re_int(a, 3),
+            re_int(a, 4),
+            re_text(a, 5),
+            re_int(a, 6),
+        )
+        .map(|n| Some(Datum::from_i32(n))),
+        "regexp_like" | "regexp_like_no_flags" => {
+            regexp_like(c, s, p, re_text(a, 2)).map(|b| Some(Datum::from_bool(b)))
+        }
+        "regexp_substr"
+        | "regexp_substr_no_start"
+        | "regexp_substr_no_n"
+        | "regexp_substr_no_flags"
+        | "regexp_substr_no_subexpr" => regexp_substr(
+            c,
+            s,
+            p,
+            re_int(a, 2),
+            re_int(a, 3),
+            re_text(a, 4),
+            re_int(a, 5),
+        )
+        .map(|r| r.map(Datum::from_bytes)),
+        "regexp_match" | "regexp_match_no_flags" => {
+            regexp_match(c, s, p, re_text(a, 2)).and_then(|m| m.map(text_array).transpose())
+        }
+        "regexp_split_to_array" | "regexp_split_to_array_no_flags" => {
+            regexp_split(c, s, p, re_text(a, 2), "regexp_split_to_array()")
+                .and_then(|v| text_array(v.into_iter().map(Some).collect()))
+                .map(Some)
+        }
+        _ => return None,
+    };
+    Some(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

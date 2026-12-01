@@ -166,6 +166,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// Compiled regular expressions (`RE_compile_and_cache`).
+    pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
     pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
     /// How deeply SQL-language function calls are nested right now.

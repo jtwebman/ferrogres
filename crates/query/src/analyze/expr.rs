@@ -590,8 +590,9 @@ impl ParseState<'_> {
                 Ok(Expr::Op(o))
             }
             AExprKind::In => self.transform_aexpr_in(a),
-            AExprKind::Like | AExprKind::Ilike => self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc),
-            AExprKind::Similar => Err(self.pos(not_supported("SIMILAR TO"), loc)),
+            AExprKind::Like | AExprKind::Ilike | AExprKind::Similar => {
+                self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)
+            }
             AExprKind::Between
             | AExprKind::NotBetween
             | AExprKind::BetweenSym

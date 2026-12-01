@@ -65,6 +65,72 @@ pub enum Native {
     Set(SetFn),
 }
 
+/// Runs regexp.c function `name` against the session's regex cache.
+fn regex_call(cx: &FnCx, name: &str, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let Some(args) = a.iter().cloned().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let env = cx.env()?;
+    let mut cache = env.session.regex.borrow_mut();
+    types::regexp_call(name, &mut cache, &args).expect("regexp function name")
+}
+
+/// `regexp_matches` / `regexp_split_to_table`: one row per match / piece.
+fn regex_rows(cx: &FnCx, a: &[Option<Datum>], split: bool) -> Result<Rows> {
+    use types::regexp as re;
+    let (s, p) = (bytes(&a[0]), bytes(&a[1]));
+    let flags = a.get(2).map(bytes);
+    let env = cx.env()?;
+    let cache = &mut env.session.regex.borrow_mut();
+    let rows: Vec<Row> = if split {
+        re::regexp_split(cache, s, p, flags, "regexp_split_to_table()")?
+            .into_iter()
+            .map(|r| vec![Some(text(r))])
+            .collect()
+    } else {
+        re::regexp_matches(cache, s, p, flags)?
+            .into_iter()
+            .map(|m| Ok(vec![Some(re::text_array(m)?)]))
+            .collect::<Result<_>>()?
+    };
+    Ok(Box::new(rows.into_iter().map(Ok)))
+}
+
+macro_rules! regex_fns {
+    ($prosrc:expr; $($n:literal)*) => {
+        match $prosrc {
+            $($n => Some(Native::Scalar(|cx, a| regex_call(cx, $n, a))),)*
+            _ => None,
+        }
+    };
+}
+
+/// The regexp.c functions, which share the session's regex cache. Looked
+/// up before `types::builtin*`, which compile afresh on every call.
+pub fn regex_native(prosrc: &str) -> Option<Native> {
+    use Native::*;
+    match prosrc {
+        "regexp_matches" | "regexp_matches_no_flags" => Some(Set(|cx, a| regex_rows(cx, a, false))),
+        "regexp_split_to_table" | "regexp_split_to_table_no_flags" => {
+            Some(Set(|cx, a| regex_rows(cx, a, true)))
+        }
+        _ => regex_fns!(prosrc;
+            "textregexeq" "textregexne" "texticregexeq" "texticregexne"
+            "nameregexeq" "nameregexne" "nameicregexeq" "nameicregexne"
+            "textregexsubstr" "textregexreplace_noopt" "textregexreplace"
+            "textregexreplace_extended" "textregexreplace_extended_no_flags"
+            "textregexreplace_extended_no_n"
+            "regexp_count" "regexp_count_no_start" "regexp_count_no_flags"
+            "regexp_instr" "regexp_instr_no_start" "regexp_instr_no_n"
+            "regexp_instr_no_endoption" "regexp_instr_no_flags" "regexp_instr_no_subexpr"
+            "regexp_like" "regexp_like_no_flags"
+            "regexp_substr" "regexp_substr_no_start" "regexp_substr_no_n"
+            "regexp_substr_no_flags" "regexp_substr_no_subexpr"
+            "regexp_match" "regexp_match_no_flags"
+            "regexp_split_to_array" "regexp_split_to_array_no_flags"),
+    }
+}
+
 /// The implementation of `prosrc`, if it lives here.
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
