@@ -71,7 +71,8 @@
 //! not ones returning records in the target list. Aggregates: those whose transition and final
 //! functions are built-ins or done natively in [`exec::agg`] (count, sum,
 //! avg, min, max, stddev/variance, bool_and/or, string_agg, array_agg); no
-//! hashed grouping. Arrays: `types::array` plus [`exec::arrayfuncs`];
+//! hashed grouping. Window functions: windowfuncs.c's built-ins and the
+//! aggregates above with OVER, any frame ([`exec::window`]). Arrays: `types::array` plus [`exec::arrayfuncs`];
 //! element comparisons only for the built-in types `types::array::elem_ops`
 //! knows. Writes: see [`exec::modify`] for what is refused.
 

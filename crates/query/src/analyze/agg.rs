@@ -1,5 +1,7 @@
-//! Aggregates: src/backend/parser/parse_agg.c, outer-level ones included;
-//! no grouping sets, ordered-set aggregates or window functions.
+//! Aggregates and window function calls: src/backend/parser/parse_agg.c,
+//! outer-level aggregates included; no grouping sets or ordered-set
+//! aggregates. The WINDOW clause / OVER definitions themselves are
+//! `clause::transform_window_definitions` (parse_clause.c).
 
 use super::{Cx, ExprKind, ParseState};
 use crate::nodes::*;

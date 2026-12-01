@@ -11,6 +11,11 @@
 //! numeric with its scale tracking, count), so the results are the same.
 //! ponytail: O(rows × frame) for moving frames; add inverse transitions
 //! (`aggmtransfn`/`aggminvtransfn`) if that shows up in profiles.
+//!
+//! Peers (rows equal on the window's ORDER BY) come in the order our
+//! stable `Sort` leaves them; stock's tuplesort isn't stable, so answers
+//! that depend on the order among peers (row_number, ROWS frames, lag)
+//! can differ from stock's until `Sort` sorts the way tuplesort does.
 
 use super::agg::{AggRun, State};
 use super::expr::{ExprState, Layout, Row, compile, function};
