@@ -30,9 +30,11 @@
 
 mod acl;
 mod aclcheck;
+mod castagg;
 mod constraint;
 mod database;
 mod ddl;
+mod extension;
 mod index;
 mod namespace;
 mod opcmds;
@@ -50,9 +52,11 @@ mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
+pub use castagg::AggDef;
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use extension::PG_EXTENSION;
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
@@ -66,6 +70,7 @@ pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
+pub use typecmds::basetype::BaseTypeDef;
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
@@ -113,6 +118,7 @@ pub struct Rows {
     pub ts_dict: Vec<PgTsDict>,
     pub ts_config: Vec<PgTsConfig>,
     pub ts_config_map: Vec<PgTsConfigMap>,
+    pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub trigger: Vec<PgTrigger>,
     pub index: Vec<PgIndex>,
@@ -323,6 +329,7 @@ impl CatalogSnapshot {
         rows.ts_dict = get(c, &s)?;
         rows.ts_config = get(c, &s)?;
         rows.ts_config_map = get(c, &s)?;
+        rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.trigger = get(c, &s)?;
         rows.index = get(c, &s)?;
@@ -354,11 +361,20 @@ impl CatalogSnapshot {
         let r = &rows;
 
         // Built-in function registry.
-        let builtins = r
+        let builtins: HashMap<Oid, Builtin> = r
             .proc
             .iter()
-            .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
-            .filter_map(|p| Some((p.oid, types::builtin(&p.prosrc)?)))
+            .filter_map(|p| {
+                let f = if p.prolang == INTERNAL_LANGUAGE_ID {
+                    types::builtin(&p.prosrc)?
+                } else if p.prolang == C_LANGUAGE_ID {
+                    // a contrib extension's C symbol (crates/contrib)
+                    contrib::lookup_probin(p.probin.as_deref()?, &p.prosrc)?
+                } else {
+                    return None;
+                };
+                Some((p.oid, f))
+            })
             .collect();
         let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
         let by_funcs: HashMap<_, TypeIo> = r
@@ -366,10 +382,36 @@ impl CatalogSnapshot {
             .iter()
             .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
             .collect();
+        // A user-defined type whose I/O functions are built-ins (citext's
+        // are `textin` and friends) uses that built-in's I/O.
+        let prosrc: HashMap<Oid, &str> = r
+            .proc
+            .iter()
+            .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
+            .map(|p| (p.oid, p.prosrc.as_str()))
+            .collect();
+        let src_key = |t: &PgType| {
+            let s = |f: Oid| prosrc.get(&f).copied().unwrap_or("");
+            (s(t.typinput), s(t.typoutput), s(t.typreceive), s(t.typsend))
+        };
+        let by_src: HashMap<_, TypeIo> = r
+            .typ
+            .iter()
+            .filter(|t| t.oid < storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
+            .filter_map(|t| Some((src_key(t), *by_funcs.get(&io_key(t))?)))
+            .filter(|(k, _)| !k.0.is_empty() && !k.0.starts_with("array_"))
+            .collect();
         let type_io: HashMap<Oid, TypeIo> = r
             .typ
             .iter()
-            .filter_map(|t| Some((t.oid, *by_funcs.get(&io_key(t))?)))
+            .filter_map(|t| {
+                let io = by_funcs.get(&io_key(t)).or_else(|| {
+                    (t.oid >= storage::xact::FIRST_NORMAL_OBJECT_ID && t.typtype == b'b')
+                        .then(|| by_src.get(&src_key(t)))
+                        .flatten()
+                });
+                Some((t.oid, *io?))
+            })
             .collect();
         let mut io_procs = HashMap::new();
         for t in r.typ.iter().filter(|t| type_io.contains_key(&t.oid)) {

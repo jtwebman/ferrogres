@@ -249,6 +249,81 @@ pub fn native(prosrc: &str) -> Option<Native> {
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
         "pg_sleep" => Scalar(pg_sleep),
+        // commands/extension.c
+        "pg_available_extensions" => Set(|cx, _| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let rows = crate::extension::available_extensions(&dir)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_available_extension_versions" => Set(|cx, _| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let rows = crate::extension::available_extension_versions(&dir)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_extension_update_paths" => Set(|cx, a| {
+            let dir = crate::extension::dir_of(&cx.env()?.guc.guc());
+            let n = String::from_utf8_lossy(bytes(&a[0]))
+                .trim_end_matches('\0')
+                .to_string();
+            let rows = crate::extension::extension_update_paths(&dir, &n)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_extension_config_dump" => Scalar(|cx, a| {
+            let env = cx.env()?;
+            let cond = a[1]
+                .as_ref()
+                .map(|d| String::from_utf8_lossy(d.as_bytes()).into_owned());
+            let cat = env
+                .session
+                .catalog
+                .borrow()
+                .clone()
+                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "no session catalogs"))?;
+            crate::extension::config_dump(
+                &cat,
+                &env,
+                a[0].as_ref().unwrap().as_oid(),
+                cond.as_deref().filter(|c| !c.is_empty()),
+            )?;
+            Ok(Some(Datum::ByVal(0)))
+        }),
+        // matches src/backend/utils/mb/mbutils.c pg_convert_from
+        // ponytail: only UTF8/SQL_ASCII (no conversion) and LATIN1.
+        "pg_convert_from" => Scalar(|_, a| {
+            let (b, enc) = (
+                bytes(&a[0]),
+                String::from_utf8_lossy(bytes(&a[1])).to_string(),
+            );
+            let enc = enc
+                .trim_end_matches('\0')
+                .to_ascii_lowercase()
+                .replace(['-', '_'], "");
+            match enc.as_str() {
+                "utf8" | "unicode" | "sqlascii" => Ok(Some(text(b.to_vec()))),
+                "latin1" | "iso88591" => {
+                    let s: String = b.iter().map(|&c| c as char).collect();
+                    Ok(Some(text(s.into_bytes())))
+                }
+                _ => Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "invalid source encoding name \"%s\"",
+                    String::from_utf8_lossy(bytes(&a[1])).trim_end_matches('\0')
+                )),
+            }
+        }),
+        // matches src/backend/access/index/amapi.c amvalidate
+        // ponytail: every existing operator class validates (btvalidate,
+        // hashvalidate, ... aren't ported); port them for opr_sanity.
+        "amvalidate" => Scalar(|cx, a| {
+            let id = a[0].as_ref().unwrap().as_oid();
+            if cx.io.cat.opclass(id).is_none() {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "operator class with OID %u does not exist", id
+                ));
+            }
+            Ok(Some(Datum::from_bool(true)))
+        }),
         "drandom" => Scalar(|cx, _| Ok(Some(Datum::from_f64(prng(cx, |s| s.double())?)))),
         "drandom_normal" => Scalar(|cx, a| {
             let (mean, stddev) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());

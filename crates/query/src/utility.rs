@@ -48,6 +48,8 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_) | Stmt::ConstraintsSet(_))
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
+        || crate::extension::handles(stmt)
+        || crate::castagg::handles(stmt)
         || crate::indexcmds::handles(stmt)
         || crate::typecmds::handles(stmt)
         || crate::opcmds::handles(stmt)
@@ -146,6 +148,12 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
+    }
+    if crate::extension::handles(stmt) {
+        return crate::extension::run(sql, stmt, ctx);
+    }
+    if crate::castagg::handles(stmt) {
+        return crate::castagg::run(sql, stmt, ctx);
     }
     if crate::indexcmds::handles(stmt) {
         return crate::indexcmds::run(sql, stmt, ctx);

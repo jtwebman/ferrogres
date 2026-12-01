@@ -164,7 +164,7 @@ fn op_signature(cx: &Cx, name: &str, left: Oid, right: Oid) -> String {
 
 /// `get_object_address` + `check_object_ownership` + the extra checks of
 /// `CommentObject`.
-fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
+pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
     use ObjectType as O;
     let cat = cx.cat;
     match c.objtype {
@@ -239,6 +239,20 @@ fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
             }
             type_owner(cx, ctx, typid)?;
             Ok((PG_TYPE, typid, 0))
+        }
+        O::Extension => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let e = cat.extension_by_name(n).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    n.as_str()
+                )
+            })?;
+            not_owner(ctx, e.extowner, O::Extension, n)?;
+            Ok((catalog::PG_EXTENSION, e.oid, 0))
         }
         O::Schema => {
             let Node::String(n) = &c.object else {

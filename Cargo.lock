@@ -6,9 +6,17 @@ version = 4
 name = "catalog"
 version = "0.1.0"
 dependencies = [
+ "contrib",
  "errors",
  "guc",
  "storage",
+ "types",
+]
+
+[[package]]
+name = "contrib"
+version = "0.1.0"
+dependencies = [
  "types",
 ]
 
@@ -58,6 +66,7 @@ name = "query"
 version = "0.1.0"
 dependencies = [
  "catalog",
+ "contrib",
  "errors",
  "guc",
  "parser",

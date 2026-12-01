@@ -79,11 +79,14 @@
 
 pub mod aclchk;
 pub mod analyze;
+mod basetype;
+mod castagg;
 mod comment;
 mod constraints;
 pub mod copy;
 pub mod exec;
 pub mod explain;
+mod extension;
 mod fkeys;
 pub mod funccmds;
 mod grantcmds;
@@ -205,6 +208,9 @@ pub struct Session {
     pub catalog_changed: Cell<bool>,
     /// Deferred trigger events and SET CONSTRAINTS state.
     pub(crate) deferred: RefCell<trigger::Deferred>,
+    /// `CurrentExtensionObject`: the extension whose script is running
+    /// (0 if none; `creating_extension`).
+    pub(crate) creating_extension: Cell<Oid>,
 }
 
 #[derive(Clone, Copy, Debug)]

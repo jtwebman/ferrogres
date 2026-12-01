@@ -374,6 +374,30 @@ impl ParseState<'_> {
         if ty.typname.trim_start_matches('_') == "numeric" {
             return types::numerictypmodin(&mods).map(|m| (t, m)).map_err(pos);
         }
+        // bit, varbit: anybit_typmodin (varbit.c)
+        if let tname @ ("bit" | "varbit") = ty.typname.trim_start_matches('_') {
+            if mods.len() != 1 {
+                return Err(pos(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid type modifier"
+                )));
+            }
+            if mods[0] < 1 {
+                return Err(pos(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "length for type %s must be at least 1", tname
+                )));
+            }
+            if mods[0] > MAX_ATTR_SIZE * 8 {
+                return Err(pos(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "length for type %s cannot exceed %d",
+                    tname,
+                    MAX_ATTR_SIZE * 8
+                )));
+            }
+            return Ok((t, mods[0]));
+        }
         // ponytail: only the char/varchar typmodin (anychar_typmodin).
         let tname = match ty.typname.as_str() {
             "varchar" | "_varchar" => "varchar",

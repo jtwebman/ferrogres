@@ -506,5 +506,11 @@ PgTsConfig = 3602; {
     oid: Oid, cfgname: String, cfgnamespace: Oid, cfgowner: Oid, cfgparser: Oid,
 });
 
+catalog_row!(/// `pg_extension` (without `extconfig` and `extcondition`).
+PgExtension = 3079; {
+    oid: Oid, extname: String, extowner: Oid, extnamespace: Oid, extrelocatable: bool,
+    extversion: String,
+});
+
 catalog_row!(/// `pg_ts_config_map`.
 PgTsConfigMap = 3603; { mapcfg: Oid, maptokentype: i32, mapseqno: i32, mapdict: Oid });

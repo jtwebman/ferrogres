@@ -17,6 +17,9 @@ use errors::{Msg, Result, args, error, report, sqlstate};
 use storage::{Oid, Transaction, heapam};
 use types::Datum;
 
+#[path = "basetype.rs"]
+pub(crate) mod basetype;
+
 const PG_ENUM: Oid = 3501;
 const PG_RANGE: Oid = 3541;
 const PG_CAST: Oid = 2605;
@@ -1105,6 +1108,7 @@ impl CatalogSnapshot {
                     | 2618 // pg_rewrite
                     | crate::PG_TRIGGER
                     | 2615 // pg_namespace
+                    | crate::PG_EXTENSION
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1186,11 +1190,18 @@ impl CatalogSnapshot {
         for n in ids(2615) {
             cur = cur.drop_schema_row(x, n)?;
         }
+        cur.delete_extension_rows(x, &ids(crate::PG_EXTENSION))?;
         let mut rows = cur.rows.clone();
         rows.typ.retain(|t| !types.contains(&t.oid));
         rows.enums.retain(|e| !types.contains(&e.enumtypid));
         rows.range.retain(|r| !types.contains(&r.rngtypid));
         rows.cast.retain(|c| !casts.contains(&c.oid));
+        rows.extension.retain(|e| {
+            !plan
+                .objects
+                .iter()
+                .any(|p| p.0 == (crate::PG_EXTENSION, e.oid, 0))
+        });
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

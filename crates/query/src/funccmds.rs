@@ -82,9 +82,13 @@ const REGRESS_SYMBOLS: &[&str] = &[
 
 /// Whether `probin` names the regression suite's `regress` library.
 pub(crate) fn is_regress_library(lib: &str) -> bool {
+    library_stem(lib) == "regress"
+}
+
+/// The library's file name without directory and extension.
+pub(crate) fn library_stem(lib: &str) -> &str {
     let file = lib.rsplit('/').next().unwrap_or(lib);
-    let stem = file.split('.').next().unwrap_or(file);
-    stem == "regress"
+    file.split('.').next().unwrap_or(file)
 }
 
 fn routine_type(t: ObjectType) -> bool {
@@ -1553,7 +1557,18 @@ fn validate(
         }
         C_LANGUAGE_ID => {
             let lib = p.probin.as_deref().unwrap_or_default();
-            if is_regress_library(lib) && !REGRESS_SYMBOLS.contains(&p.prosrc.as_str()) {
+            let module = library_stem(lib);
+            let found = if is_regress_library(lib) {
+                REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
+            } else if contrib::is_module(module) {
+                contrib::lookup(module, &p.prosrc).is_some()
+            } else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_FILE,
+                    "could not access file \"%s\": No such file or directory", lib
+                ));
+            };
+            if !found {
                 return Err(error!(
                     sqlstate::UNDEFINED_FUNCTION,
                     "could not find function \"%s\" in file \"%s\"", &p.prosrc, lib
