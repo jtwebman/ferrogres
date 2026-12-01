@@ -144,7 +144,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: round-trips every adbin/conbin/proargdefaults value in a stock-initdb cluster, and our output for `create table t (a int default 1+2)` matches stock's adbin.
 
 ### P1-9 storage — heap writes and transactions (no WAL)
-- status: doing (agent p1-heapwrite)
+- status: done
 - deps: P1-5, P1-7
 - owns: crates/storage (heap write, xact), crates/catalog (catalog writes)
 - do: xid assignment, `pg_xact` writes, heap insert/update/delete on real pages (page init, free space, line pointers, HOT later), CREATE TABLE / DROP TABLE writing pg_class, pg_attribute, pg_type (rowtype), pg_depend rows like stock.
@@ -234,19 +234,39 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests for built-in SQL functions match.
 
 ### P1-23 types — numeric
-- status: todo
+- status: doing (agent p1-numeric)
 - deps: P1-6
 - owns: crates/types (numeric module)
 - do: `numeric.c` in full fidelity: arbitrary precision, typmod (precision/scale), NaN/±Infinity, in/out/send/recv, arithmetic incl. division/sqrt/exp/ln/power with upstream's exact rounding and scale rules, casts to/from ints/floats, the error texts. Used by a huge share of regression files (`select 1.5`).
 - done when: `numeric.sql` cases (values and errors) match stock.
+
+### P1-24 writes end to end — INSERT/UPDATE/DELETE, CREATE/DROP TABLE through the server
+- status: todo
+- deps: P1-8c, P1-9
+- owns: crates/server (xact HOOKs), crates/query (ModifyTable exec, utility dispatch)
+- do: call `storage::xact::Transaction` from the server's xact HOOK functions (start/commit/abort; per-statement snapshot for READ COMMITTED; command counter); execute INSERT/UPDATE/DELETE via `storage::heapam` (refuse tables with `relhasindex` until btree exists — clear error), RETURNING; CREATE TABLE / DROP TABLE via `catalog` DDL, swapping the session's and shared catalog snapshot (other sessions see it after commit); `Cluster::shutdown()` on server shutdown. Tuple-concurrent-update conflicts → stock's error texts (`could not serialize access…` only under RR; READ COMMITTED needs EvalPlanQual later — error for now, note it).
+- done when: through stock psql, create table + insert + update + delete + select across two sessions with commits/rollbacks matches stock; after ferrogres shutdown stock reads the user table (with `ignore_system_indexes=on`, see P1-9 note).
 
 ### P1-13 first regression files pass
 - status: todo
 - deps: P1-8, P1-9, P1-10
 - do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
-## Phase 2 — Storage core (split when reached)
-Buffer manager, WAL (same record format), checkpoints and recovery, MVCC snapshots, subtransactions, multixacts, TOAST, FSM/VM, VACUUM, btree, our own initdb (bootstrap from `postgres.bki` data). Test: data folders swap both ways with stock.
+## Phase 2 — Storage core (split further when reached)
+Test for the phase: data folders swap both ways with stock.
+
+- P2-1 Buffer manager: shared buffers with clock-sweep eviction, pins, content locks, background writer; replaces the P1-9 page cache in `storage::bufmgr` (one global lock today).
+- P2-2 WAL: same record format as stock (`xlogrecord.h`, rmgrs heap/heap2/xact/smgr/btree/…), WAL insert, flush on commit, full-page writes; replaces the shutdown-only checkpoint record from P1-9.
+- P2-3 Checkpoints and crash recovery (redo of our and stock's WAL); kill -9 tests.
+- P2-4 btree (`nbtree`): insert/search/unique checks/vacuum; then catalog index maintenance so stock can open our DDL without `ignore_system_indexes`, and the unique-OID check across catalogs.
+- P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
+- P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout.
+- P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
+- P2-8 Multixacts.
+- P2-9 FSM/VM maintenance, hint bits, HOT, VACUUM, ANALYZE (statistics feed the cost model).
+- P2-10 Dependencies: DROP … CASCADE, dependent-object detail text, object descriptions; record default-expression dependencies (after P1-15).
+- P2-11 ALTER TABLE ADD COLUMN attribute versions (`pg_attver`): distinct LSN per change (no-op WAL padding until real WAL).
+- P2-12 Our own initdb (bootstrap from `postgres.bki` data + the SQL scripts initdb runs).
 
 ## Phase 3 — SQL breadth (split when reached)
 All types/functions/operators, full grammar, full planner with upstream's cost model, executor nodes, catalogs and system views, DDL. Most regression files pass.
@@ -266,6 +286,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-9 storage writes: `storage::xact::Transaction` (start/commit/abort, lazy xid, command ids, snapshots, MVCC scan/fetch), `storage::heapam::{insert,delete,update}` (conflicts → `TmFailure`, no waiting), `catalog` `create_table`/`drop_table` return a new snapshot (rows identical to stock's after OID mapping, incl. pg_depend/pg_shdepend/TOAST table+index). `Cluster::shutdown()` appends a shutdown-checkpoint WAL record (stock reads nextXid/nextOid from WAL, not pg_control). No catalog index entries → stock sees our DDL only with `ignore_system_indexes=on`. Not crash-safe: everything is in memory until shutdown. Refuses to write unless stock left the folder cleanly shut down. 19 writes `pg_attver=<LSN>` attoptions on user columns.
 - P1-8 `crates/query`: `query::run(sql, &RawStmt, &QueryCtx)`, `prepare`/`execute`/`Prepared::columns()`, `handles(stmt)`; results are collected (not streamed). 150 stock-comparison queries match (rows, RowDescription, tags, errors with position/hints). Planner: Result/SeqScan/Values/SubqueryScan/NestLoop/Sort/Limit/ModifyTable, no costs. Gaps → P1-17..P1-23 (aggregates, DISTINCT/setops/sublinks, params, arrays, LIKE+builtins, SQL functions, numeric). Functions without Rust impl fail at executor start.
 - P1-8a server on `crates/guc`; `src/xact.rs` = full TBlockState machine (HOOK fns at bottom for P1-9: start/commit/abort/cleanup + subxact); `src/tcop.rs` = postgres.c flow, SET/SHOW/RESET, extended protocol with real statements/portals. psql session script output byte-identical to stock. Executor hook: `Session::execute` `_ => Err(not_implemented())` arm and `describe_message`. Server now requires `postgresql.conf` in the data dir (ferro-regress.sh runs stock initdb). pg_regress now stops at `DROP DATABASE IF EXISTS` (syntax error) → P1-4b + P1-16.
 - P0-5 `scripts/bench-tpch.sh`: SF1 load 62s, 22 queries 66s total (Q15 34s) on stock, default config, busy machine. `baseline/tpch.md`. Needs FK-column indexes or Q17 runs for hours.
