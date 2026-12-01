@@ -66,6 +66,8 @@ pub struct Env<'a> {
     pub xact: &'a storage::Transaction,
     /// `transaction_read_only`.
     pub read_only: bool,
+    /// The cancel flag (`CHECK_FOR_INTERRUPTS`).
+    pub cancel: &'a std::sync::atomic::AtomicBool,
 }
 
 fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors::PgError {

@@ -170,6 +170,7 @@ pub(crate) fn run_plan(
             superuser: ctx.superuser,
             xact: ctx.xact,
             read_only: ctx.read_only,
+            cancel: ctx.cancel,
         }),
     };
     let cx = crate::exec::ExecCx::new(
@@ -1726,7 +1727,7 @@ pub(crate) fn create_table_as(
     notices: &mut Vec<PgError>,
 ) -> Result<(String, Option<CatalogSnapshot>)> {
     let mut query = analyze_query(cx, query)?;
-    crate::rewrite::rewrite(cx.cat, cx.sp, &mut query)?;
+    crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, &mut query)?;
     // CreateTableAsRelExists
     let mut made = None;
     let rv = &into.rel;

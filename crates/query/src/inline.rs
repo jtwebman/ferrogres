@@ -20,17 +20,22 @@ use parser::ast::CoercionForm;
 use storage::Oid;
 
 /// Inline in every expression of `q` and of the queries nested in it.
-pub(crate) fn inline_query(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+pub(crate) fn inline_query(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    q: &mut Query,
+) -> Result<()> {
     for e in q.exprs_mut() {
-        inline_expr(cat, sp, e, &mut Vec::new())?;
+        inline_expr(cat, sp, dt, e, &mut Vec::new())?;
     }
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
-            inline_query(cat, sp, sq)?;
+            inline_query(cat, sp, dt, sq)?;
         }
     }
     for c in &mut q.cte_list {
-        inline_query(cat, sp, &mut c.query)?;
+        inline_query(cat, sp, dt, &mut c.query)?;
     }
     Ok(())
 }
@@ -38,14 +43,15 @@ pub(crate) fn inline_query(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query
 fn inline_expr(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
+    dt: &types::DateTimeConfig,
     e: &mut Expr,
     active: &mut Vec<Oid>,
 ) -> Result<()> {
     if let Expr::SubLink(s) = e {
-        inline_query(cat, sp, &mut s.subselect)?;
+        inline_query(cat, sp, dt, &mut s.subselect)?;
     }
     for c in e.children_mut() {
-        inline_expr(cat, sp, c, active)?;
+        inline_expr(cat, sp, dt, c, active)?;
     }
     let call = match e {
         Expr::Func(f) if !f.funcretset => Some((
@@ -76,10 +82,10 @@ fn inline_expr(
     if active.contains(&funcid) {
         return Ok(());
     }
-    if let Some(mut new) = inline_function(cat, sp, funcid, rettype, (collid, inputcollid), &args)?
+    if let Some(mut new) = inline_function(cat, sp, dt, funcid, rettype, (collid, inputcollid), &args)?
     {
         active.push(funcid);
-        let r = inline_expr(cat, sp, &mut new, active);
+        let r = inline_expr(cat, sp, dt, &mut new, active);
         active.pop();
         r?;
         *e = new;
@@ -159,6 +165,7 @@ fn has_nonstrict(cat: &CatalogSnapshot, e: &Expr) -> bool {
 fn inline_function(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
+    dt: &types::DateTimeConfig,
     funcid: Oid,
     rettype: Oid,
     (collid, inputcollid): (Oid, Oid),
@@ -172,7 +179,6 @@ fn inline_function(
         || p.proretset
         || p.prokind != b'f'
         || p.prorettype == catalog::pseudo::RECORD
-        || rettype == crate::exec::typeio::oid::VOID
         || cat.typ(rettype).is_none_or(|t| t.typrelid != 0)
         || args.len() != p.pronargs as usize
     {
@@ -221,7 +227,7 @@ fn inline_function(
             let cx = Cx {
                 cat,
                 sp,
-                dt: crate::exec::typeio::default_dt(),
+                dt,
                 sql: &p.prosrc,
                 params: Some(&params),
             };
@@ -268,12 +274,16 @@ fn inline_function(
     let cx = Cx {
         cat,
         sp,
-        dt: crate::exec::typeio::default_dt(),
+        dt,
         sql: "",
         params: None,
     };
     let body = query.target_list[0].expr.clone();
     let bt = body.typ();
+    // A VOID function inlines only as a redirection to another VOID expression.
+    if rettype == crate::exec::typeio::oid::VOID && bt != rettype {
+        return Ok(None);
+    }
     let Some(mut new) = cx.coerce_to_target_type(
         body,
         bt,

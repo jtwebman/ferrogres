@@ -1325,6 +1325,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
             superuser: ctx.superuser,
             xact: ctx.xact,
             read_only: ctx.read_only,
+            cancel: ctx.cancel,
         }),
     };
     ExecCx {

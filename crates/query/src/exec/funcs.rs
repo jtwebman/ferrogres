@@ -177,6 +177,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_input_error_info" => Set(pg_input_error_info),
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
+        "pg_sleep" => Scalar(pg_sleep),
         "drandom" => Scalar(|cx, _| Ok(Some(Datum::from_f64(prng(cx, |s| s.double())?)))),
         "drandom_normal" => Scalar(|cx, a| {
             let (mean, stddev) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
@@ -721,6 +722,31 @@ fn setseed(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let s = (((1u64 << 52) - 1) as f64 * seed) as i64;
     cx.env()?.session.prng.set(Some(Prng::seed(s as u64).0));
     Ok(Some(Datum::ByVal(0)))
+}
+
+/// matches src/backend/utils/adt/misc.c pg_sleep: NaN and non-positive
+/// mean no wait; a query cancel (or `statement_timeout`) interrupts.
+fn pg_sleep(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let secs = a[0].as_ref().unwrap().as_f64();
+    if secs.is_nan() || secs <= 0.0 {
+        return Ok(Some(Datum::ByVal(0)));
+    }
+    let env = cx.env()?;
+    let usecs = (secs * 1e6).ceil().min((i64::MAX / 2) as f64);
+    let end = std::time::Instant::now() + std::time::Duration::from_micros(usecs as u64);
+    loop {
+        if env.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(error!(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request"
+            ));
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(Some(Datum::ByVal(0)));
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+    }
 }
 
 /// The Rust stand-in for a C-language function, by `(probin, prosrc)`:

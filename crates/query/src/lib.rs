@@ -356,8 +356,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
-    rewrite::rewrite(ctx.catalog, ctx.search_path, &mut query)?;
-    inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
+    rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
+    inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
     let plan = plan::plan(ctx.catalog, &query)?;
     if query.command_type == CmdType::Insert {
@@ -455,6 +455,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             superuser: ctx.superuser,
             xact: ctx.xact,
             read_only: ctx.read_only,
+            cancel: ctx.cancel,
         }),
     };
     let mut cx = exec::ExecCx::new(

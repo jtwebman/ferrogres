@@ -584,7 +584,7 @@ pub fn validate(ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, p: &PgProc) ->
     let cx = query::analyze::Cx {
         cat,
         sp,
-        dt: query::exec::typeio::default_dt(),
+        dt: ctx.dt,
         sql: "",
         params: None,
     };
