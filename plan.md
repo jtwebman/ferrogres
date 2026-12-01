@@ -23,7 +23,8 @@ Done means:
   - contrib is ported to Rust as built-ins, like the `regress.so` functions, because check-world tests it.
   - Third-party C extensions (`.so` files linked against the backend's internal C API) do not load unmodified. Emulating the C backend's structs and hooks would be a second project and works against threads, WASM, and the embedded library.
   - Instead there is a native Rust extension API, plus an optional compatibility layer for simple function-only C extensions (plain fmgr V1 functions, no hooks, access methods, or storage internals).
-  - For popular third-party extensions (pgvector, PostGIS, TimescaleDB, Citus, and others by demand) we follow up and help: Rust ports built on the extension API, done with or offered to their maintainers.
+  - Popular third-party extensions (pgvector, PostGIS, TimescaleDB, Citus, and others by demand) become **built-in features with the same SQL surface**: same types, operators, functions, index access method names and catalog-visible objects, and `CREATE EXTENSION <name>` succeeds and enables the built-in. Apps written for the extension work unchanged; the implementation is ours and can be faster (e.g. SIMD distances, better HNSW, quantization, DiskANN-style indexes for vectors).
+  - **Licenses:** pgvector is under the PostgreSQL license, so its code can be read and ported. PostGIS (GPLv2), Citus (AGPL), and the Timescale-licensed parts of TimescaleDB must be built clean-room from their docs and observed behaviour, never from their source, so Ferrogres stays under the PostgreSQL license.
 
 ## Scope (C lines in upstream, for size only)
 
@@ -82,7 +83,7 @@ A blank page gives no test signal until the server can run. So we build one thin
 5. **Speed.** Profile it and beat the baseline.
 6. **New powers.** Threads, the embedded library, and WASM. These are designed in from phase 1, so here we mostly turn them on.
 7. **Clients.** A Rust client library, then psql and pg_dump.
-8. **Extensions.** The Rust extension API and the C compatibility layer, then ports of popular third-party extensions. `CREATE EXTENSION` for SQL extensions and the contrib ports come earlier, in phases 3 and 4.
+8. **Extensions.** The Rust extension API and the C compatibility layer, then popular third-party extensions as built-ins with the same SQL surface (pgvector first). `CREATE EXTENSION` for SQL extensions and the contrib ports come earlier, in phases 3 and 4.
 
 ## Hard parts
 
