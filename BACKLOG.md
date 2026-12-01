@@ -360,14 +360,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those sections of `with.sql` match stock.
 
 ### P1-44 types — small scalar types
-- status: doing (agent p1-smalltypes)
+- status: done
 - deps: P1-6
 - owns: crates/types
 - do: uuid (incl. uuidv4/uuidv7, extract fns), money (C locale), bit/varbit, inet/cidr (+ network fns/operators), macaddr/macaddr8, pg_lsn, xid8/txid functions that need no snapshot, oid8 (new in 19 if present), and hex float input in the shared float parser. On-disk formats identical; exact errors.
 - done when: the matching `.out` files (uuid, money, bit, inet, macaddr, macaddr8, pg_lsn, xid, oid8) pass for statements the harness can run; random diff vs stock 0 diffs.
 
 ### P1-45 types — json, jsonb, jsonpath
-- status: todo
+- status: doing (agent p1-json)
 - deps: P1-20, P1-34
 - owns: crates/types (json modules), crates/query (SQL/JSON constructors/query functions)
 - do: json (text), jsonb (binary format identical to stock — JEntry layout), all operators/functions, jsonpath (parser + executor, `.datetime()` needs formatting's standard mode), SQL/JSON (`JSON_OBJECT`, `JSON_TABLE`, `JSON_QUERY`…).
@@ -454,6 +454,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-44 small types: uuid, money, bit/varbit, inet/cidr, macaddr/8, pg_lsn, xid/xid8/txid, oid8, hex float input; all runnable stmts in their 10 .out files pass; ~1.5M random diff cases 0 diffs. Unimplemented builtins now 1,684. Needs wiring: `uuidv7` (session-owned `UuidV7Clock`), txid fns needing xact state, pg_snapshot_xip SRF, min/max/bit_and aggregates over these types.
 - P1-36 window functions: OVER/WINDOW clause, all frame modes + EXCLUDE, all built-in window fns, IGNORE NULLS, FILTER, aggregates as window fns; `window.sql` difftest 270+ stmts 0 diffs, 7.5k random frame cases 0 diffs. Tie order differs (our sort is stable) → P1-48. timestamptz RANGE offsets need P1-38.
 - P1-35 `types::geo`: all of geo_ops.c (189 fns), stock byte formats; all runnable stmts in the 8 geometry .out files pass; ~6.6M random diff cases 0 diffs. Fixed float8out to match macOS `%g` halfway rounding with extra_float_digits ≤ 0. Unimplemented builtins now 1,932. Gaps: geo arrays, `p[0]` subscripts in query, GiST support.
 - P1-18 DISTINCT/DISTINCT ON (Sort+Unique), UNION/INTERSECT/EXCEPT [ALL], sublinks (EXISTS, IN/NOT IN, ANY/ALL, scalar, ARRAY(subquery), correlated any depth, outer-level aggregates), LATERAL subqueries, WITH (inline/materialize rules) and WITH RECURSIVE. ~230 stock comparisons 0 diffs. No hashing anywhere (row order without ORDER BY may differ). Gaps → P1-42 (rows), P1-43 (DML in WITH), P1-37 (hashing).
