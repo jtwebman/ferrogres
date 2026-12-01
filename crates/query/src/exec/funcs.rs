@@ -151,6 +151,23 @@ pub fn native(prosrc: &str) -> Option<Native> {
     })
 }
 
+/// `CURRENT_USER`, `SESSION_USER`, `CURRENT_CATALOG`, ... (the date/time
+/// ones are elsewhere).
+pub fn sql_value_function(op: parser::ast::SqlValueFunctionOp) -> Option<ScalarFn> {
+    use parser::ast::SqlValueFunctionOp::*;
+    let prosrc = match op {
+        CurrentRole | CurrentUser | User => "current_user",
+        SessionUser => "session_user",
+        CurrentCatalog => "current_database",
+        CurrentSchema => "current_schema",
+        _ => return None,
+    };
+    match native(prosrc) {
+        Some(Native::Scalar(f)) => Some(f),
+        _ => None,
+    }
+}
+
 fn text(b: Vec<u8>) -> Datum {
     Datum::from_bytes(b)
 }

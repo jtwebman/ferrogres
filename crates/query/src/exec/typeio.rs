@@ -90,6 +90,8 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
     Ok(match typ {
         XID | CID => d.as_oid().to_string(),
         VOID => String::new(),
+        // An unknown-type literal passed to an "any" argument (unknownout).
+        UNKNOWN => String::from_utf8_lossy(d.as_bytes()).into_owned(),
         XID8 => (d.word()).to_string(),
         TID => {
             let b = d.as_bytes();

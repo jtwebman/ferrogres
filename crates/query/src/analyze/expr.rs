@@ -603,8 +603,9 @@ impl ParseState<'_> {
 /// `parseTypeString` (parse_type.c): the type and typmod named by a
 /// string, e.g. `pg_input_is_valid`'s second argument. Errors have no
 /// position.
-// ponytail: parsed as `SELECT NULL::<s>` (the parser has no type-name
-// mode); syntax errors lack stock's `invalid type name` context line.
+// ponytail: parsed as `SELECT CAST(NULL AS <s>)` (the parser has no
+// type-name mode); syntax errors lack stock's `invalid type name` context
+// line and one at the end of `s` points at the `)`.
 pub(crate) fn parse_type_string(
     cat: &catalog::CatalogSnapshot,
     sp: &catalog::SearchPath,
@@ -616,14 +617,19 @@ pub(crate) fn parse_type_string(
             "invalid type name \"%s\"", s
         )
     };
+    const PREFIX: &str = "SELECT CAST(NULL AS ";
+    // Positions count within `s`.
     let unpos = |mut e: errors::PgError| {
-        e.position = None;
+        e.position = e
+            .position
+            .and_then(|p| p.checked_sub(PREFIX.len() as u32))
+            .filter(|&p| p > 0 && p as usize <= s.chars().count());
         e
     };
     if s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']).is_empty() {
         return Err(invalid());
     }
-    let sql = format!("SELECT NULL::{s}");
+    let sql = format!("{PREFIX}{s})");
     let stmts = parser::raw_parser(&sql, Default::default(), &mut Vec::new()).map_err(unpos)?;
     let tn = match stmts.as_slice() {
         [st] => match &st.stmt {
@@ -641,7 +647,8 @@ pub(crate) fn parse_type_string(
             {
                 match &sel.target_list[0].val {
                     Some(Node::TypeCast(tc))
-                        if matches!(&tc.arg, Node::AConst(c) if c.val.is_none()) =>
+                        if tc.location >= 0
+                            && matches!(&tc.arg, Node::AConst(c) if c.val.is_none()) =>
                     {
                         Some(&tc.type_name)
                     }

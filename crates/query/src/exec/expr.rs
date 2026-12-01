@@ -335,9 +335,16 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
             return Err(crate::analyze::not_supported("domains"));
         }
-        Expr::SqlValueFunction(_) => {
-            return Err(crate::analyze::not_supported("this SQL function"));
-        }
+        Expr::SqlValueFunction(f) => match super::funcs::sql_value_function(f.op) {
+            Some(func) => ExprState::Native(Box::new(NativeCall {
+                f: func,
+                strict: false,
+                args: Vec::new(),
+                argtypes: Vec::new(),
+                variadic: false,
+            })),
+            None => return Err(crate::analyze::not_supported("this SQL function")),
+        },
         Expr::NextValue(_) => return Err(crate::analyze::not_supported("sequences")),
         Expr::Aggref(_) => {
             return Err(error!(
