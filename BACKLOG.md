@@ -311,7 +311,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `window.sql` core cases match stock.
 
 ### P1-37 query — grouping sets, ordered-set aggregates, hashed agg
-- status: doing (slice 1: HashAgg, agent p1-hashagg)
+- status: todo (slice 1 HashAgg/HashSetOp done; left: spill to disk, grouping sets/ROLLUP/CUBE, ordered-set aggs, sort by agg ORDER BY keys, presorted input, Merge Append, eager aggregation (PG19), hashing arrays/records)
 - deps: P1-17
 - owns: crates/query
 - do: GROUPING SETS/ROLLUP/CUBE + `GROUPING()`, WITHIN GROUP ordered-set and hypothetical-set aggregates (`orderedsetaggs.c`), HashAgg (choice needs the Phase-3 cost model; until then a marked heuristic), grouping on hash-only types.
@@ -667,6 +667,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
 - done when: `uuid.sql` matches stock (random values aside: monotonicity/version/timestamp checks).
 
+### P1-88 portals resume a live executor
+- status: todo
+- deps: P1-26
+- owns: crates/query (exec), crates/server (tcop portals)
+- do: extended-protocol Execute with a row limit and cursors (DECLARE/FETCH/MOVE/CLOSE, WITH HOLD) keep a live executor instead of buffering the whole result (needs an owned/self-contained plan state); binary path for limited Execute via `alias_send`.
+- done when: `portals.sql` core cases match stock and a limited Execute over 1e8 rows keeps memory flat.
+
+### P1-89 foreign key leftovers
+- status: todo
+- deps: P2-4c (FK part)
+- owns: crates/query (fkeys, ri_triggers), crates/catalog
+- do: ALTER CONSTRAINT (DEFERRABLE, ENFORCED/NOT ENFORCED adding/dropping triggers; ~25 upstream diffs), ROLLBACK TO dropping deferred events (P2-7), ALTER COLUMN TYPE on FK columns re-adding the constraint, FKs on partitioned tables and PERIOD keys, FOR KEY SHARE locks (P2-5), SET CONSTRAINTS WARNING outside a block, deferred queue keyed by a real per-xact id, image-equality for changed-key detection, RI plan cache.
+- done when: `foreign_key.sql` non-partition hunks left are other features.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -675,7 +689,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `select 1/0`, `select true::text::int4` and similar match stock in simple and extended mode via difftest.
 
 ### P1-26 exec — hash join, streaming results, stop on disconnect
-- status: doing (slice 2: streaming + stop on disconnect, agent p1-streaming)
+- status: done (limited Execute still buffers the portal → P1-88)
 - deps: P1-8c
 - owns: crates/query (exec), crates/server (result streaming)
 - do: HashJoin (and the planner choosing it for equijoins until the real cost model exists — note it as a temporary heuristic), stream rows to the client instead of collecting, and stop executing when the client goes away (today threads keep running after disconnect). `type_sanity`/`opr_sanity` currently time out (pg_proc × pg_proc nested loops).
@@ -716,7 +730,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: `explain (costs off)` index blocks in create_index.sql/select.sql match stock for btree.
 
 ### P2-4c catalog index maintenance + constraints on btree
-- status: doing (FOREIGN KEY part, agent p2-fkeys; catalog index maintenance later)
+- status: todo (FOREIGN KEY part done; left: catalog index maintenance, unique-OID check, REINDEX SCHEMA/SYSTEM/DATABASE; FK leftovers → P1-89)
 - deps: P2-4a
 - owns: crates/catalog, crates/query
 - do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`; then allow DML on system catalogs again), unique-OID check across catalogs, REINDEX SCHEMA/SYSTEM/DATABASE, FOREIGN KEY constraints with RI triggers after P1-65 (or a built-in RI path).
@@ -778,6 +792,10 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- **pg_regress 39/243** (full `check.sh --regress` after 10 merges).
+- P2-4c FK part: REFERENCES/FOREIGN KEY (MATCH SIMPLE/FULL, all actions incl. SET NULL/DEFAULT column lists, NOT VALID/VALIDATE, NOT ENFORCED), pg_constraint + RI_FKey_* triggers + pg_depend identical, `ri_triggers.rs` runs stock's RI SQL as the table owner, deferred trigger queue fired at COMMIT + SET CONSTRAINTS (also user CONSTRAINT TRIGGERs), TRUNCATE CASCADE, DROP of referenced keys. `tests/sql/fkeys.sql` ~290 stmts 0 diffs; upstream foreign_key.sql (pre-partition) 610/675. Leftovers → P1-89.
+- P1-26 slice 2 streaming: `query::execute_with` row sink, DataRows flushed at 8 kB like stock, notices interleaved, mid-stream errors after sent rows, disconnect aborts the xact; void/regtype binary output. Test `stops_on_disconnect` (CPU stops < 1.5 s, RSS < 400 MB). Limited Execute still buffers → P1-88.
+- P1-37 slice 1 HashAgg: `exec/tuplehash.rs` ports stock's hash table (hash combine, growth, iteration) so GROUP BY/DISTINCT/UNION/INTERSECT/EXCEPT without ORDER BY return stock's row order; sorted vs hashed by stock's costs; HashSetOp; EXPLAIN HashAggregate/HashSetOp; fixed multi-column group estimate (200 for unanalyzed). `tests/sql/hashagg.sql` ~100 stmts 0 diffs.
 - P1-82 analysis warnings now on `Cx` (no thread-local; drained by prepare/utility/SPI); workspace scan found no other global mutable runtime state. pg_describe_object; native tsvector_update_trigger(_column); difftest `--binary` (`tests/sql/datetime_binary.sql` 0 diffs). Left: pg_identify_object[_as_address], regprocedure input, binary output for void/regtype.
 - P1-57 slice 2 text search DDL (`query/tsearchcmds.rs`, `catalog/tsearch.rs`): CREATE/ALTER/DROP TEXT SEARCH DICTIONARY/CONFIGURATION/TEMPLATE/PARSER (dict options validated by template init, mappings ADD/ALTER/DROP/REPLACE), RENAME/OWNER/SET SCHEMA, COMMENT, DROP CASCADE; rows identical. `tests/sql/tsdicts.sql` = upstream tsdicts.sql + ~50 stmts, 0 diffs.
 - P1-65 slice 1 triggers: CREATE [OR REPLACE] [CONSTRAINT] TRIGGER / DROP / ALTER RENAME / ENABLE|DISABLE, pg_trigger+pg_depend (+pg_constraint for constraint triggers) identical; firing for INSERT/UPDATE/DELETE (incl. ON CONFLICT, inheritance), COPY FROM, TRUNCATE; BEFORE ROW modify/skip, AFTER ROW + statement queued to end of statement, WHEN with OLD/NEW, UPDATE OF, INSTEAD OF on views; pg_trigger_depth, pg_get_triggerdef (psql \d, information_schema.triggers), suppress_redundant_updates_trigger; PL/pgSQL trigger functions with NEW/OLD/TG_*. PL/pgSQL record vars are real composites. `tests/sql/triggers.sql` 180+ stmts 0 diffs. Slice 2 listed under P1-65.
