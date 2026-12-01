@@ -1554,6 +1554,107 @@ fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
     out
 }
 
+/// The pathkey of one sort clause over `e`, with the clause and expression.
+fn keyed(
+    cat: &CatalogSnapshot,
+    tlist: &[TargetEntry],
+    sc: &SortGroupClause,
+    e: &Expr,
+) -> Option<(indxpath::PathKey, SortGroupClause, Expr)> {
+    let mut pk = indxpath::sort_pathkeys(cat, tlist, std::slice::from_ref(sc), &[])?;
+    // Constants are redundant keys.
+    let pk = pk.pop().filter(|_| !matches!(cost::strip(e), Expr::Const(_)))?;
+    Some((pk, sc.clone(), e.clone()))
+}
+
+/// `adjust_group_pathkeys_for_groupagg`: the aggregates (by index) that
+/// share the best presorted input and the full sort keys (the group
+/// keys, then theirs) it needs.
+#[allow(clippy::type_complexity)]
+fn best_agg_pathkeys(
+    cat: &CatalogSnapshot,
+    aggs: &[Aggref],
+    gk: &[(indxpath::PathKey, SortGroupClause, Expr)],
+) -> (Vec<usize>, Vec<(indxpath::PathKey, SortGroupClause, Expr)>) {
+    type K = (indxpath::PathKey, SortGroupClause, Expr);
+    let plain = |a: &Aggref| {
+        a.args.iter().all(|t| {
+            let mut e = &t.expr;
+            while let Expr::Relabel(r) = e {
+                e = &r.arg;
+            }
+            matches!(e, Expr::Var(_) | Expr::Const(_))
+        })
+    };
+    let mut unprocessed: Vec<usize> = (0..aggs.len())
+        .filter(|&i| {
+            let a = &aggs[i];
+            a.aggkind == b'n'
+                && !(a.aggdistinct.is_empty() && a.aggorder.is_empty())
+                && (a.aggfilter.is_none() || plain(a))
+        })
+        .collect();
+    let (mut best, mut best_keys): (Vec<usize>, Vec<K>) = (Vec::new(), Vec::new());
+    while unprocessed.len() > best.len() {
+        let mut idx = Vec::new();
+        let mut cur: Vec<K> = Vec::new();
+        for i in unprocessed.clone() {
+            let a = &aggs[i];
+            let sl = if a.aggdistinct.is_empty() {
+                &a.aggorder
+            } else {
+                &a.aggdistinct
+            };
+            let mut pk: Vec<K> = Vec::new();
+            for sc in sl {
+                let e = &a.args[sort_group_col(&a.args, sc)].expr;
+                if let Some(k) = keyed(cat, &a.args, sc, e)
+                    && !pk.iter().any(|x| x.0 == k.0)
+                {
+                    pk.push(k);
+                }
+            }
+            if pk
+                .iter()
+                .any(|k| cost::func_volatility(cat, &k.2, b'v'))
+            {
+                unprocessed.retain(|&x| x != i);
+                continue;
+            }
+            // append_pathkeys
+            let mut full: Vec<K> = gk.to_vec();
+            for k in pk {
+                if !full.iter().any(|x| x.0 == k.0) {
+                    full.push(k);
+                }
+            }
+            if cur.is_empty() {
+                cur = full;
+                idx.push(i);
+            } else {
+                let (x, y): (Vec<_>, Vec<_>) = (
+                    cur.iter().map(|k| k.0.clone()).collect(),
+                    full.iter().map(|k| k.0.clone()).collect(),
+                );
+                match indxpath::compare_pathkeys(&x, &y) {
+                    indxpath::KeysCmp::Better2 => {
+                        cur = full;
+                        idx.push(i);
+                    }
+                    indxpath::KeysCmp::Better1 | indxpath::KeysCmp::Equal => idx.push(i),
+                    indxpath::KeysCmp::Different => {}
+                }
+            }
+        }
+        unprocessed.retain(|x| !idx.contains(x));
+        if idx.len() > best.len() {
+            best = idx;
+            best_keys = cur;
+        }
+    }
+    (best, best_keys)
+}
+
 impl Planner<'_, '_> {
     /// The plans of a grouped query up to its projection (see the module
     /// docs): sorted grouping and hashed grouping where each can be done
@@ -1596,11 +1697,6 @@ impl Planner<'_, '_> {
         }
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
         input_tlist.extend(vars.iter().map(|v| Expr::Var(v.clone())));
-        let mut input = Plan::Result {
-            tlist: input_tlist,
-            qual: top_quals,
-            child: child.map(Box::new),
-        };
         let mut aggs = Vec::new();
         let tlist: Vec<Expr> = q
             .target_list
@@ -1636,6 +1732,54 @@ impl Planner<'_, '_> {
                 "GROUP BY of a type that cannot be sorted",
             ));
         }
+        // adjust_group_pathkeys_for_groupagg: sort once on the group keys
+        // and the best aggregate's keys.
+        let mut agg_keys: Vec<(indxpath::PathKey, SortGroupClause, Expr)> = Vec::new();
+        if can_sort && ordered {
+            let en = self.g.env.is_none_or(|e| e.enable.presorted_aggregate);
+            if en {
+                let gk: Vec<_> = q
+                    .group_clause
+                    .iter()
+                    .zip(&groups)
+                    .filter_map(|(sc, e)| keyed(self.cat, &q.target_list, sc, e))
+                    .collect();
+                if gk.len() == k {
+                    let (best, keys) = best_agg_pathkeys(self.cat, &aggs, &gk);
+                    for i in best {
+                        aggs[i].aggpresorted = true;
+                    }
+                    agg_keys = keys;
+                }
+            }
+        }
+        // The sort's key columns; computed ones become extra input columns.
+        let mut agg_sort: Vec<SortKey> = Vec::new();
+        let mut extras: Vec<(usize, i16)> = Vec::new();
+        for (_, sc, e) in &agg_keys {
+            let col = if let Some(i) = groups.iter().position(|g| *g == e) {
+                i
+            } else if let Expr::Var(v) = e
+                && let Some(i) = vars
+                    .iter()
+                    .position(|x| x.varno == v.varno && x.varattno == v.varattno)
+            {
+                k + i
+            } else if let Some(i) = input_tlist[k + vars.len()..].iter().position(|x| x == e) {
+                k + vars.len() + i
+            } else {
+                input_tlist.push(e.clone());
+                extras.push((AGG_VARNO, (k + aggs.len() + 1 + extras.len()) as i16));
+                input_tlist.len() - 1
+            };
+            agg_sort.push(sort_key(self.cat, sc, col)?);
+        }
+        layout.splice(k + vars.len()..k + vars.len(), extras);
+        let mut input = Plan::Result {
+            tlist: input_tlist,
+            qual: top_quals,
+            child: child.map(Box::new),
+        };
         let mut group = Vec::new();
         for (i, g) in q.group_clause.iter().enumerate() {
             group.push(if can_sort {
@@ -1688,7 +1832,13 @@ impl Planner<'_, '_> {
             ));
         }
         if can_sort {
-            if !group.is_empty() {
+            if !agg_sort.is_empty() {
+                input = Plan::Sort {
+                    keys: agg_sort,
+                    exprs: Vec::new(),
+                    child: Box::new(input),
+                };
+            } else if !group.is_empty() {
                 input = Plan::Sort {
                     keys: group.clone(),
                     exprs: Vec::new(),

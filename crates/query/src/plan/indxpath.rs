@@ -55,6 +55,7 @@ pub struct Enable {
     pub hashjoin: bool,
     pub mergejoin: bool,
     pub hashagg: bool,
+    pub presorted_aggregate: bool,
     pub material: bool,
     pub partition_pruning: bool,
     pub constraint_exclusion: ConstraintExclusion,
@@ -81,6 +82,7 @@ impl Default for Enable {
             hashjoin: true,
             mergejoin: true,
             hashagg: true,
+            presorted_aggregate: true,
             material: true,
             partition_pruning: true,
             constraint_exclusion: ConstraintExclusion::Partition,
@@ -110,6 +112,7 @@ impl<'a> Env<'a> {
                 hashjoin: g.bool("enable_hashjoin"),
                 mergejoin: g.bool("enable_mergejoin"),
                 hashagg: g.bool("enable_hashagg"),
+                presorted_aggregate: g.bool("enable_presorted_aggregate"),
                 material: g.bool("enable_material"),
                 partition_pruning: g.bool("enable_partition_pruning"),
                 constraint_exclusion: match g.get("constraint_exclusion").as_deref() {
@@ -448,14 +451,14 @@ fn redundant(consts: &[(Expr, Vec<Oid>)], so_far: &[PathKey], pk: &PathKey) -> b
 
 /// `compare_pathkeys`.
 #[derive(PartialEq)]
-enum KeysCmp {
+pub(crate) enum KeysCmp {
     Equal,
     Better1,
     Better2,
     Different,
 }
 
-fn compare_pathkeys(a: &[PathKey], b: &[PathKey]) -> KeysCmp {
+pub(crate) fn compare_pathkeys(a: &[PathKey], b: &[PathKey]) -> KeysCmp {
     let n = a.len().min(b.len());
     if a[..n] != b[..n] {
         return KeysCmp::Different;

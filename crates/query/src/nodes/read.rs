@@ -842,7 +842,7 @@ impl<'a> Reader<'a> {
                 let aggstar = self.boolean("aggstar")?;
                 self.boolean("aggvariadic")?;
                 let aggkind = self.char_field("aggkind")?;
-                self.boolean("aggpresorted")?;
+                let aggpresorted = self.boolean("aggpresorted")?;
                 let agglevelsup = self.num("agglevelsup")?;
                 self.fixed("aggsplit", "0")?;
                 self.int("aggno")?;
@@ -859,6 +859,7 @@ impl<'a> Reader<'a> {
                     aggfilter,
                     aggstar,
                     aggkind,
+                    aggpresorted,
                     agglevelsup,
                     location: self.location()?,
                 }))

@@ -1098,6 +1098,7 @@ impl Cx<'_> {
                 aggfilter: None,
                 aggstar: fc.agg_star,
                 aggkind,
+                aggpresorted: false,
                 agglevelsup: 0,
                 location: Loc(location),
             })));

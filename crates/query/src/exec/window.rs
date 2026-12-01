@@ -149,6 +149,7 @@ impl<'a> WindowNode<'a> {
                     aggfilter: w.aggfilter.clone(),
                     aggstar: w.winstar,
                     aggkind: b'n',
+                    aggpresorted: false,
                     agglevelsup: 0,
                     location: Loc(-1),
                 };

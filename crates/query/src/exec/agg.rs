@@ -194,6 +194,8 @@ pub struct AggRun {
     /// Sort the group's inputs by these (ORDER BY, or DISTINCT's keys).
     order: Vec<(SortKey, Builtin)>,
     distinct: bool,
+    /// The input arrives sorted by `order` (`aggpresorted`).
+    presorted: bool,
     trans: Trans,
     init: Option<Datum>,
     fin: Final,
@@ -376,6 +378,7 @@ impl AggRun {
             argtype: a.aggargtypes.first().copied().unwrap_or(0),
             order,
             distinct: !a.aggdistinct.is_empty(),
+            presorted: a.aggpresorted,
             trans,
             init,
             fin,
@@ -631,6 +634,19 @@ impl<'a> AggNode<'a> {
                 .collect::<Result<_>>()?;
             if a.order.is_empty() {
                 a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+            } else if a.presorted {
+                // Presorted DISTINCT only skips repeats of the last input.
+                if a.distinct {
+                    if let Some(p) = g.rows.last()
+                        && compare(&a.order, p, &vals)? == Ordering::Equal
+                    {
+                        continue;
+                    }
+                    a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                    g.rows = vec![vals];
+                } else {
+                    a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                }
             } else {
                 g.rows.push(vals);
             }
@@ -643,7 +659,7 @@ impl<'a> AggNode<'a> {
     fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
         for (a, g) in self.aggs.iter().zip(groups) {
             let mut state = g.state.unwrap();
-            if !a.order.is_empty() {
+            if !a.order.is_empty() && !a.presorted {
                 // process_ordered_aggregate_{single,multi}
                 let rows = sort_rows(g.rows, &a.order)?;
                 let mut prev: Option<&Row> = None;
