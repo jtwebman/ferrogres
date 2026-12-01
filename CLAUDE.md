@@ -62,7 +62,8 @@ At most three agents work at once. An agent working a task must not start sub-ag
 - `scripts/ferro-direct.sh [--save]` — secondary metric: each regression file run directly
   through psql against ferrogres vs upstream's expected output (full matches + leading lines).
 - Other agents run servers and regress suites at the same time: stop only PIDs you started,
-  never `pkill`/`killall` by pattern.
+  never `pkill`/`killall` by pattern. Agents keep scratch files in their own worktree
+  (e.g. `build/scratch/`), not the session scratchpad, which all agents share.
 
 ## After a shutdown or rate limit
 

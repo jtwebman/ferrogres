@@ -507,7 +507,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` COPY statements (not blocked by other features) match stock.
 
 ### P1-65 triggers (CREATE TRIGGER + PL/pgSQL trigger functions)
-- status: doing (slice 1, agent p1-triggers)
+- status: todo (slice 1 done; slice 2: transition tables (REFERENCING) via named tuplestores, deferred constraint triggers at commit + SET CONSTRAINTS, row triggers on partitioned tables, event triggers, `old.*` as whole-row in WHEN/PL (tgqual), extended-protocol COPY, WHEN on system columns)
 - deps: P1-55
 - owns: crates/catalog (pg_trigger), crates/query (trigger firing in ModifyTable, `trigger.c`), crates/plpgsql (trigger entry, NEW/OLD/TG_*)
 - do: CREATE/DROP/ALTER TRIGGER, BEFORE/AFTER/INSTEAD OF, ROW/STATEMENT, WHEN, transition tables, constraint triggers later with FKs; PL/pgSQL trigger functions; event triggers separate. (CREATE TRIGGER ~251 errors across the suite.)
@@ -695,7 +695,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: `explain (costs off)` index blocks in create_index.sql/select.sql match stock for btree.
 
 ### P2-4c catalog index maintenance + constraints on btree
-- status: todo
+- status: doing (FOREIGN KEY part, agent p2-fkeys; catalog index maintenance later)
 - deps: P2-4a
 - owns: crates/catalog, crates/query
 - do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`; then allow DML on system catalogs again), unique-OID check across catalogs, REINDEX SCHEMA/SYSTEM/DATABASE, FOREIGN KEY constraints with RI triggers after P1-65 (or a built-in RI path).
@@ -757,6 +757,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-65 slice 1 triggers: CREATE [OR REPLACE] [CONSTRAINT] TRIGGER / DROP / ALTER RENAME / ENABLE|DISABLE, pg_trigger+pg_depend (+pg_constraint for constraint triggers) identical; firing for INSERT/UPDATE/DELETE (incl. ON CONFLICT, inheritance), COPY FROM, TRUNCATE; BEFORE ROW modify/skip, AFTER ROW + statement queued to end of statement, WHEN with OLD/NEW, UPDATE OF, INSTEAD OF on views; pg_trigger_depth, pg_get_triggerdef (psql \d, information_schema.triggers), suppress_redundant_updates_trigger; PL/pgSQL trigger functions with NEW/OLD/TG_*. PL/pgSQL record vars are real composites. `tests/sql/triggers.sql` 180+ stmts 0 diffs. Slice 2 listed under P1-65.
 - P1-57 slice 1 text search wiring: pg_ts_* loaded into `TsCatalogData` + per-snapshot `TsCache`, regconfig/regdictionary I/O + casts, `default_text_search_config` (+ check in tcop `set_value`), all text search fns via `builtin_ts` with notices, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_stat), ts_rewrite(query,text), ts_debug. `Spi::from_io`. `tests/sql/tsearch.sql` ~900 lines 0 diffs = every runnable stmt of tstypes/tsearch. Left: DDL (slice 2), record SRFs in the target list, tsvectorin() as a fn, GIN/GiST.
 - P1-26 slice 1 hash join: Hash/HashJoin/Material nodes (`exec/hashjoin.rs`, one batch, opfamily hash fns, inner/left/right/full), join search in cheapest order like stock (`plan/joinpath.rs`), NestLoop vs Material vs HashJoin by stock's costs (`Estimator` shared with EXPLAIN), enable_hashjoin/nestloop/material. EXPLAIN with costs matches stock for 2–4 table equijoins on fresh/vacuumed tables. pg_proc×pg_proc from opr_sanity: 63 ms. `tests/sql/hashjoin.sql` ~90 stmts 0 diffs. Leftovers → P1-84 (merge join etc.), streaming → P1-26.
 - P1-41 regex in the executor: per-session `RegexCache` in `query::Session` (32 entries, stock eviction) used by all regex operators/functions (`types::builtins::regexp_call`), regexp_matches/regexp_split_to_table as SRFs, SIMILAR TO. `tests/sql/regex.sql` (regex.sql + 147 strings.sql stmts) 0 diffs.
