@@ -1167,8 +1167,8 @@ pub fn get_element(a: &Array, indx: &[i32]) -> Option<Datum> {
     if n != indx.len() || n == 0 {
         return None;
     }
-    for i in 0..n {
-        if indx[i] < a.lbounds[i] || indx[i] as i64 >= a.dims[i] as i64 + a.lbounds[i] as i64 {
+    for ((&x, &d), &l) in indx.iter().zip(&a.dims).zip(&a.lbounds) {
+        if x < l || x as i64 >= d as i64 + l as i64 {
             return None;
         }
     }
@@ -1339,8 +1339,8 @@ pub fn set_slice(
     if n == 0 {
         let mut dims = Vec::with_capacity(nsub);
         let mut lbs = Vec::with_capacity(nsub);
-        for i in 0..nsub {
-            let (Some(u), Some(l)) = (upper[i], lower.get(i).copied().flatten()) else {
+        for (i, &u) in upper.iter().enumerate() {
+            let (Some(u), Some(l)) = (u, lower.get(i).copied().flatten()) else {
                 return Err(error!(
                     sqlstate::ARRAY_SUBSCRIPT_ERROR,
                     "array slice subscript must provide both boundaries"
@@ -1715,37 +1715,34 @@ pub fn array_sort(a: &Array, descending: bool, nulls_first: bool, e: &Elem) -> R
         a.items.chunks(per).map(|c| (sub(c), c)).collect();
     let mut err = None;
     let multi = a.ndim() > 1;
-    keyed.sort_by(|(x, _), (y, _)| {
-        let c = match (x, y) {
-            (None, None) => Ordering::Equal,
-            (None, _) => {
-                if nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
+    keyed.sort_by(|(x, _), (y, _)| match (x, y) {
+        (None, None) => Ordering::Equal,
+        (None, _) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
             }
-            (_, None) => {
-                if nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
+        }
+        (_, None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
             }
-            (Some(x), Some(y)) => {
-                let r = if multi {
-                    array_cmp(x, y)
-                } else {
-                    elem_cmp(&ops, x, y).map(|c| c.cmp(&0))
-                };
-                let c = r.unwrap_or_else(|e| {
-                    err.get_or_insert(e);
-                    Ordering::Equal
-                });
-                if descending { c.reverse() } else { c }
-            }
-        };
-        c
+        }
+        (Some(x), Some(y)) => {
+            let r = if multi {
+                array_cmp(x, y)
+            } else {
+                elem_cmp(&ops, x, y).map(|c| c.cmp(&0))
+            };
+            let c = r.unwrap_or_else(|e| {
+                err.get_or_insert(e);
+                Ordering::Equal
+            });
+            if descending { c.reverse() } else { c }
+        }
     });
     if let Some(e) = err {
         return Err(e);
