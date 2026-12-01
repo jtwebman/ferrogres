@@ -229,7 +229,7 @@ fn compute_partition_attrs(
             (None, None) => unreachable!("partition element without name or expression"),
         }
         if !p.collation.is_empty() {
-            attcoll = crate::indexcmds::collation_oid(cat, &p.collation)?;
+            attcoll = crate::indexcmds::collation_oid(cat, cx.sp, &p.collation)?;
         }
         let collatable = cat.typ(atttype).is_some_and(|t| t.typcollation != 0);
         if collatable {

@@ -167,6 +167,7 @@ pub struct NativeCall {
     pub argtypes: Vec<Oid>,
     pub rettype: Oid,
     pub variadic: bool,
+    pub collation: Oid,
 }
 
 /// A compiled set-returning (or record-returning) call: ProjectSet and
@@ -178,6 +179,7 @@ pub struct SetCall {
     pub argtypes: Vec<Oid>,
     pub rettype: Oid,
     pub variadic: bool,
+    pub collation: Oid,
 }
 
 impl SetCall {
@@ -205,6 +207,7 @@ impl SetCall {
             argtypes: &self.argtypes,
             rettype: self.rettype,
             variadic: self.variadic,
+            collation: self.collation,
         };
         f(&cx, &vals)
     }
@@ -425,6 +428,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 argtypes,
                 rettype: f.funcresulttype,
                 variadic: f.funcvariadic,
+                collation: f.inputcollid,
             });
         }
         _ => {
@@ -442,6 +446,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         argtypes,
         rettype: f.funcresulttype,
         variadic: f.funcvariadic,
+        collation: f.inputcollid,
     })
 }
 
@@ -652,6 +657,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     argtypes,
                     rettype: f.funcresulttype,
                     variadic: f.funcvariadic,
+                    collation: f.inputcollid,
                 })),
                 Impl::Native(Native::Set(_)) => {
                     return Err(crate::analyze::not_supported(
@@ -686,6 +692,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     argtypes: o.args.iter().map(Expr::typ).collect(),
                     rettype: o.opresulttype,
                     variadic: false,
+                    collation: o.inputcollid,
                 })));
             }
             if o.kind == OpKind::Op {
@@ -824,6 +831,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 argtypes: Vec::new(),
                 rettype: 0,
                 variadic: false,
+                collation: 0,
             })),
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
@@ -994,6 +1002,7 @@ impl ExprState {
                     argtypes: &n.argtypes,
                     rettype: n.rettype,
                     variadic: n.variadic,
+                    collation: n.collation,
                 };
                 (n.f)(&cx, &vals)?
             }

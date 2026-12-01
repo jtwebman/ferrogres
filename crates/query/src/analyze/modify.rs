@@ -493,7 +493,7 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         fromlist: ps.joinlist,
         quals,
     };
-    super::collate::assign_query_collations(cx.cat, &mut q);
+    super::collate::try_assign_query_collations(cx, &mut q)?;
     Ok(q)
 }
 
@@ -516,6 +516,6 @@ pub(crate) fn transform_delete_stmt(cx: &super::Cx, stmt: &ast::DeleteStmt) -> R
         fromlist: ps.joinlist,
         quals,
     };
-    super::collate::assign_query_collations(cx.cat, &mut q);
+    super::collate::try_assign_query_collations(cx, &mut q)?;
     Ok(q)
 }

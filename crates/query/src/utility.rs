@@ -55,6 +55,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::typecmds::handles(stmt)
         || crate::opcmds::handles(stmt)
         || crate::tsearchcmds::handles(stmt)
+        || crate::collationcmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::rolecmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
@@ -165,6 +166,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::castagg::handles(stmt) {
         return crate::castagg::run(sql, stmt, ctx);
+    }
+    if crate::collationcmds::handles(stmt) {
+        return crate::collationcmds::run(sql, stmt, ctx);
     }
     if crate::indexcmds::handles(stmt) {
         return crate::indexcmds::run(sql, stmt, ctx);
@@ -567,6 +571,37 @@ pub(crate) fn guc_bool(v: &str) -> Option<bool> {
 /// `transformColumnDefinition` + `transformColumnType` for one column:
 /// the catalog column (without the default's text) and the cooked
 /// default.
+/// `GetColumnDefCollation`: the `COLLATE` clause, else `default_coll`, else
+/// the type's collation. `positioned`: errors point at the clause (upstream
+/// passes a NULL ParseState from ALTER COLUMN TYPE).
+pub(crate) fn get_column_def_collation(
+    cx: &Cx,
+    col: &ast::ColumnDef,
+    default_coll: Option<Oid>,
+    typid: Oid,
+    positioned: bool,
+) -> Result<Oid> {
+    let typcoll = cx.cat.typ(typid).map_or(0, |t| t.typcollation);
+    let mut loc = col.location;
+    let coll = match &col.coll_clause {
+        Some(c) => {
+            loc = c.location;
+            crate::indexcmds::collation_oid(cx.cat, cx.sp, &c.collname)
+                .map_err(|e| if positioned { cx.pos(e, loc) } else { e })?
+        }
+        None => default_coll.unwrap_or(typcoll),
+    };
+    if coll != 0 && typcoll == 0 {
+        let e = error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "collations are not supported by type %s",
+            cx.format_type(typid)
+        );
+        return Err(if positioned { cx.pos(e, loc) } else { e });
+    }
+    Ok(coll)
+}
+
 pub(crate) fn column_def(
     ps: &mut ParseState,
     col: &ast::ColumnDef,
@@ -574,10 +609,9 @@ pub(crate) fn column_def(
     alter: bool,
 ) -> Result<(ColumnDef, Option<Expr>)> {
     let (typid, typmod) = ps.typename_type_id_and_mod(&col.type_name)?;
-    if let Some(c) = &col.coll_clause {
-        return Err(ps.pos(not_supported("COLLATE in column definitions"), c.location));
-    }
+    let collation = get_column_def_collation(ps.cx, col, None, typid, true)?;
     let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
+    let mut not_null_name: Option<String> = None;
     let folded = crate::constraints::constraint_attrs(ps.cx, &col.constraints)?;
     for c in &folded {
         let conflict = || {
@@ -603,6 +637,7 @@ pub(crate) fn column_def(
                     return Err(conflict());
                 }
                 not_null = true;
+                not_null_name = c.conname.clone();
             }
             ConstrType::Default => {
                 if saw_default {
@@ -644,8 +679,9 @@ pub(crate) fn column_def(
             typid,
             typmod,
             ndims: col.type_name.array_bounds.len() as i16,
-            collation: None,
+            collation: Some(collation),
             not_null,
+            not_null_name,
             default_deps: Vec::new(),
             default: None,
             inhcount: 0,
@@ -756,6 +792,7 @@ pub(crate) fn create_relation(
     let mut tcons = crate::constraints::TableConstraints::default();
     // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
     let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
+    let mut likes: Vec<crate::likeclause::Like> = Vec::new();
     let kind = if stmt.partspec.is_some() { b'p' } else { kind };
     if kind == b'p' && !stmt.inh_relations.is_empty() && stmt.partbound.is_none() {
         return Err(error!(
@@ -786,7 +823,10 @@ pub(crate) fn create_relation(
                 continue;
             }
             TableElt::TableLikeClause(l) => {
-                return Err(ps.pos(not_supported("LIKE"), l.relation.location));
+                let like = crate::likeclause::transform(cx, ctx, l)?;
+                columns.extend(like.columns.iter().cloned());
+                likes.push(like);
+                continue;
             }
         };
         let folded = crate::constraints::constraint_attrs(cx, &col.constraints)?;
@@ -917,9 +957,18 @@ pub(crate) fn create_relation(
                 snap = n;
             }
         }
+        // LIKE's CHECKs and indexes come after the table's own indexes and
+        // before its foreign keys (a self-referential one may need them).
+        for like in &likes {
+            ctx.xact.command_counter_increment()?;
+            snap = crate::likeclause::expand(cx, ctx, snap, relid, like, notices)?;
+        }
         if !tcons.fkeys.is_empty() {
             ctx.xact.command_counter_increment()?;
             snap = crate::fkeys::add_create_table_fks(cx, ctx, snap, relid, &tcons.fkeys)?;
+        }
+        for like in &likes {
+            crate::likeclause::comments(ctx, &snap, relid, like)?;
         }
     }
     register_on_commit(ctx, relid, stmt.oncommit)?;

@@ -218,7 +218,7 @@ impl ParseState<'_> {
         let infercollid = if ielem.collation.is_empty() {
             0
         } else {
-            crate::indexcmds::collation_oid(cat, &ielem.collation)?
+            crate::indexcmds::collation_oid(cat, self.cx.sp, &ielem.collation)?
         };
         let inferopclass = if ielem.opclass.is_empty() {
             0

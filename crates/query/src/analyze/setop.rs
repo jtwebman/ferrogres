@@ -153,7 +153,7 @@ pub(super) fn transform_set_operation_stmt(
         fromlist: ps.joinlist,
         quals: None,
     };
-    super::collate::assign_query_collations(cx.cat, &mut q);
+    super::collate::try_assign_query_collations(cx, &mut q)?;
     Ok(q)
 }
 

@@ -15,7 +15,7 @@
 //! index column's name, not the deparsed expression.
 
 use crate::QueryCtx;
-use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::collate::try_assign_expr_collations;
 use crate::analyze::{Cx, ExprKind, ParseState, not_supported};
 use crate::exec::expr::{ExprState, Layout, Row, compile};
 use crate::exec::{ExecCx, typeio};
@@ -200,20 +200,34 @@ pub(crate) fn is_mutable(cat: &CatalogSnapshot, e: &Expr) -> bool {
 }
 
 /// A `COLLATE` name's collation (`get_collation_oid`).
-pub(crate) fn collation_oid(cat: &CatalogSnapshot, names: &[String]) -> Result<Oid> {
-    let n = names.last().unwrap();
+pub(crate) fn collation_oid(
+    cat: &CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    names: &[String],
+) -> Result<Oid> {
     let enc = cat.database(cat.db.oid).map_or(6, |d| d.encoding);
-    (cat.rows.collation.iter())
-        .find(|c| &c.collname == n && (c.collencoding == -1 || c.collencoding == enc))
-        .map(|c| c.oid)
-        .ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "collation \"%s\" for encoding \"%s\" does not exist",
-                names.join("."),
-                catalog::encoding_name(enc)
-            )
-        })
+    let find = |nsp: Oid, n: &str| {
+        cat.collation_by_name(n, enc, nsp)
+            .or_else(|| cat.collation_by_name(n, -1, nsp))
+            .map(|c| c.oid)
+    };
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (schema, n) = cat.deconstruct_qualified_name(&refs)?;
+    let found = match schema {
+        Some(s) => match cat.lookup_explicit_namespace(sp, s, false)? {
+            Some(nsp) => find(nsp, n),
+            None => None,
+        },
+        None => sp.path.iter().find_map(|&nsp| find(nsp, n)),
+    };
+    found.ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "collation \"%s\" for encoding \"%s\" does not exist",
+            names.join("."),
+            catalog::encoding_name(enc)
+        )
+    })
 }
 
 /// `ResolveOpClass`.
@@ -301,6 +315,25 @@ pub(crate) fn define_index(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
     alter: bool,
+) -> Result<Option<CatalogSnapshot>> {
+    define_index_with(cx, stmt, ctx, notices, alter, None)
+}
+
+/// Already-cooked index expressions and predicate (a cloned index of
+/// CREATE TABLE LIKE: `IndexStmt.transformed`); the statement's own
+/// expression nodes are placeholders then.
+pub(crate) struct CookedIndex {
+    pub exprs: Vec<Expr>,
+    pub pred: Option<Expr>,
+}
+
+pub(crate) fn define_index_with(
+    cx: &Cx,
+    stmt: &ast::IndexStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+    alter: bool,
+    cooked: Option<&CookedIndex>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
@@ -411,11 +444,13 @@ pub(crate) fn define_index(
     };
     let ns = ps.add_relation(&relrv)?;
     ps.namespace.push(ns);
+    let mut cooked_exprs = cooked.map(|c| c.exprs.iter());
     let pred = match &stmt.where_clause {
+        Some(_) if cooked.is_some() => cooked.and_then(|c| c.pred.clone()),
         Some(w) => {
             let e = ps.with_kind(ExprKind::IndexPredicate, |ps| ps.transform_expr(w))?;
             let mut e = ps.cx.coerce_to_boolean(e, "WHERE")?;
-            assign_expr_collations(cat, &mut e);
+            try_assign_expr_collations(cx, &mut e)?;
             if is_mutable(cat, &e) {
                 return Err(error!(
                     sqlstate::INVALID_OBJECT_DEFINITION,
@@ -472,8 +507,15 @@ pub(crate) fn define_index(
                     loc,
                 ));
             }
-            let mut e = ps.with_kind(ExprKind::IndexExpression, |ps| ps.transform_expr(raw))?;
-            assign_expr_collations(cat, &mut e);
+            let mut e = match cooked_exprs.as_mut() {
+                Some(it) => it.next().cloned().expect("cooked index expression"),
+                None => {
+                    let mut e =
+                        ps.with_kind(ExprKind::IndexExpression, |ps| ps.transform_expr(raw))?;
+                    try_assign_expr_collations(cx, &mut e)?;
+                    e
+                }
+            };
             let (t, c, m) = (e.typ(), e.collation(), e.typmod());
             // Strip any top-level COLLATE: "x COLLATE y" and "(x COLLATE y)"
             // are alike, and a bare column stays a plain column.
@@ -543,7 +585,7 @@ pub(crate) fn define_index(
             collation = 0;
         } else {
             if !elem.collation.is_empty() {
-                collation = collation_oid(cat, &elem.collation)?;
+                collation = collation_oid(cat, cx.sp, &elem.collation)?;
             }
             if ty.typcollation != 0 {
                 if collation == 0 {
