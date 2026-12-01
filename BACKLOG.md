@@ -423,7 +423,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `explain (costs off)` output for simple queries in `select.sql`/`join.sql`/`aggregates.sql` matches stock.
 
 ### P1-53 temp tables, CREATE TABLE AS, SELECT INTO, ALTER TABLE basics
-- status: doing (agent p1-ddl)
+- status: done
 - deps: P1-24
 - owns: crates/catalog, crates/storage (local buffers for temp rels), crates/query
 - do: TEMP/UNLOGGED tables (pg_temp_N namespaces, local buffers, ON COMMIT), CREATE TABLE AS / SELECT INTO, ALTER TABLE ADD/DROP/RENAME COLUMN, ALTER COLUMN TYPE/SET DEFAULT/SET NOT NULL, RENAME TABLE (catalog rows identical to stock).
@@ -444,7 +444,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `plpgsql.sql` core sections match stock.
 
 ### P1-56 storage — TOAST reads (and compressed values)
-- status: todo
+- status: doing (agent p1-toastread)
 - deps: P1-5
 - owns: crates/storage (toast module), crates/types (pglz/lz4 decompression)
 - do: detoast external values via the TOAST table (chunk_id/chunk_seq, `toast_fetch_datum`, slices), decompress pglz (port `common/pg_lzcompress.c`) and lz4 (port the decompressor — no dependency), wire into tuple deforming so every reader gets plain values. Writes stay in P2-6.
@@ -511,7 +511,8 @@ One line per finished task, newest first.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
 - P1-50 CREATE [OR REPLACE] FUNCTION/PROCEDURE (pg_proc + pg_depend rows identical to stock incl. prosqlbody for simple bodies), DROP/ALTER FUNCTION, CALL, DO (errors until PL/pgSQL), SQL-function execution + inlining (`exec/sqlfunc.rs`, `inline.rs`), regress.so symbols mapped to Rust where cheap. functions_ddl.sql 145 stmts 0 diffs. Gaps: TOASTed prosqlbody of built-ins (→ TOAST reads), stored bodies with joins/aggs/defaults, constant folding (P1-25). PL/pgSQL is the biggest blocker here (~470 errors). `check.sh` caps `RUST_TEST_THREADS=4` (macOS shared memory).
-- **MAIN METRIC: pg_regress against ferrogres = 18/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252 json_encoding jsonpath jsonpath_encoding.
+- P1-53 TEMP (pg_temp_N by proc number, ON COMMIT, files `t<proc>_<node>`), UNLOGGED (`_init` forks), CREATE TABLE AS / SELECT INTO, ALTER TABLE (ADD/DROP/RENAME COLUMN, fast defaults + pg_attver, SET/DROP DEFAULT/NOT NULL, ALTER TYPE with rewrite, RENAME, SET SCHEMA, OWNER, reloptions), TRUNCATE. Catalog rows identical to stock (same OIDs/relfilenodes from fresh folders). ddl.sql 227 stmts 0 diffs. Gaps: per-session local buffers, other-session temp access check, index-aware rewrite (P2-4), varchar length-increase rewrites, anyarray/regrole output, pg_get_expr.
+- **MAIN METRIC: pg_regress against ferrogres = 21/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252 json_encoding jsonpath jsonpath_encoding.
 - P1-45 json/jsonb/jsonpath (types): jsonb on-disk bytes identical, full jsonpath parser+executor, formatting standard mode (`.datetime()`); all runnable stmts in json/jsonb/jsonpath/jsonb_jsonpath/json_encoding .out pass; ~128k random diff cases 0 diffs. Unimplemented builtins 1,606. Query side → P1-54. `scripts/check.sh` fails if it drops.
 - P1-16 databases: CREATE/DROP [FORCE]/ALTER DATABASE, ALTER ROLE [IN DATABASE] SET, pg_db_role_setting byte-identical, settings applied at login, startup `options`, `statement_timeout`, every ErrorResponse flushed (psql pipeline fix). `DEVIATIONS.md` started (file-copy strategy). Gaps: no database lock, not crash-safe, pg_default tablespace only, no ICU. `ferro-regress.sh`: 5s statement timeout + 120s psql watchdog. Server stock tests: temp dirs from a counter, 60s socket read timeout.
 - P1-39 named args: `f(a => 1)`, mixed notation, all 19 hints/errors, NamedArgExpr node (stored-tree identical); defaults by parameter number.
