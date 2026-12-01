@@ -498,6 +498,17 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
                 .map(Datum::from_bool)
         };
         let substr: Builtin = |a| Ret::ret(regexp_substr_datums(a));
+        let matchf: Builtin = |a| Ret::ret(regexp_match_datums(a));
+        let split: Builtin = |a| {
+            let pieces = regexp_split(
+                &mut c(),
+                a[0].as_bytes(),
+                a[1].as_bytes(),
+                re_text(a, 2),
+                "regexp_split_to_array()",
+            )?;
+            text_array(pieces.into_iter().map(Some).collect())
+        };
         add! {
             "textregexeq" => f2!(|s, p| textregexeq(&mut c(), s, p)),
             "textregexne" => f2!(|s, p| textregexeq(&mut c(), s, p).map(|b| !b)),
@@ -518,6 +529,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             "regexp_instr" => instr, "regexp_instr_no_start" => instr, "regexp_instr_no_n" => instr,
             "regexp_instr_no_endoption" => instr, "regexp_instr_no_flags" => instr, "regexp_instr_no_subexpr" => instr,
             "regexp_like" => like, "regexp_like_no_flags" => like,
+            "regexp_match" => matchf, "regexp_match_no_flags" => matchf,
+            "regexp_split_to_array" => split, "regexp_split_to_array_no_flags" => split,
             "regexp_substr" => substr, "regexp_substr_no_start" => substr, "regexp_substr_no_n" => substr,
             "regexp_substr_no_flags" => substr, "regexp_substr_no_subexpr" => substr,
         }
@@ -894,6 +907,15 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     ] {
         m.insert(name, substr_full);
     }
+    fn match_full(a: &[Option<Datum>], _: &DateTimeConfig) -> Result<Option<Datum>> {
+        let a: Option<Vec<Datum>> = a.iter().cloned().collect();
+        match a {
+            Some(a) => regexp_match_datums(&a),
+            None => Ok(None),
+        }
+    }
+    m.insert("regexp_match", match_full);
+    m.insert("regexp_match_no_flags", match_full);
     // OVERLAPS is non-strict.
     fn ov<T: Copy>(
         a: &[Option<Datum>],
@@ -927,6 +949,17 @@ fn re_text(a: &[Datum], i: usize) -> Option<&[u8]> {
 /// Optional int4 argument `i` (present when `PG_NARGS() > i`).
 fn re_int(a: &[Datum], i: usize) -> Option<i32> {
     a.get(i).map(Datum::as_i32)
+}
+
+/// `regexp_match(s, p [, flags])` as a text[] datum, NULL for no match.
+fn regexp_match_datums(a: &[Datum]) -> Result<Option<Datum>> {
+    let m = regexp::regexp_match(
+        &mut regexp::RegexCache::new(),
+        a[0].as_bytes(),
+        a[1].as_bytes(),
+        re_text(a, 2),
+    )?;
+    m.map(regexp::text_array).transpose()
 }
 
 /// `regexp_substr` with however many arguments it was called with.

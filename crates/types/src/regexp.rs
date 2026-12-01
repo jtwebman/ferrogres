@@ -726,6 +726,22 @@ pub fn regexp_fixed_prefix(
     Ok(Some((s.into_bytes(), exact)))
 }
 
+/// A one-dimensional text[] datum (`construct_md_array` over TEXTOID).
+pub fn text_array(items: Vec<Option<Vec<u8>>>) -> Result<crate::Datum> {
+    let elem = crate::array::Elem {
+        typ: crate::typoid::TEXT,
+        len: -1,
+        byval: false,
+        align: b'i',
+        delim: b',',
+    };
+    let items = items
+        .into_iter()
+        .map(|i| i.map(crate::Datum::from_bytes))
+        .collect();
+    crate::array::Array::from_items(crate::typoid::TEXT, items).build(&elem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +775,30 @@ mod tests {
             regexp_instr(c, b"abcabc", b"c", Some(1), Some(2), Some(1), None, None).unwrap(),
             7
         );
+        // text[] results, as the registry returns them
+        let m = crate::builtin("regexp_match").unwrap();
+        let d = m(&[
+            crate::Datum::from_bytes(&b"foobar"[..]),
+            crate::Datum::from_bytes(&b"(o+)(x)?(b.)"[..]),
+        ])
+        .unwrap();
+        let elem = crate::array::elem_ops(crate::typoid::TEXT).unwrap().elem;
+        let out = crate::array::array_out(d.as_bytes(), &elem, &mut |v| {
+            Ok(crate::textout(v.as_bytes()))
+        })
+        .unwrap();
+        assert_eq!(out, "{oo,NULL,ba}");
+        let sp = crate::builtin("regexp_split_to_array_no_flags").unwrap();
+        let d = sp(&[
+            crate::Datum::from_bytes(&b"a b  c"[..]),
+            crate::Datum::from_bytes(&b" +"[..]),
+        ])
+        .unwrap();
+        let out = crate::array::array_out(d.as_bytes(), &elem, &mut |v| {
+            Ok(crate::textout(v.as_bytes()))
+        })
+        .unwrap();
+        assert_eq!(out, "{a,b,c}");
         // regex.out's EXPLAIN index conditions
         let fp = |p: &[u8]| regexp_fixed_prefix(&mut RegexCache::new(), p, false).unwrap();
         assert_eq!(fp(b"abc"), None);
