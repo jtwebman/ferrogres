@@ -436,6 +436,11 @@ fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
             type_owner(cx, ctx, typid)?;
             Ok((PG_CONSTRAINT, k.oid, 0))
         }
+        O::TsDictionary | O::TsConfiguration | O::TsParser | O::TsTemplate => {
+            let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
+            let (class, id) = crate::tsearchcmds::comment_target(cx, ctx, c.objtype, &ns)?;
+            Ok((class, id, 0))
+        }
         _ => Err(not_supported("COMMENT on this kind of object")),
     }
 }

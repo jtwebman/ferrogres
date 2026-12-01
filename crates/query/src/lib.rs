@@ -91,6 +91,7 @@ mod inherit;
 mod inline;
 pub mod nodes;
 pub mod opcmds;
+pub mod tsearchcmds;
 pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;

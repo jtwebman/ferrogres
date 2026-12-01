@@ -54,6 +54,7 @@ pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server
 pub use ddl::{ColumnDef, CreateTable};
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
+pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
 pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
