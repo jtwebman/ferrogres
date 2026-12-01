@@ -309,6 +309,7 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, Builtin> = HashMap::new();
     json::registry::strict(&mut m);
     json::registry::strict_of_full(&mut m);
+    tsearch::registry::strict(&mut m);
     #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };

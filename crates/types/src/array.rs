@@ -35,7 +35,7 @@ use std::cmp::Ordering;
 /// `MAXDIM`.
 pub const MAXDIM: usize = 6;
 /// `MaxAllocSize`.
-const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+pub(crate) const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
 /// `MaxArraySize` (`MaxAllocSize / sizeof(Datum)`).
 pub const MAX_ARRAY_SIZE: usize = MAX_ALLOC_SIZE / 8;
 /// The varlena header the header offsets count.
