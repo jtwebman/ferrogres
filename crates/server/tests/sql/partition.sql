@@ -1,9 +1,8 @@
 -- P1-90 declarative partitioning, slice 1: PARTITION BY / PARTITION OF,
 -- bounds and their errors, catalog rows, tuple routing (INSERT, COPY,
 -- UPDATE moving rows, ON CONFLICT), scans of partitioned tables,
--- ATTACH/DETACH, partitioned indexes and psql's \d. No pruning yet:
--- plans are stock's with enable_partition_pruning = off.
-set enable_partition_pruning = off;
+-- ATTACH/DETACH, partitioned indexes and psql's \d (pruning, on by
+-- default: partition_prune.sql).
 create schema part1;
 set search_path = part1;
 create table p (a int, b text) partition by range (a);

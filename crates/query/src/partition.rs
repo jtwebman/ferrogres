@@ -280,7 +280,12 @@ fn rbound_cmp(
 }
 
 /// `partition_rbound_datum_cmp`.
-fn rbound_datum_cmp(key: &PartKey, datums: &[Datum], kind: &[i32], vals: &[Datum]) -> Result<i32> {
+pub(crate) fn rbound_datum_cmp(
+    key: &PartKey,
+    datums: &[Datum],
+    kind: &[i32],
+    vals: &[Datum],
+) -> Result<i32> {
     let mut cmpval = -1;
     for i in 0..vals.len() {
         if kind[i] == RANGE_MINVALUE {
@@ -445,7 +450,7 @@ fn bounds_create(specs: &[PartitionBoundSpec], key: &PartKey) -> Result<(Bounds,
 }
 
 /// `partition_list_bsearch`.
-fn list_bsearch(key: &PartKey, b: &Bounds, value: &Datum) -> Result<(i32, bool)> {
+pub(crate) fn list_bsearch(key: &PartKey, b: &Bounds, value: &Datum) -> Result<(i32, bool)> {
     let (mut lo, mut hi) = (-1i32, b.datums.len() as i32 - 1);
     let mut equal = false;
     while lo < hi {
@@ -484,23 +489,30 @@ fn range_bsearch(key: &PartKey, b: &Bounds, probe: &RBound) -> Result<(i32, i32)
     Ok((lo, cmpval))
 }
 
-/// `partition_range_datum_bsearch`.
-fn range_datum_bsearch(key: &PartKey, b: &Bounds, vals: &[Datum]) -> Result<i32> {
+/// `partition_range_datum_bsearch`: the greatest bound <= `vals`, and
+/// whether it is equal.
+pub(crate) fn range_datum_bsearch(
+    key: &PartKey,
+    b: &Bounds,
+    vals: &[Datum],
+) -> Result<(i32, bool)> {
     let (mut lo, mut hi) = (-1i32, b.datums.len() as i32 - 1);
+    let mut equal = false;
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
         let m = mid as usize;
         let c = rbound_datum_cmp(key, &b.datums[m], &b.kind[m], vals)?;
         if c <= 0 {
             lo = mid;
-            if c == 0 {
+            equal = c == 0;
+            if equal {
                 break;
             }
         } else {
             hi = mid - 1;
         }
     }
-    Ok(lo)
+    Ok((lo, equal))
 }
 
 /// `partition_hash_bsearch`.
@@ -569,7 +581,7 @@ pub(crate) fn partition_for(
                 -1
             } else {
                 let v: Vec<Datum> = vals.iter().map(|d| d.clone().unwrap()).collect();
-                let off = range_datum_bsearch(key, b, &v)?;
+                let (off, _) = range_datum_bsearch(key, b, &v)?;
                 b.indexes[(off + 1) as usize]
             }
         }

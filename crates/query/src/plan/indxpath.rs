@@ -55,6 +55,17 @@ pub struct Enable {
     pub hashjoin: bool,
     pub hashagg: bool,
     pub material: bool,
+    pub partition_pruning: bool,
+    pub constraint_exclusion: ConstraintExclusion,
+}
+
+/// `constraint_exclusion`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintExclusion {
+    Off,
+    /// Inheritance members only (the default).
+    Partition,
+    On,
 }
 
 impl Default for Enable {
@@ -69,6 +80,8 @@ impl Default for Enable {
             hashjoin: true,
             hashagg: true,
             material: true,
+            partition_pruning: true,
+            constraint_exclusion: ConstraintExclusion::Partition,
         }
     }
 }
@@ -95,6 +108,12 @@ impl<'a> Env<'a> {
                 hashjoin: g.bool("enable_hashjoin"),
                 hashagg: g.bool("enable_hashagg"),
                 material: g.bool("enable_material"),
+                partition_pruning: g.bool("enable_partition_pruning"),
+                constraint_exclusion: match g.get("constraint_exclusion").as_deref() {
+                    Some("on") => ConstraintExclusion::On,
+                    Some("off") => ConstraintExclusion::Off,
+                    _ => ConstraintExclusion::Partition,
+                },
             },
         }
     }

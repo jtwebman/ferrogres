@@ -63,6 +63,24 @@ pub(super) fn expand_inherited_tables(
             // ponytail: other sessions' temp children are scanned too
             // (stock skips them); we don't track whose they are here.
             let attmap = translation(cat, relid, child)?;
+            // The parent's column aliases for inherited columns, so
+            // EXPLAIN prints them (expand_single_inheritance_child).
+            let parent_cols = &q.rte(rti).eref.colnames;
+            let colnames = cat
+                .columns(child)
+                .iter()
+                .map(|a| {
+                    if a.attisdropped {
+                        return String::new();
+                    }
+                    attmap
+                        .iter()
+                        .position(|&c| c == a.attnum)
+                        .and_then(|p| parent_cols.get(p))
+                        .unwrap_or(&a.attname)
+                        .clone()
+                })
+                .collect();
             q.rtable.push(RangeTblEntry {
                 kind: RteKind::Relation {
                     relid: child,
@@ -72,17 +90,7 @@ pub(super) fn expand_inherited_tables(
                 alias: None,
                 eref: Alias {
                     aliasname: parent_name.clone(),
-                    colnames: cat
-                        .columns(child)
-                        .iter()
-                        .map(|a| {
-                            if a.attisdropped {
-                                String::new()
-                            } else {
-                                a.attname.clone()
-                            }
-                        })
-                        .collect(),
+                    colnames,
                 },
             });
             kids.push(InhChild {
@@ -259,9 +267,16 @@ impl Planner<'_, '_> {
             return plan;
         };
         let rti = match &*c {
-            Plan::Append { apprelid, .. }
+            Plan::Append { apprelid, cols, .. }
                 if *apprelid > 0
                     && qual.is_empty()
+                    // a projection that only passes the columns through
+                    // isn't one
+                    && !(tlist.len() == cols.len()
+                        && tlist.iter().zip(cols).all(|(e, &a)| {
+                            matches!(e, Expr::Var(v)
+                                if v.varno == *apprelid && v.varattno == a && v.varlevelsup == 0)
+                        }))
                     && matches!(
                         self.q.rte(*apprelid).kind,
                         RteKind::Relation { relkind: b'p', .. }
@@ -277,7 +292,10 @@ impl Planner<'_, '_> {
                 };
             }
         };
-        let Plan::Append { children, .. } = *c else {
+        let Plan::Append {
+            children, prune, ..
+        } = *c
+        else {
             unreachable!()
         };
         let children = children
@@ -306,6 +324,7 @@ impl Planner<'_, '_> {
             children,
             apprelid: rti,
             cols: Vec::new(),
+            prune,
         }
     }
 
@@ -370,6 +389,7 @@ impl Planner<'_, '_> {
             children,
             apprelid: rti,
             cols,
+            prune: None,
         })
     }
 }

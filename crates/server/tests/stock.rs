@@ -2031,6 +2031,31 @@ fn partition() {
     assert!(a == b, "partition.sql: {}", first_diff(&a, &b));
 }
 
+/// P1-90 slice 2: `sql/partition_prune.sql` (plan-time partition pruning
+/// for list/range/hash keys, multi-level, defaults, booleans; initial
+/// run-time pruning with stable functions; constraint exclusion of
+/// inheritance children; upstream partition_prune.sql cases without
+/// PREPARE or EXPLAIN ANALYZE) through psql on fresh stock and ferrogres
+/// folders: identical output.
+#[test]
+fn partition_prune() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "partition_prune.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "partition_prune.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("Subplans Removed: 2") && a.contains("Replaces: Scan on rlp"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "partition_prune.sql: {}", first_diff(&a, &b));
+}
+
 /// P1-73 slice 2: `sql/viewdef.sql` (`pg_get_viewdef` in all forms,
 /// `pg_get_ruledef`, `pg_views` over user views and every system view, and
 /// psql's `\d+` on views) through psql on fresh stock and ferrogres folders:

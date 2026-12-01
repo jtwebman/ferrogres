@@ -60,6 +60,7 @@ pub mod cost;
 pub mod indxpath;
 pub(crate) mod inherit;
 mod joinpath;
+pub(crate) mod partprune;
 
 use inherit::expand_inherited_tables;
 use joinpath::LVL;
@@ -68,6 +69,7 @@ use crate::analyze::BTREE_AM_OID;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
+use indxpath::ConstraintExclusion;
 use parser::ast::{BoolExprType, JoinType};
 use std::collections::{BTreeSet, HashMap};
 use storage::Oid;
@@ -1955,6 +1957,68 @@ impl Planner<'_, '_> {
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
+        if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
+            && self.inh.contains_key(&rti)
+            && !qual.is_empty()
+        {
+            let enable = self.g.env.map_or(Default::default(), |e| e.enable);
+            let pruning = relkind == b'p' && enable.partition_pruning;
+            if pruning {
+                // prune_append_rel_partitions
+                let p = partprune::prune(
+                    self.cat,
+                    relid,
+                    rti,
+                    &qual,
+                    partprune::Target::Planner,
+                    &mut |_| unreachable!("the planner prunes with constants only"),
+                )?;
+                self.inh
+                    .get_mut(&rti)
+                    .unwrap()
+                    .retain(|c| p.leaves.contains(&c.relid));
+            }
+            // relation_excluded_by_constraints for each member
+            if enable.constraint_exclusion != ConstraintExclusion::Off {
+                let mut keep = Vec::new();
+                for c in &self.inh[&rti] {
+                    if !partprune::excluded_by_constraints(self.cat, relid, c.relid, rti, &qual)? {
+                        keep.push(c.clone());
+                    }
+                }
+                self.inh.insert(rti, keep);
+            }
+            if self.inh[&rti].is_empty() {
+                let scan = self.inherited_scan(rti, qual)?;
+                return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+            }
+            // make_partition_pruneinfo: quals the executor can prune with.
+            let rt = if pruning {
+                partprune::prune(
+                    self.cat,
+                    relid,
+                    rti,
+                    &qual,
+                    partprune::Target::Check,
+                    &mut |_| unreachable!("checking evaluates nothing"),
+                )?
+            } else {
+                Default::default()
+            };
+            if (rt.mutable || rt.exec_param) && !rt.contradictory {
+                let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
+                let mut scan = self.inherited_scan(rti, qual.clone())?;
+                if let Plan::Append { prune, .. } = &mut scan {
+                    *prune = Some(Box::new(AppendPrune {
+                        relid,
+                        quals: qual,
+                        parts,
+                        initial: rt.mutable,
+                    }));
+                }
+                return Ok((scan, Vec::new()));
+            }
+        }
         Ok((
             match &self.q.rte(rti).kind {
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
@@ -2157,6 +2221,7 @@ impl Planner<'_, '_> {
                 children,
                 apprelid: 0,
                 cols: Vec::new(),
+                prune: None,
             };
             if op.all {
                 return Ok(plan);

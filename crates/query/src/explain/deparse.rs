@@ -111,7 +111,14 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
         }
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
-        Plan::Append { children, .. } => out_col(children.first()?, i, lvl),
+        // An inheritance parent's Append returns the parent's columns
+        // (set_dummy_tlist_references keeps them as the parent's Vars).
+        Plan::Append {
+            children,
+            apprelid,
+            cols,
+            ..
+        } if *apprelid == 0 || cols.is_empty() => out_col(children.first()?, i, lvl),
         Plan::SetOp { left, .. } => out_col(left, i, lvl),
         Plan::RecursiveUnion { nonrec, .. } => out_col(nonrec, i, lvl),
         _ => {

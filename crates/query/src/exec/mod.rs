@@ -633,13 +633,26 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             children: Vec::new(),
             cur: 0,
         },
-        Plan::Append { children, .. } => Node::Append {
-            children: children
-                .iter()
-                .map(|c| init(cx, c))
-                .collect::<Result<_>>()?,
-            cur: 0,
-        },
+        Plan::Append {
+            children,
+            prune,
+            apprelid,
+            ..
+        } => {
+            let keep = match prune {
+                Some(p) if p.initial => crate::plan::partprune::initial_mask(cx, p, *apprelid)?,
+                _ => vec![true; children.len()],
+            };
+            Node::Append {
+                children: children
+                    .iter()
+                    .zip(keep)
+                    .filter(|(_, k)| *k)
+                    .map(|(c, _)| init(cx, c))
+                    .collect::<Result<_>>()?,
+                cur: 0,
+            }
+        }
         Plan::SetOp {
             op,
             all,

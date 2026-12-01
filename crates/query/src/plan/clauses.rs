@@ -225,7 +225,7 @@ fn relabel(arg: Expr, typ: Oid, typmod: i32, coll: Oid, form: CoercionForm, loc:
 }
 
 /// `negate_clause` (prepqual.c): `NOT e`, simplified.
-fn negate(cat: &CatalogSnapshot, e: Expr) -> Expr {
+pub(crate) fn negate(cat: &CatalogSnapshot, e: Expr) -> Expr {
     let negator = |opno: Oid| {
         cat.oper(opno)
             .map(|o| o.oprnegate)

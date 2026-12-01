@@ -1435,6 +1435,7 @@ pub enum Plan {
         children: Vec<Plan>,
         apprelid: usize,
         cols: Vec<i16>,
+        prune: Option<Box<AppendPrune>>,
     },
     /// A scan or join proven empty by a constant FALSE qual (a dummy rel;
     /// stock's Result of `RESULT_TYPE_SCAN` / `RESULT_TYPE_JOIN`): returns
@@ -1585,6 +1586,23 @@ pub struct ScanCost {
     pub rows: f64,
     /// The table's tuple count (`baserel->tuples`).
     pub tuples: f64,
+}
+
+/// Run-time pruning of a partitioned table's Append (`PartitionPruneInfo`):
+/// its quals use stable functions or Params, so the executor prunes again
+/// when it starts (initial pruning; exec-time pruning isn't done).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppendPrune {
+    /// The partitioned table.
+    pub relid: Oid,
+    /// Its scan's quals (over its columns, as Vars of the Append's
+    /// `apprelid`).
+    pub quals: Vec<Expr>,
+    /// Per child: the partition it scans.
+    pub parts: Vec<Oid>,
+    /// Initial pruning can remove children (some quals have stable
+    /// functions or external Params), not only exec-time pruning.
+    pub initial: bool,
 }
 
 /// A member table of an inheritance parent's scan (an `AppendRelInfo`).
