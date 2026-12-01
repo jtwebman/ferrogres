@@ -201,6 +201,17 @@ impl ParseState<'_> {
         let Some(attnum) = self.scan_rte_for_column(ns, colname, location)? else {
             return Ok(None);
         };
+        // matches parse_relation.c scanNSItemForColumn: no system column
+        // but tableoid in a MERGE WHEN condition
+        if self.expr_kind == super::ExprKind::MergeWhen && attnum < 0 && attnum != -6 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "cannot use system column \"%s\" in MERGE WHEN condition", colname
+                ),
+                location,
+            ));
+        }
         let mut e = if attnum > 0 {
             match &ns.columns[attnum as usize - 1] {
                 Some(e) => e.clone(),

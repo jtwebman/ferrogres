@@ -383,7 +383,7 @@ impl Prepared {
 pub fn handles(stmt: &Stmt) -> bool {
     matches!(
         stmt,
-        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
     ) && tablecmds::select_into(stmt).is_none()
 }
 
@@ -639,6 +639,7 @@ pub fn execute_params(
         CmdType::Insert => format!("INSERT 0 {count}"),
         CmdType::Update => format!("UPDATE {count}"),
         CmdType::Delete => format!("DELETE {count}"),
+        CmdType::Merge => format!("MERGE {count}"),
     };
     let mut n = p.notices.take();
     n.extend(cx.notices.take());

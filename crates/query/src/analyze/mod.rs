@@ -30,6 +30,7 @@ pub use expr::type_name_type_id_and_mod;
 mod func;
 mod identity;
 pub(crate) use identity::assigned as identity_assigned;
+mod merge;
 mod modify;
 mod onconflict;
 mod relation;
@@ -504,6 +505,8 @@ pub(crate) enum ExprKind {
     DistinctOn,
     UpdateSource,
     Returning,
+    MergeWhen,
+    MergeReturning,
     ColumnDefault,
     /// ALTER COLUMN TYPE ... USING.
     AlterColTransform,
@@ -540,7 +543,8 @@ impl ExprKind {
             ExprKind::FromSubselect => "sub-SELECT in FROM",
             ExprKind::DistinctOn => "DISTINCT ON",
             ExprKind::UpdateSource => "UPDATE",
-            ExprKind::Returning => "RETURNING",
+            ExprKind::Returning | ExprKind::MergeReturning => "RETURNING",
+            ExprKind::MergeWhen => "MERGE WHEN",
             ExprKind::ColumnDefault => "DEFAULT",
             ExprKind::IndexExpression => "index expression",
             ExprKind::IndexPredicate => "index predicate",
@@ -664,6 +668,10 @@ impl ParseState<'_> {
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in trigger WHEN conditions"
             ),
+            ExprKind::MergeWhen => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in MERGE WHEN conditions"
+            ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in transform expressions"
@@ -756,6 +764,7 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
         Stmt::Insert(i) => transform_insert_stmt(cx, i),
         Stmt::Update(u) => modify::transform_update_stmt(cx, u),
         Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
+        Stmt::Merge(m) => merge::transform_merge_stmt(cx, m),
         Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
         Stmt::PLAssign(a) => transform_pl_assign_stmt(ParseState::new(cx), a),
         _ => Err(not_supported("this statement")),
@@ -816,6 +825,8 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         has_window_funcs: false,
         window_clause: Vec::new(),
         on_conflict: None,
+        merge_action_list: Vec::new(),
+        merge_join_condition: None,
         lateral: Vec::new(),
     }
 }
@@ -1138,42 +1149,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     let relname = rel.relname.clone();
     let attrs = cx.cat.columns(relid).to_vec();
 
-    // checkInsertTargets
-    let mut icolumns: Vec<(String, i16, i32)> = Vec::new(); // (name, attnum, location)
-    if stmt.cols.is_empty() {
-        for a in attrs.iter().filter(|a| !a.attisdropped) {
-            icolumns.push((a.attname.clone(), a.attnum, -1));
-        }
-    } else {
-        for col in &stmt.cols {
-            let name = col.name.clone().unwrap_or_default();
-            let Some(a) = attrs.iter().find(|a| !a.attisdropped && a.attname == name) else {
-                return Err(ps.pos(
-                    error!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "column \"%s\" of relation \"%s\" does not exist", &name, &relname
-                    ),
-                    col.location,
-                ));
-            };
-            // Partial assignments (`a[1], a[2]`) may repeat a column.
-            let partial = !col.indirection.is_empty();
-            if icolumns
-                .iter()
-                .zip(&stmt.cols)
-                .any(|(c, sc)| c.1 == a.attnum && !(partial && !sc.indirection.is_empty()))
-            {
-                return Err(ps.pos(
-                    error!(
-                        sqlstate::DUPLICATE_COLUMN,
-                        "column \"%s\" specified more than once", &name
-                    ),
-                    col.location,
-                ));
-            }
-            icolumns.push((name, a.attnum, col.location));
-        }
-    }
+    let icolumns = ps.check_insert_targets(&stmt.cols, &relname, &attrs)?;
 
     let exprs: Vec<Expr> = match &stmt.select_stmt {
         None => Vec::new(),
@@ -1335,6 +1311,55 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     }
     q.target_list.sort_by_key(|t| t.resno);
     Ok(q)
+}
+
+impl ParseState<'_> {
+    /// `checkInsertTargets`: the target columns as `(name, attnum,
+    /// location)`, all of them for an empty column list.
+    pub(crate) fn check_insert_targets(
+        &self,
+        cols: &[ast::ResTarget],
+        relname: &str,
+        attrs: &[catalog::PgAttribute],
+    ) -> Result<Vec<(String, i16, i32)>> {
+        let ps = self;
+        let mut icolumns: Vec<(String, i16, i32)> = Vec::new(); // (name, attnum, location)
+        if cols.is_empty() {
+            for a in attrs.iter().filter(|a| !a.attisdropped) {
+                icolumns.push((a.attname.clone(), a.attnum, -1));
+            }
+        } else {
+            for col in cols {
+                let name = col.name.clone().unwrap_or_default();
+                let Some(a) = attrs.iter().find(|a| !a.attisdropped && a.attname == name) else {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" of relation \"%s\" does not exist", &name, relname
+                        ),
+                        col.location,
+                    ));
+                };
+                // Partial assignments (`a[1], a[2]`) may repeat a column.
+                let partial = !col.indirection.is_empty();
+                if icolumns
+                    .iter()
+                    .zip(cols)
+                    .any(|(c, sc)| c.1 == a.attnum && !(partial && !sc.indirection.is_empty()))
+                {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::DUPLICATE_COLUMN,
+                            "column \"%s\" specified more than once", &name
+                        ),
+                        col.location,
+                    ));
+                }
+                icolumns.push((name, a.attnum, col.location));
+            }
+        }
+        Ok(icolumns)
+    }
 }
 
 impl ParseState<'_> {

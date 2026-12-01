@@ -33,6 +33,7 @@ fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
             })
             .or_else(|| figure_colname_internal(&ind.arg)),
         Node::FuncCall(f) => s(f.funcname.last().unwrap(), 2),
+        Node::MergeSupportFunc(_) => s("merge_action", 2),
         Node::AExpr(a) if a.kind == ast::AExprKind::Nullif => s("nullif", 2),
         Node::TypeCast(tc) => match figure_colname_internal(&tc.arg) {
             Some(r) if r.1 > 1 => Some(r),

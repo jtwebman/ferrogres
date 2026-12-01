@@ -61,7 +61,7 @@ fn is_null_const(e: &Expr) -> bool {
     matches!(e, Expr::Const(c) if c.value.is_none())
 }
 
-fn bool_const(v: Option<bool>) -> Expr {
+pub(crate) fn bool_const(v: Option<bool>) -> Expr {
     Expr::Const(Const {
         consttype: typoid::BOOL,
         consttypmod: -1,
@@ -396,6 +396,7 @@ impl Ece<'_, '_> {
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
             | Expr::NextValue(_)
+            | Expr::MergeSupportFunc(_)
             | Expr::SubPlan(_) => e,
             // eval_const_expressions_mutator T_Param with PARAM_FLAG_CONST
             Expr::Param(p) => match self.bound.and_then(|b| b.get(p.paramid.wrapping_sub(1))) {

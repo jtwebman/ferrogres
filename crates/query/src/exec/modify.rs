@@ -579,6 +579,52 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     Ok(out)
 }
 
+/// What a ModifyTable keeps while it writes rows (`ModifyTableState`).
+struct Mt<'c, 'p, 'a> {
+    cx: &'p ExecCx<'c>,
+    relid: storage::Oid,
+    rti: usize,
+    main: Rc<Target<'c>>,
+    /// The inheritance children and partitions, by OID.
+    others: Vec<(storage::Oid, Rc<Target<'c>>)>,
+    router: Option<crate::partition::Router>,
+    partitioned: bool,
+    conflict: Option<Conflict<'p>>,
+    leaf_conflicts: Vec<(storage::Oid, Conflict<'p>)>,
+    /// The rows this statement changed (to tell those from rows its
+    /// triggers changed).
+    mine: HashSet<(storage::Oid, Tid)>,
+    after: &'a mut AfterQueue,
+    /// MERGE: a row changed twice is an error, not skipped.
+    merge: bool,
+}
+
+/// MERGE's `%s command cannot affect row a second time`.
+fn merge_twice() -> PgError {
+    error!(
+        sqlstate::CARDINALITY_VIOLATION,
+        "%s command cannot affect row a second time", "MERGE"
+    )
+    .hint(
+        "Ensure that not more than one source row matches any one target row.",
+        vec![],
+    )
+}
+
+/// The columns of `attrs` a target list (`Plan::Result` child of UPDATE)
+/// gives new values: `(assigned, named in SET)`.
+fn update_columns(attrs: &[PgAttribute], rti: usize, tlist: &[Expr]) -> (Vec<bool>, Vec<bool>) {
+    let plain = |a: &PgAttribute, e: &Expr, located: bool| {
+        matches!(e, Expr::Var(v)
+            if v.varno == rti && v.varattno == a.attnum && (!located || v.location.0 < 0))
+    };
+    attrs
+        .iter()
+        .zip(tlist)
+        .map(|(a, e)| (!plain(a, e, false), !plain(a, e, true)))
+        .unzip()
+}
+
 /// [`run`], its AFTER trigger events queued to `after` instead of fired.
 pub(crate) fn run_into(
     cx: &ExecCx,
@@ -594,6 +640,7 @@ pub(crate) fn run_into(
         child,
         children,
         on_conflict,
+        merge,
     } = plan
     else {
         unreachable!("not a ModifyTable")
@@ -603,6 +650,7 @@ pub(crate) fn run_into(
         let what = match operation {
             CmdType::Insert => "INSERT",
             CmdType::Update => "UPDATE",
+            CmdType::Merge => "MERGE",
             _ => "DELETE",
         };
         return Err(error!(
@@ -625,11 +673,33 @@ pub(crate) fn run_into(
     // Tuple routing (ExecSetupPartitionTupleRouting): INSERT into a
     // partitioned table, or an UPDATE moving rows between its partitions.
     let partitioned = main.rel.relkind == b'p';
+    let inserts = *operation == CmdType::Insert
+        || merge
+            .as_ref()
+            .is_some_and(|m| (m.actions.iter()).any(|a| a.command == parser::ast::CmdType::Insert));
     let mut router = None;
-    if partitioned && *operation == CmdType::Insert {
+    if partitioned && inserts {
         router = Some(crate::partition::Router::new(cat, *relid)?);
     }
     let attrs = main.attrs;
+    if let Some(m) = merge {
+        let mut mt = Mt {
+            cx,
+            relid: *relid,
+            rti: *rti,
+            main,
+            others,
+            router,
+            partitioned,
+            conflict: None,
+            leaf_conflicts: Vec::new(),
+            mine: HashSet::new(),
+            after,
+            merge: true,
+        };
+        let key = super::instr::key(plan);
+        return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
+    }
     // RETURNING reads the row, then ctid and tableoid.
     let mut layout: Layout = attrs
         .iter()
@@ -642,28 +712,16 @@ pub(crate) fn run_into(
         .iter()
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<_>>()?;
-    // Columns given new values, whose Datums must be in storage format.
-    let assigned: Vec<bool> = match (operation, &**child) {
-        (CmdType::Insert, _) => attrs.iter().map(|a| attnums.contains(&a.attnum)).collect(),
-        (CmdType::Update, Plan::Result { tlist, .. }) => attrs
-            .iter()
-            .zip(tlist)
-            .map(|(a, e)| !matches!(e, Expr::Var(v) if v.varno == *rti && v.varattno == a.attnum))
-            .collect(),
-        _ => vec![false; attrs.len()],
-    };
-    // The columns UPDATE's SET names (for UPDATE OF triggers): those the
-    // analyzer filled in as plain copies have no location.
-    let updated: Vec<bool> = match (operation, &**child) {
-        (CmdType::Update, Plan::Result { tlist, .. }) => attrs
-            .iter()
-            .zip(tlist)
-            .map(|(a, e)| {
-                !matches!(e, Expr::Var(v)
-                    if v.varno == *rti && v.varattno == a.attnum && v.location.0 < 0)
-            })
-            .collect(),
-        _ => assigned.clone(),
+    // Columns given new values, whose Datums must be in storage format,
+    // and the columns UPDATE's SET names (for UPDATE OF triggers): those
+    // the analyzer filled in as plain copies have no location.
+    let (assigned, updated): (Vec<bool>, Vec<bool>) = match (operation, &**child) {
+        (CmdType::Insert, _) => {
+            let a: Vec<bool> = attrs.iter().map(|a| attnums.contains(&a.attnum)).collect();
+            (a.clone(), a)
+        }
+        (CmdType::Update, Plan::Result { tlist, .. }) => update_columns(attrs, *rti, tlist),
+        _ => (vec![false; attrs.len()], vec![false; attrs.len()]),
     };
     let conflict = match on_conflict {
         Some(oc) if *operation == CmdType::Insert && !partitioned => {
@@ -692,18 +750,30 @@ pub(crate) fn run_into(
     // fireBSTriggers
     let event = crate::trigger::event_of(*operation);
     let upd = Some(&updated[..]);
-    let conflict_update = conflict
+    let set_cols = conflict
         .as_ref()
-        .filter(|c| c.plan.action == OnConflictKind::Update);
+        .filter(|c| c.plan.action == OnConflictKind::Update)
+        .map(|c| c.set_cols.clone());
     if let Some(rt) = &main.trigs {
         rt.before_statement(cx, event, upd)?;
-        if let Some(c) = conflict_update {
-            rt.before_statement(cx, UPDATE, Some(&c.set_cols))?;
+        if let Some(c) = &set_cols {
+            rt.before_statement(cx, UPDATE, Some(c))?;
         }
     }
-    // The rows this statement changed (to tell those from rows its
-    // triggers changed).
-    let mut mine: HashSet<(storage::Oid, Tid)> = HashSet::new();
+    let mut mt = Mt {
+        cx,
+        relid: *relid,
+        rti: *rti,
+        main,
+        others,
+        router,
+        partitioned,
+        conflict,
+        leaf_conflicts,
+        mine: HashSet::new(),
+        after,
+        merge: false,
+    };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
@@ -726,26 +796,259 @@ pub(crate) fn run_into(
                 (row, Some(tid_of(&ctid)), tableoid)
             }
         };
+        let Some((mut r, tid, toid)) =
+            mt.write(*operation, row, old, tableoid, &assigned, &updated)?
+        else {
+            continue;
+        };
+        count += 1;
+        if !ret.is_empty() {
+            r.push(Some(tid_datum(tid)));
+            r.push(Some(Datum::from_oid(toid)));
+            out.push(
+                ret.iter()
+                    .map(|e| e.eval(&r, cx, None))
+                    .collect::<Result<Row>>()?,
+            );
+        }
+    }
+    // fireASTriggers, then AfterTriggerEndQuery
+    if let Some(rt) = &mt.main.trigs {
+        if let Some(c) = &set_cols {
+            mt.after
+                .add(cx, rt, 0, UPDATE, None, None, Some(c), (None, None))?;
+        }
+        mt.after
+            .add(cx, rt, 0, event, None, None, upd, (None, None))?;
+    }
+    Ok((count, out))
+}
+
+/// One MERGE action, ready to run (`MergeActionState`).
+struct MergeActionState<'p> {
+    action: &'p crate::nodes::MergeAction,
+    qual: Option<ExprState>,
+    /// The new values by column position (UPDATE: the SET columns only).
+    set: Vec<(usize, ExprState)>,
+    assigned: Vec<bool>,
+}
+
+/// MERGE (`ExecMerge`, `ExecMergeMatched`, `ExecMergeNotMatched`): per
+/// joined row, the first action of its kind whose condition holds.
+fn run_merge(
+    mt: &mut Mt,
+    m: &crate::nodes::MergePlan,
+    returning: &[Expr],
+    child: &Plan,
+    inherited: bool,
+    key: usize,
+) -> Result<(u64, Vec<Row>)> {
+    use parser::ast::{CmdType as Cmd, MergeMatchKind as K};
+    let cx = mt.cx;
+    let cat = cx.io.cat;
+    let attrs = mt.main.attrs;
+    let (natts, rti) = (attrs.len(), mt.rti);
+    // The child row: target columns, then the other Vars.
+    let mut jl: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((rti, a.attnum), i))
+        .collect();
+    for (i, k) in m.cols.iter().enumerate() {
+        jl.insert(*k, natts + i);
+    }
+    let marker = m.source_present.as_ref().map(|_| natts + m.cols.len());
+    let join_cond = (m.join_condition.as_ref())
+        .map(|e| compile(cat, e, &jl))
+        .transpose()?;
+    let mut actions = Vec::new();
+    for a in &m.actions {
+        let set = (a.target_list.iter())
+            .map(|t| Ok((t.resno as usize - 1, compile(cat, &t.expr, &jl)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut assigned = vec![false; natts];
+        for (i, _) in &set {
+            assigned[*i] = true;
+        }
+        actions.push(MergeActionState {
+            action: a,
+            qual: a.qual.as_ref().map(|e| compile(cat, e, &jl)).transpose()?,
+            set,
+            assigned,
+        });
+    }
+    // RETURNING: the written row, its ctid and tableoid, the action's
+    // name, then the child row.
+    let base = natts + 3;
+    let mut rl: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((rti, a.attnum), i))
+        .collect();
+    for (i, k) in m.cols.iter().enumerate() {
+        rl.insert(*k, base + natts + i);
+    }
+    rl.insert((rti, -1), natts);
+    rl.insert((rti, -6), natts + 1);
+    rl.insert((0, 0), natts + 2);
+    let ret: Vec<ExprState> = returning
+        .iter()
+        .map(|e| compile(cat, e, &rl))
+        .collect::<Result<_>>()?;
+    // fireBSTriggers: one per kind of action.
+    let has = |c: Cmd| m.actions.iter().any(|a| a.command == c);
+    let mut upd_cols = vec![false; natts];
+    for a in actions.iter().filter(|a| a.action.command == Cmd::Update) {
+        for (u, &s) in upd_cols.iter_mut().zip(&a.assigned) {
+            *u |= s;
+        }
+    }
+    if let Some(rt) = &mt.main.trigs {
+        if has(Cmd::Insert) {
+            rt.before_statement(cx, INSERT, None)?;
+        }
+        if has(Cmd::Update) {
+            rt.before_statement(cx, UPDATE, Some(&upd_cols))?;
+        }
+        if has(Cmd::Delete) {
+            rt.before_statement(cx, DELETE, None)?;
+        }
+    }
+    let mut node = init(cx, child)?;
+    let (mut count, mut out) = (0u64, Vec::new());
+    let mut counts = [0f64; 3];
+    while let Some(mut input) = node.next(cx)? {
+        cx.check_cancel()?;
+        let ctid = input.pop().flatten();
+        let tableoid = match inherited {
+            true => input.pop().flatten().map(|d| d.as_oid()),
+            false => Some(mt.relid),
+        };
+        let kind = match &ctid {
+            None => K::NotMatchedByTarget,
+            Some(_) => {
+                let present = match (marker, &join_cond) {
+                    (Some(i), _) => input[i].is_some(),
+                    (None, Some(c)) => c.eval(&input, cx, None)?.is_some_and(|v| v.as_bool()),
+                    (None, None) => true,
+                };
+                if present {
+                    K::Matched
+                } else {
+                    K::NotMatchedBySource
+                }
+            }
+        };
+        for a in actions.iter().filter(|a| a.action.match_kind == kind) {
+            if let Some(q) = &a.qual
+                && !q.eval(&input, cx, None)?.is_some_and(|v| v.as_bool())
+            {
+                continue;
+            }
+            let (op, name, slot) = match a.action.command {
+                Cmd::Insert => (CmdType::Insert, "INSERT", 0),
+                Cmd::Update => (CmdType::Update, "UPDATE", 1),
+                Cmd::Delete => (CmdType::Delete, "DELETE", 2),
+                _ => break,
+            };
+            let mut row: Row = match op {
+                CmdType::Insert => vec![None; natts],
+                _ => input[..natts].to_vec(),
+            };
+            for (i, e) in &a.set {
+                row[*i] = e.eval(&input, cx, None)?;
+            }
+            let (old, toid) = match op {
+                CmdType::Insert => (None, mt.relid),
+                _ => (
+                    ctid.as_ref().map(tid_of),
+                    tableoid.expect("tableoid of a matched row"),
+                ),
+            };
+            let Some((mut r, tid, toid)) =
+                mt.write(op, row, old, toid, &a.assigned, &a.assigned)?
+            else {
+                break;
+            };
+            count += 1;
+            counts[slot] += 1.0;
+            if !ret.is_empty() {
+                r.push(Some(tid_datum(tid)));
+                r.push(Some(Datum::from_oid(toid)));
+                r.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
+                r.extend(input.iter().cloned());
+                out.push(
+                    ret.iter()
+                        .map(|e| e.eval(&r, cx, None))
+                        .collect::<Result<Row>>()?,
+                );
+            }
+            break;
+        }
+    }
+    if let Some(instr) = &cx.instr {
+        instr.with(key, |i| i.merged = counts);
+    }
+    // fireASTriggers
+    if let Some(rt) = &mt.main.trigs {
+        if has(Cmd::Delete) {
+            mt.after
+                .add(cx, rt, 0, DELETE, None, None, None, (None, None))?;
+        }
+        if has(Cmd::Update) {
+            mt.after
+                .add(cx, rt, 0, UPDATE, None, None, Some(&upd_cols), (None, None))?;
+        }
+        if has(Cmd::Insert) {
+            mt.after
+                .add(cx, rt, 0, INSERT, None, None, None, (None, None))?;
+        }
+    }
+    Ok((count, out))
+}
+
+impl<'c> Mt<'c, '_, '_> {
+    /// `ExecInsert` / `ExecUpdate` / `ExecDelete` of one row: `row` is the
+    /// new row (the old one for DELETE) in the statement's table's
+    /// columns, `old` the old row's tid, `tableoid` the table it is in.
+    /// The written row (in the statement's table's columns), its tid and
+    /// table, or `None` if nothing was written.
+    fn write(
+        &mut self,
+        operation: CmdType,
+        row: Row,
+        old: Option<Tid>,
+        tableoid: storage::Oid,
+        assigned: &[bool],
+        updated: &[bool],
+    ) -> Result<Option<(Row, Tid, storage::Oid)>> {
+        let cx = self.cx;
+        let cat = cx.io.cat;
+        let main = self.main.clone();
+        let attrs = main.attrs;
+        let relid = self.relid;
+        let event = crate::trigger::event_of(operation);
+        let upd = Some(updated);
         // ExecFindPartition: a partition written directly is checked
         // before routing.
-        let (tableoid, routed) = match &router {
-            Some(r) if *operation == CmdType::Insert => {
+        let (tableoid, routed) = match &self.router {
+            Some(r) if operation == CmdType::Insert => {
                 if main.rel.relispartition && !part_ok(cx, &main, &row)? {
                     return Err(partition_error(cx, main.rel, attrs, &row)?);
                 }
                 let (leaf, lrow) = r.route(cx, &row)?;
-                ensure_target(cx, &mut others, *relid, leaf, *operation)?;
+                ensure_target(cx, &mut self.others, relid, leaf, operation)?;
                 (leaf, Some(lrow))
             }
             _ => (tableoid, None),
         };
-        let tt: Rc<Target> = match others.iter().find(|o| o.0 == tableoid) {
+        let tt: Rc<Target> = match self.others.iter().find(|o| o.0 == tableoid) {
             Some((_, t)) => t.clone(),
             None => main.clone(),
         };
         let t: &Target = &tt;
-        if *operation != CmdType::Delete {
-            for ((a, v), &new) in attrs.iter().zip(&row).zip(&assigned) {
+        if operation != CmdType::Delete {
+            for ((a, v), &new) in attrs.iter().zip(&row).zip(assigned) {
                 if new
                     && v.is_some()
                     && !a.attbyval
@@ -769,7 +1072,7 @@ pub(crate) fn run_into(
         let child_row = match (&t.map, operation, old) {
             (Some(map), CmdType::Update, Some(tid)) => {
                 let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
-                    continue;
+                    return Ok(None);
                 };
                 let natts = tup.natts();
                 let mut full = tup.deform(cx.cluster, &t.desc)?;
@@ -796,14 +1099,14 @@ pub(crate) fn run_into(
         let oldrow = match (trig, old) {
             (Some(rt), Some(tid)) if rt.has_row(event) => match fetch_row(cx, t, tid)? {
                 Some(r) => Some(r),
-                None => continue,
+                None => return Ok(None),
             },
             _ => None,
         };
         if let Some(rt) = trig {
-            let new = (*operation != CmdType::Delete).then_some(&mut wrow);
+            let new = (operation != CmdType::Delete).then_some(&mut wrow);
             if !rt.before_row(cx, BEFORE, event, oldrow.as_ref(), new, upd)? {
-                continue;
+                return Ok(None);
             }
             if let (Some(p), Some(map)) = (&mut prow, &t.map) {
                 for (i, &m) in map.iter().enumerate() {
@@ -816,12 +1119,12 @@ pub(crate) fn run_into(
         let wrow = wrow;
         // ExecUpdate: a row no longer in its partition moves
         // (ExecCrossPartitionUpdate), unless there's nowhere to move it.
-        if *operation == CmdType::Update && !part_ok(cx, t, &wrow)? {
+        if operation == CmdType::Update && !part_ok(cx, t, &wrow)? {
             let (sa, sr) = match &prow {
                 Some(p) => (attrs, p),
                 None => (t.attrs, &wrow),
             };
-            if !partitioned || std::ptr::eq(t, &*main) {
+            if !self.partitioned || std::ptr::eq(t, &*main) {
                 return Err(partition_error(cx, t.rel, sa, sr)?);
             }
             let root_row = sr.clone();
@@ -830,23 +1133,26 @@ pub(crate) fn run_into(
                 && rt.has_row(DELETE)
             {
                 let Some(o) = fetch_row(cx, t, otid)? else {
-                    continue;
+                    return Ok(None);
                 };
                 if !rt.before_row(cx, BEFORE, DELETE, Some(&o), None, None)? {
-                    continue;
+                    return Ok(None);
                 }
             }
             let old_full = fetch_row(cx, t, otid)?;
             match heapam::delete(cx.xact, t.loc, otid)? {
                 Ok(_) => {}
-                Err(TmFailure::SelfModified { .. }) if mine.contains(&(t.rel.oid, otid)) => {
-                    continue;
+                Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
+                    if self.merge {
+                        return Err(merge_twice());
+                    }
+                    return Ok(None);
                 }
                 Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
             }
-            mine.insert((t.rel.oid, otid));
+            self.mine.insert((t.rel.oid, otid));
             if let Some(rt) = trig {
-                after.add(
+                self.after.add(
                     cx,
                     rt,
                     ROW,
@@ -857,29 +1163,29 @@ pub(crate) fn run_into(
                     (Some(otid), None),
                 )?;
             }
-            if router.is_none() {
-                router = Some(crate::partition::Router::new(cat, *relid)?);
+            if self.router.is_none() {
+                self.router = Some(crate::partition::Router::new(cat, relid)?);
             }
             if main.rel.relispartition && !part_ok(cx, &main, &root_row)? {
                 return Err(partition_error(cx, main.rel, attrs, &root_row)?);
             }
-            let (leaf, mut lrow) = router.as_ref().unwrap().route(cx, &root_row)?;
-            ensure_target(cx, &mut others, *relid, leaf, *operation)?;
-            let dt = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
+            let (leaf, mut lrow) = self.router.as_ref().unwrap().route(cx, &root_row)?;
+            ensure_target(cx, &mut self.others, relid, leaf, operation)?;
+            let dt = self.others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
             if let Some(rt) = &dt.trigs
                 && !rt.before_row(cx, BEFORE, INSERT, None, Some(&mut lrow), None)?
             {
-                continue;
+                return Ok(None);
             }
             let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
             check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
             check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
                 .map_err(|e| in_root(cx, e, attrs, &rr))?;
             let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
-            mine.insert((dt.rel.oid, ntid));
+            self.mine.insert((dt.rel.oid, ntid));
             crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
             if let Some(rt) = &dt.trigs {
-                after.add(
+                self.after.add(
                     cx,
                     rt,
                     ROW,
@@ -890,26 +1196,16 @@ pub(crate) fn run_into(
                     (None, Some(ntid)),
                 )?;
             }
-            count += 1;
-            if !ret.is_empty() {
-                let map = dt.map.as_deref().unwrap_or(&[]);
-                let mut r: Row = (0..attrs.len())
-                    .map(|i| match map.get(i) {
-                        Some(&m) if m > 0 => lrow[m as usize - 1].clone(),
-                        _ => None,
-                    })
-                    .collect();
-                r.push(Some(tid_datum(ntid)));
-                r.push(Some(Datum::from_oid(leaf)));
-                out.push(
-                    ret.iter()
-                        .map(|e| e.eval(&r, cx, None))
-                        .collect::<Result<Row>>()?,
-                );
-            }
-            continue;
+            let map = dt.map.as_deref().unwrap_or(&[]);
+            let r: Row = (0..attrs.len())
+                .map(|i| match map.get(i) {
+                    Some(&m) if m > 0 => lrow[m as usize - 1].clone(),
+                    _ => None,
+                })
+                .collect();
+            return Ok(Some((r, ntid, leaf)));
         }
-        if *operation != CmdType::Delete {
+        if operation != CmdType::Delete {
             let shown = |e| match &prow {
                 Some(p) => in_root(cx, e, attrs, p),
                 None => e,
@@ -919,8 +1215,8 @@ pub(crate) fn run_into(
         }
         // ExecInsert: a partition written directly (or reached by routing
         // with BEFORE ROW triggers) must take the row.
-        if *operation == CmdType::Insert
-            && (router.is_none() || trig.is_some_and(|rt| rt.has_row(INSERT)))
+        if operation == CmdType::Insert
+            && (self.router.is_none() || trig.is_some_and(|rt| rt.has_row(INSERT)))
             && !part_ok(cx, t, &wrow)?
         {
             return Err(match &prow {
@@ -930,11 +1226,10 @@ pub(crate) fn run_into(
         }
         // ExecCheckIndexConstraints: a live row with the same key in an
         // arbiter index means no insertion.
-        let leaf_conflict = leaf_conflicts
-            .iter()
+        let leaf_conflict = (self.leaf_conflicts.iter())
             .find(|l| l.0 == tableoid)
             .map(|l| &l.1);
-        if let Some(c) = conflict.as_ref().or(leaf_conflict) {
+        if let Some(c) = self.conflict.as_ref().or(leaf_conflict) {
             let mut hit = None;
             for &i in &c.arbiters {
                 if let Some(h) = crate::indexcmds::find_conflict(cx, t.loc, &t.indexes[i], &wrow)? {
@@ -944,27 +1239,17 @@ pub(crate) fn run_into(
             }
             if let Some(h) = hit {
                 if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, after)?
+                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, self.after)?
                 {
-                    count += 1;
-                    if !ret.is_empty() {
-                        let mut r = new;
-                        r.push(Some(tid_datum(ntid)));
-                        r.push(Some(Datum::from_oid(tableoid)));
-                        out.push(
-                            ret.iter()
-                                .map(|e| e.eval(&r, cx, None))
-                                .collect::<Result<Row>>()?,
-                        );
-                    }
+                    return Ok(Some((new, ntid, tableoid)));
                 }
-                continue;
+                return Ok(None);
             }
         }
         // A BEFORE trigger changed the row itself (ExecUpdate/ExecDelete
         // seeing TM_SelfModified with another command id).
         if let (Some(_), Some(tid)) = (trig, old)
-            && !mine.contains(&(t.rel.oid, tid))
+            && !self.mine.contains(&(t.rel.oid, tid))
             && let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
             && raw.infomask
                 & (storage::heap::HEAP_XMAX_INVALID | storage::heap::HEAP_XMAX_LOCK_ONLY)
@@ -975,7 +1260,7 @@ pub(crate) fn run_into(
             let cmax = raw.cmax(cx.xact);
             return Err(concurrent(
                 cx.xact_snapshot,
-                *operation == CmdType::Update,
+                operation == CmdType::Update,
                 TmFailure::SelfModified { cmax },
             ));
         }
@@ -991,30 +1276,33 @@ pub(crate) fn run_into(
             // twice), or deleted under READ COMMITTED: nothing to do.
             // (With triggers running statements, the command id moves on.)
             Err(TmFailure::SelfModified { cmax })
-                if mine.contains(&(t.rel.oid, old.unwrap()))
+                if self.mine.contains(&(t.rel.oid, old.unwrap()))
                     || (t.trigs.is_none() && cmax == cx.xact.command_id(false)) =>
             {
-                continue;
+                if self.merge {
+                    return Err(merge_twice());
+                }
+                return Ok(None);
             }
-            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => continue,
+            Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => return Ok(None),
             Err(f) => {
                 return Err(concurrent(
                     cx.xact_snapshot,
-                    *operation == CmdType::Update,
+                    operation == CmdType::Update,
                     f,
                 ));
             }
         };
         if let Some(o) = old {
-            mine.insert((t.rel.oid, o));
+            self.mine.insert((t.rel.oid, o));
         }
-        if *operation != CmdType::Delete {
+        if operation != CmdType::Delete {
             crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &wrow, tid)?;
         }
         if let Some(rt) = trig {
-            let new = (*operation != CmdType::Delete).then_some(&wrow);
-            let new_tid = (*operation != CmdType::Delete).then_some(tid);
-            after.add(
+            let new = (operation != CmdType::Delete).then_some(&wrow);
+            let new_tid = (operation != CmdType::Delete).then_some(tid);
+            self.after.add(
                 cx,
                 rt,
                 ROW,
@@ -1025,35 +1313,8 @@ pub(crate) fn run_into(
                 (old, new_tid),
             )?;
         }
-        count += 1;
-        if !ret.is_empty() {
-            let mut row = prow.unwrap_or(wrow);
-            row.push(Some(tid_datum(tid)));
-            row.push(Some(Datum::from_oid(tableoid)));
-            out.push(
-                ret.iter()
-                    .map(|e| e.eval(&row, cx, None))
-                    .collect::<Result<Row>>()?,
-            );
-        }
+        Ok(Some((prow.unwrap_or(wrow), tid, tableoid)))
     }
-    // fireASTriggers, then AfterTriggerEndQuery
-    if let Some(rt) = &main.trigs {
-        if let Some(c) = conflict_update {
-            after.add(
-                cx,
-                rt,
-                0,
-                UPDATE,
-                None,
-                None,
-                Some(&c.set_cols),
-                (None, None),
-            )?;
-        }
-        after.add(cx, rt, 0, event, None, None, upd, (None, None))?;
-    }
-    Ok((count, out))
 }
 
 /// Open partition `leaf` for writing (once), its columns mapped from

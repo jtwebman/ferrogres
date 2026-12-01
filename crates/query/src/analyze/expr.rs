@@ -253,6 +253,29 @@ impl ParseState<'_> {
                 }))
             }
             Node::AIndirection(ind) => self.transform_indirection(ind),
+            Node::MergeSupportFunc(f) => {
+                // transformMergeSupportFunc
+                let mut p = Some(&*self);
+                while let Some(ps) = p
+                    && ps.expr_kind != super::ExprKind::MergeReturning
+                {
+                    p = ps.parent;
+                }
+                if p.is_none() {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"
+                        ),
+                        f.location,
+                    ));
+                }
+                Ok(Expr::MergeSupportFunc(crate::nodes::MergeSupportFunc {
+                    msftype: types::typoid::TEXT,
+                    msfcollid: 100, // DEFAULT_COLLATION_OID
+                    location: Loc(f.location),
+                }))
+            }
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,

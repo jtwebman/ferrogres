@@ -75,6 +75,8 @@ pub enum Expr {
     SubLink(Box<SubLink>),
     /// A [`SubLink`] after planning.
     SubPlan(Box<SubPlan>),
+    /// `MERGE_ACTION()` in MERGE's RETURNING (`MergeSupportFunc`).
+    MergeSupportFunc(MergeSupportFunc),
 }
 
 /// A partition's bound as `pg_class.relpartbound` stores it
@@ -384,6 +386,14 @@ pub struct SqlValueFunction {
     pub location: Loc,
 }
 
+/// `MergeSupportFunc`: the MERGE action being run, as text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeSupportFunc {
+    pub msftype: Oid,
+    pub msfcollid: Oid,
+    pub location: Loc,
+}
+
 /// `nextval()` of an identity column's sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextValueExpr {
@@ -567,6 +577,7 @@ impl Expr {
             Expr::Param(p) => p.paramtype,
             Expr::SubLink(s) => s.typ,
             Expr::SubPlan(s) => s.typ,
+            Expr::MergeSupportFunc(m) => m.msftype,
         }
     }
 
@@ -660,6 +671,7 @@ impl Expr {
             Expr::Param(p) => p.paramcollid,
             Expr::SubLink(s) => s.collid,
             Expr::SubPlan(s) => s.collid,
+            Expr::MergeSupportFunc(m) => m.msfcollid,
         }
     }
 
@@ -709,6 +721,7 @@ impl Expr {
                 leftmost(s.location.0, s.testexpr.as_ref().map_or(-1, Expr::location))
             }
             Expr::SubPlan(s) => s.testexpr.as_ref().map_or(-1, Expr::location),
+            Expr::MergeSupportFunc(m) => m.location.0,
         }
     }
 
@@ -721,6 +734,7 @@ impl Expr {
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
             | Expr::Param(_)
+            | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
             Expr::SubLink(s) => s.testexpr.iter().collect(),
             Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
@@ -773,6 +787,7 @@ impl Expr {
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
             | Expr::Param(_)
+            | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
             Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
             Expr::SubPlan(s) => {
@@ -865,6 +880,7 @@ pub enum CmdType {
     Insert,
     Update,
     Delete,
+    Merge,
 }
 
 /// A table alias with optional column aliases (`Alias`).
@@ -1074,9 +1090,26 @@ pub struct Query {
     pub window_clause: Vec<WindowClause>,
     /// INSERT ... ON CONFLICT.
     pub on_conflict: Option<Box<OnConflictExpr>>,
+    /// MERGE's WHEN clauses, in order.
+    pub merge_action_list: Vec<MergeAction>,
+    /// MERGE's ON condition (the planner makes it the join's).
+    pub merge_join_condition: Option<Expr>,
     /// 1-based indexes of the LATERAL range table entries (read from a
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
+}
+
+/// One WHEN clause of MERGE (`MergeAction`). `target_list`: UPDATE's
+/// new values, or INSERT's whole new row (defaults filled in), by `resno`
+/// (the target's attnum).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeAction {
+    pub match_kind: parser::ast::MergeMatchKind,
+    /// Insert, Update, Delete or Nothing.
+    pub command: parser::ast::CmdType,
+    pub override_: parser::ast::OverridingKind,
+    pub qual: Option<Expr>,
+    pub target_list: Vec<TargetEntry>,
 }
 
 /// `OnConflictAction` (DO SELECT isn't supported).
@@ -1151,6 +1184,11 @@ impl Query {
             join(n, &mut out);
         }
         out.extend(&self.jointree.quals);
+        out.extend(&self.merge_join_condition);
+        for a in &self.merge_action_list {
+            out.extend(&a.qual);
+            out.extend(a.target_list.iter().map(|t| &t.expr));
+        }
         out.extend(&self.having_qual);
         out.extend(&self.limit_offset);
         out.extend(&self.limit_count);
@@ -1189,6 +1227,11 @@ impl Query {
             join(n, &mut out);
         }
         out.extend(&mut self.jointree.quals);
+        out.extend(&mut self.merge_join_condition);
+        for a in &mut self.merge_action_list {
+            out.extend(&mut a.qual);
+            out.extend(a.target_list.iter_mut().map(|t| &mut t.expr));
+        }
         out.extend(&mut self.having_qual);
         out.extend(&mut self.limit_offset);
         out.extend(&mut self.limit_count);
@@ -1565,7 +1608,23 @@ pub enum Plan {
         children: Vec<InhChild>,
         /// INSERT ... ON CONFLICT.
         on_conflict: Option<Box<OnConflictPlan>>,
+        /// MERGE (`operation` Merge).
+        merge: Option<Box<MergePlan>>,
     },
+}
+
+/// MERGE in a ModifyTable. The child row is the target's columns (NULL
+/// when no target row matched), then the Vars `cols` (of the source and
+/// target system columns), then `source_present` if there is one, then
+/// `tableoid` (inheritance) and the target's `ctid`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergePlan {
+    pub actions: Vec<MergeAction>,
+    pub cols: Vec<(usize, i16)>,
+    /// Non-NULL exactly when a source row joined (NOT MATCHED BY SOURCE
+    /// actions only); `None` with those: the join condition rechecked.
+    pub source_present: Option<Expr>,
+    pub join_condition: Option<Expr>,
 }
 
 /// What an index scan reads: the index and its conditions.

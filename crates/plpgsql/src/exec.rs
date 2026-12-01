@@ -2071,7 +2071,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             self.set_found(r.processed != 0);
         }
         if into {
-            let mod_stmt = matches!(r.kind, SpiKind::Insert | SpiKind::Update | SpiKind::Delete);
+            let mod_stmt = matches!(
+                r.kind,
+                SpiKind::Insert | SpiKind::Update | SpiKind::Delete | SpiKind::Merge
+            );
             let level = if strict || mod_stmt {
                 Some(Severity::Error)
             } else {
@@ -2434,6 +2437,7 @@ fn query_kind(r: &SpiResult) -> &'static str {
         SpiKind::Insert => "INSERT",
         SpiKind::Update => "UPDATE",
         SpiKind::Delete => "DELETE",
+        SpiKind::Merge => "MERGE",
         _ => "utility",
     }
 }
@@ -2447,6 +2451,7 @@ fn command_tag(p: &SpiPlan) -> &'static str {
             qn::CmdType::Insert => "INSERT",
             qn::CmdType::Update => "UPDATE",
             qn::CmdType::Delete => "DELETE",
+            qn::CmdType::Merge => "MERGE",
             qn::CmdType::Select => "SELECT INTO",
         },
         Some(query::spi::SpiStmt::Utility(raw)) => match &raw.stmt {

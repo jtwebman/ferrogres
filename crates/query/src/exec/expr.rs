@@ -828,6 +828,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
         Expr::NextValue(n) => ExprState::NextValue(n.seqid, n.type_id),
+        // The ModifyTable puts the action's name in the row (key (0, 0)).
+        Expr::MergeSupportFunc(_) => ExprState::Slot(*layout.get(&(0, 0)).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "MergeSupportFunc found in non-merge plan node"
+            )
+        })?),
         Expr::Aggref(_) => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,

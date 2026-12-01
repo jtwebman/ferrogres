@@ -491,6 +491,14 @@ fn node(s: &mut Out, e: &Expr) {
             w!("{{NEXTVALUEEXPR :seqid {} :typeId {}}}", n.seqid, n.type_id);
         }
         Expr::Param(p) => param(s, p),
+        Expr::MergeSupportFunc(m) => {
+            w!(
+                "{{MERGESUPPORTFUNC :msftype {} :msfcollid {} :location {}}}",
+                m.msftype,
+                m.msfcollid,
+                m.location.0
+            );
+        }
         // Rejected wherever an expression is stored (DEFAULT, CHECK).
         Expr::Aggref(a) => {
             w!(
@@ -959,6 +967,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         CmdType::Update => 2,
         CmdType::Insert => 3,
         CmdType::Delete => 4,
+        CmdType::Merge => 5,
     };
     w!(
         "{{QUERY :commandType {cmd} :querySource 0 :canSetTag true :utilityStmt <> \

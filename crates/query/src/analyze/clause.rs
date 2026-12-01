@@ -363,6 +363,7 @@ impl ParseState<'_> {
             "HAVING" => ExprKind::Having,
             "FILTER" => ExprKind::Filter,
             "COPY FROM WHERE" => ExprKind::CopyWhere,
+            "WHEN" => ExprKind::MergeWhen,
             _ => ExprKind::Where,
         };
         let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;

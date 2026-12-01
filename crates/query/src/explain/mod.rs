@@ -999,6 +999,7 @@ impl<'a> Ex<'a> {
                         CmdType::Insert => "Insert",
                         CmdType::Update => "Update",
                         CmdType::Delete => "Delete",
+                        CmdType::Merge => "Merge",
                         CmdType::Select => "???",
                     };
                     (op.into(), "ModifyTable", None, Some(op))
@@ -1804,6 +1805,7 @@ impl<'a> Ex<'a> {
                 let op = match operation {
                     CmdType::Update => "Update",
                     CmdType::Delete => "Delete",
+                    CmdType::Merge => "Merge",
                     _ => "Insert",
                 };
                 self.out
@@ -1856,6 +1858,43 @@ impl<'a> Ex<'a> {
                 }
             }
             _ => {}
+        }
+        // show_modifytable_info: MERGE's rows by action.
+        if let Plan::ModifyTable {
+            merge: Some(_),
+            child,
+            ..
+        } = p
+            && self.opts.analyze
+            && let Some(st) = &self.stats
+            && let Some(i) = st.get(p)
+        {
+            let total = st.get(child).map_or(0.0, |c| c.ntuples);
+            let [ins, upd, del] = i.merged;
+            let skipped = total - ins - upd - del;
+            if self.out.format == Format::Text {
+                if total > 0.0 {
+                    let mut s = String::from("Tuples:");
+                    for (label, v) in [
+                        ("inserted", ins),
+                        ("updated", upd),
+                        ("deleted", del),
+                        ("skipped", skipped),
+                    ] {
+                        if v > 0.0 {
+                            s.push_str(&format!(" {label}={v:.0}"));
+                        }
+                    }
+                    self.out.indent_text();
+                    self.out.buf.push_str(&s);
+                    self.out.buf.push('\n');
+                }
+            } else {
+                self.out.float("Tuples Inserted", None, ins, 0);
+                self.out.float("Tuples Updated", None, upd, 0);
+                self.out.float("Tuples Deleted", None, del, 0);
+                self.out.float("Tuples Skipped", None, skipped, 0);
+            }
         }
     }
 

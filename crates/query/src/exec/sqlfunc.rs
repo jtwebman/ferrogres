@@ -297,6 +297,7 @@ impl Body {
             let what = match query.command_type {
                 CmdType::Insert => "INSERT",
                 CmdType::Update => "UPDATE",
+                CmdType::Merge => "MERGE",
                 _ => "DELETE",
             };
             return Err(error!(
