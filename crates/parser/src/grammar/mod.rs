@@ -26,9 +26,18 @@
 //! `tools/stock_check.py` compares this grammar with a stock server over the
 //! regression suite and regenerates the test data.
 
+mod alter;
+mod common;
+mod create;
+mod ddl;
+mod dml;
 mod expr;
+mod func;
+mod misc;
+mod obj;
 mod select;
 mod stmt;
+mod xmljson;
 
 use std::collections::VecDeque;
 
@@ -50,9 +59,15 @@ pub fn raw_parser(
         ts: TokenStream::new(sql, opts),
         buf: VecDeque::new(),
         last: (0, 0),
+        create_loc: -1,
         notices,
     };
     p.stmtmulti()
+}
+
+/// An ERROR with a msgid chosen at run time (`error!` needs a literal).
+pub(crate) fn errmsg(code: errors::SqlState, msg: &'static str, args: Vec<errors::Arg>) -> PgError {
+    PgError::new(errors::Severity::Error, code, msg, args)
 }
 
 /// A token's kind without its payload, cheap to copy and match on.
@@ -179,6 +194,8 @@ pub(crate) struct Parser<'a, 'n> {
     /// Span of the most recently lexed token: bison's `yylloc`, where
     /// `parser_yyerror` errors from grammar actions point.
     last: (usize, usize),
+    /// Location of the current CREATE keyword (for errors at @1).
+    create_loc: Loc,
     notices: &'n mut Vec<PgError>,
 }
 

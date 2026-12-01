@@ -181,6 +181,10 @@ pub(crate) fn func_call(
         funcname,
         args,
         agg_order: Vec::new(),
+        agg_filter: None,
+        over: None,
+        ignore_nulls: NO_NULLTREATMENT,
+        agg_within_group: false,
         agg_star: false,
         agg_distinct: false,
         func_variadic: false,
@@ -352,7 +356,7 @@ impl Parser<'_, '_> {
     }
 
     /// any_operator: all_Op | ColId '.' any_operator
-    fn any_operator(&mut self) -> Result<Vec<String>> {
+    pub(crate) fn any_operator(&mut self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         loop {
             self.fill(0)?;
@@ -1032,7 +1036,7 @@ impl Parser<'_, '_> {
                     };
                     return Ok(string_const_cast(s, sloc, tn));
                 }
-                Ok(Node::FuncCall(Box::new(fc)))
+                self.func_expr_suffix(fc)
             }
             _ if is_col_id(t) => self.column_ref(name, ind, loc),
             _ => self.syntax_error(),
@@ -1137,7 +1141,9 @@ impl Parser<'_, '_> {
             | K::TRIM
             | K::OVERLAY
             | K::TREAT
-            | K::NORMALIZE => self.tok_n(1)? == T::Ch('('),
+            | K::NORMALIZE
+            | K::GROUPING
+            | K::MERGE_ACTION => self.tok_n(1)? == T::Ch('('),
             _ => false,
         })
     }
@@ -1196,6 +1202,11 @@ impl Parser<'_, '_> {
                 let e = self.a_expr()?;
                 sys_func("pg_collation_for", vec![e], sql, loc)
             }
+            K::GROUPING => Node::GroupingFunc(GroupingFunc {
+                args: self.expr_list()?,
+                location: loc,
+            }),
+            K::MERGE_ACTION => Node::MergeSupportFunc(MergeSupportFunc { location: loc }),
             K::COALESCE => Node::CoalesceExpr(CoalesceExpr {
                 args: self.expr_list()?,
                 location: loc,
@@ -1656,5 +1667,138 @@ impl Parser<'_, '_> {
             v.push(int_const(n, nloc));
         }
         Ok(v)
+    }
+}
+
+impl Parser<'_, '_> {
+    /// func_expr after func_application: within_group_clause filter_clause
+    /// null_treatment over_clause.
+    pub(crate) fn func_expr_suffix(&mut self, mut fc: FuncCall) -> Result<Node> {
+        if self.kw(K::WITHIN)? {
+            let wloc = self.skip()?;
+            self.expect_kw(K::GROUP_P)?;
+            self.expect(T::Ch('('))?;
+            let order = self.sort_clause()?;
+            self.expect(T::Ch(')'))?;
+            let msg = if !fc.agg_order.is_empty() {
+                Some("cannot use multiple ORDER BY clauses with WITHIN GROUP")
+            } else if fc.agg_distinct {
+                Some("cannot use DISTINCT with WITHIN GROUP")
+            } else if fc.func_variadic {
+                Some("cannot use VARIADIC with WITHIN GROUP")
+            } else {
+                None
+            };
+            if let Some(m) = msg {
+                // Raised when func_expr is reduced, after the whole call.
+                self.filter_clause()?;
+                self.null_treatment()?;
+                self.over_clause()?;
+                return Err(errmsg(errors::sqlstate::SYNTAX_ERROR, m, Vec::new()).position(self.pos(wloc)));
+            }
+            fc.agg_order = order;
+            fc.agg_within_group = true;
+        }
+        fc.agg_filter = self.filter_clause()?;
+        fc.ignore_nulls = self.null_treatment()?;
+        fc.over = self.over_clause()?;
+        Ok(Node::FuncCall(Box::new(fc)))
+    }
+
+    /// null_treatment: IGNORE NULLS | RESPECT NULLS
+    fn null_treatment(&mut self) -> Result<i32> {
+        if matches!(self.tok()?, T::Kw(K::IGNORE_P | K::RESPECT_P)) {
+            let ignore = self.next()?.kind == TokenKind::Keyword(K::IGNORE_P);
+            self.expect_kw(K::NULLS_P)?;
+            return Ok(if ignore {
+                PARSER_IGNORE_NULLS
+            } else {
+                PARSER_RESPECT_NULLS
+            });
+        }
+        Ok(NO_NULLTREATMENT)
+    }
+
+    /// filter_clause: FILTER '(' WHERE a_expr ')'
+    pub(crate) fn filter_clause(&mut self) -> Result<Option<Node>> {
+        if !self.eat_kw(K::FILTER)? {
+            return Ok(None);
+        }
+        self.expect(T::Ch('('))?;
+        self.expect_kw(K::WHERE)?;
+        let e = self.a_expr()?;
+        self.expect(T::Ch(')'))?;
+        Ok(Some(e))
+    }
+
+    /// over_clause: OVER window_specification | OVER ColId
+    pub(crate) fn over_clause(&mut self) -> Result<Option<Box<WindowDef>>> {
+        if !self.eat_kw(K::OVER)? {
+            return Ok(None);
+        }
+        if self.tok()? == T::Ch('(') {
+            return Ok(Some(Box::new(self.window_specification()?)));
+        }
+        let (name, location) = self.col_id_loc()?;
+        Ok(Some(Box::new(WindowDef {
+            name: Some(name),
+            frame_options: FRAMEOPTION_DEFAULTS,
+            location,
+            ..WindowDef::default()
+        })))
+    }
+
+    /// Does func_expr_windowless start here?
+    pub(crate) fn func_expr_windowless_start(&mut self) -> Result<bool> {
+        let t = self.tok()?;
+        let n = self.tok_n(1)?;
+        if let T::Kw(k) = t {
+            if self.common_subexpr_start(k)? {
+                return Ok(true);
+            }
+            if matches!(k, K::JSON_OBJECTAGG | K::JSON_ARRAYAGG) && n == T::Ch('(') {
+                return Ok(true);
+            }
+        }
+        Ok((is_type_function_name(t) && n == T::Ch('(')) || (is_col_id(t) && n == T::Ch('.')))
+    }
+
+    /// func_expr_windowless: func_application | func_expr_common_subexpr | json_aggregate_func
+    pub(crate) fn func_expr_windowless(&mut self) -> Result<Node> {
+        if let T::Kw(k) = self.tok()? {
+            if self.common_subexpr_start(k)? {
+                return self.func_expr_common_subexpr();
+            }
+            if matches!(k, K::JSON_OBJECTAGG | K::JSON_ARRAYAGG) && self.tok_n(1)? == T::Ch('(') {
+                return self.json_aggregate_func();
+            }
+        }
+        let loc = self.loc()?;
+        let name = self.func_name_list()?;
+        let (fc, _, _) = self.func_application(name, loc)?;
+        Ok(Node::FuncCall(Box::new(fc)))
+    }
+
+    /// SimpleTypename (not ConstTypename).
+    pub(crate) fn simple_typename_pub(&mut self) -> Result<TypeName> {
+        self.simple_typename(false)
+    }
+
+    /// AexprConst
+    pub(crate) fn aexpr_const(&mut self) -> Result<Node> {
+        match self.tok()? {
+            T::IConst(_) | T::FConst | T::SConst | T::BConst | T::XConst => self.c_expr(),
+            T::Kw(K::TRUE_P | K::FALSE_P | K::NULL_P) => self.c_expr(),
+            T::Kw(k) if self.const_typename_start(k)? => self.const_typename_literal(),
+            t if is_type_function_name(t) || is_col_id(t) => {
+                // func_name Sconst | func_name '(' func_arg_list ')' Sconst
+                let n = self.name_expr()?;
+                match n {
+                    Node::TypeCast(_) => Ok(n),
+                    _ => self.syntax_error(),
+                }
+            }
+            _ => self.syntax_error(),
+        }
     }
 }

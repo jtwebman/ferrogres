@@ -456,7 +456,8 @@ fn statements() {
     let Stmt::Drop(d) = one("drop table if exists a, b.c cascade") else {
         panic!()
     };
-    assert_eq!(d.objects, [vec!["a"], vec!["b", "c"]]);
+    let s = |v: &[&str]| Node::List(v.iter().map(|s| Node::String(s.to_string())).collect());
+    assert_eq!(d.objects, [s(&["a"]), s(&["b", "c"])]);
     assert!(d.missing_ok && d.behavior == DropBehavior::Cascade);
     let Stmt::Transaction(t) = one("begin isolation level repeatable read read only") else {
         panic!()

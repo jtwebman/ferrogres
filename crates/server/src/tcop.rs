@@ -498,7 +498,7 @@ impl Session {
             Tk::Begin | Tk::Start => {
                 self.xact.begin_block();
                 for o in &t.options {
-                    self.set_var(&o.defname, &[&o.arg], Action::Local)?;
+                    self.set_var(&o.defname, &o.arg.iter().collect::<Vec<_>>(), Action::Local)?;
                 }
                 if t.kind == Tk::Begin {
                     "BEGIN"
@@ -614,7 +614,7 @@ impl Session {
                 };
                 for a in &s.args {
                     if let Node::DefElem(d) = a {
-                        self.set_var(&format!("{prefix}{}", d.defname), &[&d.arg], action)?;
+                        self.set_var(&format!("{prefix}{}", d.defname), &d.arg.iter().collect::<Vec<_>>(), action)?;
                     }
                 }
                 Ok(())

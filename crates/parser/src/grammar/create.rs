@@ -7,6 +7,15 @@ use super::common::{defelem, range_var};
 use super::*;
 use errors::sqlstate;
 
+fn table(relation: RangeVar, columns: Vec<String>, where_clause: Option<Node>) -> PublicationTable {
+    PublicationTable {
+        relation,
+        where_clause,
+        columns,
+        except: false,
+    }
+}
+
 const TRIGGER_FIRES_ON_ORIGIN: u8 = b'O';
 const TRIGGER_FIRES_ALWAYS: u8 = b'A';
 const TRIGGER_FIRES_ON_REPLICA: u8 = b'R';
@@ -293,7 +302,7 @@ impl Parser<'_, '_> {
         };
         let mut actions = Vec::new();
         if self.eat_kw(K::NOTHING)? {
-        } else if self.tok()? == T::Ch('(') && !self.select_start_at(1)? {
+        } else if self.tok()? == T::Ch('(') {
             self.skip()?;
             loop {
                 if !matches!(self.tok()?, T::Ch(';' | ')')) {
@@ -316,15 +325,6 @@ impl Parser<'_, '_> {
             actions,
             replace,
         })))
-    }
-
-    /// Does the token at `n` start a select_with_parens / simple_select?
-    fn select_start_at(&mut self, n: usize) -> Result<bool> {
-        Ok(match self.tok_n(n)? {
-            T::Kw(K::SELECT | K::TABLE | K::WITH) | T::Ch('(') => true,
-            T::Kw(K::VALUES) => self.tok_n(n + 1)? == T::Ch('('),
-            _ => false,
-        })
     }
 
     /// RuleActionStmt: SelectStmt | InsertStmt | UpdateStmt | DeleteStmt | NotifyStmt
@@ -797,12 +797,6 @@ impl Parser<'_, '_> {
                 name: None,
                 pubtable: None,
                 location: -1,
-            };
-            let table = |relation, columns, where_clause| PublicationTable {
-                relation,
-                where_clause,
-                columns,
-                except: false,
             };
             match self.tok()? {
                 T::Kw(K::TABLE) => {

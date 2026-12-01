@@ -43,7 +43,7 @@ struct KeyAction {
 impl Parser<'_, '_> {
     /// Everything starting with CREATE.
     pub(crate) fn create_stmt(&mut self) -> Result<Stmt> {
-        self.expect_kw(K::CREATE)?;
+        self.create_loc = self.expect_kw(K::CREATE)?;
         let replace = if self.kw(K::OR)? {
             self.skip()?;
             self.expect_kw(K::REPLACE)?;
@@ -188,16 +188,7 @@ impl Parser<'_, '_> {
                 s.partbound = Some(self.partition_bound_spec()?);
             }
             T::Ch('(') if !self.ctas_column_list()? => {
-                self.skip()?;
-                if self.tok()? != T::Ch(')') {
-                    loop {
-                        s.table_elts.push(self.table_element()?);
-                        if !self.eat(T::Ch(','))? {
-                            break;
-                        }
-                    }
-                }
-                self.expect(T::Ch(')'))?;
+                s.table_elts = self.paren_table_element_list()?;
                 if self.eat_kw(K::INHERITS)? {
                     self.expect(T::Ch('('))?;
                     s.inh_relations = self.qualified_name_list()?;
@@ -214,6 +205,22 @@ impl Parser<'_, '_> {
         s.oncommit = self.on_commit_option()?;
         s.tablespacename = self.opt_table_space()?;
         Ok(Stmt::Create(Box::new(s)))
+    }
+
+    /// '(' OptTableElementList ')'
+    pub(crate) fn paren_table_element_list(&mut self) -> Result<Vec<TableElt>> {
+        self.expect(T::Ch('('))?;
+        let mut v = Vec::new();
+        if self.tok()? != T::Ch(')') {
+            loop {
+                v.push(self.table_element()?);
+                if !self.eat(T::Ch(','))? {
+                    break;
+                }
+            }
+        }
+        self.expect(T::Ch(')'))?;
+        Ok(v)
     }
 
     /// At '(' after CREATE TABLE name: is it CTAS's opt_column_list?
@@ -795,13 +802,13 @@ impl Parser<'_, '_> {
                 (T::Kw(K::DEFERRABLE), _) => CAS_DEFERRABLE,
                 (T::Kw(K::INITIALLY), T::Kw(K::IMMEDIATE)) => CAS_INITIALLY_IMMEDIATE,
                 (T::Kw(K::INITIALLY), T::Kw(K::DEFERRED)) => CAS_INITIALLY_DEFERRED,
-                (T::Kw(K::INITIALLY), _) => {
-                    self.skip()?;
-                    return self.syntax_error();
-                }
                 (T::Kw(K::NOT), T::Kw(K::VALID)) => CAS_NOT_VALID,
                 (T::Kw(K::NO), T::Kw(K::INHERIT)) => CAS_NO_INHERIT,
                 (T::Kw(K::NOT), T::Kw(K::ENFORCED)) => CAS_NOT_ENFORCED,
+                (T::Kw(K::INITIALLY | K::NOT | K::NO), _) => {
+                    self.skip()?;
+                    return self.syntax_error();
+                }
                 (T::Kw(K::ENFORCED), _) => CAS_ENFORCED,
                 _ => return Ok((bits, first)),
             };
@@ -859,7 +866,7 @@ impl Parser<'_, '_> {
         set(&mut not_valid, false);
         set(&mut is_enforced, true);
         let err = |msg: &'static str| -> PgError {
-            errors::error!(sqlstate::FEATURE_NOT_SUPPORTED, msg, what.to_owned())
+            errmsg(sqlstate::FEATURE_NOT_SUPPORTED, msg, errors::args![what.to_owned()])
                 .position(self.pos(loc))
         };
         if bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0 {
@@ -1238,7 +1245,7 @@ impl Parser<'_, '_> {
                                 } else {
                                     "remainder for hash partition provided more than once"
                                 };
-                                return Err(errors::error!(sqlstate::DUPLICATE_OBJECT, msg)
+                                return Err(errmsg(sqlstate::DUPLICATE_OBJECT, msg, Vec::new())
                                     .position(self.pos(oloc)));
                             }
                             *slot = v;
@@ -1262,7 +1269,7 @@ impl Parser<'_, '_> {
                     (b.remainder, "remainder for hash partition must be specified"),
                 ] {
                     if v == -1 {
-                        return Err(errors::error!(sqlstate::SYNTAX_ERROR, msg)
+                        return Err(errmsg(sqlstate::SYNTAX_ERROR, msg, Vec::new())
                             .position(self.pos(vloc)));
                     }
                 }

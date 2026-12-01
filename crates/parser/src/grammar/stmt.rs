@@ -134,11 +134,7 @@ impl Parser<'_, '_> {
     /// transaction_mode_item
     fn transaction_mode_item(&mut self) -> Result<DefElem> {
         let location = self.loc()?;
-        let elem = |defname: &str, arg| DefElem {
-            defname: defname.into(),
-            arg,
-            location,
-        };
+        let elem = |defname: &str, arg| super::common::defelem(defname, Some(arg), location);
         Ok(match self.tok()? {
             T::Kw(K::ISOLATION) => {
                 self.skip()?;
@@ -370,12 +366,6 @@ impl Parser<'_, '_> {
     /// generic_set after var_name.
     fn generic_set_rest(&mut self, name: String) -> Result<VariableSetStmt> {
         use VariableSetKind as V;
-| var_name FROM CURRENT_P
-        let name = self.var_name()?;
-        if self.eat_kw(K::FROM)? {
-            self.expect_kw(K::CURRENT_P)?;
-            return Ok(set_stmt(V::Current, &name, Vec::new(), -1));
-        }
         if !self.eat_kw(K::TO)? {
             self.expect(T::Ch('='))?;
         }

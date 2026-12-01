@@ -254,24 +254,6 @@ impl Parser<'_, '_> {
         })))
     }
 
-    /// AlterFunctionStmt, at FUNCTION / PROCEDURE / ROUTINE (after ALTER).
-    pub(crate) fn alter_function_stmt(&mut self, objtype: ObjectType) -> Result<Stmt> {
-        let func = self.function_with_argtypes()?;
-        let mut actions = Vec::new();
-        while let Some(d) = self.common_func_opt_item()? {
-            actions.push(d);
-        }
-        if actions.is_empty() {
-            return self.syntax_error();
-        }
-        self.eat_kw(K::RESTRICT)?;
-        Ok(Stmt::AlterFunction(Box::new(AlterFunctionStmt {
-            objtype,
-            func,
-            actions,
-        })))
-    }
-
     /// DefineStmt for CREATE [OR REPLACE] AGGREGATE, at AGGREGATE.
     pub(crate) fn create_aggregate_stmt(&mut self, replace: bool) -> Result<Stmt> {
         self.expect_kw(K::AGGREGATE)?;

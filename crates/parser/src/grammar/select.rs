@@ -7,7 +7,7 @@
 //! [`Parser::paren`] and [`Parser::from_paren`] do the same by parsing a
 //! parenthesized group first and deciding from the token after it.
 
-use super::expr::{P_UMINUS, Top, a_expr_node, do_negate, int_const, starts_expr, sublink};
+use super::expr::{P_UMINUS, Top, a_const, a_expr_node, do_negate, int_const, starts_expr, sublink};
 use super::*;
 
 /// A parenthesized group in an expression (short-lived, so unboxed).
@@ -42,7 +42,16 @@ struct SelectLimit {
 fn select_continues(t: T) -> bool {
     matches!(
         t,
-        T::Kw(K::UNION | K::INTERSECT | K::EXCEPT | K::ORDER | K::LIMIT | K::OFFSET | K::FETCH)
+        T::Kw(
+            K::UNION
+                | K::INTERSECT
+                | K::EXCEPT
+                | K::ORDER
+                | K::LIMIT
+                | K::OFFSET
+                | K::FETCH
+                | K::FOR
+        )
     )
 }
 
@@ -57,10 +66,10 @@ fn setop_prec(t: T) -> Option<u8> {
 // Methods are named after gram.y nonterminals, `from_list` included.
 #[allow(clippy::wrong_self_convention)]
 impl Parser<'_, '_> {
-    /// Does the current token start a simple_select (in a parenthesized context)?
+    /// Does the current token start a select_no_parens (in a parenthesized context)?
     pub(crate) fn select_start(&mut self) -> Result<bool> {
         Ok(match self.tok()? {
-            T::Kw(K::SELECT | K::TABLE) => true,
+            T::Kw(K::SELECT | K::TABLE | K::WITH) | T::WithLa => true,
             T::Kw(K::VALUES) => self.tok_n(1)? == T::Ch('('),
             _ => false,
         })
@@ -68,8 +77,134 @@ impl Parser<'_, '_> {
 
     /// SelectStmt: select_no_parens | select_with_parens
     pub(crate) fn select_stmt(&mut self) -> Result<SelectStmt> {
+        let with = self.opt_with_clause()?;
         let first = self.select_clause()?;
-        self.select_rest(first)
+        self.select_rest_with(first, with)
+    }
+
+    /// A top-level statement starting with SELECT, VALUES, TABLE, '(' or
+    /// WITH (which can also head INSERT, UPDATE, DELETE, MERGE).
+    pub(crate) fn select_or_with_stmt(&mut self) -> Result<Stmt> {
+        let with = self.opt_with_clause()?;
+        if with.is_some() {
+            match self.tok()? {
+                T::Kw(K::INSERT) => return Ok(Stmt::Insert(Box::new(self.insert_stmt(with)?))),
+                T::Kw(K::UPDATE) => return Ok(Stmt::Update(Box::new(self.update_stmt(with)?))),
+                T::Kw(K::DELETE_P) => return Ok(Stmt::Delete(Box::new(self.delete_stmt(with)?))),
+                T::Kw(K::MERGE) => return Ok(Stmt::Merge(Box::new(self.merge_stmt(with)?))),
+                _ => {}
+            }
+        }
+        let first = self.select_clause()?;
+        Ok(Stmt::Select(Box::new(self.select_rest_with(first, with)?)))
+    }
+
+    /// SelectStmt only (DECLARE CURSOR, VIEW, ...).
+    pub(crate) fn select_or_with_select(&mut self) -> Result<SelectStmt> {
+        self.select_stmt()
+    }
+
+    /// opt_with_clause
+    pub(crate) fn opt_with_clause(&mut self) -> Result<Option<WithClause>> {
+        if !matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) {
+            return Ok(None);
+        }
+        let location = self.skip()?;
+        let recursive = self.eat_kw(K::RECURSIVE)?;
+        let mut ctes = Vec::new();
+        loop {
+            ctes.push(self.common_table_expr()?);
+            if !self.eat(T::Ch(','))? {
+                break;
+            }
+        }
+        Ok(Some(WithClause {
+            ctes,
+            recursive,
+            location,
+        }))
+    }
+
+    /// common_table_expr
+    fn common_table_expr(&mut self) -> Result<CommonTableExpr> {
+        let (ctename, location) = self.col_id_loc()?;
+        let aliascolnames = self.opt_column_list()?;
+        self.expect_kw(K::AS)?;
+        let ctematerialized = match self.tok()? {
+            T::Kw(K::MATERIALIZED) => {
+                self.skip()?;
+                CTEMaterialize::Always
+            }
+            T::Kw(K::NOT) => {
+                self.skip()?;
+                self.expect_kw(K::MATERIALIZED)?;
+                CTEMaterialize::Never
+            }
+            _ => CTEMaterialize::Default,
+        };
+        self.expect(T::Ch('('))?;
+        let ctequery = self.preparable_stmt()?;
+        self.expect(T::Ch(')'))?;
+        let search_clause = if self.kw(K::SEARCH)? {
+            let location = self.skip()?;
+            let breadth = if self.eat_kw(K::BREADTH)? {
+                true
+            } else {
+                self.expect_kw(K::DEPTH)?;
+                false
+            };
+            self.expect_kw(K::FIRST_P)?;
+            self.expect_kw(K::BY)?;
+            let search_col_list = self.column_list()?;
+            self.expect_kw(K::SET)?;
+            let search_seq_column = self.col_id()?;
+            Some(CTESearchClause {
+                search_col_list,
+                search_breadth_first: breadth,
+                search_seq_column,
+                location,
+            })
+        } else {
+            None
+        };
+        let cycle_clause = if self.kw(K::CYCLE)? {
+            let location = self.skip()?;
+            let cycle_col_list = self.column_list()?;
+            self.expect_kw(K::SET)?;
+            let cycle_mark_column = self.col_id()?;
+            let (value, default) = if self.eat_kw(K::TO)? {
+                let v = self.aexpr_const()?;
+                self.expect_kw(K::DEFAULT)?;
+                let d = self.aexpr_const()?;
+                (v, d)
+            } else {
+                (
+                    a_const(Some(Value::Boolean(true)), -1),
+                    a_const(Some(Value::Boolean(false)), -1),
+                )
+            };
+            self.expect_kw(K::USING)?;
+            let cycle_path_column = self.col_id()?;
+            Some(CTECycleClause {
+                cycle_col_list,
+                cycle_mark_column,
+                cycle_mark_value: Some(value),
+                cycle_mark_default: Some(default),
+                cycle_path_column,
+                location,
+            })
+        } else {
+            None
+        };
+        Ok(CommonTableExpr {
+            ctename,
+            aliascolnames,
+            ctematerialized,
+            ctequery: Box::new(ctequery),
+            search_clause,
+            cycle_clause,
+            location,
+        })
     }
 
     /// select_with_parens: '(' select_no_parens ')' | '(' select_with_parens ')'
@@ -89,18 +224,94 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// The rest of select_no_parens after its first select_clause: set
-    /// operations, then ORDER BY and LIMIT/OFFSET (insertSelectOptions).
+    /// The rest of select_no_parens after its first select_clause.
     pub(crate) fn select_rest(&mut self, first: SelectStmt) -> Result<SelectStmt> {
+        self.select_rest_with(first, None)
+    }
+
+    /// The rest of select_no_parens after its first select_clause: set
+    /// operations, then ORDER BY, locking and LIMIT/OFFSET (insertSelectOptions).
+    fn select_rest_with(&mut self, first: SelectStmt, with: Option<WithClause>) -> Result<SelectStmt> {
         let mut s = self.setop(first, 0)?;
         let sort = if self.tok()? == T::Kw(K::ORDER) {
             self.sort_clause()?
         } else {
             Vec::new()
         };
-        let limit = self.opt_select_limit()?;
-        self.insert_select_options(&mut s, sort, limit)?;
+        let mut locking = Vec::new();
+        let limit = if self.kw(K::FOR)? {
+            locking = self.for_locking_clause()?;
+            self.opt_select_limit()?
+        } else {
+            let l = self.opt_select_limit()?;
+            if l.is_some() && self.kw(K::FOR)? {
+                locking = self.for_locking_clause()?;
+            }
+            l
+        };
+        self.insert_select_options(&mut s, sort, locking, limit, with)?;
         Ok(s)
+    }
+
+    /// for_locking_clause: for_locking_item+ | FOR READ ONLY
+    fn for_locking_clause(&mut self) -> Result<Vec<LockingClause>> {
+        if self.tok_n(1)? == T::Kw(K::READ) {
+            self.skip()?;
+            self.skip()?;
+            self.expect_kw(K::ONLY)?;
+            return Ok(Vec::new());
+        }
+        let mut v = Vec::new();
+        while self.kw(K::FOR)? {
+            let strength = self.for_locking_strength()?;
+            let locked_rels = if self.eat_kw(K::OF)? {
+                self.qualified_name_list()?
+            } else {
+                Vec::new()
+            };
+            let wait_policy = if self.eat_kw(K::NOWAIT)? {
+                LockWaitPolicy::Error
+            } else if self.kw(K::SKIP)? {
+                self.skip()?;
+                self.expect_kw(K::LOCKED)?;
+                LockWaitPolicy::Skip
+            } else {
+                LockWaitPolicy::Block
+            };
+            v.push(LockingClause {
+                locked_rels,
+                strength,
+                wait_policy,
+            });
+        }
+        Ok(v)
+    }
+
+    /// for_locking_strength, at FOR.
+    pub(crate) fn for_locking_strength(&mut self) -> Result<LockClauseStrength> {
+        self.expect_kw(K::FOR)?;
+        Ok(match self.tok()? {
+            T::Kw(K::UPDATE) => {
+                self.skip()?;
+                LockClauseStrength::ForUpdate
+            }
+            T::Kw(K::NO) => {
+                self.skip()?;
+                self.expect_kw(K::KEY)?;
+                self.expect_kw(K::UPDATE)?;
+                LockClauseStrength::ForNoKeyUpdate
+            }
+            T::Kw(K::SHARE) => {
+                self.skip()?;
+                LockClauseStrength::ForShare
+            }
+            T::Kw(K::KEY) => {
+                self.skip()?;
+                self.expect_kw(K::SHARE)?;
+                LockClauseStrength::ForKeyShare
+            }
+            _ => return self.syntax_error(),
+        })
     }
 
     /// `select_clause UNION|INTERSECT|EXCEPT set_quantifier select_clause`,
@@ -141,7 +352,9 @@ impl Parser<'_, '_> {
         &mut self,
         s: &mut SelectStmt,
         sort: Vec<SortBy>,
+        locking: Vec<LockingClause>,
         limit: Option<SelectLimit>,
+        with: Option<WithClause>,
     ) -> Result<()> {
         use errors::sqlstate::SYNTAX_ERROR;
         if !sort.is_empty() {
@@ -154,34 +367,58 @@ impl Parser<'_, '_> {
             }
             s.sort_clause = sort;
         }
-        let Some(limit) = limit else { return Ok(()) };
-        if let Some(off) = limit.offset {
-            if s.limit_offset.is_some() {
+        s.locking_clause.extend(locking);
+        if let Some(limit) = limit {
+            if let Some(off) = limit.offset {
+                if s.limit_offset.is_some() {
+                    return Err(
+                        errors::error!(SYNTAX_ERROR, "multiple OFFSET clauses not allowed")
+                            .position(self.pos(limit.offset_loc)),
+                    );
+                }
+                s.limit_offset = Some(off);
+            }
+            if let Some(count) = limit.count {
+                if s.limit_count.is_some() {
+                    return Err(
+                        errors::error!(SYNTAX_ERROR, "multiple LIMIT clauses not allowed")
+                            .position(self.pos(limit.count_loc)),
+                    );
+                }
+                s.limit_count = Some(count);
+            }
+            if limit.with_ties {
+                if s.sort_clause.is_empty() {
+                    return Err(errors::error!(
+                        SYNTAX_ERROR,
+                        "WITH TIES cannot be specified without ORDER BY clause"
+                    )
+                    .position(self.pos(limit.option_loc)));
+                }
+                if s
+                    .locking_clause
+                    .iter()
+                    .any(|l| l.wait_policy == LockWaitPolicy::Skip)
+                {
+                    return Err(errors::error!(
+                        SYNTAX_ERROR,
+                        "%s and %s options cannot be used together",
+                        "SKIP LOCKED",
+                        "WITH TIES"
+                    )
+                    .position(self.pos(limit.option_loc)));
+                }
+                s.limit_option = LimitOption::WithTies;
+            }
+        }
+        if let Some(w) = with {
+            if s.with_clause.is_some() {
                 return Err(
-                    errors::error!(SYNTAX_ERROR, "multiple OFFSET clauses not allowed")
-                        .position(self.pos(limit.offset_loc)),
+                    errors::error!(SYNTAX_ERROR, "multiple WITH clauses not allowed")
+                        .position(self.pos(w.location)),
                 );
             }
-            s.limit_offset = Some(off);
-        }
-        if let Some(count) = limit.count {
-            if s.limit_count.is_some() {
-                return Err(
-                    errors::error!(SYNTAX_ERROR, "multiple LIMIT clauses not allowed")
-                        .position(self.pos(limit.count_loc)),
-                );
-            }
-            s.limit_count = Some(count);
-        }
-        if limit.with_ties {
-            if s.sort_clause.is_empty() {
-                return Err(errors::error!(
-                    SYNTAX_ERROR,
-                    "WITH TIES cannot be specified without ORDER BY clause"
-                )
-                .position(self.pos(limit.option_loc)));
-            }
-            s.limit_option = LimitOption::WithTies;
+            s.with_clause = Some(w);
         }
         Ok(())
     }
@@ -210,6 +447,19 @@ impl Parser<'_, '_> {
                         s.target_list = self.target_list()?;
                     }
                 }
+                if self.kw(K::INTO)? {
+                    self.skip()?;
+                    let rel = self.opt_temp_table_name()?;
+                    s.into_clause = Some(Box::new(IntoClause {
+                        rel,
+                        col_names: Vec::new(),
+                        access_method: None,
+                        options: Vec::new(),
+                        on_commit: OnCommitAction::Noop,
+                        table_space_name: None,
+                        skip_data: false,
+                    }));
+                }
                 if self.eat_kw(K::FROM)? {
                     s.from_clause = self.from_list()?;
                 }
@@ -219,10 +469,22 @@ impl Parser<'_, '_> {
                     if !self.eat_kw(K::ALL)? {
                         s.group_distinct = self.eat_kw(K::DISTINCT)?;
                     }
-                    s.group_clause = self.expr_list()?;
+                    s.group_clause = self.group_by_list()?;
                 }
                 if self.eat_kw(K::HAVING)? {
                     s.having_clause = Some(self.a_expr()?);
+                }
+                if self.eat_kw(K::WINDOW)? {
+                    loop {
+                        let name = self.col_id()?;
+                        self.expect_kw(K::AS)?;
+                        let mut w = self.window_specification()?;
+                        w.name = Some(name);
+                        s.window_clause.push(w);
+                        if !self.eat(T::Ch(','))? {
+                            break;
+                        }
+                    }
                 }
             }
             T::Kw(K::VALUES) => {
@@ -255,6 +517,225 @@ impl Parser<'_, '_> {
         Ok(s)
     }
 
+    /// OptTempTableName
+    fn opt_temp_table_name(&mut self) -> Result<RangeVar> {
+        let persistence = match self.tok()? {
+            T::Kw(K::TEMPORARY | K::TEMP | K::LOCAL | K::GLOBAL | K::UNLOGGED) => {
+                let p = self.opt_temp()?;
+                self.eat_kw(K::TABLE)?;
+                p
+            }
+            T::Kw(K::TABLE) => {
+                self.skip()?;
+                RELPERSISTENCE_PERMANENT
+            }
+            _ => RELPERSISTENCE_PERMANENT,
+        };
+        let mut r = self.qualified_name()?;
+        r.relpersistence = persistence;
+        Ok(r)
+    }
+
+    /// group_by_list
+    fn group_by_list(&mut self) -> Result<Vec<Node>> {
+        let mut v = vec![self.group_by_item()?];
+        while self.eat(T::Ch(','))? {
+            v.push(self.group_by_item()?);
+        }
+        Ok(v)
+    }
+
+    /// group_by_item: a_expr | '(' ')' | CUBE/ROLLUP '(' expr_list ')' | GROUPING SETS '(' group_by_list ')'
+    fn group_by_item(&mut self) -> Result<Node> {
+        let location = self.loc()?;
+        let n = self.tok_n(1)?;
+        let gs = |kind, content| {
+            Node::GroupingSet(GroupingSet {
+                kind,
+                content,
+                location,
+            })
+        };
+        match self.tok()? {
+            T::Ch('(') if n == T::Ch(')') => {
+                self.skip()?;
+                self.skip()?;
+                Ok(gs(GroupingSetKind::Empty, Vec::new()))
+            }
+            T::Kw(k @ (K::CUBE | K::ROLLUP)) if n == T::Ch('(') => {
+                self.skip()?;
+                self.skip()?;
+                let v = self.expr_list()?;
+                self.expect(T::Ch(')'))?;
+                let kind = if k == K::CUBE {
+                    GroupingSetKind::Cube
+                } else {
+                    GroupingSetKind::Rollup
+                };
+                Ok(gs(kind, v))
+            }
+            T::Kw(K::GROUPING) if n == T::Kw(K::SETS) => {
+                self.skip()?;
+                self.skip()?;
+                self.expect(T::Ch('('))?;
+                let v = self.group_by_list()?;
+                self.expect(T::Ch(')'))?;
+                Ok(gs(GroupingSetKind::Sets, v))
+            }
+            _ => self.a_expr(),
+        }
+    }
+
+    /// window_specification: '(' [existing name] [PARTITION BY ...] [ORDER BY ...] [frame] ')'
+    pub(crate) fn window_specification(&mut self) -> Result<WindowDef> {
+        let location = self.expect(T::Ch('('))?;
+        let t = self.tok()?;
+        let refname = if is_col_id(t) && !matches!(t, T::Kw(K::PARTITION | K::RANGE | K::ROWS | K::GROUPS)) {
+            Some(self.col_id()?)
+        } else {
+            None
+        };
+        let partition_clause = if self.kw(K::PARTITION)? {
+            self.skip()?;
+            self.expect_kw(K::BY)?;
+            self.expr_list()?
+        } else {
+            Vec::new()
+        };
+        let order_clause = if self.kw(K::ORDER)? {
+            self.sort_clause()?
+        } else {
+            Vec::new()
+        };
+        let mut w = self.opt_frame_clause()?;
+        self.expect(T::Ch(')'))?;
+        w.refname = refname;
+        w.partition_clause = partition_clause;
+        w.order_clause = order_clause;
+        w.location = location;
+        Ok(w)
+    }
+
+    /// opt_frame_clause
+    fn opt_frame_clause(&mut self) -> Result<WindowDef> {
+        let mode = match self.tok()? {
+            T::Kw(K::RANGE) => FRAMEOPTION_RANGE,
+            T::Kw(K::ROWS) => FRAMEOPTION_ROWS,
+            T::Kw(K::GROUPS) => FRAMEOPTION_GROUPS,
+            _ => {
+                return Ok(WindowDef {
+                    frame_options: FRAMEOPTION_DEFAULTS,
+                    ..WindowDef::default()
+                });
+            }
+        };
+        self.skip()?;
+        let wins = |m: &'static str| errmsg(errors::sqlstate::WINDOWING_ERROR, m, Vec::new());
+        let mut w = if self.kw(K::BETWEEN)? {
+            self.skip()?;
+            let l1 = self.loc()?;
+            let mut n1 = self.frame_bound()?;
+            self.expect_kw(K::AND)?;
+            let l2 = self.loc()?;
+            let n2 = self.frame_bound()?;
+            let mut fo = n1.frame_options | (n2.frame_options << 1) | FRAMEOPTION_BETWEEN;
+            fo |= 0;
+            let err = |m: &'static str, l: Loc| Err(wins(m).position(self.pos(l)));
+            if fo & FRAMEOPTION_START_UNBOUNDED_FOLLOWING != 0 {
+                return err("frame start cannot be UNBOUNDED FOLLOWING", l1);
+            }
+            if fo & FRAMEOPTION_END_UNBOUNDED_PRECEDING != 0 {
+                return err("frame end cannot be UNBOUNDED PRECEDING", l2);
+            }
+            if fo & FRAMEOPTION_START_CURRENT_ROW != 0 && fo & FRAMEOPTION_END_OFFSET_PRECEDING != 0 {
+                return err("frame starting from current row cannot have preceding rows", l2);
+            }
+            if fo & FRAMEOPTION_START_OFFSET_FOLLOWING != 0
+                && fo & (FRAMEOPTION_END_OFFSET_PRECEDING | FRAMEOPTION_END_CURRENT_ROW) != 0
+            {
+                return err("frame starting from following row cannot have preceding rows", l2);
+            }
+            n1.frame_options = fo;
+            n1.end_offset = n2.start_offset;
+            n1
+        } else {
+            let l1 = self.loc()?;
+            let mut n = self.frame_bound()?;
+            if n.frame_options & FRAMEOPTION_START_UNBOUNDED_FOLLOWING != 0 {
+                return Err(wins("frame start cannot be UNBOUNDED FOLLOWING").position(self.pos(l1)));
+            }
+            if n.frame_options & FRAMEOPTION_START_OFFSET_FOLLOWING != 0 {
+                return Err(
+                    wins("frame starting from following row cannot end with current row")
+                        .position(self.pos(l1)),
+                );
+            }
+            n.frame_options |= FRAMEOPTION_END_CURRENT_ROW;
+            n
+        };
+        w.frame_options |= FRAMEOPTION_NONDEFAULT | mode;
+        if self.kw(K::EXCLUDE)? {
+            self.skip()?;
+            w.frame_options |= match self.tok()? {
+                T::Kw(K::CURRENT_P) => {
+                    self.skip()?;
+                    self.expect_kw(K::ROW)?;
+                    FRAMEOPTION_EXCLUDE_CURRENT_ROW
+                }
+                T::Kw(K::GROUP_P) => {
+                    self.skip()?;
+                    FRAMEOPTION_EXCLUDE_GROUP
+                }
+                T::Kw(K::TIES) => {
+                    self.skip()?;
+                    FRAMEOPTION_EXCLUDE_TIES
+                }
+                _ => {
+                    self.expect_kw(K::NO)?;
+                    self.expect_kw(K::OTHERS)?;
+                    0
+                }
+            };
+        }
+        Ok(w)
+    }
+
+    /// frame_bound
+    fn frame_bound(&mut self) -> Result<WindowDef> {
+        let n = self.tok_n(1)?;
+        let fo = |f| WindowDef {
+            frame_options: f,
+            ..WindowDef::default()
+        };
+        match self.tok()? {
+            T::Kw(K::UNBOUNDED) if matches!(n, T::Kw(K::PRECEDING | K::FOLLOWING)) => {
+                self.skip()?;
+                let p = self.next()?.kind == TokenKind::Keyword(K::PRECEDING);
+                Ok(fo(if p {
+                    FRAMEOPTION_START_UNBOUNDED_PRECEDING
+                } else {
+                    FRAMEOPTION_START_UNBOUNDED_FOLLOWING
+                }))
+            }
+            T::Kw(K::CURRENT_P) if n == T::Kw(K::ROW) => {
+                self.skip()?;
+                self.skip()?;
+                Ok(fo(FRAMEOPTION_START_CURRENT_ROW))
+            }
+            _ => {
+                let e = self.a_expr()?;
+                let f = if self.eat_kw(K::PRECEDING)? {
+                    FRAMEOPTION_START_OFFSET_PRECEDING
+                } else {
+                    self.expect_kw(K::FOLLOWING)?;
+                    FRAMEOPTION_START_OFFSET_FOLLOWING
+                };
+                let mut w = fo(f);
+                w.start_offset = Some(e);
+                Ok(w)
+            }
+        }
+    }
     /// where_clause
     pub(crate) fn where_clause(&mut self) -> Result<Option<Node>> {
         if self.eat_kw(K::WHERE)? {
@@ -501,7 +982,7 @@ impl Parser<'_, '_> {
     }
 
     /// table_ref, including any joins it heads.
-    fn table_ref(&mut self) -> Result<TableRef> {
+    pub(crate) fn table_ref(&mut self) -> Result<TableRef> {
         let t = self.table_primary()?;
         Ok(self.joins(t)?.0)
     }
@@ -539,6 +1020,14 @@ impl Parser<'_, '_> {
                         f.lateral = true;
                         Ok(TableRef::RangeFunction(f))
                     }
+                    TableRef::RangeTableFunc(mut f) => {
+                        f.lateral = true;
+                        Ok(TableRef::RangeTableFunc(f))
+                    }
+                    TableRef::JsonTable(mut f) => {
+                        f.lateral = true;
+                        Ok(TableRef::JsonTable(f))
+                    }
                     _ => self.syntax_error(),
                 }
             }
@@ -546,12 +1035,57 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// `relation_expr opt_alias_clause` or `func_table func_alias_clause`.
+    /// `relation_expr opt_alias_clause [tablesample_clause]`, `func_table
+    /// func_alias_clause`, xmltable, json_table.
     fn relation_or_func(&mut self) -> Result<TableRef> {
         let t = self.tok()?;
         let func = match t {
             T::Kw(K::ONLY) => None,
+            T::Kw(K::ROWS) if self.tok_n(1)? == T::Kw(K::FROM) => {
+                self.skip()?;
+                self.skip()?;
+                self.expect(T::Ch('('))?;
+                let mut functions = Vec::new();
+                let mut colls = Vec::new();
+                loop {
+                    functions.push(self.func_expr_windowless()?);
+                    colls.push(if self.kw(K::AS)? {
+                        self.skip()?;
+                        self.table_func_element_list()?
+                    } else {
+                        Vec::new()
+                    });
+                    if !self.eat(T::Ch(','))? {
+                        break;
+                    }
+                }
+                self.expect(T::Ch(')'))?;
+                let ordinality = self.opt_ordinality()?;
+                let (alias, coldeflist) = self.func_alias_clause()?;
+                return Ok(TableRef::RangeFunction(Box::new(RangeFunction {
+                    lateral: false,
+                    ordinality,
+                    is_rowsfrom: true,
+                    functions,
+                    alias,
+                    function_coldeflists: colls,
+                    coldeflist,
+                })));
+            }
+            T::Kw(K::XMLTABLE) if self.tok_n(1)? == T::Ch('(') => {
+                let mut f = self.xmltable()?;
+                f.alias = self.opt_alias_clause()?;
+                return Ok(TableRef::RangeTableFunc(Box::new(f)));
+            }
+            T::Kw(K::JSON_TABLE) if self.tok_n(1)? == T::Ch('(') => {
+                let mut f = self.json_table()?;
+                f.alias = self.opt_alias_clause()?;
+                return Ok(TableRef::JsonTable(Box::new(f)));
+            }
             T::Kw(k) if self.common_subexpr_start(k)? => Some(self.func_expr_common_subexpr()?),
+            T::Kw(K::JSON_OBJECTAGG | K::JSON_ARRAYAGG) if self.tok_n(1)? == T::Ch('(') => {
+                Some(self.json_aggregate_func()?)
+            }
             _ if is_col_id(t) || is_type_function_name(t) => {
                 let tok = self.next()?;
                 let loc = tok.start as Loc;
@@ -575,7 +1109,7 @@ impl Parser<'_, '_> {
                     let mut rel = self.qualified_name_from(name, ind, loc)?;
                     self.eat(T::Ch('*'))?;
                     rel.alias = self.opt_alias_clause()?;
-                    return Ok(TableRef::RangeVar(rel));
+                    return self.opt_tablesample(rel);
                 }
             }
             _ => return self.syntax_error(),
@@ -583,23 +1117,107 @@ impl Parser<'_, '_> {
         let Some(f) = func else {
             let mut rel = self.relation_expr()?;
             rel.alias = self.opt_alias_clause()?;
-            return Ok(TableRef::RangeVar(rel));
+            return self.opt_tablesample(rel);
         };
-        // opt_ordinality func_alias_clause
-        let ordinality = if self.tok()? == T::WithLa && self.tok_n(1)? == T::Kw(K::ORDINALITY) {
-            self.skip()?;
-            self.skip()?;
-            true
-        } else {
-            false
-        };
-        let alias = self.opt_alias_clause()?;
+        let ordinality = self.opt_ordinality()?;
+        let (alias, coldeflist) = self.func_alias_clause()?;
         Ok(TableRef::RangeFunction(Box::new(RangeFunction {
             lateral: false,
             ordinality,
             is_rowsfrom: false,
             functions: vec![f],
             alias,
+            function_coldeflists: vec![Vec::new()],
+            coldeflist,
+        })))
+    }
+
+    /// opt_ordinality: WITH_LA ORDINALITY
+    fn opt_ordinality(&mut self) -> Result<bool> {
+        if self.tok()? == T::WithLa && self.tok_n(1)? == T::Kw(K::ORDINALITY) {
+            self.skip()?;
+            self.skip()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// '(' TableFuncElementList ')'
+    fn table_func_element_list(&mut self) -> Result<Vec<ColumnDef>> {
+        self.expect(T::Ch('('))?;
+        let mut v = vec![self.table_func_element()?];
+        while self.eat(T::Ch(','))? {
+            v.push(self.table_func_element()?);
+        }
+        self.expect(T::Ch(')'))?;
+        Ok(v)
+    }
+
+    /// func_alias_clause: alias_clause | [AS] [ColId] '(' TableFuncElementList ')'
+    fn func_alias_clause(&mut self) -> Result<(Option<Alias>, Vec<ColumnDef>)> {
+        let has_as = self.eat_kw(K::AS)?;
+        if has_as && self.tok()? == T::Ch('(') {
+            return Ok((None, self.table_func_element_list()?));
+        }
+        if !has_as && !is_col_id(self.tok()?) {
+            return Ok((None, Vec::new()));
+        }
+        let aliasname = self.col_id()?;
+        if self.tok()? != T::Ch('(') {
+            return Ok((
+                Some(Alias {
+                    aliasname,
+                    colnames: Vec::new(),
+                }),
+                Vec::new(),
+            ));
+        }
+        // '(' name_list ')' or '(' TableFuncElementList ')': a ColId followed
+        // by ',' or ')' is a plain column alias.
+        if is_col_id(self.tok_n(1)?) && matches!(self.tok_n(2)?, T::Ch(',' | ')')) {
+            self.skip()?;
+            let colnames = self.name_list()?;
+            self.expect(T::Ch(')'))?;
+            return Ok((
+                Some(Alias {
+                    aliasname,
+                    colnames,
+                }),
+                Vec::new(),
+            ));
+        }
+        let cols = self.table_func_element_list()?;
+        Ok((
+            Some(Alias {
+                aliasname,
+                colnames: Vec::new(),
+            }),
+            cols,
+        ))
+    }
+
+    /// `[tablesample_clause]` after `relation_expr opt_alias_clause`.
+    fn opt_tablesample(&mut self, rel: RangeVar) -> Result<TableRef> {
+        if !self.kw(K::TABLESAMPLE)? {
+            return Ok(TableRef::RangeVar(rel));
+        }
+        self.skip()?;
+        let location = self.loc()?;
+        let method = self.func_name_list()?;
+        self.expect(T::Ch('('))?;
+        let args = self.expr_list()?;
+        self.expect(T::Ch(')'))?;
+        let repeatable = if self.eat_kw(K::REPEATABLE)? {
+            Some(self.paren_a_expr()?)
+        } else {
+            None
+        };
+        Ok(TableRef::RangeTableSample(Box::new(RangeTableSample {
+            relation: TableRef::RangeVar(rel),
+            method,
+            args,
+            repeatable,
+            location,
         })))
     }
 

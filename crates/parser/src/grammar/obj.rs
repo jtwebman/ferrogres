@@ -29,25 +29,27 @@ impl Parser<'_, '_> {
             T::Kw(K::TABLE) => (O::Table, 1),
             T::Kw(K::SEQUENCE) => (O::Sequence, 1),
             T::Kw(K::VIEW) => (O::View, 1),
-            T::Kw(K::MATERIALIZED) if n == T::Kw(K::VIEW) => (O::Matview, 2),
+            T::Kw(K::MATERIALIZED) => {
+                self.skip()?;
+                self.expect_kw(K::VIEW)?;
+                return Ok(Some(O::Matview));
+            }
             T::Kw(K::INDEX) => (O::Index, 1),
             T::Kw(K::FOREIGN) if n == T::Kw(K::TABLE) => (O::ForeignTable, 2),
             T::Kw(K::COLLATION) => (O::Collation, 1),
             T::Kw(K::CONVERSION_P) => (O::Conversion, 1),
             T::Kw(K::STATISTICS) => (O::StatisticExt, 1),
-            T::Kw(K::TEXT_P) if n == T::Kw(K::SEARCH) => {
-                let o = match self.tok_n(2)? {
+            T::Kw(K::TEXT_P) => {
+                self.skip()?;
+                self.expect_kw(K::SEARCH)?;
+                let o = match self.tok()? {
                     T::Kw(K::PARSER) => O::TsParser,
                     T::Kw(K::DICTIONARY) => O::TsDictionary,
                     T::Kw(K::TEMPLATE) => O::TsTemplate,
                     T::Kw(K::CONFIGURATION) => O::TsConfiguration,
-                    _ => {
-                        self.skip()?;
-                        self.skip()?;
-                        return self.syntax_error();
-                    }
+                    _ => return self.syntax_error(),
                 };
-                (o, 3)
+                (o, 1)
             }
             _ => return Ok(None),
         };
@@ -63,12 +65,19 @@ impl Parser<'_, '_> {
         use ObjectType as O;
         let n = self.tok_n(1)?;
         let (o, len) = match self.tok()? {
-            T::Kw(K::ACCESS) if n == T::Kw(K::METHOD) => (O::AccessMethod, 2),
-            T::Kw(K::EVENT) if n == T::Kw(K::TRIGGER) => (O::EventTrigger, 2),
+            T::Kw(k @ (K::ACCESS | K::EVENT)) => {
+                self.skip()?;
+                if k == K::ACCESS {
+                    self.expect_kw(K::METHOD)?;
+                    return Ok(Some(O::AccessMethod));
+                }
+                self.expect_kw(K::TRIGGER)?;
+                return Ok(Some(O::EventTrigger));
+            }
             T::Kw(K::EXTENSION) => (O::Extension, 1),
-            T::Kw(K::FOREIGN) if n == T::Kw(K::DATA_P) => {
+            T::Kw(K::FOREIGN) if n != T::Kw(K::TABLE) => {
                 self.skip()?;
-                self.skip()?;
+                self.expect_kw(K::DATA_P)?;
                 self.expect_kw(K::WRAPPER)?;
                 return Ok(Some(O::Fdw));
             }
