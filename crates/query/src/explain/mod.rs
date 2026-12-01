@@ -200,19 +200,24 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     if opts.analyze {
         return Err(crate::analyze::not_supported("EXPLAIN ANALYZE"));
     }
-    if !crate::handles(&stmt.query) {
-        return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
-    }
-    let raw = RawStmt {
-        stmt: (*stmt.query).clone(),
-        stmt_location: 0,
-        stmt_len: 0,
-    };
     let start = std::time::Instant::now();
-    let prepared = crate::prepare(sql, &raw, ctx)?;
+    let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = &*stmt.query {
+        crate::preparecmds::plan_execute(sql, e, ctx)?
+    } else {
+        if !crate::handles(&stmt.query) {
+            return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
+        }
+        let raw = RawStmt {
+            stmt: (*stmt.query).clone(),
+            stmt_location: 0,
+            stmt_len: 0,
+        };
+        (std::rc::Rc::new(crate::prepare(sql, &raw, ctx)?), Vec::new())
+    };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
+    ex.ext_params = ext;
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.out.begin();
     ex.out.open_group("Query", None, true);
@@ -432,6 +437,8 @@ pub(crate) struct Ex<'a> {
     printed: HashSet<usize>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
+    /// Values of the external Params (EXPLAIN EXECUTE of a generic plan).
+    ext_params: Vec<Option<types::Datum>>,
 }
 
 impl<'a> std::ops::Deref for Ex<'a> {
@@ -477,6 +484,7 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             windows: HashMap::new(),
             ctx,
+            ext_params: Vec::new(),
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
@@ -568,7 +576,8 @@ impl<'a> Ex<'a> {
                 used.insert((lvl, *apprelid));
                 // ExecDoInitialPruning, as ExecutorStart does it
                 if let Some(pr) = prune.as_ref().filter(|pr| pr.initial) {
-                    let cx = crate::copy::bare_cx(self.ctx);
+                    let mut cx = crate::copy::bare_cx(self.ctx);
+                    cx.ext_params = self.ext_params.clone();
                     let mask = crate::plan::partprune::initial_mask(&cx, pr, *apprelid)
                         .unwrap_or_else(|_| vec![true; children.len()]);
                     self.pruned.insert(p as *const Plan, mask);

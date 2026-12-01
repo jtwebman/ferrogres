@@ -2099,8 +2099,17 @@ pub(crate) fn create_table_as(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<(String, Option<CatalogSnapshot>)> {
-    let mut query = analyze_query(cx, query)?;
-    crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, &mut query)?;
+    // CREATE TABLE AS EXECUTE: the prepared statement's plan, run below
+    let mut executed = None;
+    let query = if let Stmt::Execute(e) = query {
+        let (p, vals) = crate::preparecmds::plan_execute(cx.sql, e, ctx)?;
+        executed = Some((p.plan.clone(), vals));
+        p.query.clone()
+    } else {
+        let mut q = analyze_query(cx, query)?;
+        crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, &mut q)?;
+        q
+    };
     // CreateTableAsRelExists
     let mut made = None;
     let rv = &into.rel;
@@ -2123,6 +2132,8 @@ pub(crate) fn create_table_as(
     }
     let plan = if into.skip_data {
         None
+    } else if let Some((pl, _)) = &executed {
+        Some(pl.clone())
     } else {
         Some(crate::plan::plan(cx.cat, &query)?)
     };
@@ -2185,7 +2196,9 @@ pub(crate) fn create_table_as(
     note_created(ctx, relid)?;
     ctx.xact.command_counter_increment()?;
     let Some(plan) = plan else {
-        return Ok(("CREATE TABLE AS".into(), Some(snap)));
+        // (ExecuteQuery reports the empty scan of its portal)
+        let tag = if executed.is_some() { "SELECT 0" } else { "CREATE TABLE AS" };
+        return Ok((tag.into(), Some(snap)));
     };
     let p = Prepared {
         perms: crate::aclchk::collect(ctx.catalog, &query, None),
@@ -2196,7 +2209,10 @@ pub(crate) fn create_table_as(
         plan_error: None,
     };
     crate::aclchk::check(ctx, &p.perms)?;
-    let ecx = crate::exec_cx(&p, ctx);
+    let mut ecx = crate::exec_cx(&p, ctx);
+    if let Some((_, vals)) = executed {
+        ecx.ext_params = vals;
+    }
     let mut rows = Vec::new();
     crate::run_datums(&ecx, &p, &mut |r| {
         rows.push(r);
@@ -2219,6 +2235,7 @@ fn analyze_query(cx: &Cx, stmt: &Stmt) -> Result<crate::nodes::Query> {
 /// Analyze the query of CREATE TABLE AS / SELECT INTO (others: nothing).
 pub(crate) fn analyze_ctas(cx: &Cx, stmt: &Stmt) -> Result<()> {
     match stmt {
+        Stmt::CreateTableAs(c) if matches!(*c.query, Stmt::Execute(_)) => Ok(()),
         Stmt::CreateTableAs(c) => analyze_query(cx, &c.query).map(drop),
         Stmt::Select(_) => analyze_query(cx, &strip_into(stmt)).map(drop),
         _ => Ok(()),

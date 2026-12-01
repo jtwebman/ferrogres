@@ -182,6 +182,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         "show_all_settings" => Set(show_all_settings),
+        "pg_prepared_statement" => Set(|cx, _| Ok(crate::preparecmds::statements(cx.env()?.session))),
         // session and catalog (guc_funcs.c, misc.c, name.c, version.c)
         "show_config_by_name" => Scalar(|cx, a| current_setting(cx, a, false)),
         "show_config_by_name_missing_ok" => {

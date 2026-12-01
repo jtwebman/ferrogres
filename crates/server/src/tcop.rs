@@ -33,27 +33,13 @@ use wire::{BackendMessage as B, FieldDescription, Target};
 /// A result row: text values, NULL as `None`.
 type Row = Vec<Option<Vec<u8>>>;
 
-/// A prepared statement (upstream's `CachedPlanSource`).
-#[derive(Clone)]
-pub struct Prepared {
-    /// The query string it came from (for error positions).
-    sql: Rc<str>,
-    /// `None` for an empty query.
-    stmt: Option<Rc<RawStmt>>,
-    param_types: Vec<u32>,
-    /// Result columns for statements that return rows.
-    result: Option<Vec<Column>>,
-    /// The analyzed and planned statement, for those the query crate runs.
-    // ponytail: never replanned (plancache.c revalidates after DDL or a
-    // search_path change); needed once DDL lands.
-    plan: Option<Rc<query::Prepared>>,
-}
+/// A prepared statement (upstream's `CachedPlanSource`); the named ones
+/// live in the query crate's session map, shared with SQL PREPARE.
+pub type Prepared = query::preparecmds::PreparedStmt;
 
-impl Prepared {
-    /// Needs the executor but isn't one the query crate analyzed.
-    fn unknown(&self) -> bool {
-        self.plan.is_none() && self.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
-    }
+/// Needs the executor but isn't one the query crate analyzed.
+fn unknown(p: &Prepared) -> bool {
+    p.plan.is_none() && p.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
 }
 
 /// A portal: a bound statement, run by Execute.
@@ -1269,7 +1255,12 @@ impl Session {
     }
 
     fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
-        self.prepared.get(name).cloned().ok_or_else(|| {
+        let found = if name.is_empty() {
+            self.prepared.get(name).cloned()
+        } else {
+            self.query.prepared.borrow().get(&lossy(name)).cloned()
+        };
+        found.ok_or_else(|| {
             if name.is_empty() {
                 error!(
                     sqlstate::UNDEFINED_PSTATEMENT,
@@ -1327,23 +1318,22 @@ impl Session {
                 self.with_query_ctx(|ctx| query::utility::parse_analyze(sql, &raw.stmt, ctx))?;
             }
         }
-        if !name.is_empty() && self.prepared.contains_key(&name) {
-            return Err(error!(
-                sqlstate::DUPLICATE_PSTATEMENT,
-                "prepared statement \"%s\" already exists",
-                lossy(&name)
-            ));
+        let mut entry = Prepared::new(sql.into(), stmt, param_types, result, plan);
+        if name.is_empty() {
+            self.prepared.insert(name, entry);
+        } else {
+            let mut map = self.query.prepared.borrow_mut();
+            let key = lossy(&name);
+            if map.contains_key(&key) {
+                return Err(error!(
+                    sqlstate::DUPLICATE_PSTATEMENT,
+                    "prepared statement \"%s\" already exists",
+                    key
+                ));
+            }
+            entry.prepare_time = self.xact.stmt_start;
+            map.insert(key, entry);
         }
-        self.prepared.insert(
-            name,
-            Prepared {
-                sql: sql.into(),
-                stmt,
-                param_types,
-                result,
-                plan,
-            },
-        );
         self.send_notices(out);
         B::ParseComplete.encode(out);
         Ok(())
@@ -1372,7 +1362,7 @@ impl Session {
             ));
         }
         // ponytail: statements we can't analyze don't know their $n count.
-        if !p.unknown() && nparams != p.param_types.len() {
+        if !unknown(&p) && nparams != p.param_types.len() {
             return Err(error!(
                 sqlstate::PROTOCOL_VIOLATION,
                 "bind message supplies %d parameters, but prepared statement \"%s\" requires %d",
@@ -1452,10 +1442,10 @@ impl Session {
                 }
             },
         };
-        if self.xact.is_aborted() && (p.result.is_some() || p.unknown()) {
+        if self.xact.is_aborted() && (p.result.is_some() || unknown(&p)) {
             return Err(aborted());
         }
-        if p.unknown() {
+        if unknown(&p) {
             return Err(not_implemented());
         }
         if target == Target::Statement {
@@ -1587,6 +1577,7 @@ impl Session {
         match target {
             Target::Statement => {
                 self.prepared.remove(name);
+                self.query.prepared.borrow_mut().remove(&lossy(name));
             }
             Target::Portal => {
                 self.portals.remove(name);

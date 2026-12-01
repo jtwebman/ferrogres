@@ -26,13 +26,35 @@ const RECORDOID: Oid = 2249;
 
 /// Fold every expression of `q` and of the queries nested in it.
 pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
-    Ece { cx, case_val: None }.query(q)
+    Ece {
+        cx,
+        case_val: None,
+        bound: None,
+    }
+    .query(q)
+}
+
+/// [`fold_query`] with the external Params replaced by the constants
+/// `bound` (a custom plan of a prepared statement: `PARAM_FLAG_CONST`).
+pub(crate) fn fold_query_bound(
+    cx: &ExecCx,
+    q: &mut Query,
+    bound: &[Option<Datum>],
+) -> Result<()> {
+    Ece {
+        cx,
+        case_val: None,
+        bound: Some(bound),
+    }
+    .query(q)
 }
 
 struct Ece<'a, 'b> {
     cx: &'a ExecCx<'b>,
     /// The constant test value of the CASE being simplified.
     case_val: Option<Expr>,
+    /// Values of the external Params, for a custom plan.
+    bound: Option<&'a [Option<Datum>]>,
 }
 
 fn is_const(e: &Expr) -> bool {
@@ -375,11 +397,17 @@ impl Ece<'_, '_> {
         Ok(match e {
             Expr::Var(_)
             | Expr::Const(_)
-            | Expr::Param(_)
             | Expr::CoerceToDomainValue(_)
             | Expr::SqlValueFunction(_)
             | Expr::NextValue(_)
             | Expr::SubPlan(_) => e,
+            // eval_const_expressions_mutator T_Param with PARAM_FLAG_CONST
+            Expr::Param(p) => match self.bound.and_then(|b| b.get(p.paramid.wrapping_sub(1))) {
+                Some(v) if p.paramkind == ParamKind::Extern => {
+                    make_const(self.cat(), p.paramtype, p.paramtypmod, p.paramcollid, v.clone())
+                }
+                _ => Expr::Param(p),
+            },
             Expr::CaseTest(_) => self.case_val.clone().unwrap_or(e),
             Expr::NamedArg(mut n) => {
                 n.arg = self.fold(n.arg)?;

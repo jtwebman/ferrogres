@@ -2394,3 +2394,31 @@ fn extension_pg_trgm() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 100, "{sum:?}");
 }
+
+/// P1-93: `sql/prepare.sql` (SQL PREPARE / EXECUTE / DEALLOCATE,
+/// `pg_prepared_statements`, plan_cache_mode, EXPLAIN EXECUTE, replanning
+/// after DDL, CREATE TABLE AS EXECUTE) through psql on fresh stock and
+/// ferrogres folders: identical output.
+#[test]
+fn prepare() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "prepare.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "prepare.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(
+        a.contains("cached plan must not change result type")
+            && a.contains("wrong number of parameters for prepared statement"),
+        "stock:\n{a}"
+    );
+    if let Ok(d) = std::env::var("DUMP") {
+        std::fs::write(format!("{d}/stock.out"), &a).unwrap();
+        std::fs::write(format!("{d}/ours.out"), &b).unwrap();
+    }
+    assert!(a == b, "prepare.sql: {}", first_diff(&a, &b));
+}

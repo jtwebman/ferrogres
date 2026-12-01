@@ -108,6 +108,131 @@ pub trait ParamHooks {
     ) -> Result<Option<Expr>>;
     /// `$n`; `None`: there is no such parameter.
     fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>>;
+    /// `p_coerce_param_hook`: an `unknown` Param is being coerced to `target`.
+    fn coerce_param(
+        &self,
+        _cx: &Cx,
+        _param: &Param,
+        _target: Oid,
+        _typmod: i32,
+        _location: i32,
+    ) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+}
+
+/// The `$n` of PREPARE and Parse (parse_param.c `fixed_paramref_hook`,
+/// `variable_paramref_hook`, `variable_coerce_param_hook`): `variable`
+/// parameters past the declared ones are added with type `unknown` and
+/// take the type of the first context they are coerced to.
+#[derive(Debug, Default)]
+pub struct ParseParams {
+    pub types: std::cell::RefCell<Vec<Oid>>,
+    pub variable: bool,
+}
+
+impl ParseParams {
+    fn param(&self, cx: &Cx, n: usize, location: i32) -> Expr {
+        let t = self.types.borrow()[n - 1];
+        Expr::Param(Param {
+            paramkind: ParamKind::Extern,
+            paramid: n,
+            paramtype: t,
+            paramtypmod: -1,
+            paramcollid: cx.cat.typ(t).map_or(0, |t| t.typcollation),
+            location: Loc(location),
+        })
+    }
+
+    /// `check_variable_parameters`: every `$n` has the type the parameter
+    /// ended up with.
+    pub fn check(&self, cx: &Cx, q: &Query) -> Result<()> {
+        let types = self.types.borrow();
+        let mut bad = None;
+        walk_query(q, 0, &mut |e, _| {
+            if let Expr::Param(p) = e
+                && p.paramkind == ParamKind::Extern
+                && types.get(p.paramid - 1) != Some(&p.paramtype)
+            {
+                bad.get_or_insert((p.paramid, p.location.0));
+            }
+            true
+        });
+        match bad {
+            Some((n, loc)) => Err(cx.pos(
+                error!(
+                    sqlstate::INDETERMINATE_DATATYPE,
+                    "could not determine data type of parameter $%d", n
+                ),
+                loc,
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ParamHooks for ParseParams {
+    fn post_column_ref(&self, _: &Cx, _: &ast::ColumnRef, _: Option<&Expr>) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+
+    fn param_ref(&self, cx: &Cx, number: i32, location: i32) -> Result<Option<Expr>> {
+        if number < 1 {
+            return Ok(None);
+        }
+        let n = number as usize;
+        if n > self.types.borrow().len() {
+            if !self.variable {
+                return Ok(None);
+            }
+            self.types.borrow_mut().resize(n, UNKNOWN);
+        }
+        Ok(Some(self.param(cx, n, location)))
+    }
+
+    fn coerce_param(
+        &self,
+        cx: &Cx,
+        param: &Param,
+        target: Oid,
+        typmod: i32,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        if !self.variable || param.paramkind != ParamKind::Extern || param.paramtype != UNKNOWN {
+            return Ok(None);
+        }
+        let n = param.paramid;
+        let mut types = self.types.borrow_mut();
+        let Some(pt) = types.get_mut(n - 1) else {
+            return Err(cx.pos(
+                error!(sqlstate::UNDEFINED_PARAMETER, "there is no parameter $%d", n),
+                param.location.0,
+            ));
+        };
+        if *pt == UNKNOWN {
+            *pt = target;
+        } else if *pt != target {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::AMBIGUOUS_PARAMETER,
+                    "inconsistent types deduced for parameter $%d", n
+                )
+                .detail(
+                    "%s versus %s",
+                    vec![cx.format_type(*pt).into(), cx.format_type(target).into()],
+                ),
+                param.location.0,
+            ));
+        }
+        let mut p = param.clone();
+        p.paramtype = target;
+        p.paramtypmod = typmod;
+        p.paramcollid = cx.cat.typ(target).map_or(0, |t| t.typcollation);
+        if location >= 0 && (p.location.0 < 0 || location < p.location.0) {
+            p.location = Loc(location);
+        }
+        Ok(Some(Expr::Param(p)))
+    }
 }
 
 impl ParamHooks for FnParams {
