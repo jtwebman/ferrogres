@@ -110,7 +110,10 @@ impl Parser<'_, '_> {
             return Ok(None);
         }
         let location = self.skip()?;
-        let recursive = self.eat_kw(K::RECURSIVE)?;
+        let recursive = self.kw(K::RECURSIVE)? && is_col_id(self.tok_n(1)?);
+        if recursive {
+            self.skip()?;
+        }
         let mut ctes = Vec::new();
         loop {
             ctes.push(self.common_table_expr()?);
@@ -631,7 +634,7 @@ impl Parser<'_, '_> {
         };
         self.skip()?;
         let wins = |m: &'static str| errmsg(errors::sqlstate::WINDOWING_ERROR, m, Vec::new());
-        let mut w = if self.kw(K::BETWEEN)? && !matches!(self.tok_n(1)?, T::Typecast | T::Kw(K::PRECEDING | K::FOLLOWING) | T::Ch('.' | '[')) {
+        let mut w = if self.kw(K::BETWEEN)? && !matches!(self.tok_n(1)?, T::Typecast | T::Ch('.' | '[')) {
             self.skip()?;
             let l1 = self.loc()?;
             let mut n1 = self.frame_bound()?;

@@ -1604,7 +1604,7 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 self.expect_kw(K::MAPPING)?;
                 s.kind = C::DropMapping;
-                s.missing_ok = self.opt_if_exists()?;
+                s.missing_ok = self.kw_then(K::IF_P, K::EXISTS)?;
                 self.expect_kw(K::FOR)?;
                 s.tokentype = self.name_list()?;
             }

@@ -125,8 +125,16 @@ impl Parser<'_, '_> {
         }
         s.funcname = self.func_name_list()?;
         self.expect(T::Ch('('))?;
+        // TriggerFuncArgs may start empty: `f(, 1)` is valid.
         if self.tok()? != T::Ch(')') {
+            let mut first = true;
             loop {
+                if first && self.tok()? == T::Ch(',') {
+                    first = false;
+                    self.skip()?;
+                    continue;
+                }
+                first = false;
                 let a = match self.tok()? {
                     T::IConst(i) => {
                         self.skip()?;
@@ -565,15 +573,12 @@ impl Parser<'_, '_> {
         let mut v = Vec::new();
         loop {
             let loc = self.loc()?;
-            let no = self.kw(K::NO)?
-                && matches!(self.tok_n(1)?, T::Kw(K::HANDLER | K::VALIDATOR | K::CONNECTION));
-            if no {
-                self.skip()?;
-            }
+            let no = self.eat_kw(K::NO)?;
             let name = match self.tok()? {
                 T::Kw(K::HANDLER) => "handler",
                 T::Kw(K::VALIDATOR) => "validator",
                 T::Kw(K::CONNECTION) => "connection",
+                _ if no => return self.syntax_error(),
                 _ => return Ok(v),
             };
             self.skip()?;
@@ -796,7 +801,8 @@ impl Parser<'_, '_> {
                 pubobjtype: P::Continuation,
                 name: None,
                 pubtable: None,
-                location: -1,
+                // makeNode leaves it 0 where gram.y doesn't set it.
+                location: 0,
             };
             match self.tok()? {
                 T::Kw(K::TABLE) => {
@@ -837,13 +843,14 @@ impl Parser<'_, '_> {
                         let mut r = self.qualified_name_from(name, ind, nloc)?;
                         if self.eat(T::Ch('*'))? {
                             r.inh = true;
+                            o.location = 0;
                         }
                         let cols = self.opt_column_list()?;
                         let w = self.opt_where_paren()?;
                         o.pubtable = Some(table(r, cols, w));
                     } else if self.tok()? == T::Ch('*') {
                         self.skip()?;
-                        o.location = -1;
+                        o.location = 0;
                         let cols = self.opt_column_list()?;
                         let w = self.opt_where_paren()?;
                         o.pubtable = Some(table(range_var(name, nloc), cols, w));

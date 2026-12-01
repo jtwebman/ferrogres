@@ -1874,7 +1874,8 @@ impl Parser<'_, '_> {
                 return Ok(true);
             }
         }
-        Ok((is_type_function_name(t) && n == T::Ch('(')) || (is_col_id(t) && n == T::Ch('.')))
+        Ok((is_type_function_name(t) && (n == T::Ch('(') || !is_col_id(t)))
+            || (is_col_id(t) && n == T::Ch('.')))
     }
 
     /// func_expr_windowless: func_application | func_expr_common_subexpr | json_aggregate_func

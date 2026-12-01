@@ -10,9 +10,8 @@ impl Parser<'_, '_> {
             return Ok(None);
         }
         let mut options = Vec::new();
-        if self.kw(K::WITH)? && self.tok_n(1)? == T::Ch('(') {
-            self.skip()?;
-            self.skip()?;
+        if self.eat_kw(K::WITH)? {
+            self.expect(T::Ch('('))?;
             loop {
                 let location = self.loc()?;
                 let option = match self.tok()? {

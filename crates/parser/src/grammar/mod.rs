@@ -416,7 +416,7 @@ impl<'a> Parser<'a, '_> {
             T::Kw(K::CREATE) => self.create_stmt()?,
             T::Kw(K::ALTER) => self.alter_stmt()?,
             T::Kw(K::DROP) => self.drop_stmt()?,
-            T::Kw(K::PREPARE) if n != T::Kw(K::TRANSACTION) => self.prepare_stmt()?,
+            T::Kw(K::PREPARE) if n != T::Kw(K::TRANSACTION) || self.tok_n(2)? != T::SConst => self.prepare_stmt()?,
             T::Kw(
                 K::ABORT_P
                 | K::BEGIN_P
