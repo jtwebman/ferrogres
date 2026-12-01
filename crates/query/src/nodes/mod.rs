@@ -514,6 +514,8 @@ pub struct Aggref {
     pub aggfilter: Option<Expr>,
     pub aggstar: bool,
     pub aggkind: u8,
+    /// The planner sorted the input already (`aggpresorted`).
+    pub aggpresorted: bool,
     /// The query level it aggregates over (0 = this one).
     pub agglevelsup: u32,
     pub location: Loc,

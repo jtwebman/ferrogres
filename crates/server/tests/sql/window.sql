@@ -3,8 +3,8 @@
 -- GROUPS, offsets, EXCLUDE), the built-in window functions, aggregates as
 -- window functions, IGNORE NULLS, and the errors. Must match stock in
 -- simple and extended protocol. Results are ordered on columns that make
--- each row unique, and windows sort on keys without ties where a tie
--- would make the answer depend on the sort algorithm.
+-- each row unique. Windows sorting on tied keys are at the end (the sort
+-- tie order matches stock since P1-48).
 create table empsalary (depname text, empno int, salary int, bonus numeric);
 insert into empsalary values
   ('develop', 10, 5200, 1.5), ('sales', 1, 5000, null), ('personnel', 5, 3500, 2),
@@ -379,3 +379,12 @@ WITH RECURSIVE
     )
   )
 SELECT * FROM iter ORDER BY 1;
+-- tied window sort keys (tie order must match stock's sort)
+select depname, empno, salary, row_number() over (order by salary) from empsalary order by empno;
+select depname, empno, salary, row_number() over (partition by depname order by salary) from empsalary order by empno;
+select empno, salary, lag(empno) over (order by salary), lead(empno) over (order by salary desc) from empsalary order by empno;
+select empno, salary, first_value(empno) over (order by salary rows between unbounded preceding and current row), last_value(empno) over (order by salary rows between current row and unbounded following) from empsalary order by empno;
+select g, i, row_number() over (order by g), nth_value(i, 2) over (order by g rows between unbounded preceding and unbounded following) from t order by i;
+select g, i, array_agg(i) over (order by g rows between unbounded preceding and current row) from t order by i;
+select g, i, ntile(3) over (order by g nulls first) from t order by i;
+select depname, empno, string_agg(empno::text, ',') over (partition by depname order by salary rows between unbounded preceding and current row) from empsalary order by empno;

@@ -14,8 +14,7 @@
 //! key for text/varchar/bpchar (C collation) and bytea
 //! (`ssup_datum_unsigned_cmp`). numeric's abbreviation has its own comparator
 //! (never radix), so it can't change the order and isn't ported. uuid,
-//! macaddr and inet/cidr also abbreviate to `ssup_datum_unsigned_cmp` in
-//! stock: add them to [`lead_of`] when those types exist.
+//! macaddr and inet/cidr abbreviate to `ssup_datum_unsigned_cmp` too.
 //!
 //! Only the in-memory paths: stock switches to an external merge sort (other
 //! tie order) once the input passes `work_mem` (4MB by default, roughly
@@ -58,6 +57,10 @@ enum Varlena {
     Text,
     Bpchar,
     Bytea,
+    /// Fixed-width types (uuid.c, mac.c, network.c `*_abbrev_convert`).
+    Uuid,
+    Mac,
+    Inet,
 }
 
 fn lead_of(cmp_proc: u32) -> Lead {
@@ -68,8 +71,49 @@ fn lead_of(cmp_proc: u32) -> Lead {
         360 | 2166 => Lead::Abbrev(Varlena::Text),
         1078 | 2180 => Lead::Abbrev(Varlena::Bpchar), // bpcharcmp, btbpchar_pattern_cmp
         1954 => Lead::Abbrev(Varlena::Bytea),         // byteacmp
+        2960 => Lead::Abbrev(Varlena::Uuid),          // uuid_cmp
+        836 => Lead::Abbrev(Varlena::Mac),            // macaddr_cmp
+        926 => Lead::Abbrev(Varlena::Inet),           // network_cmp
         _ => Lead::Full,
     }
+}
+
+/// `network_abbrev_convert`: `data` is the inet body (family, bits, address).
+fn inet_abbrev(data: &[u8]) -> u64 {
+    let ip = types::network::Inet::from_bytes(data);
+    let v4 = ip.family == types::network::PGSQL_AF_INET;
+    let bits = ip.bits as u32;
+    let (mut res, ipaddr) = if v4 {
+        (
+            0u64,
+            u32::from_be_bytes(ip.addr[..4].try_into().unwrap()) as u64,
+        )
+    } else {
+        (
+            1u64 << 63,
+            u64::from_be_bytes(ip.addr[..8].try_into().unwrap()),
+        )
+    };
+    let subnet_size = (if v4 { 32 } else { 128 } - bits) % 64;
+    let (subnet_bitmask, network) = if bits == 0 {
+        (u64::MAX, 0)
+    } else if bits < 64 {
+        let m = (1u64 << subnet_size) - 1;
+        (m, ipaddr & !m)
+    } else {
+        (0, ipaddr)
+    };
+    if v4 {
+        // 6 bits of netmask size, 25 bits of subnet
+        let mut subnet = ipaddr & subnet_bitmask;
+        if subnet_size > 25 {
+            subnet >>= subnet_size - 25;
+        }
+        res |= (network << 31) | ((bits as u64) << 25) | subnet;
+    } else {
+        res |= network >> 1;
+    }
+    res
 }
 
 /// HyperLogLog with stock's register width 10 (lib/hyperloglog.c).
@@ -145,11 +189,35 @@ struct Abbrev {
     abbr_card: Hll,
     full_card: Hll,
     prop_card: f64,
+    /// uuid/inet: non-null values converted, and whether still counting.
+    input_count: u64,
+    estimating: bool,
 }
 
 impl Abbrev {
     /// `varstr_abbrev_convert` (C collation) / `bytea_abbrev_convert`.
     fn convert(&mut self, kind: Varlena, data: &[u8]) -> u64 {
+        match kind {
+            Varlena::Uuid => {
+                let mut res = [0u8; 8];
+                res.copy_from_slice(&data[..8]);
+                self.input_count += 1;
+                self.count_fixed(u64::from_le_bytes(res));
+                return u64::from_be_bytes(res);
+            }
+            Varlena::Mac => {
+                let mut res = [0u8; 8];
+                res[..6].copy_from_slice(&data[..6]);
+                return u64::from_be_bytes(res);
+            }
+            Varlena::Inet => {
+                let res = inet_abbrev(data);
+                self.input_count += 1;
+                self.count_fixed(res);
+                return res;
+            }
+            _ => {}
+        }
         let mut len = data.len();
         if kind == Varlena::Bpchar {
             len = data[..len]
@@ -172,8 +240,31 @@ impl Abbrev {
         u64::from_be_bytes(res)
     }
 
-    /// `varstr_abbrev_abort` / `bytea_abbrev_abort` (same rules).
-    fn abort(&mut self, memtupcount: usize) -> bool {
+    fn count_fixed(&mut self, native: u64) {
+        if self.estimating {
+            self.abbr_card
+                .add(hash_uint32(native as u32 ^ (native >> 32) as u32));
+        }
+    }
+
+    /// `varstr_abbrev_abort` / `bytea_abbrev_abort` (same rules);
+    /// `uuid_abbrev_abort` / `network_abbrev_abort`; macaddr never aborts.
+    fn abort(&mut self, kind: Varlena, memtupcount: usize) -> bool {
+        match kind {
+            Varlena::Mac => return false,
+            Varlena::Uuid | Varlena::Inet => {
+                if memtupcount < 10000 || self.input_count < 10000 || !self.estimating {
+                    return false;
+                }
+                let card = self.abbr_card.estimate();
+                if card > 100000.0 {
+                    self.estimating = false;
+                    return false;
+                }
+                return card < self.input_count as f64 / 2000.0 + 0.5;
+            }
+            _ => {}
+        }
         if memtupcount < 100 {
             return false;
         }
@@ -393,6 +484,8 @@ impl Tuplesort {
                 abbr_card: Hll::new(),
                 full_card: Hll::new(),
                 prop_card: 0.20,
+                input_count: 0,
+                estimating: true,
             }),
             abbrev_next: 10,
             bound: None,
@@ -436,7 +529,7 @@ impl Tuplesort {
             let n = self.tuples.len();
             let abort = n >= self.abbrev_next && {
                 self.abbrev_next *= 2;
-                self.abbrev.as_mut().unwrap().abort(n)
+                self.abbrev.as_mut().unwrap().abort(kind, n)
             };
             if abort {
                 self.lead = Lead::Full;
