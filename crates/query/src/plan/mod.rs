@@ -723,7 +723,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     };
     let mut finished = Vec::new();
     for (plan, hashed) in cands {
-        finished.push(p.finish_upper(plan, hashed)?);
+        finished.extend(p.finish_upper(plan, hashed)?);
     }
     let mut plan = if finished.len() == 1 {
         finished.pop().unwrap()
@@ -1316,12 +1316,13 @@ struct Path {
     sorted: bool,
 }
 
-/// Whether `p` returns its rows in the order of a sorted grouping: no
-/// Sort or hashed Agg above that Agg.
-fn grouping_order(mut p: &Plan) -> bool {
+/// Whether `p` returns its rows in some order (has pathkeys): it ends in
+/// a Sort or a sorted grouping.
+fn has_pathkeys(mut p: &Plan) -> bool {
     loop {
         p = match p {
-            Plan::Agg { hashed, .. } => return hashed.is_none(),
+            Plan::Sort { .. } => return true,
+            Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::Limit { child, .. } | Plan::Unique { child, .. } => child,
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
             _ => return false,
@@ -1339,10 +1340,20 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 n += !en.sort as u32;
                 child
             }
-            Plan::Agg { hashed, child, .. } => {
+            Plan::Agg {
+                hashed,
+                child,
+                layout,
+                ..
+            } => {
                 n += (hashed.is_some() && !en.hashagg) as u32;
-                n += (matches!(**child, Plan::Sort { .. }) && !en.sort) as u32;
-                return n;
+                if layout.is_empty() {
+                    // hashed DISTINCT
+                    child
+                } else {
+                    n += (matches!(**child, Plan::Sort { .. }) && !en.sort) as u32;
+                    return n;
+                }
             }
             Plan::Limit { child, .. } | Plan::Unique { child, .. } | Plan::WindowAgg { child, .. } => {
                 child
@@ -1604,65 +1615,123 @@ impl Planner<'_, '_> {
         Ok(out)
     }
 
-    /// The steps above grouping, windows and the projection: DISTINCT,
+    /// The steps above grouping, windows and the projection: DISTINCT
+    /// (sorted, and hashed where it can be: `create_final_distinct_paths`),
     /// ORDER BY, LIMIT. `hashed`: the grouping returns its rows unsorted.
-    fn finish_upper(&self, mut plan: Plan, hashed: bool) -> Result<Plan> {
+    fn finish_upper(&self, plan: Plan, hashed: bool) -> Result<Vec<Plan>> {
         let (q, cat) = (self.q, self.cat);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
         if q.set_operations.is_none() && !q.has_window_funcs && !hashed {
             sorted = q.group_clause.iter().collect();
         }
-        if !q.distinct_clause.is_empty() {
-            // create_final_distinct_paths, sorted: DISTINCT ON sorts by the
-            // ORDER BY if that is longer.
-            let by: Vec<&SortGroupClause> =
-                if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
-                    q.sort_clause.iter().collect()
-                } else {
-                    q.distinct_clause.iter().collect()
+        let mut cands = Vec::new();
+        if q.distinct_clause.is_empty() {
+            cands.push((plan, sorted));
+        } else {
+            let dclauses: Vec<&SortGroupClause> = q.distinct_clause.iter().collect();
+            let can_sort = dclauses.iter().all(|c| c.sortop != 0);
+            let procs: Option<Vec<(Oid, Oid)>> = dclauses
+                .iter()
+                .map(|c| group_hash_procs(cat, c.eqop))
+                .collect();
+            let allow_hash = !can_sort
+                || (!q.has_distinct_on
+                    && self.g.env.is_some_and(|e| e.enable.hashagg));
+            if let Some(procs) = procs.filter(|_| allow_hash) {
+                let group = dclauses
+                    .iter()
+                    .map(|c| SortKey {
+                        col: sort_group_col(&q.target_list, c),
+                        cmp_proc: 0,
+                        reverse: false,
+                        nulls_first: false,
+                    })
+                    .collect::<Vec<_>>();
+                let (nbuckets, partitions) = match self.estimator() {
+                    Some(est) => {
+                        let e = est.est(&plan, LVL);
+                        let ngroups = if q.has_aggs
+                            || !q.group_clause.is_empty()
+                            || q.having_qual.is_some()
+                        {
+                            e.rows
+                        } else {
+                            est.groups(&plan, LVL, group.iter().map(|k| k.col), e.rows)
+                        };
+                        let entry = est.hash_entry_size(&[], e.width);
+                        (
+                            est.cp.hashagg_buckets(entry, ngroups, 0),
+                            est.cp.hash_agg_set_limits(entry, ngroups).2,
+                        )
+                    }
+                    None => (200, 0),
                 };
-            let keys = sort_keys(cat, &q.target_list, &by)?;
-            let dkeys = sort_keys(
-                cat,
-                &q.target_list,
-                &q.distinct_clause.iter().collect::<Vec<_>>(),
-            )?;
-            plan = Plan::Unique {
-                keys: dkeys,
-                child: Box::new(Plan::Sort {
+                cands.push((
+                    Plan::Agg {
+                        group,
+                        hashed: Some(AggHash {
+                            procs,
+                            nbuckets,
+                            partitions,
+                        }),
+                        aggs: Vec::new(),
+                        layout: Vec::new(),
+                        child: Box::new(plan.clone()),
+                    },
+                    Vec::new(),
+                ));
+            }
+            if can_sort {
+                // DISTINCT ON sorts by the ORDER BY if that is longer.
+                let by: Vec<&SortGroupClause> =
+                    if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
+                        q.sort_clause.iter().collect()
+                    } else {
+                        dclauses.clone()
+                    };
+                let keys = sort_keys(cat, &q.target_list, &by)?;
+                let dkeys = sort_keys(cat, &q.target_list, &dclauses)?;
+                let unique = Plan::Unique {
+                    keys: dkeys,
+                    child: Box::new(Plan::Sort {
+                        keys,
+                        child: Box::new(plan),
+                    }),
+                };
+                cands.insert(0, (unique, by));
+            }
+        }
+        let mut out = Vec::new();
+        for (mut plan, sorted) in cands {
+            let satisfied = self.presorted
+                || (q.sort_clause.len() <= sorted.len()
+                    && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+                        a.tle_sort_group_ref == b.tle_sort_group_ref
+                            && a.sortop == b.sortop
+                            && a.nulls_first == b.nulls_first
+                    }));
+            if !satisfied {
+                let keys = sort_keys(
+                    cat,
+                    &q.target_list,
+                    &q.sort_clause.iter().collect::<Vec<_>>(),
+                )?;
+                plan = Plan::Sort {
                     keys,
                     child: Box::new(plan),
-                }),
-            };
-            sorted = by;
+                };
+            }
+            if q.limit_offset.is_some() || q.limit_count.is_some() {
+                plan = Plan::Limit {
+                    offset: q.limit_offset.clone(),
+                    count: q.limit_count.clone(),
+                    child: Box::new(plan),
+                };
+            }
+            out.push(plan);
         }
-        let satisfied = self.presorted
-            || (q.sort_clause.len() <= sorted.len()
-                && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
-                    a.tle_sort_group_ref == b.tle_sort_group_ref
-                        && a.sortop == b.sortop
-                        && a.nulls_first == b.nulls_first
-                }));
-        if !satisfied {
-            let keys = sort_keys(
-                cat,
-                &q.target_list,
-                &q.sort_clause.iter().collect::<Vec<_>>(),
-            )?;
-            plan = Plan::Sort {
-                keys,
-                child: Box::new(plan),
-            };
-        }
-        if q.limit_offset.is_some() || q.limit_count.is_some() {
-            plan = Plan::Limit {
-                offset: q.limit_offset.clone(),
-                count: q.limit_count.clone(),
-                child: Box::new(plan),
-            };
-        }
-    Ok(plan)
+        Ok(out)
     }
 
     /// An estimator of this level's plans (with costs only).
@@ -1693,8 +1762,7 @@ impl Planner<'_, '_> {
                 disabled: upper_disabled(c, &en),
                 startup: e.startup,
                 total: e.total,
-                // the grouping order is useful unless the plan sorts after
-                sorted: grouping_order(c),
+                sorted: has_pathkeys(c),
             };
             add_path(&mut kept, (i, new), consider_startup);
         }

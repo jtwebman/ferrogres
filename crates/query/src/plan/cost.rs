@@ -1061,8 +1061,8 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     if vars.is_empty() {
         return 1.0;
     }
-    // group by relation: (key, tuples, rows, product, count)
-    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize)> = Vec::new();
+    // group by relation: (key, tuples, rows, product, count, max)
+    let mut rels: Vec<(Option<usize>, f64, f64, f64, usize, f64)> = Vec::new();
     for v in vars {
         let info = rel(v);
         let nd = numdistinct(
@@ -1077,6 +1077,7 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
             Some(r) => {
                 r.3 *= nd;
                 r.4 += 1;
+                r.5 = r.5.max(nd);
             }
             None => rels.push((
                 key,
@@ -1084,14 +1085,16 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
                 info.map_or(0.0, |i| i.2),
                 nd,
                 1,
+                nd,
             )),
         }
     }
     let mut n = 1.0;
-    for (key, tuples, rows, mut d, cnt) in rels {
+    for (key, tuples, rows, mut d, cnt, max) in rels {
         if key.is_some() && tuples > 0.0 {
             let clamp = if cnt > 1 {
-                (tuples / 10.0).max(d.min(tuples))
+                let c = tuples * 0.1;
+                if c < max { max.min(tuples) } else { c }
             } else {
                 tuples
             };

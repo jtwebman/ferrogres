@@ -359,6 +359,7 @@ fn ncols(p: &Plan) -> usize {
         }
         Plan::Append { children, .. } => children.first().map_or(0, ncols),
         Plan::SetOp { left, .. } => ncols(left),
+        Plan::Agg { layout, child, .. } if layout.is_empty() => ncols(child),
         Plan::RecursiveUnion { nonrec, .. } => ncols(nonrec),
         _ => p.layout().len(),
     }
@@ -633,6 +634,11 @@ impl<'a> Ex<'a> {
         let sh = shown(child, lvl);
         keys.map(|(col, sk)| {
             let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
+                // a Group Key over an aggregating child names its aggregate
+                // as that child's tlist has it (show_sort_group_keys)
+                Some(c) if sk.is_none() && matches!(sh.p, Plan::Agg { .. }) => {
+                    self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
+                }
                 Some(c) => self.deparse_ref(&c, prefix, true),
                 None => "?".into(),
             };
@@ -1799,8 +1805,8 @@ impl<'a> Estimator<'a> {
                 group,
                 hashed,
                 aggs,
+                layout,
                 child,
-                ..
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -1829,8 +1835,13 @@ impl<'a> Estimator<'a> {
                         width: 0,
                     }
                 } else if hashed.is_some() {
-                    // cost_agg, AGG_HASHED
-                    let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
+                    // cost_agg, AGG_HASHED; a DISTINCT over grouping takes
+                    // every row as distinct
+                    let ng = if layout.is_empty() && matches!(shown(child, lvl).p, Plan::Agg { .. }) {
+                        input.rows
+                    } else {
+                        self.groups(child, lvl, group.iter().map(|k| k.col), input.rows)
+                    };
                     let startup = input.total
                         + trans.startup
                         + trans.per_tuple * input.rows
@@ -1843,7 +1854,7 @@ impl<'a> Estimator<'a> {
                         startup: startup + s,
                         total: total + t,
                         rows: ng,
-                        width: 0,
+                        width: input.width,
                     }
                 } else if aggs.is_empty() {
                     // cost_group
