@@ -312,6 +312,8 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
 pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
     match (t, typmod) {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
+        // and so is an array of it (the typmod applies to the element)
+        (1014, m) if m < 0 => "bpchar[]".into(),
         (_, m) if m < 0 => cx.format_type(t),
         (typoid::BPCHAR | typoid::VARCHAR, m) => format!("{}({})", cx.format_type(t), m - 4),
         (1700, m) => {
