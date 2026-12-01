@@ -185,7 +185,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the "rejected only by us" count from `tools/stock_check.py` drops from ~3,800 to under 500, with no new mismatches in shared syntax errors.
 
 ### P1-16 databases — CREATE/DROP/ALTER DATABASE
-- status: doing (agent p1-databases)
+- status: done
 - deps: P1-9, P1-8c, P1-4b
 - owns: crates/catalog (pg_database, pg_db_role_setting), crates/storage (directory copy), crates/server (glue)
 - do: `CREATE DATABASE ... TEMPLATE template0` (file-copy strategy is fine; stock 19 defaults to WAL_LOG — document), `DROP DATABASE [IF EXISTS]`, `ALTER DATABASE ... SET` stored in pg_db_role_setting and applied at connection start (guc `Source::Database`). Connecting to a missing database → `database "%s" does not exist` FATAL.
@@ -325,7 +325,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: difftest of date/time queries under several DateStyle/TimeZone settings matches stock; `now()` defaults work on INSERT.
 
 ### P1-39 query — named arguments
-- status: doing (agent p1-namedargs)
+- status: done (CALL-only messages wait for CALL)
 - deps: P1-33
 - owns: crates/query, crates/catalog (func_candidates names parameter)
 - do: `f(a => 1)` / `f(a := 1)` (parse_func.c named-arg matching, `FuncnameGetCandidates` with argnames, errors `function %s does not exist` hints for named args, mixing positional+named rules). ~205 errors across the suite.
@@ -401,6 +401,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `adjust_group_pathkeys_for_groupagg` (PG16+: sort once on (group keys, agg ORDER BY keys) so aggregates don't re-sort — changes tie order of `string_agg(x order by a) … group by g`); add uuid/macaddr/inet to `sort.rs` `lead_of` (their abbreviation exists in stock, types landed in P1-44); loosen the tie-avoidance workarounds in `crates/server/tests/sql/window.sql`. External merge sort past work_mem belongs with the Phase-3 executor work.
 - done when: grouped ordered-aggregate queries match stock row/element order.
 
+### P1-50 CREATE FUNCTION / PROCEDURE, CALL, DO
+- status: todo
+- deps: P1-15, P1-22
+- owns: crates/catalog (pg_proc writes), crates/query
+- do: CREATE [OR REPLACE] FUNCTION/PROCEDURE for LANGUAGE sql (incl. `RETURN`/`BEGIN ATOMIC` bodies stored as prosqlbody), internal, and C (map `regress.so` symbols to Rust built-ins — test_setup needs `binary_coercible` etc.); pg_proc rows identical to stock (proargtypes, proallargtypes, proargmodes, proargnames, proargdefaults, prosrc, probin, provolatile…), pg_depend; DROP FUNCTION; CALL; DO (needs PL/pgSQL → Phase 4; error clearly). All the CREATE FUNCTION errors.
+- done when: `create_function_sql.sql` core cases match stock.
+
+### P1-51 roles and authorization
+- status: todo
+- deps: P1-24
+- owns: crates/catalog (pg_authid, pg_auth_members), crates/server, crates/query (ACL checks)
+- do: CREATE/ALTER/DROP ROLE/USER/GROUP, GRANT/REVOKE role membership, SET [SESSION] ROLE / SET SESSION AUTHORIZATION, `current_user`/`session_user` semantics, ACL checks on tables/schemas/functions (`aclchk.c`, `acl.c`: aclitem, `has_*_privilege`), GRANT/REVOKE on objects with pg_class.relacl etc., `permission denied for table %s`.
+- done when: `create_role.sql`/`privileges.sql` core cases match stock.
+
+### P1-52 EXPLAIN and the cost model (start of Phase 3 planner)
+- status: todo
+- deps: P1-17, P1-18, P1-48
+- owns: crates/query (plan, explain)
+- do: port `costsize.c` + path generation choices for the plan shapes we have (SeqScan, Sort, Agg/HashAgg, NestLoop/HashJoin/MergeJoin, Limit, SubPlan…) using real stats (needs ANALYZE → P2-9; until then relpages/reltuples and default selectivities like stock with no stats), and EXPLAIN output (text/JSON/XML/YAML formats, `explain.c`) with COSTS OFF first — many tests use `explain (costs off)`. The planner then picks HashAgg/HashJoin like stock, fixing row-order differences.
+- done when: `explain (costs off)` output for simple queries in `select.sql`/`join.sql`/`aggregates.sql` matches stock.
+
+### P1-53 temp tables, CREATE TABLE AS, SELECT INTO, ALTER TABLE basics
+- status: todo
+- deps: P1-24
+- owns: crates/catalog, crates/storage (local buffers for temp rels), crates/query
+- do: TEMP/UNLOGGED tables (pg_temp_N namespaces, local buffers, ON COMMIT), CREATE TABLE AS / SELECT INTO, ALTER TABLE ADD/DROP/RENAME COLUMN, ALTER COLUMN TYPE/SET DEFAULT/SET NOT NULL, RENAME TABLE (catalog rows identical to stock).
+- done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -423,7 +451,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: through stock psql, create table + insert + update + delete + select across two sessions with commits/rollbacks matches stock; after ferrogres shutdown stock reads the user table (with `ignore_system_indexes=on`, see P1-9 note).
 
 ### P1-13 first regression files pass
-- status: todo
+- status: done (14/243 via pg_regress)
 - deps: P1-8, P1-9, P1-10
 - do: get the first files passing. pg_regress runs every file even if `test_setup` fails, and files like `boolean` make their own tables, so aim at those first; `test_setup` itself needs GRANT, tablespaces, COPY, VACUUM ANALYZE, INHERITS, enums, ranges, C functions from `regress.so`, SQL functions, operator classes. Expect to split into many tasks (COPY FROM file, CREATE FUNCTION for `regress.so` symbols as Rust built-ins, CREATE INDEX stubs…). Split before starting.
 
@@ -461,6 +489,10 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- **MAIN METRIC: pg_regress against ferrogres = 14/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252. `scripts/check.sh` fails if it drops.
+- P1-16 databases: CREATE/DROP [FORCE]/ALTER DATABASE, ALTER ROLE [IN DATABASE] SET, pg_db_role_setting byte-identical, settings applied at login, startup `options`, `statement_timeout`, every ErrorResponse flushed (psql pipeline fix). `DEVIATIONS.md` started (file-copy strategy). Gaps: no database lock, not crash-safe, pg_default tablespace only, no ICU. `ferro-regress.sh`: 5s statement timeout + 120s psql watchdog. Server stock tests: temp dirs from a counter, 60s socket read timeout.
+- P1-39 named args: `f(a => 1)`, mixed notation, all 19 hints/errors, NamedArgExpr node (stored-tree identical); defaults by parameter number.
+- Blockers by frequency (from P1-16's full run, before several merges): not-implemented statements — EXPLAIN (~870 errors/47 files), CREATE TABLE AS/forms (678), ALTER TABLE (602), CREATE FUNCTION (290), CREATE TRIGGER (251), SET SESSION AUTHORIZATION (241), CREATE/DROP ROLE (~240), CREATE INDEX (~290), CREATE VIEW (180), MERGE (120), CREATE TYPE (93); knock-on `relation does not exist` (1,927) and aborted-xact (730); INHERITS (389), COLLATE (230), TEMP tables (73/23 files), constraints (~140).
 - P1-48 `exec/sort.rs`: stock's in-memory sort exactly — qsort_tuple, PG19 radix sort for integer-comparator leading keys (≥40 rows), top-N heap for LIMIT (bound pushed through Result/SubqueryScan/Append), abbreviated keys with HLL abort for text/varchar/bpchar/bytea. 82 tie-order stock comparisons match. In-memory only (external sort past work_mem not modelled). Follow-ups → P1-49.
 - P1-44 small types: uuid, money, bit/varbit, inet/cidr, macaddr/8, pg_lsn, xid/xid8/txid, oid8, hex float input; all runnable stmts in their 10 .out files pass; ~1.5M random diff cases 0 diffs. Unimplemented builtins now 1,684. Needs wiring: `uuidv7` (session-owned `UuidV7Clock`), txid fns needing xact state, pg_snapshot_xip SRF, min/max/bit_and aggregates over these types.
 - P1-36 window functions: OVER/WINDOW clause, all frame modes + EXCLUDE, all built-in window fns, IGNORE NULLS, FILTER, aggregates as window fns; `window.sql` difftest 270+ stmts 0 diffs, 7.5k random frame cases 0 diffs. Tie order differs (our sort is stable) → P1-48. timestamptz RANGE offsets need P1-38.
