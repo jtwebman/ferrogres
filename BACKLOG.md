@@ -542,7 +542,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: 10 runs in a row pass while another check.sh runs in parallel.
 
 ### P1-70 date/time leftovers
-- status: todo
+- status: doing (agent p1-datetime-left)
 - deps: P1-38
 - owns: crates/query, crates/plpgsql (comp.rs dt), crates/difftest
 - do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
@@ -563,7 +563,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
 
 ### P1-73 ruleutils — pg_get_viewdef and friends
-- status: todo
+- status: doing (agent p1-ruleutils: `\d` slice first)
 - deps: P1-31
 - owns: crates/query (new ruleutils module)
 - do: psql `\d`/`\d+` on tables/indexes/views/sequences must work (it calls these plus pg_get_statisticsobjdef etc. — check its queries in `upstream/src/bin/psql/describe.c`). query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
@@ -667,7 +667,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: stock opens an index we built and returns the same rows via index scans (and we read stock-built indexes back — fuzz/oracle tests); unique violations match stock.
 
 ### P2-4b planner — index scans
-- status: todo (stopped mid-way: 6 commits on branch `worktree-agent-a4b968ae70abbec16` — btree IndexScan/IndexOnlyScan/Bitmap paths by stock costs, qual ordering, `Disabled: true`, tests/sql/indexscan.sql; was rewriting OR-clause → SAOP matching. Resume from it; not merged, unchecked)
+- status: doing (agent p2-indexscan, resuming branch `p2-indexscan`)
 - deps: P2-4a, P1-52
 - owns: crates/query (plan, exec index scan nodes)
 - do: IndexScan/IndexOnlyScan/BitmapHeapScan+BitmapIndexScan paths with costsize.c/selfuncs.c costs (btcostestimate, default selectivities until P2-9 stats), ORDER BY via index, `enable_*` GUCs, EXPLAIN output.
