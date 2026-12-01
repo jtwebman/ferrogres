@@ -37,7 +37,9 @@ fn scan_hex(b: &[u8], i: &mut usize, width: usize) -> Option<i32> {
                 sign_ok = false;
                 neg = c == b'-';
             }
-            b'x' | b'X' if pfx_ok && *i == st + 1 + (*i > st && matches!(b[st], b'+' | b'-')) as usize => {
+            b'x' | b'X'
+                if pfx_ok && *i == st + 1 + (*i > st && matches!(b[st], b'+' | b'-')) as usize =>
+            {
                 pfx_ok = false;
             }
             _ => break,

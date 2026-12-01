@@ -286,10 +286,6 @@ pub fn numeric_cash(n: &[u8]) -> Result<i64> {
 
 /// `int4_cash` / `int8_cash`.
 pub fn int8_cash(v: i64) -> Result<i64> {
-    v.checked_mul(SCALE).ok_or_else(|| {
-        error!(
-            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
-            "bigint out of range"
-        )
-    })
+    v.checked_mul(SCALE)
+        .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
 }

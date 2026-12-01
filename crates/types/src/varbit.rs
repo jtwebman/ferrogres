@@ -90,7 +90,10 @@ fn parse(s: &str, check: impl Fn(i32) -> Result<()>) -> Result<(i32, Vec<u8>)> {
             }
         };
         if hex {
-            let x = c.to_digit(16).filter(|_| c.is_ascii()).ok_or_else(|| bad("hex"))? as u8;
+            let x = c
+                .to_digit(16)
+                .filter(|_| c.is_ascii())
+                .ok_or_else(|| bad("hex"))? as u8;
             r[i / 2] |= if i % 2 == 0 { x << 4 } else { x };
         } else {
             match c {
@@ -128,7 +131,13 @@ pub fn varbit_in(s: &str, typmod: i32) -> Result<Vec<u8>> {
 pub fn varbit_out(v: &[u8]) -> String {
     let b = bits(v);
     (0..bitlen(v) as usize)
-        .map(|i| if b[i / 8] & (0x80 >> (i % 8)) != 0 { '1' } else { '0' })
+        .map(|i| {
+            if b[i / 8] & (0x80 >> (i % 8)) != 0 {
+                '1'
+            } else {
+                '0'
+            }
+        })
         .collect()
 }
 
@@ -335,7 +344,11 @@ fn bitwise(a: &[u8], b: &[u8], op: fn(u8, u8) -> u8, what: &str) -> Result<Vec<u
             ),
         });
     }
-    let data: Vec<u8> = bits(a).iter().zip(bits(b)).map(|(x, y)| op(*x, *y)).collect();
+    let data: Vec<u8> = bits(a)
+        .iter()
+        .zip(bits(b))
+        .map(|(x, y)| op(*x, *y))
+        .collect();
     Ok(make(bitlen(a), &data))
 }
 pub fn bit_and(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {

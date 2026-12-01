@@ -37,7 +37,11 @@ impl Inet {
         if self.family == PGSQL_AF_INET { 4 } else { 16 }
     }
     fn maxbits(&self) -> i32 {
-        if self.family == PGSQL_AF_INET { 32 } else { 128 }
+        if self.family == PGSQL_AF_INET {
+            32
+        } else {
+            128
+        }
     }
 }
 
@@ -440,7 +444,9 @@ fn net_ntop(family: u8, src: &[u8], bits: i32) -> String {
         }
         if i == 6
             && best.0 == 0
-            && (best.1 == 6 || (best.1 == 7 && words[7] != 1) || (best.1 == 5 && words[5] == 0xffff))
+            && (best.1 == 6
+                || (best.1 == 7 && words[7] != 1)
+                || (best.1 == 5 && words[5] == 0xffff))
         {
             s += &format!("{}.{}.{}.{}", src[12], src[13], src[14], src[15]);
             break;
@@ -761,7 +767,11 @@ fn address_ok(a: &[u8], bits: i32, family: u8) -> bool {
         return true;
     }
     let mut byte = bits as usize / 8;
-    let mut mask = if bits != 0 { 0xffu8 >> (bits % 8) } else { 0xff };
+    let mut mask = if bits != 0 {
+        0xffu8 >> (bits % 8)
+    } else {
+        0xff
+    };
     while byte < maxbytes {
         if a[byte] & mask != 0 {
             return false;
@@ -887,8 +897,8 @@ pub fn network_network(b: &[u8]) -> Vec<u8> {
     let ip = Inet::from_bytes(b);
     let m = prefix_mask(ip.bits as i32);
     let mut dst = ip;
-    for i in 0..16 {
-        dst.addr[i] &= m[i];
+    for (a, m) in dst.addr.iter_mut().zip(m) {
+        *a &= m;
     }
     dst.to_bytes()
 }

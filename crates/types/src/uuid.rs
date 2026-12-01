@@ -84,12 +84,7 @@ pub fn bytea_uuid(b: &[u8]) -> Result<Vec<u8>> {
 pub fn strong_random(buf: &mut [u8]) -> Result<()> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(buf))
-        .map_err(|_| {
-            error!(
-                sqlstate::INTERNAL_ERROR,
-                "could not generate random values"
-            )
-        })
+        .map_err(|_| error!(sqlstate::INTERNAL_ERROR, "could not generate random values"))
 }
 
 fn set_version(u: &mut [u8; 16], version: u8) {
@@ -174,7 +169,10 @@ pub fn uuidv7_interval(
             sqlstate::DATETIME_VALUE_OUT_OF_RANGE,
             "interval out of range for UUID version 7"
         )
-        .detail("UUID version 7 does not support infinite intervals.", args![]));
+        .detail(
+            "UUID version 7 does not support infinite intervals.",
+            args![],
+        ));
     }
     let ts = ns / NS_PER_US - PG_UNIX_EPOCH_OFFSET_US;
     let ts = timestamptz_pl_interval(ts, *shift, cfg)?;

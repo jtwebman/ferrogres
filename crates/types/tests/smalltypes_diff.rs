@@ -56,7 +56,16 @@ const MINE: [&str; 15] = [
     "txid_snapshot",
 ];
 const HELPERS: [&str; 11] = [
-    "int2", "int4", "int8", "float4", "float8", "bool", "text", "bytea", "numeric", "oid",
+    "int2",
+    "int4",
+    "int8",
+    "float4",
+    "float8",
+    "bool",
+    "text",
+    "bytea",
+    "numeric",
+    "oid",
     "timestamptz",
 ];
 
@@ -140,7 +149,9 @@ fn fmt_addr(r: &mut Rng, a: &[u8]) -> String {
     if a.len() == 4 {
         return format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
     }
-    let words: Vec<u16> = (0..8).map(|i| (a[2 * i] as u16) << 8 | a[2 * i + 1] as u16).collect();
+    let words: Vec<u16> = (0..8)
+        .map(|i| (a[2 * i] as u16) << 8 | a[2 * i + 1] as u16)
+        .collect();
     let upper = r.chance(4);
     let w = |x: u16| {
         if upper {
@@ -185,7 +196,11 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
                 b[8] = (b[8] & 0x3f) | 0x80;
             }
             let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            let h = if r.chance(4) { h.to_ascii_uppercase() } else { h };
+            let h = if r.chance(4) {
+                h.to_ascii_uppercase()
+            } else {
+                h
+            };
             let s = match r.below(4) {
                 0 => h,
                 1 => {
@@ -215,12 +230,18 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
                 0 => r.below(1000) as i64 - 500,
                 1 => (r.next() >> r.below(64)) as i64,
                 2 => [i64::MAX, i64::MIN, i64::MIN + 1, i64::MAX - 1][r.below(4) as usize],
-                _ => (r.below(100_000_000) as i64 - 50_000_000) * [1, 100, 10_000][r.below(3) as usize],
+                _ => {
+                    (r.below(100_000_000) as i64 - 50_000_000)
+                        * [1, 100, 10_000][r.below(3) as usize]
+                }
             };
             match r.below(6) {
                 0 => cash::cash_out(v),
                 1 => format!("{}", v as f64 / 100.0),
-                2 => format!("({})", cash::cash_out(v.saturating_abs()).trim_start_matches('$')),
+                2 => format!(
+                    "({})",
+                    cash::cash_out(v.saturating_abs()).trim_start_matches('$')
+                ),
                 3 => format!("{}.{}", v / 100, r.below(100_000)),
                 4 => format!("{}{}$", v / 100, r.pick(&["", "-", "+", " ", ")"])),
                 _ => format!("{}{v}", r.pick(&["", "$", " $", "-", "+$", "$-"])),
@@ -244,9 +265,9 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
             };
             if r.chance(5) && n % 4 == 0 {
                 {
-                let (x, up) = (r.pick(&["x", "X"]), r.chance(2));
-                format!("{x}{}", hex(r, n / 4, up))
-            }
+                    let (x, up) = (r.pick(&["x", "X"]), r.chance(2));
+                    format!("{x}{}", hex(r, n / 4, up))
+                }
             } else {
                 format!("{}{}", r.pick(&["", "", "b", "B"]), bits(r, n))
             }
@@ -270,9 +291,9 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
                 let short: Vec<String> = a[..k].iter().map(u8::to_string).collect();
                 return if r.chance(3) {
                     {
-                    let k = 1 + r.below(8) as usize;
-                    format!("0x{}", hex(r, k, false))
-                }
+                        let k = 1 + r.below(8) as usize;
+                        format!("0x{}", hex(r, k, false))
+                    }
                 } else if r.chance(2) {
                     format!("{}/{}", short.join("."), r.below(33))
                 } else {
@@ -313,7 +334,11 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
                 _ => j("", 1),
             };
             if r.chance(5) {
-                format!("{}{s}{}", r.pick(&[" ", "", "\t"]), r.pick(&[" ", "", "  "]))
+                format!(
+                    "{}{s}{}",
+                    r.pick(&[" ", "", "\t"]),
+                    r.pick(&[" ", "", "  "])
+                )
             } else {
                 s
             }
@@ -345,11 +370,7 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
         }
         "pg_snapshot" | "txid_snapshot" => {
             let big = r.chance(3);
-            let xmin = if big {
-                r.next() >> 1
-            } else {
-                1 + r.below(50)
-            };
+            let xmin = if big { r.next() >> 1 } else { 1 + r.below(50) };
             let xmax = xmin + r.below(30);
             let mut xip: Vec<u64> = (0..r.below(6))
                 .map(|_| xmin + r.below(xmax - xmin + 2))
@@ -360,10 +381,19 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
             let xs: Vec<String> = xip.iter().map(u64::to_string).collect();
             format!("{xmin}:{xmax}:{}", xs.join(","))
         }
-        "int2" => r.pick(&["0", "1", "-1", "2", "15", "-32768", "32767", "100"]).into(),
+        "int2" => r
+            .pick(&["0", "1", "-1", "2", "15", "-32768", "32767", "100"])
+            .into(),
         "int4" => match r.below(4) {
             0 => r
-                .pick(&["-2147483648", "2147483647", "-1", "0", "2147483646", "-2147483647"])
+                .pick(&[
+                    "-2147483648",
+                    "2147483647",
+                    "-1",
+                    "0",
+                    "2147483646",
+                    "-2147483647",
+                ])
                 .into(),
             _ => (r.below(80) as i64 - 20).to_string(),
         },
@@ -384,7 +414,16 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
         },
         "float4" | "float8" => match r.below(8) {
             0 => r
-                .pick(&["NaN", "Infinity", "-Infinity", "0", "-0", "1e300", "-1e-300", "9.3e18"])
+                .pick(&[
+                    "NaN",
+                    "Infinity",
+                    "-Infinity",
+                    "0",
+                    "-0",
+                    "1e300",
+                    "-1e-300",
+                    "9.3e18",
+                ])
                 .into(),
             1 => format!("{}", r.below(1000) as f64 / 8.0 - 60.0),
             _ => format!(
@@ -450,8 +489,8 @@ fn mangle(r: &mut Rng, s: &str) -> String {
             1 => b.insert(
                 i,
                 r.pick(&[
-                    " ", ":", "-", ".", "/", "x", "0", "1", "f", "g", "{", "}", ",", "$", "(", ")", "é",
-                    "+",
+                    " ", ":", "-", ".", "/", "x", "0", "1", "f", "g", "{", "}", ",", "$", "(", ")",
+                    "é", "+",
                 ])
                 .chars()
                 .next()
@@ -538,9 +577,11 @@ fn output(typ: &str, d: &Datum) -> String {
     match typ {
         "bool" => if d.as_bool() { "t" } else { "f" }.into(),
         "text" => String::from_utf8(d.as_bytes().to_vec()).unwrap(),
-        _ => type_io(oid(typ))
-            .unwrap()
-            .output_with(d, &OutputConfig::default(), &DateTimeConfig::default()),
+        _ => type_io(oid(typ)).unwrap().output_with(
+            d,
+            &OutputConfig::default(),
+            &DateTimeConfig::default(),
+        ),
     }
 }
 
@@ -573,7 +614,10 @@ fn procs() -> Vec<(String, String, Vec<String>, String)> {
             .map(|a| a.split_whitespace().map(String::from).collect())
             .unwrap_or_default();
         let known = |t: &String| MINE.contains(&t.as_str()) || HELPERS.contains(&t.as_str());
-        let mine = args.iter().chain([&ret]).any(|t| MINE.contains(&t.as_str()));
+        let mine = args
+            .iter()
+            .chain([&ret])
+            .any(|t| MINE.contains(&t.as_str()));
         if mine
             && args.iter().chain([&ret]).all(known)
             && !args.is_empty()
@@ -642,7 +686,13 @@ fn hexfloat(r: &mut Rng) -> String {
     };
     let exp = match r.below(6) {
         0 => String::new(),
-        1 => format!("p{}", r.pick(&["-1074", "-1075", "-1076", "-1022", "-1023", "1023", "1024", "-149", "-150", "-126", "127", "128", "-1080"])),
+        1 => format!(
+            "p{}",
+            r.pick(&[
+                "-1074", "-1075", "-1076", "-1022", "-1023", "1023", "1024", "-149", "-150",
+                "-126", "127", "128", "-1080"
+            ])
+        ),
         _ => format!(
             "{}{}{}",
             r.pick(&["p", "P"]),
@@ -759,8 +809,10 @@ fn random_against_stock() {
                 let prev = (i > 0 && args[i - 1] == *t).then(|| lits[i - 1].as_str());
                 let mut l = literal(&mut r, t, prev);
                 // the same value twice
-                if prev.is_some() && r.chance(6) {
-                    l = prev.unwrap().to_string();
+                if let Some(p) = prev
+                    && r.chance(6)
+                {
+                    l = p.to_string();
                 }
                 lits.push(l);
             }
@@ -809,7 +861,11 @@ fn random_against_stock() {
                 if typmod < 0 {
                     return Ok(d);
                 }
-                let f = if t == "bit" { varbit::bit } else { varbit::varbit };
+                let f = if t == "bit" {
+                    varbit::bit
+                } else {
+                    varbit::varbit
+                };
                 f(d.as_bytes(), typmod, true).map(Datum::from_bytes)
             });
             let mine = match cast {
@@ -875,7 +931,12 @@ fn random_against_stock() {
         fails.is_empty(),
         "{} of {checked} differ:\n{}",
         fails.len(),
-        fails.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        fails
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -897,7 +958,10 @@ fn uuid_generation() {
         assert_eq!(uuid_extract_version(&u), Some(7));
         assert!(u > prev, "uuidv7 not ascending");
         let ts = uuid_extract_timestamp(&u).unwrap();
-        assert!((ts - now).abs() < 5_000_000, "uuidv7 timestamp {ts} vs {now}");
+        assert!(
+            (ts - now).abs() < 5_000_000,
+            "uuidv7 timestamp {ts} vs {now}"
+        );
         prev = u;
     }
     let cfg = DateTimeConfig::default();
@@ -914,7 +978,13 @@ fn uuid_generation() {
     let Some(mut c) = stock() else {
         return;
     };
-    for shift in ["infinity", "-infinity", "-1000 years", "9000 years", "-30 years"] {
+    for shift in [
+        "infinity",
+        "-infinity",
+        "-1000 years",
+        "9000 years",
+        "-30 years",
+    ] {
         let theirs = query(&mut c, &format!("select uuidv7({}::interval)", lit(shift)));
         let iv = types::datetime::timestamp::interval_in(shift, -1, &cfg).unwrap();
         let mine = match uuidv7_interval(&mut clock, &iv, &cfg) {

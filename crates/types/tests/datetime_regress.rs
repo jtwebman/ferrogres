@@ -213,9 +213,12 @@ impl Cat {
                 let Some((n, a)) = f.split_once('(') else {
                     // a unique name: the overload taking the source type
                     let src = cat.oid(&e["castsource"]);
-                    return cat.procs_by_name.get(f.as_str())?.iter().copied().find(|&i| {
-                        cat.procs[i].args.first() == Some(&src)
-                    });
+                    return cat
+                        .procs_by_name
+                        .get(f.as_str())?
+                        .iter()
+                        .copied()
+                        .find(|&i| cat.procs[i].args.first() == Some(&src));
                 };
                 let args: Vec<u32> = a
                     .trim_end_matches(')')
@@ -1083,7 +1086,11 @@ impl Db {
                     let Some(d) = v.d else {
                         return Ok(V::null(2950));
                     };
-                    types::uuid::uuidv7_interval(&mut clock, &Interval::from_bytes(d.as_bytes()), &self.cfg)?
+                    types::uuid::uuidv7_interval(
+                        &mut clock,
+                        &Interval::from_bytes(d.as_bytes()),
+                        &self.cfg,
+                    )?
                 }
             };
             return Ok(V {
@@ -1111,9 +1118,11 @@ impl Db {
         // function matches exactly
         if input == [UNKNOWN]
             && self.cat.by_name.contains_key(name)
-            && !self.cat.procs_by_name.get(name).is_some_and(|l| {
-                l.iter().any(|&p| self.cat.procs[p].args == input)
-            })
+            && !self
+                .cat
+                .procs_by_name
+                .get(name)
+                .is_some_and(|l| l.iter().any(|&p| self.cat.procs[p].args == input))
         {
             let t = self.cat.oid(name);
             return self.coerce(args.into_iter().next().unwrap(), t, -1, Ctx::Explicit);
@@ -1469,7 +1478,9 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
             // psql right-aligns number columns
             let right = rows.first().map_or(vec![], |r| {
                 r.iter()
-                    .map(|v| [20, 21, 23, 26, 28, 29, 700, 701, 790, 1700, 5069, 6437].contains(&v.typ))
+                    .map(|v| {
+                        [20, 21, 23, 26, 28, 29, 700, 701, 790, 1700, 5069, 6437].contains(&v.typ)
+                    })
                     .collect()
             });
             Ok(Res::Rows(out, right, ordered))

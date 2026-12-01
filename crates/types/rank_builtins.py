@@ -135,7 +135,8 @@ blocked elsewhere:
 - **session/catalog/GUC**: `pg_input_is_valid`/`pg_input_error_info`, `current_setting`,
   `set_config`, `random`/`setseed` (per-session PRNG), `current_database`,
   `pg_backend_pid`, `version`, `reg*` I/O, `format_type`, `pg_get_*def`.
-- **other types**: arrays (P1-20), network, jsonb, ranges, enums.
+- **other types**: jsonb, ranges, enums, tsearch. **session state**: `uuidv7` (per-session
+  clock: call `types::uuid::uuidv7*` with a `UuidV7Clock`), `pg_current_xact_id`, `pg_xact_status`, `age`.
 - **big pieces**: regex (Spencer engine port), `to_char`/`to_number` (formatting.c),
   encoding conversion (`convert_to/from`, `length_in_encoding`), Unicode normalization,
   `gamma`/`lgamma`/`erf`/`erfc` (no stable Rust std; need a libm port).

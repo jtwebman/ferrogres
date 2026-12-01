@@ -79,7 +79,10 @@ fn strtou64_10(s: &[u8]) -> (u64, usize) {
     let mut v: u64 = 0;
     let mut over = false;
     while i < s.len() && s[i].is_ascii_digit() {
-        match v.checked_mul(10).and_then(|v| v.checked_add((s[i] - b'0') as u64)) {
+        match v
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((s[i] - b'0') as u64))
+        {
             Some(x) => v = x,
             None => over = true,
         }

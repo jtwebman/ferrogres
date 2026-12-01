@@ -966,8 +966,24 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         reg!(f1; bytea_uuid uuid_extract_timestamp uuid_extract_version);
         // macaddr, macaddr8 (both compare bytewise)
         for (eq, ne, lt, le, gt, ge, bt) in [
-            ("macaddr_eq", "macaddr_ne", "macaddr_lt", "macaddr_le", "macaddr_gt", "macaddr_ge", "macaddr_cmp"),
-            ("macaddr8_eq", "macaddr8_ne", "macaddr8_lt", "macaddr8_le", "macaddr8_gt", "macaddr8_ge", "macaddr8_cmp"),
+            (
+                "macaddr_eq",
+                "macaddr_ne",
+                "macaddr_lt",
+                "macaddr_le",
+                "macaddr_gt",
+                "macaddr_ge",
+                "macaddr_cmp",
+            ),
+            (
+                "macaddr8_eq",
+                "macaddr8_ne",
+                "macaddr8_lt",
+                "macaddr8_le",
+                "macaddr8_gt",
+                "macaddr8_ge",
+                "macaddr8_cmp",
+            ),
         ] {
             m.insert(eq, f2!(|x: B, y: B| x == y));
             m.insert(ne, f2!(|x: B, y: B| x != y));
@@ -1015,7 +1031,13 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         m.insert(
             "bitoverlay",
             (|a: &[Datum]| {
-                bitoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32()).ret()
+                bitoverlay(
+                    a[0].as_bytes(),
+                    a[1].as_bytes(),
+                    a[2].as_i32(),
+                    a[3].as_i32(),
+                )
+                .ret()
             }) as Builtin,
         );
     }
