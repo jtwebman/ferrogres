@@ -88,6 +88,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::NullTest(_)
         | Expr::BooleanTest(_)
         | Expr::CaseTest(_)
+        | Expr::NamedArg(_)
         | Expr::CoerceToDomainValue(_)
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)

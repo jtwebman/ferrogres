@@ -30,6 +30,8 @@ enum FuncDetail {
         ndargs: usize,
         vatype: Oid,
         true_typeids: Vec<Oid>,
+        /// Named notation: each call argument's parameter index.
+        argnumbers: Option<Vec<usize>>,
     },
 }
 
@@ -51,9 +53,17 @@ impl Cx<'_> {
         s
     }
 
-    /// `funcname_signature_string` (no named arguments yet).
-    fn func_signature(&self, name: &[String], argtypes: &[Oid]) -> String {
-        let args: Vec<String> = argtypes.iter().map(|&t| self.format_type(t)).collect();
+    /// `func_signature_string`: `argnames` name the last arguments.
+    fn func_signature(&self, name: &[String], argtypes: &[Oid], argnames: &[&str]) -> String {
+        let numpos = argtypes.len() - argnames.len();
+        let args: Vec<String> = argtypes
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| match i.checked_sub(numpos) {
+                Some(k) => format!("{} => {}", argnames[k], self.format_type(t)),
+                None => self.format_type(t),
+            })
+            .collect();
         format!("{}({})", name_list(name), args.join(", "))
     }
 
@@ -502,6 +512,11 @@ impl Cx<'_> {
     fn make_fn_arguments(&self, args: &mut [Expr], actual: &[Oid], declared: &[Oid]) -> Result<()> {
         for (i, a) in args.iter_mut().enumerate() {
             if actual[i] != declared[i] {
+                // A named argument's own expression is coerced.
+                let a = match a {
+                    Expr::NamedArg(na) => &mut na.arg,
+                    a => a,
+                };
                 let e = std::mem::replace(a, super::null_const(UNKNOWN));
                 *a = self.coerce_type(
                     e,
@@ -538,6 +553,7 @@ impl Cx<'_> {
         &self,
         funcname: &[String],
         fargs: &[Expr],
+        argnames: &[&str],
         argtypes: &[Oid],
         expand_variadic: bool,
         flags: &mut u32,
@@ -549,13 +565,14 @@ impl Cx<'_> {
             include_out_arguments: false,
             missing_ok: false,
         };
-        let (raw, f) = self
-            .cat
-            .func_candidates(self.sp, &names, Some(argtypes.len()), opts)?;
+        let (raw, f) =
+            self.cat
+                .func_candidates_named(self.sp, &names, Some(argtypes.len()), argnames, opts)?;
         *flags = f;
         let mut best = raw.iter().find(|c| c.args == argtypes).cloned();
         if best.is_none() {
             if argtypes.len() == 1
+                && argnames.is_empty()
                 && let Some(target) = self.func_name_as_type(&names)
             {
                 let source = argtypes[0];
@@ -594,6 +611,16 @@ impl Cx<'_> {
         if best.oid == 0 {
             return Ok(FuncDetail::Multiple);
         }
+        // VARIADIC with named arguments only on the variadic parameter.
+        let n = argtypes.len();
+        if !argnames.is_empty()
+            && !expand_variadic
+            && n > 0
+            && best.argnumbers.as_ref().is_some_and(|a| a[n - 1] != n - 1)
+        {
+            *flags |= fgc::VARIADIC_FAIL;
+            return Ok(FuncDetail::NotFound);
+        }
         let p = self.cat.proc(best.oid).ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,
@@ -609,6 +636,7 @@ impl Cx<'_> {
             ndargs: best.ndargs,
             vatype: p.provariadic,
             true_typeids: best.args,
+            argnumbers: best.argnumbers,
         })
     }
 
@@ -620,11 +648,44 @@ impl Cx<'_> {
         let funcname = &fc.funcname;
         let pos = |e: PgError| self.pos(e, location);
         let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
+        // Named arguments must come last and be distinct.
+        let mut argnames: Vec<&str> = Vec::new();
+        for a in &fargs {
+            if let Expr::NamedArg(na) = a {
+                if argnames.contains(&na.name.as_str()) {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "argument name \"%s\" used more than once", &na.name
+                        ),
+                        na.location.0,
+                    ));
+                }
+                argnames.push(&na.name);
+            } else if !argnames.is_empty() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "positional argument cannot follow named argument"
+                    ),
+                    a.location(),
+                ));
+            }
+        }
+        let argnames: Vec<String> = argnames.into_iter().map(str::to_owned).collect();
+        let argnames: Vec<&str> = argnames.iter().map(String::as_str).collect();
         let mut flags = 0;
         let detail = self
-            .func_get_detail(funcname, &fargs, &actual, !fc.func_variadic, &mut flags)
+            .func_get_detail(
+                funcname,
+                &fargs,
+                &argnames,
+                &actual,
+                !fc.func_variadic,
+                &mut flags,
+            )
             .map_err(pos)?;
-        let sig = || self.func_signature(funcname, &actual);
+        let sig = || self.func_signature(funcname, &actual, &argnames);
         let nl = || name_list(funcname);
         if let FuncDetail::Found { kind: b'p', .. } = detail {
             return Err(pos(error!(
@@ -694,7 +755,8 @@ impl Cx<'_> {
                 )));
             }
         }
-        let (kind, funcid, rettype, retset, nvargs, ndargs, vatype, mut declared) = match detail {
+        let (kind, funcid, rettype, retset, nvargs, ndargs, vatype, mut declared, argnumbers) =
+            match detail {
             FuncDetail::Coercion(target) => {
                 let a = fargs.pop().unwrap();
                 return self.coerce_type(
@@ -737,7 +799,7 @@ impl Cx<'_> {
                     "function %s does not exist",
                     sig()
                 );
-                return Err(pos(func_lookup_failure_details(e, flags)));
+                return Err(pos(func_lookup_failure_details(e, flags, !argnames.is_empty())));
             }
             FuncDetail::Found { kind: b'w', .. } if fc.over.is_none() || fc.agg_within_group => {
                 if fc.over.is_none() {
@@ -765,6 +827,7 @@ impl Cx<'_> {
                 ndargs,
                 vatype,
                 true_typeids,
+                argnumbers,
             } => (
                 kind,
                 funcid,
@@ -774,8 +837,17 @@ impl Cx<'_> {
                 ndargs,
                 vatype,
                 true_typeids,
+                argnumbers,
             ),
         };
+        // func_get_detail tells each named argument its parameter.
+        if let Some(an) = &argnumbers {
+            for (a, &n) in fargs.iter_mut().zip(an) {
+                if let Expr::NamedArg(na) = a {
+                    na.argnumber = n as i32;
+                }
+            }
+        }
         let mut aggkind = 0;
         if kind == b'a' {
             let a = self.cat.aggregate(funcid).ok_or_else(|| {
@@ -820,7 +892,12 @@ impl Cx<'_> {
         // themselves are added at execution (expand_function_arguments).
         let mut actual = actual;
         if ndargs > 0 {
-            let defaults = crate::exec::expr::function_defaults(self.cat, funcid, fargs.len())?;
+            let n = fargs.len();
+            let params: Vec<usize> = match &argnumbers {
+                Some(a) => a[n..].to_vec(),
+                None => (n..n + ndargs).collect(),
+            };
+            let defaults = crate::exec::expr::function_defaults(self.cat, funcid, params)?;
             actual.extend(defaults.iter().map(Expr::typ));
         }
         // Its errors have no position in stock.
@@ -920,6 +997,12 @@ impl Cx<'_> {
                     "aggregates cannot return sets"
                 )));
             }
+            if !argnames.is_empty() {
+                return Err(pos(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "aggregates cannot use named arguments"
+                )));
+            }
             let args = fargs
                 .into_iter()
                 .enumerate()
@@ -991,8 +1074,8 @@ fn oper_lookup_failure_details(e: PgError, flags: u32, unary: bool) -> PgError {
     }
 }
 
-/// `func_lookup_failure_details` (positional calls only).
-fn func_lookup_failure_details(e: PgError, flags: u32) -> PgError {
+/// `func_lookup_failure_details` (not for CALL).
+fn func_lookup_failure_details(e: PgError, flags: u32, named: bool) -> PgError {
     if flags & fgc::NAME_VISIBLE == 0 {
         if flags & fgc::SCHEMA_GIVEN != 0 {
             e
@@ -1007,6 +1090,31 @@ fn func_lookup_failure_details(e: PgError, flags: u32) -> PgError {
     } else if flags & fgc::ARGCOUNT_MATCH == 0 {
         e.detail(
             "No function of that name accepts the given number of arguments.",
+            vec![],
+        )
+    } else if named && flags & fgc::ARGNAMES_MATCH == 0 {
+        e.detail(
+            "No function of that name accepts the given argument names.",
+            vec![],
+        )
+    } else if named && flags & fgc::ARGNAMES_NONDUP == 0 {
+        e.detail(
+            "In the closest available match, an argument was specified both positionally and by name.",
+            vec![],
+        )
+    } else if named && flags & fgc::ARGNAMES_ALL == 0 {
+        e.detail(
+            "In the closest available match, not all required arguments were supplied.",
+            vec![],
+        )
+    } else if named && flags & fgc::ARGNAMES_VALID == 0 {
+        e.hint(
+            "This call would be correct if the variadic array were labeled VARIADIC and placed last.",
+            vec![],
+        )
+    } else if flags & fgc::VARIADIC_FAIL != 0 {
+        e.hint(
+            "The VARIADIC parameter must be placed last, even when using argument names.",
             vec![],
         )
     } else {

@@ -51,10 +51,15 @@ impl ParseState<'_> {
                 let before = self.srf_count;
                 let mut args = Vec::new();
                 for a in &fc.args {
-                    if let Node::NamedArgExpr(na) = a {
-                        return Err(self.pos(not_supported("named arguments"), na.location));
-                    }
-                    args.push(self.transform_expr(a)?);
+                    args.push(match a {
+                        Node::NamedArgExpr(na) => Expr::NamedArg(Box::new(NamedArgExpr {
+                            arg: self.transform_expr(&na.arg)?,
+                            name: na.name.clone(),
+                            argnumber: -1,
+                            location: Loc(na.location),
+                        })),
+                        a => self.transform_expr(a)?,
+                    });
                 }
                 // transformFuncCall: WITHIN GROUP's ORDER BY expressions
                 // count as arguments for the lookup.

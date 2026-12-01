@@ -43,6 +43,26 @@ fn opt(s: &mut String, e: Option<&Expr>) {
     }
 }
 
+/// `outToken`: a string with read.c's special characters backslashed.
+fn token(s: &mut String, t: &str) {
+    if t.is_empty() {
+        s.push_str("\"\"");
+        return;
+    }
+    let b = t.as_bytes();
+    if matches!(b[0], b'<' | b'"' | b'0'..=b'9')
+        || (matches!(b[0], b'+' | b'-') && matches!(b.get(1), Some(b'0'..=b'9' | b'.')))
+    {
+        s.push('\\');
+    }
+    for c in t.chars() {
+        if matches!(c, ' ' | '\n' | '\t' | '(' | ')' | '{' | '}' | '\\') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+}
+
 fn b(v: bool) -> &'static str {
     if v { "true" } else { "false" }
 }
@@ -162,6 +182,13 @@ fn node(s: &mut String, e: &Expr) {
             );
             list(s, &f.args, node);
             s.push_str(" :location -1}");
+        }
+        Expr::NamedArg(n) => {
+            s.push_str("{NAMEDARGEXPR :arg ");
+            node(s, &n.arg);
+            s.push_str(" :name ");
+            token(s, &n.name);
+            w!(" :argnumber {} :location -1}}", n.argnumber);
         }
         Expr::Op(o) => {
             let tag = match o.kind {

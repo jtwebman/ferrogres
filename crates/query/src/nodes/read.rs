@@ -143,6 +143,25 @@ impl<'a> Reader<'a> {
         self.num(name)
     }
 
+    /// A non-NULL string field (`debackslash`).
+    fn string(&mut self, name: &str) -> Result<String> {
+        let t = self.field(name)?;
+        if t == "\"\"" {
+            return Ok(String::new());
+        }
+        let mut out = String::new();
+        let mut esc = false;
+        for c in t.chars() {
+            if c == '\\' && !esc {
+                esc = true;
+            } else {
+                out.push(c);
+                esc = false;
+            }
+        }
+        Ok(out)
+    }
+
     fn boolean(&mut self, name: &str) -> Result<bool> {
         match self.field(name)? {
             "true" => Ok(true),
@@ -308,6 +327,12 @@ impl<'a> Reader<'a> {
                 args: self.list_field("args", Reader::expr)?,
                 location: self.location()?,
             }),
+            "NAMEDARGEXPR" => Expr::NamedArg(Box::new(NamedArgExpr {
+                arg: *self.expr_field("arg")?,
+                name: self.string("name")?,
+                argnumber: self.int("argnumber")?,
+                location: self.location()?,
+            })),
             "OPEXPR" | "DISTINCTEXPR" | "NULLIFEXPR" => Expr::Op(OpExpr {
                 kind: match name {
                     "OPEXPR" => OpKind::Op,

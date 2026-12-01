@@ -39,6 +39,8 @@ pub enum Expr {
     Var(Var),
     Const(Const),
     Func(FuncExpr),
+    /// `name => arg` in a function call's arguments.
+    NamedArg(Box<NamedArgExpr>),
     /// `OpExpr`, `DistinctExpr` and `NullIfExpr` (same struct upstream).
     Op(OpExpr),
     ScalarArrayOp(ScalarArrayOpExpr),
@@ -105,6 +107,18 @@ pub struct FuncExpr {
     /// The arguments given; defaults are added at execution (upstream:
     /// at plan time, `expand_function_arguments`).
     pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+/// A named-notation argument (`f(name => arg)`), kept in the call's
+/// order; execution puts the arguments in parameter order (upstream: the
+/// planner's `reorder_function_arguments`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedArgExpr {
+    pub arg: Expr,
+    pub name: String,
+    /// The parameter index (0-based) it was matched to.
+    pub argnumber: i32,
     pub location: Loc,
 }
 
@@ -442,6 +456,7 @@ impl Expr {
             Expr::Var(v) => v.vartype,
             Expr::Const(c) => c.consttype,
             Expr::Func(f) => f.funcresulttype,
+            Expr::NamedArg(n) => n.arg.typ(),
             Expr::Op(o) => o.opresulttype,
             Expr::ScalarArrayOp(_) | Expr::Bool(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => {
                 types::typoid::BOOL
@@ -485,6 +500,7 @@ impl Expr {
                 }
                 _ => -1,
             },
+            Expr::NamedArg(n) => n.arg.typmod(),
             Expr::Relabel(r) => r.resulttypmod,
             Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::SubscriptingRef(r) => r.reftypmod,
@@ -524,6 +540,7 @@ impl Expr {
             Expr::Var(v) => v.varcollid,
             Expr::Const(c) => c.constcollid,
             Expr::Func(f) => f.funccollid,
+            Expr::NamedArg(n) => n.arg.collation(),
             Expr::Op(o) => o.opcollid,
             Expr::ScalarArrayOp(_)
             | Expr::Bool(_)
@@ -568,6 +585,7 @@ impl Expr {
             Expr::Var(v) => v.location.0,
             Expr::Const(c) => c.location.0,
             Expr::Func(f) => leftmost(f.location.0, list(&f.args)),
+            Expr::NamedArg(n) => leftmost(n.location.0, n.arg.location()),
             Expr::Op(o) => leftmost(o.location.0, list(&o.args)),
             Expr::ScalarArrayOp(o) => leftmost(o.location.0, list(&o.args)),
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
@@ -609,6 +627,7 @@ impl Expr {
             Expr::SubLink(s) => s.testexpr.iter().collect(),
             Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
             Expr::Func(f) => f.args.iter().collect(),
+            Expr::NamedArg(n) => vec![&n.arg],
             Expr::Op(o) => o.args.iter().collect(),
             Expr::ScalarArrayOp(o) => o.args.iter().collect(),
             Expr::Bool(b) => b.args.iter().collect(),
@@ -659,6 +678,7 @@ impl Expr {
                 s.testexpr.iter_mut().chain(&mut s.args).collect()
             }
             Expr::Func(f) => f.args.iter_mut().collect(),
+            Expr::NamedArg(n) => vec![&mut n.arg],
             Expr::Op(o) => o.args.iter_mut().collect(),
             Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
             Expr::Bool(b) => b.args.iter_mut().collect(),

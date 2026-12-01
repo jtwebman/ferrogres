@@ -614,6 +614,48 @@ const QUERIES: &[&str] = &[
     "select * from sort_l order by c",
     "select * from sort_b order by c",
     "select * from sort_b order by c desc",
+    // P1-39: named and mixed notation
+    "select make_interval(days => 3)",
+    "select make_interval(days := 3, hours => 2)",
+    "select make_interval(secs => 1.5, years => 1)",
+    "select make_interval(1, 2, mins => 7)",
+    "select make_date(day => 5, year => 2020, month => 2)",
+    "select make_date(2020, day => 9, month => 3)",
+    "select make_time(sec => 1.25, hour => 4, min => 30)",
+    "select make_timestamp(2020, 1, 2, hour => 3, sec => 4.5, min => 5)",
+    "select make_date(year => '2021', month => '7', day => 1)",
+    "select * from make_interval(hours => 2)",
+    "select * from make_date(month => 1, day => 2, year => 3) as d",
+    "select nf(5), nf(b => 1, a => 5), nf(a => 5), nf(5, b => 2)",
+    "select md(), md(d => 5), md(m => 3, y => 2020), md(2021, d => 9), md(y => 1999)",
+    "select nvar(x => 1, variadic arr => array[2, 3])",
+    "select nvar(1, variadic arr => array[2])",
+    "select nvar(1, 2, 3), nvar(variadic arr => array[4], x => 0)",
+    "select nout(c => 1, a => 2) is null",
+    "select relname from pg_class where relname = md(y => 2000)::text",
+    "select make_interval(days => 3, days => 4)",
+    "select make_interval(days => 3, 4)",
+    "select make_interval(days => 3, 4 + 1)",
+    "select make_interval(nosuch => 1)",
+    "select make_date(2020, year => 2021, day => 1)",
+    "select make_date(year => 2020, month => 1)",
+    "select make_date(year => 'x'::text, month => 1, day => 1)",
+    "select nf(b => 1)",
+    "select nf(5, a => 1)",
+    "select nvar(x => 1, arr => array[2, 3])",
+    "select nvar(arr => array[1], variadic x => 1)",
+    "select nout(b => 1, a => 2)",
+    "select nout(b => 1, a => 2, c => 3)",
+    "select nagg(a => 1)",
+    "select count(x => 1)",
+    "select nproc(a => 1)",
+    "select amb(a => 1)",
+    "select amb(1)",
+    "select nosuch(a => 1)",
+    "select pg_catalog.nosuch(1, b => 2)",
+    "select row_number(a => 1) over ()",
+    "select int4(x => 1)",
+    "select abs(x => 1)",
 ];
 
 /// Run on stock before the queries; we then read the same pages, so the
@@ -648,6 +690,19 @@ const SETUP: &[&str] = &[
     "create table sort_b (id int4, c text)",
     "insert into sort_b select i, lpad((i % 1000)::text, 4, '0') || 'tail' || (i % 5) \
      from generate_series(1, 6000) i",
+    // P1-39: functions with named parameters
+    "create function nf(a int4, b int4 default 10) returns int4 language internal \
+     immutable strict as 'int4mi'",
+    "create function md(y int4 default 2000, m int4 default 1, d int4 default 1) returns date \
+     language internal immutable strict as 'make_date'",
+    "create function nvar(x int4, variadic arr int4[]) returns int4[] language internal \
+     immutable as 'array_prepend'",
+    "create function nout(a int4, out b int4, inout c int4) language internal \
+     immutable strict as 'int4pl'",
+    "create aggregate nagg(a int4) (sfunc = int4pl, stype = int4)",
+    "create procedure nproc(a int4) language internal as 'int4pl'",
+    "create function amb(a int4, b text default 'x') returns int4 language internal as 'int4pl'",
+    "create function amb(a int4, c int4 default 1) returns int4 language internal as 'int4pl'",
 ];
 
 /// Known differences, each a gap with a backlog item. They must still

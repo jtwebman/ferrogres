@@ -28,6 +28,7 @@ const TABLES: &[&str] = &[
     "a text default 1::text, b int default '12'::int4, c varchar default 'v'::text",
     "a int default case 2 when 1 then 10 when 2 then 20 end, b text default case 'a' when 'b' then 'c' end",
     "a int default fd(1), b int default fd(1, 2, 'z')",
+    "a int default fd(1, c => 'q'), b int default fd(d := 2, a => 1), c int default fd(b => 1, a => 2)",
     "a regclass default 'pg_class'::regclass, b regclass default 'ser'::regclass",
     "a name default current_schema, b text default session_user, c name default current_catalog",
 ];

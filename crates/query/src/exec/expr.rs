@@ -230,13 +230,7 @@ fn call_args(
     f: &FuncExpr,
     layout: &Layout,
 ) -> Result<(Vec<ExprState>, Vec<Oid>)> {
-    let mut exprs = f.args.clone();
-    if cat
-        .proc(f.funcid)
-        .is_some_and(|p| (p.pronargs as usize) > f.args.len())
-    {
-        exprs.extend(function_defaults(cat, f.funcid, f.args.len())?);
-    }
+    let exprs = expand_function_arguments(cat, f)?;
     let args = exprs
         .iter()
         .map(|e| compile(cat, e, layout))
@@ -282,11 +276,13 @@ fn type_cmp(cat: &CatalogSnapshot, typ: Oid) -> Result<Builtin> {
     }
 }
 
-/// The defaults for the arguments after the first `nargs` of function
-/// `funcid` (`add_function_defaults`, clauses.c).
-// ponytail: no recheck_cast_function_args, so a default of a polymorphic
-// parameter keeps its stored type.
-pub fn function_defaults(cat: &CatalogSnapshot, funcid: Oid, nargs: usize) -> Result<Vec<Expr>> {
+/// The default expressions of parameters `params` (0-based) of function
+/// `funcid` (`fetch_function_defaults`, clauses.c).
+pub fn function_defaults(
+    cat: &CatalogSnapshot,
+    funcid: Oid,
+    params: impl IntoIterator<Item = usize>,
+) -> Result<Vec<Expr>> {
     let p = cat.proc(funcid).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
@@ -297,14 +293,51 @@ pub fn function_defaults(cat: &CatalogSnapshot, funcid: Oid, nargs: usize) -> Re
         Some(s) => crate::nodes::read::string_to_list(s)?,
         None => Vec::new(),
     };
-    let pronargs = p.pronargs as usize;
-    match (nargs + defaults.len()).checked_sub(pronargs) {
-        Some(skip) if nargs <= pronargs => Ok(defaults[skip..].to_vec()),
-        _ => Err(error!(
-            sqlstate::INTERNAL_ERROR,
-            "not enough default arguments"
-        )),
+    let first = (p.pronargs as usize).checked_sub(defaults.len());
+    params
+        .into_iter()
+        .map(|i| {
+            first
+                .and_then(|f| defaults.get(i.checked_sub(f)?).cloned())
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "not enough default arguments"
+                    )
+                })
+        })
+        .collect()
+}
+
+/// `expand_function_arguments` (clauses.c): the arguments of a call in
+/// parameter order, named ones moved into place
+/// (`reorder_function_arguments`) and defaults filled in.
+// ponytail: no recheck_cast_function_args, so a default of a polymorphic
+// parameter keeps its stored type.
+pub fn expand_function_arguments(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<Vec<Expr>> {
+    let pronargs = cat.proc(f.funcid).map_or(0, |p| p.pronargs as usize);
+    let mut slots: Vec<Option<Expr>> = vec![None; pronargs.max(f.args.len())];
+    for (i, a) in f.args.iter().enumerate() {
+        let (at, e) = match a {
+            Expr::NamedArg(n) => (n.argnumber as usize, &n.arg),
+            e => (i, e),
+        };
+        match slots.get_mut(at) {
+            Some(s @ None) => *s = Some(e.clone()),
+            _ => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "too many function arguments"
+                ));
+            }
+        }
     }
+    let missing: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_none()).collect();
+    let mut defaults = function_defaults(cat, f.funcid, missing)?.into_iter();
+    Ok(slots
+        .into_iter()
+        .map(|s| s.or_else(|| defaults.next()).expect("one default per hole"))
+        .collect())
 }
 
 /// `ExecInitExpr`.
@@ -319,6 +352,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             )
         })?),
         Expr::Const(k) => ExprState::Const(k.value.clone()),
+        Expr::NamedArg(n) => c(&n.arg)?,
         Expr::Func(f) => {
             if f.funcretset {
                 return Err(error!(
