@@ -487,7 +487,7 @@ impl<'a> Solver<'_, 'a> {
         }
     }
 
-    fn item(&self, it: &Item) -> (Path, BTreeSet<usize>) {
+    fn item(&self, it: &Item) -> Result<(Path, BTreeSet<usize>)> {
         let mut rels = BTreeSet::new();
         item_rels(it, &mut rels);
         let path = match it {
@@ -496,14 +496,28 @@ impl<'a> Solver<'_, 'a> {
                 est: self.est.est(&self.plans[r], LVL),
                 shape: Rc::new(Shape::Rel(*r)),
             },
-            Item::Outer(o) => self.outer_join(o),
+            Item::Outer(o) => self.outer_join(o)?,
         };
-        (path, rels)
+        Ok((path, rels))
     }
 
-    fn outer_join(&self, oj: &OuterJoin) -> Path {
-        let (l, lrels) = self.side(&oj.left);
-        let (r, rrels) = self.side(&oj.right);
+    /// A merge-joinable clause between these sides (`select_mergejoin_clauses`).
+    fn mergeable(&self, c: usize, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> bool {
+        let Expr::Op(o) = &self.clauses[c] else {
+            return false;
+        };
+        let (l, r) = (varnos(&o.args[0]), varnos(&o.args[1]));
+        o.kind == OpKind::Op
+            && o.args.len() == 2
+            && self.est.cat.oper(o.opno).is_some_and(|op| op.oprcanmerge)
+            && !l.is_empty()
+            && !r.is_empty()
+            && (l.is_subset(a) && r.is_subset(b) || l.is_subset(b) && r.is_subset(a))
+    }
+
+    fn outer_join(&self, oj: &OuterJoin) -> Result<Path> {
+        let (l, lrels) = self.side(&oj.left)?;
+        let (r, rrels) = self.side(&oj.right)?;
         // a RIGHT join is a LEFT join the other way around
         let ((a, arels), (b, brels), jt) = match oj.jointype {
             JoinType::Right => ((r, rrels), (l, lrels), JoinType::Left),
@@ -530,8 +544,16 @@ impl<'a> Solver<'_, 'a> {
             &mut list, swapped, &b, &brels, &a, &arels, &oj.on, &oj.filter, rows,
         );
         if list.is_empty() {
-            // ponytail: a FULL join without hashable clauses (stock needs
-            // merge-joinable ones) runs as a nested loop.
+            let merge = oj.on.iter().all(|&c| {
+                matches!(self.clauses[c], Expr::Const(_)) || self.mergeable(c, &arels, &brels)
+            });
+            if !merge {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"
+                ));
+            }
+            // ponytail: a FULL join stock merges runs as a nested loop.
             let qc = self
                 .est
                 .qual_cost(self.exprs(&oj.on).into_iter().chain(self.exprs(&oj.filter)));
@@ -553,18 +575,22 @@ impl<'a> Solver<'_, 'a> {
                 }),
             });
         }
-        cheapest(&list)
+        Ok(cheapest(&list))
     }
 
-    fn side(&self, p: &Problem) -> (Path, BTreeSet<usize>) {
+    fn side(&self, p: &Problem) -> Result<(Path, BTreeSet<usize>)> {
         let mut rels = BTreeSet::new();
         problem_rels(p, &mut rels);
-        (self.solve(p), rels)
+        Ok((self.solve(p)?, rels))
     }
 
     /// The cheapest path of a join problem (`standard_join_search`).
-    fn solve(&self, p: &Problem) -> Path {
-        let base: Vec<(Path, BTreeSet<usize>)> = p.items.iter().map(|it| self.item(it)).collect();
+    fn solve(&self, p: &Problem) -> Result<Path> {
+        let base: Vec<(Path, BTreeSet<usize>)> = p
+            .items
+            .iter()
+            .map(|it| self.item(it))
+            .collect::<Result<_>>()?;
         let mut rels: Vec<JoinRel> = Vec::new();
         let mut by_mask: HashMap<u32, usize> = HashMap::new();
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
@@ -691,7 +717,7 @@ impl<'a> Solver<'_, 'a> {
                 });
             }
         }
-        best
+        Ok(best)
     }
 
     /// `make_join_rel` of `r1` and `r2`.
@@ -848,7 +874,7 @@ impl Planner<'_, '_> {
                 hashop,
                 en: env.enable,
             };
-            solver.solve(&s.top)
+            solver.solve(&s.top)?
         };
         Ok(build(cat, &best.shape, &mut plans, &s.clauses))
     }

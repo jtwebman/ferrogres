@@ -110,6 +110,11 @@ reset enable_nestloop;
 -- row order of a hash join without ORDER BY: the outer side's, matches newest first
 explain (costs off) select hj2.c, hj4.a from hj2 join hj4 on hj2.c = hj4.e;
 select hj2.c, hj4.a from hj2 join hj4 on hj2.c = hj4.e;
+explain (verbose, costs off) select hj1.a, hj1.b, hj2.c from hj1 left join hj2 on hj1.a = hj2.a
+  where hj2.c is distinct from 7;
+select * from hj1 full join hj2 on hj1.a < hj2.a;
+explain (costs off) select * from hj1 join hj3 on hj1.a = hj3.c
+  join hj4 on hj4.e = hj1.a + 0;
 -- other formats
 explain (format json, costs off) select * from hj1 join hj2 on hj1.a = hj2.a;
 explain (format yaml) select * from hj1 left join hj2 on hj1.a = hj2.a;
