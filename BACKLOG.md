@@ -311,7 +311,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `window.sql` core cases match stock.
 
 ### P1-37 query — grouping sets, ordered-set aggregates, hashed agg
-- status: todo (slice 1 HashAgg/HashSetOp done; left: spill to disk, grouping sets/ROLLUP/CUBE, ordered-set aggs, sort by agg ORDER BY keys, presorted input, Merge Append, eager aggregation (PG19), hashing arrays/records)
+- status: doing (slice 2: grouping sets + ordered-set aggs, agent p1-groupingsets)
 - deps: P1-17
 - owns: crates/query
 - do: GROUPING SETS/ROLLUP/CUBE + `GROUPING()`, WITHIN GROUP ordered-set and hypothetical-set aggregates (`orderedsetaggs.c`), HashAgg (choice needs the Phase-3 cost model; until then a marked heuristic), grouping on hash-only types.
@@ -430,7 +430,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases in `create_table.sql`/`alter_table.sql`/`temp.sql` match stock.
 
 ### P1-54 query — SQL/JSON and json functions needing the executor
-- status: doing (JSON_TABLE, agent p1-jsontable)
+- status: done (left: lateral JSON_TABLE params inside sublinks, XMLTABLE, TableFuncScan row estimates)
 - deps: P1-45, P1-42
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
@@ -855,6 +855,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-54 JSON_TABLE (`analyze/jsontable.rs`, `exec/tablefunc.rs`, `RteKind::TableFunc`, `Plan::TableFuncScan`): all column kinds, NESTED with stock's outer/sibling-union semantics, ON ERROR/EMPTY, LATERAL, EXPLAIN Table Function Scan (+VERBOSE call), stored TABLEFUNC trees, viewdef deparse. `tests/sql/sqljson_jsontable.sql` 0 diffs (both protocols).
 - P2-7 slice 1 subtransactions: lazy subxids (parent first), pg_subtrans pages in stock format, 64-subxid cache + overflow, snapshots with subxip/overflow, pg_xact tree status at commit/abort, own released/rolled-back subxacts in visibility; SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog snapshot, SET LOCAL, transaction_read_only; PL/pgSQL exception blocks are subtransactions (old "cannot catch…" error gone); deferred trigger events/SET CONSTRAINTS dropped on rollback. Oracle: stock reads right rows after mixed RELEASE/ROLLBACK TO + shutdown. `tests/sql/subxact.sql` ~800 lines 0 diffs.
 - P1-49 presorted aggregate input (`adjust_group_pathkeys_for_groupagg`, `Aggref.aggpresorted`, computed sort-key columns, enable_presorted_aggregate) + sort abbreviation for uuid/macaddr/inet. `tests/sql/presortagg.sql` ~60 stmts 0 diffs (both protocols).
 - P1-97: unnest(composite[]) expands in FROM (was a panic); per-message `catch_unwind` in `session.rs` turns panics into XX000 + xact abort; extended-protocol Describe of EXPLAIN returns "QUERY PLAN" (text/json/xml); window keys and aggregate ORDER BY deparse like stock; constant `SELECT * FROM (VALUES …)` subqueries pulled up to `Values Scan`. inherit/constfold/uuid/sqljson tests now run in both protocols. `tests/sql/explainfix.sql`.
