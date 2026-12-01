@@ -20,24 +20,31 @@ impl ParseState<'_> {
     pub fn transform_expr(&mut self, n: &Node) -> Result<Expr> {
         match n {
             Node::AConst(c) => self.make_const(c),
-            Node::ColumnRef(c) => match self.transform_column_ref(c) {
-                Err(e)
-                    if matches!(
-                        e.code,
-                        sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
-                    ) && let Some(p) =
-                        self.cx.params.and_then(|fp| fp.column_ref(self.cx.cat, c)) =>
-                {
-                    Ok(p)
+            Node::ColumnRef(c) => {
+                let Some(h) = self.cx.params else {
+                    return self.transform_column_ref(c);
+                };
+                if let Some(e) = h.pre_column_ref(self.cx, c)? {
+                    return Ok(e);
                 }
-                r => r,
-            },
+                match self.transform_column_ref(c) {
+                    Ok(e) => Ok(h.post_column_ref(self.cx, c, Some(&e))?.unwrap_or(e)),
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
+                        ) =>
+                    {
+                        h.post_column_ref(self.cx, c, None)?.ok_or(e)
+                    }
+                    r => r,
+                }
+            }
             Node::ParamRef(p)
-                if let Some(fp) = self.cx.params
-                    && p.number >= 1
-                    && (p.number as usize) <= fp.argtypes.len() =>
+                if let Some(h) = self.cx.params
+                    && let Some(e) = h.param_ref(self.cx, p.number, p.location)? =>
             {
-                Ok(fp.param(self.cx.cat, p.number as usize, p.location))
+                Ok(e)
             }
             Node::ParamRef(p) => Err(self.pos(
                 error!(
@@ -915,6 +922,23 @@ impl ParseState<'_> {
             location: Loc(c.location),
         }))
     }
+}
+
+/// `typenameTypeIdAndMod` for a type name parsed from `sql` (positions
+/// are within it).
+pub fn type_name_type_id_and_mod(
+    cat: &catalog::CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    sql: &str,
+    tn: &ast::TypeName,
+) -> Result<(Oid, i32)> {
+    let cx = super::Cx {
+        cat,
+        sp,
+        sql,
+        params: None,
+    };
+    ParseState::new(&cx).typename_type_id_and_mod(tn)
 }
 
 /// `parseTypeString` (parse_type.c): the type and typmod named by a

@@ -517,11 +517,36 @@ impl SqlFnCall {
         if let Some(s) = session {
             s.sql_depth.set(depth + 1);
         }
-        let r = self.run_inner(vals, cx, all);
+        let prolang = cx.io.cat.proc(self.funcid).map_or(0, |p| p.prolang);
+        let r = if prolang != catalog::SQL_LANGUAGE_ID {
+            self.run_pl(prolang, vals, cx, all)
+        } else {
+            self.run_inner(vals, cx, all)
+        };
         if let Some(s) = session {
             s.sql_depth.set(depth);
         }
         r
+    }
+
+    /// A function in a procedural language: its handler runs it.
+    fn run_pl(&self, prolang: Oid, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        let cat = cx.io.cat;
+        let session = cx.io.env.map(|e| e.session);
+        let Some(h) = crate::spi::language_handler(cat, session, prolang) else {
+            let lang = cat.language(prolang).map_or("", |l| l.lanname.as_str());
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "functions in language \"%s\" are not supported yet", lang
+            ));
+        };
+        let f = crate::spi::FnCall {
+            funcid: self.funcid,
+            rettype: self.rettype,
+            inputcollid: self.inputcollid,
+            argtypes: &self.argtypes,
+        };
+        h.call(cx, &f, vals, all)
     }
 
     fn run_inner(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {

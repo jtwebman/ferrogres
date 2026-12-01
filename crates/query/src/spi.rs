@@ -1,0 +1,560 @@
+//! A server programming interface for procedural languages
+//! (src/backend/executor/spi.c): prepare a statement or expression with
+//! the language's name-resolution hooks ([`ParamHooks`]), run it with
+//! parameter values, cast values between types the way PL/pgSQL does
+//! (`exec_cast_value`), and the [`ProcLanguage`] hooks the executor and
+//! the function commands call (`fmgr` handler, validator, inline handler).
+//!
+//! Statements run in the caller's transaction. A volatile caller gets a
+//! CommandCounterIncrement and (READ COMMITTED) a new snapshot before each
+//! statement, like SQL functions. Utility statements the query crate runs
+//! ([`crate::utility::utility`]) may change the catalogs: the new snapshot
+//! goes to [`crate::Session::catalog`] (the server picks it up after the
+//! statement).
+
+use crate::analyze::{CoercionContext, Cx, ParamHooks, format_type_be};
+use crate::exec::expr::{ExprState, Layout, Row, compile};
+use crate::exec::typeio::{self, Env, IoCx};
+use crate::exec::{self, ExecCx};
+use crate::nodes::*;
+use crate::plan::Planned;
+use crate::{QueryCtx, Session};
+use catalog::{CatalogSnapshot, SearchPath};
+use errors::{PgError, Result, error, sqlstate};
+use parser::RawParseMode;
+use parser::ast::{CoercionForm, RawStmt, Stmt};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use storage::{Oid, Snapshot, Transaction};
+use types::{Datum, OutputConfig};
+
+/// A procedural language's entry points (its call handler, validator and
+/// inline handler).
+pub trait ProcLanguage: std::fmt::Debug {
+    /// Call function `f` with `args` (evaluated, in parameter order). The
+    /// rows (one row of one value for a scalar result; all rows for a set
+    /// unless `!set`, when the first will do) and whether they are whole
+    /// rows of a composite result.
+    fn call(&self, cx: &ExecCx, f: &FnCall, args: Row, set: bool) -> Result<(Vec<Row>, bool)>;
+    /// CREATE FUNCTION's validator: function `funcid` in `cat` (the
+    /// catalogs with the new row), created by statement `sql`.
+    fn validate(&self, ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, funcid: Oid)
+    -> Result<()>;
+    /// DO: run `source`, the code block of statement `sql`.
+    fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()>;
+}
+
+/// The call being made (`FmgrInfo` + `fcinfo` basics).
+pub struct FnCall<'a> {
+    pub funcid: Oid,
+    /// The resolved result type.
+    pub rettype: Oid,
+    pub inputcollid: Oid,
+    /// The actual argument types.
+    pub argtypes: &'a [Oid],
+}
+
+/// The handler for `prolang`, if it is a language the session has one for.
+pub(crate) fn language_handler(
+    cat: &CatalogSnapshot,
+    session: Option<&Session>,
+    prolang: Oid,
+) -> Option<&'static dyn ProcLanguage> {
+    let pl = session?.pl?;
+    (cat.language(prolang)?.lanname == "plpgsql").then_some(pl)
+}
+
+/// One output column of a statement.
+#[derive(Clone, Debug)]
+pub struct SpiColumn {
+    pub name: String,
+    pub typ: Oid,
+    pub typmod: i32,
+}
+
+/// What kind of statement ran (`SPI_OK_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpiKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Utility,
+}
+
+/// A prepared statement (`SPIPlanPtr` with one statement).
+pub enum SpiStmt {
+    Planned {
+        query: Box<Query>,
+        planned: Planned,
+        columns: Option<Vec<SpiColumn>>,
+    },
+    Utility(RawStmt),
+}
+
+/// A prepared query string.
+pub struct SpiPlan {
+    /// The catalogs it was analyzed against (re-prepare if they changed).
+    pub catalog: Arc<CatalogSnapshot>,
+    pub sql: String,
+    pub stmts: Vec<SpiStmt>,
+}
+
+impl SpiPlan {
+    /// The result columns of the last statement, if it returns rows.
+    pub fn columns(&self) -> Option<&[SpiColumn]> {
+        match self.stmts.last()? {
+            SpiStmt::Planned { columns, .. } => columns.as_deref(),
+            SpiStmt::Utility(_) => None,
+        }
+    }
+
+    /// `exec_simple_check_plan`: a single-row, single-column SELECT of
+    /// one expression with no table, subquery, aggregate or set-returning
+    /// function (PL/pgSQL evaluates these outside SPI).
+    pub fn is_simple(&self) -> bool {
+        let [SpiStmt::Planned { query: q, .. }] = &self.stmts[..] else {
+            return false;
+        };
+        if q.command_type != CmdType::Select
+            || !q.rtable.is_empty()
+            || q.has_aggs
+            || q.has_window_funcs
+            || !q.cte_list.is_empty()
+            || !q.sort_clause.is_empty()
+            || !q.group_clause.is_empty()
+            || q.having_qual.is_some()
+            || q.limit_count.is_some()
+            || q.limit_offset.is_some()
+            || !q.distinct_clause.is_empty()
+            || q.set_operations.is_some()
+            || q.jointree.quals.is_some()
+            || q.target_list.len() != 1
+        {
+            return false;
+        }
+        let mut simple = true;
+        walk_expr(&q.target_list[0].expr, 0, &mut |e, _| {
+            if matches!(e, Expr::SubLink(_)) || matches!(e, Expr::Func(f) if f.funcretset) {
+                simple = false;
+            }
+            simple
+        });
+        simple
+    }
+}
+
+/// A finished statement (`SPI_tuptable`, `SPI_processed`).
+#[derive(Debug)]
+pub struct SpiResult {
+    pub kind: SpiKind,
+    pub columns: Vec<SpiColumn>,
+    pub rows: Vec<Row>,
+    /// Rows returned or affected.
+    pub processed: u64,
+}
+
+/// A connection to the executor for procedural code (`SPI_connect`).
+pub struct Spi<'a> {
+    pub xact: &'a Transaction,
+    pub xact_snapshot: bool,
+    /// `transaction_read_only`.
+    pub read_only: bool,
+    /// The caller isn't volatile: no CommandCounterIncrement or new
+    /// snapshots, and no writes.
+    pub readonly_func: bool,
+    pub sp: &'a SearchPath,
+    pub cfg: OutputConfig,
+    pub env: Env<'a>,
+    pub cancel: &'a AtomicBool,
+    snapshot: RefCell<Snapshot>,
+    fresh: Cell<bool>,
+}
+
+impl<'a> Spi<'a> {
+    /// For a function called by the executor (`None` without a session).
+    pub fn from_exec(cx: &ExecCx<'a>, readonly_func: bool) -> Option<Spi<'a>> {
+        Some(Spi {
+            xact: cx.xact,
+            xact_snapshot: cx.xact_snapshot,
+            read_only: cx.read_only,
+            readonly_func,
+            sp: cx.io.sp,
+            cfg: cx.io.cfg,
+            env: cx.io.env?,
+            cancel: cx.cancel,
+            snapshot: RefCell::new(cx.snapshot.clone()),
+            fresh: Cell::new(false),
+        })
+    }
+
+    /// For a statement of the session (DO, CALL).
+    pub fn from_ctx(ctx: &QueryCtx<'a>) -> Spi<'a> {
+        Spi {
+            xact: ctx.xact,
+            xact_snapshot: ctx.xact_snapshot,
+            read_only: ctx.read_only,
+            readonly_func: false,
+            sp: ctx.search_path,
+            cfg: ctx.output,
+            env: Env {
+                guc: ctx.guc,
+                session: ctx.session,
+                role: ctx.role,
+                superuser: ctx.superuser,
+            },
+            cancel: ctx.cancel,
+            snapshot: RefCell::new(ctx.snapshot.clone()),
+            fresh: Cell::new(false),
+        }
+    }
+
+    pub fn session(&self) -> &'a Session {
+        self.env.session
+    }
+
+    /// The session's current catalogs.
+    pub fn catalog(&self) -> Result<Arc<CatalogSnapshot>> {
+        self.session()
+            .catalog
+            .borrow()
+            .clone()
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "SPI used without session catalogs"))
+    }
+
+    pub fn io<'c>(&'c self, cat: &'c CatalogSnapshot) -> IoCx<'c> {
+        IoCx {
+            cat,
+            sp: self.sp,
+            cfg: self.cfg,
+            env: Some(self.env),
+        }
+    }
+
+    /// Queue a notice (RAISE) to go to the client.
+    pub fn notice(&self, n: PgError) {
+        self.session().notices.borrow_mut().push(n);
+    }
+
+    pub fn format_type(&self, cat: &CatalogSnapshot, t: Oid) -> String {
+        format_type_be(cat, self.sp, t)
+    }
+
+    /// `SPI_prepare_extended`: parse `sql` in `mode` and analyze and plan
+    /// it with `hooks` resolving names. Error positions are within `sql`.
+    pub fn prepare(
+        &self,
+        sql: &str,
+        mode: RawParseMode,
+        hooks: Option<&dyn ParamHooks>,
+    ) -> Result<SpiPlan> {
+        let cat = self.catalog()?;
+        let mut notices = Vec::new();
+        let raws = parser::raw_parser_mode(sql, mode, Default::default(), &mut notices);
+        self.session().notices.borrow_mut().extend(notices);
+        let mut stmts = Vec::new();
+        for raw in raws? {
+            stmts.push(self.prepare_one(&cat, sql, raw, hooks)?);
+        }
+        Ok(SpiPlan {
+            catalog: cat,
+            sql: sql.into(),
+            stmts,
+        })
+    }
+
+    fn prepare_one(
+        &self,
+        cat: &CatalogSnapshot,
+        sql: &str,
+        raw: RawStmt,
+        hooks: Option<&dyn ParamHooks>,
+    ) -> Result<SpiStmt> {
+        if !crate::handles(&raw.stmt) && !matches!(raw.stmt, Stmt::PLAssign(_)) {
+            return Ok(SpiStmt::Utility(raw));
+        }
+        let cx = Cx {
+            cat,
+            sp: self.sp,
+            sql,
+            params: hooks,
+        };
+        let mut query = crate::analyze::analyze(&cx, &raw.stmt)?;
+        crate::analyze::collate::assign_query_collations(cat, &mut query);
+        crate::inline::inline_query(cat, self.sp, &mut query)?;
+        let planned = crate::plan::plan(cat, &query)?;
+        let tl = match query.command_type {
+            CmdType::Select => Some(&query.target_list),
+            _ if !query.returning_list.is_empty() => Some(&query.returning_list),
+            _ => None,
+        };
+        let columns = tl.map(|tl| {
+            tl.iter()
+                .filter(|t| !t.resjunk)
+                .map(|t| SpiColumn {
+                    name: t.resname.clone().unwrap_or_else(|| "?column?".into()),
+                    typ: t.expr.typ(),
+                    typmod: t.expr.typmod(),
+                })
+                .collect()
+        });
+        Ok(SpiStmt::Planned {
+            query: Box::new(query),
+            planned,
+            columns,
+        })
+    }
+
+    /// The snapshot for the next statement: CommandCounterIncrement, then
+    /// a new snapshot (READ COMMITTED) or the old one with the new command
+    /// id, unless the caller is read-only.
+    fn next_snapshot(&self) -> Result<Snapshot> {
+        if !self.readonly_func {
+            self.xact.command_counter_increment()?;
+            let mut snap = self.snapshot.borrow_mut();
+            if !self.fresh.get() && !self.xact_snapshot {
+                *snap = self.xact.snapshot();
+            }
+            self.fresh.set(true);
+            snap.curcid = self.xact.command_id(false);
+        }
+        Ok(self.snapshot.borrow().clone())
+    }
+
+    /// `SPI_execute_plan_with_paramlist`: run every statement of `plan`
+    /// with `params` as the `PARAM_EXTERN` values (`$1` first); the last
+    /// one's result. `limit` > 0 stops a SELECT after that many rows.
+    pub fn execute(&self, plan: &SpiPlan, params: &[Option<Datum>], limit: u64) -> Result<SpiResult> {
+        let mut last = None;
+        for s in &plan.stmts {
+            last = Some(self.execute_one(&plan.catalog, &plan.sql, s, params, limit)?);
+        }
+        Ok(last.unwrap_or(SpiResult {
+            kind: SpiKind::Utility,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            processed: 0,
+        }))
+    }
+
+    fn execute_one(
+        &self,
+        cat: &CatalogSnapshot,
+        sql: &str,
+        s: &SpiStmt,
+        params: &[Option<Datum>],
+        limit: u64,
+    ) -> Result<SpiResult> {
+        let (query, planned, columns) = match s {
+            SpiStmt::Planned {
+                query,
+                planned,
+                columns,
+            } => (query, planned, columns),
+            SpiStmt::Utility(raw) => return self.utility(sql, raw),
+        };
+        if self.readonly_func && query.command_type != CmdType::Select {
+            let what = match query.command_type {
+                CmdType::Insert => "INSERT",
+                CmdType::Update => "UPDATE",
+                _ => "DELETE",
+            };
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not allowed in a non-volatile function", what
+            ));
+        }
+        let snap = self.next_snapshot()?;
+        let mut cx = ExecCx::new(
+            self.xact.cluster(),
+            self.xact,
+            &snap,
+            self.io(cat),
+            self.cancel,
+            planned,
+        );
+        cx.xact_snapshot = self.xact_snapshot;
+        cx.read_only = self.read_only;
+        cx.ext_params = params.to_vec();
+        let kind = match query.command_type {
+            CmdType::Select => SpiKind::Select,
+            CmdType::Insert => SpiKind::Insert,
+            CmdType::Update => SpiKind::Update,
+            CmdType::Delete => SpiKind::Delete,
+        };
+        let (processed, rows) = if let Plan::ModifyTable { .. } = planned.plan {
+            exec::modify::run(&cx, &planned.plan)?
+        } else {
+            let mut node = exec::init(&cx, &planned.plan)?;
+            let mut rows = Vec::new();
+            while let Some(r) = node.next(&cx)? {
+                cx.check_cancel()?;
+                rows.push(r);
+                if limit > 0 && rows.len() as u64 >= limit {
+                    break;
+                }
+            }
+            (rows.len() as u64, rows)
+        };
+        self.session()
+            .notices
+            .borrow_mut()
+            .extend(cx.notices.take());
+        let columns = columns.clone().unwrap_or_default();
+        // Junk columns (ORDER BY keys) aren't part of the result.
+        let rows = rows
+            .into_iter()
+            .map(|mut r| {
+                if !columns.is_empty() {
+                    r.truncate(columns.len());
+                }
+                r
+            })
+            .collect();
+        Ok(SpiResult {
+            kind,
+            columns,
+            rows,
+            processed,
+        })
+    }
+
+    /// A utility statement (`ProcessUtility` for those the query crate
+    /// runs).
+    fn utility(&self, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
+        if !crate::utility::handles_utility(&raw.stmt) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "this statement is not supported in procedural code yet"
+            ));
+        }
+        if self.readonly_func {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not allowed in a non-volatile function",
+                crate::funccmds::tag(&raw.stmt)
+            ));
+        }
+        let snap = self.next_snapshot()?;
+        let cat = self.catalog()?;
+        let ctx = QueryCtx {
+            xact: self.xact,
+            snapshot: &snap,
+            xact_snapshot: self.xact_snapshot,
+            read_only: self.read_only,
+            role: self.env.role,
+            superuser: self.env.superuser,
+            catalog: &cat,
+            search_path: self.sp,
+            output: self.cfg,
+            cancel: self.cancel,
+            guc: self.env.guc,
+            session: self.env.session,
+        };
+        let r = crate::utility::utility(sql, &raw.stmt, &ctx)?;
+        self.session().notices.borrow_mut().extend(r.notices);
+        if let Some(c) = r.catalog {
+            self.session().set_catalog(Arc::new(c));
+        }
+        Ok(SpiResult {
+            kind: SpiKind::Utility,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            processed: 0,
+        })
+    }
+
+    /// `get_cast_hashentry`: an expression casting `$1` of type `from` to
+    /// `to(typmod)` (assignment rules plus I/O conversion), `None` if no
+    /// work is needed.
+    pub fn compile_cast(
+        &self,
+        cat: &CatalogSnapshot,
+        from: Oid,
+        to: Oid,
+        typmod: i32,
+    ) -> Result<Option<ExprState>> {
+        let cx = Cx {
+            cat,
+            sp: self.sp,
+            sql: "",
+            params: None,
+        };
+        let p = Expr::Param(Param {
+            paramkind: ParamKind::Extern,
+            paramid: 1,
+            paramtype: from,
+            paramtypmod: -1,
+            paramcollid: 0,
+            location: Loc(-1),
+        });
+        let e = match cx.coerce_to_target_type(
+            p.clone(),
+            from,
+            to,
+            typmod,
+            CoercionContext::Plpgsql,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(e) => e,
+            None => Expr::CoerceViaIO(CoerceViaIO {
+                arg: Box::new(p),
+                resulttype: to,
+                resultcollid: 0,
+                coerceformat: CoercionForm::ImplicitCast,
+                location: Loc(-1),
+            }),
+        };
+        if matches!(&e, Expr::Param(_)) {
+            return Ok(None);
+        }
+        Ok(Some(compile(cat, &e, &Layout::new())?))
+    }
+
+    /// Evaluate a compiled expression with `params` as `$1`, `$2`, ...
+    pub fn eval(
+        &self,
+        cat: &CatalogSnapshot,
+        e: &ExprState,
+        params: Vec<Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        let planned = Planned {
+            plan: Plan::Result {
+                tlist: Vec::new(),
+                qual: Vec::new(),
+                child: None,
+            },
+            nparams: 0,
+            ctes: Vec::new(),
+            nworktables: 0,
+        };
+        let snap = self.snapshot.borrow().clone();
+        let mut cx = ExecCx::new(
+            self.xact.cluster(),
+            self.xact,
+            &snap,
+            self.io(cat),
+            self.cancel,
+            &planned,
+        );
+        cx.ext_params = params;
+        let v = e.eval(&[], &cx, None)?;
+        self.session()
+            .notices
+            .borrow_mut()
+            .extend(cx.notices.take());
+        Ok(v)
+    }
+
+    /// The text form of a value (`OidOutputFunctionCall`).
+    pub fn output(&self, cat: &CatalogSnapshot, typ: Oid, d: &Datum) -> Result<String> {
+        typeio::output(&self.io(cat), typ, d)
+    }
+
+    /// A value from its text form (`OidInputFunctionCall`).
+    pub fn input(&self, cat: &CatalogSnapshot, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
+        typeio::input(&self.io(cat), typ, s, typmod)
+    }
+}

@@ -8,9 +8,9 @@
 //! `catalog::proc_ddl`; SQL bodies run in [`crate::exec::sqlfunc`].
 //!
 //! Not here yet: shell types, TRANSFORM, `%TYPE` arguments, ACLs (every
-//! check acts as superuser or owner), PL/pgSQL validation (bodies are
-//! stored unchecked), DO (needs PL/pgSQL), DROP ... CASCADE of anything
-//! but functions.
+//! check acts as superuser or owner), DROP ... CASCADE of anything but
+//! functions. PL/pgSQL (validator, DO, calls) is the session's
+//! [`crate::spi::ProcLanguage`] handler.
 
 use crate::analyze::{Cx, ExprKind, FnParams, ParseState};
 use crate::exec::sqlfunc::{add_context, check_retval, result_columns};
@@ -213,16 +213,51 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             }
         }
         Stmt::Call(c) => r.rows = call(&cx, &c.funccall, ctx, &mut r.notices)?,
-        Stmt::Do(_) => {
-            // Our own msgid: stock runs the block in PL/pgSQL.
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "DO is not supported yet (needs PL/pgSQL)"
-            ));
-        }
+        Stmt::Do(d) => do_stmt(&cx, d, ctx)?,
         _ => unreachable!(),
     }
     Ok(r)
+}
+
+/// DO (`ExecuteDoStmt`).
+fn do_stmt(cx: &Cx, d: &ast::DoStmt, ctx: &QueryCtx) -> Result<()> {
+    let (mut code, mut language) = (None, None);
+    for a in &d.args {
+        let slot = if a.defname == "as" {
+            &mut code
+        } else {
+            &mut language
+        };
+        if slot.is_some() {
+            return Err(conflicting(cx, a));
+        }
+        *slot = Some(str_arg(a));
+    }
+    let Some(code) = code else {
+        return Err(error!(sqlstate::SYNTAX_ERROR, "no inline code specified"));
+    };
+    let language = language.unwrap_or("plpgsql");
+    let Some(lang) = cx.cat.rows.language.iter().find(|l| l.lanname == language) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "language \"%s\" does not exist", language
+        ));
+    };
+    if lang.laninline == 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "language \"%s\" does not support inline code execution",
+            &lang.lanname
+        ));
+    }
+    match crate::spi::language_handler(cx.cat, Some(ctx.session), lang.oid) {
+        Some(h) => h.inline(ctx, cx.sql, code),
+        None => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "functions in language \"%s\" are not supported yet",
+            &lang.lanname
+        )),
+    }
 }
 
 fn name_datum(s: &str) -> Option<types::Datum> {
@@ -311,7 +346,7 @@ fn lookup_type(cx: &Cx, t: &TypeName) -> Result<Option<(Oid, bool)>> {
 
 /// `format_procedure`: `name(argtypes)`, the name qualified if the
 /// function isn't visible.
-pub(crate) fn format_procedure(cx: &Cx, oid: Oid) -> String {
+pub fn format_procedure(cx: &Cx, oid: Oid) -> String {
     let Some(p) = cx.cat.proc(oid) else {
         return oid.to_string();
     };
@@ -874,7 +909,7 @@ fn query_deps(cat: &CatalogSnapshot, qs: &[Query], out: &mut Vec<(Oid, Oid, i32)
 
 /// `function_parse_error_transpose` + `match_prosrc_to_query`: an error
 /// position in `prosrc` as one in the CREATE statement `sql`, or none.
-fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
+pub fn transpose(sql: &str, prosrc: &str, pos: u32) -> Option<u32> {
     let mut found = None;
     let b = sql.as_bytes();
     for (i, &c) in b.iter().enumerate() {
@@ -1512,7 +1547,11 @@ fn validate(
             }
         }
         SQL_LANGUAGE_ID => sql_validator(cx, ctx, cat, p, body)?,
-        _ => {}
+        lang => {
+            if let Some(h) = crate::spi::language_handler(cat, Some(ctx.session), lang) {
+                h.validate(ctx, cat, cx.sql, oid)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2240,13 +2279,6 @@ fn call(
 ) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
     let (f, p) = analyze_call(cx, fc)?;
-    if p.prolang != SQL_LANGUAGE_ID {
-        let lang = cat.language(p.prolang).map_or("", |l| l.lanname.as_str());
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "functions in language \"%s\" are not supported yet", lang
-        ));
-    }
     let r = run_call(ctx, &f)?;
     notices.extend(r.1);
     let Some(cols) = out_columns(cat, &p) else {
@@ -2313,6 +2345,7 @@ fn run_call(
             guc: ctx.guc,
             session: ctx.session,
             role: ctx.role,
+            superuser: ctx.superuser,
         }),
     };
     let mut ecx = ExecCx::new(

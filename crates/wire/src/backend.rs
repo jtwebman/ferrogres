@@ -382,5 +382,11 @@ pub fn error_fields(e: &PgError) -> Vec<(u8, Vec<u8>)> {
     if let Some(p) = e.position.filter(|&p| p > 0) {
         f.push((b'P', p.to_string().into()));
     }
+    if let Some(p) = e.internal_position.filter(|&p| p > 0) {
+        f.push((b'p', p.to_string().into()));
+    }
+    if let Some(q) = &e.internal_query {
+        f.push((b'q', q.as_str().into()));
+    }
     f
 }

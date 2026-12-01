@@ -184,7 +184,8 @@ pub fn returns_rows(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<bool> {
 pub enum Impl {
     Builtin(Builtin),
     Native(Native),
-    /// LANGUAGE sql ([`super::sqlfunc`]).
+    /// LANGUAGE sql ([`super::sqlfunc`]), or a procedural language
+    /// (its [`crate::spi::ProcLanguage`] handler).
     Sql,
 }
 
@@ -227,7 +228,11 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
             "cache lookup failed for function %u", funcid
         )
     })?;
-    if p.prolang == catalog::SQL_LANGUAGE_ID {
+    if p.prolang == catalog::SQL_LANGUAGE_ID
+        || cat
+            .language(p.prolang)
+            .is_some_and(|l| l.lanname == "plpgsql")
+    {
         return Ok((Impl::Sql, p.proisstrict));
     }
     if p.prolang == catalog::C_LANGUAGE_ID {
