@@ -365,6 +365,7 @@ impl CatalogSnapshot {
 
     /// `storeOperators` and `storeProcedures`: the pg_amop and pg_amproc
     /// rows of the members, in that order, with their dependencies.
+    #[allow(clippy::too_many_arguments)]
     fn store_members(
         &self,
         x: &Transaction,
