@@ -855,6 +855,18 @@ impl<'a> Ex<'a> {
         lvl: usize,
         keys: impl Iterator<Item = (usize, Option<&'a SortKey>)>,
     ) -> Vec<String> {
+        self.keys_as(child, lvl, keys, true)
+    }
+
+    /// `keys`; `group` false (WindowAgg's keys) always names the child's
+    /// output column, as sort keys do.
+    fn keys_as(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        keys: impl Iterator<Item = (usize, Option<&'a SortKey>)>,
+        group: bool,
+    ) -> Vec<String> {
         let prefix = self.rtable_size > 1 || self.opts.verbose;
         let sh = shown(child, lvl);
         keys.map(|(col, sk)| {
@@ -862,7 +874,8 @@ impl<'a> Ex<'a> {
                 // a Group Key over an aggregating child names its aggregate
                 // as that child's tlist has it (show_sort_group_keys)
                 Some(c)
-                    if sk.is_none()
+                    if group
+                        && sk.is_none()
                         && (matches!(sh.p, Plan::Agg { .. })
                             || !matches!(*c.expr, Expr::Var(_))) =>
                 {
@@ -1834,7 +1847,7 @@ impl<'a> Ex<'a> {
                     w.push_str("PARTITION BY ");
                     w.push_str(
                         &self
-                            .keys(child, lvl, partition.iter().map(|k| (k.col, None)))
+                            .keys_as(child, lvl, partition.iter().map(|k| (k.col, None)), false)
                             .join(", "),
                     );
                 }
@@ -1845,7 +1858,7 @@ impl<'a> Ex<'a> {
                     w.push_str("ORDER BY ");
                     w.push_str(
                         &self
-                            .keys(child, lvl, order.iter().map(|k| (k.col, None)))
+                            .keys_as(child, lvl, order.iter().map(|k| (k.col, None)), false)
                             .join(", "),
                     );
                 }

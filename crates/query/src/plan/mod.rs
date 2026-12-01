@@ -560,6 +560,49 @@ fn leftmost(op: &SetOperationStmt) -> usize {
     }
 }
 
+/// `is_simple_values` + `pull_up_simple_values`: a subquery that is just
+/// `SELECT * FROM (VALUES ...)` (constants only) becomes the VALUES entry
+/// itself, so it plans as a Values Scan on "*VALUES*".
+fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
+    let [rte] = sq.rtable.as_slice() else {
+        return None;
+    };
+    let RteKind::Values { lists, .. } = &rte.kind else {
+        return None;
+    };
+    let plain = sq.command_type == CmdType::Select
+        && sq.jointree.fromlist.len() == 1
+        && matches!(sq.jointree.fromlist[0], JoinNode::Rel(1))
+        && sq.jointree.quals.is_none()
+        && sq.sort_clause.is_empty()
+        && sq.group_clause.is_empty()
+        && sq.having_qual.is_none()
+        && !sq.has_aggs
+        && !sq.has_window_funcs
+        && sq.limit_offset.is_none()
+        && sq.limit_count.is_none()
+        && sq.distinct_clause.is_empty()
+        && sq.set_operations.is_none()
+        && sq.cte_list.is_empty()
+        && sq.target_list.len() == lists.first().map_or(0, Vec::len)
+        && sq.target_list.iter().enumerate().all(|(i, t)| {
+            !t.resjunk
+                && matches!(&t.expr, Expr::Var(v)
+                    if v.varno == 1 && v.varlevelsup == 0 && v.varattno as usize == i + 1)
+        });
+    let mut simple = plain;
+    for e in lists.iter().flatten() {
+        walk_expr(e, 0, &mut |e, _| {
+            simple &= !matches!(
+                e,
+                Expr::Var(_) | Expr::Param(_) | Expr::SubLink(_) | Expr::SubPlan(_)
+            );
+            true
+        });
+    }
+    simple.then(|| rte.clone())
+}
+
 /// Plan one level: preprocessing (WITH, outer references, sublinks), then
 /// the set operation or the join tree, then the upper steps.
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
@@ -578,6 +621,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             let mut cq = (**cq).clone();
             adjust_query_levels(&mut cq, *levelsup as i32, 1);
             rte.kind = RteKind::Subquery(Box::new(cq));
+        }
+    }
+    if q.set_operations.is_none() {
+        for i in 0..q.rtable.len() {
+            if let RteKind::Subquery(sq) = &q.rtable[i].kind
+                && let Some(inner) = simple_values(sq)
+            {
+                // Like stock, the dead subquery entry stays in the range
+                // table (EXPLAIN's prefix rule counts it).
+                let dead = std::mem::replace(&mut q.rtable[i], inner);
+                q.rtable.push(dead);
+            }
         }
     }
     having_to_where(g.cat, &mut q);
