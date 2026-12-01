@@ -45,10 +45,10 @@ pub(crate) fn hash_procs(cat: &CatalogSnapshot, opno: Oid) -> Option<(Oid, Oid)>
         })
 }
 
-pub struct HashJoin<'a> {
+pub struct HashJoin {
     jointype: JoinType,
-    outer: Node<'a>,
-    inner: Option<Node<'a>>,
+    outer: Node,
+    inner: Option<Node>,
     /// Where the Hash node's statistics go.
     hash_key: usize,
     /// Per hash clause: the outer key, the inner key, their hash functions.
@@ -88,8 +88,8 @@ fn hash_value(
     Ok(Some(h))
 }
 
-impl<'a> HashJoin<'a> {
-    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<HashJoin<'a>> {
+impl<'a> HashJoin {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<HashJoin> {
         let Plan::HashJoin {
             jointype,
             outer,
@@ -153,7 +153,7 @@ impl<'a> HashJoin<'a> {
     }
 
     /// `MultiExecHash`: read the inner side into the table.
-    fn build(&mut self, mut inner: Node<'a>, cx: &ExecCx<'a>) -> Result<()> {
+    fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
         let keep_nulls = matches!(self.jointype, JoinType::Right | JoinType::Full);
         while let Some(r) = inner.next(cx)? {
             cx.check_cancel()?;

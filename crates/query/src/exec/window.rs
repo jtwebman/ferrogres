@@ -78,8 +78,8 @@ struct AggCache {
 }
 
 /// The `WindowAgg` node's run-time state.
-pub struct WindowNode<'a> {
-    child: Node<'a>,
+pub struct WindowNode {
+    child: Node,
     part: Vec<(SortKey, Builtin)>,
     order: Vec<(SortKey, Builtin)>,
     opts: i32,
@@ -103,7 +103,7 @@ fn keys(cat: &catalog::CatalogSnapshot, k: &[SortKey]) -> Result<Vec<(SortKey, B
         .collect()
 }
 
-impl<'a> WindowNode<'a> {
+impl<'a> WindowNode {
     pub(super) fn new(
         cx: &ExecCx<'a>,
         funcs: &[WindowFunc],
@@ -111,8 +111,8 @@ impl<'a> WindowNode<'a> {
         order: &[SortKey],
         wc: &WindowClause,
         layout: &Layout,
-        child: Node<'a>,
-    ) -> Result<WindowNode<'a>> {
+        child: Node,
+    ) -> Result<WindowNode> {
         let cat = cx.io.cat;
         let mut fs = Vec::new();
         for w in funcs {
@@ -358,8 +358,8 @@ fn plain(code: errors::SqlState, m: &'static str) -> errors::PgError {
 }
 
 /// One partition being evaluated.
-struct Part<'p, 'a, 'c> {
-    w: &'p WindowNode<'a>,
+struct Part<'p, 'c> {
+    w: &'p WindowNode,
     rows: &'p [Row],
     cx: &'p ExecCx<'c>,
     /// Each row's peer group, and each group's first row and end.
@@ -375,7 +375,7 @@ struct Part<'p, 'a, 'c> {
     frame_of: Option<usize>,
 }
 
-impl Part<'_, '_, '_> {
+impl Part<'_, '_> {
     fn n(&self) -> usize {
         self.rows.len()
     }

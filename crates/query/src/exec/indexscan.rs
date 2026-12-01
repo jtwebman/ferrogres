@@ -367,7 +367,7 @@ impl IndexKeys {
 }
 
 /// `IndexScanState` (and `IndexOnlyScanState`).
-pub struct IndexScanNode<'a> {
+pub struct IndexScanNode {
     heap: HeapCols,
     keys: IndexKeys,
     backward: bool,
@@ -375,11 +375,11 @@ pub struct IndexScanNode<'a> {
     started: bool,
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
-    cur: Option<BtScan<'a>>,
+    cur: Option<BtScan<'static>>,
 }
 
-impl<'a> IndexScanNode<'a> {
-    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<IndexScanNode<'a>> {
+impl<'a> IndexScanNode {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<IndexScanNode> {
         let Plan::IndexScan {
             relid,
             cols,
@@ -423,8 +423,8 @@ impl<'a> IndexScanNode<'a> {
                 let Some(keys) = self.sets.next() else {
                     return Ok(None);
                 };
-                self.cur = Some(BtScan::owned(
-                    cx.cluster,
+                self.cur = Some(BtScan::shared(
+                    cx.xact.cluster().clone(),
                     self.keys.bt.clone(),
                     keys,
                     self.backward,

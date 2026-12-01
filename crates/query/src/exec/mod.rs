@@ -56,7 +56,7 @@ pub struct ExecCx<'a> {
     pub ext_params: Vec<Option<Datum>>,
     /// The materialized WITH queries' plans and their rows so far.
     pub cte_plans: &'a [Plan],
-    pub ctes: Vec<RefCell<CteState<'a>>>,
+    pub ctes: Vec<RefCell<CteState>>,
     /// The working tables of recursive unions.
     pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
     /// EXPLAIN ANALYZE's per-node statistics.
@@ -65,8 +65,8 @@ pub struct ExecCx<'a> {
 
 /// A materialized WITH query: computed as its scans need rows, once.
 #[derive(Default)]
-pub struct CteState<'a> {
-    node: Option<Node<'a>>,
+pub struct CteState {
+    node: Option<Node>,
     rows: Vec<Row>,
     done: bool,
 }
@@ -145,22 +145,22 @@ impl ExecCx<'_> {
 }
 
 /// A plan node's run-time state (`PlanState`).
-pub enum Node<'a> {
+pub enum Node {
     Result {
         tlist: Vec<ExprState>,
         qual: Vec<ExprState>,
-        child: Option<Box<Node<'a>>>,
+        child: Option<Box<Node>>,
         done: bool,
     },
     SeqScan {
-        scan: HeapScan<'a>,
+        scan: HeapScan<'static>,
         relid: Oid,
         desc: Vec<Attr>,
         cols: Vec<i16>,
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
     },
-    IndexScan(Box<indexscan::IndexScanNode<'a>>),
+    IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
     Values {
         rows: Vec<Vec<ExprState>>,
@@ -168,15 +168,15 @@ pub enum Node<'a> {
         qual: Vec<ExprState>,
     },
     Subquery {
-        child: Box<Node<'a>>,
+        child: Box<Node>,
         ncols: usize,
         qual: Vec<ExprState>,
     },
-    NestLoop(Box<NestLoop<'a>>),
-    HashJoin(Box<hashjoin::HashJoin<'a>>),
-    MergeJoin(Box<mergejoin::MergeJoin<'a>>),
+    NestLoop(Box<NestLoop>),
+    HashJoin(Box<hashjoin::HashJoin>),
+    MergeJoin(Box<mergejoin::MergeJoin>),
     Sort {
-        child: Box<Node<'a>>,
+        child: Box<Node>,
         sort: sort::Tuplesort,
         rows: Option<std::vec::IntoIter<Row>>,
         /// Extra sort columns, computed over the child's rows of `width`.
@@ -184,26 +184,26 @@ pub enum Node<'a> {
         width: usize,
     },
     Limit {
-        child: Box<Node<'a>>,
+        child: Box<Node>,
         offset: Option<ExprState>,
         count: Option<ExprState>,
         /// Rows still to return; `None` = not started.
         left: Option<Option<i64>>,
     },
-    Agg(Box<agg::AggNode<'a>>),
-    Window(Box<window::WindowNode<'a>>),
-    ProjectSet(Box<ProjectSet<'a>>),
-    FunctionScan(Box<FunctionScan<'a>>),
+    Agg(Box<agg::AggNode>),
+    Window(Box<window::WindowNode>),
+    ProjectSet(Box<ProjectSet>),
+    FunctionScan(Box<FunctionScan>),
     Unique {
-        child: Box<Node<'a>>,
+        child: Box<Node>,
         keys: Vec<(SortKey, Builtin)>,
         prev: Option<Row>,
     },
     Append {
-        children: Vec<Node<'a>>,
+        children: Vec<Node>,
         cur: usize,
     },
-    SetOp(Box<SetOp<'a>>),
+    SetOp(Box<SetOp>),
     CteScan {
         cte: usize,
         pos: usize,
@@ -214,31 +214,31 @@ pub enum Node<'a> {
         pos: usize,
         qual: Vec<ExprState>,
     },
-    RecursiveUnion(Box<RecursiveUnion<'a>>),
+    RecursiveUnion(Box<RecursiveUnion>),
     /// A node counted by EXPLAIN ANALYZE.
-    Instr(Box<instr::InstrNode<'a>>),
+    Instr(Box<instr::InstrNode>),
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
-pub struct SetOp<'a> {
+pub struct SetOp {
     op: SetOpKind,
     all: bool,
     keys: Vec<(SortKey, Builtin)>,
     /// Hashed: the keys and the initial table size.
     hash: Option<(tuplehash::Keys, u32)>,
-    left: Node<'a>,
-    right: Node<'a>,
+    left: Node,
+    right: Node,
     out: Option<std::vec::IntoIter<Row>>,
 }
 
 /// `RecursiveUnionState`.
-pub struct RecursiveUnion<'a> {
+pub struct RecursiveUnion {
     wt: usize,
-    nonrec: Option<Node<'a>>,
+    nonrec: Option<Node>,
     rec_plan: Plan,
     rec_key: usize,
     rec_ctes: std::ops::Range<usize>,
-    rec: Option<Node<'a>>,
+    rec: Option<Node>,
     /// This round's rows: the next round's working table.
     intermediate: Vec<Row>,
     /// UNION: the rows seen so far.
@@ -340,12 +340,12 @@ impl SetRun {
 }
 
 /// The input of ProjectSet and FunctionScan: a child, or one empty row.
-enum Input<'a> {
-    Child(Box<Node<'a>>),
+enum Input {
+    Child(Box<Node>),
     Once(bool),
 }
 
-impl<'a> Input<'a> {
+impl<'a> Input {
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Input::Child(c) => c.next(cx),
@@ -365,24 +365,24 @@ enum FromCall {
     Value(ExprState),
 }
 
-pub struct ProjectSet<'a> {
-    input: Input<'a>,
+pub struct ProjectSet {
+    input: Input,
     srfs: Vec<expr::SetCall>,
     qual: Vec<ExprState>,
     cur: Option<SetRun>,
 }
 
-pub struct FunctionScan<'a> {
-    input: Input<'a>,
+pub struct FunctionScan {
+    input: Input,
     calls: Vec<(FromCall, usize)>,
     ordinality: Option<i64>,
     qual: Vec<ExprState>,
     cur: Option<SetRun>,
 }
 
-pub struct NestLoop<'a> {
+pub struct NestLoop {
     jointype: JoinType,
-    outer: Node<'a>,
+    outer: Node,
     /// LATERAL: the inner plan, run again per outer row after setting
     /// these parameters from it.
     inner_plan: Option<Plan>,
@@ -391,7 +391,7 @@ pub struct NestLoop<'a> {
     /// The inner side, read once.
     inner: Vec<Row>,
     /// The inner side before it is read.
-    lazy: Option<Node<'a>>,
+    lazy: Option<Node>,
     inner_width: usize,
     outer_width: usize,
     inner_matched: Vec<bool>,
@@ -405,7 +405,7 @@ pub struct NestLoop<'a> {
 }
 
 /// `ExecInitNode`.
-pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
+pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     let n = init_node(cx, plan)?;
     Ok(match &cx.instr {
         Some(i) => Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n))),
@@ -413,7 +413,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
     })
 }
 
-fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
+fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     let cat = cx.io.cat;
     let quals = |q: &[crate::nodes::Expr], l: &Layout| {
         q.iter()
@@ -445,7 +445,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             let missing = attrs[..maxatt].iter().map(|a| a.missing_value()).collect();
             let loc = cat.locator(cx.cluster, *relid)?;
             Node::SeqScan {
-                scan: cx.xact.scan(loc, cx.snapshot)?,
+                scan: HeapScan::shared(cx.xact.cluster().clone(), loc)?,
                 relid: *relid,
                 desc,
                 cols: cols.clone(),
@@ -771,7 +771,7 @@ fn sort_fns(cat: &catalog::CatalogSnapshot, keys: &[SortKey]) -> Result<Vec<(Sor
         .collect()
 }
 
-fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input<'a>> {
+fn input<'a>(cx: &ExecCx<'a>, child: &Option<Box<Plan>>) -> Result<Input> {
     Ok(match child {
         Some(c) => Input::Child(Box::new(init(cx, c)?)),
         None => Input::Once(false),
@@ -808,7 +808,7 @@ fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Ro
     tlist.iter().map(|e| e.eval(row, cx, None)).collect()
 }
 
-impl<'a> Node<'a> {
+impl<'a> Node {
     /// `ExecSetTupleBound`: tell Sorts below that only the first `n` rows
     /// are needed (through nodes that don't drop rows).
     fn set_bound(&mut self, n: Option<i64>) {
@@ -868,6 +868,11 @@ impl<'a> Node<'a> {
                 let Some(t) = t? else {
                     return Ok(None);
                 };
+                // The scan outlives its borrows (a portal resumes it), so
+                // visibility is checked here.
+                if !storage::heap::satisfies_mvcc(&t, cx.snapshot, cx.xact)? {
+                    continue;
+                }
                 let vals = t.deform(cx.cluster, desc)?;
                 let natts = t.natts();
                 let row: Row = cols
@@ -1120,7 +1125,7 @@ impl<'a> Node<'a> {
     }
 }
 
-impl<'a> SetOp<'a> {
+impl<'a> SetOp {
     /// The number of copies of a group's row to return
     /// (`set_output_count`).
     fn output_count(&self, nl: usize, nr: usize) -> usize {
@@ -1209,7 +1214,7 @@ impl<'a> SetOp<'a> {
     }
 }
 
-impl<'a> RecursiveUnion<'a> {
+impl<'a> RecursiveUnion {
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         loop {
             let r = if let Some(n) = &mut self.nonrec {
@@ -1255,8 +1260,8 @@ impl<'a> RecursiveUnion<'a> {
     }
 }
 
-impl<'a> NestLoop<'a> {
-    fn load(&mut self, n: &mut Node<'a>, cx: &ExecCx<'a>) -> Result<()> {
+impl<'a> NestLoop {
+    fn load(&mut self, n: &mut Node, cx: &ExecCx<'a>) -> Result<()> {
         while let Some(r) = n.next(cx)? {
             self.inner.push(r);
         }

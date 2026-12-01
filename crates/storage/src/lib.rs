@@ -242,3 +242,21 @@ mod tests {
         assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
     }
 }
+
+/// The cluster a scan reads: borrowed, or shared so the scan can outlive
+/// the borrow (a portal's executor kept between Executes and FETCHes).
+pub enum ClusterRef<'a> {
+    Borrowed(&'a Cluster),
+    Shared(std::sync::Arc<Cluster>),
+}
+
+impl std::ops::Deref for ClusterRef<'_> {
+    type Target = Cluster;
+
+    fn deref(&self) -> &Cluster {
+        match self {
+            ClusterRef::Borrowed(c) => c,
+            ClusterRef::Shared(c) => c,
+        }
+    }
+}

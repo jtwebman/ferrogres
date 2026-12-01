@@ -54,9 +54,9 @@ enum Eval {
     EndOfJoin,
 }
 
-pub struct MergeJoin<'a> {
-    outer: Node<'a>,
-    inner: Node<'a>,
+pub struct MergeJoin {
+    outer: Node,
+    inner: Node,
     /// Where the inner node's statistics go (re-fetched rows count).
     inner_key: usize,
     clauses: Vec<Clause>,
@@ -80,8 +80,8 @@ pub struct MergeJoin<'a> {
     pos: usize,
 }
 
-impl<'a> MergeJoin<'a> {
-    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<MergeJoin<'a>> {
+impl<'a> MergeJoin {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<MergeJoin> {
         let Plan::MergeJoin {
             jointype,
             outer,

@@ -166,14 +166,14 @@ impl ExecCx<'_> {
 }
 
 /// A node with `InstrStartNode`/`InstrStopNode` around its `next`.
-pub struct InstrNode<'a> {
+pub struct InstrNode {
     pub(super) key: usize,
-    pub(super) inner: Node<'a>,
+    pub(super) inner: Node,
     started: bool,
 }
 
-impl<'a> InstrNode<'a> {
-    pub(super) fn new(key: usize, inner: Node<'a>) -> Self {
+impl<'a> InstrNode {
+    pub(super) fn new(key: usize, inner: Node) -> Self {
         InstrNode {
             key,
             inner,
