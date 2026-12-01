@@ -744,6 +744,9 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 
 - P7-x Branding: list every user-visible "PostgreSQL" string (messages, `version()`, banners); change only what clients don't parse (keep `server_version`/ParameterStatus as stock for driver compatibility), each with a `DEVIATIONS.md` entry + `tests/overrides/` file. Do it once the suite mostly passes.
 
+## Phase 8 — Extensions (split when reached)
+Rust extension API; compatibility layer for simple function-only C extensions (fmgr V1); then ports of popular third-party extensions (pgvector, PostGIS, TimescaleDB, Citus, others by demand), with or offered to their maintainers. `CREATE EXTENSION` for SQL extensions belongs in Phase 3, contrib in Phase 4.
+
 ## Done log
 One line per finished task, newest first.
 
