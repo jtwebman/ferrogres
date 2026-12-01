@@ -24,6 +24,10 @@ use types::Datum;
 
 /// Set in the trailer's column type for a composite (or `record`) column.
 const COMPOSITE: u32 = 0x8000_0000;
+/// Set in the first column's trailer entry of an anonymous `record` that
+/// carries its column names (stock keeps them in the typmod registry):
+/// `\0name1\0name2...` sits between the column data and the trailer.
+const NAMES: u32 = 0x4000_0000;
 
 /// A deformed composite datum.
 pub struct Record {
@@ -52,11 +56,29 @@ pub fn trailer(cat: &CatalogSnapshot, desc: &[Attr]) -> Vec<u8> {
     v
 }
 
+/// [`trailer`] for an anonymous record whose columns are called `names`
+/// (all of them empty: the plain trailer).
+pub fn trailer_named(cat: &CatalogSnapshot, desc: &[Attr], names: &[String]) -> Vec<u8> {
+    let mut t = trailer(cat, desc);
+    if desc.is_empty() || names.len() != desc.len() || names.iter().all(String::is_empty) {
+        return t;
+    }
+    let mut v = Vec::new();
+    for n in names {
+        v.push(0);
+        v.extend_from_slice(n.as_bytes());
+    }
+    t[3] |= (NAMES >> 24) as u8;
+    v.extend(t);
+    v
+}
+
 /// The storage properties of a built-in column type (no catalog).
 fn builtin_attr(typid: u32) -> Result<Attr> {
+    let typid = typid & !NAMES;
     let mk = |len, byval, align| Attr {
         name: String::new(),
-        typid: typid & !COMPOSITE,
+        typid: typid & !(COMPOSITE | NAMES),
         len,
         byval,
         align,
@@ -167,7 +189,18 @@ fn deform_with(d: &Datum, desc_of: DescOf) -> Result<Record> {
         .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    let desc = desc_of(typid, &ids)?;
+    let mut desc = desc_of(typid, &ids)?;
+    if typid == RECORD && ids.first().is_some_and(|i| i & NAMES != 0) {
+        let (mut end, mut names) = (tail, Vec::new());
+        for _ in 0..natts {
+            let start = b[..end].iter().rposition(|&c| c == 0).ok_or_else(corrupt)?;
+            names.push(String::from_utf8_lossy(&b[start + 1..end]).into_owned());
+            end = start;
+        }
+        for (a, n) in desc.iter_mut().zip(names.into_iter().rev()) {
+            a.name = n;
+        }
+    }
     let t = HeapTuple::parse(tup, (0, 0), 0)?;
     let vals = t.deform_with(&desc, &mut |_| {
         Err(error!(
@@ -190,7 +223,7 @@ pub fn deform(cat: &CatalogSnapshot, d: &Datum) -> Result<Record> {
         if typid == RECORD {
             Ok(ids
                 .iter()
-                .map(|&t| attr_of_type(cat, t & !COMPOSITE))
+                .map(|&t| attr_of_type(cat, t & !(COMPOSITE | NAMES)))
                 .collect())
         } else {
             named_desc(cat, typid)

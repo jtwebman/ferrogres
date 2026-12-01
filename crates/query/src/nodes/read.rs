@@ -1053,7 +1053,11 @@ impl Reader<'_> {
             self.skip_field(f)?;
         }
         self.expect("}")?;
-        Ok(RangeTblFunction { funcexpr, colcount })
+        Ok(RangeTblFunction {
+            funcexpr,
+            colcount,
+            coldefs: Vec::new(),
+        })
     }
 
     /// A join tree node: `RANGETBLREF` or `JOINEXPR`.

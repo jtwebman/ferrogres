@@ -1060,6 +1060,11 @@ impl ParseState<'_> {
             functions.push(RangeTblFunction {
                 funcexpr: e,
                 colcount: fcols.len(),
+                coldefs: if coldeflist.is_empty() {
+                    Vec::new()
+                } else {
+                    fcols.iter().map(|c| (c.0.clone(), c.1, c.2)).collect()
+                },
             });
             cols.extend(fcols);
         }
@@ -1154,7 +1159,14 @@ impl ParseState<'_> {
         let cdl_loc = coldeflist.first().map_or(-1, |c| c.location);
         if !coldeflist.is_empty() {
             let msg = if record {
-                return Err(self.pos(not_supported("column definition lists"), cdl_loc));
+                // TYPEFUNC_RECORD: the column definition list is the row type.
+                let mut cols = Vec::new();
+                for c in coldeflist {
+                    let (t, m) = self.typename_type_id_and_mod(&c.type_name)?;
+                    let coll = cat.typ(t).map_or(0, |t| t.typcollation);
+                    cols.push((c.colname.clone(), t, m, coll));
+                }
+                return Ok(cols);
             } else if composite {
                 "a column definition list is redundant for a function with OUT parameters"
             } else if self.cx.is_complex(rettype) {
@@ -1213,7 +1225,8 @@ impl ParseState<'_> {
         if self.cx.is_complex(rettype) {
             // Only SQL functions can produce rows of a named type yet.
             let sql = matches!(e, Expr::Func(f)
-                if cat.proc(f.funcid).is_some_and(|p| p.prolang == catalog::SQL_LANGUAGE_ID));
+                if cat.proc(f.funcid).is_some_and(|p| p.prolang == catalog::SQL_LANGUAGE_ID
+                    || matches!(crate::exec::funcs::native(&p.prosrc), Some(crate::exec::funcs::Native::Set(_)))));
             let relid = cat.typ(rettype).map_or(0, |t| t.typrelid);
             if !sql || cat.columns(relid).iter().any(|a| a.attisdropped) {
                 return Err(self.pos(

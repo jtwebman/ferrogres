@@ -2228,6 +2228,39 @@ fn tsearch_exec() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// `sql/json_exec.sql` (P1-54 slice 1: json.sql, jsonb.sql and
+/// jsonb_jsonpath.sql minus the statements that need GIN, pg_stats and the
+/// like; json/jsonb SRFs, builders, aggregates, populate_record, jsonb
+/// subscripting) through `difftest`, simple and extended protocol: zero
+/// differences.
+#[test]
+fn json_exec() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/json_exec.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "json_exec.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 2000, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/triggers.sql` (P1-65 slice 1: trigger DDL, firing in INSERT,
 /// UPDATE, DELETE, COPY and TRUNCATE, INSTEAD OF on views, PL/pgSQL
 /// trigger functions) through `difftest`, simple protocol (COPY isn't

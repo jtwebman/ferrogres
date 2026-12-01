@@ -9,6 +9,7 @@ pub mod funcs;
 pub(crate) mod hashjoin;
 mod indexscan;
 pub mod instr;
+pub mod jsonfuncs;
 pub mod modify;
 pub mod rangefuncs;
 pub mod record;
@@ -609,7 +610,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             let srfs = srfs
                 .iter()
                 .map(|e| match e {
-                    crate::nodes::Expr::Func(f) => expr::compile_set_call(cat, f, &l),
+                    crate::nodes::Expr::Func(f) => {
+                        let mut c = expr::compile_set_call(cat, f, &l)?;
+                        c.make_record(cat, f)?;
+                        Ok(c)
+                    }
                     _ => unreachable!("ProjectSet item is not a function call"),
                 })
                 .collect::<Result<_>>()?;
@@ -636,7 +641,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                     crate::nodes::Expr::Func(fe)
                         if fe.funcretset || expr::returns_rows(cat, fe)? =>
                     {
-                        FromCall::Set(expr::compile_set_call(cat, fe, &l)?)
+                        let mut c = expr::compile_set_call(cat, fe, &l)?;
+                        c.coldefs = f.coldefs.clone();
+                        FromCall::Set(c)
                     }
                     e => FromCall::Value(compile(cat, e, &l)?),
                 };

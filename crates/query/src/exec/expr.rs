@@ -45,6 +45,8 @@ pub enum ExprState {
     NextValue(Oid, Oid),
     /// A function from [`super::funcs`].
     Native(Box<NativeCall>),
+    /// A record-returning function outside FROM: its (single) row.
+    RowCall(Box<SetCall>),
     Distinct(Builtin, Box<[ExprState; 2]>),
     NullIf(Builtin, Box<[ExprState; 2]>),
     ScalarArrayOp {
@@ -157,6 +159,8 @@ pub struct SubscriptState {
     slice: bool,
     assign: Option<ExprState>,
     elem: Elem,
+    /// jsonb subscripting (jsonbsubs.c): which subscripts are integers.
+    jsonb: Option<Vec<bool>>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -180,6 +184,61 @@ pub struct SetCall {
     pub rettype: Oid,
     pub variadic: bool,
     pub collation: Oid,
+    /// The FROM item's column definition list (functions returning `record`).
+    pub coldefs: Vec<(String, Oid, i32)>,
+    /// Outside FROM, a row of columns is one composite value: how to form it.
+    pub form: Option<std::sync::Arc<RowForm>>,
+    /// Called outside FROM (see [`FnCx::scalar`]).
+    pub scalar: bool,
+}
+
+/// How a function's result row becomes one composite datum.
+pub struct RowForm {
+    typid: Oid,
+    desc: Vec<storage::heap::Attr>,
+    trailer: Vec<u8>,
+}
+
+impl SetCall {
+    /// Make the call give one composite value per row (a function
+    /// returning a named composite type or OUT parameters, used outside FROM).
+    pub fn make_record(&mut self, cat: &CatalogSnapshot, f: &FuncExpr) -> Result<()> {
+        use super::record;
+        self.scalar = true;
+        if let SetImpl::Native(_) = self.f
+            && cat
+                .proc(f.funcid)
+                .is_some_and(|p| super::jsonfuncs::forms_own_record(&p.prosrc))
+        {
+            return Ok(());
+        }
+        let typid = f.funcresulttype;
+        let desc = if cat.typ(typid).is_some_and(|t| t.typrelid != 0) {
+            record::named_desc(cat, typid)?
+        } else if typid == catalog::pseudo::RECORD {
+            let Some(p) = cat.proc(f.funcid) else {
+                return Ok(());
+            };
+            let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+                return Ok(());
+            };
+            modes
+                .iter()
+                .zip(types)
+                .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
+                .map(|(_, &t)| record::attr_of_type(cat, t))
+                .collect()
+        } else {
+            return Ok(());
+        };
+        let trailer = record::trailer(cat, &desc);
+        self.form = Some(std::sync::Arc::new(RowForm {
+            typid,
+            desc,
+            trailer,
+        }));
+        Ok(())
+    }
 }
 
 impl SetCall {
@@ -195,21 +254,35 @@ impl SetCall {
         if self.strict && vals.iter().any(Option::is_none) {
             return Ok(Box::new(std::iter::empty()));
         }
-        let f = match &self.f {
-            SetImpl::Native(f) => f,
-            SetImpl::Sql(s) => {
-                let rows = s.rows(row, cx)?;
-                return Ok(Box::new(rows.into_iter().map(Ok)));
+        let rows: super::funcs::Rows = match &self.f {
+            SetImpl::Native(f) => {
+                let cx = FnCx {
+                    io,
+                    argtypes: &self.argtypes,
+                    rettype: self.rettype,
+                    variadic: self.variadic,
+                    collation: self.collation,
+                    coldefs: &self.coldefs,
+                    scalar: self.scalar,
+                };
+                f(&cx, &vals)?
             }
+            SetImpl::Sql(s) => Box::new(s.rows(row, cx)?.into_iter().map(Ok)),
         };
-        let cx = FnCx {
-            io,
-            argtypes: &self.argtypes,
-            rettype: self.rettype,
-            variadic: self.variadic,
-            collation: self.collation,
-        };
-        f(&cx, &vals)
+        Ok(match &self.form {
+            None => rows,
+            Some(rf) => {
+                let rf = rf.clone();
+                Box::new(rows.map(move |r| {
+                    Ok(vec![Some(super::record::form(
+                        rf.typid,
+                        &rf.desc,
+                        &rf.trailer,
+                        &r?,
+                    )?)])
+                }))
+            }
+        })
     }
 }
 
@@ -371,6 +444,10 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
 pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
     match implementation(cat, funcid)? {
         (Impl::Builtin(f), strict) => Ok((f, strict)),
+        // json/jsonb comparison and hashing: registered in the full form too
+        (Impl::Full(_), strict) if cat.builtin(funcid).is_some() => {
+            Ok((cat.builtin(funcid).unwrap(), strict))
+        }
         // range and enum comparisons: the catalog-free versions
         (_, strict)
             if cat
@@ -429,6 +506,9 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 rettype: f.funcresulttype,
                 variadic: f.funcvariadic,
                 collation: f.inputcollid,
+                coldefs: Vec::new(),
+                form: None,
+                scalar: false,
             });
         }
         _ => {
@@ -447,6 +527,9 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         rettype: f.funcresulttype,
         variadic: f.funcvariadic,
         collation: f.inputcollid,
+        coldefs: Vec::new(),
+        form: None,
+        scalar: false,
     })
 }
 
@@ -660,9 +743,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     collation: f.inputcollid,
                 })),
                 Impl::Native(Native::Set(_)) => {
-                    return Err(crate::analyze::not_supported(
-                        "functions returning records outside FROM",
-                    ));
+                    let mut call = compile_set_call(cat, f, layout)?;
+                    call.make_record(cat, f)?;
+                    if call.form.is_none() && !matches!(call.f, SetImpl::Native(_)) {
+                        return Err(crate::analyze::not_supported(
+                            "functions returning records outside FROM",
+                        ));
+                    }
+                    ExprState::RowCall(Box::new(call))
                 }
             }
         }
@@ -803,6 +891,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 slice: !r.reflowerindexpr.is_empty(),
                 assign: r.refassgnexpr.as_ref().map(c).transpose()?,
                 elem: elem_info(cat, r.refelemtype)?,
+                jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript)
+                    == Some(JSONB_SUBSCRIPT_HANDLER))
+                .then(|| {
+                    r.refupperindexpr
+                        .iter()
+                        .map(|e| e.as_ref().is_some_and(|e| e.typ() == types::typoid::INT4))
+                        .collect()
+                }),
             }))
         }
         Expr::CoerceToDomain(d) => {
@@ -869,7 +965,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             };
             ExprState::Row {
                 typid: r.row_typeid,
-                trailer: super::record::trailer(cat, &desc),
+                trailer: super::record::trailer_named(cat, &desc, &r.colnames),
                 desc,
                 args: all(&r.args)?,
             }
@@ -995,6 +1091,10 @@ impl ExprState {
                     .expect("checked at compile time");
                 Some(r?.1)
             }
+            ExprState::RowCall(call) => match call.start(row, cx)?.next() {
+                Some(r) => r?.into_iter().next().flatten(),
+                None => None,
+            },
             ExprState::Native(n) => {
                 let mut vals = Vec::with_capacity(n.args.len());
                 for a in &n.args {
@@ -1010,6 +1110,8 @@ impl ExprState {
                     rettype: n.rettype,
                     variadic: n.variadic,
                     collation: n.collation,
+                    coldefs: &[],
+                    scalar: false,
                 };
                 (n.f)(&cx, &vals)?
             }
@@ -1351,7 +1453,65 @@ fn array_of_arrays(io: &IoCx, elem: &Elem, vals: Vec<Option<Datum>>) -> Result<D
     .build(elem)
 }
 
+/// `jsonb_subscript_handler`.
+pub const JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
+
 impl SubscriptState {
+    /// `ExecEvalSubscriptingRef` with the jsonb handlers (jsonbsubs.c).
+    fn eval_jsonb(
+        &self,
+        ints: &[bool],
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        use types::jsonb::{self, Jv, funcs as jf};
+        let ev = |e: &ExprState| e.eval(row, cx, case);
+        let container = ev(&self.container)?;
+        let assign = self.assign.is_some();
+        if container.is_none() && !assign {
+            return Ok(None);
+        }
+        // jsonb_subscript_check_subscripts
+        let mut path = Vec::with_capacity(self.upper.len());
+        for (e, &is_int) in self.upper.iter().zip(ints) {
+            let Some(v) = e.as_ref().map(ev).transpose()? else {
+                continue;
+            };
+            match v {
+                None if assign => {
+                    return Err(error!(
+                        sqlstate::NULL_VALUE_NOT_ALLOWED,
+                        "jsonb subscript in assignment must not be null"
+                    ));
+                }
+                None => return Ok(None),
+                Some(v) if is_int => path.push(v.as_i32().to_string()),
+                Some(v) => path.push(String::from_utf8_lossy(v.as_bytes()).into_owned()),
+            }
+        }
+        let src = container.as_ref().map(jsonb::from_datum).transpose()?;
+        let Some(assign) = &self.assign else {
+            let v = src.unwrap();
+            return jf::get_path(&v, &path)
+                .map(|v| jsonb::to_datum(&v))
+                .transpose();
+        };
+        let new = match ev(assign)? {
+            Some(d) => jsonb::from_datum(&d)?,
+            None => Jv::Null,
+        };
+        let src = src.unwrap_or_else(|| {
+            if ints.first() == Some(&true) {
+                Jv::Array(vec![])
+            } else {
+                Jv::Object(vec![])
+            }
+        });
+        let path: Vec<Option<String>> = path.into_iter().map(Some).collect();
+        Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
+    }
+
     /// `ExecEvalSubscriptingRef` with the array handlers (arraysubs.c).
     fn eval(
         &self,
@@ -1359,6 +1519,9 @@ impl SubscriptState {
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
+        if let Some(ints) = &self.jsonb {
+            return self.eval_jsonb(ints, row, cx, case);
+        }
         let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;
         let assign = self.assign.is_some();

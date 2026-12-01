@@ -992,6 +992,9 @@ pub struct SetOperationStmt {
 pub struct RangeTblFunction {
     pub funcexpr: Expr,
     pub colcount: usize,
+    /// The column definition list of a function returning `record`:
+    /// (name, type, typmod). Not kept in stored trees.
+    pub coldefs: Vec<(String, Oid, i32)>,
 }
 
 /// `RangeTblEntry`. `eref.colnames` has one entry per column, `""` for a

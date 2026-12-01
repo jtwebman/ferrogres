@@ -43,6 +43,11 @@ enum Trans {
         elem: Elem,
         from_multi: bool,
     },
+    /// The json/jsonb aggregates (`jsonfuncs`), over the argument types.
+    Json {
+        kind: super::jsonfuncs::AggKind,
+        types: Vec<Oid>,
+    },
 }
 
 enum Final {
@@ -69,6 +74,7 @@ enum Final {
     StringAgg,
     ArrayAgg,
     RangeAgg,
+    Json,
 }
 
 #[derive(Clone)]
@@ -88,6 +94,7 @@ pub(super) enum State {
     Interval(types::datetime::timestamp::IntervalAggState),
     Str(Option<Vec<u8>>),
     Arr(ArrayBuild),
+    Json(Option<super::jsonfuncs::AggState>),
 }
 
 /// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
@@ -253,6 +260,10 @@ impl AggRun {
                     from_multi: src == "multirange_agg_transfn",
                 }
             }
+            src if super::jsonfuncs::agg_kind(src).is_some() => Trans::Json {
+                kind: super::jsonfuncs::agg_kind(src).unwrap(),
+                types: a.aggargtypes.clone(),
+            },
             _ => {
                 let (f, strict) = function(cat, agg.aggtransfn)?;
                 if agg.aggtranstype == INTERNAL {
@@ -273,6 +284,7 @@ impl AggRun {
             (_, "string_agg_finalfn" | "bytea_string_agg_finalfn") => Final::StringAgg,
             (_, "array_agg_finalfn" | "array_agg_array_finalfn") => Final::ArrayAgg,
             (_, "range_agg_finalfn") => Final::RangeAgg,
+            (_, f) if super::jsonfuncs::is_agg_final(f) => Final::Json,
             (_, "numeric_var_pop" | "numeric_poly_var_pop") => Final::NumVar {
                 samp: false,
                 sqrt: false,
@@ -324,6 +336,7 @@ impl AggRun {
             Trans::StringAgg => matches!(fin, Final::StringAgg),
             Trans::ArrayAgg { .. } => matches!(fin, Final::ArrayAgg),
             Trans::RangeAgg { .. } => matches!(fin, Final::RangeAgg),
+            Trans::Json { .. } => matches!(fin, Final::Json),
         };
         if !ok {
             return Err(not_implemented(cat, agg.aggfinalfn));
@@ -381,6 +394,7 @@ impl AggRun {
             Trans::IntervalAgg => State::Interval(Default::default()),
             Trans::StringAgg => State::Str(None),
             Trans::ArrayAgg { .. } | Trans::RangeAgg { .. } => State::Arr(ArrayBuild::default()),
+            Trans::Json { .. } => State::Json(None),
         }
     }
 
@@ -393,7 +407,7 @@ impl AggRun {
     }
 
     /// `advance_transition_function` for one input row's arguments.
-    pub(super) fn advance(&self, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+    pub(super) fn advance(&self, io: &IoCx, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
         match (&self.trans, st) {
             (Trans::Generic { f, strict }, State::Value { v, no_value }) => {
                 if *strict {
@@ -496,6 +510,9 @@ impl AggRun {
                     b.add(elem, false, a[0].clone())?
                 }
             }
+            (Trans::Json { kind, types }, State::Json(s)) => {
+                super::jsonfuncs::agg_advance(*kind, types, io, s, a)?
+            }
             _ => unreachable!("state of another transition"),
         }
         Ok(())
@@ -548,6 +565,7 @@ impl AggRun {
                 let items: Vec<Datum> = b.into_items().into_iter().flatten().collect();
                 types::range::builtin_range_agg(*typ, *from_multi, &items)?
             }
+            (Final::Json, State::Json(s)) => super::jsonfuncs::agg_finish(s)?,
             _ => unreachable!("final function of another transition"),
         })
     }
@@ -612,7 +630,7 @@ impl<'a> AggNode<'a> {
                 .map(|e| e.eval(r, cx, None))
                 .collect::<Result<_>>()?;
             if a.order.is_empty() {
-                a.advance(g.state.as_mut().unwrap(), &vals[..a.nargs])?;
+                a.advance(&cx.io, g.state.as_mut().unwrap(), &vals[..a.nargs])?;
             } else {
                 g.rows.push(vals);
             }
@@ -622,7 +640,7 @@ impl<'a> AggNode<'a> {
 
     /// `finalize_aggregates`: `out` (the group's first row) and then the
     /// aggregates' results.
-    fn finish(&self, mut out: Row, groups: Vec<Group>) -> Result<Row> {
+    fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
         for (a, g) in self.aggs.iter().zip(groups) {
             let mut state = g.state.unwrap();
             if !a.order.is_empty() {
@@ -636,7 +654,7 @@ impl<'a> AggNode<'a> {
                     {
                         continue;
                     }
-                    a.advance(&mut state, &r[..a.nargs])?;
+                    a.advance(&cx.io, &mut state, &r[..a.nargs])?;
                     prev = Some(r);
                 }
             }
@@ -669,7 +687,7 @@ impl<'a> AggNode<'a> {
         let mut out = Vec::with_capacity(groups.len());
         for g in table.order().into_iter().rev() {
             let (first, states) = std::mem::take(&mut groups[g]);
-            out.push(self.finish(first, states)?);
+            out.push(self.finish(cx, first, states)?);
         }
         Ok(out)
     }
@@ -720,6 +738,6 @@ impl<'a> AggNode<'a> {
             self.done = true;
         }
         let out = first.unwrap_or_else(|| vec![None; self.width]);
-        Ok(Some(self.finish(out, groups)?))
+        Ok(Some(self.finish(cx, out, groups)?))
     }
 }

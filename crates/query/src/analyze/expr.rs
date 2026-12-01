@@ -963,6 +963,21 @@ impl ParseState<'_> {
                         r.args[i].collation(),
                     )
                 }),
+                // a function with OUT parameters (build_function_result_tupdesc_t)
+                Expr::Func(f) => cat.proc(f.funcid).and_then(|p| {
+                    let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
+                    let outs: Vec<usize> = (0..modes.len())
+                        .filter(|&i| matches!(modes[i], b'o' | b'b' | b't'))
+                        .collect();
+                    let k = outs.iter().position(|&i| {
+                        p.proargnames
+                            .as_ref()
+                            .and_then(|n| n.get(i))
+                            .is_some_and(|n| n == name)
+                    })?;
+                    let t = types[outs[k]];
+                    Some((k, t, -1, cat.typ(t).map_or(0, |t| t.typcollation)))
+                }),
                 // expandRecordVariable: a column of a subquery that is a ROW
                 Expr::Var(v) => {
                     let p = self.up(v.varlevelsup);
@@ -995,6 +1010,26 @@ impl ParseState<'_> {
                     (i, a.atttypid, a.atttypmod, a.attcollation)
                 })
         } else {
+            // `(x).name` also reads as the function call name(x).
+            let fc = ast::FuncCall {
+                funcname: vec![name.to_string()],
+                args: Vec::new(),
+                agg_order: Vec::new(),
+                agg_filter: None,
+                over: None,
+                ignore_nulls: 0,
+                agg_within_group: false,
+                agg_star: false,
+                agg_distinct: false,
+                func_variadic: false,
+                funcformat: CoercionForm::ExplicitCall,
+                location,
+            };
+            if let Ok(e) = self.cx.parse_func(&fc, vec![base.clone()])
+                && !matches!(e, Expr::Aggref(_) | Expr::WindowFunc(_))
+            {
+                return Ok(e);
+            }
             return Err(self.pos(
                 error!(
                     sqlstate::WRONG_OBJECT_TYPE,
@@ -1093,6 +1128,99 @@ impl ParseState<'_> {
         Ok(out)
     }
 
+    /// `jsonb_subscript_transform` (jsonbsubs.c): subscripts are integers or text.
+    fn jsonb_subscript_transform(
+        &mut self,
+        base: Expr,
+        container: Oid,
+        ind: &[&ast::AIndices],
+    ) -> Result<SubscriptingRef> {
+        let mut upper = Vec::new();
+        for a in ind {
+            if a.is_slice || a.uidx.is_none() {
+                let loc = a
+                    .uidx
+                    .as_ref()
+                    .or(a.lidx.as_ref())
+                    .map_or(-1, |n| n.location());
+                return Err(self.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "jsonb subscript does not support slices"
+                    ),
+                    loc,
+                ));
+            }
+            let e = self.transform_expr(a.uidx.as_ref().unwrap())?;
+            let t = e.typ();
+            let target = if t != UNKNOWN {
+                let mut found = UNKNOWN;
+                for tg in [INT4, TEXT] {
+                    if self
+                        .cx
+                        .can_coerce_type(&[t], &[tg], CoercionContext::Implicit)
+                    {
+                        if found != UNKNOWN {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::DATATYPE_MISMATCH,
+                                    "subscript type %s is not supported",
+                                    self.cx.format_type(t)
+                                )
+                                .hint(
+                                    "jsonb subscript must be coercible to only one type, integer or text.",
+                                    vec![],
+                                ),
+                                e.location(),
+                            ));
+                        }
+                        found = tg;
+                    }
+                }
+                if found == UNKNOWN {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "subscript type %s is not supported",
+                            self.cx.format_type(t)
+                        )
+                        .hint(
+                            "jsonb subscript must be coercible to either integer or text.",
+                            vec![],
+                        ),
+                        e.location(),
+                    ));
+                }
+                found
+            } else {
+                TEXT
+            };
+            let loc = e.location();
+            let e = self.cx.coerce_type(
+                e,
+                t,
+                target,
+                -1,
+                CoercionContext::Implicit,
+                CoercionForm::ImplicitCast,
+                -1,
+            )?;
+            let _ = loc;
+            upper.push(Some(e));
+        }
+        Ok(SubscriptingRef {
+            refcontainertype: container,
+            refelemtype: types::typoid::JSONB,
+            refrestype: types::typoid::JSONB,
+            reftypmod: -1,
+            refcollid: 0,
+            refupperindexpr: upper,
+            reflowerindexpr: Vec::new(),
+            refexpr: base,
+            refassgnexpr: None,
+        })
+    }
+
     /// `transformContainerSubscripts` with `array_subscript_transform`.
     pub(crate) fn transform_container_subscripts(
         &mut self,
@@ -1111,6 +1239,14 @@ impl ParseState<'_> {
                 OIDVECTOR => OIDARRAY,
                 t => t,
             };
+        }
+        if self
+            .cx
+            .cat
+            .typ(container)
+            .is_some_and(|t| t.typsubscript == crate::exec::expr::JSONB_SUBSCRIPT_HANDLER)
+        {
+            return self.jsonb_subscript_transform(base, container, ind);
         }
         let elem = self.cx.cat.element_type(container);
         if elem == 0 {
