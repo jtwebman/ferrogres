@@ -220,7 +220,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: cases from `arrays.sql` for int/text arrays match stock.
 
 ### P1-21 types — LIKE/pattern and most-used missing builtins
-- status: todo
+- status: doing (agent p1-builtins)
 - deps: P1-7
 - owns: crates/types
 - do: textlike/textnlike/like_escape, ILIKE, `~` regex (needs a Postgres-compatible regex engine — Spencer's, `src/backend/regex`; decide: port it or find a compatible approach; ask under Questions before adding a dependency), then the most-used missing builtins ranked by how often regression files call them (use the catalog's unimplemented list + a grep of `upstream/src/test/regress/sql`).
