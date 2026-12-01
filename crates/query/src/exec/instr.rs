@@ -49,6 +49,17 @@ pub struct Instr {
     pub extra: Extra,
 }
 
+/// One trigger's firings (`TriggerInstrumentation`).
+#[derive(Clone, Debug)]
+pub struct TrigStat {
+    pub relid: u32,
+    pub name: String,
+    /// `tgconstraint`.
+    pub constraint: u32,
+    pub firings: u64,
+    pub secs: f64,
+}
+
 pub struct Instrumentation {
     pub timing: bool,
     map: RefCell<HashMap<usize, Instr>>,
@@ -56,6 +67,7 @@ pub struct Instrumentation {
     cur: Cell<usize>,
     /// Nodes of copied plan trees (LATERAL, recursive terms) -> originals.
     alias: RefCell<HashMap<usize, usize>>,
+    pub trigs: RefCell<Vec<TrigStat>>,
 }
 
 /// A plan node's statistics key.
@@ -70,6 +82,7 @@ impl Instrumentation {
             map: RefCell::default(),
             cur: Cell::new(0),
             alias: RefCell::default(),
+            trigs: RefCell::default(),
         }
     }
 
@@ -108,6 +121,26 @@ impl Instrumentation {
 }
 
 impl ExecCx<'_> {
+    /// Count a firing of trigger `t` on `relid`.
+    pub fn trigger_fired(&self, relid: u32, t: &catalog::PgTrigger, secs: f64) {
+        if let Some(i) = &self.instr {
+            let mut v = i.trigs.borrow_mut();
+            match v.iter_mut().find(|x| x.relid == relid && x.name == t.tgname) {
+                Some(x) => {
+                    x.firings += 1;
+                    x.secs += secs;
+                }
+                None => v.push(TrigStat {
+                    relid,
+                    name: t.tgname.clone(),
+                    constraint: t.tgconstraint,
+                    firings: 1,
+                    secs,
+                }),
+            }
+        }
+    }
+
     /// Update the statistics of the running node (a no-op without ANALYZE).
     pub fn instr(&self, f: impl FnOnce(&mut Instr)) {
         if let Some(i) = &self.instr {

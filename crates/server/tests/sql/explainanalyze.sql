@@ -12,6 +12,9 @@ begin
         ln := regexp_replace(ln, '(Memory( Usage)?|Maximum Storage|Disk): \d+kB', '\1: NkB', 'g');
         ln := regexp_replace(ln, 'Buckets: \d+', 'Buckets: N', 'g');
         ln := regexp_replace(ln, 'Memory: \d+', 'Memory: N', 'g');
+        ln := regexp_replace(ln, 'time=[0-9.]+\.\.[0-9.]+', 'time=N..N', 'g');
+        ln := regexp_replace(ln, '(Planning|Execution) Time: [0-9.]+ ms', '\1 Time: N ms', 'g');
+        ln := regexp_replace(ln, 'time=[0-9.]+ calls', 'time=N calls', 'g');
         return next ln;
     end loop;
 end;
@@ -94,6 +97,54 @@ begin;
 select ef('explain (analyze, costs off, timing off, summary off, buffers off) delete from ea1 where a = 5000');
 rollback;
 select count(*) from ea1 where a = 5000;
+
+-- more node types
+set enable_mergejoin = off;
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 a join ea1 b on a.a = b.a + 90 where a.a > 95');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 right join ea2 on ea1.a = ea2.c where ea2.c < 5');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 full join ea2 on ea1.a = ea2.c');
+reset enable_mergejoin;
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 intersect select a from ea2');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 except all select a from ea2');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a from ea1 union all select a from ea2 order by 1 limit 3');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a, sum(c) from ea2 group by a having sum(c) > 1000');
+set enable_hashagg = off;
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a, sum(c) from ea2 group by a');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select distinct a from ea2');
+reset enable_hashagg;
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select a, sum(c) over (partition by a order by c) from ea2 where a < 3');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 order by a desc limit 2 offset 3');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 limit 0');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 where a = any (array[1, 2, 3])');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea1 where a < 3 or a > 98');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea3 where a = 3 order by c');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) select * from ea3 order by a limit 5');
+
+-- timing and summary
+set enable_mergejoin = off;
+select ef('explain (analyze, costs off, buffers off) select * from ea1 where a > 98');
+select ef('explain (analyze, costs off, timing off, buffers off) select * from ea1 where a > 98');
+select ef('explain (analyze, costs off, summary off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a');
+select ef('explain (analyze, costs off, buffers off, format json) select * from ea1 where a > 98')
+  ~ '"Actual Startup Time": [0-9.]+,\n +"Actual Total Time": [0-9.]+,\n +"Actual Rows": 3.00,\n +"Actual Loops": 1,' as json_times;
+select ef('explain (analyze, costs off, buffers off, format json) select * from ea1 where a > 98')
+  ~ '"Planning Time": [0-9.]+,\n +"Triggers": \[\n +\],\n +"Execution Time": [0-9.]+\n' as json_summary;
+select ef('explain (analyze, verbose, costs off, summary off, timing off, buffers off) select * from ea1 join ea2 on ea1.a = ea2.a where ea2.c > 195');
+select ef('explain (analyze, costs off, summary off, timing off, buffers off) select * from ea1 where false');
+
+reset enable_mergejoin;
+
+-- triggers
+create table eat (a int4 primary key, b int4);
+create table eac (a int4 references eat, c int4);
+create function eat_trg() returns trigger language plpgsql as $$ begin return new; end $$;
+create trigger eat_ai after insert on eat for each row execute function eat_trg();
+create trigger eat_bs before insert on eat for each statement execute function eat_trg();
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) insert into eat select i, i from generate_series(1, 5) i');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off) insert into eac select i, i from generate_series(1, 5) i');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off, verbose) insert into eac select i, i from generate_series(1, 3) i');
+select ef('explain (analyze, costs off, timing off, summary off, buffers off, format json) insert into eat values (10, 10)');
+select ef('explain (analyze, costs off, summary off, buffers off) delete from eat where a = 10');
 
 -- errors
 explain (analyze, generic_plan) select 1;

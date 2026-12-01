@@ -245,8 +245,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     }
     if opts.analyze {
         // ExplainPrintTriggers
-        ex.out.open_group("Triggers", Some("Triggers"), false);
-        ex.out.close_group("Triggers", false);
+        ex.triggers();
     }
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
@@ -1187,6 +1186,63 @@ impl<'a> Ex<'a> {
     }
 
     /// The quals, keys and other details of each node type.
+    /// `ExplainPrintTriggers`.
+    fn triggers(&mut self) {
+        self.out.open_group("Triggers", Some("Triggers"), false);
+        let mut list = self.stats.as_ref().map_or(Vec::new(), |s| s.trigs.borrow().clone());
+        // by relation (first fired first), then trigger name
+        let order: Vec<u32> = list.iter().fold(Vec::new(), |mut v, t| {
+            if !v.contains(&t.relid) {
+                v.push(t.relid);
+            }
+            v
+        });
+        list.sort_by_key(|t| (order.iter().position(|&r| r == t.relid), t.name.clone()));
+        let show_relname = order.len() > 1;
+        let text = self.out.format == Format::Text;
+        for t in list {
+            self.out.open_group("Trigger", None, true);
+            let relname = self.cat.rel(t.relid).map_or(String::new(), |r| r.relname.clone());
+            let conname = (t.constraint != 0)
+                .then(|| self.cat.constraint(t.constraint).map(|c| c.conname.clone()))
+                .flatten();
+            let ms = t.secs * 1000.0;
+            if text {
+                self.out.indent_text();
+                let mut l = String::new();
+                if self.opts.verbose || conname.is_none() {
+                    l.push_str(&format!("Trigger {}", t.name));
+                } else {
+                    l.push_str("Trigger");
+                }
+                if let Some(c) = &conname {
+                    l.push_str(&format!(" for constraint {c}"));
+                }
+                if show_relname {
+                    l.push_str(&format!(" on {relname}"));
+                }
+                if self.opts.timing {
+                    l.push_str(&format!(": time={ms:.3} calls={}\n", t.firings));
+                } else {
+                    l.push_str(&format!(": calls={}\n", t.firings));
+                }
+                self.out.buf.push_str(&l);
+            } else {
+                self.out.text("Trigger Name", &t.name);
+                if let Some(c) = &conname {
+                    self.out.text("Constraint Name", c);
+                }
+                self.out.text("Relation", &relname);
+                if self.opts.timing {
+                    self.out.float("Time", Some("ms"), ms, 3);
+                }
+                self.out.integer("Calls", None, t.firings as i64);
+            }
+            self.out.close_group("Trigger", true);
+        }
+        self.out.close_group("Triggers", false);
+    }
+
     /// The statistics of the node `sh` stands for (`None`: never run).
     fn stats_of(&self, sh: &Shown<'a>) -> Option<Instr> {
         if self.mult == 0.0 {
