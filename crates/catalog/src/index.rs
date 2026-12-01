@@ -250,8 +250,15 @@ impl CatalogSnapshot {
         if rel.relkind != b'i' && !autovacuum {
             update_stats = false;
         }
+        let off = |v: &str| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "off" | "no" | "0" | "f" | "n"
+            )
+        };
         if rel.relkind != b'i'
-            && (rel.reloptions.iter().flatten()).any(|o| o == "autovacuum_enabled=false")
+            && (rel.reloptions.iter().flatten())
+                .any(|o| o.strip_prefix("autovacuum_enabled=").is_some_and(off))
         {
             update_stats = false;
         }

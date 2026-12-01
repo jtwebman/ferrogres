@@ -194,6 +194,11 @@ impl IndexKeys {
         Ok(IndexKeys { bt, quals })
     }
 
+    /// Whether `cmp` is column `col`'s own comparison (not cross-type).
+    fn own_cmp(&self, col: usize, cmp: types::Builtin) -> bool {
+        std::ptr::fn_addr_eq(cmp, self.bt.keys[col - 1].cmp)
+    }
+
     /// `ExecIndexEvalRuntimeKeys` + array key setup: the key sets to scan
     /// with, in index order (reversed for a backward scan), and the
     /// conditions to recheck on the heap row. No key sets: nothing can
@@ -213,7 +218,9 @@ impl IndexKeys {
                     let Some(v) = v else {
                         return Ok((Vec::new(), recheck));
                     };
-                    if has(&keys, q.col, *strategy) {
+                    // ponytail: BtScan can't position on a cross-type key
+                    // (and then stops early on it), so those are rechecked.
+                    if has(&keys, q.col, *strategy) || !self.own_cmp(q.col, *cmp) {
                         recheck.push(qi);
                         continue;
                     }
@@ -250,7 +257,10 @@ impl IndexKeys {
                     if vals.is_empty() {
                         return Ok((Vec::new(), recheck));
                     }
-                    if *strategy != BT_EQUAL || arrays.iter().any(|x| x.0 == q.col) {
+                    if *strategy != BT_EQUAL
+                        || arrays.iter().any(|x| x.0 == q.col)
+                        || !self.own_cmp(q.col, *cmp)
+                    {
                         recheck.push(qi);
                         continue;
                     }

@@ -1339,8 +1339,7 @@ impl Rel<'_, '_> {
                 eq_here = false;
                 while indexcol < ic.col {
                     found_array = true;
-                    let e = ix.col_expr(self.r.rti, self.cat, self.r.relid, indexcol);
-                    let (mut nd, isdefault) = self.indexcol_numdistinct(&e);
+                    let (mut nd, isdefault) = self.indexcol_numdistinct();
                     if isdefault {
                         num_sa_scans = prev;
                         break;
@@ -1474,23 +1473,13 @@ impl Rel<'_, '_> {
 
     /// `get_variable_numdistinct` of an index column: (estimate, is it
     /// the default).
-    fn indexcol_numdistinct(&self, e: &Expr) -> (f64, bool) {
-        if e.typ() == types::typoid::BOOL {
-            return (2.0, false);
-        }
-        if let Expr::Var(v) = strip(e)
-            && v.varattno == -1
-        {
-            return (clamp_row_est(self.tuples), false);
-        }
-        let unique = matches!(strip(e), Expr::Var(v)
-            if self.col_stat(v).is_some_and(|s| s.unique));
-        if self.tuples <= 0.0 {
+    fn indexcol_numdistinct(&self) -> (f64, bool) {
+        // examine_indexcol_variable fills in neither the type nor
+        // uniqueness: without statistics only the table size counts
+        if self.tuples <= 0.0 || self.tuples >= cost::DEFAULT_NUM_DISTINCT {
             (cost::DEFAULT_NUM_DISTINCT, true)
-        } else if unique || self.tuples < cost::DEFAULT_NUM_DISTINCT {
-            (clamp_row_est(self.tuples), false)
         } else {
-            (cost::DEFAULT_NUM_DISTINCT, true)
+            (clamp_row_est(self.tuples), false)
         }
     }
 
@@ -2106,6 +2095,21 @@ fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
 fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
     if c == p {
         return true;
+    }
+    // x = true implies x; x = false implies NOT x
+    if let Expr::Op(o) = c
+        && o.opno == BOOLEAN_EQUAL_OPERATOR
+        && let [l, Expr::Const(k)] = o.args.as_slice()
+        && let Some(v) = &k.value
+    {
+        let implied = if v.as_bool() {
+            same_expr(p, l)
+        } else {
+            matches!(p, Expr::Bool(b) if b.boolop == BoolExprType::Not && same_expr(&b.args[0], l))
+        };
+        if implied {
+            return true;
+        }
     }
     // x IS NOT NULL follows from a strict clause on x
     if let Expr::NullTest(n) = p
