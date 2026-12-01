@@ -397,7 +397,7 @@ fn atoi(s: &[u8]) -> i32 {
     strtol(s).0 as i32
 }
 
-/// C `strtod` (decimal forms, inf, nan): (value, bytes consumed, ERANGE).
+/// C `strtod` (decimal forms, hex, inf, nan): (value, bytes consumed, ERANGE).
 /// No number = consumed 0.
 pub(crate) fn strtod(s: &[u8]) -> (f64, usize, bool) {
     let mut i = 0;
@@ -420,8 +420,9 @@ pub(crate) fn strtod(s: &[u8]) -> (f64, usize, bool) {
     if rest.starts_with(b"nan") {
         return (f64::NAN, i + 3, false);
     }
-    // ponytail: hex floats ("0x1p3") are not recognized; stock's strtod
-    // takes them in ISO 8601 interval numbers only.
+    if let Some((v, n, e)) = crate::float::strtod_hex(&s[i..]) {
+        return (sign * v, i + n, e);
+    }
     let ds = i;
     while i < s.len() && s[i].is_ascii_digit() {
         i += 1;

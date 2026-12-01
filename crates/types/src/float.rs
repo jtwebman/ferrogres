@@ -169,6 +169,19 @@ fn ldexp(mut v: f64, mut k: i64) -> f64 {
     if k > 1000 { v } else { v * pow(k) }
 }
 
+/// An unsigned hex float at the start of `b` for other strtod users:
+/// (value, bytes consumed, ERANGE).
+pub(crate) fn strtod_hex(b: &[u8]) -> Option<(f64, usize, bool)> {
+    let n = hex_prefix(b);
+    if n == 0 {
+        return None;
+    }
+    let v = hex_value::<f64>(&b[..n]);
+    let digits = b[2..n].split(|c| matches!(c, b'p' | b'P')).next().unwrap();
+    let nonzero = digits.iter().any(|c| c.is_ascii_hexdigit() && *c != b'0');
+    Some((v, n, v.is_infinite() || (v == 0.0 && nonzero)))
+}
+
 /// Length of the longest prefix macOS `strtod` accepts (0 if none): sign,
 /// then `inf`/`infinity`/`nan`/`nan(chars)`, a hex float (`0x1.8p3`), or
 /// decimal digits with optional point and exponent.

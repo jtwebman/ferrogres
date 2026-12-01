@@ -791,6 +791,30 @@ fn random_against_stock() {
         ("varbit", "1é"),
         ("bit", "X"),
     ];
+    // strtod's hex floats in ISO 8601 interval numbers
+    for l in [
+        "P0x1p3D",
+        "PT0x1.8S",
+        "P0x10Y",
+        "P-0x.8M",
+        "PT0x1p-1080S",
+        "P0x1p1100D",
+        "P0xD",
+        "P0x1.fp2DT0x2H",
+    ] {
+        let theirs = query(&mut c, &format!("select {}::interval", lit(l)));
+        let cfg = DateTimeConfig::default();
+        let mine = match types::datetime::timestamp::interval_in(l, -1, &cfg) {
+            Ok(i) => types::datetime::timestamp::interval_out(&i, &cfg),
+            Err(e) => err(e),
+        };
+        checked += 1;
+        if mine != theirs {
+            fails.push(format!(
+                "{l:?}::interval\n  stock: {theirs}\n  ours:  {mine}"
+            ));
+        }
+    }
     for (t, l) in FIXED {
         let theirs = query(&mut c, &format!("select {}", typed(l, t)));
         let mine = match (type_io(oid(t)).unwrap().input)(l, -1) {
