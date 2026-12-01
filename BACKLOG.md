@@ -23,7 +23,7 @@ Answered:
 - done when: `initdb`, `postgres`, `psql`, `pg_regress`, `isolationtester` run from `build/pg-install/bin`.
 
 ### P0-2 check-world baseline
-- status: doing (lead; restarted for 19.0)
+- status: done
 - deps: P0-1
 - owns: scripts/check-world.sh, baseline/check-world.md
 - do: script that runs check-world on the stock build and prints pass/fail counts per suite (regress, isolation, TAP, contrib).
@@ -36,11 +36,17 @@ Answered:
 - done when: `scripts/check.sh` passes on main and fails when a crate has `unsafe` without a fuzz target.
 
 ### P0-4 pgbench baseline
-- status: todo
+- status: done (provisional numbers; final in P0-6)
 - deps: P0-1
 - owns: scripts/bench-pgbench.sh, baseline/pgbench.md
 - do: scripted pgbench run on stock (init scale 100; TPC-B-like and select-only; 1, 8, 32 clients; 60s each), with machine info.
 - done when: numbers recorded in `baseline/pgbench.md` and the script is rerunnable against any server by port.
+
+### P0-6 Clean speed baselines on an idle machine
+- status: todo (needs a time with no agents running; ask the human or run between batches)
+- deps: P0-2, P0-4
+- owns: baseline/
+- do: rerun `scripts/check-world.sh` (wall time) and `scripts/bench-pgbench.sh 54320 "" 60` with nothing else running; update `baseline/check-world.md` and `baseline/pgbench.md`.
 
 ### P0-5 TPC-H baseline
 - status: todo
@@ -171,6 +177,8 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
+- P0-4 `scripts/bench-pgbench.sh`; provisional numbers in `baseline/pgbench.md` (busy machine).
 - P1-5 `crates/storage`: `Cluster::open(dir)`, `c.locator(db, relid, relname, relfilenode, reltablespace)` (handles relmapper), `c.scan(loc)` yields visible tuples, `t.deform(&desc)` (prefix of columns OK, missing trailing cols = NULL → apply `atthasmissing`). Bootstrap descs for pg_class/attribute/type/namespace/database only. Visibility = "committed now", no snapshots; multixact xmax errors; TOAST errors; no buffer cache (one read per block). `ControlFile.raw` + CRC recompute for writing; checksums on → writers must set `pd_checksum`. Tablespace dir `PG_19_202610061` hardcoded in smgr. `errors` printf treats `%m` as `%s` (pass OS error text).
 - Server: dropped `signal-hook`; `crates/server/src/signals.rs` blocks SIGINT/SIGTERM and `sigwait`s (plain FFI, no libc crate). Files of plain OS calls marked `// unsafe-ffi-only:` are exempt from the fuzz rule.
 - P1-2 `crates/server`: `ferrogres -D dir -p port -k sockdir [-h addr] [-c k=v]`; stock psql connects and gets `ERROR: query execution is not implemented yet` (0A000). ParameterStatus matches stock 19.0 byte for byte except TimeZone (no postgresql.conf yet → P1-14). Query glue goes in `session.rs` `command_loop`; `flags.cancel` per query. Socket paths on macOS must be < ~104 bytes. `scripts/ferro-regress.sh [--check|--save]` builds+runs ferrogres and the suite; it's in `scripts/check.sh`. Pass count: **0/243** (pg_regress bails at `DROP DATABASE IF EXISTS`).

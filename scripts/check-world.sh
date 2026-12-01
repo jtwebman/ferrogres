@@ -17,7 +17,7 @@ c = collections.defaultdict(collections.Counter)
 fails = []
 for line in open(sys.argv[1]):
     t = json.loads(line)
-    suite = t["name"].split(":")[0].strip() if ":" in t["name"] else "?"
+    suite = t["name"].split(" - ")[0].strip()
     c[suite][t["result"]] += 1
     if t["result"] not in ("OK", "SKIP"):
         fails.append(f'{t["result"]} {t["name"]}')
