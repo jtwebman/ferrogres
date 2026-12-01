@@ -23,9 +23,9 @@ mod clause;
 mod coerce;
 pub(crate) mod collate;
 pub(crate) mod cte;
+mod expr;
 mod setop;
 mod sublink;
-mod expr;
 pub(crate) use expr::parse_type_string;
 mod func;
 mod modify;
@@ -176,7 +176,11 @@ pub(crate) fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
         (typoid::BPCHAR | typoid::VARCHAR, m) => format!("{}({})", cx.format_type(t), m - 4),
         (1700, m) => {
             let m = m - 4;
-            format!("numeric({},{})", (m >> 16) & 0xffff, ((m & 0x7ff) ^ 1024) - 1024)
+            format!(
+                "numeric({},{})",
+                (m >> 16) & 0xffff,
+                ((m & 0x7ff) ^ 1024) - 1024
+            )
         }
         _ => cx.format_type(t),
     }
@@ -475,8 +479,7 @@ fn transform_select_stmt(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Quer
     match &s.distinct_clause {
         None => {}
         Some(d) if d.is_empty() => {
-            q.distinct_clause =
-                ps.transform_distinct_clause(&mut q.target_list, &q.sort_clause)?;
+            q.distinct_clause = ps.transform_distinct_clause(&mut q.target_list, &q.sort_clause)?;
         }
         Some(d) => {
             q.distinct_clause =

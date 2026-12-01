@@ -543,10 +543,9 @@ impl Expr {
             Expr::Aggref(a) => a.location.0,
             Expr::Param(p) => p.location.0,
             // exprLocation of a SubLink: the leftmost of it and its testexpr.
-            Expr::SubLink(s) => leftmost(
-                s.location.0,
-                s.testexpr.as_ref().map_or(-1, Expr::location),
-            ),
+            Expr::SubLink(s) => {
+                leftmost(s.location.0, s.testexpr.as_ref().map_or(-1, Expr::location))
+            }
             Expr::SubPlan(s) => s.testexpr.as_ref().map_or(-1, Expr::location),
         }
     }
@@ -1095,9 +1094,7 @@ pub enum Plan {
         child: Box<Plan>,
     },
     /// The children's rows, one child after another (nodeAppend.c).
-    Append {
-        children: Vec<Plan>,
-    },
+    Append { children: Vec<Plan> },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
     /// (nodeSetOp.c, sorted strategy).
     SetOp {

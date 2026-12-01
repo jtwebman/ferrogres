@@ -1,7 +1,7 @@
 //! UNION / INTERSECT / EXCEPT: `transformSetOperationStmt` and
 //! `transformSetOperationTree` (src/backend/parser/analyze.c).
 
-use super::{NsItem, ParseState, not_supported};
+use super::{NsItem, ParseState};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
@@ -15,6 +15,26 @@ struct Col {
     leaf: Option<(usize, usize)>,
 }
 
+/// FOR UPDATE and friends can't go with set operations.
+fn locking_not_allowed(l: &[ast::LockingClause]) -> Result<()> {
+    use ast::LockClauseStrength::*;
+    let Some(c) = l.first() else {
+        return Ok(());
+    };
+    // LCS_asString
+    let s = match c.strength {
+        None => "FOR some",
+        ForKeyShare => "FOR KEY SHARE",
+        ForShare => "FOR SHARE",
+        ForNoKeyUpdate => "FOR NO KEY UPDATE",
+        ForUpdate => "FOR UPDATE",
+    };
+    Err(error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "%s is not allowed with UNION/INTERSECT/EXCEPT", s
+    ))
+}
+
 /// `transformSetOperationStmt`.
 pub(super) fn transform_set_operation_stmt(
     mut ps: ParseState,
@@ -22,9 +42,7 @@ pub(super) fn transform_set_operation_stmt(
 ) -> Result<Query> {
     let cx = ps.cx;
     let mut q = super::empty_query(CmdType::Select);
-    if !stmt.locking_clause.is_empty() {
-        return Err(not_supported("FOR UPDATE/SHARE with UNION/INTERSECT/EXCEPT"));
-    }
+    locking_not_allowed(&stmt.locking_clause)?;
     if let Some(w) = &stmt.with_clause {
         ps.transform_with_clause(w)?;
     }
@@ -148,9 +166,7 @@ impl ParseState<'_> {
         stmt: &ast::SelectStmt,
         top: bool,
     ) -> Result<(SetOpChild, Vec<Col>)> {
-        if !stmt.locking_clause.is_empty() {
-            return Err(not_supported("FOR UPDATE/SHARE with UNION/INTERSECT/EXCEPT"));
-        }
+        locking_not_allowed(&stmt.locking_clause)?;
         let leaf = stmt.op == SetOperation::None
             || !stmt.sort_clause.is_empty()
             || stmt.limit_offset.is_some()
@@ -193,7 +209,8 @@ impl ParseState<'_> {
             _ => (SetOpKind::Except, "EXCEPT"),
         };
         let recursive = self.parent_cte.as_ref().is_some_and(|c| c.recursive.get());
-        let (larg, lcols) = self.transform_set_operation_tree(stmt.larg.as_ref().unwrap(), false)?;
+        let (larg, lcols) =
+            self.transform_set_operation_tree(stmt.larg.as_ref().unwrap(), false)?;
         if top && recursive {
             // determineRecursiveColTypes: names from the leftmost SELECT.
             let mut node = &larg;
@@ -215,7 +232,8 @@ impl ParseState<'_> {
             let exprs: Vec<Expr> = lcols.iter().map(|c| c.expr.clone()).collect();
             self.determine_recursive_col_types(&names, &exprs)?;
         }
-        let (rarg, rcols) = self.transform_set_operation_tree(stmt.rarg.as_ref().unwrap(), false)?;
+        let (rarg, rcols) =
+            self.transform_set_operation_tree(stmt.rarg.as_ref().unwrap(), false)?;
         let mut op = SetOperationStmt {
             op: kind,
             all: stmt.all,
@@ -257,7 +275,9 @@ impl ParseState<'_> {
         }
         let mut out = Vec::new();
         for (i, (l, r)) in lcols.into_iter().zip(rcols).enumerate() {
-            let t = self.cx.select_common_type(&[&l.expr, &r.expr], Some(context))?;
+            let t = self
+                .cx
+                .select_common_type(&[&l.expr, &r.expr], Some(context))?;
             // The expression that decided the type (select_common_type's
             // which_expr), for error positions.
             let best = if l.expr.typ() == UNKNOWN && r.expr.typ() != UNKNOWN
@@ -330,7 +350,8 @@ impl ParseState<'_> {
                 let e = if actual.typ() == t {
                     v
                 } else {
-                    self.cx.coerce_to_common_type(v, t, "UNION/INTERSECT/EXCEPT")?
+                    self.cx
+                        .coerce_to_common_type(v, t, "UNION/INTERSECT/EXCEPT")?
                 };
                 if side == 0 {
                     op.larg_tlist.push(e);

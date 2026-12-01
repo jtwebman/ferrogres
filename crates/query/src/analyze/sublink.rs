@@ -78,7 +78,9 @@ impl ParseState<'_> {
                 let (lhs, opname): (&Node, Vec<String>) = match rowcompare {
                     Some((l, op, _)) => (l, op.to_vec()),
                     None => (
-                        s.testexpr.as_ref().expect("ANY/ALL sublink without a left side"),
+                        s.testexpr
+                            .as_ref()
+                            .expect("ANY/ALL sublink without a left side"),
                         if s.oper_name.is_empty() {
                             vec!["=".into()]
                         } else {
@@ -233,7 +235,9 @@ impl ParseState<'_> {
             }
             Some(BT_EQUAL) => BoolExprType::And,
             Some(COMPARE_NE) => BoolExprType::Or,
-            Some(_) => return Err(self.pos(not_supported("row comparisons with < <= > >="), location)),
+            Some(_) => {
+                return Err(self.pos(not_supported("row comparisons with < <= > >="), location));
+            }
         };
         Ok(Expr::Bool(BoolExpr {
             boolop,

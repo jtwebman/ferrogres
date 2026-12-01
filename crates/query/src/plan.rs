@@ -127,12 +127,7 @@ impl Glob<'_> {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, c)| c)
-            .ok_or_else(|| {
-                error!(
-                    sqlstate::INTERNAL_ERROR,
-                    "could not find CTE \"%s\"", name
-                )
-            })
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "could not find CTE \"%s\"", name))
     }
 }
 
@@ -151,7 +146,11 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
     Ok(Planned {
         plan,
         nparams: g.nparams,
-        ctes: g.ctes.into_iter().map(|c| c.expect("planned CTE")).collect(),
+        ctes: g
+            .ctes
+            .into_iter()
+            .map(|c| c.expect("planned CTE"))
+            .collect(),
         nworktables: g.nworktables,
     })
 }
@@ -205,7 +204,10 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
                 || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
             && !has_volatile(g.cat, &cte.query);
         if inline {
-            g.cte_levels[cur].push((cte.ctename.clone(), CtePlan::Inline(Box::new(cte.query.clone()))));
+            g.cte_levels[cur].push((
+                cte.ctename.clone(),
+                CtePlan::Inline(Box::new(cte.query.clone())),
+            ));
             continue;
         }
         let id = g.ctes.len();
@@ -306,11 +308,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         par_params,
         args,
         ctes,
-        first_col_type: s
-            .subselect
-            .target_list
-            .first()
-            .map_or(0, |t| t.expr.typ()),
+        first_col_type: s.subselect.target_list.first().map_or(0, |t| t.expr.typ()),
         typ: s.typ,
         typmod: s.typmod,
         collid: s.collid,
@@ -470,7 +468,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
                 q.distinct_clause.iter().collect()
             };
         let keys = sort_keys(cat, &q.target_list, &by)?;
-        let dkeys = sort_keys(cat, &q.target_list, &q.distinct_clause.iter().collect::<Vec<_>>())?;
+        let dkeys = sort_keys(
+            cat,
+            &q.target_list,
+            &q.distinct_clause.iter().collect::<Vec<_>>(),
+        )?;
         plan = Plan::Unique {
             keys: dkeys,
             child: Box::new(Plan::Sort {
@@ -487,7 +489,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
                 && a.nulls_first == b.nulls_first
         });
     if !satisfied {
-        let keys = sort_keys(cat, &q.target_list, &q.sort_clause.iter().collect::<Vec<_>>())?;
+        let keys = sort_keys(
+            cat,
+            &q.target_list,
+            &q.sort_clause.iter().collect::<Vec<_>>(),
+        )?;
         plan = Plan::Sort {
             keys,
             child: Box::new(plan),

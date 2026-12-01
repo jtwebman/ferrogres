@@ -91,7 +91,12 @@ impl ParseState<'_> {
         let mut min_var: Option<u32> = None;
         let mut min_agg: Option<u32> = None;
         let mut srf: Option<i32> = None;
-        let exprs: Vec<&Expr> = agg.args.iter().map(|t| &t.expr).chain(&agg.aggfilter).collect();
+        let exprs: Vec<&Expr> = agg
+            .args
+            .iter()
+            .map(|t| &t.expr)
+            .chain(&agg.aggfilter)
+            .collect();
         for e in &exprs {
             walk_expr(e, 0, &mut |n, depth| {
                 match n {
@@ -155,6 +160,25 @@ impl ParseState<'_> {
                 at,
             ));
         }
+        let mut cte: Option<(u32, String)> = None;
+        for e in &exprs {
+            cte_levels(e, 0, &mut cte);
+        }
+        if let Some((l, name)) = cte
+            && l < level
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "outer-level aggregate cannot use a nested CTE"
+                )
+                .detail(
+                    "CTE \"%s\" is below the aggregate's semantic level.",
+                    errors::args![name],
+                ),
+                loc,
+            ));
+        }
         agg.agglevelsup = level;
         let ps = self.up(level);
         ps.has_aggs.set(true);
@@ -188,6 +212,37 @@ impl ParseState<'_> {
     }
 }
 
+/// The lowest level (relative to `e`) of a WITH query referenced inside
+/// `e`'s sublinks, and its name (`check_agg_arguments`' min_ctelevel).
+fn cte_levels(e: &Expr, depth: u32, out: &mut Option<(u32, String)>) {
+    fn query(q: &Query, depth: u32, out: &mut Option<(u32, String)>) {
+        for rte in &q.rtable {
+            match &rte.kind {
+                RteKind::Cte { levelsup, .. } if *levelsup >= depth => {
+                    let l = levelsup - depth;
+                    if out.as_ref().is_none_or(|(m, _)| l < *m) {
+                        *out = Some((l, rte.eref.aliasname.clone()));
+                    }
+                }
+                RteKind::Subquery(sq) => query(sq, depth + 1, out),
+                _ => {}
+            }
+        }
+        for c in &q.cte_list {
+            query(&c.query, depth + 1, out);
+        }
+        for e in q.exprs() {
+            cte_levels(e, depth, out);
+        }
+    }
+    if let Expr::SubLink(s) = e {
+        query(&s.subselect, depth + 1, out);
+    }
+    for c in e.children() {
+        cte_levels(c, depth, out);
+    }
+}
+
 /// `parseCheckAggregates`: in a grouped query, every column reference
 /// outside an aggregate must be grouped (or functionally dependent on the
 /// GROUP BY columns through a primary key).
@@ -214,6 +269,31 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &Query) -> Result<()> {
     }
     if let Some(h) = &q.having_qual {
         c.check(h, 0)?;
+    }
+    // Per spec, aggregates can't appear in a recursive term.
+    if q.has_aggs
+        && q.rtable.iter().any(|r| {
+            matches!(
+                r.kind,
+                RteKind::Cte {
+                    self_reference: true,
+                    ..
+                }
+            )
+        })
+    {
+        let loc = q
+            .exprs()
+            .into_iter()
+            .find_map(Expr::first_agg)
+            .map_or(-1, |a| a.location.0);
+        return Err(cx.pos(
+            error!(
+                sqlstate::INVALID_RECURSION,
+                "aggregate functions are not allowed in a recursive query's recursive term"
+            ),
+            loc,
+        ));
     }
     Ok(())
 }

@@ -447,7 +447,9 @@ impl AggRun {
                     }
                 }
             }
-            (Trans::ArrayAgg { elem, arrays }, State::Arr(b)) => b.add(elem, *arrays, a[0].clone())?,
+            (Trans::ArrayAgg { elem, arrays }, State::Arr(b)) => {
+                b.add(elem, *arrays, a[0].clone())?
+            }
             _ => unreachable!("state of another transition"),
         }
         Ok(())

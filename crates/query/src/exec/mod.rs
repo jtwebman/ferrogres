@@ -9,12 +9,12 @@ pub mod modify;
 pub mod typeio;
 
 use crate::nodes::{Plan, SetOpKind, SortKey};
-use std::cell::RefCell;
-use std::rc::Rc;
 use errors::{PgError, Result, error, sqlstate};
 use expr::{ExprState, Layout, Row, compile, layout_of, qual};
 use parser::ast::JoinType;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use storage::{Attr, Cluster, HeapScan, Oid, Snapshot, Transaction};
 use typeio::IoCx;
@@ -932,11 +932,13 @@ impl<'a> SetOp<'a> {
                     j += 1;
                 }
                 let mut nl = 1;
-                while i + nl < l.len() && compare(&self.keys, &l[i], &l[i + nl])? == Ordering::Equal {
+                while i + nl < l.len() && compare(&self.keys, &l[i], &l[i + nl])? == Ordering::Equal
+                {
                     nl += 1;
                 }
                 let mut nr = 0;
-                while j + nr < r.len() && compare(&self.keys, &l[i], &r[j + nr])? == Ordering::Equal {
+                while j + nr < r.len() && compare(&self.keys, &l[i], &r[j + nr])? == Ordering::Equal
+                {
                     nr += 1;
                 }
                 let n = match (self.op, self.all) {

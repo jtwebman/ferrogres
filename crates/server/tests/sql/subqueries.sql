@@ -117,3 +117,7 @@ select i from a where i in (select i from a intersect select i from b) order by 
 select i from a where exists (select 1 from b where b.i = a.i union all select 1 from e where e.i = a.i) order by 1;
 select i, (select string_agg(t, ',' order by t) from b where b.i >= a.i) from a order by 1;
 select count(*) from a where i not in (select i from e);
+with recursive r(n) as (select 1 union all select count(*) from r) select * from r;
+select i from a union select i from b for update;
+select i, (with c(x) as (select 1) select count((select a.i from c))) from a order by 1;
+select i, (with c(x) as (select 1) select count((select x from c))) from a order by 1;

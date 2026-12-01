@@ -1,9 +1,9 @@
 //! Expression evaluation: src/backend/executor/execExpr.c (compile an
 //! [`Expr`] against its input row layout) and execExprInterp.c (evaluate).
 
-use super::funcs::{FnCx, Native, ScalarFn, SetFn};
 use super::ExecCx;
 use super::agg::ArrayBuild;
+use super::funcs::{FnCx, Native, ScalarFn, SetFn};
 use super::typeio::{self, IoCx, elem_info};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;

@@ -55,7 +55,10 @@ impl ParseState<'_> {
         let mut stmts = Vec::new();
         for c in &w.ctes {
             let Stmt::Select(s) = &*c.ctequery else {
-                return Err(self.pos(not_supported("data-modifying statements in WITH"), c.location));
+                return Err(self.pos(
+                    not_supported("data-modifying statements in WITH"),
+                    c.location,
+                ));
             };
             if c.search_clause.is_some() || c.cycle_clause.is_some() {
                 return Err(self.pos(not_supported("SEARCH and CYCLE"), c.location));
@@ -194,7 +197,10 @@ impl ParseState<'_> {
             ));
         }
         if let Some(c) = &s.limit_count {
-            return Err(invalid("LIMIT in a recursive query is not implemented", c.location()));
+            return Err(invalid(
+                "LIMIT in a recursive query is not implemented",
+                c.location(),
+            ));
         }
         if !s.locking_clause.is_empty() {
             return Err(invalid(
@@ -208,7 +214,10 @@ impl ParseState<'_> {
         v.count = 0;
         walk_select(s.rarg.as_ref().unwrap(), &mut v)?;
         if v.count != 1 {
-            return Err(error!(sqlstate::INTERNAL_ERROR, "missing recursive reference"));
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "missing recursive reference"
+            ));
         }
         Ok(())
     }
@@ -598,7 +607,8 @@ impl RawVisitor for DepWalk<'_> {
         };
         // WalkInnerWith
         if w.recursive {
-            self.inner.push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
+            self.inner
+                .push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
             for c in &w.ctes {
                 if let Stmt::Select(cs) = &*c.ctequery {
                     walk_select(cs, self)?;
@@ -692,8 +702,7 @@ impl RawVisitor for RecWalk<'_, '_> {
             )),
             RecCtx::Sublink => Some(error!(
                 sqlstate::INVALID_RECURSION,
-                "recursive reference to query \"%s\" must not appear within a subquery",
-                self.name
+                "recursive reference to query \"%s\" must not appear within a subquery", self.name
             )),
             RecCtx::OuterJoin => Some(error!(
                 sqlstate::INVALID_RECURSION,
@@ -702,13 +711,11 @@ impl RawVisitor for RecWalk<'_, '_> {
             )),
             RecCtx::Intersect => Some(error!(
                 sqlstate::INVALID_RECURSION,
-                "recursive reference to query \"%s\" must not appear within INTERSECT",
-                self.name
+                "recursive reference to query \"%s\" must not appear within INTERSECT", self.name
             )),
             RecCtx::Except => Some(error!(
                 sqlstate::INVALID_RECURSION,
-                "recursive reference to query \"%s\" must not appear within EXCEPT",
-                self.name
+                "recursive reference to query \"%s\" must not appear within EXCEPT", self.name
             )),
         };
         if let Some(e) = msg {
@@ -719,8 +726,7 @@ impl RawVisitor for RecWalk<'_, '_> {
             return Err(self.ps.pos(
                 error!(
                     sqlstate::INVALID_RECURSION,
-                    "recursive reference to query \"%s\" must not appear more than once",
-                    self.name
+                    "recursive reference to query \"%s\" must not appear more than once", self.name
                 ),
                 rv.location,
             ));
@@ -731,7 +737,8 @@ impl RawVisitor for RecWalk<'_, '_> {
     fn select(&mut self, s: &SelectStmt) -> Result<bool> {
         if let Some(w) = &s.with_clause {
             if w.recursive {
-                self.inner.push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
+                self.inner
+                    .push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
                 for c in &w.ctes {
                     if let Stmt::Select(cs) = &*c.ctequery {
                         walk_select(cs, self)?;

@@ -273,8 +273,7 @@ impl ParseState<'_> {
             return Err(self.pos(
                 error!(
                     sqlstate::INVALID_COLUMN_REFERENCE,
-                    "invalid reference to FROM-clause entry for table \"%s\"",
-                    &ns.names.aliasname
+                    "invalid reference to FROM-clause entry for table \"%s\"", &ns.names.aliasname
                 )
                 .detail(
                     "The combining JOIN type must be INNER or LEFT for a LATERAL reference.",
