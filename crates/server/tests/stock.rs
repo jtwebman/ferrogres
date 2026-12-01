@@ -80,8 +80,8 @@ impl Drop for Server {
 }
 
 impl Server {
-    /// `tag`: one letter, unique per test.
-    fn start(bin: &Path, stock: bool, tag: char) -> Server {
+    /// `tag`: from [`next_tag`], shared only by a stock/ours pair.
+    fn start(bin: &Path, stock: bool, tag: usize) -> Server {
         // Short: Unix socket paths are limited to ~104 bytes.
         let dir = PathBuf::from(format!(
             "/tmp/fgst-{}-{tag}{}",
@@ -194,6 +194,8 @@ impl Server {
 
     fn connect_to(&self, db: &str) -> (UnixStream, BufReader<UnixStream>) {
         let mut s = UnixStream::connect(self.socket()).unwrap();
+        // A missed message fails the test instead of hanging it.
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let r = BufReader::new(s.try_clone().unwrap());
         Startup::Message {
             version: wire::PROTOCOL_3_0,
@@ -271,11 +273,7 @@ fn matches_stock() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = std::thread::scope(|s| {
-        let st = s.spawn(|| Server::start(&bin, true, 'm'));
-        let ou = s.spawn(|| Server::start(&bin, false, 'm'));
-        (st.join().unwrap(), ou.join().unwrap())
-    });
+    let (stock, ours) = both(&bin);
 
     // The psql session script.
     let (a, b) = (
@@ -538,7 +536,7 @@ fn executor_statements() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let srv = Server::start(&bin, false, 'e');
+    let srv = Server::start(&bin, false, next_tag());
     let (mut s, mut r) = srv.connect();
     until_ready(&mut r);
     let mut q = |sql: &str| {
@@ -580,8 +578,16 @@ fn config(s: &Server) -> difftest::client::Config {
     }
 }
 
+/// Temp-dir number, unique per server pair in this test process (tests run
+/// in parallel; hand-picked letters collided).
+fn next_tag() -> usize {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Stock and ours, started side by side.
-fn both(bin: &Path, tag: char) -> (Server, Server) {
+fn both(bin: &Path) -> (Server, Server) {
+    let tag = next_tag();
     std::thread::scope(|s| {
         let st = s.spawn(|| Server::start(bin, true, tag));
         let ou = s.spawn(|| Server::start(bin, false, tag));
@@ -597,7 +603,7 @@ fn catalog_queries() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin, 'c');
+    let (stock, ours) = both(&bin);
     let script = difftest::split::split(include_str!("sql/catalog.sql"));
     for extended in [false, true] {
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
@@ -635,7 +641,7 @@ fn writes() {
                 .statements
                 .retain(|s| !s.sql.contains("toolong") && !s.sql.contains("100000"));
         }
-        let (stock, ours) = both(&bin, if extended { 'x' } else { 'w' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -665,7 +671,7 @@ fn aggregates() {
     };
     let script = difftest::split::split(include_str!("sql/aggregates.sql"));
     for extended in [false, true] {
-        let (stock, ours) = both(&bin, if extended { 'b' } else { 'a' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -696,7 +702,7 @@ fn functions() {
     };
     let script = difftest::split::split(include_str!("sql/functions.sql"));
     for extended in [false, true] {
-        let (stock, ours) = both(&bin, if extended { 'g' } else { 'f' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -730,7 +736,7 @@ fn arrays() {
         .statements
         .retain(|s| !s.sql.contains("/* folded */"));
     for extended in [false, true] {
-        let (stock, ours) = both(&bin, if extended { 'j' } else { 'i' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -761,7 +767,7 @@ fn subqueries() {
     };
     let script = difftest::split::split(include_str!("sql/subqueries.sql"));
     for extended in [false, true] {
-        let (stock, ours) = both(&bin, if extended { 'r' } else { 'q' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -792,7 +798,7 @@ fn window() {
     };
     let script = difftest::split::split(include_str!("sql/window.sql"));
     for extended in [false, true] {
-        let (stock, ours) = both(&bin, if extended { 'v' } else { 'u' });
+        let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
         let opts = difftest::Options {
@@ -821,7 +827,7 @@ fn two_sessions() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin, 't');
+    let (stock, ours) = both(&bin);
     // (session, statement). Nothing here makes stock wait for a lock.
     let steps: &[(usize, &str)] = &[
         (0, "create table ts (a int, b text)"),
@@ -892,7 +898,7 @@ fn databases() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin, 'd');
+    let (stock, ours) = both(&bin);
     let (a, b) = std::thread::scope(|s| {
         let a = s.spawn(|| stock.psql(&["-a", "-f", "databases.sql"]));
         let b = s.spawn(|| ours.psql(&["-a", "-f", "databases.sql"]));
@@ -913,7 +919,7 @@ fn databases_in_use() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin, 'x');
+    let (stock, ours) = both(&bin);
     let run = |srv: &Server| {
         let mut out = srv.psql(&["-c", "create database p16busy"]);
         let (_s, mut r) = srv.connect_to("p16busy");
@@ -950,7 +956,7 @@ fn stock_reads_our_folder() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut ours = Server::start(&bin, false, 'r');
+    let mut ours = Server::start(&bin, false, next_tag());
     let out = ours.psql(&[
         "-c",
         "create table t (a int not null, b text, c float8)",
