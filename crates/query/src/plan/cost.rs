@@ -350,8 +350,7 @@ impl Params {
         let mem_wanted = 1.5 * input_groups * e;
         let d = (1.0 + mem_wanted / hash_mem as f64)
             .min(partition_limit)
-            .max(4.0)
-            .min(1024.0);
+            .clamp(4.0, 1024.0);
         let npartitions = 1i32 << (d as u32).next_power_of_two().trailing_zeros();
         let partition_mem = storage::BLCKSZ + storage::BLCKSZ * npartitions as usize;
         let mem_limit = if hash_mem > 4 * partition_mem {
@@ -388,10 +387,7 @@ impl Params {
         let read = pages * depth * 2.0;
         let spill = depth * input_rows * 2.0 * self.cpu_tuple_cost;
         let startup = written * self.random_page_cost + spill;
-        (
-            startup,
-            startup + read * self.seq_page_cost,
-        )
+        (startup, startup + read * self.seq_page_cost)
     }
 
     /// `build_hash_tables` + `BuildTupleHashTable`: the initial size of
@@ -404,7 +400,11 @@ impl Params {
         if n.is_nan() || n <= 0.0 {
             return 1;
         }
-        let n = if n >= u32::MAX as f64 { u32::MAX } else { n as u32 };
+        let n = if n >= u32::MAX as f64 {
+            u32::MAX
+        } else {
+            n as u32
+        };
         // sizeof(TupleHashEntryData) + numtrans * sizeof(AggStatePerGroupData)
         let cap = self.hash_mem() as usize / (16 + 16 * ntrans);
         n.min(cap.min(u32::MAX as usize) as u32)

@@ -10,11 +10,12 @@
 //! become a left-deep tree of nested loops in FROM order and the WHERE
 //! conjuncts that name several relations filter the top. Then a
 //! projection (`Result`) computing the target list, DISTINCT (`Sort` +
-//! `Unique`), `Sort`, `Limit`.
+//! `Unique`, or a hashed `Agg`), `Sort`, `Limit`.
 //!
 //! A grouped query (aggregates, GROUP BY or HAVING) puts an `Agg` under
 //! that projection: a `Result` computing the group keys and the columns
-//! above need, sorted on the keys if there are any, then `Agg`; the
+//! above need, sorted on the keys if there are any (or not, for a hashed
+//! `Agg`), then `Agg`; the
 //! projection reads the keys and aggregates from it (setrefs.c's job) and
 //! filters by HAVING.
 //!
@@ -34,12 +35,15 @@
 //! inheritance parent (no ONLY) is an `Append` of its member tables' scans
 //! (the `inherit` module).
 //!
-//! ponytail: grouping, DISTINCT and set operations are always sorted.
-//! Stock often hashes (HashAgg, hashed SetOp) and then returns rows in hash
-//! order; that choice needs the cost model, so without ORDER BY our row
-//! order can differ from stock's. Sublinks in WHERE are never turned into
-//! joins (pull_up_sublinks) and subplans are never hashed: same answers,
-//! different speed.
+//! Grouping, DISTINCT, UNION and INTERSECT/EXCEPT are also done by
+//! hashing (a hashed `Agg` or `SetOp`, whose rows come in stock's hash
+//! table order) where the keys are hashable; with costs, the cheaper of
+//! the sorted and hashed finished plans is kept like stock's `add_path`
+//! would (`Planner::cheapest_plan`). ponytail: finished plans are
+//! compared as wholes, not path by path per upper relation; no presorted
+//! input for grouping, no Merge Append. Sublinks in WHERE are never
+//! turned into joins (pull_up_sublinks) and subplans are never hashed:
+//! same answers, different speed.
 //!
 //! A plain table's scan is chosen by cost among a Seq Scan and its btree
 //! index paths (`indxpath`), including ORDER BY / LIMIT through index
@@ -1356,9 +1360,9 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                     return n;
                 }
             }
-            Plan::Limit { child, .. } | Plan::Unique { child, .. } | Plan::WindowAgg { child, .. } => {
-                child
-            }
+            Plan::Limit { child, .. }
+            | Plan::Unique { child, .. }
+            | Plan::WindowAgg { child, .. } => child,
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
             Plan::SetOp {
                 hashed,
@@ -1650,9 +1654,8 @@ impl Planner<'_, '_> {
                 .iter()
                 .map(|c| group_hash_procs(cat, c.eqop))
                 .collect();
-            let allow_hash = !can_sort
-                || (!q.has_distinct_on
-                    && self.g.env.is_some_and(|e| e.enable.hashagg));
+            let allow_hash =
+                !can_sort || (!q.has_distinct_on && self.g.env.is_some_and(|e| e.enable.hashagg));
             if let Some(procs) = procs.filter(|_| allow_hash) {
                 let group = dclauses
                     .iter()

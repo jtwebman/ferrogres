@@ -2227,7 +2227,11 @@ impl<'a> Estimator<'a> {
             } else if !self.cat.typ(t).is_some_and(|ty| ty.typbyval) {
                 let w = if ag.aggtransspace > 0 {
                     ag.aggtransspace
-                } else if self.cat.proc(ag.aggtransfn).is_some_and(|p| p.proname == "array_append") {
+                } else if self
+                    .cat
+                    .proc(ag.aggtransfn)
+                    .is_some_and(|p| p.proname == "array_append")
+                {
                     // ALLOCSET_SMALL_INITSIZE
                     1024
                 } else {

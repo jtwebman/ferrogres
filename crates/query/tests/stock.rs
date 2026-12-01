@@ -932,6 +932,15 @@ fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
     let flag = AtomicBool::new(cancel);
     let mut gucs = guc::Guc::new();
     gucs.start_backend("postgres", true, &[], "UTF8").unwrap();
+    // like SETUP on stock
+    gucs.set(
+        "enable_hashagg",
+        Some("off"),
+        guc::Context::Userset,
+        guc::Source::Session,
+        guc::Action::Set,
+    )
+    .unwrap();
     let guc = std::cell::RefCell::new(&mut gucs);
     let session = query::Session::new(1);
     let xact = storage::Transaction::start(&o.cluster);

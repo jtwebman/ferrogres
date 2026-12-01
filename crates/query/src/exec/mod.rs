@@ -14,8 +14,8 @@ pub mod record;
 pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
-mod tuplehash;
 pub mod tsfuncs;
+mod tuplehash;
 pub mod typeio;
 pub mod window;
 
@@ -1064,7 +1064,10 @@ impl<'a> SetOp<'a> {
         let mut out = Vec::new();
         for g in table.order() {
             let (row, nl, nr) = &groups[g];
-            out.extend(std::iter::repeat_n(row.clone(), self.output_count(*nl, *nr)));
+            out.extend(std::iter::repeat_n(
+                row.clone(),
+                self.output_count(*nl, *nr),
+            ));
         }
         Ok(out)
     }

@@ -1470,7 +1470,9 @@ pub enum Plan {
     /// aggregate's result. `layout` names the output columns: group keys
     /// and aggregates as `(AGG_VARNO, n)`, the others as their Vars.
     /// With `hashed`, the input is unsorted and the groups come out in
-    /// stock's hash table order (`AGG_HASHED`).
+    /// stock's hash table order (`AGG_HASHED`). An empty `layout` (hashed
+    /// DISTINCT / UNION, no aggregates): the output is the input's
+    /// columns, `group` naming the key columns among them.
     Agg {
         group: Vec<SortKey>,
         hashed: Option<AggHash>,
