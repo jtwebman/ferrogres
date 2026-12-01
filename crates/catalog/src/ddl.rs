@@ -1185,7 +1185,7 @@ impl CatalogSnapshot {
         let mut out = Vec::new();
         for (tid, vals) in hits {
             // simple_heap_delete
-            if let Err(f) = heapam::delete(x, loc, tid)? {
+            if let Err(f) = heapam::delete_toasted(x, loc, tid, &desc)? {
                 return Err(match f {
                     storage::TmFailure::SelfModified { .. } => {
                         error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")

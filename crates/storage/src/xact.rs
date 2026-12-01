@@ -229,6 +229,9 @@ pub struct Transaction {
     /// Files to remove: (what, at commit?) (`PendingRelDelete`).
     pending_deletes: RefCell<Vec<(Pending, bool)>>,
     done: Cell<bool>,
+    /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
+    /// a stock build with lz4).
+    toast_compression: Cell<u8>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
     start_time: i64,
 }
@@ -264,8 +267,19 @@ impl Transaction {
             combos: RefCell::default(),
             pending_deletes: RefCell::default(),
             done: Cell::new(false),
+            toast_compression: Cell::new(b'l'),
             start_time,
         }
+    }
+
+    /// Set `default_toast_compression` (`p` or `l`) for this transaction's
+    /// writes; the session passes its GUC value in.
+    pub fn set_default_toast_compression(&self, method: u8) {
+        self.toast_compression.set(method);
+    }
+
+    pub fn default_toast_compression(&self) -> u8 {
+        self.toast_compression.get()
     }
 
     /// `GetCurrentTransactionStartTimestamp`: a timestamptz.

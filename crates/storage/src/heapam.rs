@@ -3,9 +3,8 @@
 //! `RelationGetBufferForTuple`, visibilitymap.c `visibilitymap_clear`).
 //!
 //! The caller resolves the relation's files and descriptor (dropped columns
-//! included, as NULL) and checks constraints. Not done here, all phase 2:
-//! TOAST (values go inline; more than `MaxHeapTupleSize` is an error), HOT
-//! (updates always make a new, non-heap-only version), index maintenance
+//! included, as NULL) and checks constraints. Big values are TOASTed on the
+//! way in ([`crate::toast`]). Not done here, all phase 2: HOT (updates always make a new, non-heap-only version), index maintenance
 //! (**don't write to a relation with indexes**: stock's index scans would
 //! miss our rows), the FSM (we try the last page, then extend), row locks
 //! (a conflict comes back as [`TmFailure`] instead of waiting).
@@ -14,7 +13,7 @@
 
 use crate::bufmgr::Pool;
 use crate::heap::{
-    self, HEAP_COMBOCID, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_UPDATED,
+    self, HEAP_COMBOCID, HEAP_HASEXTERNAL, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_UPDATED,
 };
 use crate::heap::{
     HEAP_XMAX_BITS, HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED, HeapTuple, Tid, TmFailure,
@@ -28,6 +27,8 @@ use types::Datum;
 /// `heap_form_tuple` + the size check of `RelationGetBufferForTuple`, with
 /// the header `heap_prepare_insert` gives: xmin, cmin, invalid xmax.
 fn prepare(
+    x: &Transaction,
+    rel: RelFileLocator,
     desc: &[Attr],
     values: &[Option<Datum>],
     xid: TransactionId,
@@ -35,6 +36,10 @@ fn prepare(
     infomask: u16,
 ) -> Result<Vec<u8>> {
     let mut t = heap::form_tuple(desc, values)?;
+    if t.len() > crate::toast::TOAST_TUPLE_THRESHOLD {
+        // heap_prepare_insert: heap_toast_insert_or_update
+        t = crate::toast::toast_tuple(x, rel, desc, values)?;
+    }
     if t.len() > MAX_HEAP_TUPLE_SIZE {
         return Err(error!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -165,7 +170,7 @@ pub fn insert(
     values: &[Option<Datum>],
 ) -> Result<Tid> {
     let xid = x.xid()?;
-    let t = prepare(desc, values, xid, x.command_id(true), 0)?;
+    let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
     put_anywhere(&mut pool, c, rel, &t, xid)
@@ -233,24 +238,56 @@ pub fn update(
 ) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
-    let newtup = prepare(desc, values, xid, cid, HEAP_UPDATED)?;
+    let newtup = prepare(x, rel, desc, values, xid, cid, HEAP_UPDATED)?;
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    let mut old = tuple_on(&p[..], tid)?;
-    if let Err(f) = heap::satisfies_update(&old, cid, x)? {
-        return Ok(Err(f));
-    }
-    let new_tid = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
-        Some(t) => t,
-        None => put_anywhere(&mut pool, c, rel, &newtup, xid)?,
+    let (new_tid, old_ptrs) = {
+        let mut pool = c.buffers.lock();
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        let mut old = tuple_on(&p[..], tid)?;
+        if let Err(f) = heap::satisfies_update(&old, cid, x)? {
+            return Ok(Err(f));
+        }
+        let new_tid = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
+            Some(t) => t,
+            None => put_anywhere(&mut pool, c, rel, &newtup, xid)?,
+        };
+        set_xmax(x, &mut old, xid, cid, false, new_tid);
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        store_header(&mut p[..], &old);
+        page::set_prunable(&mut p[..], xid);
+        clear_all_visible(&mut pool, c, rel, tid.0)?;
+        // The new version holds fresh copies of every big value, so the
+        // old version's out-of-line values are dead with it
+        // (toast_tuple_cleanup's toast_delete_datum).
+        let ptrs = if old.infomask & HEAP_HASEXTERNAL != 0 {
+            crate::toast::external_pointers(&old, desc)?
+        } else {
+            Vec::new()
+        };
+        (new_tid, ptrs)
     };
-    set_xmax(x, &mut old, xid, cid, false, new_tid);
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    store_header(&mut p[..], &old);
-    page::set_prunable(&mut p[..], xid);
-    clear_all_visible(&mut pool, c, rel, tid.0)?;
+    crate::toast::delete_values(x, rel, &old_ptrs)?;
     Ok(Ok(new_tid))
+}
+
+/// [`delete`] for a table that may have TOASTed columns (`heap_delete`'s
+/// `heap_toast_delete`): `desc` is the tuple's layout. The out-of-line
+/// values' chunks are deleted too.
+pub fn delete_toasted(
+    x: &Transaction,
+    rel: RelFileLocator,
+    tid: Tid,
+    desc: &[Attr],
+) -> Result<Result<(), TmFailure>> {
+    let ptrs = match read_tuple(x.cluster(), rel, tid)? {
+        Some(t) if t.infomask & HEAP_HASEXTERNAL != 0 => crate::toast::external_pointers(&t, desc)?,
+        _ => Vec::new(),
+    };
+    let r = delete(x, rel, tid)?;
+    if r.is_ok() {
+        crate::toast::delete_values(x, rel, &ptrs)?;
+    }
+    Ok(r)
 }
 
 /// Add a block built whole by the caller (index metapages) to a fork,
