@@ -371,6 +371,9 @@ impl ParseState<'_> {
                 return Ok((t, m));
             }
         }
+        if ty.typname.trim_start_matches('_') == "numeric" {
+            return types::numerictypmodin(&mods).map(|m| (t, m)).map_err(pos);
+        }
         // ponytail: only the char/varchar typmodin (anychar_typmodin).
         let tname = match ty.typname.as_str() {
             "varchar" | "_varchar" => "varchar",

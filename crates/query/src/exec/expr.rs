@@ -229,15 +229,7 @@ pub fn layout_of(cols: &[(usize, i16)]) -> Layout {
 
 /// Built-ins that live here until the types crate has them.
 fn local_builtin(prosrc: &str) -> Option<Builtin> {
-    // ponytail: numeric constants are literal text (analyze::make_const);
-    // numeric → float is float input of that text, which is exactly
-    // float8in(numeric_out(x)) for a literal. Real numeric is Phase 3.
-    fn text(d: &Datum) -> String {
-        String::from_utf8_lossy(d.as_bytes()).into_owned()
-    }
     match prosrc {
-        "numeric_float8" => Some(|a| types::float8in(&text(&a[0])).map(Datum::from_f64)),
-        "numeric_float4" => Some(|a| types::float4in(&text(&a[0])).map(Datum::from_f32)),
         // Aggregate transition functions (int8.c, bool.c).
         "int8inc" | "int8inc_any" => Some(|a| {
             a[0].as_i64()
