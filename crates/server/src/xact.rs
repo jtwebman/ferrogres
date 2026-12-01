@@ -107,6 +107,9 @@ pub struct Xact {
     /// DDL done in this transaction: the committed catalogs it started
     /// from, and the catalogs with our changes.
     ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+    /// This transaction changed shared catalogs (pg_database,
+    /// pg_db_role_setting): every database's catalogs reload after commit.
+    shared_ddl: bool,
 }
 
 /// The transaction characteristics (`SavedTransactionCharacteristics`).
@@ -179,6 +182,7 @@ impl Xact {
             tx: None,
             snapshot: None,
             ddl: None,
+            shared_ddl: false,
         }
     }
 
@@ -226,6 +230,11 @@ impl Xact {
             Some(s) => s.catalogs.get(s.db, &s.dbname).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// A statement changed shared catalogs (CREATE/DROP/ALTER DATABASE).
+    pub fn shared_catalogs_changed(&mut self) {
+        self.shared_ddl = true;
     }
 
     /// A DDL statement changed the catalogs from `base` (what it ran on)
@@ -657,6 +666,7 @@ impl Xact {
             .map(|s| Transaction::start(&s.cluster));
         self.snapshot = None;
         self.ddl = None;
+        self.shared_ddl = false;
     }
 
     /// `CommitTransaction`: commit the storage transaction and publish its
@@ -666,10 +676,11 @@ impl Xact {
         self.generation += 1;
         self.snapshot = None;
         let ddl = self.ddl.take();
+        let shared = std::mem::take(&mut self.shared_ddl);
         if let Some(tx) = self.tx.take() {
-            match (ddl, &self.storage) {
-                (Some((base, ours)), Some(s)) => {
-                    s.catalogs.commit(tx, s.db, &s.dbname, &base, ours)?
+            match &self.storage {
+                Some(s) if ddl.is_some() || shared => {
+                    s.catalogs.commit(tx, s.db, ddl, shared)?
                 }
                 _ => tx.commit()?,
             }
@@ -684,6 +695,7 @@ impl Xact {
         guc.end_nest_level(false, 1);
         self.snapshot = None;
         self.ddl = None;
+        self.shared_ddl = false;
         if let Some(tx) = self.tx.take()
             && let Err(e) = tx.abort()
         {

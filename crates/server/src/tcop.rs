@@ -10,7 +10,8 @@
 //! analyzed and planned at Parse (simple query: right before running), run
 //! at Execute. CREATE TABLE and DROP TABLE run through
 //! `query::utility::utility`; the session then sees the new catalogs (see
-//! [`crate::xact`]). Other statements that need the catalog or the executor
+//! [`crate::xact`]). CREATE/DROP/ALTER DATABASE and ALTER ROLE SET run
+//! in [`crate::dbcommands`]. Other statements that need the catalog or the executor
 //! are parsed and run inside the transaction machinery, then fail with
 //! [`not_implemented`].
 
@@ -111,6 +112,7 @@ fn needs_executor(stmt: &Stmt) -> bool {
         stmt,
         Stmt::Transaction(_) | Stmt::VariableSet(_) | Stmt::VariableShow(_)
     ) && !query::utility::handles_utility(stmt)
+        && !crate::dbcommands::handles(stmt)
 }
 
 /// A result column of type text (SHOW's).
@@ -206,7 +208,7 @@ fn parse_bool(s: &str) -> Option<bool> {
 }
 
 /// An `A_Const` argument of SET (`flatten_set_variable_args`).
-fn set_arg(n: &Node) -> Result<SetArg, PgError> {
+pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
     Ok(match n {
         Node::AConst(AConst { val, .. }) => match val {
             None => SetArg::Null,
@@ -473,6 +475,7 @@ impl Session {
                 })
             }
             s if query::utility::handles_utility(s) => self.run_utility(sql, s),
+            s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),
             _ => Err(not_implemented()),
         }
     }

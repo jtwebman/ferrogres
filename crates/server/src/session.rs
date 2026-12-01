@@ -40,6 +40,8 @@ pub struct Session {
     pub flags: Arc<Flags>,
     /// The query crate's per-session state (`random()`'s seed, ...).
     pub query: query::Session,
+    /// What all sessions share (other sessions, for DROP DATABASE).
+    pub shared: Arc<Shared>,
 }
 
 struct Conn<S> {
@@ -79,16 +81,16 @@ pub fn log(e: &PgError) {
 }
 
 /// Serves one connection until it ends. `wake` unblocks a pending read.
-pub fn serve<S: Read + Write>(stream: S, wake: Box<dyn Fn() + Send + Sync>, shared: &Shared) {
+pub fn serve<S: Read + Write>(stream: S, wake: Box<dyn Fn() + Send + Sync>, shared: Arc<Shared>) {
     let mut c = Conn {
         r: BufReader::new(stream),
         out: Vec::new(),
         proto: PROTOCOL_LATEST,
     };
-    let Some((version, params)) = startup(&mut c, shared) else {
+    let Some((version, params)) = startup(&mut c, &shared) else {
         return;
     };
-    let _ = run(&mut c, version, params, wake, shared);
+    let _ = run(&mut c, version, params, wake, &shared);
 }
 
 /// Reads the startup packet. `None`: the connection is done (cancel
@@ -191,7 +193,7 @@ fn run<S: Read + Write>(
     version: u32,
     params: wire::Params,
     wake: Box<dyn Fn() + Send + Sync>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let (mut user, mut database) = (String::new(), String::new());
@@ -235,7 +237,13 @@ fn run<S: Read + Write>(
     let fatal = |code, msg: &'static str, name: &str| {
         PgError::new(Severity::Fatal, code, msg, errors::args![name.to_string()])
     };
-    let cat = &shared.shared_catalog;
+    let cat = match shared.catalogs.shared() {
+        Ok(c) => c,
+        Err(mut e) => {
+            e.severity = Severity::Fatal;
+            return c.report(&e);
+        }
+    };
     let Some(role) = cat.authid_by_name(&user) else {
         return c.report(&fatal(
             sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
@@ -279,6 +287,7 @@ fn run<S: Read + Write>(
         e.severity = Severity::Fatal;
         return c.report(&e);
     }
+    apply_settings(&mut guc, &catalog, db.oid, role.oid);
     let flags = Arc::new(Flags::default());
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     let mut sess = Session {
@@ -299,6 +308,7 @@ fn run<S: Read + Write>(
         notices: Vec::new(),
         flags: flags.clone(),
         query: query::Session::new(pid),
+        shared: shared.clone(),
     };
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;
@@ -308,6 +318,9 @@ fn run<S: Read + Write>(
             key: key.clone(),
             flags,
             wake,
+            db: db.oid,
+            user: user.clone(),
+            superuser,
         },
     );
     let _registered = Registered(shared, sess.pid);
@@ -325,6 +338,36 @@ fn run<S: Read + Write>(
     // shutdown finds none running.
     drop(sess);
     r
+}
+
+/// postinit.c `process_settings`: ALTER DATABASE/ROLE SET values, each
+/// source ranked below the client's options (bad ones are WARNINGs).
+fn apply_settings(guc: &mut Guc, cat: &CatalogSnapshot, db: storage::Oid, role: storage::Oid) {
+    use guc::{Action, Context, Source};
+    const SOURCES: [Source; 4] = [
+        Source::DatabaseUser,
+        Source::User,
+        Source::Database,
+        Source::Global,
+    ];
+    for (rank, items) in cat.login_settings(db, role) {
+        for item in items {
+            match crate::dbcommands::parse_long_option(item) {
+                (name, Some(v)) => {
+                    let r = guc.set(&name, Some(v), Context::Suset, SOURCES[rank], Action::Set);
+                    if let Err(e) = r {
+                        log(&e);
+                    }
+                }
+                (name, None) => log(&report!(
+                    Warning,
+                    sqlstate::SYNTAX_ERROR,
+                    "could not parse setting for parameter \"%s\"",
+                    name
+                )),
+            }
+        }
+    }
 }
 
 /// `pg_database.encoding` as a name (common/encnames.c `pg_enc2name_tbl`,
