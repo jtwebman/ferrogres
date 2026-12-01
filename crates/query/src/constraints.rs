@@ -12,7 +12,7 @@
 //! `unique_key_recheck` trigger), partitioned tables.
 
 use crate::QueryCtx;
-use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::collate::try_assign_expr_collations;
 use crate::analyze::{Cx, ExprKind, ParseState, not_supported};
 use crate::nodes::out::node_to_string;
 use crate::nodes::read::string_to_node;
@@ -204,7 +204,7 @@ pub(crate) fn cook_check(cx: &Cx, relid: Oid, raw: &ast::Node) -> Result<Cooked>
     ps.namespace.push(ns);
     let e = ps.with_kind(ExprKind::CheckConstraint, |ps| ps.transform_expr(raw))?;
     let mut e = cx.coerce_to_boolean(e, "CHECK")?;
-    assign_expr_collations(cat, &mut e);
+    try_assign_expr_collations(cx, &mut e)?;
     for v in e.vars() {
         if v.varattno < 0 && v.varattno != -6 {
             let name = cat

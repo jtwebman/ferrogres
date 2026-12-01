@@ -654,7 +654,7 @@ fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Quer
         fromlist: ps.joinlist,
         quals: None,
     };
-    collate::assign_query_collations(cx.cat, &mut q);
+    collate::try_assign_query_collations(cx, &mut q)?;
     if q.has_aggs {
         agg::parse_check_aggregates(cx, &q)?;
     }
@@ -885,7 +885,7 @@ fn transform_select_stmt(
         fromlist: ps.joinlist,
         quals,
     };
-    collate::assign_query_collations(cx.cat, &mut q);
+    collate::try_assign_query_collations(cx, &mut q)?;
     if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
         agg::parse_check_aggregates(cx, &q)?;
     }
@@ -992,7 +992,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         fromlist: ps.joinlist,
         quals: None,
     };
-    collate::assign_query_collations(cx.cat, &mut q);
+    collate::try_assign_query_collations(cx, &mut q)?;
     Ok(q)
 }
 
@@ -1181,7 +1181,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         fromlist: ps.joinlist,
         quals: None,
     };
-    collate::assign_query_collations(cx.cat, &mut q);
+    collate::try_assign_query_collations(cx, &mut q)?;
     identity::apply_insert(cx.cat, &mut q, &attrs, stmt.override_)?;
     // rewriteTargetListIU: defaults for the columns not given, and the
     // target list in attribute order.

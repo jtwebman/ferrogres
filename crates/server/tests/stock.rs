@@ -2421,3 +2421,31 @@ fn extension_pg_trgm() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 100, "{sum:?}");
 }
+
+/// P1-95: `sql/like_collate.sql` (CREATE TABLE ... LIKE with every INCLUDING
+/// option, column COLLATE in CREATE/ALTER TABLE, CREATE/ALTER/DROP COLLATION,
+/// pg_collation rows, collation errors, psql `\d`) through psql on fresh stock
+/// and ferrogres folders: identical output. Only C/POSIX-like ordering is
+/// compared (other libc/ICU locales compare as C for now).
+#[test]
+fn like_collate() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "like_collate.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "like_collate.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/like_collate.stock"), &a);
+        let _ = std::fs::write(format!("{d}/like_collate.ours"), &b);
+    }
+    assert!(
+        a.contains("collate_test1") && a.contains("test_like_id_3"),
+        "stock:\n{a}"
+    );
+    assert!(a == b, "like_collate.sql: {}", first_diff(&a, &b));
+}

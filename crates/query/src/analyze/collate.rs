@@ -17,20 +17,44 @@ enum Strength {
     None,
     Implicit,
     Conflict,
-    /// COLLATE; two different explicit ones are an error upstream (not raised here).
+    /// COLLATE; two different ones are an error (`CollErr`).
     Explicit,
 }
 
-/// `assign_collations_context`, minus locations (only used for errors).
+/// The "collation mismatch between explicit collations" error: the two
+/// collations and the position of the second COLLATE.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CollErr(Oid, Oid, i32);
+
+impl CollErr {
+    pub(crate) fn into_error(self, cx: &crate::analyze::Cx) -> errors::PgError {
+        let name = |o: Oid| cx.cat.collation(o).map_or(String::new(), |c| c.collname.clone());
+        cx.pos(
+            errors::error!(
+                errors::sqlstate::COLLATION_MISMATCH,
+                "collation mismatch between explicit collations \"%s\" and \"%s\"",
+                name(self.0),
+                name(self.1)
+            ),
+            self.2,
+        )
+    }
+}
+
+/// `assign_collations_context`; `err` is the first explicit mismatch found.
 #[derive(Clone, Copy)]
 struct State {
     collation: Oid,
     strength: Strength,
+    loc: i32,
+    err: Option<CollErr>,
 }
 
 const NONE: State = State {
     collation: 0,
     strength: Strength::None,
+    loc: -1,
+    err: None,
 };
 
 impl State {
@@ -42,11 +66,14 @@ impl State {
             } else {
                 Strength::None
             },
+            loc: -1,
+            err: None,
         }
     }
 
     /// `merge_collation_state`.
     fn merge(&mut self, o: State) {
+        let err = self.err.or(o.err);
         if o.strength > self.strength {
             *self = o;
         } else if o.strength == self.strength
@@ -58,7 +85,15 @@ impl State {
             } else if o.collation != DEFAULT_COLLATION_OID {
                 self.strength = Strength::Conflict;
             }
+        } else if o.strength == Strength::Explicit
+            && o.strength == self.strength
+            && o.collation != self.collation
+            && err.is_none()
+        {
+            self.err = Some(CollErr(self.collation, o.collation, o.loc));
+            return;
         }
+        self.err = err;
     }
 }
 
@@ -131,10 +166,12 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     }
     let mut loc = NONE;
     if let Expr::Collate(k) = e {
-        walk(cat, &mut k.arg);
+        let a = walk(cat, &mut k.arg);
         return State {
             collation: k.coll_oid,
             strength: Strength::Explicit,
+            loc: k.location.0,
+            err: a.err,
         };
     }
     if let Expr::Case(c) = e {
@@ -170,8 +207,8 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             && !te.resjunk
         {
             loc.merge(State {
-                collation: te.expr.collation(),
                 strength: Strength::Implicit,
+                ..State::leaf(te.expr.collation())
             });
         }
     } else if let Expr::Aggref(a) = e {
@@ -224,12 +261,24 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     if !domain {
         set_input_collation(e, coll(loc));
     }
-    st
+    State { err: loc.err, ..st }
 }
 
-/// `assign_expr_collations`.
+/// `assign_expr_collations`; an explicit-collation mismatch is ignored
+/// (use [`try_assign_expr_collations`] where the user's query is analyzed).
 pub(crate) fn assign_expr_collations(cat: &CatalogSnapshot, e: &mut Expr) {
     walk(cat, e);
+}
+
+/// `assign_expr_collations` with the mismatch error.
+pub(crate) fn try_assign_expr_collations(
+    cx: &crate::analyze::Cx,
+    e: &mut Expr,
+) -> errors::Result<()> {
+    match walk(cx.cat, e).err {
+        Some(err) => Err(err.into_error(cx)),
+        None => Ok(()),
+    }
 }
 
 /// `select_common_collation` with `none_ok`: 0 on a conflict.
@@ -248,10 +297,33 @@ pub(crate) fn common_collation(exprs: &[&Expr]) -> Oid {
 /// `assign_query_collations`: every expression of `q` outside its range
 /// table (subqueries and VALUES lists were done when they were made).
 pub(crate) fn assign_query_collations(cat: &CatalogSnapshot, q: &mut Query) {
-    fn join(cat: &CatalogSnapshot, n: &mut JoinNode) {
+    query_collations(cat, q);
+}
+
+/// `assign_query_collations` with the explicit-collation mismatch error.
+pub(crate) fn try_assign_query_collations(
+    cx: &crate::analyze::Cx,
+    q: &mut Query,
+) -> errors::Result<()> {
+    match query_collations(cx.cat, q) {
+        Some(err) => Err(err.into_error(cx)),
+        None => Ok(()),
+    }
+}
+
+fn query_collations(cat: &CatalogSnapshot, q: &mut Query) -> Option<CollErr> {
+    let mut first: Option<CollErr> = None;
+    let mut walk = |cat: &CatalogSnapshot, e: &mut Expr| {
+        first = first.or(walk(cat, e).err);
+    };
+    fn join(
+        cat: &CatalogSnapshot,
+        n: &mut JoinNode,
+        walk: &mut impl FnMut(&CatalogSnapshot, &mut Expr),
+    ) {
         if let JoinNode::Join(j) = n {
-            join(cat, &mut j.larg);
-            join(cat, &mut j.rarg);
+            join(cat, &mut j.larg, walk);
+            join(cat, &mut j.rarg, walk);
             if let Some(e) = &mut j.quals {
                 walk(cat, e);
             }
@@ -261,7 +333,7 @@ pub(crate) fn assign_query_collations(cat: &CatalogSnapshot, q: &mut Query) {
         walk(cat, &mut t.expr);
     }
     for n in &mut q.jointree.fromlist {
-        join(cat, n);
+        join(cat, n, &mut walk);
     }
     for e in [
         &mut q.jointree.quals,
@@ -274,4 +346,5 @@ pub(crate) fn assign_query_collations(cat: &CatalogSnapshot, q: &mut Query) {
     {
         walk(cat, e);
     }
+    first
 }

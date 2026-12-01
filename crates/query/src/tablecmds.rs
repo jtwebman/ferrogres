@@ -11,7 +11,7 @@
 //! (views, sequences, indexes), rebuilding indexes or views that depend on
 //! a changed column (an error instead), RESTART IDENTITY (no sequences).
 
-use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::collate::try_assign_expr_collations;
 use crate::analyze::{CoercionContext, Cx, ExprKind, ParseState, not_supported, var};
 use crate::exec::typeio::{Env, IoCx};
 use crate::nodes::{Expr, Plan, out::node_to_string, read::string_to_node};
@@ -848,9 +848,7 @@ fn prep_alter_type(
         ));
     }
     let (typid, typmod) = ps.typename_type_id_and_mod(&def.type_name)?;
-    if let Some(c) = &def.coll_clause {
-        return Err(ps.pos(not_supported("COLLATE in ALTER COLUMN TYPE"), c.location));
-    }
+    let collation = crate::utility::get_column_def_collation(cx, def, None, typid, true)?;
     let t = cat.typ(typid).unwrap();
     if t.typtype == b'p' {
         return Err(error!(
@@ -860,7 +858,6 @@ fn prep_alter_type(
             cx.format_type(typid)
         ));
     }
-    let collation = t.typcollation;
     let ndims = def.type_name.array_bounds.len() as i16;
     let transform = using.unwrap_or_else(|| column_var(cat, relid, att.attnum));
     let from = transform.typ();
@@ -898,7 +895,7 @@ fn prep_alter_type(
             )
         });
     };
-    assign_expr_collations(cat, &mut transform);
+    try_assign_expr_collations(cx, &mut transform)?;
     Ok((
         att.attnum,
         ColumnType {

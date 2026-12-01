@@ -11,7 +11,7 @@
 //! nowhere when a constraint is added (`find_composite_type_dependencies`).
 
 use crate::QueryCtx;
-use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::collate::try_assign_expr_collations;
 use crate::analyze::{Cx, ParamHooks, ParseState, not_supported};
 use crate::nodes::out::node_to_string;
 use crate::nodes::read::string_to_node;
@@ -134,7 +134,7 @@ fn add_check(
         })
         .map_err(no_position)?;
     let mut e = cx2.coerce_to_boolean(e, "CHECK").map_err(no_position)?;
-    assign_expr_collations(cat, &mut e);
+    try_assign_expr_collations(cx, &mut e)?;
     if !e.vars().is_empty() {
         return Err(error!(
             sqlstate::INVALID_COLUMN_REFERENCE,
@@ -232,7 +232,7 @@ pub(crate) fn create_domain(
         ));
     }
     let domaincoll = match &s.coll_clause {
-        Some(c) => crate::indexcmds::collation_oid(cat, &c.collname)?,
+        Some(c) => crate::indexcmds::collation_oid(cat, cx.sp, &c.collname)?,
         None => bt.typcollation,
     };
     if domaincoll != 0 && bt.typcollation == 0 {

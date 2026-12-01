@@ -24,6 +24,8 @@ pub struct FnCx<'a, 'b> {
     pub rettype: Oid,
     /// Called with `VARIADIC`: the last argument is the variadic array.
     pub variadic: bool,
+    /// The call's input collation (`PG_GET_COLLATION`).
+    pub collation: Oid,
 }
 
 impl<'b> FnCx<'_, 'b> {
@@ -155,6 +157,23 @@ pub fn native(prosrc: &str) -> Option<Native> {
             }
         }),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
+        // matches src/backend/utils/adt/misc.c pg_collation_for
+        "pg_collation_for" => Scalar(|cx, _| {
+            let typ = cx.argtypes[0];
+            let collatable = cx.io.cat.typ(typ).is_some_and(|t| t.typcollation != 0);
+            if !collatable && typ != 705 {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "collations are not supported by type %s",
+                    crate::analyze::format_type_be(cx.io.cat, cx.io.sp, typ)
+                ));
+            }
+            if cx.collation == 0 {
+                return Ok(None);
+            }
+            let n = crate::ruleutils::generate_collation_name(cx.io.cat, cx.io.sp, cx.collation);
+            Ok(Some(text(n.into_bytes())))
+        }),
         // misc.c: NULL for a bogus OID
         "pg_basetype" => Scalar(|cx, a| {
             Ok(a[0].as_ref().and_then(|t| {

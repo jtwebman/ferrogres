@@ -194,7 +194,7 @@ impl ParseState<'_> {
                         c.location,
                     ));
                 }
-                let coll_oid = crate::indexcmds::collation_oid(self.cx.cat, &c.collname)
+                let coll_oid = crate::indexcmds::collation_oid(self.cx.cat, self.cx.sp, &c.collname)
                     .map_err(|e| self.pos(e, c.location))?;
                 Ok(Expr::Collate(CollateExpr {
                     arg: Box::new(arg),
