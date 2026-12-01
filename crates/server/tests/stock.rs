@@ -913,7 +913,7 @@ fn databases_in_use() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let (stock, ours) = both(&bin, 'u');
+    let (stock, ours) = both(&bin, 'x');
     let run = |srv: &Server| {
         let mut out = srv.psql(&["-c", "create database p16busy"]);
         let (_s, mut r) = srv.connect_to("p16busy");

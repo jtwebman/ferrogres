@@ -18,4 +18,20 @@ i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { ech
 # Our executor is slow on some catalog joins (P1-26); a per-statement timeout keeps
 # one such query from stalling the whole run. pg_regress appends its own -c options.
 export PGOPTIONS="${PGOPTIONS:-} -c statement_timeout=${FERRO_STATEMENT_TIMEOUT:-5s}"
+# Watchdog: a protocol deadlock (e.g. psql pipeline mode) isn't stopped by statement_timeout.
+# Kill any psql talking to this socket that has run longer than FERRO_TEST_TIMEOUT seconds.
+limit=${FERRO_TEST_TIMEOUT:-120}
+( while kill -0 $pid 2>/dev/null; do
+    # etime is [[dd-]hh:]mm:ss (macOS ps has no etimes)
+    ps -eo pid=,etime=,command= | awk -v s="$sock" -v l="$limit" '
+      $3 ~ /psql$/ && index($0, s) {
+        n = split($2, a, /[-:]/); t = 0; m = (n == 4) ? 86400 : 3600
+        if (n == 4) t = a[1]*86400 + a[2]*3600 + a[3]*60 + a[4]
+        else if (n == 3) t = a[1]*3600 + a[2]*60 + a[3]
+        else t = a[1]*60 + a[2]
+        if (t > l) print $1 }' | xargs kill 2>/dev/null
+    sleep 10
+  done ) &
+watchdog=$!
+trap 'kill $watchdog 2>/dev/null; kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
 "$root/scripts/regress.sh" $mode "$port" "$sock"
