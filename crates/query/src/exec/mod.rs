@@ -309,7 +309,9 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
         Plan::ProjectSet {
             srfs, qual, child, ..
         } => {
-            let l = child.as_ref().map_or(Layout::new(), |c| layout_of(&c.layout()));
+            let l = child
+                .as_ref()
+                .map_or(Layout::new(), |c| layout_of(&c.layout()));
             let srfs = srfs
                 .iter()
                 .map(|e| match e {
@@ -331,7 +333,9 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             child,
             ..
         } => {
-            let l = child.as_ref().map_or(Layout::new(), |c| layout_of(&c.layout()));
+            let l = child
+                .as_ref()
+                .map_or(Layout::new(), |c| layout_of(&c.layout()));
             let mut calls = Vec::new();
             for f in functions {
                 let call = match &f.funcexpr {

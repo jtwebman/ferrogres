@@ -69,7 +69,9 @@ impl ParseState<'_> {
                         a.aggfilter = filter;
                         self.transform_aggregate_call(*a, fc)
                     }
-                    e @ Expr::Func(FuncExpr { funcretset: true, .. }) => {
+                    e @ Expr::Func(FuncExpr {
+                        funcretset: true, ..
+                    }) => {
                         self.check_srf_call_placement(before, fc.location)?;
                         self.srf_count += 1;
                         self.last_srf = e.location();
@@ -635,12 +637,7 @@ pub(crate) fn parse_type_string(
     sp: &catalog::SearchPath,
     s: &str,
 ) -> Result<(Oid, i32)> {
-    let invalid = || {
-        error!(
-            sqlstate::SYNTAX_ERROR,
-            "invalid type name \"%s\"", s
-        )
-    };
+    let invalid = || error!(sqlstate::SYNTAX_ERROR, "invalid type name \"%s\"", s);
     const PREFIX: &str = "SELECT CAST(NULL AS ";
     // Positions count within `s`.
     let unpos = |mut e: errors::PgError| {
@@ -650,7 +647,9 @@ pub(crate) fn parse_type_string(
             .filter(|&p| p > 0 && p as usize <= s.chars().count());
         e
     };
-    if s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']).is_empty() {
+    if s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+        .is_empty()
+    {
         return Err(invalid());
     }
     let sql = format!("{PREFIX}{s})");

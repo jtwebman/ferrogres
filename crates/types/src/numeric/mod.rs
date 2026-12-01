@@ -1659,8 +1659,16 @@ pub fn random_numeric(
         )
     };
     for (n, nan, inf) in [
-        (rmin, "lower bound cannot be NaN", "lower bound cannot be infinity"),
-        (rmax, "upper bound cannot be NaN", "upper bound cannot be infinity"),
+        (
+            rmin,
+            "lower bound cannot be NaN",
+            "lower bound cannot be infinity",
+        ),
+        (
+            rmax,
+            "upper bound cannot be NaN",
+            "upper bound cannot be infinity",
+        ),
     ] {
         let n = num(n);
         if n.is_special() {
@@ -1702,7 +1710,11 @@ pub fn random_numeric(
             digits[i] = (rand % nbase) as i16;
             rand /= nbase;
         }
-        let whole = if pow10 != 1 { res_ndigits - 1 } else { res_ndigits };
+        let whole = if pow10 != 1 {
+            res_ndigits - 1
+        } else {
+            res_ndigits
+        };
         let mut i = rlen64_ndigits;
         while i + 3 < whole {
             let mut rand = uint64_range(0, nbase.pow(4) - 1);

@@ -918,7 +918,8 @@ impl ParseState<'_> {
             } else {
                 "a column definition list is only allowed for functions returning \"record\""
             };
-            let e = errors::PgError::new(errors::Severity::Error, sqlstate::SYNTAX_ERROR, msg, vec![]);
+            let e =
+                errors::PgError::new(errors::Severity::Error, sqlstate::SYNTAX_ERROR, msg, vec![]);
             return Err(self.pos(e, cdl_loc));
         }
         if record {

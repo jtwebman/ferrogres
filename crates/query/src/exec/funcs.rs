@@ -88,18 +88,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
         // numeric.c: NULL for NaN and infinities
-        "numeric_scale" => Scalar(|_, a| {
-            Ok(types::numeric_scale(bytes(&a[0])).map(Datum::from_i32))
-        }),
-        "numeric_min_scale" => Scalar(|_, a| {
-            Ok(types::numeric_min_scale(bytes(&a[0])).map(Datum::from_i32))
-        }),
+        "numeric_scale" => {
+            Scalar(|_, a| Ok(types::numeric_scale(bytes(&a[0])).map(Datum::from_i32)))
+        }
+        "numeric_min_scale" => {
+            Scalar(|_, a| Ok(types::numeric_min_scale(bytes(&a[0])).map(Datum::from_i32)))
+        }
         // set-returning
         "generate_series_int4" | "generate_series_step_int4" => Set(generate_series_int4),
         "generate_series_int8" | "generate_series_step_int8" => Set(generate_series_int8),
-        "generate_series_numeric" | "generate_series_step_numeric" => {
-            Set(generate_series_numeric)
-        }
+        "generate_series_numeric" | "generate_series_step_numeric" => Set(generate_series_numeric),
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         // session and catalog (guc_funcs.c, misc.c, name.c, version.c)
         "show_config_by_name" => Scalar(|cx, a| current_setting(cx, a, false)),
@@ -129,7 +127,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
             }))
         }),
         "pgsql_version" => Scalar(|_, _| Ok(Some(text(version().into_bytes())))),
-        "pg_backend_pid" => Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid)))),
+        "pg_backend_pid" => {
+            Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid))))
+        }
         "pg_input_is_valid" => Scalar(|cx, a| {
             let r = input_check(cx, bytes(&a[0]), bytes(&a[1]))?;
             Ok(Some(Datum::from_bool(r.is_none())))
@@ -156,7 +156,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         "numeric_random" => Scalar(|cx, a| {
             let (lo, hi) = (bytes(&a[0]), bytes(&a[1]));
-            let r = prng(cx, |s| types::random_numeric(lo, hi, &mut |l, h| s.uint64_range(l, h)))?;
+            let r = prng(cx, |s| {
+                types::random_numeric(lo, hi, &mut |l, h| s.uint64_range(l, h))
+            })?;
             Ok(Some(Datum::from_bytes(r?)))
         }),
         _ => return None,
@@ -257,10 +259,7 @@ fn num_nulls(cx: &FnCx, a: &[Option<Datum>], nulls: bool) -> Result<Option<Datum
     Ok(Some(Datum::from_i32(n as i32)))
 }
 
-fn one_col<T: 'static>(
-    it: impl Iterator<Item = Result<T>> + 'static,
-    f: fn(T) -> Datum,
-) -> Rows {
+fn one_col<T: 'static>(it: impl Iterator<Item = Result<T>> + 'static, f: fn(T) -> Datum) -> Rows {
     Box::new(it.map(move |r| r.map(|v| vec![Some(f(v))])))
 }
 
@@ -329,7 +328,10 @@ fn text_to_table(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
         return Ok(Box::new(std::iter::empty()));
     };
     let s = s.as_bytes();
-    let null = a.get(2).and_then(|n| n.as_ref()).map(|n| n.as_bytes().to_vec());
+    let null = a
+        .get(2)
+        .and_then(|n| n.as_ref())
+        .map(|n| n.as_bytes().to_vec());
     let mut fields: Vec<&[u8]> = Vec::new();
     match &a[1] {
         Some(sep) if !s.is_empty() => {
@@ -430,7 +432,10 @@ fn current_schemas(cx: &FnCx, implicit: bool) -> Vec<String> {
     let path: &[Oid] = if implicit {
         &sp.path
     } else {
-        match sp.creation.and_then(|c| sp.path.iter().position(|&o| o == c)) {
+        match sp
+            .creation
+            .and_then(|c| sp.path.iter().position(|&o| o == c))
+        {
             Some(i) => &sp.path[i..],
             None => &[],
         }

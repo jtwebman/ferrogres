@@ -10,8 +10,7 @@ pub mod out;
 pub mod read;
 
 use parser::ast::{
-    BoolExprType, BoolTestType, CoercionForm, JoinType, MinMaxOp, NullTestType,
-    SqlValueFunctionOp,
+    BoolExprType, BoolTestType, CoercionForm, JoinType, MinMaxOp, NullTestType, SqlValueFunctionOp,
 };
 use storage::Oid;
 use types::Datum;
