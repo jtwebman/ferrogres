@@ -110,3 +110,7 @@ drop tablespace if exists regress_tblspace;
 drop tablespace pg_default;
 drop tablespace regress_opt;
 select oid, spcname from pg_tablespace order by oid;
+vacuum;
+analyze;
+vacuum (analyze);
+select count(*) from pg_class where relpages > 0 or reltuples > 0;
