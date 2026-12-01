@@ -178,7 +178,7 @@ pub(crate) struct Cooked {
 }
 
 /// What `StoreRelCheck` works out of a cooked expression.
-fn describe(cat: &CatalogSnapshot, relid: Oid, expr: Expr) -> Result<Cooked> {
+pub(crate) fn describe(cat: &CatalogSnapshot, relid: Oid, expr: Expr) -> Result<Cooked> {
     let mut conkey: Vec<i16> = Vec::new();
     for v in expr.vars() {
         if !conkey.contains(&v.varattno) {

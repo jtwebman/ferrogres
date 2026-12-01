@@ -786,6 +786,7 @@ fn is_identity_or_serial(c: &ast::ColumnDef) -> bool {
 pub(crate) fn has_serial(stmt: &ast::CreateStmt) -> bool {
     stmt.table_elts.iter().any(|e| match e {
         ast::TableElt::ColumnDef(c) => is_identity_or_serial(c),
+        ast::TableElt::TableLikeClause(l) => crate::likeclause::wants_identity(l),
         _ => false,
     })
 }
@@ -1168,8 +1169,24 @@ pub(crate) fn create_serial_table(
     let mut stmt2 = stmt.clone();
     let mut items: Vec<ColSeq> = Vec::new();
     for elt in &mut stmt2.table_elts {
-        if let ast::TableElt::ColumnDef(col) = elt {
-            items.extend(transform_column(&cx0, cat0, &t, col, false)?);
+        match elt {
+            ast::TableElt::ColumnDef(col) => {
+                items.extend(transform_column(&cx0, cat0, &t, col, false)?);
+            }
+            // LIKE ... INCLUDING IDENTITY: new sequences with the same options
+            ast::TableElt::TableLikeClause(l) if crate::likeclause::wants_identity(l) => {
+                for (column, typid, opts, identity) in
+                    crate::likeclause::identity_columns(&cx0, ctx, l)?
+                {
+                    let seq = generate_serial_stmt(&cx0, cat0, &t, &column, typid, &opts, true)?;
+                    items.push(ColSeq {
+                        column,
+                        seq,
+                        identity,
+                    });
+                }
+            }
+            _ => {}
         }
     }
     let mut cur: Option<CatalogSnapshot> = made;

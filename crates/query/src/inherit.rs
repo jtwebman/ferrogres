@@ -37,7 +37,7 @@ pub(crate) struct InhCheck {
 
 /// `map_variable_attnos`: renumber the Vars of table 1; `true` if there
 /// is a whole-row one.
-fn map_attnos(e: &mut Expr, map: &[i16]) -> bool {
+pub(crate) fn map_attnos(e: &mut Expr, map: &[i16]) -> bool {
     let mut whole = false;
     if let Expr::Var(v) = e {
         if v.varattno == 0 {
@@ -221,6 +221,7 @@ pub(crate) fn merge_attributes(
                         ndims: a.attndims,
                         collation: Some(a.attcollation),
                         not_null: false,
+                        not_null_name: None,
                         default: None,
                         default_deps: Vec::new(),
                         inhcount: 1,

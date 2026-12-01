@@ -94,6 +94,7 @@ mod grantcmds;
 mod indexcmds;
 mod inherit;
 mod inline;
+mod likeclause;
 pub mod nodes;
 pub mod opcmds;
 pub(crate) mod partcmds;

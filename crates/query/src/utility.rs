@@ -604,6 +604,7 @@ pub(crate) fn column_def(
     let (typid, typmod) = ps.typename_type_id_and_mod(&col.type_name)?;
     let collation = get_column_def_collation(ps.cx, col, None, typid, true)?;
     let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
+    let mut not_null_name: Option<String> = None;
     let folded = crate::constraints::constraint_attrs(ps.cx, &col.constraints)?;
     for c in &folded {
         let conflict = || {
@@ -629,6 +630,7 @@ pub(crate) fn column_def(
                     return Err(conflict());
                 }
                 not_null = true;
+                not_null_name = c.conname.clone();
             }
             ConstrType::Default => {
                 if saw_default {
@@ -672,6 +674,7 @@ pub(crate) fn column_def(
             ndims: col.type_name.array_bounds.len() as i16,
             collation: Some(collation),
             not_null,
+            not_null_name,
             default_deps: Vec::new(),
             default: None,
             inhcount: 0,
@@ -782,6 +785,7 @@ pub(crate) fn create_relation(
     let mut tcons = crate::constraints::TableConstraints::default();
     // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
     let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
+    let mut likes: Vec<crate::likeclause::Like> = Vec::new();
     let kind = if stmt.partspec.is_some() { b'p' } else { kind };
     if kind == b'p' && !stmt.inh_relations.is_empty() && stmt.partbound.is_none() {
         return Err(error!(
@@ -812,7 +816,10 @@ pub(crate) fn create_relation(
                 continue;
             }
             TableElt::TableLikeClause(l) => {
-                return Err(ps.pos(not_supported("LIKE"), l.relation.location));
+                let like = crate::likeclause::transform(cx, ctx, l)?;
+                columns.extend(like.columns.iter().cloned());
+                likes.push(like);
+                continue;
             }
         };
         let folded = crate::constraints::constraint_attrs(cx, &col.constraints)?;
@@ -943,9 +950,18 @@ pub(crate) fn create_relation(
                 snap = n;
             }
         }
+        // LIKE's CHECKs and indexes come after the table's own indexes and
+        // before its foreign keys (a self-referential one may need them).
+        for like in &likes {
+            ctx.xact.command_counter_increment()?;
+            snap = crate::likeclause::expand(cx, ctx, snap, relid, like, notices)?;
+        }
         if !tcons.fkeys.is_empty() {
             ctx.xact.command_counter_increment()?;
             snap = crate::fkeys::add_create_table_fks(cx, ctx, snap, relid, &tcons.fkeys)?;
+        }
+        for like in &likes {
+            crate::likeclause::comments(ctx, &snap, relid, like)?;
         }
     }
     register_on_commit(ctx, relid, stmt.oncommit)?;

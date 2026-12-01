@@ -75,6 +75,9 @@ pub struct ColumnDef {
     /// A NOT NULL constraint of its own (inherited ones are in
     /// [`CreateTable::inherited_not_nulls`]).
     pub not_null: bool,
+    /// The NOT NULL constraint's own name (`CONSTRAINT name NOT NULL`, or
+    /// copied by LIKE), else one is chosen.
+    pub not_null_name: Option<String>,
     /// `pg_attrdef.adbin`: `nodeToString` of the cooked default.
     pub default: Option<String>,
     /// What the default uses, `(classid, objid, objsubid)`, sorted and
@@ -909,13 +912,16 @@ impl CatalogSnapshot {
             let attnum = i as i16 + 1;
             let inh = old.iter().filter(|o| o.0 == attnum).count() as i16;
             old.retain(|o| o.0 != attnum);
-            let conname = self.choose_constraint_name(
-                relname,
-                &col.name,
-                "not_null",
-                def.namespace,
-                &nn_names,
-            );
+            let conname = match &col.not_null_name {
+                Some(n) if !nn_names.contains(n) => n.clone(),
+                _ => self.choose_constraint_name(
+                    relname,
+                    &col.name,
+                    "not_null",
+                    def.namespace,
+                    &nn_names,
+                ),
+            };
             nn_names.push(conname.clone());
             let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
             notnulls.push((con_oid, attnum, conname, (true, inh)));

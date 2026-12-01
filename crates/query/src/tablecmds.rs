@@ -2152,6 +2152,7 @@ pub(crate) fn create_table_as(
             ndims: 0,
             collation: Some(coll),
             not_null: false,
+            not_null_name: None,
             default: None,
             default_deps: Vec::new(),
             inhcount: 0,
