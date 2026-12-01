@@ -365,6 +365,17 @@ fn node(s: &mut Out, e: &Expr) {
                 b(a.multidims)
             );
         }
+        Expr::FieldSelect(f) => {
+            s.push_str("{FIELDSELECT :arg ");
+            node(s, &f.arg);
+            w!(
+                " :fieldnum {} :resulttype {} :resulttypmod {} :resultcollid {}}}",
+                f.fieldnum,
+                f.resulttype,
+                f.resulttypmod,
+                f.resultcollid
+            );
+        }
         Expr::SubscriptingRef(r) => {
             w!(
                 "{{SUBSCRIPTINGREF :refcontainertype {} :refelemtype {} :refrestype {} \

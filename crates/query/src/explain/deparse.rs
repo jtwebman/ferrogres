@@ -613,6 +613,7 @@ impl<'a> Ex<'a> {
                     let _ = write!(buf, "::{}", self.type_name(a.array_typeid, -1));
                 }
             }
+            Expr::FieldSelect(_) => buf.push_str("???"),
             Expr::SubscriptingRef(s) => {
                 let simple = matches!(s.refexpr, Expr::Var(_));
                 if !simple {

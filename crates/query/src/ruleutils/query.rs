@@ -46,7 +46,7 @@ impl<'a, 'b> Dp<'a, 'b> {
     }
 
     /// `set_rtable_names` and `set_relation_column_names` for `q`.
-    fn query_ns(&self, q: &Query) -> Ns {
+    pub(super) fn query_ns(&self, q: &Query) -> Ns {
         let cat = self.cat();
         let mut used: HashMap<String, u32> = HashMap::new();
         for p in &self.ns {
@@ -136,6 +136,14 @@ impl<'a, 'b> Dp<'a, 'b> {
             names,
             cols,
             ctes: q.cte_list.iter().map(|c| c.ctename.clone()).collect(),
+            subq: q
+                .rtable
+                .iter()
+                .map(|r| match &r.kind {
+                    RteKind::Subquery(s) => Some((**s).clone()),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 

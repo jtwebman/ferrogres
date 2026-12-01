@@ -71,6 +71,8 @@ struct Ns {
     cols: Vec<Cols>,
     /// Names of the query's WITH items.
     ctes: Vec<String>,
+    /// The subquery of each subquery entry (to resolve record fields).
+    subq: Vec<Option<Query>>,
 }
 
 /// `deparse_context`: the namespaces `ns` are innermost last
@@ -128,6 +130,7 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
             printaliases: false,
         }],
         ctes: Vec::new(),
+        subq: Vec::new(),
     }
 }
 
@@ -289,6 +292,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             CoerceViaIO(c) => self.is_simple(&c.arg, node),
             ArrayCoerce(c) => self.is_simple(&c.arg, node),
             Collate(_) => false,
+            FieldSelect(_) => !matches!(parent, FieldSelect(_)),
             Op(o) if o.kind == OpKind::NullIf => true,
             Op(_) | SubLink(_) | NullTest(_) | BooleanTest(_) => {
                 if self.pretty.paren
@@ -423,7 +427,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 // simple_quote_literal
                 self.buf.push('\'');
                 for ch in ext.chars() {
-                    if ch == '\'' || ch == '\\' {
+                    if ch == '\'' {
                         self.buf.push(ch);
                     }
                     self.buf.push(ch);
@@ -669,7 +673,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.buf.push(')');
             }
             Expr::SubscriptingRef(s) => {
-                let need = !matches!(s.refexpr, Expr::Var(_));
+                let need = !matches!(s.refexpr, Expr::Var(_) | Expr::FieldSelect(_));
                 if need {
                     self.buf.push('(');
                 }
@@ -760,6 +764,18 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Aggref(a) => self.aggref(a),
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
+            Expr::FieldSelect(fs) => {
+                let need = !matches!(fs.arg, Expr::SubscriptingRef(_) | Expr::FieldSelect(_));
+                if need {
+                    self.buf.push('(');
+                }
+                self.expr(&fs.arg, true);
+                if need {
+                    self.buf.push(')');
+                }
+                let name = self.field_name(&fs.arg, fs.fieldnum as usize, 0);
+                let _ = write!(self.buf, ".{}", quote(&name));
+            }
             Expr::SubPlan(_) => self.buf.push_str("???"),
         }
     }
@@ -768,7 +784,7 @@ impl<'a, 'b> Dp<'a, 'b> {
     fn constant_text(&mut self, s: &str) {
         self.buf.push('\'');
         for ch in s.chars() {
-            if ch == '\'' || ch == '\\' {
+            if ch == '\'' {
                 self.buf.push(ch);
             }
             self.buf.push(ch);
@@ -976,7 +992,7 @@ fn flatten_reloptions(opts: &[String]) -> String {
             } else {
                 s.push('\'');
                 for ch in v.chars() {
-                    if ch == '\'' || ch == '\\' {
+                    if ch == '\'' {
                         s.push(ch);
                     }
                     s.push(ch);
@@ -1099,6 +1115,7 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
     Ok(r?.map(|s| Datum::from_bytes(s.as_bytes())))
 }
 
+mod field;
 mod query;
 
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {

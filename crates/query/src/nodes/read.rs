@@ -441,6 +441,13 @@ impl<'a> Reader<'a> {
                     ..a
                 })
             }
+            "FIELDSELECT" => Expr::FieldSelect(Box::new(FieldSelect {
+                arg: *self.expr_field("arg")?,
+                fieldnum: self.num("fieldnum")?,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+            })),
             "SUBSCRIPTINGREF" => Expr::SubscriptingRef(Box::new(SubscriptingRef {
                 refcontainertype: self.oid("refcontainertype")?,
                 refelemtype: self.oid("refelemtype")?,
@@ -1379,10 +1386,10 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{FIELDSELECT :arg <>}").unwrap_err();
+        let e = string_to_node("{ROWEXPR :args <>}").unwrap_err();
         assert_eq!(
             e.message.render(),
-            "node type FIELDSELECT is not supported yet"
+            "node type ROWEXPR is not supported yet"
         );
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
