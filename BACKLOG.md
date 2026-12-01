@@ -115,7 +115,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: tests look up `int4pl`, `pg_catalog.int4`, `pg_class` columns from a stock-initdb folder.
 
 ### P1-8a server — sessions speak SQL (no catalog needed)
-- status: doing (agent p1-session)
+- status: done
 - deps: P1-2, P1-4, P1-14
 - owns: crates/server
 - do: switch the server to `crates/guc` (recipe under P1-8). Parse every query with `parser::raw_parser` and return real syntax errors (with notices first). Transaction block state machine like `xact.c`'s `TBlockState` (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/ROLLBACK TO, `current transaction is aborted, commands ignored until end of transaction block`, the WARNINGs `there is no transaction in progress` / `there is already a transaction in progress`, implicit transaction for multi-statement simple queries), ReadyForQuery status I/T/E. SET/SHOW/RESET/SET LOCAL/RESET ALL through guc with ParameterStatus reporting. Extended protocol: named/unnamed prepared statements and portals tracked properly (Parse/Bind/Describe/Execute/Close/Sync), still erroring at execution for anything needing the executor. Command tags exactly like stock (`BEGIN`, `COMMIT`, `ROLLBACK`, `SET`, `SHOW` row output with RowDescription of type text).
@@ -177,6 +177,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: generate the full parameter table from `upstream/src/backend/utils/misc/guc_parameters.dat` at build time (name, type, context, flags incl. GUC_REPORT, default, min/max, units, enum options from `guc_tables.c`). Value parsing and SHOW formatting exactly like `guc.c` (units `kB/MB/GB/TB`, `us/ms/s/min/h/d`, rounding, bool spellings, enum matching, list values), all the upstream messages (`unrecognized configuration parameter "%s"`, `invalid value for parameter "%s": "%s"`, `%d%s%s is outside the valid range…`, context errors like `parameter "%s" cannot be changed now`). Per-session state with set/reset/RESET ALL, transaction-scoped SET LOCAL stacking (`NewGUCNestLevel`/`AtEOXact_GUC` semantics), source priority (default < file < database < user < client < session), `postgresql.conf` + `postgresql.auto.conf` parsing (`guc-file.l`). Check hooks only for what phase 1 needs (DateStyle, client_encoding, TimeZone name check can be stubbed with a `ponytail:` note).
 - done when: tests cover parsing/formatting/units/errors against values from `upstream/src/test/regress/expected/guc.out`, and a stock-initdb `postgresql.conf` loads with the same SHOW values as stock for every reported parameter.
 
+### P1-4b parser — grammar breadth
+- status: doing (agent p1-grammar2)
+- deps: P1-4
+- owns: crates/parser (grammar, ast)
+- do: extend the grammar toward all of gram.y, in this order: everything `pg_regress` and `test_setup.sql` use (CREATE/DROP/ALTER DATABASE incl. `ALTER DATABASE ... SET`, GRANT/REVOKE, CREATE TABLESPACE, COPY, VACUUM/ANALYZE, CREATE TABLE AS, CREATE INDEX, CREATE FUNCTION incl. SQL-body `RETURN`/`BEGIN ATOMIC`, CREATE TYPE enum/range/composite, CREATE OPERATOR [CLASS], CREATE VIEW, ALTER TABLE basics, REFERENCES/LIKE/PARTITION in CREATE TABLE); then WITH/CTEs, window functions, FILTER, WITHIN GROUP, GROUPING SETS, ON CONFLICT, FOR UPDATE, SELECT INTO, TABLESAMPLE, ROWS FROM; then the remaining statement types by frequency in the regression corpus.
+- done when: the "rejected only by us" count from `tools/stock_check.py` drops from ~3,800 to under 500, with no new mismatches in shared syntax errors.
+
+### P1-16 databases — CREATE/DROP/ALTER DATABASE
+- status: todo
+- deps: P1-9, P1-8c, P1-4b
+- owns: crates/catalog (pg_database, pg_db_role_setting), crates/storage (directory copy), crates/server (glue)
+- do: `CREATE DATABASE ... TEMPLATE template0` (file-copy strategy is fine; stock 19 defaults to WAL_LOG — document), `DROP DATABASE [IF EXISTS]`, `ALTER DATABASE ... SET` stored in pg_db_role_setting and applied at connection start (guc `Source::Database`). Connecting to a missing database → `database "%s" does not exist` FATAL.
+- done when: pg_regress gets past its setup (`DROP DATABASE IF EXISTS regression`, `CREATE DATABASE`, the `ALTER DATABASE ... SET` lines) and starts running test files.
+
 ### P1-13 first regression files pass
 - status: todo
 - deps: P1-8, P1-9, P1-10
@@ -203,6 +217,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-8a server on `crates/guc`; `src/xact.rs` = full TBlockState machine (HOOK fns at bottom for P1-9: start/commit/abort/cleanup + subxact); `src/tcop.rs` = postgres.c flow, SET/SHOW/RESET, extended protocol with real statements/portals. psql session script output byte-identical to stock. Executor hook: `Session::execute` `_ => Err(not_implemented())` arm and `describe_message`. Server now requires `postgresql.conf` in the data dir (ferro-regress.sh runs stock initdb). pg_regress now stops at `DROP DATABASE IF EXISTS` (syntax error) → P1-4b + P1-16.
 - P0-5 `scripts/bench-tpch.sh`: SF1 load 62s, 22 queries 66s total (Q15 34s) on stock, default config, busy machine. `baseline/tpch.md`. Needs FK-column indexes or Q17 runs for hours.
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
 - P0-4 `scripts/bench-pgbench.sh`; provisional numbers in `baseline/pgbench.md` (busy machine).
