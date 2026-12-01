@@ -286,6 +286,20 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let v = tj::funcs::object_keys(str_of(arg(a, 0)))?;
             rows(v.into_iter().map(|k| vec![Some(text(k))]).collect::<Vec<Row>>())
         }),
+        // populate_record_worker with soft errors: false instead of raising
+        "jsonb_populate_record_valid" => Scalar(|cx, a| {
+            let c2 = FnCx {
+                io: cx.io,
+                argtypes: cx.argtypes,
+                rettype: cx.argtypes[0],
+                variadic: false,
+                collation: cx.collation,
+                coldefs: &[],
+                scalar: true,
+            };
+            let ok = populate_record(&c2, a, true, true).is_ok_and(|mut r| r.all(|x| x.is_ok()));
+            Ok(Some(Datum::from_bool(ok)))
+        }),
         "json_populate_record" => Set(|cx, a| populate_record(cx, a, false, true)),
         "jsonb_populate_record" => Set(|cx, a| populate_record(cx, a, true, true)),
         "json_to_record" => Set(|cx, a| populate_record(cx, a, false, false)),

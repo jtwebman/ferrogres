@@ -940,6 +940,21 @@ impl ParseState<'_> {
                         r.args[i].collation(),
                     )
                 }),
+                // a function with OUT parameters (build_function_result_tupdesc_t)
+                Expr::Func(f) => cat.proc(f.funcid).and_then(|p| {
+                    let (modes, types) = (p.proargmodes.as_ref()?, p.proallargtypes.as_ref()?);
+                    let outs: Vec<usize> = (0..modes.len())
+                        .filter(|&i| matches!(modes[i], b'o' | b'b' | b't'))
+                        .collect();
+                    let k = outs.iter().position(|&i| {
+                        p.proargnames
+                            .as_ref()
+                            .and_then(|n| n.get(i))
+                            .is_some_and(|n| n == name)
+                    })?;
+                    let t = types[outs[k]];
+                    Some((k, t, -1, cat.typ(t).map_or(0, |t| t.typcollation)))
+                }),
                 // expandRecordVariable: a column of a subquery that is a ROW
                 Expr::Var(v) => {
                     let p = self.up(v.varlevelsup);
@@ -972,6 +987,26 @@ impl ParseState<'_> {
                     (i, a.atttypid, a.atttypmod, a.attcollation)
                 })
         } else {
+            // `(x).name` also reads as the function call name(x).
+            let fc = ast::FuncCall {
+                funcname: vec![name.to_string()],
+                args: Vec::new(),
+                agg_order: Vec::new(),
+                agg_filter: None,
+                over: None,
+                ignore_nulls: 0,
+                agg_within_group: false,
+                agg_star: false,
+                agg_distinct: false,
+                func_variadic: false,
+                funcformat: CoercionForm::ExplicitCall,
+                location,
+            };
+            if let Ok(e) = self.cx.parse_func(&fc, vec![base.clone()])
+                && !matches!(e, Expr::Aggref(_) | Expr::WindowFunc(_))
+            {
+                return Ok(e);
+            }
             return Err(self.pos(
                 error!(
                     sqlstate::WRONG_OBJECT_TYPE,
