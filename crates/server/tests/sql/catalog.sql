@@ -1,9 +1,7 @@
 -- Catalog queries the query crate (P1-8) runs: rows, RowDescription,
 -- tags and errors must match stock in simple and extended protocol.
--- Mostly crates/query/tests/stock.rs QUERIES. Left out: errors raised by
--- constant expressions (`select 1 / 0`, `select true::text::int4`): stock
--- folds constants while planning, so it fails before RowDescription (simple)
--- or at Bind (extended); our planner has no constant folding yet.
+-- Mostly crates/query/tests/stock.rs QUERIES. Errors raised by constant
+-- expressions (planning, P1-25) are in constfold.sql.
 -- constants, operators, output
 select 1+1;
 select 2.5::float8 * 2;

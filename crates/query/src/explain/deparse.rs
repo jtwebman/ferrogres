@@ -266,6 +266,7 @@ impl<'a> Ex<'a> {
             buf.push_str("NULL");
             if showtype >= 0 {
                 let _ = write!(buf, "::{}", self.type_name(c.consttype, c.consttypmod));
+                self.const_collation(buf, c);
             }
             return;
         };
@@ -309,6 +310,16 @@ impl<'a> Ex<'a> {
         }
         if needlabel || showtype > 0 {
             let _ = write!(buf, "::{}", self.type_name(c.consttype, c.consttypmod));
+        }
+        self.const_collation(buf, c);
+    }
+
+    /// `get_const_collation`: a constant's non-default collation.
+    fn const_collation(&self, buf: &mut String, c: &Const) {
+        if c.constcollid != 0
+            && c.constcollid != self.cat.typ(c.consttype).map_or(0, |t| t.typcollation)
+        {
+            let _ = write!(buf, " COLLATE {}", self.collation_name(c.constcollid));
         }
     }
 

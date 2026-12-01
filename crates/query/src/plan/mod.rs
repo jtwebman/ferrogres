@@ -42,9 +42,12 @@
 //! order when the table is the whole FROM list.
 //!
 //! ponytail: costs drive only that scan choice; no join order search, no
-//! hash/merge joins, no parameterized index scans, constant folding only
-//! of scan quals. EXPLAIN computes the other nodes' costs.
+//! hash/merge joins, no parameterized index scans. EXPLAIN computes the
+//! other nodes' costs. Constant folding (`clauses`) runs before planning
+//! in [`crate::prepare`]; plans made by [`plan`] alone (SQL functions, SPI,
+//! CREATE TABLE AS) only get [`fold_consts`] on scan quals.
 
+pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 mod inherit;
@@ -667,6 +670,19 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 },
             });
         }
+        // A constant FALSE (or NULL) WHERE empties the whole FROM list
+        // (relation_excluded_by_constraints → a dummy rel).
+        if let Some(c) = &child
+            && top_quals.iter().any(is_const_false)
+        {
+            let mut relids = BTreeSet::new();
+            q.jointree
+                .fromlist
+                .iter()
+                .for_each(|n| rels_of(n, &mut relids));
+            child = Some(dummy(c, relids));
+            top_quals.clear();
+        }
         let mut plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
             p.agg(child, top_quals)?
         } else {
@@ -1138,6 +1154,19 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
 }
 
 /// The base relations under a join tree node.
+/// A constant FALSE or NULL qual.
+fn is_const_false(e: &Expr) -> bool {
+    matches!(e, Expr::Const(k) if !k.value.as_ref().is_some_and(|d| d.as_bool()))
+}
+
+/// The empty stand-in for `p`, which reads `relids`.
+fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
+    Plan::Dummy {
+        layout: p.layout(),
+        relids: relids.into_iter().collect(),
+    }
+}
+
 fn rels_of(n: &JoinNode, out: &mut BTreeSet<usize>) {
     match n {
         JoinNode::Rel(r) => {
@@ -1549,17 +1578,21 @@ impl Planner<'_, '_> {
                 if let Some(q) = j.quals.clone() {
                     conjuncts(q, &mut joinqual);
                 }
-                Ok((
-                    Plan::NestLoop {
-                        jointype: j.jointype,
-                        outer: Box::new(outer),
-                        inner: Box::new(inner),
-                        joinqual,
-                        qual: Vec::new(),
-                        params,
-                    },
-                    up,
-                ))
+                let empty = j.jointype == JoinType::Inner && joinqual.iter().any(is_const_false);
+                let join = Plan::NestLoop {
+                    jointype: j.jointype,
+                    outer: Box::new(outer),
+                    inner: Box::new(inner),
+                    joinqual,
+                    qual: Vec::new(),
+                    params,
+                };
+                if empty {
+                    let mut relids = BTreeSet::new();
+                    rels_of(n, &mut relids);
+                    return Ok((dummy(&join, relids), up));
+                }
+                Ok((join, up))
             }
         }
     }

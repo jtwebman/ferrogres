@@ -636,14 +636,8 @@ fn writes() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut script = difftest::split::split(include_str!("sql/writes.sql"));
+    let script = difftest::split::split(include_str!("sql/writes.sql"));
     for extended in [false, true] {
-        if extended {
-            // Stock folds these constants at Bind (P1-25): not yet.
-            script
-                .statements
-                .retain(|s| !s.sql.contains("toolong") && !s.sql.contains("100000"));
-        }
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -907,11 +901,7 @@ fn arrays() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut script = difftest::split::split(include_str!("sql/arrays.sql"));
-    // Stock folds these constants before RowDescription (P1-25).
-    script
-        .statements
-        .retain(|s| !s.sql.contains("/* folded */"));
+    let script = difftest::split::split(include_str!("sql/arrays.sql"));
     for extended in [false, true] {
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
@@ -943,10 +933,7 @@ fn typecmds() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut script = difftest::split::split(include_str!("sql/typecmds.sql"));
-    script
-        .statements
-        .retain(|s| !s.sql.contains("/* folded */"));
+    let script = difftest::split::split(include_str!("sql/typecmds.sql"));
     for extended in [false, true] {
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
@@ -1865,4 +1852,38 @@ fn viewdef() {
         "stock:\n{a}"
     );
     assert!(a == b, "viewdef.sql: {}", first_diff(&a, &b));
+}
+
+/// `sql/constfold.sql` (P1-25: constant folding and planner-time errors)
+/// through `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn constfold() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut script = difftest::split::split(include_str!("sql/constfold.sql"));
+    for extended in [false, true] {
+        if extended {
+            // EXPLAIN's Describe in the extended protocol isn't stock's yet.
+            script.statements.retain(|s| !s.sql.starts_with("explain"));
+        }
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "constfold.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 25, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
 }

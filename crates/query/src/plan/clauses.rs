@@ -1,0 +1,766 @@
+//! Constant folding (optimizer/util/clauses.c `eval_const_expressions`,
+//! prep/prepqual.c `negate_clause`), run on the analyzed and rewritten
+//! query before planning (`preprocess_expression`): immutable calls of
+//! constants are evaluated, strict calls with a NULL constant become NULL,
+//! AND/OR/NOT/CASE/COALESCE/NULLIF lose their constant arms, relabels and
+//! domain coercions without constraints collapse. Evaluation errors
+//! propagate, so `select 1/0` fails while planning, before the row
+//! description, as in stock.
+//!
+//! ponytail: no `expr_is_nonnullable` (NOT NULL columns), no prosupport
+//! simplification, no simplify_aggref; SQL functions are inlined before
+//! this by the `inline` module, so their bodies fold here too.
+
+use crate::exec::ExecCx;
+use crate::exec::expr::{Layout, compile, expand_function_arguments};
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use errors::Result;
+use parser::ast::{BoolExprType, BoolTestType, CoercionForm, NullTestType};
+use storage::Oid;
+use types::{Datum, typoid};
+
+const BOOLEAN_EQUAL_OPERATOR: Oid = 91;
+const BOOLEAN_NOT_EQUAL_OPERATOR: Oid = 85;
+const RECORDOID: Oid = 2249;
+
+/// Fold every expression of `q` and of the queries nested in it.
+pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
+    Ece { cx, case_val: None }.query(q)
+}
+
+struct Ece<'a, 'b> {
+    cx: &'a ExecCx<'b>,
+    /// The constant test value of the CASE being simplified.
+    case_val: Option<Expr>,
+}
+
+fn is_const(e: &Expr) -> bool {
+    matches!(e, Expr::Const(_))
+}
+
+fn is_null_const(e: &Expr) -> bool {
+    matches!(e, Expr::Const(c) if c.value.is_none())
+}
+
+fn bool_const(v: Option<bool>) -> Expr {
+    Expr::Const(Const {
+        consttype: typoid::BOOL,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: 1,
+        value: v.map(Datum::from_bool),
+        location: Loc(-1),
+    })
+}
+
+/// A `make_andclause` / `make_orclause`.
+fn bool_expr(boolop: BoolExprType, args: Vec<Expr>) -> Expr {
+    Expr::Bool(BoolExpr {
+        boolop,
+        args,
+        location: Loc(-1),
+    })
+}
+
+fn make_const(cat: &CatalogSnapshot, typ: Oid, typmod: i32, coll: Oid, v: Option<Datum>) -> Expr {
+    Expr::Const(Const {
+        consttype: typ,
+        consttypmod: typmod,
+        constcollid: coll,
+        constlen: cat.typ(typ).map_or(-1, |t| t.typlen),
+        value: v,
+        location: Loc(-1),
+    })
+}
+
+/// A WHERE / JOIN ON / HAVING qual after folding: `canonicalize_qual`,
+/// and a constant TRUE qual is no qual (`make_ands_implicit`).
+fn qual(q: &mut Option<Expr>) {
+    *q = q.take().map(canonicalize);
+    if let Some(Expr::Const(c)) = q
+        && c.value.as_ref().is_some_and(|d| d.as_bool())
+    {
+        *q = None;
+    }
+}
+
+fn and_args(e: &Expr) -> Option<&[Expr]> {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => Some(&b.args),
+        _ => None,
+    }
+}
+
+/// `pull_ands` / `pull_ors`: flatten nested `op`s.
+fn pull(op: BoolExprType, list: Vec<Expr>) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for e in list {
+        match e {
+            Expr::Bool(b) if b.boolop == op => out.extend(pull(op, b.args)),
+            e => out.push(e),
+        }
+    }
+    out
+}
+
+/// `canonicalize_qual` (`find_duplicate_ors`, prepqual.c) of a WHERE-like
+/// qual: constants in its top AND/OR structure go (NULL counts as FALSE
+/// there), and ORs lose the terms common to all their arms.
+fn canonicalize(e: Expr) -> Expr {
+    let Expr::Bool(b) = e else { return e };
+    let or = match b.boolop {
+        BoolExprType::Or => true,
+        BoolExprType::And => false,
+        BoolExprType::Not => return Expr::Bool(b),
+    };
+    let mut list = Vec::new();
+    for a in b.args {
+        let a = canonicalize(a);
+        if let Expr::Const(c) = &a {
+            match (or, c.value.as_ref().is_some_and(|d| d.as_bool())) {
+                (true, true) => return a,
+                (false, false) => return bool_const(Some(false)),
+                _ => continue,
+            }
+        }
+        list.push(a);
+    }
+    if or {
+        return process_duplicate_ors(pull(BoolExprType::Or, list));
+    }
+    let mut list = pull(BoolExprType::And, list);
+    match list.len() {
+        0 => bool_const(Some(true)),
+        1 => list.pop().expect("one clause"),
+        _ => bool_expr(BoolExprType::And, list),
+    }
+}
+
+/// `process_duplicate_ors`: `(A AND B) OR (A AND C)` is `A AND (B OR C)`.
+fn process_duplicate_ors(mut orlist: Vec<Expr>) -> Expr {
+    match orlist.len() {
+        0 => return bool_const(Some(false)),
+        1 => return orlist.pop().expect("one clause"),
+        _ => {}
+    }
+    let mut reference: Option<&[Expr]> = None;
+    for c in &orlist {
+        match and_args(c) {
+            Some(a) if reference.is_none_or(|r| a.len() < r.len()) => reference = Some(a),
+            Some(_) => {}
+            None => {
+                reference = Some(std::slice::from_ref(c));
+                break;
+            }
+        }
+    }
+    let mut winners: Vec<Expr> = Vec::new();
+    for r in reference.unwrap_or_default() {
+        let win = orlist.iter().all(|c| match and_args(c) {
+            Some(a) => a.contains(r),
+            None => c == r,
+        });
+        if win && !winners.contains(r) {
+            winners.push(r.clone());
+        }
+    }
+    if winners.is_empty() {
+        return bool_expr(BoolExprType::Or, orlist);
+    }
+    let mut neworlist = Vec::new();
+    for c in orlist {
+        let rest: Vec<Expr> = match and_args(&c) {
+            Some(a) => a.iter().filter(|x| !winners.contains(x)).cloned().collect(),
+            None if winners.contains(&c) => Vec::new(),
+            None => vec![c],
+        };
+        match rest.len() {
+            // (A AND B) OR A is just A
+            0 => {
+                neworlist.clear();
+                break;
+            }
+            1 => neworlist.extend(rest),
+            _ => neworlist.push(bool_expr(BoolExprType::And, rest)),
+        }
+    }
+    match neworlist.len() {
+        0 => {}
+        1 => winners.extend(neworlist),
+        _ => winners.push(bool_expr(
+            BoolExprType::Or,
+            pull(BoolExprType::Or, neworlist),
+        )),
+    }
+    if winners.len() == 1 {
+        return winners.pop().expect("one clause");
+    }
+    bool_expr(BoolExprType::And, pull(BoolExprType::And, winners))
+}
+
+/// `applyRelabelType` (nodeFuncs.c).
+fn relabel(arg: Expr, typ: Oid, typmod: i32, coll: Oid, form: CoercionForm, loc: Loc) -> Expr {
+    let mut arg = arg;
+    while let Expr::Relabel(r) = arg {
+        arg = *r.arg;
+    }
+    match arg {
+        Expr::Const(mut c) => {
+            c.consttype = typ;
+            c.consttypmod = typmod;
+            c.constcollid = coll;
+            Expr::Const(c)
+        }
+        a if a.typ() == typ && a.typmod() == typmod && a.collation() == coll => a,
+        a => Expr::Relabel(RelabelType {
+            arg: Box::new(a),
+            resulttype: typ,
+            resulttypmod: typmod,
+            resultcollid: coll,
+            relabelformat: form,
+            location: loc,
+        }),
+    }
+}
+
+/// `negate_clause` (prepqual.c): `NOT e`, simplified.
+fn negate(cat: &CatalogSnapshot, e: Expr) -> Expr {
+    let negator = |opno: Oid| {
+        cat.oper(opno)
+            .map(|o| o.oprnegate)
+            .filter(|&n| n != 0)
+            .and_then(|n| cat.oper(n).map(|o| (n, o.oprcode)))
+    };
+    match e {
+        Expr::Const(c) => bool_const(c.value.map(|d| !d.as_bool())),
+        Expr::Op(mut o) if o.kind == OpKind::Op => match negator(o.opno) {
+            Some((n, f)) => {
+                o.opno = n;
+                o.opfuncid = f;
+                Expr::Op(o)
+            }
+            None => bool_expr(BoolExprType::Not, vec![Expr::Op(o)]),
+        },
+        Expr::ScalarArrayOp(mut s) => match negator(s.opno) {
+            Some((n, f)) => {
+                s.opno = n;
+                s.opfuncid = f;
+                s.use_or = !s.use_or;
+                Expr::ScalarArrayOp(s)
+            }
+            None => bool_expr(BoolExprType::Not, vec![Expr::ScalarArrayOp(s)]),
+        },
+        Expr::Bool(b) => match b.boolop {
+            BoolExprType::And | BoolExprType::Or => {
+                let op = if b.boolop == BoolExprType::And {
+                    BoolExprType::Or
+                } else {
+                    BoolExprType::And
+                };
+                bool_expr(op, b.args.into_iter().map(|a| negate(cat, a)).collect())
+            }
+            BoolExprType::Not => b.args.into_iter().next().expect("NOT has one argument"),
+        },
+        Expr::NullTest(mut n) if !n.argisrow => {
+            n.nulltesttype = match n.nulltesttype {
+                NullTestType::IsNull => NullTestType::IsNotNull,
+                NullTestType::IsNotNull => NullTestType::IsNull,
+            };
+            Expr::NullTest(n)
+        }
+        Expr::BooleanTest(mut b) => {
+            use BoolTestType::*;
+            b.booltesttype = match b.booltesttype {
+                IsTrue => IsNotTrue,
+                IsNotTrue => IsTrue,
+                IsFalse => IsNotFalse,
+                IsNotFalse => IsFalse,
+                IsUnknown => IsNotUnknown,
+                IsNotUnknown => IsUnknown,
+            };
+            Expr::BooleanTest(b)
+        }
+        e => bool_expr(BoolExprType::Not, vec![e]),
+    }
+}
+
+impl Ece<'_, '_> {
+    fn cat(&self) -> &CatalogSnapshot {
+        self.cx.io.cat
+    }
+
+    fn query(&mut self, q: &mut Query) -> Result<()> {
+        let saved = self.case_val.take();
+        for c in &mut q.cte_list {
+            self.query(&mut c.query)?;
+        }
+        for e in q.exprs_mut() {
+            self.fold_mut(e)?;
+        }
+        if let Some(oc) = &mut q.on_conflict {
+            for (_, e) in &mut oc.set {
+                self.fold_mut(e)?;
+            }
+            if let Some(w) = &mut oc.where_clause {
+                self.fold_mut(w)?;
+            }
+            qual(&mut oc.where_clause);
+        }
+        fn join_quals(n: &mut JoinNode) {
+            if let JoinNode::Join(j) = n {
+                join_quals(&mut j.larg);
+                join_quals(&mut j.rarg);
+                qual(&mut j.quals);
+            }
+        }
+        q.jointree.fromlist.iter_mut().for_each(join_quals);
+        qual(&mut q.jointree.quals);
+        qual(&mut q.having_qual);
+        for rte in &mut q.rtable {
+            if let RteKind::Subquery(sq) = &mut rte.kind {
+                self.query(sq)?;
+            }
+        }
+        self.case_val = saved;
+        Ok(())
+    }
+
+    fn fold_mut(&mut self, e: &mut Expr) -> Result<()> {
+        let x = std::mem::replace(e, bool_const(None));
+        *e = self.fold(x)?;
+        Ok(())
+    }
+
+    fn fold_all(&mut self, args: Vec<Expr>) -> Result<Vec<Expr>> {
+        args.into_iter().map(|a| self.fold(a)).collect()
+    }
+
+    /// `evaluate_expr`: run `e` (all constant inputs) now. An expression
+    /// the executor can't compile is left for execution to report.
+    fn evaluate(&self, e: Expr) -> Result<Expr> {
+        let cat = self.cat();
+        let Ok(st) = compile(cat, &e, &Layout::new()) else {
+            return Ok(e);
+        };
+        let v = st.eval(&[], self.cx, None)?;
+        Ok(make_const(cat, e.typ(), e.typmod(), e.collation(), v))
+    }
+
+    fn immutable(&self, f: Oid) -> bool {
+        self.cat().proc(f).is_some_and(|p| p.provolatile == b'i')
+    }
+
+    /// `evaluate_function`: `node` is a call of `funcid` with (simplified)
+    /// `args`; a constant if it can be computed now.
+    fn eval_function(&self, funcid: Oid, args: &[Expr], node: Expr) -> Result<Expr> {
+        let Some(p) = self.cat().proc(funcid) else {
+            return Ok(node);
+        };
+        if p.proretset || p.prorettype == RECORDOID {
+            return Ok(node);
+        }
+        if p.proisstrict && args.iter().any(is_null_const) {
+            let (t, m, c) = (node.typ(), node.typmod(), node.collation());
+            return Ok(make_const(self.cat(), t, m, c, None));
+        }
+        if !args.iter().all(is_const) || p.provolatile != b'i' {
+            return Ok(node);
+        }
+        self.evaluate(node)
+    }
+
+    /// `eval_const_expressions_mutator`.
+    fn fold(&mut self, e: Expr) -> Result<Expr> {
+        Ok(match e {
+            Expr::Var(_)
+            | Expr::Const(_)
+            | Expr::Param(_)
+            | Expr::CoerceToDomainValue(_)
+            | Expr::SqlValueFunction(_)
+            | Expr::NextValue(_)
+            | Expr::SubPlan(_) => e,
+            Expr::CaseTest(_) => self.case_val.clone().unwrap_or(e),
+            Expr::NamedArg(mut n) => {
+                n.arg = self.fold(n.arg)?;
+                Expr::NamedArg(n)
+            }
+            Expr::SubLink(mut s) => {
+                if let Some(t) = s.testexpr.take() {
+                    s.testexpr = Some(self.fold(t)?);
+                }
+                self.query(&mut s.subselect)?;
+                Expr::SubLink(s)
+            }
+            Expr::Func(mut f) => {
+                let nargs = self.cat().proc(f.funcid).map_or(0, |p| p.pronargs as usize);
+                if f.args.len() < nargs || f.args.iter().any(|a| matches!(a, Expr::NamedArg(_))) {
+                    f.args = expand_function_arguments(self.cat(), &f)?;
+                }
+                f.args = self.fold_all(std::mem::take(&mut f.args))?;
+                let (id, args) = (f.funcid, f.args.clone());
+                self.eval_function(id, &args, Expr::Func(f))?
+            }
+            Expr::Op(mut o) => {
+                o.args = self.fold_all(std::mem::take(&mut o.args))?;
+                match o.kind {
+                    OpKind::Op => self.fold_op(o)?,
+                    OpKind::Distinct => self.fold_distinct(o)?,
+                    OpKind::NullIf => {
+                        if o.args.iter().any(is_null_const) {
+                            let tm = o.args[0].typmod();
+                            let a = o.args.swap_remove(0);
+                            relabel(
+                                a,
+                                o.opresulttype,
+                                tm,
+                                o.opcollid,
+                                CoercionForm::ImplicitCast,
+                                Loc(-1),
+                            )
+                        } else if o.args.iter().all(is_const) && self.immutable(o.opfuncid) {
+                            self.evaluate(Expr::Op(o))?
+                        } else {
+                            Expr::Op(o)
+                        }
+                    }
+                }
+            }
+            Expr::ScalarArrayOp(mut s) => {
+                s.args = self.fold_all(std::mem::take(&mut s.args))?;
+                if s.args.iter().all(is_const) && self.immutable(s.opfuncid) {
+                    self.evaluate(Expr::ScalarArrayOp(s))?
+                } else {
+                    Expr::ScalarArrayOp(s)
+                }
+            }
+            Expr::Bool(b) => match b.boolop {
+                BoolExprType::Not => {
+                    let a = b.args.into_iter().next().expect("NOT has one argument");
+                    let a = self.fold(a)?;
+                    negate(self.cat(), a)
+                }
+                op => self.fold_and_or(op, b.args)?,
+            },
+            Expr::Relabel(r) => {
+                let a = self.fold(*r.arg)?;
+                relabel(
+                    a,
+                    r.resulttype,
+                    r.resulttypmod,
+                    r.resultcollid,
+                    r.relabelformat,
+                    r.location,
+                )
+            }
+            Expr::Collate(c) => {
+                let a = self.fold(*c.arg)?;
+                let (t, m) = (a.typ(), a.typmod());
+                relabel(a, t, m, c.coll_oid, CoercionForm::ImplicitCast, c.location)
+            }
+            Expr::CoerceViaIO(mut c) => {
+                *c.arg = self.fold(*c.arg)?;
+                let cat = self.cat();
+                let out = cat.typ(c.arg.typ()).map_or(0, |t| t.typoutput);
+                let inp = cat.typ(c.resulttype).map_or(0, |t| t.typinput);
+                let strict = |f| cat.proc(f).is_some_and(|p| p.proisstrict);
+                match &*c.arg {
+                    Expr::Const(k) if k.value.is_none() && strict(out) && strict(inp) => {
+                        make_const(cat, c.resulttype, -1, c.resultcollid, None)
+                    }
+                    Expr::Const(_) if self.immutable(out) && self.immutable(inp) => {
+                        self.evaluate(Expr::CoerceViaIO(c))?
+                    }
+                    _ => Expr::CoerceViaIO(c),
+                }
+            }
+            Expr::ArrayCoerce(mut a) => {
+                *a.arg = self.fold(*a.arg)?;
+                let saved = self.case_val.take();
+                *a.elemexpr = self.fold(*a.elemexpr)?;
+                self.case_val = saved;
+                if is_const(&a.arg)
+                    && !matches!(*a.elemexpr, Expr::CoerceToDomain(_))
+                    && crate::inline::volatility(self.cat(), &a.elemexpr) == b'i'
+                {
+                    self.evaluate(Expr::ArrayCoerce(a))?
+                } else {
+                    Expr::ArrayCoerce(a)
+                }
+            }
+            Expr::Case(c) => self.fold_case(c)?,
+            Expr::Coalesce(c) => {
+                let mut args = Vec::new();
+                for a in c.args {
+                    let a = self.fold(a)?;
+                    match &a {
+                        Expr::Const(k) if k.value.is_none() => continue,
+                        Expr::Const(_) => {
+                            args.push(a);
+                            break;
+                        }
+                        _ => args.push(a),
+                    }
+                }
+                match args.len() {
+                    0 => make_const(self.cat(), c.coalescetype, -1, c.coalescecollid, None),
+                    1 => {
+                        let a = args.pop().expect("one argument");
+                        let tm = a.typmod();
+                        relabel(
+                            a,
+                            c.coalescetype,
+                            tm,
+                            c.coalescecollid,
+                            CoercionForm::ImplicitCast,
+                            Loc(-1),
+                        )
+                    }
+                    _ => Expr::Coalesce(CoalesceExpr { args, ..c }),
+                }
+            }
+            e @ (Expr::Array(_) | Expr::MinMax(_) | Expr::SubscriptingRef(_)) => {
+                let mut e = e;
+                for c in e.children_mut() {
+                    self.fold_mut(c)?;
+                }
+                if e.children().into_iter().all(is_const) {
+                    self.evaluate(e)?
+                } else {
+                    e
+                }
+            }
+            Expr::NullTest(mut n) => {
+                *n.arg = self.fold(*n.arg)?;
+                match &*n.arg {
+                    Expr::Const(k) if !n.argisrow => bool_const(Some(match n.nulltesttype {
+                        NullTestType::IsNull => k.value.is_none(),
+                        NullTestType::IsNotNull => k.value.is_some(),
+                    })),
+                    _ => Expr::NullTest(n),
+                }
+            }
+            Expr::BooleanTest(mut b) => {
+                *b.arg = self.fold(*b.arg)?;
+                match &*b.arg {
+                    Expr::Const(k) => {
+                        let v = k.value.as_ref().map(|d| d.as_bool());
+                        use BoolTestType::*;
+                        bool_const(Some(match b.booltesttype {
+                            IsTrue => v == Some(true),
+                            IsNotTrue => v != Some(true),
+                            IsFalse => v == Some(false),
+                            IsNotFalse => v != Some(false),
+                            IsUnknown => v.is_none(),
+                            IsNotUnknown => v.is_some(),
+                        }))
+                    }
+                    _ => Expr::BooleanTest(b),
+                }
+            }
+            Expr::CoerceToDomain(mut d) => {
+                *d.arg = self.fold(*d.arg)?;
+                let (notnull, checks) =
+                    crate::exec::expr::domain_constraints(self.cat(), d.resulttype)?;
+                if !notnull && checks.is_empty() {
+                    relabel(
+                        *d.arg,
+                        d.resulttype,
+                        d.resulttypmod,
+                        d.resultcollid,
+                        d.coercionformat,
+                        d.location,
+                    )
+                } else {
+                    Expr::CoerceToDomain(d)
+                }
+            }
+            Expr::Aggref(mut a) => {
+                for t in &mut a.args {
+                    self.fold_mut(&mut t.expr)?;
+                }
+                if let Some(f) = &mut a.aggfilter {
+                    self.fold_mut(f)?;
+                }
+                Expr::Aggref(a)
+            }
+            // ponytail: folds the argument only; stock also folds a FieldSelect of a
+            // constant ROW/record (needs record deform here).
+            Expr::FieldSelect(mut f) => {
+                self.fold_mut(&mut f.arg)?;
+                Expr::FieldSelect(f)
+            }
+            Expr::WindowFunc(mut w) => {
+                w.args = self.fold_all(std::mem::take(&mut w.args))?;
+                if let Some(f) = &mut w.aggfilter {
+                    self.fold_mut(f)?;
+                }
+                Expr::WindowFunc(w)
+            }
+        })
+    }
+
+    fn fold_op(&mut self, o: OpExpr) -> Result<Expr> {
+        if o.opretset {
+            return Ok(Expr::Op(o));
+        }
+        let (f, args) = (o.opfuncid, o.args.clone());
+        let e = self.eval_function(f, &args, Expr::Op(o))?;
+        let Expr::Op(o) = e else { return Ok(e) };
+        // simplify_boolean_equality: `x = true` is `x`, `x = false` is `NOT x`
+        if (o.opno == BOOLEAN_EQUAL_OPERATOR || o.opno == BOOLEAN_NOT_EQUAL_OPERATOR)
+            && o.args.len() == 2
+        {
+            let mut args = o.args.clone();
+            let k = if is_const(&args[0]) {
+                Some(args.remove(0))
+            } else if is_const(&args[1]) {
+                args.pop()
+            } else {
+                None
+            };
+            if let Some(Expr::Const(k)) = k {
+                let other = args.pop().expect("two arguments");
+                let v = k.value.is_some_and(|d| d.as_bool());
+                return Ok(if v == (o.opno == BOOLEAN_EQUAL_OPERATOR) {
+                    other
+                } else {
+                    negate(self.cat(), other)
+                });
+            }
+        }
+        Ok(Expr::Op(o))
+    }
+
+    /// `IS DISTINCT FROM`: constant inputs fold; a NULL constant against a
+    /// (maybe nullable) expression becomes `IS NOT NULL`.
+    fn fold_distinct(&mut self, o: OpExpr) -> Result<Expr> {
+        let nulls = o.args.iter().filter(|a| is_null_const(a)).count();
+        if o.args.iter().all(is_const) {
+            if nulls == o.args.len() {
+                return Ok(bool_const(Some(false)));
+            }
+            if nulls > 0 {
+                return Ok(bool_const(Some(true)));
+            }
+            if !self.immutable(o.opfuncid) {
+                return Ok(Expr::Op(o));
+            }
+            let eq = Expr::Op(OpExpr {
+                kind: OpKind::Op,
+                ..o.clone()
+            });
+            return Ok(match self.evaluate(eq)? {
+                Expr::Const(c) => bool_const(c.value.map(|d| !d.as_bool())),
+                _ => Expr::Op(o),
+            });
+        }
+        if nulls > 0 {
+            let loc = o.location;
+            let arg = o
+                .args
+                .into_iter()
+                .find(|a| !is_const(a))
+                .expect("a non-constant argument");
+            return self.fold(Expr::NullTest(NullTest {
+                arg: Box::new(arg),
+                nulltesttype: NullTestType::IsNotNull,
+                argisrow: false,
+                location: loc,
+            }));
+        }
+        Ok(Expr::Op(o))
+    }
+
+    /// `simplify_and_arguments` / `simplify_or_arguments` and the AND/OR
+    /// cases: nested ANDs (ORs) are flattened; for AND a TRUE input is
+    /// dropped and FALSE decides the result (OR: the other way round); one
+    /// NULL input is kept.
+    fn fold_and_or(&mut self, op: BoolExprType, args: Vec<Expr>) -> Result<Expr> {
+        let and = op == BoolExprType::And;
+        let mut todo: std::collections::VecDeque<Expr> = args.into();
+        let (mut out, mut have_null) = (Vec::new(), false);
+        while let Some(a) = todo.pop_front() {
+            let a = match a {
+                Expr::Bool(b) if b.boolop == op => {
+                    b.args.into_iter().rev().for_each(|x| todo.push_front(x));
+                    continue;
+                }
+                a => self.fold(a)?,
+            };
+            match a {
+                Expr::Bool(b) if b.boolop == op => {
+                    b.args.into_iter().rev().for_each(|x| todo.push_front(x));
+                }
+                Expr::Const(c) => match c.value {
+                    None => have_null = true,
+                    Some(d) if d.as_bool() != and => return Ok(bool_const(Some(!and))),
+                    Some(_) => {}
+                },
+                a => out.push(a),
+            }
+        }
+        if have_null {
+            out.push(bool_const(None));
+        }
+        Ok(match out.len() {
+            0 => bool_const(Some(and)),
+            1 => out.pop().expect("one argument"),
+            _ => bool_expr(op, out),
+        })
+    }
+
+    fn fold_case(&mut self, c: CaseExpr) -> Result<Expr> {
+        let typmod = Expr::Case(c.clone()).typmod();
+        let mut arg = match c.arg {
+            Some(a) => Some(Box::new(self.fold(*a)?)),
+            None => None,
+        };
+        let saved = self.case_val.take();
+        if arg.as_deref().is_some_and(is_const) {
+            self.case_val = arg.take().map(|a| *a);
+        }
+        let mut whens = Vec::new();
+        let mut defresult = None;
+        for w in c.args {
+            let cond = self.fold(w.expr)?;
+            let always = match &cond {
+                Expr::Const(k) if !k.value.as_ref().is_some_and(|d| d.as_bool()) => continue,
+                Expr::Const(_) => true,
+                _ => false,
+            };
+            let result = self.fold(w.result)?;
+            if always {
+                defresult = Some(result);
+                break;
+            }
+            whens.push(CaseWhen {
+                expr: cond,
+                result,
+                location: w.location,
+            });
+        }
+        let defresult = match defresult {
+            Some(d) => d,
+            None => self.fold(*c.defresult)?,
+        };
+        self.case_val = saved;
+        Ok(if whens.is_empty() {
+            relabel(
+                defresult,
+                c.casetype,
+                typmod,
+                c.casecollid,
+                CoercionForm::ImplicitCast,
+                Loc(-1),
+            )
+        } else {
+            Expr::Case(CaseExpr {
+                arg,
+                args: whens,
+                defresult: Box::new(defresult),
+                ..c
+            })
+        })
+    }
+}

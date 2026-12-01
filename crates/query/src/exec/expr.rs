@@ -454,7 +454,10 @@ pub fn expand_function_arguments(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<
 /// `ExecInitExpr`.
 /// A domain's NOT NULL and CHECK constraints, its base domains' first
 /// (typcache.c `load_domaintype_info`), each level's by name.
-fn domain_constraints(cat: &CatalogSnapshot, typ: Oid) -> Result<(bool, Vec<(String, Expr)>)> {
+pub(crate) fn domain_constraints(
+    cat: &CatalogSnapshot,
+    typ: Oid,
+) -> Result<(bool, Vec<(String, Expr)>)> {
     let mut notnull = false;
     let mut out = Vec::new();
     let mut t = typ;

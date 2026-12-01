@@ -1334,6 +1334,14 @@ pub enum Plan {
         apprelid: usize,
         cols: Vec<i16>,
     },
+    /// A scan or join proven empty by a constant FALSE qual (a dummy rel;
+    /// stock's Result of `RESULT_TYPE_SCAN` / `RESULT_TYPE_JOIN`): returns
+    /// no rows. `layout` is what the replaced plan returned, `relids` the
+    /// relations it read (EXPLAIN's "Replaces:").
+    Dummy {
+        layout: Vec<(usize, i16)>,
+        relids: Vec<usize>,
+    },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
     /// (nodeSetOp.c, sorted strategy).
     SetOp {
@@ -1540,6 +1548,7 @@ impl Plan {
             Plan::Append { apprelid, cols, .. } if *apprelid > 0 => {
                 cols.iter().map(|&a| (*apprelid, a)).collect()
             }
+            Plan::Dummy { layout, .. } => layout.clone(),
             _ => Vec::new(),
         }
     }

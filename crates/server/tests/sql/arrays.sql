@@ -3,7 +3,7 @@
 -- and int[]/text[]/numeric[] columns written by INSERT/UPDATE and read
 -- back. Compared with stock statement by statement. `/* folded */`:
 -- stock raises the error while folding constants, before RowDescription
--- (P1-25); the test leaves these out (psql output matches).
+-- (P1-25).
 
 -- literals
 select '{1,2,3}'::int[], '{1,NULL,3}'::int4[], '{}'::text[], '{{a,b},{c,d}}'::text[];
