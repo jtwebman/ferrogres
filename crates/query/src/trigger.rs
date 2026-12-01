@@ -1028,6 +1028,9 @@ impl AfterEvent {
     }
 }
 
+/// SET CONSTRAINTS name: (constraint OID, deferred).
+type ByCon = Vec<(Oid, bool)>;
+
 /// The deferred after-trigger events of a transaction and its SET
 /// CONSTRAINTS state (`afterTriggers.events`, `afterTriggers.state`).
 #[derive(Default)]
@@ -1042,10 +1045,10 @@ pub(crate) struct Deferred {
     /// SET CONSTRAINTS ALL.
     all: Option<bool>,
     /// SET CONSTRAINTS name: (constraint OID, deferred).
-    by_con: Vec<(Oid, bool)>,
+    by_con: ByCon,
     /// The SET CONSTRAINTS state before a subtransaction first changed
     /// it (`trans_stack[].state`), back when that rolls back.
-    saved: Vec<(storage::SubTransactionId, Option<bool>, Vec<(Oid, bool)>)>,
+    saved: Vec<(storage::SubTransactionId, Option<bool>, ByCon)>,
 }
 
 impl Deferred {
