@@ -36,8 +36,7 @@ fn view_options(defs: &[ast::DefElem]) -> Result<Vec<String>> {
                 }
             }
             "check_option" => {
-                if !value.eq_ignore_ascii_case("local") && !value.eq_ignore_ascii_case("cascaded")
-                {
+                if !value.eq_ignore_ascii_case("local") && !value.eq_ignore_ascii_case("cascaded") {
                     return Err(error!(
                         sqlstate::INVALID_PARAMETER_VALUE,
                         "invalid value for enum option \"%s\": %s", &d.defname, &value
@@ -95,9 +94,7 @@ pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static
         f
     });
     if srf {
-        return Some(
-            "Views that return set-returning functions are not automatically updatable.",
-        );
+        return Some("Views that return set-returning functions are not automatically updatable.");
     }
     const SINGLE: &str =
         "Views that do not select from a single table or view are not automatically updatable.";
@@ -113,7 +110,12 @@ pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static
     ) {
         return Some(SINGLE);
     }
-    if check_cols && !q.target_list.iter().any(|t| col_updatable(rti, t).is_none()) {
+    if check_cols
+        && !q
+            .target_list
+            .iter()
+            .any(|t| col_updatable(rti, t).is_none())
+    {
         return Some("Views that have no updatable columns are not automatically updatable.");
     }
     None
@@ -298,8 +300,7 @@ pub(crate) fn create_view(
         ));
     }
     let mut q = crate::analyze::analyze(cx, &stmt.query)?;
-    if q
-        .cte_list
+    if q.cte_list
         .iter()
         .any(|c| c.query.command_type != CmdType::Select)
     {
@@ -393,7 +394,10 @@ pub(crate) fn create_view(
                 sqlstate::INDETERMINATE_COLLATION,
                 "could not determine which collation to use for view column \"%s\"", &name
             )
-            .hint("Use the COLLATE clause to set the collation explicitly.", vec![]));
+            .hint(
+                "Use the COLLATE clause to set the collation explicitly.",
+                vec![],
+            ));
         }
         columns.push(ColumnDef {
             name,
@@ -485,7 +489,9 @@ pub(crate) fn create_view(
         let cur = snap.as_ref().unwrap_or(cat);
         let next = cur.set_reloptions(ctx.xact, relid, &options)?;
         ctx.xact.command_counter_increment()?;
-        return Ok(Some(next.replace_view_query(ctx.xact, relid, &action, &refs)?));
+        return Ok(Some(
+            next.replace_view_query(ctx.xact, relid, &action, &refs)?,
+        ));
     }
     let def = CreateTable {
         name: rv.relname.clone(),

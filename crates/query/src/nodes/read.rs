@@ -1316,7 +1316,6 @@ pub(crate) fn map_query_vars(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::super::out::{list_to_string, node_to_string};

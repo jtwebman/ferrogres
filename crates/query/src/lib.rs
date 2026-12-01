@@ -84,14 +84,14 @@ pub mod explain;
 pub mod funccmds;
 mod inherit;
 mod inline;
-mod rewrite;
 pub mod nodes;
 pub mod plan;
+mod rewrite;
 pub mod spi;
 mod tablecmds;
-mod view;
 pub mod utility;
 mod vacuum;
+mod view;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};

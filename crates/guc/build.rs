@@ -47,11 +47,16 @@ fn main() {
 
     // config_group_names (pg_settings.category).
     let groups: HashMap<&str, String> = {
-        let start = csrc.find("config_group_names[] =").expect("config_group_names");
+        let start = csrc
+            .find("config_group_names[] =")
+            .expect("config_group_names");
         let body = &csrc[start..start + csrc[start..].find("};").unwrap()];
         body.lines()
             .filter_map(|l| {
-                let (k, v) = l.trim().strip_prefix('[')?.split_once("] = gettext_noop(\"")?;
+                let (k, v) = l
+                    .trim()
+                    .strip_prefix('[')?
+                    .split_once("] = gettext_noop(\"")?;
                 Some((k, c_unescape(v.rsplit_once("\")")?.0)))
             })
             .collect()

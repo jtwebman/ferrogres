@@ -749,7 +749,11 @@ impl CatalogSnapshot {
     /// Returns the new table's OID and a snapshot with the new rows. Call
     /// `command_counter_increment` afterwards like after any statement; on
     /// abort the files are removed and the old snapshot still holds.
-    pub fn create_table(&self, x: &Transaction, def: &CreateTable) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn create_table(
+        &self,
+        x: &Transaction,
+        def: &CreateTable,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let (relid, rows) = self.create_relation(x, def, b'r')?;
         Ok((relid, CatalogSnapshot::new(self.db, rows)))
     }
@@ -1295,7 +1299,11 @@ impl CatalogSnapshot {
                 sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
                 "cannot drop %s because other objects depend on it",
                 Arg::Msg(Msg {
-                    id: if rel.relkind == b'v' { "view %s" } else { "table %s" },
+                    id: if rel.relkind == b'v' {
+                        "view %s"
+                    } else {
+                        "table %s"
+                    },
                     args: vec![Arg::from(&relname)],
                 })
             )

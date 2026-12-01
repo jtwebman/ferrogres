@@ -800,7 +800,10 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
             s.push_str(" :rarg ");
             join_node(s, &j.rarg, q, at);
             s.push_str(" :usingClause <> :join_using_alias <> :quals ");
-            let inside = at.get(j.rtindex).and_then(|a| a.as_ref()).map(|a| a.0.clone());
+            let inside = at
+                .get(j.rtindex)
+                .and_then(|a| a.as_ref())
+                .map(|a| a.0.clone());
             let saved = std::mem::replace(s.levels.last_mut().unwrap(), inside.unwrap_or_default());
             opt(s, j.quals.as_ref());
             *s.levels.last_mut().unwrap() = saved;
@@ -846,9 +849,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     let mut q = std::borrow::Cow::Borrowed(q);
     // The GROUP range table entry (parseCheckAggregates).
     let groups: Vec<&TargetEntry> = (q.group_clause.iter())
-        .filter_map(|g| {
-            (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref)
-        })
+        .filter_map(|g| (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref))
         .collect();
     let group = (!groups.is_empty()).then(|| {
         let exprs: Vec<Expr> = groups.iter().map(|t| t.expr.clone()).collect();
@@ -928,7 +929,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         }
         true
     });
-    let write = matches!(q.command_type, CmdType::Insert | CmdType::Update | CmdType::Delete);
+    let write = matches!(
+        q.command_type,
+        CmdType::Insert | CmdType::Update | CmdType::Delete
+    );
     let leaves: Vec<usize> = match &q.set_operations {
         Some(op) => {
             fn walk(c: &SetOpChild, out: &mut Vec<usize>) {
@@ -1063,7 +1067,12 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     s.push_str(" :coltypmods ");
                     oids(s, 'i', coltypmods);
                     let colls: Vec<Oid> = (0..coltypes.len())
-                        .map(|c| lists.first().and_then(|l| l.get(c)).map_or(0, Expr::collation))
+                        .map(|c| {
+                            lists
+                                .first()
+                                .and_then(|l| l.get(c))
+                                .map_or(0, Expr::collation)
+                        })
                         .collect();
                     s.push_str(" :colcollations ");
                     oids(s, 'o', &colls);
@@ -1093,7 +1102,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     oids(s, 'o', co);
                 }
             }
-            w!(" :lateral false :inFromCl {} :securityQuals <>}}", b(in_from));
+            w!(
+                " :lateral false :inFromCl {} :securityQuals <>}}",
+                b(in_from)
+            );
         }
         if let Some((exprs, names)) = &group {
             if !q.rtable.is_empty() {

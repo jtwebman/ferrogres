@@ -214,7 +214,7 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
     let name = cat.rel(relid).map_or("", |r| &r.relname);
     let e = match cmd {
         CmdType::Insert => error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot insert into view \"%s\"", name
         )
         .hint(
@@ -222,7 +222,7 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
             vec![],
         ),
         CmdType::Update => error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot update view \"%s\"", name
         )
         .hint(
@@ -230,7 +230,7 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
             vec![],
         ),
         _ => error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot delete from view \"%s\"", name
         )
         .hint(
@@ -247,7 +247,12 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
 /// expressions it computes them with, and UPDATE/DELETE get its WHERE.
 // ponytail: WITH CHECK OPTION isn't enforced (needs the executor's
 // WithCheckOption); security_barrier is ignored.
-fn rewrite_target_view(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query, rti: usize) -> Result<()> {
+fn rewrite_target_view(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    q: &mut Query,
+    rti: usize,
+) -> Result<()> {
     use crate::nodes::read::{level_copy, map_query_vars, map_vars};
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
         unreachable!("view target is a relation")
@@ -289,7 +294,11 @@ fn rewrite_target_view(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query, rt
     };
     // The view columns a command assigns, checked updatable.
     let assigned: Vec<(i16, Expr)> = match q.command_type {
-        CmdType::Insert => q.target_list.iter().map(|t| (t.resno, t.expr.clone())).collect(),
+        CmdType::Insert => q
+            .target_list
+            .iter()
+            .map(|t| (t.resno, t.expr.clone()))
+            .collect(),
         CmdType::Update => (q.target_list.iter())
             .filter(|t| {
                 !t.resjunk
@@ -383,7 +392,10 @@ fn rewrite_target_view(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query, rt
     };
     let mut tl = Vec::new();
     for a in &attrs {
-        let given = assigned.iter().find(|s| s.0 == a.attnum).map(|s| s.1.clone());
+        let given = assigned
+            .iter()
+            .find(|s| s.0 == a.attnum)
+            .map(|s| s.1.clone());
         let e = match (q.command_type, given) {
             (_, Some(e)) => Some(e),
             (CmdType::Insert, None) if !a.attisdropped => cx.column_default(a)?,

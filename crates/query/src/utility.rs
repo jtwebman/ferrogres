@@ -830,10 +830,7 @@ fn drop_table(
         let rel = cat.rel(relid).unwrap();
         // RangeVarCallbackForDropRelation
         if view && rel.relkind != b'v' {
-            let mut e = error!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "\"%s\" is not a view", relname
-            );
+            let mut e = error!(sqlstate::WRONG_OBJECT_TYPE, "\"%s\" is not a view", relname);
             if let Some(h) = wrong_kind_hint(rel.relkind) {
                 e = e.hint(h, vec![]);
             }

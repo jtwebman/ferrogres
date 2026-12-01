@@ -396,10 +396,11 @@ fn show_all_settings(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
             let out = r.into_iter().enumerate().map(|(i, v)| {
                 v.map(|v| match i {
                     11 => {
-                        let items: Vec<Datum> = (v.trim_start_matches("{\"").trim_end_matches("\"}"))
-                            .split("\",\"")
-                            .map(|s| text(s.as_bytes().to_vec()))
-                            .collect();
+                        let items: Vec<Datum> =
+                            (v.trim_start_matches("{\"").trim_end_matches("\"}"))
+                                .split("\",\"")
+                                .map(|s| text(s.as_bytes().to_vec()))
+                                .collect();
                         catalog::make_array(types::typoid::TEXT, 1, &items, -1, b'i')
                     }
                     15 => Datum::from_i32(v.parse().unwrap_or(0)),
