@@ -967,7 +967,8 @@ fn create_function(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<CatalogSnapshot> {
-    let cat = cx.cat;
+    let mut shell_snap = None;
+    let mut cat = cx.cat;
     // QualifiedNameGetCreationNamespace
     let names: Vec<&str> = s.funcname.iter().map(String::as_str).collect();
     let (schema, funcname) = cat.deconstruct_qualified_name(&names)?;
@@ -1140,14 +1141,29 @@ fn create_function(
                     && rt.array_bounds.is_empty()
                     && rt.typmods.is_empty()
                     && (lang_oid == INTERNAL_LANGUAGE_ID || lang_oid == C_LANGUAGE_ID);
-                if shell {
-                    return Err(crate::analyze::not_supported("shell types"));
+                if !shell {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type \"%s\" does not exist",
+                        type_name_to_string(rt)
+                    ));
                 }
-                return Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "type \"%s\" does not exist",
-                    type_name_to_string(rt)
-                ));
+                // a function returning an undefined type makes a shell
+                // (compute_return_type)
+                let (ns, name) = crate::typecmds::creation_namespace(cx, &rt.names)?;
+                notices.push(
+                    report!(
+                        Notice,
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type \"%s\" is not yet defined",
+                        name.as_str()
+                    )
+                    .detail("Creating a shell type definition.", vec![]),
+                );
+                let (oid, snap) = cat.create_shell_type(ctx.xact, &name, ns, ctx.role)?;
+                cat = shell_snap.insert(snap);
+                ctx.xact.command_counter_increment()?;
+                oid
             }
         };
         if params.required != 0 && t != params.required {
@@ -1562,6 +1578,8 @@ fn validate(
                 REGRESS_SYMBOLS.contains(&p.prosrc.as_str())
             } else if contrib::is_module(module) {
                 contrib::lookup(module, &p.prosrc).is_some()
+                    || (module == "pg_trgm"
+                        && (p.prosrc == "set_limit" || contrib::trgm_guc_fn(&p.prosrc).is_some()))
             } else {
                 return Err(error!(
                     sqlstate::UNDEFINED_FILE,

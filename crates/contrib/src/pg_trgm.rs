@@ -335,7 +335,9 @@ pub fn lookup(symbol: &str) -> Option<Builtin> {
         | "gin_extract_value_trgm"
         | "gin_extract_query_trgm"
         | "gin_trgm_consistent"
-        | "gin_trgm_triconsistent" => unsupported,
+        | "gin_trgm_triconsistent"
+        | "gtrgm_options"
+        | "gin_extract_trgm" => unsupported,
         _ => return None,
     })
 }
