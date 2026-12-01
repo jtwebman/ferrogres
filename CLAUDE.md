@@ -57,3 +57,9 @@ At most three agents work at once.
   running server; prints `passed/total`. Stock passes 243/243.
 - `scripts/ferro-direct.sh [--save]` — secondary metric: each regression file run directly
   through psql against ferrogres vs upstream's expected output (full matches + leading lines).
+
+## After a shutdown or rate limit
+
+Tasks marked `doing` may have unmerged work in `.claude/worktrees/agent-*` (branch
+`worktree-agent-*` or a task-named branch). Check `git -C <worktree> status` and
+`git log main..<branch>` before restarting a task from scratch; resume from that branch.
