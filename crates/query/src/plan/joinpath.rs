@@ -1,11 +1,13 @@
 //! The join search of a query level: which join order and join methods
-//! (nested loop, nested loop over a materialized inner side, hash join)
-//! cost least, like stock (src/backend/optimizer: plan/initsplan.c
-//! `deconstruct_jointree` / `distribute_qual_to_rels`, path/allpaths.c
-//! `standard_join_search`, path/joinrels.c `join_search_one_level` /
-//! `make_join_rel`, path/joinpath.c `match_unsorted_outer` /
-//! `hash_inner_and_outer`, util/pathnode.c `add_path`), with the costs
-//! of [`Estimator`] (costsize.c).
+//! (nested loop, nested loop over a materialized inner side, hash join,
+//! merge join over sorted or presorted inputs) cost least, like stock
+//! (src/backend/optimizer: plan/initsplan.c `deconstruct_jointree` /
+//! `distribute_qual_to_rels`, path/allpaths.c `standard_join_search`,
+//! path/joinrels.c `join_search_one_level` / `make_join_rel`,
+//! path/joinpath.c `sort_inner_and_outer` / `match_unsorted_outer` /
+//! `generate_mergejoin_paths` / `hash_inner_and_outer`, path/pathkeys.c,
+//! util/pathnode.c `add_path`, plan/planner.c `create_ordered_paths`),
+//! with the costs of [`Estimator`] (costsize.c).
 //!
 //! Inner joins and the FROM list are flattened into one join problem
 //! whose items are joined in any order; each WHERE or inner ON conjunct
@@ -15,12 +17,18 @@
 //! alone filters that side, and a WHERE conjunct that can't go below it
 //! filters its result.
 //!
+//! A relation keeps the paths `add_path` keeps (cheapest, and the ones
+//! whose sort order a merge join or ORDER BY can use). Pathkeys stand on
+//! equivalence classes the way stock's do, but a class here is only used
+//! for orders: the members of a path's pathkey are the ones its relation
+//! has made equal (by inner join clauses it has applied).
+//!
 //! ponytail: outer joins are never reordered with other joins, there are
-//! no equivalence classes (no implied `a = c` from `a = b and b = c`, no
-//! constants propagated through `=`), no merge joins, no parameterized
-//! (inner index scan) or memoized nested loops, no unique-inner or
-//! semi/anti join costing, one path per relation (its cheapest total
-//! cost), and problems of more than eight items (or with LATERAL
+//! no equivalence classes for clauses (no implied `a = c` from `a = b and
+//! b = c`, no constants propagated through `=`), no parameterized (inner
+//! index scan) or memoized nested loops, no unique-inner or semi/anti
+//! join costing, no incremental sort, ORDER BY's order is used only
+//! without LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
@@ -1312,7 +1320,6 @@ impl<'a> Solver<'_, 'a> {
             let mut cand = p.clone();
             if !is_sorted {
                 cand.est = self.est.cp.sort(Est { width, ..p.est }, None);
-                cand.est.width = p.est.width;
                 cand.disabled += !self.en.sort as u32;
             }
             cand.pathkeys = self.query.clone();
@@ -1693,7 +1700,7 @@ impl Planner<'_, '_> {
                 en: env.enable,
             };
             solver.query = (order.iter())
-                .filter_map(|pk| {
+                .map(|pk| {
                     let k = members.find(&pk.expr)?;
                     Some(Pk {
                         vars: solver.closure(&[k], None, pk.opfamily),
@@ -1702,7 +1709,8 @@ impl Planner<'_, '_> {
                         nulls_first: pk.nulls_first,
                     })
                 })
-                .collect();
+                .collect::<Option<_>>()
+                .unwrap_or_default();
             let paths = solver.solve(&s.top)?;
             solver.ordered(&paths, width)
         };
