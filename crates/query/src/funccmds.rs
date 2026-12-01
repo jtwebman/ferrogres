@@ -151,6 +151,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     let mut r = UtilityResult {
         tag: tag(stmt).into(),
@@ -1217,6 +1218,7 @@ fn create_function(
             dt: cx.dt,
             sql: cx.sql,
             params: Some(&fparams),
+            warnings: Default::default(),
         };
         let (stmts, is_list): (Vec<&Stmt>, bool) = match body {
             Node::Stmt(st) => (vec![&**st], false),
@@ -1581,6 +1583,7 @@ fn sql_validator(
         dt: cx.dt,
         sql: cx.sql,
         params: None,
+        warnings: Default::default(),
     };
     let typtype = |t: Oid| cat.typ(t).map_or(0, |t| t.typtype);
     if typtype(p.prorettype) == b'p'
@@ -1653,6 +1656,7 @@ fn sql_validator(
                 dt: cx.dt,
                 sql: src,
                 params: Some(&fparams),
+                warnings: Default::default(),
             };
             let mut qs = Vec::new();
             for r in &raws {
@@ -2063,6 +2067,7 @@ pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Opt
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     let (f, p) = analyze_call(&cx, fc)?;
     out_columns(ctx.catalog, &p, &f)

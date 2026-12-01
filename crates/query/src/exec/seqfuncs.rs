@@ -472,6 +472,7 @@ fn format_type(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         sql: "",
         dt: cx.io.dt,
         params: None,
+        warnings: Default::default(),
     };
     let s = if typid == 0 {
         "-".to_string()

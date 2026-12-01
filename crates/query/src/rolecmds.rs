@@ -1461,6 +1461,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             dt: ctx.dt,
             sql,
             params: None,
+            warnings: Default::default(),
         },
         cur: None,
         notices: Vec::new(),

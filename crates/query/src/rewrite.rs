@@ -142,6 +142,7 @@ pub(crate) fn complete(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) ->
         sql: "",
         dt: crate::exec::typeio::default_dt(),
         params: None,
+        warnings: Default::default(),
     };
     complete_query(&cx, q)
 }
@@ -466,6 +467,7 @@ fn rewrite_target_view(
         sql: "",
         dt: crate::exec::typeio::default_dt(),
         params: None,
+        warnings: Default::default(),
     };
     let entry = |a: &catalog::PgAttribute, expr: Expr| TargetEntry {
         expr,

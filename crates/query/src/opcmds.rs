@@ -116,6 +116,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     if ctx.read_only {
         return Err(error!(
@@ -1787,6 +1788,7 @@ fn alter_opfamily(
                     dt: cx.dt,
                     sql: cx.sql,
                     params: None,
+                    warnings: Default::default(),
                 };
                 cur = crate::typecmds::perform_deletion(
                     &cx2,

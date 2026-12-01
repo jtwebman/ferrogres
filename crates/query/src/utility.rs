@@ -88,6 +88,7 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     tablecmds::analyze_ctas(&cx, stmt)
 }
@@ -189,8 +190,8 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
-    crate::analyze::take_warnings();
     let mut notices = Vec::new();
     let n = &mut notices;
     let (tag, catalog) = match stmt {
@@ -209,7 +210,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     };
     // Typmod WARNINGs; CREATE TABLE resolves each column type twice
     // (transformColumnDefinition, then DefineRelation without a position).
-    let warnings = crate::analyze::take_warnings();
+    let warnings = cx.take_warnings();
     if matches!(stmt, Stmt::Create(_)) {
         let again = warnings.iter().cloned().map(|mut w| {
             w.position = None;
@@ -657,6 +658,7 @@ pub(crate) fn create_composite(
                 dt: cx.dt,
                 sql: cx.sql,
                 params: None,
+                warnings: Default::default(),
             };
             let stmt = composite_stmt(c);
             let r = create_relation(&cx2, &stmt, ctx, notices, b'c')?;
@@ -797,6 +799,7 @@ pub(crate) fn create_relation(
             sp: cx.sp,
             sql: cx.sql,
             params: None,
+            warnings: Default::default(),
             dt: cx.dt,
         };
         snap = crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true))?.0;
@@ -806,6 +809,7 @@ pub(crate) fn create_relation(
                 sp: cx.sp,
                 sql: cx.sql,
                 params: None,
+                warnings: Default::default(),
                 dt: cx.dt,
             };
             if let Some(n) = crate::indexcmds::define_index(&pcx, s, ctx, notices, false)? {
