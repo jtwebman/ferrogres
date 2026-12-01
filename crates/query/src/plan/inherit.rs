@@ -26,7 +26,7 @@ pub(super) fn expand_inherited_tables(
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
             relid,
-            relkind: b'r',
+            relkind: relkind @ (b'r' | b'p'),
             inh: true,
         } = q.rte(rti).kind
         else {
@@ -35,7 +35,17 @@ pub(super) fn expand_inherited_tables(
         if !cat.rel(relid).is_some_and(|r| r.relhassubclass) {
             continue;
         }
-        let members = cat.find_all_inheritors(relid);
+        let members = if relkind == b'p' {
+            // expand_partitioned_rtentry: the leaf partitions in bound
+            // order, depth first (sub-partitioned tables aren't scanned).
+            let leaves = partition_leaves(cat, relid)?;
+            if leaves.is_empty() {
+                continue;
+            }
+            leaves
+        } else {
+            cat.find_all_inheritors(relid)
+        };
         if members.len() == 1 {
             // No children left: stock's single-member Append is removed
             // (setrefs.c), so this is a plain scan; the unused member
@@ -101,6 +111,21 @@ pub(super) fn expand_inherited_tables(
         );
         let n = q.target_list.len() as i16;
         q.target_list.last_mut().unwrap().resno = n;
+    }
+    Ok(out)
+}
+
+/// A partitioned table's leaf partitions, in bound order, depth first.
+pub(crate) fn partition_leaves(cat: &CatalogSnapshot, relid: storage::Oid) -> Result<Vec<storage::Oid>> {
+    let key = crate::partition::part_key(cat, relid)?;
+    let desc = crate::partition::part_desc(cat, &key, relid)?;
+    let mut out = Vec::new();
+    for (&p, &leaf) in desc.oids.iter().zip(&desc.is_leaf) {
+        if leaf {
+            out.push(p);
+        } else {
+            out.extend(partition_leaves(cat, p)?);
+        }
     }
     Ok(out)
 }
@@ -215,6 +240,70 @@ impl Planner<'_, '_> {
             }
         }
         out
+    }
+
+    /// `apply_scanjoin_target_to_paths` for a partitioned table: a
+    /// projection over its Append is done by each partition's scan
+    /// instead (the Append then returns the projected columns, `cols`
+    /// empty).
+    pub(super) fn push_target(&self, plan: Plan) -> Plan {
+        let Plan::Result {
+            tlist,
+            qual,
+            child: Some(c),
+        } = plan
+        else {
+            return plan;
+        };
+        let rti = match &*c {
+            Plan::Append { apprelid, .. }
+                if *apprelid > 0
+                    && qual.is_empty()
+                    && matches!(
+                        self.q.rte(*apprelid).kind,
+                        RteKind::Relation { relkind: b'p', .. }
+                    ) =>
+            {
+                *apprelid
+            }
+            _ => {
+                return Plan::Result {
+                    tlist,
+                    qual,
+                    child: Some(c),
+                };
+            }
+        };
+        let Plan::Append { children, .. } = *c else {
+            unreachable!()
+        };
+        let children = children
+            .into_iter()
+            .zip(&self.inh[&rti])
+            .map(|(scan, ic)| {
+                let scan = match scan {
+                    Plan::Result { child: Some(s), .. } => *s,
+                    s => s,
+                };
+                Plan::Result {
+                    tlist: tlist
+                        .iter()
+                        .map(|e| {
+                            let mut e = e.clone();
+                            translate(&mut e, rti, ic);
+                            e
+                        })
+                        .collect(),
+                    qual: Vec::new(),
+                    child: Some(Box::new(scan)),
+                }
+            })
+            .collect();
+        Plan::Append {
+            children,
+            apprelid: rti,
+            cols: Vec::new(),
+        }
     }
 
     /// An inheritance parent's scan: an Append of its member tables'

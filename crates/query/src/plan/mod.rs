@@ -721,7 +721,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             if q.has_window_funcs {
                 plan = p.windows(plan)?;
             }
-            out.push((project_set(cat, plan)?, hashed));
+            out.push((p.push_target(project_set(cat, plan)?), hashed));
         }
         out
     };
@@ -1959,6 +1959,25 @@ impl Planner<'_, '_> {
             match &self.q.rte(rti).kind {
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
                     self.inherited_scan(rti, qual)?
+                }
+                // A partitioned table without partitions, or with ONLY:
+                // nothing to scan (set_rel_size → set_dummy_rel_pathlist).
+                RteKind::Relation {
+                    relid,
+                    relkind: b'p',
+                    ..
+                } => {
+                    let cols: Vec<i16> = self
+                        .needed
+                        .get(&rti)
+                        .map_or(Vec::new(), |s| s.iter().copied().collect());
+                    let scan = Plan::SeqScan {
+                        scanrelid: rti,
+                        relid: *relid,
+                        cols,
+                        qual: Vec::new(),
+                    };
+                    dummy(&scan, BTreeSet::from([rti]))
                 }
                 RteKind::Relation { relid, .. } => {
                     let cols: Vec<i16> = self
