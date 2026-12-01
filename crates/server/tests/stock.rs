@@ -889,6 +889,36 @@ fn datetime() {
     }
 }
 
+/// Date/time values through the binary result format (`to_binary`),
+/// compared to stock as hex.
+#[test]
+fn datetime_binary() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/datetime_binary.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let opts = difftest::Options {
+        binary: true,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "datetime_binary.sql",
+        &opts,
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements >= 4, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/functions.sql` (set-returning, variadic and session functions)
 /// through `difftest`, simple and extended protocol, each on fresh
 /// folders: zero differences.
@@ -1296,7 +1326,7 @@ fn two_sessions() {
         ];
         let mut out = Vec::new();
         for (i, sql) in steps {
-            let o = s[*i].run(sql, None, false);
+            let o = s[*i].run(sql, None, false, false);
             let ordered = difftest::diff::ordered(sql);
             out.push(format!("{i}: {sql}"));
             out.extend(difftest::diff::render(&o, ordered, &Default::default()));

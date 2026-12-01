@@ -35,7 +35,13 @@ impl Session {
         Ok(Session { config, client })
     }
 
-    pub fn run(&mut self, sql: &str, copy_data: Option<&[u8]>, extended: bool) -> Outcome {
+    pub fn run(
+        &mut self,
+        sql: &str,
+        copy_data: Option<&[u8]>,
+        extended: bool,
+        binary: bool,
+    ) -> Outcome {
         let mut c = match self.client.take() {
             Some(c) => c,
             None => match Client::connect(&self.config) {
@@ -48,7 +54,7 @@ impl Session {
                 }
             },
         };
-        let o = c.run(sql, copy_data, extended);
+        let o = c.run(sql, copy_data, extended || binary, binary);
         if o.lost.is_none() {
             self.client = Some(c);
         }
@@ -61,6 +67,8 @@ pub struct Options {
     pub ignore: Ignore,
     /// Use the extended protocol instead of simple Query messages.
     pub extended: bool,
+    /// Request binary result formats (implies `extended`).
+    pub binary: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,8 +92,16 @@ pub fn compare(
         sum.statements += 1;
         let data = st.copy_data.as_deref();
         let ordered = !opts.ignore.order && diff::ordered(&st.sql);
-        let ra = diff::render(&a.run(&st.sql, data, opts.extended), ordered, &opts.ignore);
-        let rb = diff::render(&b.run(&st.sql, data, opts.extended), ordered, &opts.ignore);
+        let ra = diff::render(
+            &a.run(&st.sql, data, opts.extended, opts.binary),
+            ordered,
+            &opts.ignore,
+        );
+        let rb = diff::render(
+            &b.run(&st.sql, data, opts.extended, opts.binary),
+            ordered,
+            &opts.ignore,
+        );
         if ra == rb {
             continue;
         }

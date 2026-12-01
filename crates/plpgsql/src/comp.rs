@@ -280,6 +280,7 @@ fn compile_body(
         dt: query::exec::typeio::default_dt(),
         sql: "",
         params: None,
+        warnings: Default::default(),
     };
     let signature = query::funccmds::format_procedure(&cx, p.oid);
     c.ns_push(Some(&p.proname), LabelType::Block);
@@ -590,6 +591,7 @@ pub fn validate(ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, p: &PgProc) ->
         dt: ctx.dt,
         sql: "",
         params: None,
+        warnings: Default::default(),
     };
     let is_pseudo = |t: Oid| cat.typ(t).is_some_and(|t| t.typtype == b'p');
     if is_pseudo(p.prorettype)

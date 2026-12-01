@@ -181,6 +181,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             dt: self.io.dt,
             sql: "",
             params: None,
+            warnings: Default::default(),
         };
         crate::analyze::format_type_with_typemod(&cx, t, typmod)
     }
@@ -1138,6 +1139,33 @@ mod query;
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
     use crate::exec::funcs::Native::Scalar;
     Some(match prosrc {
+        // matches catalog/objectaddress.c pg_describe_object
+        "pg_describe_object" => Scalar(|cx, a| {
+            let (Some(c), Some(o), Some(sub)) = (&a[0], &a[1], &a[2]) else {
+                return Ok(None);
+            };
+            let (class, obj) = (c.as_oid(), o.as_oid());
+            let exists = match class {
+                1259 => cx.io.cat.rel(obj).is_some(),
+                1247 => cx.io.cat.typ(obj).is_some(),
+                1255 => cx.io.cat.proc(obj).is_some(),
+                2615 => cx.io.cat.namespace(obj).is_some(),
+                _ => true,
+            };
+            if !exists {
+                return Ok(None);
+            }
+            let acx = crate::analyze::Cx {
+                cat: cx.io.cat,
+                sp: cx.io.sp,
+                sql: "",
+                dt: cx.io.dt,
+                params: None,
+                warnings: Default::default(),
+            };
+            let m = crate::typecmds::describe(&acx, (class, obj, sub.as_i32()));
+            Ok(Some(Datum::from_bytes(m.render().as_bytes())))
+        }),
         "pg_get_expr" => Scalar(|cx, a| {
             if a[0].is_none() {
                 return Ok(None);

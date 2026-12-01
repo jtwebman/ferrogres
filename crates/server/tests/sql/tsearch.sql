@@ -965,3 +965,34 @@ select * from unnest('a:1A,2B b'::tsvector) with ordinality;
 select to_tsvector('english', 'cats') @@ to_tsquery('english', 'cat'), 'cats' @@ 'cat';
 select ts_headline('english', 'The quick brown fox', to_tsquery('quick'));
 select to_tsvector('english', repeat('x', 3000));
+
+-- tsvector_update_trigger (P1-82)
+CREATE TABLE tsv_trig (a tsvector, t text, u text, cfg regconfig DEFAULT 'english');
+CREATE TRIGGER tsvectorupdate BEFORE UPDATE OR INSERT ON tsv_trig
+FOR EACH ROW EXECUTE PROCEDURE tsvector_update_trigger(a, 'pg_catalog.english', t, u);
+INSERT INTO tsv_trig (t, u) VALUES ('345 qwerty', 'The Skies are blue');
+INSERT INTO tsv_trig (t) VALUES (NULL);
+SELECT a FROM tsv_trig ORDER BY t;
+UPDATE tsv_trig SET t = 'running dogs' WHERE t = '345 qwerty';
+SELECT a FROM tsv_trig ORDER BY t;
+DROP TRIGGER tsvectorupdate ON tsv_trig;
+CREATE TRIGGER tsvectorupdate BEFORE UPDATE OR INSERT ON tsv_trig
+FOR EACH ROW EXECUTE PROCEDURE tsvector_update_trigger_column(a, cfg, t);
+INSERT INTO tsv_trig (t, cfg) VALUES ('running dogs', 'simple');
+SELECT a FROM tsv_trig WHERE cfg = 'simple';
+DROP TRIGGER tsvectorupdate ON tsv_trig;
+CREATE TRIGGER tsvectorupdate BEFORE INSERT ON tsv_trig
+FOR EACH ROW EXECUTE PROCEDURE tsvector_update_trigger(a, 'english', t);
+INSERT INTO tsv_trig (t) VALUES ('x');
+DROP TRIGGER tsvectorupdate ON tsv_trig;
+CREATE TRIGGER tsvectorupdate BEFORE INSERT ON tsv_trig
+FOR EACH ROW EXECUTE PROCEDURE tsvector_update_trigger(t, 'pg_catalog.english', t);
+INSERT INTO tsv_trig (t) VALUES ('x');
+DROP TABLE tsv_trig;
+
+SELECT pg_describe_object('pg_class'::regclass, 'pg_class'::regclass, 0);
+SELECT pg_describe_object('pg_class'::regclass, 'pg_class'::regclass, 1);
+SELECT pg_describe_object('pg_type'::regclass, 'int4'::regtype, 0);
+SELECT pg_describe_object('pg_proc'::regclass, (SELECT oid FROM pg_proc WHERE proname = 'pi'), 0);
+SELECT pg_describe_object('pg_namespace'::regclass, 'pg_catalog'::regnamespace, 0);
+SELECT pg_describe_object('pg_class'::regclass, 0, 0);

@@ -156,9 +156,15 @@ impl Client {
     /// extended sends Parse/Bind/Describe(portal)/Execute/Sync with no
     /// parameters and text results. `copy_data` answers a CopyInResponse
     /// (an empty COPY if `None`).
-    pub fn run(&mut self, sql: &str, copy_data: Option<&[u8]>, extended: bool) -> Outcome {
+    pub fn run(
+        &mut self,
+        sql: &str,
+        copy_data: Option<&[u8]>,
+        extended: bool,
+        binary: bool,
+    ) -> Outcome {
         let mut o = Outcome::default();
-        if let Err(e) = self.exchange(sql, copy_data, extended, &mut o.msgs) {
+        if let Err(e) = self.exchange(sql, copy_data, extended, binary, &mut o.msgs) {
             o.lost = Some(e);
         }
         o
@@ -169,6 +175,7 @@ impl Client {
         sql: &str,
         copy_data: Option<&[u8]>,
         extended: bool,
+        binary: bool,
         msgs: &mut Vec<B>,
     ) -> Result<(), String> {
         let q = sql.as_bytes().to_vec();
@@ -186,7 +193,7 @@ impl Client {
                     statement: empty(),
                     param_formats: vec![],
                     params: vec![],
-                    result_formats: vec![],
+                    result_formats: if binary { vec![1] } else { vec![] },
                 },
                 F::Describe(Target::Portal, empty()),
                 F::Execute {

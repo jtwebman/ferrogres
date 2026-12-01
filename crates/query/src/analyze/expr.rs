@@ -366,7 +366,7 @@ impl ParseState<'_> {
             if let Some(r) = r {
                 let (m, w) = r.map_err(pos)?;
                 if let Some(w) = w {
-                    super::warn(pos(w));
+                    self.cx.warn(pos(w));
                 }
                 return Ok((t, m));
             }
@@ -1221,6 +1221,7 @@ pub fn type_name_type_id_and_mod(
         dt: crate::exec::typeio::default_dt(),
         sql,
         params: None,
+        warnings: Default::default(),
     };
     ParseState::new(&cx).typename_type_id_and_mod(tn)
 }
@@ -1288,6 +1289,7 @@ pub(crate) fn parse_type_string(
         dt: crate::exec::typeio::default_dt(),
         sql: s,
         params: None,
+        warnings: Default::default(),
     };
     let ps = ParseState::new(&cx);
     let (t, typmod) = ps.typename_type_id_and_mod(tn).map_err(unpos)?;

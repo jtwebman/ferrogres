@@ -165,6 +165,7 @@ fn stock_vs_stock() {
         "create table only_b (x int); insert into only_b values (7);",
         None,
         false,
+        false,
     );
     assert!(o.lost.is_none());
     let mut cli = Command::new(env!("CARGO_BIN_EXE_difftest"))

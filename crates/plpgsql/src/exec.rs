@@ -512,6 +512,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     dt: self.spi.dt,
                     sql: "",
                     params: None,
+                    warnings: Default::default(),
                 };
                 return Err(error!(sqlstate::DATATYPE_MISMATCH, "%s", msg).detail(
                     "Returned type %s does not match expected type %s in column \"%s\" (position %d).",

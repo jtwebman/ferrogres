@@ -237,6 +237,7 @@ impl<'a> Ex<'a> {
             dt: self.io.dt,
             sql: "",
             params: None,
+            warnings: Default::default(),
         };
         crate::analyze::format_type_with_typemod(&cx, t, typmod)
     }

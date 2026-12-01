@@ -335,6 +335,7 @@ pub(crate) fn add_new_checks(
             sp: cx.sp,
             sql: cx.sql,
             params: None,
+            warnings: Default::default(),
             dt: cx.dt,
         };
         let cooked = cook_check(&inner, relid, raw)?;
@@ -877,6 +878,7 @@ pub(crate) fn add_check_rec(
         sp: cx.sp,
         sql: cx.sql,
         params: None,
+        warnings: Default::default(),
         dt: cx.dt,
     };
     let rows_before = cat.constraints_of(relid).count();

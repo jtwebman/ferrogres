@@ -386,10 +386,10 @@ fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Resul
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
-    analyze::take_warnings();
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
-    let warnings = analyze::take_warnings();
+    let warnings = cx.take_warnings();
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
     rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
     inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;

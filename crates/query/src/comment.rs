@@ -67,6 +67,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     let mut notices = Vec::new();
     // A wrong database name is a WARNING (restoring dumps).

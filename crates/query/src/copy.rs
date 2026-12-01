@@ -2291,6 +2291,7 @@ pub fn run(
         dt: ctx.dt,
         sql,
         params: None,
+        warnings: Default::default(),
     };
     check_file_privs(stmt, ctx)?;
     let o = process_options(&cx, stmt.is_from, &stmt.options)?;

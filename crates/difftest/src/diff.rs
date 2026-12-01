@@ -110,6 +110,7 @@ fn fields(kind: &str, f: &[(u8, Vec<u8>)], ig: &Ignore, out: &mut Vec<String>) {
 pub fn render(o: &Outcome, ordered: bool, ig: &Ignore) -> Vec<String> {
     let mut out = Vec::new();
     let mut run = 0; // start of the current run of rows
+    let mut formats: Vec<i16> = vec![];
     for m in &o.msgs {
         let is_row = matches!(m, B::DataRow(_));
         if !is_row && !ordered {
@@ -117,6 +118,7 @@ pub fn render(o: &Outcome, ordered: bool, ig: &Ignore) -> Vec<String> {
         }
         match m {
             B::RowDescription(cols) => {
+                formats = cols.iter().map(|c| c.format).collect();
                 out.push(format!("columns: {}", cols.len()));
                 for c in cols {
                     // Table OIDs differ between servers; everything else must match.
@@ -134,7 +136,14 @@ pub fn render(o: &Outcome, ordered: bool, ig: &Ignore) -> Vec<String> {
             B::DataRow(vals) => {
                 let v: Vec<String> = vals
                     .iter()
-                    .map(|v| v.as_deref().map_or("NULL".into(), text))
+                    .enumerate()
+                    .map(|(i, v)| match v.as_deref() {
+                        None => "NULL".into(),
+                        Some(b) if formats.get(i) == Some(&1) => b
+                            .iter()
+                            .fold(String::from("\\x"), |s, x| s + &format!("{x:02x}")),
+                        Some(b) => text(b),
+                    })
                     .collect();
                 out.push(format!("row: {}", v.join(" | ")));
             }

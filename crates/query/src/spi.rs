@@ -331,6 +331,7 @@ impl<'a> Spi<'a> {
             dt: self.dt,
             sql,
             params: hooks,
+            warnings: Default::default(),
         };
         if let Stmt::Call(c) = &raw.stmt {
             let (func, p, outargs) = crate::funccmds::analyze_call_out(&cx, &c.funccall)?;
@@ -352,7 +353,12 @@ impl<'a> Spi<'a> {
         if !crate::handles(&raw.stmt) && !matches!(raw.stmt, Stmt::PLAssign(_)) {
             return Ok(SpiStmt::Utility(raw));
         }
-        let mut query = crate::analyze::analyze(&cx, &raw.stmt)?;
+        let analyzed = crate::analyze::analyze(&cx, &raw.stmt);
+        self.session()
+            .notices
+            .borrow_mut()
+            .extend(cx.take_warnings());
+        let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         crate::rewrite::rewrite(cat, self.sp, self.dt, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
@@ -588,6 +594,7 @@ impl<'a> Spi<'a> {
             dt: self.dt,
             sql: "",
             params: None,
+            warnings: Default::default(),
         };
         let p = Expr::Param(Param {
             paramkind: ParamKind::Extern,
