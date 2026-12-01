@@ -1114,3 +1114,138 @@ pub fn unquote(v: &Jv) -> String {
         _ => to_string(v),
     }
 }
+
+// ---- containers in place (jbvBinary) -------------------------------------
+
+/// A container inside a jsonb datum, by buffer and byte offset
+/// (`jbvBinary`); the jsonpath executor works on these so `.keyvalue()`
+/// ids (container offsets) match stock.
+#[derive(Clone, Debug)]
+pub struct Bin {
+    pub buf: std::sync::Arc<[u8]>,
+    pub off: usize,
+}
+
+/// A child of a container: a scalar, or a nested container.
+#[derive(Clone, Debug)]
+pub enum Child {
+    Scalar(Jv),
+    Bin(Bin),
+}
+
+impl Bin {
+    /// The root container of datum bytes.
+    pub fn root(buf: std::sync::Arc<[u8]>) -> Bin {
+        Bin { buf, off: 0 }
+    }
+    pub fn header(&self) -> u32 {
+        rd_u32(&self.buf, self.off).unwrap_or(0)
+    }
+    pub fn count(&self) -> usize {
+        (self.header() & JB_CMASK) as usize
+    }
+    pub fn is_object(&self) -> bool {
+        self.header() & JB_FOBJECT != 0
+    }
+    pub fn is_array(&self) -> bool {
+        self.header() & JB_FARRAY != 0
+    }
+    pub fn is_scalar(&self) -> bool {
+        self.header() & JB_FSCALAR != 0
+    }
+    fn data(&self) -> usize {
+        let n = self.count();
+        self.off + 4 + 4 * if self.is_object() { 2 * n } else { n }
+    }
+    /// (JEntry, start, end) of every child, start/end absolute.
+    fn ents(&self) -> Result<Vec<(u32, usize, usize)>> {
+        let n = self.count();
+        let nent = if self.is_object() { 2 * n } else { n };
+        let data = self.data();
+        let mut off = 0usize;
+        let mut v = Vec::with_capacity(nent);
+        for i in 0..nent {
+            let je = rd_u32(&self.buf, self.off + 4 + 4 * i)?;
+            let end = if je & JENTRY_HAS_OFF != 0 {
+                (je & JENTRY_OFFLENMASK) as usize
+            } else {
+                off + (je & JENTRY_OFFLENMASK) as usize
+            };
+            v.push((je, data + off, data + end));
+            off = end;
+        }
+        Ok(v)
+    }
+    fn child(&self, data: usize, (je, start, end): (u32, usize, usize)) -> Result<Child> {
+        let b = &self.buf;
+        if end > b.len() || start > end {
+            return Err(corrupt());
+        }
+        Ok(Child::Scalar(match je & JENTRY_TYPEMASK {
+            JENTRY_ISNULL => Jv::Null,
+            JENTRY_ISSTRING => {
+                Jv::String(String::from_utf8(b[start..end].to_vec()).map_err(|_| corrupt())?)
+            }
+            JENTRY_ISNUMERIC => {
+                let a = data + (start - data).next_multiple_of(4);
+                let len = (rd_u32(b, a)? >> 2) as usize;
+                Jv::Numeric(b.get(a + 4..a + len).ok_or_else(corrupt)?.to_vec())
+            }
+            JENTRY_ISBOOL_TRUE => Jv::Bool(true),
+            JENTRY_ISBOOL_FALSE => Jv::Bool(false),
+            JENTRY_ISCONTAINER => {
+                return Ok(Child::Bin(Bin {
+                    buf: self.buf.clone(),
+                    off: data + (start - data).next_multiple_of(4),
+                }));
+            }
+            _ => return Err(corrupt()),
+        }))
+    }
+    /// Array elements (`WJB_ELEM`s with skipNested).
+    pub fn elems(&self) -> Result<Vec<Child>> {
+        let d = self.data();
+        self.ents()?.into_iter().map(|e| self.child(d, e)).collect()
+    }
+    /// Object pairs in storage order.
+    pub fn pairs(&self) -> Result<Vec<(String, Child)>> {
+        let d = self.data();
+        let ents = self.ents()?;
+        let n = self.count();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let Child::Scalar(Jv::String(k)) = self.child(d, ents[i])? else {
+                return Err(corrupt());
+            };
+            out.push((k, self.child(d, ents[i + n])?));
+        }
+        Ok(out)
+    }
+    /// Element `i` of an array (`getIthJsonbValueFromContainer`).
+    pub fn get_index(&self, i: usize) -> Result<Option<Child>> {
+        let d = self.data();
+        let ents = self.ents()?;
+        ents.get(i).map(|&e| self.child(d, e)).transpose()
+    }
+    /// The value of `key` in an object (`getKeyJsonValueFromContainer`).
+    pub fn get_key(&self, key: &str) -> Result<Option<Child>> {
+        Ok(self
+            .pairs()?
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|p| p.1))
+    }
+    /// The container as a tree (a raw scalar comes back as the scalar).
+    pub fn to_jv(&self) -> Result<Jv> {
+        decode_container(&self.buf, self.off)
+    }
+}
+
+impl Child {
+    pub fn to_jv(&self) -> Result<Jv> {
+        match self {
+            Child::Scalar(v) => Ok(v.clone()),
+            Child::Bin(b) => b.to_jv(),
+        }
+    }
+}

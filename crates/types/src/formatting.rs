@@ -2663,3 +2663,17 @@ mod tests {
         );
     }
 }
+
+/// `parse_datetime` (standard mode for jsonpath `.datetime()`): the value,
+/// its type, typmod and zone offset.
+pub fn parse_datetime(
+    _date_txt: &str,
+    _fmt: &str,
+    _strict: bool,
+    _cfg: &DateTimeConfig,
+) -> Result<(crate::Datum, crate::Oid, i32, i32)> {
+    Err(error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "jsonpath datetime templates are not supported yet"
+    ))
+}
