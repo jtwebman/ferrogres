@@ -8,13 +8,16 @@
 //! or Join Filter of an inner join), and a Subquery Scan without quals is
 //! replaced by its subquery's plan (`trivial_subqueryscan`).
 //!
-//! ponytail: no EXPLAIN ANALYZE (needs executor instrumentation), no
-//! SETTINGS/GENERIC_PLAN output, no window frame clauses, no
+//! EXPLAIN ANALYZE runs the statement with per-node counters
+//! ([`crate::exec::instr`]); BUFFERS/WAL/IO print nothing.
+//!
+//! ponytail: no SETTINGS/GENERIC_PLAN output, no window frame clauses, no
 //! "hashed SubPlan".
 
 mod deparse;
 pub mod format;
 
+use crate::exec::instr::{Extra, Instr, Instrumentation};
 use crate::exec::typeio::IoCx;
 use crate::nodes::*;
 use crate::plan::Planned;
@@ -43,6 +46,7 @@ pub struct Opts {
     pub summary: bool,
     pub memory: bool,
     pub serialize: bool,
+    pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
 }
@@ -108,6 +112,7 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
         summary: false,
         memory: false,
         serialize: false,
+        serialize_binary: false,
         io: false,
         format: Format::Text,
     };
@@ -139,7 +144,11 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
                     None => true,
                     Some(_) => match def_string(d)?.as_str() {
                         "off" | "none" => false,
-                        "text" | "binary" => true,
+                        "text" => true,
+                        "binary" => {
+                            o.serialize_binary = true;
+                            true
+                        }
                         p => return Err(bad_value(p)),
                     },
                 }
@@ -197,9 +206,6 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let opts = options(sql, &stmt.options)?;
-    if opts.analyze {
-        return Err(crate::analyze::not_supported("EXPLAIN ANALYZE"));
-    }
     if !crate::handles(&stmt.query) {
         return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
     }
@@ -214,12 +220,104 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
+    let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
+    if opts.analyze {
+        // ExecutorStart..ExecutorFinish: really run the statement.
+        let t = std::time::Instant::now();
+        crate::aclchk::check(ctx, &prepared.perms)?;
+        let mut cx = crate::exec_cx(&prepared, ctx);
+        cx.instr = Some(Instrumentation::new(opts.timing));
+        if let Plan::ModifyTable { .. } = prepared.plan.plan {
+            let (_, rows) = crate::exec::modify::run(&cx, &prepared.plan.plan)?;
+            let n = rows.len() as f64;
+            let key = crate::exec::instr::key(&prepared.plan.plan);
+            cx.instr.as_ref().unwrap().with(key, |i| {
+                i.nloops = 1.0;
+                i.ntuples = n;
+            });
+        } else {
+            let mut node = crate::exec::init(&cx, &prepared.plan.plan)?;
+            let cols = prepared.columns().unwrap_or_default();
+            let mut ser = std::time::Duration::ZERO;
+            while let Some(row) = node.next(&cx)? {
+                cx.check_cancel()?;
+                if opts.serialize {
+                    // SERIALIZE: convert the row as the client would get it
+                    let t = std::time::Instant::now();
+                    bytes += 6;
+                    for (c, v) in cols.iter().zip(row) {
+                        bytes += 4;
+                        if let Some(d) = v {
+                            bytes +=
+                                crate::exec::typeio::output(&cx.io, c.type_oid, &d)?.len() as u64;
+                        }
+                    }
+                    ser += t.elapsed();
+                }
+            }
+            ser_ms = ser.as_secs_f64() * 1000.0;
+        }
+        ex.stats = cx.instr.take();
+        exec_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
     ex.node(&prepared.plan.plan, top, None, None, true);
+    if opts.memory {
+        // ponytail: no memory contexts; plausible fixed sizes
+        ex.out.open_group("Planning", Some("Planning"), true);
+        if ex.out.format == Format::Text {
+            ex.out.indent_text();
+            ex.out.buf.push_str("Planning:\n");
+            ex.out.indent += 1;
+            ex.out.indent_text();
+            ex.out.buf.push_str("Memory: used=64kB  allocated=128kB\n");
+            ex.out.indent -= 1;
+        } else {
+            ex.out.integer("Memory Used", Some("kB"), 64);
+            ex.out.integer("Memory Allocated", Some("kB"), 128);
+        }
+        ex.out.close_group("Planning", true);
+    }
     if opts.summary {
         ex.out.float("Planning Time", Some("ms"), plan_ms, 3);
+    }
+    if opts.analyze {
+        // ExplainPrintTriggers
+        ex.triggers();
+    }
+    if opts.serialize {
+        // ExplainPrintSerialize
+        let fmt = if opts.serialize_binary {
+            "binary"
+        } else {
+            "text"
+        };
+        let kb = bytes.div_ceil(1024);
+        ex.out
+            .open_group("Serialization", Some("Serialization"), true);
+        if ex.out.format == Format::Text {
+            ex.out.indent_text();
+            let t = if opts.timing {
+                format!("time={ser_ms:.3} ms  ")
+            } else {
+                String::new()
+            };
+            ex.out
+                .buf
+                .push_str(&format!("Serialization: {t}output={kb}kB  format={fmt}\n"));
+        } else {
+            if opts.timing {
+                ex.out.float("Time", Some("ms"), ser_ms, 3);
+            }
+            ex.out.integer("Output Volume", Some("kB"), kb as i64);
+            ex.out.text("Format", fmt);
+        }
+        ex.out.close_group("Serialization", true);
+    }
+    if opts.summary && opts.analyze {
+        ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
     }
     ex.out.close_group("Query", true);
     ex.out.end();
@@ -235,6 +333,14 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         notices: Vec::new(),
         rows: Some((vec![result_column(&opts)], rows)),
     })
+}
+
+/// The plan nodes below `p`, across query levels.
+pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
+    match p {
+        Plan::SubqueryScan { child, .. } => vec![child],
+        _ => same_level_children(p),
+    }
 }
 
 /// `ExplainResultDesc`.
@@ -274,6 +380,8 @@ type At<'a> = (&'a Expr, &'a Plan, usize);
 
 /// A plan node as EXPLAIN shows it (see the module doc).
 struct Shown<'a> {
+    /// The node as planned (before folding).
+    raw: &'a Plan,
     p: &'a Plan,
     lvl: usize,
     /// The target list of a projection folded into this node.
@@ -307,6 +415,7 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
 }
 
 fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
+    let raw = p;
     let mut proj = None;
     let mut quals = Vec::new();
     let mut top = None;
@@ -341,6 +450,7 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
         }
     }
     Shown {
+        raw,
         p,
         lvl,
         proj,
@@ -432,6 +542,10 @@ pub(crate) struct Ex<'a> {
     printed: HashSet<usize>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
+    /// EXPLAIN ANALYZE's numbers.
+    stats: Option<Instrumentation>,
+    /// Rescans of the node being shown (a nested loop's inner side).
+    mult: f64,
 }
 
 impl<'a> std::ops::Deref for Ex<'a> {
@@ -477,6 +591,8 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             windows: HashMap::new(),
             ctx,
+            stats: None,
+            mult: 1.0,
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
@@ -662,7 +778,11 @@ impl<'a> Ex<'a> {
             let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
                 // a Group Key over an aggregating child names its aggregate
                 // as that child's tlist has it (show_sort_group_keys)
-                Some(c) if sk.is_none() && matches!(sh.p, Plan::Agg { .. }) => {
+                Some(c)
+                    if sk.is_none()
+                        && (matches!(sh.p, Plan::Agg { .. })
+                            || !matches!(*c.expr, Expr::Var(_))) =>
+                {
                     self.deparse(&c.expr, c.ctx, c.lvl, prefix, true)
                 }
                 Some(c) => self.deparse_ref(&c, prefix, true),
@@ -974,6 +1094,9 @@ impl<'a> Ex<'a> {
                 self.out.integer("Plan Width", None, est.width as i64);
             }
         }
+        if self.opts.analyze {
+            self.show_actual(&sh);
+        }
         // plan_is_disabled: the node's own enable_* setting is off
         let en = self.enable;
         let disabled = match p {
@@ -1070,9 +1193,27 @@ impl<'a> Ex<'a> {
         }
         if !kids.is_empty() {
             self.out.open_group("Plans", Some("Plans"), false);
+            let saved = self.mult;
+            // An unparameterized nested loop runs its inner side once per
+            // outer row (ours reads it once and replays it); a Material
+            // above it absorbs the rescans.
+            let rescan = match p {
+                Plan::NestLoop { params, outer, .. } if params.is_empty() => self
+                    .stats
+                    .as_ref()
+                    .and_then(|s| s.get(outer))
+                    .map(|i| i.ntuples),
+                _ => None,
+            };
             for (c, l, rel, name, top) in kids {
+                self.mult = match rel {
+                    _ if matches!(p, Plan::Material { .. }) => 1.0,
+                    "Inner" => rescan.map_or(saved, |r| r * saved),
+                    _ => saved,
+                };
                 self.node(c, l, Some(rel), name, top);
             }
+            self.mult = saved;
             self.out.close_group("Plans", false);
         }
         if text {
@@ -1132,6 +1273,205 @@ impl<'a> Ex<'a> {
     }
 
     /// The quals, keys and other details of each node type.
+    /// `ExplainPrintTriggers`.
+    fn triggers(&mut self) {
+        self.out.open_group("Triggers", Some("Triggers"), false);
+        let mut list = self
+            .stats
+            .as_ref()
+            .map_or(Vec::new(), |s| s.trigs.borrow().clone());
+        // by relation (first fired first), then trigger name
+        let order: Vec<u32> = list.iter().fold(Vec::new(), |mut v, t| {
+            if !v.contains(&t.relid) {
+                v.push(t.relid);
+            }
+            v
+        });
+        list.sort_by_key(|t| (order.iter().position(|&r| r == t.relid), t.name.clone()));
+        let show_relname = order.len() > 1;
+        let text = self.out.format == Format::Text;
+        for t in list {
+            self.out.open_group("Trigger", None, true);
+            let relname = self
+                .cat
+                .rel(t.relid)
+                .map_or(String::new(), |r| r.relname.clone());
+            let conname = (t.constraint != 0)
+                .then(|| self.cat.constraint(t.constraint).map(|c| c.conname.clone()))
+                .flatten();
+            let ms = t.secs * 1000.0;
+            if text {
+                self.out.indent_text();
+                let mut l = String::new();
+                if self.opts.verbose || conname.is_none() {
+                    l.push_str(&format!("Trigger {}", t.name));
+                } else {
+                    l.push_str("Trigger");
+                }
+                if let Some(c) = &conname {
+                    l.push_str(&format!(" for constraint {c}"));
+                }
+                if show_relname {
+                    l.push_str(&format!(" on {relname}"));
+                }
+                if self.opts.timing {
+                    l.push_str(&format!(": time={ms:.3} calls={}\n", t.firings));
+                } else {
+                    l.push_str(&format!(": calls={}\n", t.firings));
+                }
+                self.out.buf.push_str(&l);
+            } else {
+                self.out.text("Trigger Name", &t.name);
+                if let Some(c) = &conname {
+                    self.out.text("Constraint Name", c);
+                }
+                self.out.text("Relation", &relname);
+                if self.opts.timing {
+                    self.out.float("Time", Some("ms"), ms, 3);
+                }
+                self.out.integer("Calls", None, t.firings as i64);
+            }
+            self.out.close_group("Trigger", true);
+        }
+        self.out.close_group("Triggers", false);
+    }
+
+    /// The statistics of the node `sh` stands for (`None`: never run).
+    fn stats_of(&self, sh: &Shown<'a>) -> Option<Instr> {
+        if self.mult == 0.0 {
+            return None;
+        }
+        self.stats.as_ref()?.get(sh.raw).filter(|i| i.nloops > 0.0)
+    }
+
+    /// The statistics of the node itself, under any projection folded
+    /// into it (detail lines come from there).
+    fn own_stats(&self, sh: &Shown<'a>) -> Option<Instr> {
+        self.stats_of(sh)?;
+        self.stats.as_ref()?.get(sh.p)
+    }
+
+    /// Rows a folded node's chain (`raw` down to `p`) filtered.
+    fn filtered(&self, sh: &Shown<'a>, which: u8) -> f64 {
+        let Some(st) = &self.stats else { return 0.0 };
+        let (mut cur, mut sum) = (sh.raw, 0.0);
+        loop {
+            if let Some(i) = st.get(cur) {
+                sum += if which == 2 {
+                    i.nfiltered2
+                } else {
+                    i.nfiltered1
+                };
+            }
+            if std::ptr::eq(cur, sh.p) {
+                return sum;
+            }
+            cur = match cur {
+                Plan::Result { child: Some(c), .. } | Plan::SubqueryScan { child: c, .. } => c,
+                Plan::Append { children, .. } if children.len() == 1 => &children[0],
+                _ => return sum,
+            };
+        }
+    }
+
+    /// `show_instrumentation_count`.
+    fn show_count(&mut self, label: &str, which: u8, sh: &Shown<'a>) {
+        if !self.opts.analyze {
+            return;
+        }
+        let v = match self.stats_of(sh) {
+            Some(i) => self.filtered(sh, which) / i.nloops,
+            None => 0.0,
+        };
+        if v > 0.0 || self.out.format != Format::Text {
+            self.out.float(label, None, v, 0);
+        }
+    }
+
+    /// `show_material_info` and friends: the tuplestore's size.
+    fn show_storage(&mut self, sh: &Shown<'a>) {
+        if !self.opts.analyze {
+            return;
+        }
+        let Some(i) = self.own_stats(sh) else { return };
+        // ponytail: sized from the row count, not a real tuplestore
+        let kb = 17 + (i.ntuples as u64 * 40) / 1024;
+        if self.out.format == Format::Text {
+            self.out.indent_text();
+            self.out
+                .buf
+                .push_str(&format!("Storage: Memory  Maximum Storage: {kb}kB\n"));
+        } else {
+            self.out.text("Storage", "Memory");
+            self.out.integer("Maximum Storage", Some("kB"), kb as i64);
+        }
+    }
+
+    /// `show_hash_info`.
+    fn show_hash_info(&mut self, sh: &Shown<'a>) {
+        let Some(Extra::Hash {
+            buckets,
+            batches,
+            kb,
+        }) = self.own_stats(sh).map(|i| i.extra)
+        else {
+            return;
+        };
+        if self.out.format == Format::Text {
+            self.out.indent_text();
+            self.out.buf.push_str(&format!(
+                "Buckets: {buckets}  Batches: {batches}  Memory Usage: {kb}kB\n"
+            ));
+        } else {
+            self.out.integer("Hash Buckets", None, buckets as i64);
+            self.out
+                .integer("Original Hash Buckets", None, buckets as i64);
+            self.out.integer("Hash Batches", None, batches as i64);
+            self.out
+                .integer("Original Hash Batches", None, batches as i64);
+            self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
+        }
+    }
+
+    /// ` (actual time=.. rows=.. loops=..)` or ` (never executed)`.
+    fn show_actual(&mut self, sh: &Shown<'a>) {
+        let timing = self.opts.timing;
+        let text = self.out.format == Format::Text;
+        match self.stats_of(sh) {
+            Some(i) => {
+                let n = i.nloops;
+                let (su, tot) = (i.startup * 1000.0 / n, i.total * 1000.0 / n);
+                let (rows, loops) = (i.ntuples / n, n * self.mult);
+                if text {
+                    let t = if timing {
+                        format!("time={su:.3}..{tot:.3} ")
+                    } else {
+                        String::new()
+                    };
+                    self.out
+                        .buf
+                        .push_str(&format!(" (actual {t}rows={rows:.2} loops={loops:.0})"));
+                } else {
+                    if timing {
+                        self.out.float("Actual Startup Time", Some("ms"), su, 3);
+                        self.out.float("Actual Total Time", Some("ms"), tot, 3);
+                    }
+                    self.out.float("Actual Rows", None, rows, 2);
+                    self.out.float("Actual Loops", None, loops, 0);
+                }
+            }
+            None if text => self.out.buf.push_str(" (never executed)"),
+            None => {
+                if timing {
+                    self.out.float("Actual Startup Time", Some("ms"), 0.0, 3);
+                    self.out.float("Actual Total Time", Some("ms"), 0.0, 3);
+                }
+                self.out.float("Actual Rows", None, 0.0, 0);
+                self.out.float("Actual Loops", None, 0.0, 0);
+            }
+        }
+    }
+
     fn show_details(&mut self, sh: &Shown<'a>) {
         let (p, lvl) = (sh.p, sh.lvl);
         let upper = self.rtable_size > 1 || self.opts.verbose;
@@ -1189,30 +1529,83 @@ impl<'a> Ex<'a> {
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
+                if !q.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                if matches!(p, Plan::CteScan { .. }) {
+                    self.show_storage(sh);
+                }
             }
             Plan::IndexScan { qual, index, .. } => {
                 let prefix = self.opts.verbose;
                 let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
                 self.show_qual_sorted("Index Cond", &iq, prefix, false);
+                if !iq.is_empty() {
+                    self.show_count("Rows Removed by Index Recheck", 2, sh);
+                }
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
+                if !q.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                if self.opts.analyze {
+                    let st = self.own_stats(sh);
+                    if matches!(
+                        p,
+                        Plan::IndexScan {
+                            index_only: true,
+                            ..
+                        }
+                    ) {
+                        let f = st.as_ref().map_or(0.0, |i| i.heap_fetches);
+                        self.out.float("Heap Fetches", None, f, 0);
+                    }
+                    let n = st.map_or(0.0, |i| i.searches);
+                    self.out.float("Index Searches", None, n, 0);
+                }
             }
             Plan::BitmapIndexScan { index, .. } => {
                 let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
                 self.show_qual_sorted("Index Cond", &iq, self.opts.verbose, false);
+                if self.opts.analyze {
+                    let n = self.own_stats(sh).map_or(0.0, |i| i.searches);
+                    self.out.float("Index Searches", None, n, 0);
+                }
             }
             Plan::BitmapHeapScan { qual, recheck, .. } => {
                 let prefix = self.opts.verbose;
                 self.show_qual_sorted("Recheck Cond", &own(recheck), prefix, false);
+                if !recheck.is_empty() {
+                    self.show_count("Rows Removed by Index Recheck", 2, sh);
+                }
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
+                if !q.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                // show_tidbitmap_info
+                if self.opts.analyze {
+                    let pages = self.own_stats(sh).map_or(0.0, |i| i.exact_pages);
+                    if self.out.format != Format::Text {
+                        self.out.float("Exact Heap Blocks", None, pages, 0);
+                        self.out.float("Lossy Heap Blocks", None, 0.0, 0);
+                    } else if pages > 0.0 {
+                        self.out.indent_text();
+                        self.out
+                            .buf
+                            .push_str(&format!("Heap Blocks: exact={pages:.0}\n"));
+                    }
+                }
             }
             Plan::ProjectSet { qual, .. } => {
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, upper);
+                if !q.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
             }
             Plan::NestLoop {
                 jointype,
@@ -1228,7 +1621,13 @@ impl<'a> Ex<'a> {
                     fq.extend(merged);
                 }
                 self.show_qual("Join Filter", &jq, upper);
+                if !jq.is_empty() {
+                    self.show_count("Rows Removed by Join Filter", 1, sh);
+                }
                 self.show_qual("Filter", &fq, upper);
+                if !fq.is_empty() {
+                    self.show_count("Rows Removed by Filter", 2, sh);
+                }
             }
             Plan::HashJoin {
                 jointype,
@@ -1246,11 +1645,36 @@ impl<'a> Ex<'a> {
                 }
                 self.show_qual_sorted("Hash Cond", &own(hashclauses), upper, false);
                 self.show_qual("Join Filter", &jq, upper);
+                if !jq.is_empty() {
+                    self.show_count("Rows Removed by Join Filter", 1, sh);
+                }
                 self.show_qual("Filter", &fq, upper);
+                if !fq.is_empty() {
+                    self.show_count("Rows Removed by Filter", 2, sh);
+                }
             }
+            Plan::Hash { .. } => self.show_hash_info(sh),
+            Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
             Plan::Sort { keys, child } => {
                 let k = self.keys(child, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
+                if let Some(Extra::Sort {
+                    method,
+                    space_type,
+                    kb,
+                }) = self.own_stats(sh).map(|i| i.extra)
+                {
+                    if self.out.format == Format::Text {
+                        self.out.indent_text();
+                        self.out
+                            .buf
+                            .push_str(&format!("Sort Method: {method}  {space_type}: {kb}kB\n"));
+                    } else {
+                        self.out.text("Sort Method", method);
+                        self.out.integer("Sort Space Used", Some("kB"), kb as i64);
+                        self.out.text("Sort Space Type", space_type);
+                    }
+                }
             }
             Plan::Agg {
                 group,
@@ -1262,6 +1686,7 @@ impl<'a> Ex<'a> {
                     let k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
                     self.out.list("Group Key", &k);
                 }
+                let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
                 // show_hashagg_info
                 if let Some(h) = hashed
@@ -1270,6 +1695,24 @@ impl<'a> Ex<'a> {
                 {
                     self.out
                         .integer("Planned Partitions", None, h.partitions as i64);
+                }
+                if hashed.is_some()
+                    && let Some(Extra::HashAgg { batches, kb }) =
+                        self.own_stats(sh).map(|i| i.extra)
+                {
+                    if self.out.format == Format::Text {
+                        self.out.indent_text();
+                        self.out
+                            .buf
+                            .push_str(&format!("Batches: {batches}  Memory Usage: {kb}kB\n"));
+                    } else {
+                        self.out.integer("HashAgg Batches", None, batches as i64);
+                        self.out.integer("Peak Memory Usage", Some("kB"), kb as i64);
+                        self.out.integer("Disk Usage", Some("kB"), 0);
+                    }
+                }
+                if has_qual {
+                    self.show_count("Rows Removed by Filter", 1, sh);
                 }
             }
             Plan::WindowAgg {
@@ -1311,7 +1754,12 @@ impl<'a> Ex<'a> {
                 }
                 w.push(')');
                 self.out.text("Window", &w);
+                let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
+                if has_qual {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+                self.show_storage(sh);
             }
             // ExplainMissingMembers
             Plan::Append { .. } => {
@@ -1367,7 +1815,11 @@ impl<'a> Ex<'a> {
                 self.out
                     .text("Replaces", &format!("{kind} on {}", names.join(", ")));
                 self.out.text("One-Time Filter", "false");
+                let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
+                if has_qual {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
             }
             Plan::Result { qual, .. } => {
                 let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
@@ -1376,6 +1828,9 @@ impl<'a> Ex<'a> {
                 let mut f = rest;
                 f.extend(merged);
                 self.show_qual("Filter", &f, upper);
+                if !f.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
             }
             _ => {}
         }

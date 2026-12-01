@@ -374,6 +374,8 @@ pub struct Tuplesort {
     bound: Option<usize>,
     /// `TSS_BOUNDED`: `tuples` is a heap of the `bound` smallest.
     heap: bool,
+    /// The last sort used the bounded heap (top-N heapsort).
+    pub(crate) top_n: bool,
     tuples: Vec<SortTuple>,
 }
 
@@ -395,6 +397,7 @@ impl Tuplesort {
             abbrev_next: 10,
             bound: None,
             heap: false,
+            top_n: false,
             tuples: Vec::new(),
         }
     }
@@ -478,6 +481,7 @@ impl Tuplesort {
     /// `tuplesort_performsort`, then all rows in order.
     pub(crate) fn finish(&mut self) -> Result<Vec<Row>> {
         let mut v = take(&mut self.tuples);
+        self.top_n = self.heap;
         if self.heap {
             // sort_bounded_heap
             let mut n = v.len();

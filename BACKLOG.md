@@ -528,7 +528,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those `explain (costs off)` blocks in subselect.sql/join.sql match.
 
 ### P1-68 EXPLAIN ANALYZE
-- status: doing (agent p1-explain-analyze)
+- status: done (BUFFERS lines, Memoize/IncrementalSort/parallel, ON CONFLICT counters, runtime Subplans Removed left)
 - deps: P1-52
 - owns: crates/query (exec instrumentation, explain)
 - do: per-node instrumentation (rows, loops, startup/total time), `ANALYZE`, `TIMING OFF`, `SUMMARY OFF`, `BUFFERS OFF`, Sort/Hash/Memoize detail lines as far as we have them.
@@ -717,6 +717,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: literals coerced at parse time to containers of constrained domains (`'{0}'::posint[]`) need session/Env in the analyzer (today "input of type X is not supported yet"); subscript/field assignment into domain arrays/composites; record_ops btree for UNIQUE on composite domains; SQL fn returning a domain over composite; ALTER TYPE ALTER/DROP ATTRIBUTE vs domain constraints; ALTER DOMAIN OWNER/SET SCHEMA; the 12-OID drift vs stock early in domain.sql (find which objects stock allocates OIDs for that we don't).
 - done when: domain.sql runs unmodified (no `::text::` workarounds) with 0 diffs.
 
+### P1-95 CREATE TABLE LIKE, column COLLATE, CREATE COLLATION
+- status: doing (agent p1-like-collate)
+- deps: P1-53, P1-73
+- owns: crates/query (tablecmds/utility CREATE TABLE, collation DDL, analyze collation), crates/catalog (pg_collation rows)
+- do: CREATE TABLE … (LIKE src [INCLUDING|EXCLUDING DEFAULTS|CONSTRAINTS|IDENTITY|GENERATED|INDEXES|STATISTICS|STORAGE|COMMENTS|COMPRESSION|ALL]) (`parse_utilcmd.c` transformTableLikeClause); column `COLLATE` in CREATE/ALTER TABLE (attcollation, collation checks `collations are not supported by type %s`); CREATE/ALTER/DROP COLLATION (FROM, provider libc/icu/builtin, LOCALE/LC_COLLATE/LC_CTYPE, DETERMINISTIC) with pg_collation rows identical; behaviour only needs C/POSIX/ucs_basic/builtin semantics now — ICU/libc locale comparison is later (note it). ~290 regress errors (LIKE 121, COLLATE in column definitions 86, collation does not exist 86).
+- done when: LIKE cases of `create_table_like.sql` and collation DDL cases of `collate.sql` match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -828,6 +835,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-68 EXPLAIN ANALYZE: per-node instrumentation (actual rows/loops, never executed, timing), Rows Removed by Filter/Join Filter/Index Recheck, Index Searches, Heap Fetches/Blocks, Sort/Hash/HashAggregate detail lines (memory figures estimated), Storage lines, trigger lines, DML executes, SERIALIZE/MEMORY, all formats; NestLoop inner read lazily. SPI returns utility rows (PL `FOR … IN EXECUTE 'explain …'`). `tests/sql/explainanalyze.sql` 0 diffs. No BUFFERS lines yet.
 - P1-90 slice 2 partition pruning (`plan/partprune.rs`, port of partprune.c): plan-time pruning for list/range/hash keys incl. cross-type, <>, NOT IN, IN/ANY, IS [NOT] NULL, boolean keys, AND/OR, multi-column range, NULL/DEFAULT rules, multi-level, UPDATE/DELETE targets; fully pruned → stock's Result + Replaces; executor-startup pruning for stable fns/external params with `Subplans Removed`; constraint exclusion of inheritance children (`constraint_exclusion`). `tests/sql/partition_prune.sql` ~400 upstream stmts 0 diffs; `partition` test now runs with pruning on.
 - P1-86 pg_trgm (`contrib/src/pg_trgm.rs`): CREATE EXTENSION pg_trgm runs; trigram extraction like stock, similarity/word_similarity/strict_word_similarity/show_trgm, all `%`/`<->` operators, show_limit/set_limit + threshold GUCs (placeholders, no range check yet); gist/gin support fns are stubs. Also: CREATE FUNCTION RETURNS undefined type creates a shell type; CREATE OPERATOR CLASS accepts gist/gin AM properties. `tests/sql/pg_trgm.sql` (seq-scan parts of the 3 upstream files) 0 diffs.
 - P1-91 CREATE/ALTER/DROP DOMAIN (`catalog/domain.rs`, `query/domaincmds.rs`): NOT NULL/CHECK (VALUE)/DEFAULT/COLLATE, over base/array/range/composite/domain types, ALTER DOMAIN incl. NOT VALID/VALIDATE and existing-data checks; constraints enforced on casts, INSERT/UPDATE, defaults, COPY, type input, SQL/PL fn args+results, PL vars; RowDescription reports base type; pg_basetype(). `CatalogSnapshot::type_io` now looks through domains. `tests/sql/domain.sql` ~980 lines 0 diffs. P1-87: uuidv4/uuidv7()/uuidv7(interval) via per-session `UuidV7Clock`; `tests/sql/uuid.sql` 0 diffs. Leftovers → P1-94; SQL PREPARE missing → P1-93.

@@ -1,0 +1,206 @@
+//! Per-node run-time statistics for EXPLAIN ANALYZE (executor/instrument.c,
+//! `InstrStartNode`/`InstrStopNode`). Nodes are keyed by the address of
+//! their [`Plan`], so EXPLAIN finds the numbers of the node it prints.
+
+use super::{ExecCx, Node, Row};
+use crate::nodes::Plan;
+use errors::Result;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Node-specific detail lines (`show_sort_info`, `show_hash_info`, ...).
+#[derive(Clone, Debug, Default)]
+pub enum Extra {
+    #[default]
+    None,
+    Sort {
+        method: &'static str,
+        space_type: &'static str,
+        kb: u64,
+    },
+    Hash {
+        buckets: u64,
+        batches: u64,
+        kb: u64,
+    },
+    HashAgg {
+        batches: u64,
+        kb: u64,
+    },
+}
+
+/// `Instrumentation`.
+#[derive(Clone, Debug, Default)]
+pub struct Instr {
+    pub ntuples: f64,
+    pub nloops: f64,
+    /// Seconds.
+    pub startup: f64,
+    pub total: f64,
+    pub nfiltered1: f64,
+    pub nfiltered2: f64,
+    /// Index Only Scan heap fetches (`ntuples2`).
+    pub heap_fetches: f64,
+    /// Index Searches.
+    pub searches: f64,
+    /// Bitmap Heap Scan's exact heap blocks.
+    pub exact_pages: f64,
+    pub extra: Extra,
+}
+
+/// One trigger's firings (`TriggerInstrumentation`).
+#[derive(Clone, Debug)]
+pub struct TrigStat {
+    pub relid: u32,
+    pub name: String,
+    /// `tgconstraint`.
+    pub constraint: u32,
+    pub firings: u64,
+    pub secs: f64,
+}
+
+pub struct Instrumentation {
+    pub timing: bool,
+    map: RefCell<HashMap<usize, Instr>>,
+    /// The node whose `next` is running.
+    cur: Cell<usize>,
+    /// Nodes of copied plan trees (LATERAL, recursive terms) -> originals.
+    alias: RefCell<HashMap<usize, usize>>,
+    pub trigs: RefCell<Vec<TrigStat>>,
+}
+
+/// A plan node's statistics key.
+pub fn key(p: &Plan) -> usize {
+    p as *const Plan as usize
+}
+
+impl Instrumentation {
+    pub fn new(timing: bool) -> Self {
+        Instrumentation {
+            timing,
+            map: RefCell::default(),
+            cur: Cell::new(0),
+            alias: RefCell::default(),
+            trigs: RefCell::default(),
+        }
+    }
+
+    /// The statistics key of `p` (of its original if it is a copy).
+    pub fn resolve(&self, p: &Plan) -> usize {
+        let k = key(p);
+        self.alias.borrow().get(&k).copied().unwrap_or(k)
+    }
+
+    /// The (moved) root of a copy counts as the original with key `k`.
+    pub fn alias_root(&self, copy: &Plan, k: usize) {
+        self.alias.borrow_mut().insert(key(copy), k);
+    }
+
+    /// `copy` is a clone of `orig`: count its nodes as the originals
+    /// (a root that is moved afterwards needs [`Self::alias_root`]).
+    pub fn alias_tree(&self, copy: &Plan, orig: &Plan) {
+        let orig_key = self.resolve(orig);
+        self.alias.borrow_mut().insert(key(copy), orig_key);
+        let (a, b) = (
+            crate::explain::plan_children(copy),
+            crate::explain::plan_children(orig),
+        );
+        for (c, o) in a.into_iter().zip(b) {
+            self.alias_tree(c, o);
+        }
+    }
+
+    pub fn get(&self, p: &Plan) -> Option<Instr> {
+        self.map.borrow().get(&key(p)).cloned()
+    }
+
+    pub fn with<R>(&self, k: usize, f: impl FnOnce(&mut Instr) -> R) -> R {
+        f(self.map.borrow_mut().entry(k).or_default())
+    }
+}
+
+impl ExecCx<'_> {
+    /// Count a firing of trigger `t` on `relid`.
+    pub fn trigger_fired(&self, relid: u32, t: &catalog::PgTrigger, secs: f64) {
+        if let Some(i) = &self.instr {
+            let mut v = i.trigs.borrow_mut();
+            match v
+                .iter_mut()
+                .find(|x| x.relid == relid && x.name == t.tgname)
+            {
+                Some(x) => {
+                    x.firings += 1;
+                    x.secs += secs;
+                }
+                None => v.push(TrigStat {
+                    relid,
+                    name: t.tgname.clone(),
+                    constraint: t.tgconstraint,
+                    firings: 1,
+                    secs,
+                }),
+            }
+        }
+    }
+
+    /// Update the statistics of the running node (a no-op without ANALYZE).
+    pub fn instr(&self, f: impl FnOnce(&mut Instr)) {
+        if let Some(i) = &self.instr {
+            i.with(i.cur.get(), f);
+        }
+    }
+
+    /// `nfiltered1` (`which` 1) or `nfiltered2` (2) of the running node.
+    pub fn filtered(&self, which: u8) {
+        self.instr(|i| {
+            if which == 2 {
+                i.nfiltered2 += 1.0
+            } else {
+                i.nfiltered1 += 1.0
+            }
+        });
+    }
+}
+
+/// A node with `InstrStartNode`/`InstrStopNode` around its `next`.
+pub struct InstrNode<'a> {
+    pub(super) key: usize,
+    pub(super) inner: Node<'a>,
+    started: bool,
+}
+
+impl<'a> InstrNode<'a> {
+    pub(super) fn new(key: usize, inner: Node<'a>) -> Self {
+        InstrNode {
+            key,
+            inner,
+            started: false,
+        }
+    }
+
+    pub(super) fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        let Some(ins) = &cx.instr else {
+            return self.inner.next(cx);
+        };
+        let prev = ins.cur.replace(self.key);
+        let t = ins.timing.then(Instant::now);
+        let first = !std::mem::replace(&mut self.started, true);
+        if first {
+            ins.with(self.key, |i| i.nloops += 1.0);
+        }
+        let r = self.inner.next(cx);
+        ins.cur.set(prev);
+        let el = t.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        ins.with(self.key, |i| {
+            if first {
+                i.startup += el;
+            }
+            i.total += el;
+            if matches!(r, Ok(Some(_))) {
+                i.ntuples += 1.0;
+            }
+        });
+        r
+    }
+}

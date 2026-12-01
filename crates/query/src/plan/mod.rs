@@ -511,7 +511,7 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         sub_link_type: s.sub_link_type,
         testexpr,
         param_ids,
-        plan: Box::new(plan),
+        plan: std::sync::Arc::new(plan),
         par_params,
         args,
         ctes,

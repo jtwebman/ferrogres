@@ -435,7 +435,7 @@ impl<'a> Spi<'a> {
                 planned,
                 columns,
             } => (query, planned, columns),
-            SpiStmt::Utility(raw) => return self.utility(sql, raw),
+            SpiStmt::Utility(raw) => return self.utility(cat, sql, raw),
             SpiStmt::Call { func, columns, .. } => {
                 let (row, notices) =
                     self.with_ctx(|ctx| crate::funccmds::run_call(ctx, func, params))?;
@@ -544,7 +544,7 @@ impl<'a> Spi<'a> {
         f(&ctx)
     }
 
-    fn utility(&self, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
+    fn utility(&self, cat: &CatalogSnapshot, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
         if !crate::utility::handles_utility(&raw.stmt) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -569,6 +569,32 @@ impl<'a> Spi<'a> {
         self.session().notices.borrow_mut().extend(r.notices);
         if let Some(c) = r.catalog {
             self.session().set_catalog(Arc::new(c));
+        }
+        // EXPLAIN and friends return rows (as text).
+        if let Some((cols, rows)) = r.rows {
+            let columns: Vec<SpiColumn> = cols
+                .iter()
+                .map(|c| SpiColumn {
+                    name: c.name.clone(),
+                    typ: c.type_oid,
+                    typmod: -1,
+                })
+                .collect();
+            let rows = rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .zip(&columns)
+                        .map(|(v, c)| v.map(|t| self.input(cat, c.typ, &t, -1)).transpose())
+                        .collect::<Result<Row>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(SpiResult {
+                kind: SpiKind::Select,
+                processed: rows.len() as u64,
+                columns,
+                rows,
+            });
         }
         Ok(SpiResult {
             kind: SpiKind::Utility,

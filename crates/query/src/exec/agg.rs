@@ -659,6 +659,13 @@ impl<'a> AggNode<'a> {
             }
             self.advance(&mut groups[g].1, &r, cx)?;
         }
+        let ngroups = groups.len() as u64;
+        cx.instr(|i| {
+            i.extra = super::instr::Extra::HashAgg {
+                batches: 1,
+                kb: 24 + ngroups * 64 / 1024,
+            }
+        });
         let mut out = Vec::with_capacity(groups.len());
         for g in table.order().into_iter().rev() {
             let (first, states) = std::mem::take(&mut groups[g]);

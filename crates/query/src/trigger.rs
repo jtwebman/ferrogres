@@ -858,6 +858,20 @@ impl RelTriggers {
         old: Option<&Row>,
         new: Option<&Row>,
     ) -> Result<Option<Row>> {
+        let t0 = std::time::Instant::now();
+        let r = self.call_func(cx, t, event, old, new)?;
+        cx.trigger_fired(self.rel.oid, &t.row, t0.elapsed().as_secs_f64());
+        Ok(r)
+    }
+
+    fn call_func(
+        &self,
+        cx: &ExecCx,
+        t: &Trig,
+        event: i16,
+        old: Option<&Row>,
+        new: Option<&Row>,
+    ) -> Result<Option<Row>> {
         if t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some() {
             return Err(not_supported("triggers with transition tables"));
         }
@@ -1145,6 +1159,7 @@ impl AfterQueue {
             let t = &e.rt.trigs[e.trig];
             if let Some(f) = t.ri {
                 let mut spill = AfterQueue::default();
+                let t0 = std::time::Instant::now();
                 crate::ri_triggers::fire(
                     cx,
                     f,
@@ -1153,6 +1168,7 @@ impl AfterQueue {
                     e.new_tid,
                     &mut spill,
                 )?;
+                cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
                 q.extend(spill.0);
                 continue;
             }

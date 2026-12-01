@@ -342,15 +342,27 @@ impl IndexKeys {
     }
 
     /// All the TIDs matching (for a bitmap).
-    fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<()> {
+    /// Index Searches: the btree descents for `nsets` key sets.
+    // ponytail: stock continues an array scan on the same leaf page
+    // without a new descent; an index of one leaf page counts as one search.
+    fn searches(&self, cx: &ExecCx, nsets: usize) -> usize {
+        if nsets > 1 && cx.cluster.nblocks(self.bt.loc).is_ok_and(|n| n <= 2) {
+            1
+        } else {
+            nsets
+        }
+    }
+
+    fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<usize> {
         let (sets, _) = self.key_sets(cx, false)?;
+        let n = self.searches(cx, sets.len());
         for keys in sets {
             for r in BtScan::new(cx.cluster, &self.bt, keys, false) {
                 cx.check_cancel()?;
                 out.insert(r?.0);
             }
         }
-        Ok(())
+        Ok(n)
     }
 }
 
@@ -400,6 +412,8 @@ impl<'a> IndexScanNode<'a> {
         if !self.started {
             self.started = true;
             let (sets, re) = self.keys.key_sets(cx, self.backward)?;
+            let n = self.keys.searches(cx, sets.len());
+            cx.instr(|i| i.searches += n as f64);
             self.recheck = re;
             self.sets = sets.into_iter();
         }
@@ -431,6 +445,7 @@ impl<'a> IndexScanNode<'a> {
                     .eval(&row, cx, None)?
                     .is_some_and(|d| d.as_bool())
                 {
+                    cx.filtered(2);
                     ok = false;
                     break;
                 }
@@ -444,24 +459,26 @@ impl<'a> IndexScanNode<'a> {
 
 /// A bitmap tree (BitmapIndexScan / BitmapAnd / BitmapOr), compiled.
 enum BitmapTree {
-    Index(IndexKeys),
-    And(Vec<BitmapTree>),
-    Or(Vec<BitmapTree>),
+    Index(usize, IndexKeys),
+    And(usize, Vec<BitmapTree>),
+    Or(usize, Vec<BitmapTree>),
 }
 
 impl BitmapTree {
     fn new(cx: &ExecCx, p: &Plan, heap: &Layout) -> Result<BitmapTree> {
         Ok(match p {
             Plan::BitmapIndexScan { index, .. } => {
-                BitmapTree::Index(IndexKeys::new(cx, index, heap)?)
+                BitmapTree::Index(super::instr::key(p), IndexKeys::new(cx, index, heap)?)
             }
             Plan::BitmapAnd { children, .. } => BitmapTree::And(
+                super::instr::key(p),
                 children
                     .iter()
                     .map(|c| BitmapTree::new(cx, c, heap))
                     .collect::<Result<_>>()?,
             ),
             Plan::BitmapOr { children, .. } => BitmapTree::Or(
+                super::instr::key(p),
                 children
                     .iter()
                     .map(|c| BitmapTree::new(cx, c, heap))
@@ -478,13 +495,13 @@ impl BitmapTree {
 
     /// `MultiExecProcNode`: the TID set (`tbm_intersect` / `tbm_union`).
     fn exec(&self, cx: &ExecCx) -> Result<BTreeSet<Tid>> {
-        Ok(match self {
-            BitmapTree::Index(k) => {
+        let (key, searches, set) = match self {
+            BitmapTree::Index(k, i) => {
                 let mut s = BTreeSet::new();
-                k.tids(cx, &mut s)?;
-                s
+                let n = i.tids(cx, &mut s)?;
+                (*k, n, s)
             }
-            BitmapTree::And(cs) => {
+            BitmapTree::And(k, cs) => {
                 let mut acc: Option<BTreeSet<Tid>> = None;
                 for c in cs {
                     let s = c.exec(cx)?;
@@ -496,16 +513,24 @@ impl BitmapTree {
                         break;
                     }
                 }
-                acc.unwrap_or_default()
+                (*k, 0, acc.unwrap_or_default())
             }
-            BitmapTree::Or(cs) => {
+            BitmapTree::Or(k, cs) => {
                 let mut acc = BTreeSet::new();
                 for c in cs {
                     acc.extend(c.exec(cx)?);
                 }
-                acc
+                (*k, 0, acc)
             }
-        })
+        };
+        if let Some(i) = &cx.instr {
+            i.with(key, |i| {
+                i.nloops += 1.0;
+                i.ntuples += set.len() as f64;
+                i.searches += searches as f64;
+            });
+        }
+        Ok(set)
     }
 }
 
@@ -550,7 +575,14 @@ impl BitmapHeapNode {
 
     pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
         if self.tids.is_none() {
-            self.tids = Some(self.tree.exec(cx)?.into_iter());
+            let set = self.tree.exec(cx)?;
+            let pages = set
+                .iter()
+                .map(|t| t.0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            cx.instr(|i| i.exact_pages += pages as f64);
+            self.tids = Some(set.into_iter());
         }
         let tids = self.tids.as_mut().unwrap();
         loop {
@@ -562,7 +594,7 @@ impl BitmapHeapNode {
                 continue;
             };
             // ponytail: always rechecked, as if every page were lossy
-            if qual(&self.recheck, &row, cx)? && qual(&self.filter, &row, cx)? {
+            if super::expr::qual_n(&self.recheck, &row, cx, 2)? && qual(&self.filter, &row, cx)? {
                 return Ok(Some(row));
             }
         }

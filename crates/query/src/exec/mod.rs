@@ -8,6 +8,7 @@ pub mod expr;
 pub mod funcs;
 pub(crate) mod hashjoin;
 mod indexscan;
+pub mod instr;
 pub mod modify;
 pub mod rangefuncs;
 pub mod record;
@@ -21,7 +22,7 @@ pub mod window;
 
 use crate::nodes::{Plan, SetOpKind, SortKey};
 use errors::{PgError, Result, error, sqlstate};
-use expr::{ExprState, Layout, Row, compile, layout_of, qual};
+use expr::{ExprState, Layout, Row, compile, layout_of, qual, qual_n};
 use parser::ast::JoinType;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -55,6 +56,8 @@ pub struct ExecCx<'a> {
     pub ctes: Vec<RefCell<CteState<'a>>>,
     /// The working tables of recursive unions.
     pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
+    /// EXPLAIN ANALYZE's per-node statistics.
+    pub instr: Option<instr::Instrumentation>,
 }
 
 /// A materialized WITH query: computed as its scans need rows, once.
@@ -89,6 +92,7 @@ impl<'a> ExecCx<'a> {
             cte_plans: &p.ctes,
             ctes: p.ctes.iter().map(|_| Default::default()).collect(),
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
+            instr: None,
         }
     }
 
@@ -204,6 +208,8 @@ pub enum Node<'a> {
         qual: Vec<ExprState>,
     },
     RecursiveUnion(Box<RecursiveUnion<'a>>),
+    /// A node counted by EXPLAIN ANALYZE.
+    Instr(Box<instr::InstrNode<'a>>),
 }
 
 /// INTERSECT/EXCEPT over two sorted inputs (`setop_retrieve_sorted`).
@@ -223,6 +229,7 @@ pub struct RecursiveUnion<'a> {
     wt: usize,
     nonrec: Option<Node<'a>>,
     rec_plan: Plan,
+    rec_key: usize,
     rec_ctes: std::ops::Range<usize>,
     rec: Option<Node<'a>>,
     /// This round's rows: the next round's working table.
@@ -372,9 +379,12 @@ pub struct NestLoop<'a> {
     /// LATERAL: the inner plan, run again per outer row after setting
     /// these parameters from it.
     inner_plan: Option<Plan>,
+    inner_key: usize,
     params: Vec<(usize, ExprState)>,
     /// The inner side, read once.
     inner: Vec<Row>,
+    /// The inner side before it is read.
+    lazy: Option<Node<'a>>,
     inner_width: usize,
     outer_width: usize,
     inner_matched: Vec<bool>,
@@ -389,6 +399,14 @@ pub struct NestLoop<'a> {
 
 /// `ExecInitNode`.
 pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
+    let n = init_node(cx, plan)?;
+    Ok(match &cx.instr {
+        Some(i) => Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n))),
+        None => n,
+    })
+}
+
+fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
     let cat = cx.io.cat;
     let quals = |q: &[crate::nodes::Expr], l: &Layout| {
         q.iter()
@@ -464,24 +482,32 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             params,
         } => {
             let l = layout_of(&plan.layout());
-            let mut rows = Vec::new();
-            if params.is_empty() {
-                let mut inner_node = init(cx, inner)?;
-                while let Some(r) = inner_node.next(cx)? {
-                    rows.push(r);
-                }
-            }
+            // The inner side is read when the first outer row arrives
+            // (stock never runs it for an empty outer side).
+            let lazy = if params.is_empty() {
+                Some(init(cx, inner)?)
+            } else {
+                None
+            };
             let ol = layout_of(&outer.layout());
             Node::NestLoop(Box::new(NestLoop {
                 jointype: *jointype,
                 outer: init(cx, outer)?,
-                inner_plan: (!params.is_empty()).then(|| (**inner).clone()),
+                inner_key: cx.instr.as_ref().map_or(0, |i| i.resolve(inner)),
+                inner_plan: (!params.is_empty()).then(|| {
+                    let copy = (**inner).clone();
+                    if let Some(i) = &cx.instr {
+                        i.alias_tree(&copy, inner);
+                    }
+                    copy
+                }),
                 params: params
                     .iter()
                     .map(|(id, e)| Ok((*id, compile(cat, e, &ol)?)))
                     .collect::<Result<_>>()?,
-                inner_matched: vec![false; rows.len()],
-                inner: rows,
+                inner_matched: Vec::new(),
+                inner: Vec::new(),
+                lazy,
                 inner_width: inner.layout().len(),
                 outer_width: outer.layout().len(),
                 joinqual: quals(joinqual, &l)?,
@@ -704,7 +730,14 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
         } => Node::RecursiveUnion(Box::new(RecursiveUnion {
             wt: *wt,
             nonrec: Some(init(cx, nonrec)?),
-            rec_plan: (**rec).clone(),
+            rec_plan: {
+                let copy = (**rec).clone();
+                if let Some(i) = &cx.instr {
+                    i.alias_tree(&copy, rec);
+                }
+                copy
+            },
+            rec_key: cx.instr.as_ref().map_or(0, |i| i.resolve(rec)),
             rec_ctes: rec_ctes.clone(),
             rec: None,
             intermediate: Vec::new(),
@@ -763,6 +796,7 @@ impl<'a> Node<'a> {
     /// are needed (through nodes that don't drop rows).
     fn set_bound(&mut self, n: Option<i64>) {
         match self {
+            Node::Instr(i) => i.inner.set_bound(n),
             Node::Sort { sort, .. } => sort.set_bound(n),
             Node::Result {
                 child: Some(c),
@@ -870,6 +904,7 @@ impl<'a> Node<'a> {
                     return Ok(Some(r));
                 }
             },
+            Node::Instr(i) => i.next(cx),
             Node::NestLoop(n) => n.next(cx),
             Node::HashJoin(n) => n.next(cx),
             Node::ProjectSet(p) => loop {
@@ -980,10 +1015,26 @@ impl<'a> Node<'a> {
             Node::RecursiveUnion(u) => u.next(cx),
             Node::Sort { child, sort, rows } => {
                 if rows.is_none() {
+                    let (mut n, mut cells) = (0u64, 0u64);
                     while let Some(r) = child.next(cx)? {
+                        n += 1;
+                        cells += r.len() as u64;
                         sort.put(r)?;
                     }
-                    *rows = Some(sort.finish()?.into_iter());
+                    let sorted = sort.finish()?;
+                    // stock's tuplesort accounting, roughly
+                    cx.instr(|i| {
+                        i.extra = instr::Extra::Sort {
+                            method: if sort.top_n {
+                                "top-N heapsort"
+                            } else {
+                                "quicksort"
+                            },
+                            space_type: "Memory",
+                            kb: 25 + (n * 40 + cells * 8) / 1024,
+                        }
+                    });
+                    *rows = Some(sorted.into_iter());
                 }
                 Ok(rows.as_mut().unwrap().next())
             }
@@ -1148,6 +1199,9 @@ impl<'a> RecursiveUnion<'a> {
                     // WITH queries inside the recursive term read the new
                     // working table.
                     cx.reset_ctes(self.rec_ctes.clone());
+                    if let Some(i) = &cx.instr {
+                        i.alias_root(&self.rec_plan, self.rec_key);
+                    }
                     self.rec = Some(init(cx, &self.rec_plan)?);
                 }
                 cx.check_cancel()?;
@@ -1171,10 +1225,23 @@ impl<'a> RecursiveUnion<'a> {
 }
 
 impl<'a> NestLoop<'a> {
+    fn load(&mut self, n: &mut Node<'a>, cx: &ExecCx<'a>) -> Result<()> {
+        while let Some(r) = n.next(cx)? {
+            self.inner.push(r);
+        }
+        self.inner_matched = vec![false; self.inner.len()];
+        Ok(())
+    }
+
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let right_side = matches!(self.jointype, JoinType::Right | JoinType::Full);
         let left_side = matches!(self.jointype, JoinType::Left | JoinType::Full);
         loop {
+            if self.tail.is_some()
+                && let Some(mut n) = self.lazy.take()
+            {
+                self.load(&mut n, cx)?;
+            }
             if let Some(i) = &mut self.tail {
                 while *i < self.inner.len() {
                     let j = *i;
@@ -1182,7 +1249,7 @@ impl<'a> NestLoop<'a> {
                     if !self.inner_matched[j] {
                         let mut row = vec![None; self.outer_width];
                         row.extend(self.inner[j].iter().cloned());
-                        if qual(&self.qual, &row, cx)? {
+                        if qual_n(&self.qual, &row, cx, 2)? {
                             return Ok(Some(row));
                         }
                     }
@@ -1192,6 +1259,9 @@ impl<'a> NestLoop<'a> {
             if self.cur.is_none() {
                 match self.outer.next(cx)? {
                     Some(r) => {
+                        if let Some(mut n) = self.lazy.take() {
+                            self.load(&mut n, cx)?;
+                        }
                         if let Some(p) = &self.inner_plan {
                             // nestloop params: run the LATERAL side for this row.
                             // ponytail: materialized WITH queries inside it are
@@ -1200,6 +1270,9 @@ impl<'a> NestLoop<'a> {
                             for (id, e) in &self.params {
                                 let v = e.eval(&r, cx, None)?;
                                 cx.params.borrow_mut()[*id] = v;
+                            }
+                            if let Some(i) = &cx.instr {
+                                i.alias_root(p, self.inner_key);
                             }
                             let mut n = init(cx, p)?;
                             self.inner.clear();
@@ -1226,10 +1299,10 @@ impl<'a> NestLoop<'a> {
                 self.pos += 1;
                 let mut row = outer.clone();
                 row.extend(self.inner[j].iter().cloned());
-                if qual(&self.joinqual, &row, cx)? {
+                if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;
-                    if qual(&self.qual, &row, cx)? {
+                    if qual_n(&self.qual, &row, cx, 2)? {
                         return Ok(Some(row));
                     }
                 }
@@ -1238,7 +1311,7 @@ impl<'a> NestLoop<'a> {
             if left_side && !self.cur_matched {
                 let mut row = outer;
                 row.extend(std::iter::repeat_n(None, self.inner_width));
-                if qual(&self.qual, &row, cx)? {
+                if qual_n(&self.qual, &row, cx, 2)? {
                     return Ok(Some(row));
                 }
             }

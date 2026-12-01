@@ -1342,6 +1342,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),
+        instr: None,
     }
 }
 
