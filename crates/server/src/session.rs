@@ -543,6 +543,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             Err(wire::Error::Report(e)) if e.severity < Severity::Fatal => {
                 if !ignore_till_sync {
                     sess.error(&mut c.out, e);
+                    c.flush()?;
                     if extended {
                         ignore_till_sync = true;
                     } else {
@@ -628,6 +629,9 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         };
         if let Err(e) = r {
             sess.error(&mut c.out, e);
+            // elog.c send_message_to_frontend flushes every error, so a
+            // pipelining client sees it before its Sync (psql's \getresults).
+            c.flush()?;
             if extended {
                 ignore_till_sync = true;
             }
