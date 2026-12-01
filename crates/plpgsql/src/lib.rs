@@ -65,6 +65,9 @@ pub struct State {
     /// The transaction the portals belong to.
     pub portal_xact: usize,
     pub unnamed_portals: u32,
+    /// CONTEXT lines of the PL/pgSQL frames up the stack, outermost
+    /// first (`error_context_stack`, for GET DIAGNOSTICS PG_CONTEXT).
+    pub ctx_stack: Vec<Msg>,
 }
 
 /// The session's PL/pgSQL state, created on first use.
@@ -125,7 +128,7 @@ impl ProcLanguage for Plpgsql {
         let spi = Spi::from_ctx(ctx);
         let check = guc_bool(ctx.guc, "check_function_bodies", true);
         let opts = comp::Options::from_guc(ctx.guc);
-        let func = comp::compile_inline(ctx.catalog, ctx.search_path, source, sql, check, &opts)?;
+        let func = comp::compile_inline(ctx.catalog, ctx.search_path, source, sql, check, &opts, ctx.session)?;
         exec::exec_function(&func, spi, Vec::new(), false)?;
         Ok(())
     }
@@ -158,6 +161,7 @@ fn compiled(
         None,
         false,
         &opts,
+        spi.session(),
     )?);
     with_state(spi.session(), |st| {
         st.funcs.insert(

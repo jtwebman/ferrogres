@@ -18,9 +18,34 @@ const OID: Oid = 26;
 const TEXTARRAY: Oid = 1009;
 
 /// The `plpgsql.*` settings.
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub resolve: Resolve,
     pub print_strict_params: bool,
+    /// `plpgsql.extra_warnings` / `plpgsql.extra_errors` (XCHECK_ bits).
+    pub extra_warnings: u8,
+    pub extra_errors: u8,
+}
+
+pub const XCHECK_SHADOWVAR: u8 = 1 << 1;
+pub const XCHECK_TOOMANYROWS: u8 = 1 << 2;
+pub const XCHECK_STRICTMULTIASSIGNMENT: u8 = 1 << 3;
+
+/// `plpgsql_extra_checks_check_hook`'s parse of a check list.
+// matches src/pl/plpgsql/src/pl_handler.c plpgsql_extra_checks_check_hook
+fn extra_checks(v: Option<&str>) -> u8 {
+    let v = v.unwrap_or("none").trim();
+    if v.eq_ignore_ascii_case("all") {
+        return !0;
+    }
+    v.split(',')
+        .map(|t| match t.trim().to_ascii_lowercase().as_str() {
+            "shadowed_variables" => XCHECK_SHADOWVAR,
+            "too_many_rows" => XCHECK_TOOMANYROWS,
+            "strict_multi_assignment" => XCHECK_STRICTMULTIASSIGNMENT,
+            _ => 0,
+        })
+        .fold(0, |a, b| a | b)
 }
 
 impl Options {
@@ -36,6 +61,8 @@ impl Options {
                 g.get("plpgsql.print_strict_params").as_deref(),
                 Some("on" | "true")
             ),
+            extra_warnings: extra_checks(g.get("plpgsql.extra_warnings").as_deref()),
+            extra_errors: extra_checks(g.get("plpgsql.extra_errors").as_deref()),
         }
     }
 }
@@ -52,6 +79,7 @@ pub fn is_polymorphic(t: Oid) -> bool {
 /// input types.
 fn resolve_polymorphic(
     cat: &CatalogSnapshot,
+    sp: &SearchPath,
     types: &mut [Oid],
     modes: &[u8],
     call: Option<&FnCall>,
@@ -69,53 +97,89 @@ fn resolve_polymorphic(
         }
         return Ok(());
     };
-    // The element type the polymorphic inputs agree on.
-    let mut elem = 0;
-    let mut k = 0;
-    for (i, &t) in types.iter().enumerate() {
-        let m = modes.get(i).copied().unwrap_or(b'i');
-        if !matches!(m, b'i' | b'b' | b'v') {
-            continue;
-        }
-        let actual = call.argtypes.get(k).copied().unwrap_or(0);
-        k += 1;
-        if elem == 0 && is_polymorphic(t) && actual != 0 {
-            elem = match t {
-                2277 | 5078 => cat.element_type(actual),
-                _ => actual,
-            };
-        }
+    // matches src/backend/utils/fmgr/funcapi.c resolve_polymorphic_argtypes:
+    // inputs take the call's argument types; outputs are deduced from
+    // them, per family (anyelement & co., anycompatible & co.).
+    // Slots: element, array, range, multirange.
+    fn slot(t: Oid) -> Option<(usize, usize)> {
+        Some(match t {
+            2283 | 2776 | 3500 => (0, 0),
+            2277 => (0, 1),
+            3831 => (0, 2),
+            4537 => (0, 3),
+            5077 | 5079 => (1, 0),
+            5078 => (1, 1),
+            5080 => (1, 2),
+            4538 => (1, 3),
+            _ => return None,
+        })
     }
-    let mut k = 0;
+    let mut actual = [[0 as Oid; 4]; 2];
+    let mut want = [[false; 4]; 2];
+    let mut inargno = 0;
     for (i, t) in types.iter_mut().enumerate() {
         let m = modes.get(i).copied().unwrap_or(b'i');
-        let input = matches!(m, b'i' | b'b' | b'v');
-        let actual = if input {
-            k += 1;
-            call.argtypes.get(k - 1).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        if !is_polymorphic(*t) {
-            continue;
-        }
-        let r = if input && actual != 0 && !is_polymorphic(actual) {
-            actual
-        } else {
-            match *t {
-                2277 | 5078 => cat.typ(elem).map_or(0, |e| e.typarray),
-                2283 | 2776 | 3500 | 5077 | 5079 => elem,
-                _ => 0,
+        let out = matches!(m, b'o' | b't');
+        if let Some((f, k)) = slot(*t) {
+            if out {
+                want[f][k] = true;
+            } else {
+                if actual[f][k] == 0 {
+                    actual[f][k] = call.argtypes.get(inargno).copied().unwrap_or(0);
+                    if actual[f][k] == 0 {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "could not determine actual argument type for polymorphic function \"%s\"",
+                            fname
+                        ));
+                    }
+                }
+                *t = actual[f][k];
             }
-        };
-        if r == 0 {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "could not determine actual argument type for polymorphic function \"%s\"",
-                fname
-            ));
         }
-        *t = r;
+        if !out {
+            inargno += 1;
+        }
+    }
+    let undetermined = || error!(sqlstate::INTERNAL_ERROR, "could not determine polymorphic type");
+    for f in 0..2 {
+        let a = &mut actual[f];
+        // resolve_anyelement_from_others (from the array; ranges: no
+        // catalog support yet)
+        if (want[f][0] || want[f][1]) && a[0] == 0 {
+            if a[1] == 0 {
+                return Err(undetermined());
+            }
+            let base = cat.base_type(a[1]);
+            a[0] = cat.element_type(base);
+            if a[0] == 0 {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "argument declared %s is not an array but type %s",
+                    "anyarray",
+                    query::analyze::format_type_be(cat, sp, base)
+                ));
+            }
+        }
+        // resolve_anyarray_from_others
+        if want[f][1] && a[1] == 0 {
+            a[1] = cat.typ(a[0]).map_or(0, |e| e.typarray);
+            if a[1] == 0 {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not find array type for data type %s",
+                    query::analyze::format_type_be(cat, sp, a[0])
+                ));
+            }
+        }
+        if (want[f][2] && a[2] == 0) || (want[f][3] && a[3] == 0) {
+            return Err(undetermined());
+        }
+    }
+    for t in types.iter_mut() {
+        if let Some((f, k)) = slot(*t) {
+            *t = actual[f][k];
+        }
     }
     Ok(())
 }
@@ -164,6 +228,7 @@ pub fn compile(
     validator_sql: Option<&str>,
     for_validator: bool,
     opts: &Options,
+    session: &query::Session,
 ) -> Result<Function> {
     let src = p.prosrc.as_str();
     let is_trigger = p.prorettype == TRIGGER && call.is_none();
@@ -177,13 +242,21 @@ pub fn compile(
         input_collation: call.map_or(0, |c| c.inputcollid),
         resolve_option: opts.resolve,
         print_strict_params: opts.print_strict_params,
+        extra_warnings: opts.extra_warnings,
+        extra_errors: opts.extra_errors,
     };
     let mut c = Compiler::new(cat, sp, src, props);
     c.check_syntax = for_validator;
     let r = compile_body(&mut c, p, call, for_validator, is_trigger, is_event_trigger);
     let line = c.sc.latest_lineno.get();
-    let notices = std::mem::take(&mut c.sc.notices);
-    let _ = notices;
+    // Stock's validator compile fills the function cache, so a call
+    // after CREATE doesn't compile (or warn) again.
+    if for_validator {
+        for n in std::mem::take(&mut c.sc.notices) {
+            let n = compile_error(n, validator_sql, src, &p.proname, line);
+            session.notices.borrow_mut().push(n);
+        }
+    }
     r.map_err(|e| compile_error(e, validator_sql, src, &p.proname, line))
 }
 
@@ -257,7 +330,7 @@ fn compile_body(
     } else {
         let mut types = p.proallargtypes.clone().unwrap_or_else(|| p.proargtypes.clone());
         let modes = p.proargmodes.clone().unwrap_or_default();
-        resolve_polymorphic(cat, &mut types, &modes, call, &p.proname)?;
+        resolve_polymorphic(cat, c.sp, &mut types, &modes, call, &p.proname)?;
         for (i, &t) in types.iter().enumerate() {
             let buf = format!("${}", i + 1);
             let mode = modes.get(i).copied().unwrap_or(b'i');
@@ -441,6 +514,7 @@ pub fn compile_inline(
     sql: &str,
     check_syntax: bool,
     opts: &Options,
+    session: &query::Session,
 ) -> Result<Function> {
     let fname = "inline_code_block";
     let props = FnProps {
@@ -452,6 +526,8 @@ pub fn compile_inline(
         input_collation: 0,
         resolve_option: opts.resolve,
         print_strict_params: opts.print_strict_params,
+        extra_warnings: opts.extra_warnings,
+        extra_errors: opts.extra_errors,
     };
     let mut c = Compiler::new(cat, sp, src, props);
     c.check_syntax = check_syntax;
@@ -486,6 +562,10 @@ pub fn compile_inline(
         })
     })();
     let line = c.sc.latest_lineno.get();
+    for n in std::mem::take(&mut c.sc.notices) {
+        let n = compile_error(n, Some(sql), src, fname, line);
+        session.notices.borrow_mut().push(n);
+    }
     r.map_err(|e| compile_error(e, Some(sql), src, fname, line))
 }
 
@@ -523,6 +603,6 @@ pub fn validate(ctx: &QueryCtx, cat: &CatalogSnapshot, sql: &str, p: &PgProc) ->
         return Ok(());
     }
     let opts = Options::from_guc(ctx.guc);
-    compile(cat, sp, p, None, Some(sql), true, &opts)?;
+    compile(cat, sp, p, None, Some(sql), true, &opts, ctx.session)?;
     Ok(())
 }

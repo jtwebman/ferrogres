@@ -16,7 +16,7 @@ use crate::gram::{
 use crate::nodes::{self, *};
 use crate::{VOID, add_context, with_state};
 use catalog::CatalogSnapshot;
-use errors::{Arg, Msg, PgError, Result, Severity, SqlState, error, sqlstate};
+use errors::{Arg, Msg, PgError, Result, Severity, SqlState, args, error, sqlstate};
 use parser::RawParseMode;
 use parser::ast::{self, ColumnField};
 use query::analyze::{Cx, ParamHooks};
@@ -105,6 +105,10 @@ struct Estate<'f, 'a> {
     casts: HashMap<(Oid, Oid, i32), Option<Rc<ExprState>>>,
     /// Cursor variables OPEN gave a generated portal name.
     unnamed_bound: Vec<Dno>,
+    /// `plpgsql.extra_warnings` / `plpgsql.extra_errors` at call time.
+    opts: crate::comp::Options,
+    /// The USING values of the last EXECUTE (`format_preparedparamsdata`).
+    dyn_params: Vec<(Option<Datum>, Oid)>,
 }
 
 /// `plpgsql_exec_function` (and the inline handler's run): the result
@@ -116,6 +120,7 @@ pub fn exec_function(
     set: bool,
 ) -> Result<(Vec<Row>, bool)> {
     let cat = spi.catalog()?;
+    let opts = crate::comp::Options::from_guc(spi.env.guc);
     let mut es = Estate {
         func,
         spi,
@@ -135,6 +140,8 @@ pub fn exec_function(
         annotated: false,
         casts: HashMap::new(),
         unnamed_bound: Vec::new(),
+        opts,
+        dyn_params: Vec::new(),
     };
     let r = es.run(args, set);
     r.map_err(|e| es.annotate(e))
@@ -236,8 +243,20 @@ impl<'f, 'a> Estate<'f, 'a> {
         f: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
         let mark = self.spi.session().notices.borrow().len();
-        let r = f(self);
         let line = self.context_line();
+        // The error context stack callers below see (GET DIAGNOSTICS
+        // PG_CONTEXT): this frame's line, under SPI's when it has one.
+        let frame = if spi_ctx {
+            Msg {
+                id: "%s\n%s",
+                args: vec![Arg::Msg(spi_context(mode, query)), Arg::Msg(line.clone())],
+            }
+        } else {
+            line.clone()
+        };
+        with_state(self.spi.session(), |st| st.ctx_stack.push(frame));
+        let r = f(self);
+        with_state(self.spi.session(), |st| st.ctx_stack.pop());
         let mut n = self.spi.session().notices.borrow_mut();
         for x in n.iter_mut().skip(mark) {
             let mut e = std::mem::replace(x, PgError::new(Severity::Notice, sqlstate::SUCCESSFUL_COMPLETION, "", vec![]));
@@ -251,6 +270,49 @@ impl<'f, 'a> Estate<'f, 'a> {
             self.cat = c;
         }
         r.map_err(|e| if spi_ctx { spi_error(e, mode, query) } else { e })
+    }
+
+    /// The level an extra check `bit` reports at: ERROR, WARNING or off.
+    fn xcheck(&self, bit: u8) -> Option<Severity> {
+        if self.opts.extra_errors & bit != 0 {
+            Some(Severity::Error)
+        } else if self.opts.extra_warnings & bit != 0 {
+            Some(Severity::Warning)
+        } else {
+            None
+        }
+    }
+
+    /// Report `e` at its severity: an error, or a notice with this
+    /// frame's line.
+    fn report(&mut self, e: PgError) -> Result<()> {
+        if e.severity >= Severity::Error {
+            return Err(e);
+        }
+        let e = add_context(e, self.context_line());
+        self.spi.notice(e);
+        Ok(())
+    }
+
+    /// strict_multi_assignment: source and target field counts differ.
+    // matches src/pl/plpgsql/src/pl_exec.c exec_move_row_from_fields
+    fn check_multi_assign(&mut self, nsrc: usize, ntarget: usize) -> Result<()> {
+        let Some(level) = self.xcheck(crate::comp::XCHECK_STRICTMULTIASSIGNMENT) else {
+            return Ok(());
+        };
+        if nsrc == ntarget {
+            return Ok(());
+        }
+        let which = if level == Severity::Error { "extra_errors" } else { "extra_warnings" };
+        let e = PgError::new(
+            level,
+            sqlstate::DATATYPE_MISMATCH,
+            "number of source and target fields in assignment does not match",
+            vec![],
+        )
+        .detail("%s check of %s is active.", args!["strict_multi_assignment", which])
+        .hint("Make sure the query returns the exact list of columns.", vec![]);
+        self.report(e)
     }
 
     // ---- setup ----
@@ -511,6 +573,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         let func = self.func;
         match &func.datums[target] {
             nodes::Datum::Row(r) => {
+                if !cols.is_empty() {
+                    self.check_multi_assign(cols.len(), r.varnos.len())?;
+                }
                 for (i, &v) in r.varnos.iter().enumerate() {
                     let (val, t, m) = match (row, cols.get(i)) {
                         (Some(row), Some(c)) => (row.get(i).cloned().flatten(), c.typ, c.typmod),
@@ -543,6 +608,9 @@ impl<'f, 'a> Estate<'f, 'a> {
                     Val::Rec(Some(r)) => r.clone(),
                     _ => self.empty_rec(&self.cat.clone(), rec.rectypeid).unwrap(),
                 };
+                if !cols.is_empty() {
+                    self.check_multi_assign(cols.len(), rv.cols.len())?;
+                }
                 rv.values = match row {
                     None => None,
                     Some(row) => {
@@ -840,7 +908,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 params,
                 body,
             } => {
-                let r = self.dynamic(*query, params, 0)?;
+                let r = self.dynamic(*query, params, 0, false)?;
                 self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
             }
             StmtKind::ForC {
@@ -946,10 +1014,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 target,
                 params,
             } => {
-                let r = self.dynamic(*query, params, 0)?;
+                let r = self.dynamic(*query, params, 0, false)?;
                 self.eval_processed = r.processed;
                 if *into {
-                    self.into_target(*target, *strict, false, &r, None)?;
+                    let level = strict.then_some(Severity::Error);
+                    self.into_target(*target, *strict, level, false, &r, None)?;
                 }
                 Rc_::Ok
             }
@@ -1300,17 +1369,39 @@ impl<'f, 'a> Estate<'f, 'a> {
                 "FOREACH loop variable must not be of an array type"
             ));
         }
-        if slice > 0 {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "FOREACH ... SLICE is not supported yet"
-            ));
-        }
+        // matches src/backend/utils/adt/arrayfuncs.c array_create_iterator:
+        // a slice is the innermost `slice` dimensions, as an array.
+        let (items, typ): (Vec<Option<Datum>>, Oid) = if slice > 0 {
+            let k = (ndim - slice) as usize;
+            let dims = arr.dims[k..].to_vec();
+            let lbounds = arr.lbounds[k..].to_vec();
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let arrtype = cat.base_type(t);
+            let items = if n == 0 {
+                Vec::new()
+            } else {
+                arr.items
+                    .chunks(n)
+                    .map(|c| {
+                        let a = types::array::Array {
+                            elemtype: arr.elemtype,
+                            dims: dims.clone(),
+                            lbounds: lbounds.clone(),
+                            items: c.to_vec(),
+                        };
+                        Some(a.encode(&einfo))
+                    })
+                    .collect()
+            };
+            (items, arrtype)
+        } else {
+            (arr.items.clone(), elem)
+        };
         let mut rc = Rc_::Ok;
         let mut found = false;
-        for e in arr.items.clone() {
+        for e in items {
             found = true;
-            self.assign_value(varno, e, elem, -1)?;
+            self.assign_value(varno, e, typ, -1)?;
             let x = self.exec_stmts(body)?;
             if let Some(x) = self.loop_rc(x, label) {
                 rc = x;
@@ -1444,8 +1535,24 @@ impl<'f, 'a> Estate<'f, 'a> {
         params: &[ExprId],
     ) -> Result<()> {
         let r = match (query, dynquery) {
-            (Some(q), _) => self.run_expr(q, 0)?.0,
-            (None, Some(d)) => self.dynamic(d, params, 0)?,
+            (Some(q), _) => {
+                // SPI's must_return_tuples, checked before it runs.
+                let e = &self.func.exprs[q];
+                let (mode, text) = (e.mode, e.query.clone());
+                self.spi_call(mode, &text, true, |s| {
+                    let p = s.plan(q)?;
+                    if p.plan.columns().is_none() {
+                        return Err(error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "%s query does not return tuples",
+                            command_tag(&p.plan)
+                        ));
+                    }
+                    Ok(())
+                })?;
+                self.run_expr(q, 0)?.0
+            }
+            (None, Some(d)) => self.dynamic(d, params, 0, true)?,
             _ => unreachable!(),
         };
         let func = self.func;
@@ -1621,16 +1728,16 @@ impl<'f, 'a> Estate<'f, 'a> {
 
     /// `exec_stmt_execsql`.
     fn exec_execsql(&mut self, id: ExprId, into: bool, strict: bool, target: Option<Dno>) -> Result<()> {
-        let limit = if into && !strict { 0 } else { 0 };
-        let (r, _) = self.run_expr(id, limit)?;
-        let q = self.func.exprs[id].query.clone();
+        let too_many = self.xcheck(crate::comp::XCHECK_TOOMANYROWS);
+        let (r, _) = self.run_expr(id, 0)?;
         self.eval_processed = r.processed;
         if !matches!(r.kind, SpiKind::Utility) {
             self.set_found(r.processed != 0);
         }
         if into {
             let mod_stmt = matches!(r.kind, SpiKind::Insert | SpiKind::Update | SpiKind::Delete);
-            self.into_target(target, strict || mod_stmt, true, &r, Some((id, &q)))?;
+            let level = if strict || mod_stmt { Some(Severity::Error) } else { too_many };
+            self.into_target(target, strict, level, true, &r, Some(id))?;
         } else if r.kind == SpiKind::Select {
             return Err(
                 error!(sqlstate::SYNTAX_ERROR, "query has no destination for result data")
@@ -1643,16 +1750,53 @@ impl<'f, 'a> Estate<'f, 'a> {
         Ok(())
     }
 
+    /// `format_expr_params` (`expr`) or `format_preparedparamsdata` (the
+    /// last EXECUTE's USING values): the DETAIL of print_strict_params.
+    fn strict_params(&mut self, expr: Option<ExprId>) -> Result<Option<String>> {
+        let quote = |s: String| format!("'{}'", s.replace('\'', "''"));
+        let mut out = Vec::new();
+        match expr {
+            Some(id) => {
+                let p = self.plan(id)?;
+                if p.params.is_empty() {
+                    return Ok(None);
+                }
+                for &(d, _) in &p.params {
+                    let v = match self.datum_value(d)? {
+                        None => "NULL".to_string(),
+                        Some(v) => quote(self.to_text(&v, self.datum_type_info(d)?.0)?),
+                    };
+                    out.push(format!("{} = {}", self.func.datums[d].refname(), v));
+                }
+            }
+            None => {
+                if self.dyn_params.is_empty() {
+                    return Ok(None);
+                }
+                for (i, (v, t)) in self.dyn_params.iter().enumerate() {
+                    let v = match v {
+                        None => "NULL".to_string(),
+                        Some(v) => quote(self.to_text(v, *t)?),
+                    };
+                    out.push(format!("${} = {}", i + 1, v));
+                }
+            }
+        }
+        Ok(Some(out.join(", ")))
+    }
+
     /// The INTO part of a statement: check the row count and assign.
+    /// `too_many`: the level more than one row reports at; `strict`:
+    /// no rows is an error.
     fn into_target(
         &mut self,
         target: Option<Dno>,
         strict: bool,
+        too_many: Option<Severity>,
         hint: bool,
         r: &SpiResult,
-        expr: Option<(ExprId, &str)>,
+        expr: Option<ExprId>,
     ) -> Result<()> {
-        let _ = expr;
         if r.columns.is_empty() && r.kind != SpiKind::Select {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
@@ -1660,22 +1804,30 @@ impl<'f, 'a> Estate<'f, 'a> {
             ));
         }
         let target = target.expect("INTO target");
+        let detail = |es: &mut Self, mut e: PgError| -> Result<PgError> {
+            if es.func.print_strict_params
+                && let Some(d) = es.strict_params(expr)?
+            {
+                e = e.detail("parameters: %s", args![d]);
+            }
+            Ok(e)
+        };
         if r.rows.is_empty() {
             if strict {
-                return Err(error!(sqlstate::NO_DATA_FOUND, "query returned no rows"));
+                let e = error!(sqlstate::NO_DATA_FOUND, "query returned no rows");
+                return Err(detail(self, e)?);
             }
             return self.move_row_or_scalar(target, &r.columns, None);
         }
-        if r.rows.len() > 1 && strict {
-            let e = error!(sqlstate::TOO_MANY_ROWS, "query returned more than one row");
-            return Err(if hint {
-                e.hint(
-                    "Make sure the query returns a single row, or use LIMIT 1.",
-                    vec![],
-                )
-            } else {
-                e
-            });
+        if r.rows.len() > 1
+            && let Some(level) = too_many
+        {
+            let e = PgError::new(level, sqlstate::TOO_MANY_ROWS, "query returned more than one row", vec![]);
+            let mut e = detail(self, e)?;
+            if hint {
+                e = e.hint("Make sure the query returns a single row, or use LIMIT 1.", vec![]);
+            }
+            self.report(e)?;
         }
         let row = r.rows[0].clone();
         self.move_row_or_scalar(target, &r.columns, Some(&row))
@@ -1686,7 +1838,13 @@ impl<'f, 'a> Estate<'f, 'a> {
     }
 
     /// EXECUTE's query: the string, run with the USING values.
-    fn dynamic(&mut self, query: ExprId, params: &[ExprId], limit: u64) -> Result<SpiResult> {
+    fn dynamic(
+        &mut self,
+        query: ExprId,
+        params: &[ExprId],
+        limit: u64,
+        must_return_tuples: bool,
+    ) -> Result<SpiResult> {
         let (v, t, _) = self.eval_expr(query)?;
         let Some(v) = v else {
             return Err(error!(
@@ -1702,6 +1860,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             vals.push(v);
             types.push(if t == UNKNOWN { TEXT } else { t });
         }
+        self.dyn_params = vals.iter().cloned().zip(types.iter().copied()).collect();
         let hooks = FixedParams { types };
         self.spi_call(RawParseMode::Default, &sql, true, |s| {
             let plan = s.spi.prepare(&sql, RawParseMode::Default, Some(&hooks))?;
@@ -1727,6 +1886,13 @@ impl<'f, 'a> Estate<'f, 'a> {
                     ));
                 }
             }
+            if must_return_tuples && plan.columns().is_none() {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "%s query does not return tuples",
+                    command_tag(&plan)
+                ));
+            }
             s.spi.execute(&plan, &vals, limit)
         })
     }
@@ -1745,7 +1911,13 @@ impl<'f, 'a> Estate<'f, 'a> {
             let (v, t) = match kind {
                 DiagKind::RowCount => (Some(Datum::from_i64(self.eval_processed as i64)), 20),
                 DiagKind::RoutineOid => (Some(Datum::from_oid(self.func.fn_oid)), 26),
-                DiagKind::Context => text(Some(self.context_line().render())),
+                DiagKind::Context => {
+                    let mut lines = vec![self.context_line().render()];
+                    with_state(self.spi.session(), |st| {
+                        lines.extend(st.ctx_stack.iter().rev().map(Msg::render))
+                    });
+                    text(Some(lines.join("\n")))
+                }
                 DiagKind::ErrorContext => text(e.and_then(|e| e.context.as_ref().map(Msg::render))),
                 DiagKind::ErrorDetail => text(e.and_then(|e| e.detail.as_ref().map(Msg::render))),
                 DiagKind::ErrorHint => text(e.and_then(|e| e.hint.as_ref().map(Msg::render))),
@@ -1823,7 +1995,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         let r = if let Some(q) = query {
             self.run_expr(q, 0)?.0
         } else if let Some(d) = dynquery {
-            self.dynamic(d, params, 0)?
+            self.dynamic(d, params, 0, false)?
         } else if let Some(c) = &decl {
             if let Some(a) = argquery {
                 // Assign the arguments to the cursor's argument variables.
@@ -1844,6 +2016,18 @@ impl<'f, 'a> Estate<'f, 'a> {
             pos: 0,
             no_scroll: opts & CURSOR_OPT_NO_SCROLL != 0,
         };
+        // matches src/pl/plpgsql/src/pl_exec.c exec_check_assignable
+        if let nodes::Datum::Var(v) = &func.datums[curvar]
+            && v.isconst
+            && self.unnamed_bound.last() == Some(&curvar)
+            && matches!(self.vals[curvar], Val::Scalar { value: None, .. })
+        {
+            self.unnamed_bound.pop();
+            return Err(error!(
+                sqlstate::ERROR_IN_ASSIGNMENT,
+                "variable \"%s\" is declared CONSTANT", &v.refname
+            ));
+        }
         with_state(self.spi.session(), |st| st.portals.insert(name.clone(), p));
         if let Val::Scalar { value, .. } = &mut self.vals[curvar] {
             *value = Some(text_datum(&name));
@@ -1906,6 +2090,26 @@ fn query_kind(r: &SpiResult) -> &'static str {
 }
 
 /// A dynamic SELECT with an INTO clause (`SPI_OK_SELINTO`).
+/// `GetCommandTagName` of a plan's last statement that returns no rows
+/// (a SELECT without a result is SELECT INTO).
+fn command_tag(p: &SpiPlan) -> &'static str {
+    match p.stmts.last() {
+        Some(query::spi::SpiStmt::Planned { query, .. }) => match query.command_type {
+            qn::CmdType::Insert => "INSERT",
+            qn::CmdType::Update => "UPDATE",
+            qn::CmdType::Delete => "DELETE",
+            qn::CmdType::Select => "SELECT INTO",
+        },
+        Some(query::spi::SpiStmt::Utility(raw)) => match &raw.stmt {
+            ast::Stmt::CreateTableAs(c) if !c.is_select_into => "CREATE TABLE AS",
+            // ponytail: other utility statements get SELECT INTO's tag;
+            // name them when CreateCommandTag is shared.
+            _ => "SELECT INTO",
+        },
+        None => "SELECT INTO",
+    }
+}
+
 fn is_select_into(sql: &str) -> bool {
     matches!(
         parser::raw_parser(sql, Default::default(), &mut Vec::new()).as_deref(),

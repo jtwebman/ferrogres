@@ -40,6 +40,8 @@ pub struct FnProps {
     pub input_collation: Oid,
     pub resolve_option: Resolve,
     pub print_strict_params: bool,
+    pub extra_warnings: u8,
+    pub extra_errors: u8,
 }
 
 /// A FOR/FOREACH loop variable (`forvariable`).
@@ -1021,6 +1023,29 @@ impl<'a> Compiler<'a> {
         let lineno = self.sc.lineno(t.loc);
         if self.lookup1(&name, true).is_some() {
             return Err(self.yyerror("duplicate declaration"));
+        }
+        let shadow = crate::comp::XCHECK_SHADOWVAR;
+        if (self.f.extra_warnings | self.f.extra_errors) & shadow != 0
+            && self.lookup1(&name, false).is_some()
+        {
+            let sev = if self.f.extra_errors & shadow != 0 {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            let e = self.errpos(
+                PgError::new(
+                    sev,
+                    sqlstate::DUPLICATE_ALIAS,
+                    "variable \"%s\" shadows a previously defined variable",
+                    vec![Arg::from(name.as_str())],
+                ),
+                t.loc,
+            );
+            if sev == Severity::Error {
+                return Err(e);
+            }
+            self.sc.notices.push(e);
         }
         Ok((name, lineno))
     }
