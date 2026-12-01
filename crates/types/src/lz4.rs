@@ -334,3 +334,159 @@ mod tests {
         }
     }
 }
+
+/// `LZ4_compress_default(src, dst, src.len(), LZ4_compressBound)`: the
+/// fast-scan block compressor (lib/lz4.c `LZ4_compress_generic`, no
+/// dictionary, acceleration 1, hash4 for the 16-bit table, hash5 for the 32-bit one), step for step so the bytes
+/// are the library's. `None` for input over `LZ4_MAX_INPUT_SIZE`.
+pub fn compress_default(src: &[u8]) -> Option<Vec<u8>> {
+    const LZ4_MAX_INPUT_SIZE: usize = 0x7E00_0000;
+    const SKIP_TRIGGER: u32 = 6;
+    const DISTANCE_MAX: usize = 65535;
+    let n = src.len();
+    if n > LZ4_MAX_INPUT_SIZE {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(n + n / 255 + 16);
+    // LZ4_64Klimit = 64 KB + (MFLIMIT - 1): byU16 below, byU32 above.
+    let u16_table = n < 65536 + 11;
+    let hash_log: u32 = if u16_table { 13 } else { 12 };
+    let hash = |p: usize| -> usize {
+        if u16_table {
+            // LZ4_hash4 (LZ4_hashPosition uses hash5 only for the U32 table)
+            let seq = u32::from_le_bytes(src[p..p + 4].try_into().unwrap());
+            return (seq.wrapping_mul(2654435761) >> (32 - hash_log)) as usize;
+        }
+        let seq = u64::from_le_bytes(src[p..p + 8].try_into().unwrap());
+        ((seq << 24).wrapping_mul(889523592379) >> (64 - hash_log)) as usize
+    };
+    let rd32 = |p: usize| u32::from_le_bytes(src[p..p + 4].try_into().unwrap());
+    let mut table = vec![0u32; 1 << hash_log];
+    let mut anchor = 0usize;
+    if n >= 13 {
+        let mflimit_plus_one = n - MFLIMIT as usize + 1;
+        let matchlimit = n - LASTLITERALS as usize;
+        let mut ip = 0usize;
+        table[hash(ip)] = ip as u32;
+        ip += 1;
+        let mut forward_h = hash(ip);
+        'outer: loop {
+            // Find a match.
+            let mut forward_ip = ip;
+            let mut step = 1usize;
+            let mut search_nb = 1u32 << SKIP_TRIGGER;
+            let mut m;
+            loop {
+                let h = forward_h;
+                let current = forward_ip;
+                let match_index = table[h] as usize;
+                ip = forward_ip;
+                forward_ip += step;
+                step = (search_nb >> SKIP_TRIGGER) as usize;
+                search_nb += 1;
+                if forward_ip > mflimit_plus_one {
+                    break 'outer;
+                }
+                m = match_index;
+                forward_h = hash(forward_ip);
+                table[h] = current as u32;
+                if !u16_table && match_index + DISTANCE_MAX < current {
+                    continue;
+                }
+                if rd32(m) == rd32(ip) {
+                    break;
+                }
+            }
+            // Catch up.
+            while ip > anchor && m > 0 && src[ip - 1] == src[m - 1] {
+                ip -= 1;
+                m -= 1;
+            }
+            // Literal length, then the literals.
+            let lit = ip - anchor;
+            let mut token = out.len();
+            out.push(0);
+            if lit >= 15 {
+                out[token] = 15 << 4;
+                let mut len = lit - 15;
+                while len >= 255 {
+                    out.push(255);
+                    len -= 255;
+                }
+                out.push(len as u8);
+            } else {
+                out[token] = (lit as u8) << 4;
+            }
+            out.extend_from_slice(&src[anchor..ip]);
+            loop {
+                // _next_match
+                out.extend_from_slice(&((ip - m) as u16).to_le_bytes());
+                let mut e = ip + MINMATCH as usize;
+                let mut mm = m + MINMATCH as usize;
+                while e < matchlimit && src[e] == src[mm] {
+                    e += 1;
+                    mm += 1;
+                }
+                let mut code = e - ip - MINMATCH as usize;
+                ip = e;
+                if code >= 15 {
+                    out[token] += 15;
+                    code -= 15;
+                    while code >= 255 {
+                        out.push(255);
+                        code -= 255;
+                    }
+                    out.push(code as u8);
+                } else {
+                    out[token] += code as u8;
+                }
+                anchor = ip;
+                if ip >= mflimit_plus_one {
+                    break 'outer;
+                }
+                // Fill table, and test next position: first the position
+                // after the previous occurrence of ip-1, if 8+ bytes match.
+                let h = hash(ip);
+                let current = ip;
+                let h_prev = hash(ip - 1);
+                let prev_index = table[h_prev] as usize;
+                table[h_prev] = (current - 1) as u32;
+                let ctx_index = prev_index + 1;
+                let match_index = if (u16_table || ctx_index + DISTANCE_MAX >= current)
+                    && src[ctx_index..ctx_index + 8] == src[ip..ip + 8]
+                {
+                    ctx_index
+                } else {
+                    table[h] as usize
+                };
+                table[h] = current as u32;
+                if (u16_table || match_index + DISTANCE_MAX >= current)
+                    && rd32(match_index) == rd32(ip)
+                {
+                    m = match_index;
+                    token = out.len();
+                    out.push(0);
+                    continue;
+                }
+                break;
+            }
+            ip += 1;
+            forward_h = hash(ip);
+        }
+    }
+    // _last_literals
+    let last = n - anchor;
+    if last >= 15 {
+        out.push(15 << 4);
+        let mut acc = last - 15;
+        while acc >= 255 {
+            out.push(255);
+            acc -= 255;
+        }
+        out.push(acc as u8);
+    } else {
+        out.push((last as u8) << 4);
+    }
+    out.extend_from_slice(&src[anchor..]);
+    Some(out)
+}
