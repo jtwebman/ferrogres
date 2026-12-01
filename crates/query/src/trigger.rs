@@ -225,7 +225,12 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             format!("{fname}()")
         ));
     };
-    if !cat.object_aclcheck(catalog::PG_PROC_RELID, funcoid, ctx.role, catalog::ACL_EXECUTE) {
+    if !cat.object_aclcheck(
+        catalog::PG_PROC_RELID,
+        funcoid,
+        ctx.role,
+        catalog::ACL_EXECUTE,
+    ) {
         return Err(crate::aclchk::aclcheck_error(ObjectType::Function, &fname));
     }
     if cat.proc(funcoid).map_or(0, |p| p.prorettype) != TRIGGER_TYPE {
@@ -235,7 +240,11 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
         ));
     }
     let mut replace = None;
-    if let Some(old) = cat.triggers(relid).into_iter().find(|t| t.tgname == s.trigname) {
+    if let Some(old) = cat
+        .triggers(relid)
+        .into_iter()
+        .find(|t| t.tgname == s.trigname)
+    {
         let dup = |m: &'static str| {
             err(
                 sqlstate::DUPLICATE_OBJECT,
@@ -247,10 +256,14 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             return Err(dup("trigger \"%s\" for relation \"%s\" already exists"));
         }
         if old.tgisinternal || old.tgparentid != 0 {
-            return Err(dup("trigger \"%s\" for relation \"%s\" is an internal or a child trigger"));
+            return Err(dup(
+                "trigger \"%s\" for relation \"%s\" is an internal or a child trigger",
+            ));
         }
         if old.tgconstraint != 0 {
-            return Err(dup("trigger \"%s\" for relation \"%s\" is a constraint trigger"));
+            return Err(dup(
+                "trigger \"%s\" for relation \"%s\" is a constraint trigger",
+            ));
         }
         replace = Some(old.oid);
     }
@@ -365,7 +378,12 @@ fn transition_tables(
                 "TRUNCATE triggers with transition tables are not supported",
             );
         }
-        if [INSERT, UPDATE, DELETE].iter().filter(|&&e| tgtype & e != 0).count() != 1 {
+        if [INSERT, UPDATE, DELETE]
+            .iter()
+            .filter(|&&e| tgtype & e != 0)
+            .count()
+            != 1
+        {
             return bad(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "transition tables cannot be specified for triggers with more than one event",
@@ -439,13 +457,20 @@ fn cook_when(cx: &Cx, relid: Oid, raw: &Node, tgtype: i16) -> Result<crate::node
     for v in e.vars() {
         let m = match v.varno {
             1 if !row => Some("statement trigger's WHEN condition cannot reference column values"),
-            1 if tgtype & INSERT != 0 => Some("INSERT trigger's WHEN condition cannot reference OLD values"),
+            1 if tgtype & INSERT != 0 => {
+                Some("INSERT trigger's WHEN condition cannot reference OLD values")
+            }
             2 if !row => Some("statement trigger's WHEN condition cannot reference column values"),
-            2 if tgtype & DELETE != 0 => Some("DELETE trigger's WHEN condition cannot reference NEW values"),
+            2 if tgtype & DELETE != 0 => {
+                Some("DELETE trigger's WHEN condition cannot reference NEW values")
+            }
             _ => None,
         };
         if let Some(m) = m {
-            return Err(ps.pos(err(sqlstate::INVALID_OBJECT_DEFINITION, m, vec![]), v.location.0));
+            return Err(ps.pos(
+                err(sqlstate::INVALID_OBJECT_DEFINITION, m, vec![]),
+                v.location.0,
+            ));
         }
         if v.varno == 2 && v.varattno < 0 && tgtype & BEFORE != 0 {
             return Err(ps.pos(
@@ -457,7 +482,9 @@ fn cook_when(cx: &Cx, relid: Oid, raw: &Node, tgtype: i16) -> Result<crate::node
             ));
         }
         if v.varno == 2 && tgtype & BEFORE != 0 {
-            let gen_col = cat.attribute(relid, v.varattno).filter(|a| a.attgenerated != 0);
+            let gen_col = cat
+                .attribute(relid, v.varattno)
+                .filter(|a| a.attgenerated != 0);
             let any_gen = cat.columns(relid).iter().any(|a| a.attgenerated != 0);
             if v.varattno == 0 && any_gen {
                 return Err(ps.pos(
@@ -532,7 +559,12 @@ fn drop_triggers(
         let (trig, relnames) = names.split_last().unwrap();
         let rv = rangevar(relnames);
         let skip = |m: &'static str, args: Vec<errors::Arg>| {
-            PgError::new(errors::Severity::Notice, sqlstate::SUCCESSFUL_COMPLETION, m, args)
+            PgError::new(
+                errors::Severity::Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                m,
+                args,
+            )
         };
         if d.missing_ok
             && let Some(s) = &rv.schemaname
@@ -592,7 +624,8 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
     if !matches!(rel.relkind, b'r' | b'v' | b'f' | b'p') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "relation \"%s\" cannot have triggers", rv.relname.as_str()
+            "relation \"%s\" cannot have triggers",
+            rv.relname.as_str()
         )
         .detail(crate::tablecmds::relkind_detail(rel.relkind), vec![]));
     }
@@ -605,7 +638,8 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
     if crate::tablecmds::is_system_class(cat, relid) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied: \"%s\" is a system catalog", rv.relname.as_str()
+            "permission denied: \"%s\" is a system catalog",
+            rv.relname.as_str()
         ));
     }
     let sub = r.subname.as_deref().unwrap_or_default();
@@ -722,7 +756,11 @@ impl RelTriggers {
         let mut trigs = Vec::new();
         for t in rows {
             let when = match &t.tgqual {
-                Some(q) => Some(compile(cat, &crate::nodes::read::string_to_node(q)?, &layout)?),
+                Some(q) => Some(compile(
+                    cat,
+                    &crate::nodes::read::string_to_node(q)?,
+                    &layout,
+                )?),
                 None => None,
             };
             trigs.push(Trig {
@@ -767,10 +805,9 @@ impl RelTriggers {
         old: Option<&Row>,
         new: Option<&Row>,
     ) -> Result<bool> {
-        let replica = cx
-            .io
-            .env
-            .is_some_and(|e| e.guc.guc().get("session_replication_role").as_deref() == Some("replica"));
+        let replica = cx.io.env.is_some_and(|e| {
+            e.guc.guc().get("session_replication_role").as_deref() == Some("replica")
+        });
         let fires = match t.row.tgenabled {
             b'D' => false,
             b'R' => replica,
@@ -861,9 +898,16 @@ impl RelTriggers {
     }
 
     /// `ExecBS*Triggers`: the BEFORE STATEMENT triggers of `event`.
-    pub(crate) fn before_statement(&self, cx: &ExecCx, event: i16, updated: Option<&[bool]>) -> Result<()> {
+    pub(crate) fn before_statement(
+        &self,
+        cx: &ExecCx,
+        event: i16,
+        updated: Option<&[bool]>,
+    ) -> Result<()> {
         for t in &self.trigs {
-            if matches(t.row.tgtype, 0, BEFORE, event) && self.enabled(cx, t, event, updated, None, None)? {
+            if matches(t.row.tgtype, 0, BEFORE, event)
+                && self.enabled(cx, t, event, updated, None, None)?
+            {
                 self.call(cx, t, BEFORE | event, None, None)?;
             }
         }
@@ -931,7 +975,9 @@ impl AfterQueue {
         updated: Option<&[bool]>,
     ) -> Result<()> {
         for (i, t) in rt.trigs.iter().enumerate() {
-            if !matches(t.row.tgtype, level, AFTER, event) || !rt.enabled(cx, t, event, updated, old, new)? {
+            if !matches(t.row.tgtype, level, AFTER, event)
+                || !rt.enabled(cx, t, event, updated, old, new)?
+            {
                 continue;
             }
             if t.row.tginitdeferred {
@@ -951,8 +997,13 @@ impl AfterQueue {
     /// `AfterTriggerEndQuery`: fire the queued events.
     pub(crate) fn fire(self, cx: &ExecCx) -> Result<()> {
         for e in self.0 {
-            e.rt
-                .call(cx, &e.rt.trigs[e.trig], e.event, e.old.as_ref(), e.new.as_ref())?;
+            e.rt.call(
+                cx,
+                &e.rt.trigs[e.trig],
+                e.event,
+                e.old.as_ref(),
+                e.new.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -962,7 +1013,11 @@ impl AfterQueue {
 /// that changes nothing.
 // ponytail: compares the column values, not the stored tuples (a row
 // stored before an ADD COLUMN compares equal to its rewrite).
-fn suppress_redundant_updates(event: i16, old: Option<&Row>, new: Option<&Row>) -> Result<Option<Row>> {
+fn suppress_redundant_updates(
+    event: i16,
+    old: Option<&Row>,
+    new: Option<&Row>,
+) -> Result<Option<Row>> {
     let m = if event & UPDATE == 0 {
         Some("suppress_redundant_updates_trigger: must be called on update")
     } else if event & BEFORE == 0 {

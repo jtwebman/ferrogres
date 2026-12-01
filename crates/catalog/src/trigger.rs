@@ -47,7 +47,11 @@ impl CatalogSnapshot {
     /// `CreateTriggerFiringOn`: the pg_trigger row (and a constraint
     /// trigger's pg_constraint row), `relhastriggers`, and the
     /// dependencies.
-    pub fn create_trigger(&self, x: &Transaction, t: &NewTrigger) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn create_trigger(
+        &self,
+        x: &Transaction,
+        t: &NewTrigger,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let rel = self.rel_row(t.relid)?;
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
@@ -139,15 +143,26 @@ impl CatalogSnapshot {
     }
 
     /// `renametrig_internal`.
-    pub fn rename_trigger(&self, x: &Transaction, trig: Oid, newname: &str) -> Result<CatalogSnapshot> {
+    pub fn rename_trigger(
+        &self,
+        x: &Transaction,
+        trig: Oid,
+        newname: &str,
+    ) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
-        let new = self.update::<PgTrigger>(x, |r| r.oid == trig, |_, e| e.set("tgname", name(newname)))?;
+        let new =
+            self.update::<PgTrigger>(x, |r| r.oid == trig, |_, e| e.set("tgname", name(newname)))?;
         swap_in(&mut rows.trigger, new, |r| r.oid);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// `EnableDisableTrigger`'s update: `tgenabled` of `trigs`.
-    pub fn set_triggers_enabled(&self, x: &Transaction, trigs: &[Oid], fires: u8) -> Result<CatalogSnapshot> {
+    pub fn set_triggers_enabled(
+        &self,
+        x: &Transaction,
+        trigs: &[Oid],
+        fires: u8,
+    ) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
         let new = self.update::<PgTrigger>(
             x,
@@ -160,7 +175,13 @@ impl CatalogSnapshot {
 
     /// `RemoveTriggerById` for `trigs` and the constraints of constraint
     /// triggers among `cons`: their rows (pg_depend is the caller's).
-    pub(crate) fn delete_triggers(&self, x: &Transaction, rows: &mut crate::Rows, trigs: &[Oid], cons: &[Oid]) -> Result<()> {
+    pub(crate) fn delete_triggers(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        trigs: &[Oid],
+        cons: &[Oid],
+    ) -> Result<()> {
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         if !trigs.is_empty() {
             self.delete_where(x, PG_TRIGGER, 1, |v| trigs.contains(&o(v, 0)))?;

@@ -1296,7 +1296,11 @@ pub(crate) fn get_triggerdef(io: &IoCx, trigid: Oid, pretty: bool) -> Result<Opt
     let mut d = Dp::new(io, Pretty::flags(pretty));
     let mut buf = format!(
         "CREATE {}TRIGGER {} ",
-        if t.tgconstraint != 0 { "CONSTRAINT " } else { "" },
+        if t.tgconstraint != 0 {
+            "CONSTRAINT "
+        } else {
+            ""
+        },
         quote(&t.tgname)
     );
     let ty = t.tgtype;
@@ -1322,7 +1326,12 @@ pub(crate) fn get_triggerdef(io: &IoCx, trigid: Oid, pretty: bool) -> Result<Opt
         n += 1;
         if bit == UPDATE && !t.tgattr.is_empty() {
             let cols: Vec<String> = (t.tgattr.iter())
-                .map(|&a| quote(cat.attribute(t.tgrelid, a).map_or("???", |a| a.attname.as_str())))
+                .map(|&a| {
+                    quote(
+                        cat.attribute(t.tgrelid, a)
+                            .map_or("???", |a| a.attname.as_str()),
+                    )
+                })
                 .collect();
             let _ = write!(buf, " OF {}", cols.join(", "));
         }
@@ -1345,7 +1354,11 @@ pub(crate) fn get_triggerdef(io: &IoCx, trigid: Oid, pretty: bool) -> Result<Opt
             buf.push_str("NOT ");
         }
         buf.push_str("DEFERRABLE INITIALLY ");
-        buf.push_str(if t.tginitdeferred { "DEFERRED " } else { "IMMEDIATE " });
+        buf.push_str(if t.tginitdeferred {
+            "DEFERRED "
+        } else {
+            "IMMEDIATE "
+        });
     }
     if t.tgoldtable.is_some() || t.tgnewtable.is_some() {
         buf.push_str("REFERENCING ");

@@ -252,6 +252,11 @@ insert into toc values (1, 'a');
 insert into toc values (1, 'b'), (2, 'c') on conflict (k) do update set v = excluded.v || '!';
 insert into toc values (1, 'z') on conflict do nothing;
 select * from toc order by k;
+comment on trigger toc_br on toc is 'before row';
+comment on trigger nosuch on toc is 'x';
+select tgname, obj_description(oid, 'pg_trigger') from pg_trigger where tgrelid = 'toc'::regclass order by 1;
+drop trigger toc_br on toc;
+select count(*) from pg_description where classoid = 'pg_trigger'::regclass;
 -- inheritance: row triggers of the child, statement triggers of the named table
 create table tpar (a int, b text);
 create table tchild (c int) inherits (tpar);

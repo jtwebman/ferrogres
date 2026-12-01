@@ -1344,10 +1344,17 @@ impl CatalogSnapshot {
                 args![],
             ));
         }
-        if let Some(&(c, _)) = doomed
-            .iter()
-            .find(|d| ![PG_CLASS, PG_TYPE, PG_CONSTRAINT, PG_ATTRDEF, PG_REWRITE, crate::PG_TRIGGER].contains(&d.0))
-        {
+        if let Some(&(c, _)) = doomed.iter().find(|d| {
+            ![
+                PG_CLASS,
+                PG_TYPE,
+                PG_CONSTRAINT,
+                PG_ATTRDEF,
+                PG_REWRITE,
+                crate::PG_TRIGGER,
+            ]
+            .contains(&d.0)
+        }) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "DROP TABLE of a table with dependent objects in catalog %u is not supported yet",

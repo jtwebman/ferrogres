@@ -681,7 +681,13 @@ impl<'f, 'a> Estate<'f, 'a> {
             let desc = record::named_desc(cat, r.typid)?;
             let mut it = values.iter();
             let vals: Row = (desc.iter())
-                .map(|a| if a.typid == 0 { None } else { it.next().cloned().flatten() })
+                .map(|a| {
+                    if a.typid == 0 {
+                        None
+                    } else {
+                        it.next().cloned().flatten()
+                    }
+                })
                 .collect();
             return record::form(r.typid, &desc, &record::trailer(cat, &desc), &vals).map(Some);
         }

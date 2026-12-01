@@ -1341,7 +1341,8 @@ fn exec_cmd<'a>(
             fires,
             skip_system,
         } => {
-            tab.cur = crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
+            tab.cur =
+                crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
         }
         Work::ValidateConstraint(name) => {
             tab.cur = crate::constraints::validate_constraint(

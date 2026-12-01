@@ -19,10 +19,10 @@ use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
 use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan};
 use crate::trigger::{AfterQueue, BEFORE, INSTEAD, ROW, RelTriggers, UPDATE};
-use std::collections::HashSet;
-use std::rc::Rc;
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
+use std::collections::HashSet;
+use std::rc::Rc;
 use storage::{Attr, Tid, TmFailure, heapam};
 use types::Datum;
 
@@ -684,7 +684,9 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         if let (Some(_), Some(tid)) = (trig, old)
             && !mine.contains(&(t.rel.oid, tid))
             && let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
-            && raw.infomask & (storage::heap::HEAP_XMAX_INVALID | storage::heap::HEAP_XMAX_LOCK_ONLY) == 0
+            && raw.infomask
+                & (storage::heap::HEAP_XMAX_INVALID | storage::heap::HEAP_XMAX_LOCK_ONLY)
+                == 0
             && raw.xmax != 0
             && cx.xact.is_current(raw.xmax)
         {

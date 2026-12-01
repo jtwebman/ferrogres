@@ -258,7 +258,12 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     // RETURNING reads the row the trigger returned, as the view's.
     let returning = std::mem::take(&mut q.returning_list);
     map_query_vars(q, 0, &mut |v, d| {
-        (v.varno == rti && v.varlevelsup == d).then(|| Expr::Var(Var { varno: new, ..v.clone() }))
+        (v.varno == rti && v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: new,
+                ..v.clone()
+            })
+        })
     });
     q.returning_list = returning;
     fn retarget(n: &mut JoinNode, from: usize, to: usize) {
@@ -274,7 +279,8 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     for n in &mut q.jointree.fromlist {
         retarget(n, rti, new);
     }
-    q.target_list.retain(|t| !(t.resjunk && t.resname.as_deref() == Some("ctid")));
+    q.target_list
+        .retain(|t| !(t.resjunk && t.resname.as_deref() == Some("ctid")));
     for a in cat.columns(view) {
         let resno = q.target_list.len() as i16 + 1;
         q.target_list.push(TargetEntry {
