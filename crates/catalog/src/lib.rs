@@ -35,6 +35,7 @@ mod proc_ddl;
 mod rows;
 mod tablecmds;
 mod tablespace;
+mod typecmds;
 
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
@@ -42,6 +43,7 @@ pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use rows::*;
 pub use tablecmds::{ColumnType, NewStorage};
+pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;

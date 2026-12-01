@@ -1,0 +1,994 @@
+//! CREATE TYPE and DROP TYPE: the catalog rows stock 19 writes for enum,
+//! range (with their multirange and array types, constructor functions and
+//! the cast to the multirange), shell and composite types, and ALTER TYPE
+//! ... ADD VALUE / RENAME VALUE. Matches src/backend/commands/typecmds.c
+//! (`DefineEnum`, `DefineRange`, `AlterEnum`), pg_type.c (`TypeShellMake`,
+//! `TypeCreate`, `GenerateTypeDependencies`), pg_enum.c, pg_range.c and
+//! pg_cast.c `CastCreate`. Validation and name lookup are the query crate's
+//! job. Like `ddl`, no catalog index entries are written.
+
+use crate::ddl::{
+    NAMEDATALEN, PG_CLASS, PG_DEPEND, PG_NAMESPACE, PG_SHDEPEND, PG_TYPE, Vals, Writer, boolean,
+    ch, clip, float4, int2, int4, name, oid,
+};
+use crate::proc_ddl::ProcDef;
+use crate::{CatalogSnapshot, PgEnum, PgRange, PgType};
+use errors::{Msg, Result, args, error, report, sqlstate};
+use storage::{Oid, Transaction, heapam};
+use types::Datum;
+
+const PG_ENUM: Oid = 3501;
+const PG_RANGE: Oid = 3541;
+const PG_CAST: Oid = 2605;
+const PG_PROC: Oid = 1255;
+const PG_AUTHID: Oid = 1260;
+const PG_ATTRDEF: Oid = 2604;
+const PG_CONSTRAINT: Oid = 2606;
+const TEXT_OID: Oid = 25;
+const BOOTSTRAP_SUPERUSERID: Oid = 10;
+const INTERNAL_LANGUAGE_ID: Oid = 12;
+
+/// The columns of a new pg_type row (`TypeCreate`'s arguments).
+#[derive(Clone, Debug)]
+pub(crate) struct TypeSpec {
+    /// 0: assign one.
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub len: i16,
+    pub byval: bool,
+    pub typtype: u8,
+    pub category: u8,
+    pub relid: Oid,
+    pub subscript: Oid,
+    pub elem: Oid,
+    pub array: Oid,
+    /// `typinput`, `typoutput`, `typreceive`, `typsend` (by `prosrc`).
+    pub io: [&'static str; 4],
+    pub analyze: &'static str,
+    pub align: u8,
+    pub storage: u8,
+}
+
+impl CatalogSnapshot {
+    fn internal_proc(&self, name: &str) -> Oid {
+        if name.is_empty() {
+            return 0;
+        }
+        self.procs_named(name)
+            .find(|p| p.pronamespace == crate::PG_CATALOG_NAMESPACE)
+            .map_or(0, |p| p.oid)
+    }
+
+    /// `makeArrayTypeName`.
+    pub fn make_array_type_name(&self, typname: &str, nsp: Oid) -> String {
+        let mut n = clip(&format!("_{typname}"), NAMEDATALEN - 1).to_string();
+        let mut pass = 0;
+        while self.typ_by_name(&n, nsp).is_some() {
+            pass += 1;
+            n = crate::ddl::make_object_name("", typname, &pass.to_string());
+        }
+        n
+    }
+
+    /// `makeMultirangeTypeName`.
+    pub fn multirange_type_name(&self, rangename: &str, nsp: Oid) -> Result<String> {
+        let mut buf = match rangename.find("range") {
+            Some(i) => format!("{}multi{}", &rangename[..i], &rangename[i..]),
+            None => format!("{}_multirange", clip(rangename, NAMEDATALEN - 12)),
+        };
+        buf = clip(&buf, NAMEDATALEN - 1).to_string();
+        if self.typ_by_name(&buf, nsp).is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "type \"%s\" already exists", &buf
+            )
+            .detail(
+                "Failed while creating a multirange type for type \"%s\".",
+                args![rangename],
+            )
+            .hint(
+                "You can manually specify a multirange type name using the \"multirange_type_name\" attribute.",
+                args![],
+            ));
+        }
+        Ok(buf)
+    }
+
+    /// A fresh pg_type OID not in `taken`.
+    fn new_type_oid(&self, x: &Transaction, taken: &[Oid]) -> Result<Oid> {
+        self.new_oid(x, |o| self.typ(o).is_some() || taken.contains(&o))
+    }
+
+    /// The full pg_type column list of `s`.
+    fn type_row_vals(&self, s: &TypeSpec, oid_: Oid, defined: bool) -> Vals {
+        vec![
+            ("oid", oid(oid_)),
+            ("typname", name(&s.name)),
+            ("typnamespace", oid(s.namespace)),
+            ("typowner", oid(s.owner)),
+            ("typlen", int2(s.len)),
+            ("typbyval", boolean(s.byval)),
+            ("typtype", ch(s.typtype)),
+            ("typcategory", ch(s.category)),
+            ("typispreferred", boolean(false)),
+            ("typisdefined", boolean(defined)),
+            ("typdelim", ch(b',')),
+            ("typrelid", oid(s.relid)),
+            ("typsubscript", oid(s.subscript)),
+            ("typelem", oid(s.elem)),
+            ("typarray", oid(s.array)),
+            ("typinput", oid(self.internal_proc(s.io[0]))),
+            ("typoutput", oid(self.internal_proc(s.io[1]))),
+            ("typreceive", oid(self.internal_proc(s.io[2]))),
+            ("typsend", oid(self.internal_proc(s.io[3]))),
+            ("typmodin", oid(0)),
+            ("typmodout", oid(0)),
+            ("typanalyze", oid(self.internal_proc(s.analyze))),
+            ("typalign", ch(s.align)),
+            ("typstorage", ch(s.storage)),
+            ("typnotnull", boolean(false)),
+            ("typbasetype", oid(0)),
+            ("typtypmod", int4(-1)),
+            ("typndims", int4(0)),
+            ("typcollation", oid(0)),
+            ("typdefaultbin", None),
+            ("typdefault", None),
+            ("typacl", None),
+        ]
+    }
+
+    /// `TypeCreate` (+ `TypeShellMake` when `shell`): insert the row, or
+    /// fill in the shell `s.oid` names, and record the dependencies
+    /// (`GenerateTypeDependencies`). `implicit_array`: an array type made
+    /// along with its element type.
+    fn type_create(
+        &self,
+        w: &Writer,
+        rows: &mut crate::Rows,
+        s: &TypeSpec,
+        shell: bool,
+        implicit_array: bool,
+    ) -> Result<Oid> {
+        let dependent = implicit_array || s.typtype == b'm';
+        let vals = self.type_row_vals(s, s.oid, !shell);
+        let mut vals = vals;
+        if shell {
+            // TypeShellMake: a pseudo-type with the shell I/O functions
+            for (k, v) in vals.iter_mut() {
+                match *k {
+                    "typlen" => *v = int2(4),
+                    "typbyval" => *v = boolean(true),
+                    "typtype" => *v = ch(b'p'),
+                    "typcategory" => *v = ch(b'P'),
+                    "typinput" => *v = oid(self.internal_proc("shell_in")),
+                    "typoutput" => *v = oid(self.internal_proc("shell_out")),
+                    "typreceive" | "typsend" | "typanalyze" | "typsubscript" => *v = oid(0),
+                    "typalign" => *v = ch(b'i'),
+                    "typstorage" => *v = ch(b'p'),
+                    _ => {}
+                }
+            }
+        }
+        let existing = self
+            .typ_by_name(&s.name, s.namespace)
+            .filter(|t| !t.typisdefined && s.oid == t.oid)
+            .map(|t| t.oid);
+        let row: PgType = if let Some(t) = existing {
+            // fill in the shell: keep its OID, rebuild its dependencies
+            let new: Vals = vals.into_iter().filter(|(k, _)| *k != "oid").collect();
+            let row = self.update_catalog_row(w.x, PG_TYPE, t, &new)?;
+            self.delete_where(w.x, PG_DEPEND, 3, |v| {
+                v[0].as_ref().map(|d| d.as_oid()) == Some(PG_TYPE)
+                    && v[1].as_ref().map(|d| d.as_oid()) == Some(t)
+            })?;
+            self.delete_where(w.x, PG_SHDEPEND, 3, |v| {
+                v[0].as_ref().map(|d| d.as_oid()) == Some(self.db.oid)
+                    && v[1].as_ref().map(|d| d.as_oid()) == Some(PG_TYPE)
+                    && v[2].as_ref().map(|d| d.as_oid()) == Some(t)
+            })?;
+            rows.typ.retain(|r| r.oid != t);
+            row
+        } else {
+            w.insert_row::<PgType>(vals)?
+        };
+        let id = row.oid;
+        rows.typ.push(row.clone());
+        let me = (PG_TYPE, id, 0);
+        if !dependent || row.typtype == b'm' {
+            w.depend(me, (PG_NAMESPACE, row.typnamespace, 0), b'n')?;
+        }
+        if !dependent && !is_pinned_owner(row.typowner) {
+            w.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(self.db.oid)),
+                    ("classid", oid(PG_TYPE)),
+                    ("objid", oid(id)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(row.typowner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        for p in [
+            row.typinput,
+            row.typoutput,
+            row.typreceive,
+            row.typsend,
+            row.typmodin,
+            row.typmodout,
+            row.typanalyze,
+            row.typsubscript,
+        ] {
+            if p != 0 {
+                w.depend(me, (PG_PROC, p, 0), b'n')?;
+            }
+        }
+        if row.typrelid != 0 {
+            // a composite type's class depends on it; others the reverse
+            if row.typtype == b'c' && self.rel(row.typrelid).is_none_or(|r| r.relkind == b'c') {
+                // handled by the caller (the class may not exist yet)
+            } else {
+                w.depend(me, (PG_CLASS, row.typrelid, 0), b'i')?;
+            }
+        }
+        if row.typelem != 0 {
+            w.depend(me, (PG_TYPE, row.typelem, 0), if implicit_array { b'i' } else { b'n' })?;
+        }
+        Ok(id)
+    }
+
+    /// The array type of `elem` (`DefineEnum`, `DefineRange`).
+    fn array_spec(&self, name: String, ns: Oid, owner: Oid, elem: Oid, array_oid: Oid, align: u8) -> TypeSpec {
+        TypeSpec {
+            oid: array_oid,
+            name,
+            namespace: ns,
+            owner,
+            len: -1,
+            byval: false,
+            typtype: b'b',
+            category: b'A',
+            relid: 0,
+            subscript: 0,
+            elem,
+            array: 0,
+            io: ["array_in", "array_out", "array_recv", "array_send"],
+            analyze: "array_typanalyze",
+            align,
+            storage: b'x',
+        }
+        .with_subscript(self)
+    }
+
+    /// `CatalogTupleUpdate` of the row of `relid` whose first column is
+    /// `key`; returns the typed row (`PgType`, `PgEnum`, ...).
+    fn update_catalog_row<R: crate::Row>(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        key: Oid,
+        vals: &Vals,
+    ) -> Result<R> {
+        let desc = self.tuple_desc(relid);
+        let loc = self.locator(x.cluster(), relid)?;
+        let snap = x.snapshot();
+        for t in x.scan(loc, &snap)? {
+            let t = t?;
+            let mut values = t.deform(x.cluster(), &desc)?;
+            if values[0].as_ref().map(|d| d.as_oid()) != Some(key) {
+                continue;
+            }
+            for (n, v) in vals {
+                let i = desc.iter().position(|a| a.name == *n).expect("catalog column");
+                values[i] = v.clone();
+            }
+            if heapam::update(x, loc, t.tid, &desc, &values)?.is_err() {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "tuple concurrently updated"
+                ));
+            }
+            let picked: Vec<Option<Datum>> = R::COLUMNS
+                .iter()
+                .map(|c| values[desc.iter().position(|a| a.name == *c).unwrap()].clone())
+                .collect();
+            return Ok(R::from_values(&picked).expect("row we just built"));
+        }
+        Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for catalog row %u", key
+        ))
+    }
+
+    /// `TypeShellMake`: `CREATE TYPE name;`.
+    pub fn create_shell_type(
+        &self,
+        x: &Transaction,
+        typname: &str,
+        ns: Oid,
+        owner: Oid,
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let id = self.new_type_oid(x, &[])?;
+        let s = TypeSpec {
+            oid: id,
+            name: typname.into(),
+            namespace: ns,
+            owner,
+            len: 4,
+            byval: true,
+            typtype: b'p',
+            category: b'P',
+            relid: 0,
+            subscript: 0,
+            elem: 0,
+            array: 0,
+            io: ["", "", "", ""],
+            analyze: "",
+            align: b'i',
+            storage: b'p',
+        };
+        self.type_create(&w, &mut rows, &s, true, false)?;
+        Ok((id, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `DefineEnum`.
+    pub fn create_enum(
+        &self,
+        x: &Transaction,
+        typname: &str,
+        ns: Oid,
+        owner: Oid,
+        labels: &[String],
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let array_oid = self.new_type_oid(x, &[])?;
+        let spec = TypeSpec {
+            oid: 0,
+            name: typname.into(),
+            namespace: ns,
+            owner,
+            len: 4,
+            byval: true,
+            typtype: b'e',
+            category: b'E',
+            relid: 0,
+            subscript: 0,
+            elem: 0,
+            array: array_oid,
+            io: ["enum_in", "enum_out", "enum_recv", "enum_send"],
+            analyze: "",
+            align: b'i',
+            storage: b'p',
+        };
+        let mut s = spec;
+        s.oid = self.new_type_oid(x, &[array_oid])?;
+        let id = self.type_create(&w, &mut rows, &s, false, false)?;
+        // EnumValuesCreate: even OIDs, in increasing order
+        let mut oids = Vec::new();
+        for lab in labels {
+            let o = loop {
+                let o = self.new_oid(x, |o| {
+                    self.enum_by_oid(o).is_some() || oids.contains(&o)
+                })?;
+                if o & 1 == 0 {
+                    break o;
+                }
+            };
+            oids.push(o);
+            let _ = lab;
+        }
+        oids.sort_unstable();
+        for (i, lab) in labels.iter().enumerate() {
+            if lab.len() > NAMEDATALEN - 1 {
+                return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", lab)
+                    .detail(
+                        "Labels must be %d bytes or less.",
+                        args![NAMEDATALEN as i32 - 1],
+                    ));
+            }
+            if labels[..i].contains(lab) {
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "enum label \"%s\" used more than once", lab
+                ));
+            }
+            rows.enums.push(w.insert_row::<PgEnum>(vec![
+                ("oid", oid(oids[i])),
+                ("enumtypid", oid(id)),
+                ("enumsortorder", float4((i + 1) as f32)),
+                ("enumlabel", name(lab)),
+            ])?);
+        }
+        let arr = self.array_spec(
+            self.make_array_type_name(typname, ns).to_string(),
+            ns,
+            owner,
+            id,
+            array_oid,
+            b'i',
+        );
+        self.type_create(&w, &mut rows, &arr, false, true)?;
+        Ok((id, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `AddEnumLabel`. `Ok(None)` if `skip_if_exists` and it exists.
+    pub fn add_enum_label(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        newval: &str,
+        neighbor: Option<&str>,
+        after: bool,
+        skip_if_exists: bool,
+    ) -> Result<Option<CatalogSnapshot>> {
+        if newval.len() > NAMEDATALEN - 1 {
+            return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval)
+                .detail(
+                    "Labels must be %d bytes or less.",
+                    args![NAMEDATALEN as i32 - 1],
+                ));
+        }
+        if self.enums_of(typ).any(|e| e.enumlabel == newval) {
+            if skip_if_exists {
+                return Ok(None);
+            }
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "enum label \"%s\" already exists", newval
+            ));
+        }
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let mut existing: Vec<PgEnum> = self.enums_of(typ).cloned().collect();
+        let order = |existing: &[PgEnum]| -> Result<Option<f32>> {
+            Ok(match neighbor {
+                None => Some(existing.last().map_or(1.0, |e| e.enumsortorder + 1.0)),
+                Some(nb) => {
+                    let i = existing
+                        .iter()
+                        .position(|e| e.enumlabel == nb)
+                        .ok_or_else(|| {
+                            error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "\"%s\" is not an existing enum label", nb
+                            )
+                        })?;
+                    let this = existing[i].enumsortorder;
+                    let other = if after { i as isize + 1 } else { i as isize - 1 };
+                    if other < 0 {
+                        Some(this - 1.0)
+                    } else if other as usize >= existing.len() {
+                        Some(this + 1.0)
+                    } else {
+                        let o = existing[other as usize].enumsortorder;
+                        let mid = (this + o) / 2.0;
+                        (mid != this && mid != o).then_some(mid)
+                    }
+                }
+            })
+        };
+        let neworder = loop {
+            if let Some(o) = order(&existing)? {
+                break o;
+            }
+            // RenumberEnumType
+            for (i, e) in existing.iter_mut().enumerate().rev() {
+                let so = (i + 1) as f32;
+                if e.enumsortorder != so {
+                    e.enumsortorder = so;
+                    self.update_catalog_row::<PgEnum>(
+                        x,
+                        PG_ENUM,
+                        e.oid,
+                        &vec![("enumsortorder", float4(so))],
+                    )?;
+                }
+            }
+            for e in &existing {
+                if let Some(r) = rows.enums.iter_mut().find(|r| r.oid == e.oid) {
+                    r.enumsortorder = e.enumsortorder;
+                }
+            }
+        };
+        let newoid = loop {
+            let o = self.new_oid(x, |o| self.enum_by_oid(o).is_some())?;
+            let sorts_ok = existing.iter().filter(|e| e.oid & 1 == 0).all(|e| {
+                if e.enumsortorder < neworder {
+                    e.oid < o
+                } else {
+                    e.oid > o
+                }
+            });
+            if sorts_ok {
+                if o & 1 == 0 {
+                    break o;
+                }
+            } else if o & 1 == 1 {
+                break o;
+            }
+        };
+        rows.enums.push(w.insert_row::<PgEnum>(vec![
+            ("oid", oid(newoid)),
+            ("enumtypid", oid(typ)),
+            ("enumsortorder", float4(neworder)),
+            ("enumlabel", name(newval)),
+        ])?);
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `RenameEnumLabel`.
+    pub fn rename_enum_label(
+        &self,
+        x: &Transaction,
+        typ: Oid,
+        oldval: &str,
+        newval: &str,
+    ) -> Result<CatalogSnapshot> {
+        if newval.len() > NAMEDATALEN - 1 {
+            return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval)
+                .detail(
+                    "Labels must be %d bytes or less.",
+                    args![NAMEDATALEN as i32 - 1],
+                ));
+        }
+        let old = self
+            .enums_of(typ)
+            .find(|e| e.enumlabel == oldval)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "\"%s\" is not an existing enum label", oldval
+                )
+            })?
+            .oid;
+        if self.enums_of(typ).any(|e| e.enumlabel == newval) {
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "enum label \"%s\" already exists", newval
+            ));
+        }
+        let row = self.update_catalog_row::<PgEnum>(
+            x,
+            PG_ENUM,
+            old,
+            &vec![("enumlabel", name(newval))],
+        )?;
+        let mut rows = self.rows.clone();
+        if let Some(r) = rows.enums.iter_mut().find(|r| r.oid == old) {
+            *r = row;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `DefineRange`. `shell`: the shell type the name already has.
+    pub fn create_range(&self, x: &Transaction, d: &RangeDef) -> Result<(Oid, CatalogSnapshot)> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let st = self.typ(d.subtype).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for type %u", d.subtype
+            )
+        })?;
+        let alignment = if st.typalign == b'd' { b'd' } else { b'i' };
+        let (mr_name, mr_ns) = match &d.multirange_name {
+            Some((n, ns)) => (n.clone(), *ns),
+            None => (self.multirange_type_name(&d.name, d.namespace)?, d.namespace),
+        };
+        let shell = self
+            .typ_by_name(&d.name, d.namespace)
+            .filter(|t| !t.typisdefined)
+            .map(|t| t.oid);
+        let mut taken = Vec::new();
+        let range_array = self.new_type_oid(x, &taken)?;
+        taken.push(range_array);
+        let multi = self.new_type_oid(x, &taken)?;
+        taken.push(multi);
+        let multi_array = self.new_type_oid(x, &taken)?;
+        taken.push(multi_array);
+        let range_oid_new = match shell {
+            Some(o) => o,
+            None => self.new_type_oid(x, &taken)?,
+        };
+        let range_spec = TypeSpec {
+            oid: range_oid_new,
+            name: d.name.clone(),
+            namespace: d.namespace,
+            owner: d.owner,
+            len: -1,
+            byval: false,
+            typtype: b'r',
+            category: b'R',
+            relid: 0,
+            subscript: 0,
+            elem: 0,
+            array: range_array,
+            io: ["range_in", "range_out", "range_recv", "range_send"],
+            analyze: "range_typanalyze",
+            align: alignment,
+            storage: b'x',
+        };
+        let rng = self.type_create(&w, &mut rows, &range_spec, false, false)?;
+        let multi_spec = TypeSpec {
+            oid: multi,
+            name: mr_name.clone(),
+            namespace: mr_ns,
+            owner: d.owner,
+            len: -1,
+            byval: false,
+            typtype: b'm',
+            category: b'R',
+            relid: 0,
+            subscript: 0,
+            elem: 0,
+            array: multi_array,
+            io: [
+                "multirange_in",
+                "multirange_out",
+                "multirange_recv",
+                "multirange_send",
+            ],
+            analyze: "multirange_typanalyze",
+            align: alignment,
+            storage: b'x',
+        };
+        self.type_create(&w, &mut rows, &multi_spec, false, false)?;
+        let arr = self.array_spec(
+            self.make_array_type_name(&d.name, d.namespace),
+            d.namespace,
+            d.owner,
+            rng,
+            range_array,
+            alignment,
+        );
+        self.type_create(&w, &mut rows, &arr, false, true)?;
+        let arr = self.array_spec(
+            self.make_array_type_name(&mr_name, d.namespace),
+            mr_ns,
+            d.owner,
+            multi,
+            multi_array,
+            alignment,
+        );
+        self.type_create(&w, &mut rows, &arr, false, true)?;
+        let mut snap = CatalogSnapshot::new(self.db, rows);
+
+        // makeRangeConstructors, makeMultirangeConstructors
+        let cons = |name: &str,
+                    rettype: Oid,
+                    src: &str,
+                    argtypes: Vec<Oid>,
+                    strict: bool,
+                    variadic: Option<Oid>|
+         -> ProcDef {
+            ProcDef {
+                name: name.into(),
+                namespace: d.namespace,
+                owner: BOOTSTRAP_SUPERUSERID,
+                lang: INTERNAL_LANGUAGE_ID,
+                cost: 1.0,
+                rows: 0.0,
+                variadic: variadic.unwrap_or(0),
+                support: 0,
+                kind: b'f',
+                secdef: false,
+                leakproof: false,
+                strict,
+                retset: false,
+                volatile: b'i',
+                parallel: b's',
+                rettype,
+                allargtypes: variadic.map(|_| argtypes.clone()),
+                argmodes: variadic.map(|_| vec![b'v']),
+                argtypes,
+                argnames: None,
+                ndefaults: 0,
+                argdefaults: None,
+                prosrc: src.into(),
+                probin: None,
+                sqlbody: None,
+                config: None,
+                expr_deps: vec![],
+            }
+        };
+        let make = |snap: &mut CatalogSnapshot, p: ProcDef, dep_on: Oid| -> Result<Oid> {
+            let (id, s2) = snap.create_proc(x, &p)?;
+            Writer { snap: &s2, x }.depend((PG_PROC, id, 0), (PG_TYPE, dep_on, 0), b'i')?;
+            *snap = s2;
+            Ok(id)
+        };
+        let c2 = make(
+            &mut snap,
+            cons(&d.name, rng, "range_constructor2", vec![d.subtype, d.subtype], false, None),
+            rng,
+        )?;
+        let c3 = make(
+            &mut snap,
+            cons(
+                &d.name,
+                rng,
+                "range_constructor3",
+                vec![d.subtype, d.subtype, TEXT_OID],
+                false,
+                None,
+            ),
+            rng,
+        )?;
+        let m0 = make(
+            &mut snap,
+            cons(&mr_name, multi, "multirange_constructor0", vec![], true, None),
+            multi,
+        )?;
+        let m1 = make(
+            &mut snap,
+            cons(&mr_name, multi, "multirange_constructor1", vec![rng], true, None),
+            multi,
+        )?;
+        let m2 = make(
+            &mut snap,
+            cons(
+                &mr_name,
+                multi,
+                "multirange_constructor2",
+                vec![range_array],
+                true,
+                Some(rng),
+            ),
+            multi,
+        )?;
+        // pg_proc.provariadic of the variadic constructor is the range type
+        let _ = m2;
+
+        // RangeCreate
+        let w = Writer { snap: &snap, x };
+        let mut rows = snap.rows.clone();
+        rows.range.push(w.insert_row::<PgRange>(vec![
+            ("rngtypid", oid(rng)),
+            ("rngsubtype", oid(d.subtype)),
+            ("rngmultitypid", oid(multi)),
+            ("rngcollation", oid(d.collation)),
+            ("rngsubopc", oid(d.subopclass)),
+            ("rngconstruct2", oid(c2)),
+            ("rngconstruct3", oid(c3)),
+            ("rngmltconstruct0", oid(m0)),
+            ("rngmltconstruct1", oid(m1)),
+            ("rngmltconstruct2", oid(m2)),
+            ("rngcanonical", oid(d.canonical)),
+            ("rngsubdiff", oid(d.subdiff)),
+        ])?);
+        let me = (PG_TYPE, rng, 0);
+        let mut deps = vec![(PG_TYPE, d.subtype, 0), (PG_OPCLASS, d.subopclass, 0)];
+        if d.collation != 0 {
+            deps.push((PG_COLLATION, d.collation, 0));
+        }
+        if d.canonical != 0 {
+            deps.push((PG_PROC, d.canonical, 0));
+        }
+        if d.subdiff != 0 {
+            deps.push((PG_PROC, d.subdiff, 0));
+        }
+        for r in deps {
+            w.depend(me, r, b'n')?;
+        }
+        w.depend((PG_TYPE, multi, 0), me, b'i')?;
+        // CastCreate(range, multirange, constructor1, explicit, function)
+        let cast_oid = self.new_oid(x, |o| snap.rows.cast.iter().any(|c| c.oid == o))?;
+        rows.cast.push(w.insert_row::<crate::PgCast>(vec![
+            ("oid", oid(cast_oid)),
+            ("castsource", oid(rng)),
+            ("casttarget", oid(multi)),
+            ("castfunc", oid(m1)),
+            ("castcontext", ch(b'e')),
+            ("castmethod", ch(b'f')),
+        ])?);
+        let cast = (PG_CAST, cast_oid, 0);
+        w.depend(cast, (PG_TYPE, rng, 0), b'i')?;
+        w.depend(cast, (PG_TYPE, multi, 0), b'i')?;
+        w.depend(cast, (PG_PROC, m1, 0), b'i')?;
+        Ok((rng, CatalogSnapshot::new(self.db, rows)))
+    }
+}
+
+const PG_OPCLASS: Oid = 2616;
+const PG_COLLATION: Oid = 3456;
+
+fn is_pinned_owner(owner: Oid) -> bool {
+    owner == BOOTSTRAP_SUPERUSERID
+}
+
+impl TypeSpec {
+    fn with_subscript(mut self, s: &CatalogSnapshot) -> TypeSpec {
+        if self.typtype == b'b' && self.category == b'A' {
+            self.subscript = s.internal_proc("array_subscript_handler");
+        }
+        self
+    }
+}
+
+/// `CREATE TYPE ... AS RANGE` parameters, resolved.
+#[derive(Clone, Debug)]
+pub struct RangeDef {
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub subtype: Oid,
+    pub subopclass: Oid,
+    pub collation: Oid,
+    pub canonical: Oid,
+    pub subdiff: Oid,
+    /// `multirange_type_name`, with its namespace.
+    pub multirange_name: Option<(String, Oid)>,
+}
+
+// --- dropping --------------------------------------------------------------------
+
+/// An object address: `(classid, objid, objsubid)`.
+pub type ObjAddr = (Oid, Oid, i32);
+
+/// What dropping some objects takes with it.
+#[derive(Debug, Default)]
+pub struct DropPlan {
+    /// The objects to delete, in discovery order, each with the object that
+    /// pulled it in and the dependency kind (`None`: a root).
+    pub objects: Vec<(ObjAddr, Option<ObjAddr>, u8)>,
+}
+
+impl CatalogSnapshot {
+    /// All pg_depend rows: `(object, referenced, deptype)`.
+    fn all_deps(&self, x: &Transaction) -> Result<Vec<(ObjAddr, ObjAddr, u8)>> {
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        let mut out = Vec::new();
+        for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            let s = |i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
+            out.push((
+                (g(0), g(1), s(2)),
+                (g(3), g(4), s(5)),
+                v[6].as_ref().map_or(0, |d| d.as_char()),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// `findDependentObjects` for dropping `roots`: everything that goes
+    /// along (automatic and internal dependents, and, with `cascade`, normal
+    /// ones). Objects an internal dependency makes inseparable are pulled in
+    /// with their owner (a multirange with its range, an array type with its
+    /// element type). Without `cascade`, normal dependents are in
+    /// `blocked`: `(dependent, referenced)`.
+    pub fn find_dependent_objects(
+        &self,
+        x: &Transaction,
+        roots: &[ObjAddr],
+        cascade: bool,
+    ) -> Result<(DropPlan, Vec<(ObjAddr, ObjAddr)>)> {
+        let deps = self.all_deps(x)?;
+        let mut plan = DropPlan::default();
+        let mut blocked = Vec::new();
+        for &r in roots {
+            plan.objects.push((r, None, 0));
+        }
+        let mut i = 0;
+        while i < plan.objects.len() {
+            let obj = plan.objects[i].0;
+            for &(dep, refd, ty) in &deps {
+                let hit = refd == obj || (obj.2 == 0 && refd.0 == obj.0 && refd.1 == obj.1);
+                if !hit || plan.objects.iter().any(|p| p.0 == dep) {
+                    continue;
+                }
+                match ty {
+                    b'a' | b'i' => plan.objects.push((dep, Some(obj), ty)),
+                    b'n' => {
+                        if cascade {
+                            plan.objects.push((dep, Some(obj), ty));
+                        } else {
+                            blocked.push((dep, obj));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // an object that is internally part of another goes with it
+            for &(dep, refd, ty) in &deps {
+                if dep == obj && ty == b'i' && !plan.objects.iter().any(|p| p.0 == refd) {
+                    plan.objects.push((refd, Some(obj), b'I'));
+                }
+            }
+            i += 1;
+        }
+        Ok((plan, blocked))
+    }
+
+    /// `performDeletion` of the objects in `plan` that are types, composite
+    /// type relations, functions, casts and columns of tables (dropped as
+    /// columns), with their pg_depend rows. Other classes are an error.
+    pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
+        let mut snap = self.clone_snapshot();
+        let ids = |class: Oid| -> Vec<Oid> {
+            plan.objects
+                .iter()
+                .filter(|p| p.0.0 == class && p.0.2 == 0)
+                .map(|p| p.0.1)
+                .collect()
+        };
+        // columns first (dependents go before what they depend on)
+        for p in plan.objects.iter().filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0) {
+            if ids(PG_CLASS).contains(&p.0.1) {
+                continue; // the whole table goes anyway
+            }
+            snap = snap.drop_column(x, p.0.1, p.0.2 as i16)?;
+        }
+        for p in &plan.objects {
+            if !matches!(p.0.0, PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF)
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "dropping dependent objects in catalog %u is not supported yet", p.0.0
+                ));
+            }
+        }
+        let types = ids(PG_TYPE);
+        let procs = ids(PG_PROC);
+        let casts = ids(PG_CAST);
+        let rels = ids(PG_CLASS);
+        let mut cur = snap;
+        for &r in &rels {
+            if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
+                cur = cur.drop_composite_class(x, r)?;
+            } else if cur.rel(r).is_some() {
+                cur = cur.drop_table(x, r)?;
+            }
+        }
+        for &p in &procs {
+            if cur.proc(p).is_some() {
+                cur = cur.drop_proc(x, p)?;
+            }
+        }
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        cur.delete_where(x, PG_CAST, 1, |v| casts.contains(&o(v, 0)))?;
+        cur.delete_where(x, PG_ENUM, 2, |v| types.contains(&o(v, 1)))?;
+        cur.delete_where(x, PG_RANGE, 1, |v| types.contains(&o(v, 0)))?;
+        cur.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
+        let doomed: Vec<(Oid, Oid)> = plan.objects.iter().map(|p| (p.0.0, p.0.1)).collect();
+        cur.delete_where(x, PG_DEPEND, 5, |v| {
+            doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
+        })?;
+        cur.delete_where(x, PG_SHDEPEND, 3, |v| {
+            o(v, 0) == cur.db.oid && doomed.contains(&(o(v, 1), o(v, 2)))
+        })?;
+        let mut rows = cur.rows.clone();
+        rows.typ.retain(|t| !types.contains(&t.oid));
+        rows.enums.retain(|e| !types.contains(&e.enumtypid));
+        rows.range.retain(|r| !types.contains(&r.rngtypid));
+        rows.cast.retain(|c| !casts.contains(&c.oid));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    fn clone_snapshot(&self) -> CatalogSnapshot {
+        CatalogSnapshot::new(self.db, self.rows.clone())
+    }
+
+    /// The pg_class and pg_attribute rows of a composite type (it has no
+    /// storage); its pg_type rows go with `drop_type_objects`.
+    fn drop_composite_class(&self, x: &Transaction, relid: Oid) -> Result<CatalogSnapshot> {
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_CLASS, 1, |v| o(v, 0) == relid)?;
+        self.delete_where(x, crate::ddl::PG_ATTRIBUTE, 1, |v| o(v, 0) == relid)?;
+        let mut rows = self.rows.clone();
+        rows.class.retain(|c| c.oid != relid);
+        rows.attribute.retain(|a| a.attrelid != relid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}
+
+#[allow(unused_imports)]
+use {Msg as _, report as _};

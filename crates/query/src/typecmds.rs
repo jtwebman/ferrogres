@@ -1,0 +1,701 @@
+//! CREATE TYPE (enum, range, composite, shell), ALTER TYPE ... ADD/RENAME
+//! VALUE and DROP TYPE: the analysis side of src/backend/commands/typecmds.c
+//! (`DefineEnum`, `DefineRange` and its `findRange*` helpers,
+//! `DefineCompositeType`, `AlterEnum`), `DefineType`'s shell case and
+//! dependency.c's reporting for DROP; the rows are written by
+//! `catalog::typecmds`.
+//!
+//! Not here: base types (`CREATE TYPE t (INPUT = ...)`), domains, ALTER TYPE
+//! for attributes/owner/schema/options, ACL checks (every check acts as
+//! superuser or owner).
+
+use crate::QueryCtx;
+use crate::analyze::{Cx, format_type_be, not_supported};
+use crate::funccmds::format_procedure;
+use crate::utility::UtilityResult;
+use catalog::{CatalogSnapshot, ObjAddr, RangeDef};
+use errors::{Arg, Msg, PgError, Result, args, error, report, sqlstate};
+use parser::ast::{self, DropBehavior, Node, ObjectType, Stmt};
+use storage::Oid;
+
+const PG_TYPE: Oid = 1247;
+const PG_PROC: Oid = 1255;
+const PG_CLASS: Oid = 1259;
+const PG_ATTRDEF: Oid = 2604;
+const PG_CAST: Oid = 2605;
+const BTREE_AM: Oid = 403;
+
+/// Whether [`run`] handles `stmt`.
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::CreateEnum(_) | Stmt::CreateRange(_) | Stmt::CompositeType(_) | Stmt::AlterEnum(_) => {
+            true
+        }
+        Stmt::Define(d) => d.kind == ObjectType::Type,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Type,
+        _ => false,
+    }
+}
+
+fn tag(stmt: &Stmt) -> &'static str {
+    match stmt {
+        Stmt::AlterEnum(_) => "ALTER TYPE",
+        Stmt::Drop(_) => "DROP TYPE",
+        _ => "CREATE TYPE",
+    }
+}
+
+/// Run a type statement in `ctx.xact`.
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction",
+            tag(stmt)
+        ));
+    }
+    let mut notices = Vec::new();
+    let catalog = match stmt {
+        Stmt::CreateEnum(e) => Some(create_enum(&cx, ctx, e)?),
+        Stmt::CreateRange(r) => Some(create_range(&cx, ctx, r)?),
+        Stmt::CompositeType(c) => crate::utility::create_composite(&cx, ctx, c, &mut notices)?,
+        Stmt::AlterEnum(a) => alter_enum(&cx, ctx, a, &mut notices)?,
+        Stmt::Define(d) => Some(define_type(&cx, ctx, d)?),
+        Stmt::Drop(d) => drop_types(&cx, ctx, d, &mut notices)?,
+        _ => unreachable!(),
+    };
+    Ok(UtilityResult {
+        tag: tag(stmt).into(),
+        catalog,
+        notices,
+        rows: None,
+    })
+}
+
+/// `QualifiedNameGetCreationNamespace`: the schema a new object named by
+/// `names` goes in, and its name.
+fn creation_namespace(cx: &Cx, names: &[String]) -> Result<(Oid, String)> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (schema, name) = cx.cat.deconstruct_qualified_name(&names)?;
+    let ns = match schema {
+        Some(s) => cx.cat.lookup_explicit_namespace(cx.sp, s, false)?.unwrap(),
+        None => cx.sp.creation.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_SCHEMA,
+                "no schema has been selected to create in"
+            )
+        })?,
+    };
+    Ok((ns, name.to_string()))
+}
+
+fn already_exists(name: &str) -> PgError {
+    error!(sqlstate::DUPLICATE_OBJECT, "type \"%s\" already exists", name)
+}
+
+fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<CatalogSnapshot> {
+    let (ns, name) = creation_namespace(cx, &s.type_name)?;
+    if cx.cat.typ_by_name(&name, ns).is_some() {
+        return Err(already_exists(&name));
+    }
+    Ok(cx.cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?.1)
+}
+
+/// `DefineType` for `CREATE TYPE name;`.
+fn define_type(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSnapshot> {
+    let (ns, name) = creation_namespace(cx, &d.defnames)?;
+    if cx.cat.typ_by_name(&name, ns).is_some() {
+        return Err(already_exists(&name));
+    }
+    if !d.definition.is_empty() {
+        return Err(not_supported("CREATE TYPE with a base type definition"));
+    }
+    Ok(cx.cat.create_shell_type(ctx.xact, &name, ns, ctx.role)?.1)
+}
+
+/// `defGetQualifiedName`.
+fn qualified_name(d: &ast::DefElem) -> Result<Vec<String>> {
+    match &d.arg {
+        Some(Node::TypeName(t)) => Ok(t.names.clone()),
+        Some(Node::String(s)) => Ok(vec![s.clone()]),
+        Some(Node::List(l)) => Ok(l
+            .iter()
+            .filter_map(|n| match n {
+                Node::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()),
+        _ => Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "argument of %s must be a name", &d.defname
+        )),
+    }
+}
+
+fn conflicting(d: &ast::DefElem) -> PgError {
+    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
+        .detail("%s", args![&d.defname])
+}
+
+/// The proc named by `names` taking `argtypes`, as `LookupFuncName`.
+fn lookup_func(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Option<Oid> {
+    let (schema, n) = match names {
+        [n] => (None, n),
+        [s, n] => (Some(s), n),
+        _ => return None,
+    };
+    let nsp = schema.and_then(|s| cx.cat.namespace_by_name(s)).map(|n| n.oid);
+    cx.cat
+        .procs_named(n)
+        .find(|p| p.proargtypes == argtypes && (schema.is_none() || Some(p.pronamespace) == nsp))
+        .map(|p| p.oid)
+}
+
+fn func_signature(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Msg {
+    let args: Vec<String> = argtypes
+        .iter()
+        .map(|&t| format_type_be(cx.cat, cx.sp, t))
+        .collect();
+    Msg {
+        id: "%s",
+        args: args![format!("{}({})", names.join("."), args.join(", "))],
+    }
+}
+
+fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgError {
+    error!(
+        sqlstate::UNDEFINED_FUNCTION,
+        "function %s does not exist",
+        Arg::Msg(func_signature(cx, names, argtypes))
+    )
+}
+
+/// `DefineRange`.
+fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let (ns, name) = creation_namespace(cx, &s.type_name)?;
+    let shell = match cat.typ_by_name(&name, ns) {
+        Some(t) if t.typisdefined => return Err(already_exists(&name)),
+        Some(t) => Some(t.oid),
+        None => None,
+    };
+    let mut subtype = None;
+    let (mut opc, mut coll, mut canon, mut diff, mut mr) = (None, None, None, None, None);
+    for d in &s.params {
+        let dup = |present: bool| {
+            if present {
+                Err(conflicting(d))
+            } else {
+                Ok(())
+            }
+        };
+        match d.defname.as_str() {
+            "subtype" => {
+                dup(subtype.is_some())?;
+                let Some(Node::TypeName(t)) = &d.arg else {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "%s requires a parameter", "subtype"
+                    ));
+                };
+                let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+                subtype = Some(
+                    cat.typename_type_id(cx.sp, &names, !t.array_bounds.is_empty())
+                        .map_err(|e| cx.pos(e, t.location))?,
+                );
+            }
+            "subtype_opclass" => {
+                dup(opc.is_some())?;
+                opc = Some(qualified_name(d)?);
+            }
+            "collation" => {
+                dup(coll.is_some())?;
+                coll = Some(qualified_name(d)?);
+            }
+            "canonical" => {
+                dup(canon.is_some())?;
+                canon = Some(qualified_name(d)?);
+            }
+            "subtype_diff" => {
+                dup(diff.is_some())?;
+                diff = Some(qualified_name(d)?);
+            }
+            "multirange_type_name" => {
+                dup(mr.is_some())?;
+                let (mns, mname) = creation_namespace(cx, &qualified_name(d)?)?;
+                mr = Some((mname, mns));
+            }
+            other => {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "type attribute \"%s\" not recognized", other
+                ));
+            }
+        }
+    }
+    let subtype = subtype.ok_or_else(|| {
+        error!(
+            sqlstate::SYNTAX_ERROR,
+            "type attribute \"subtype\" is required"
+        )
+    })?;
+    let st = cat.typ(subtype).unwrap();
+    if st.typtype == b'p' {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "range subtype cannot be %s",
+            format_type_be(cat, cx.sp, subtype)
+        ));
+    }
+    // findRangeSubOpclass
+    let subopclass = match &opc {
+        Some(names) => {
+            let n = names.last().unwrap();
+            let o = cat
+                .rows
+                .opclass
+                .iter()
+                .find(|o| o.opcmethod == BTREE_AM && &o.opcname == n)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "operator class \"%s\" does not exist for access method \"%s\"",
+                        n,
+                        "btree"
+                    )
+                })?;
+            if !cat.is_binary_coercible(subtype, o.opcintype) {
+                return Err(error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "operator class \"%s\" does not accept data type %s",
+                    names.join("."),
+                    format_type_be(cat, cx.sp, subtype)
+                ));
+            }
+            o.oid
+        }
+        None => cat.default_opclass(subtype, BTREE_AM)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "data type %s has no default operator class for access method \"%s\"",
+                format_type_be(cat, cx.sp, subtype),
+                "btree"
+            )
+            .hint(
+                "You must specify an operator class for the range type or define a default operator class for the subtype.",
+                args![],
+            )
+        })?,
+    };
+    let collation = if st.typcollation != 0 {
+        match &coll {
+            Some(names) => {
+                let n = names.last().unwrap();
+                let enc = cat.database(cat.db.oid).map_or(6, |d| d.encoding);
+                cat.rows
+                    .collation
+                    .iter()
+                    .find(|c| &c.collname == n && (c.collencoding == -1 || c.collencoding == enc))
+                    .map(|c| c.oid)
+                    .ok_or_else(|| {
+                        error!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "collation \"%s\" for encoding \"%s\" does not exist",
+                            n,
+                            catalog::encoding_name(enc)
+                        )
+                    })?
+            }
+            None => st.typcollation,
+        }
+    } else {
+        if coll.is_some() {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "range collation specified but subtype does not support collation"
+            ));
+        }
+        0
+    };
+    let canonical = match &canon {
+        Some(names) => {
+            let Some(shell) = shell else {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "cannot specify a canonical function without a pre-created shell type"
+                )
+                .hint(
+                    "Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE.",
+                    args![],
+                ));
+            };
+            let f = lookup_func(cx, names, &[shell]).ok_or_else(|| no_function(cx, names, &[shell]))?;
+            let p = cat.proc(f).unwrap();
+            if p.prorettype != shell {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "range canonical function %s must return range type",
+                    Arg::Msg(func_signature(cx, names, &[shell]))
+                ));
+            }
+            if p.provolatile != b'i' {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "range canonical function %s must be immutable",
+                    Arg::Msg(func_signature(cx, names, &[shell]))
+                ));
+            }
+            f
+        }
+        None => 0,
+    };
+    let subdiff = match &diff {
+        Some(names) => {
+            let a = [subtype, subtype];
+            let f = lookup_func(cx, names, &a).ok_or_else(|| no_function(cx, names, &a))?;
+            let p = cat.proc(f).unwrap();
+            if p.prorettype != 701 {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "range subtype diff function %s must return type %s",
+                    Arg::Msg(func_signature(cx, names, &a)),
+                    "double precision"
+                ));
+            }
+            if p.provolatile != b'i' {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "range subtype diff function %s must be immutable",
+                    Arg::Msg(func_signature(cx, names, &a))
+                ));
+            }
+            f
+        }
+        None => 0,
+    };
+    if let Some((n, mns)) = &mr
+        && cat.typ_by_name(n, *mns).is_some_and(|t| t.typisdefined)
+    {
+        return Err(already_exists(n));
+    }
+    let def = RangeDef {
+        name,
+        namespace: ns,
+        owner: ctx.role,
+        subtype,
+        subopclass,
+        collation,
+        canonical,
+        subdiff,
+        multirange_name: mr,
+    };
+    Ok(cat.create_range(ctx.xact, &def)?.1)
+}
+
+/// The type named by `names`, which must exist.
+fn type_by_names(cx: &Cx, names: &[String]) -> Result<Oid> {
+    let n: Vec<&str> = names.iter().map(String::as_str).collect();
+    cx.cat.typename_type_id(cx.sp, &n, false)
+}
+
+/// `AlterEnum`.
+fn alter_enum(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    a: &ast::AlterEnumStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let typ = type_by_names(cx, &a.type_name)?;
+    let t = cx.cat.typ(typ).unwrap();
+    // checkEnumOwner
+    if t.typtype != b'e' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "%s is not an enum",
+            format_type_be(cx.cat, cx.sp, typ)
+        ));
+    }
+    if !ctx.superuser && t.typowner != ctx.role {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of type %s",
+            format_type_be(cx.cat, cx.sp, typ)
+        ));
+    }
+    match &a.old_val {
+        Some(old) => Ok(Some(
+            cx.cat
+                .rename_enum_label(ctx.xact, typ, old, &a.new_val)?,
+        )),
+        None => {
+            let r = cx.cat.add_enum_label(
+                ctx.xact,
+                typ,
+                &a.new_val,
+                a.new_val_neighbor.as_deref(),
+                a.new_val_is_after,
+                a.skip_if_new_val_exists,
+            )?;
+            if r.is_none() {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::DUPLICATE_OBJECT,
+                    "enum label \"%s\" already exists, skipping",
+                    &a.new_val
+                ));
+            }
+            Ok(r)
+        }
+    }
+}
+
+// --- DROP TYPE ---------------------------------------------------------------------
+
+/// `getObjectDescription`.
+fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
+    let cat = cx.cat;
+    let rel = |relid: Oid| -> String {
+        let Some(r) = cat.rel(relid) else {
+            return relid.to_string();
+        };
+        if cat.relation_is_visible(cx.sp, relid) {
+            r.relname.clone()
+        } else {
+            let nsp = cat.namespace(r.relnamespace).map_or("", |n| n.nspname.as_str());
+            format!("{nsp}.{}", r.relname)
+        }
+    };
+    match class {
+        PG_TYPE => Msg {
+            id: "type %s",
+            args: args![format_type_be(cat, cx.sp, obj)],
+        },
+        PG_PROC => Msg {
+            id: "function %s",
+            args: args![format_procedure(cx, obj)],
+        },
+        PG_CAST => {
+            let c = cat.rows.cast.iter().find(|c| c.oid == obj);
+            Msg {
+                id: "cast from %s to %s",
+                args: args![
+                    format_type_be(cat, cx.sp, c.map_or(0, |c| c.castsource)),
+                    format_type_be(cat, cx.sp, c.map_or(0, |c| c.casttarget))
+                ],
+            }
+        }
+        PG_ATTRDEF => {
+            let d = cat.rows.attrdef.iter().find(|d| d.oid == obj);
+            let col = d
+                .and_then(|d| cat.attribute(d.adrelid, d.adnum))
+                .map_or(String::new(), |a| a.attname.clone());
+            Msg {
+                id: "default value for column %s of table %s",
+                args: args![col, d.map_or(String::new(), |d| rel(d.adrelid))],
+            }
+        }
+        PG_CLASS if sub != 0 => {
+            let col = cat
+                .attribute(obj, sub as i16)
+                .map_or(String::new(), |a| a.attname.clone());
+            Msg {
+                id: "column %s of %s",
+                args: vec![
+                    Arg::from(col),
+                    Arg::Msg(describe(cx, (PG_CLASS, obj, 0))),
+                ],
+            }
+        }
+        PG_CLASS => {
+            let id = match cat.rel(obj).map(|r| r.relkind) {
+                Some(b'c') => "composite type %s",
+                Some(b'v') => "view %s",
+                Some(b'i' | b'I') => "index %s",
+                Some(b'S') => "sequence %s",
+                _ => "table %s",
+            };
+            Msg {
+                id,
+                args: args![rel(obj)],
+            }
+        }
+        _ => Msg {
+            id: "object %u of catalog %u",
+            args: args![obj, class],
+        },
+    }
+}
+
+/// `DROP TYPE` (`RemoveObjects` + `performMultipleDeletions`).
+fn drop_types(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &ast::DropStmt,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut roots: Vec<ObjAddr> = Vec::new();
+    for obj in &stmt.objects {
+        let Node::TypeName(t) = obj else {
+            return Err(not_supported("this DROP target"));
+        };
+        let names: Vec<&str> = t.names.iter().map(String::as_str).collect();
+        let (schema, tname) = cat.deconstruct_qualified_name(&names)?;
+        let nsp = match schema {
+            Some(s) => cat.lookup_explicit_namespace(cx.sp, s, stmt.missing_ok)?,
+            None => None,
+        };
+        let found = match (schema, nsp) {
+            (Some(_), Some(_)) | (None, _) => {
+                cat.lookup_type_name(cx.sp, &names, !t.array_bounds.is_empty(), stmt.missing_ok)?
+            }
+            (Some(_), None) => None,
+        };
+        let Some(typ) = found else {
+            // DropErrorMsgNonExistent
+            match (schema, nsp) {
+                (Some(s), None) if stmt.missing_ok => notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "schema \"%s\" does not exist, skipping",
+                    s
+                )),
+                _ if stmt.missing_ok => notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "type \"%s\" does not exist, skipping",
+                    t.names.join(".")
+                )),
+                _ => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "type \"%s\" does not exist",
+                        t.names.join(".")
+                    ));
+                }
+            }
+            let _ = tname;
+            continue;
+        };
+        let ty = cat.typ(typ).unwrap();
+        if !ctx.superuser && ty.typowner != ctx.role {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be owner of type %s",
+                format_type_be(cat, cx.sp, typ)
+            ));
+        }
+        if !roots.contains(&(PG_TYPE, typ, 0)) {
+            roots.push((PG_TYPE, typ, 0));
+        }
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let cascade = stmt.behavior == DropBehavior::Cascade;
+    let (plan, blocked) = cat.find_dependent_objects(ctx.xact, &roots, cascade)?;
+    // An object that is internally part of another can't be dropped alone.
+    for (o, from, k) in &plan.objects {
+        if *k == b'I'
+            && let Some(f) = from
+            && roots.contains(f)
+            && !roots.contains(o)
+        {
+            // `from` is the root, `o` its owner: "cannot drop X because Y requires it"
+            return Err(error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because %s requires it",
+                Arg::Msg(describe(cx, *f)),
+                Arg::Msg(describe(cx, *o))
+            )
+            .hint(
+                "You can drop %s instead.",
+                vec![Arg::Msg(describe(cx, *o))],
+            ));
+        }
+    }
+    if !blocked.is_empty() {
+        let first = roots[0];
+        let mut detail: Option<Arg> = None;
+        for (dep, refd) in &blocked {
+            let line = Arg::Msg(Msg {
+                id: "%s depends on %s",
+                args: vec![
+                    Arg::Msg(describe(cx, *dep)),
+                    Arg::Msg(describe(cx, *refd)),
+                ],
+            });
+            detail = Some(match detail {
+                None => line,
+                Some(d) => Arg::Msg(Msg {
+                    id: "%s\n%s",
+                    args: vec![d, line],
+                }),
+            });
+        }
+        return Err(error!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop %s because other objects depend on it",
+            Arg::Msg(describe(cx, first))
+        )
+        .detail("%s", vec![detail.unwrap()])
+        .hint(
+            "Use DROP ... CASCADE to drop the dependent objects too.",
+            args![],
+        ));
+    }
+    // NOTICE for the objects CASCADE takes besides the ones named and
+    // their automatic and internal parts.
+    let extra: Vec<Msg> = plan
+        .objects
+        .iter()
+        .filter(|(o, _, k)| *k == b'n' && !roots.contains(o))
+        .map(|(o, _, _)| describe(cx, *o))
+        .collect();
+    let mut extra = extra;
+    extra.reverse();
+    match extra.len() {
+        0 => {}
+        1 => notices.push(report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "drop cascades to %s",
+            Arg::Msg(extra[0].clone())
+        )),
+        n => {
+            let mut detail: Option<Arg> = None;
+            for m in &extra {
+                let line = Arg::Msg(Msg {
+                    id: "drop cascades to %s",
+                    args: vec![Arg::Msg(m.clone())],
+                });
+                detail = Some(match detail {
+                    None => line,
+                    Some(d) => Arg::Msg(Msg {
+                        id: "%s\n%s",
+                        args: vec![d, line],
+                    }),
+                });
+            }
+            notices.push(
+                report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "drop cascades to %d other objects",
+                    n as i32
+                )
+                .detail("%s", vec![detail.unwrap()]),
+            );
+        }
+    }
+    let snap = cat.drop_type_objects(ctx.xact, &plan)?;
+    ctx.xact.command_counter_increment()?;
+    Ok(Some(snap))
+}

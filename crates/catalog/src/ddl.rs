@@ -104,6 +104,9 @@ pub struct CreateTable {
     /// The parents' NOT NULL constraints, `(attnum here, name)`
     /// (MergeAttributes' `supnotnulls`).
     pub inherited_not_nulls: Vec<(i16, String)>,
+    /// `relkind`: `r`, or `c` for a composite type (`CREATE TYPE ... AS (...)`,
+    /// no storage, no system columns).
+    pub kind: u8,
 }
 
 /// `pg_class.reloptions` / `attoptions` from `name=value` items.
@@ -123,6 +126,9 @@ pub(crate) fn oid(v: Oid) -> Option<Datum> {
 }
 pub(crate) fn int2(v: i16) -> Option<Datum> {
     Some(Datum::from_i16(v))
+}
+pub(crate) fn float4(v: f32) -> Option<Datum> {
+    Some(Datum::from_f32(v))
 }
 pub(crate) fn int4(v: i32) -> Option<Datum> {
     Some(Datum::from_i32(v))
@@ -466,7 +472,7 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("reloftype", oid(0)),
         ("relowner", oid(c.owner)),
         ("relam", oid(c.am)),
-        ("relfilenode", oid(c.oid)),
+        ("relfilenode", oid(if c.kind == b'c' { 0 } else { c.oid })),
         ("reltablespace", oid(c.tablespace)),
         ("relpages", int4(c.pages)),
         ("reltuples", Some(Datum::from_f32(c.tuples))),
@@ -829,7 +835,12 @@ impl CatalogSnapshot {
         let backend = (persistence == b't')
             .then(|| self.temp_backend(def.namespace))
             .flatten();
-        let relid = self.new_relfilenode(x, backend)?;
+        let composite = def.kind == b'c';
+        let relid = if composite {
+            self.new_oid(x, |o| self.rel(o).is_some())?
+        } else {
+            self.new_relfilenode(x, backend)?
+        };
         let type_used = |o| self.typ(o).is_some();
         let array_oid = self.new_oid(x, type_used)?;
         let type_oid = self.new_oid(x, |o| type_used(o) || o == array_oid)?;
@@ -844,8 +855,10 @@ impl CatalogSnapshot {
             rel,
             backend,
         };
-        self.create_rel_storage(x, loc(relid), persistence)?;
-        let toast = needs_toast_table(&atts, &typmods, encoding);
+        if !composite {
+            self.create_rel_storage(x, loc(relid), persistence)?;
+        }
+        let toast = !composite && needs_toast_table(&atts, &typmods, encoding);
 
         // Defaults and constraints get their OIDs before the toast table.
         let mut attrdefs = Vec::new();
@@ -944,7 +957,11 @@ impl CatalogSnapshot {
         ];
         rows.typ
             .push(w.insert_row(type_vals(&rowtype, &common(def.owner)))?);
-        w.depend((PG_TYPE, type_oid, 0), (PG_CLASS, relid, 0), b'i')?;
+        if composite {
+            w.depend((PG_CLASS, relid, 0), (PG_TYPE, type_oid, 0), b'i')?;
+        } else {
+            w.depend((PG_TYPE, type_oid, 0), (PG_CLASS, relid, 0), b'i')?;
+        }
         let arraytype = [
             ("oid", oid(array_oid)),
             ("typname", name(&array_name)),
@@ -974,16 +991,16 @@ impl CatalogSnapshot {
             namespace: def.namespace,
             reltype: type_oid,
             owner: def.owner,
-            am: HEAP_AM,
+            am: if composite { 0 } else { HEAP_AM },
             pages: 0,
             tuples: -1.0,
             toastrelid: toast_oid,
             hasindex: false,
-            kind: b'r',
+            kind: def.kind,
             natts: atts.len() as i16,
-            replident: b'd',
-            frozenxid: recent_xmin,
-            minmxid,
+            replident: if composite { b'n' } else { b'd' },
+            frozenxid: if composite { 0 } else { recent_xmin },
+            minmxid: if composite { 0 } else { minmxid },
             persistence,
             options: text_array(&def.options),
             tablespace: def.tablespace,
@@ -1024,10 +1041,12 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        system_columns(&w, &mut rows, relid)?;
+        if !composite {
+            system_columns(&w, &mut rows, relid)?;
+        }
 
         // pg_depend / pg_shdepend for the relation and its columns.
-        if !is_pinned(PG_AUTHID, def.owner) {
+        if !composite && !is_pinned(PG_AUTHID, def.owner) {
             w.insert(
                 PG_SHDEPEND,
                 vec![
@@ -1052,7 +1071,9 @@ impl CatalogSnapshot {
                 w.depend(att, (PG_COLLATION, coll, 0), b'n')?;
             }
         }
-        w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, def.namespace, 0), b'n')?;
+        if !composite {
+            w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, def.namespace, 0), b'n')?;
+        }
 
         // pg_attrdef (StoreAttrDefault)
         for &(def_oid, attnum, adbin, deps) in &attrdefs {

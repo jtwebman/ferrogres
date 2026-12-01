@@ -82,6 +82,7 @@ pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funccmds;
+pub mod typecmds;
 mod inherit;
 mod inline;
 pub mod nodes;
