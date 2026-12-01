@@ -137,7 +137,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: P1-8's "done when" holds through stock psql.
 
 ### P1-15 readfuncs — pg_node_tree reader
-- status: todo
+- status: doing (agent p1-readfuncs)
 - deps: P1-8
 - owns: crates/query (nodes/read module)
 - do: parse `nodeToString` text (`readfuncs.c`, `read.c`) for the expression node types the analyzer has, so pg_attrdef.adbin, pg_proc.proargdefaults, pg_constraint.conbin, views (pg_rewrite) can be used; and the writer (`outfuncs.c`) for what we store. Byte-identical output to stock for the same expression.
@@ -234,11 +234,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests for built-in SQL functions match.
 
 ### P1-23 types — numeric
-- status: doing (agent p1-numeric)
+- status: done
 - deps: P1-6
 - owns: crates/types (numeric module)
 - do: `numeric.c` in full fidelity: arbitrary precision, typmod (precision/scale), NaN/±Infinity, in/out/send/recv, arithmetic incl. division/sqrt/exp/ln/power with upstream's exact rounding and scale rules, casts to/from ints/floats, the error texts. Used by a huge share of regression files (`select 1.5`).
 - done when: `numeric.sql` cases (values and errors) match stock.
+
+### P1-27 query — numeric switch-over cleanup
+- status: todo
+- deps: P1-23, P1-24
+- owns: crates/query
+- do: delete the dead `NUMERIC` arms in `exec/typeio.rs`, the `numeric_float8/4` entries in `local_builtin` (`exec/expr.rs`), fix the lib.rs doc line; allow writing numeric columns (P1-24 refused them until numeric landed); a way for builtins to return NULL (`scale`, `min_scale`) and an SRF hook (`generate_series_numeric`).
+- done when: numeric columns round-trip through INSERT/SELECT matching stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -255,7 +262,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `type_sanity.sql` and `opr_sanity.sql` run directly in under 10 s each.
 
 ### P1-24 writes end to end — INSERT/UPDATE/DELETE, CREATE/DROP TABLE through the server
-- status: doing (agent p1-writes)
+- status: done
 - deps: P1-8c, P1-9
 - owns: crates/server (xact HOOKs), crates/query (ModifyTable exec, utility dispatch)
 - do: call `storage::xact::Transaction` from the server's xact HOOK functions (start/commit/abort; per-statement snapshot for READ COMMITTED; command counter); execute INSERT/UPDATE/DELETE via `storage::heapam` (refuse tables with `relhasindex` until btree exists — clear error), RETURNING; CREATE TABLE / DROP TABLE via `catalog` DDL, swapping the session's and shared catalog snapshot (other sessions see it after commit); `Cluster::shutdown()` on server shutdown. Tuple-concurrent-update conflicts → stock's error texts (`could not serialize access…` only under RR; READ COMMITTED needs EvalPlanQual later — error for now, note it).
@@ -300,6 +307,8 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-24 writes end to end: real storage transactions behind the server's xact hooks (RC snapshot per stmt, RR/SER per xact), INSERT/UPDATE/DELETE (+RETURNING, FROM/USING, assignment coercion, NOT NULL errors with DETAIL), CREATE/DROP TABLE with stock errors/notices, shared snapshot swap at commit, shutdown checkpoint on SIGINT/SIGTERM. `writes.sql` 129 stmts 0 diffs. SAVEPOINT ok; ROLLBACK TO errors if it would need to undo writes (P2-7). Gaps: non-NULL defaults (P1-15), indexed tables (P2-4), waits/EPQ (P2-5), SERIALIZABLE = RR, no catalog locks. Direct metric: 5,957 leading lines.
+- P1-23 `types::numeric`: on-disk bytes identical to stock; all 939 runnable numeric.out stmts + 552/552 numeric_big pass; ~1.1M randomized diff cases vs stock, 0 differ (`numeric_diff` test, `--ignored`). `NumericAggState` for sum/avg/variance (P1-17 should call it directly). `make_const` now builds real numerics. Not done: to_char/to_number, sortsupport.
 - P1-8c server runs queries via `crates/query`; difftest 0/160 diffs on `crates/server/tests/sql/catalog.sql` (simple + extended). Login checks (role/db/template0) match stock. Gap: constant-folding errors (→ P1-25), pg_proc×pg_proc joins time out (→ P1-26).
 - Secondary metric `scripts/ferro-direct.sh [--save]` (~4 min, not in check.sh): runs each regress file directly via psql vs upstream expected. Now: **1/243 files match fully (`comments`), 5,742/296,290 leading lines** (`tests/directcount.txt`).
 - P1-9 storage writes: `storage::xact::Transaction` (start/commit/abort, lazy xid, command ids, snapshots, MVCC scan/fetch), `storage::heapam::{insert,delete,update}` (conflicts → `TmFailure`, no waiting), `catalog` `create_table`/`drop_table` return a new snapshot (rows identical to stock's after OID mapping, incl. pg_depend/pg_shdepend/TOAST table+index). `Cluster::shutdown()` appends a shutdown-checkpoint WAL record (stock reads nextXid/nextOid from WAL, not pg_control). No catalog index entries → stock sees our DDL only with `ignore_system_indexes=on`. Not crash-safe: everything is in memory until shutdown. Refuses to write unless stock left the folder cleanly shut down. 19 writes `pg_attver=<LSN>` attoptions on user columns.
