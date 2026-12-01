@@ -1515,3 +1515,34 @@ fn ddl_catalog_rows() {
     assert!(fa.iter().any(|f| f.ends_with("_init")), "{fa:?}");
     assert_eq!(fa, fb);
 }
+
+/// `sql/opcmds.sql` (P1-63: CREATE/ALTER/DROP OPERATOR, OPERATOR CLASS and
+/// OPERATOR FAMILY) through `difftest`, simple and extended protocol, each
+/// on fresh folders: zero differences.
+#[test]
+fn opcmds() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/opcmds.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "opcmds.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 200, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

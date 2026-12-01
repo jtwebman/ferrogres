@@ -49,6 +49,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || crate::typecmds::handles(stmt)
+        || crate::opcmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::rolecmds::handles(stmt)
         || handles_table_utility(stmt)
@@ -141,6 +142,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::typecmds::handles(stmt) {
         return crate::typecmds::run(sql, stmt, ctx);
+    }
+    if crate::opcmds::handles(stmt) {
+        return crate::opcmds::run(sql, stmt, ctx);
     }
     if crate::grantcmds::handles(stmt) {
         return crate::grantcmds::run(sql, stmt, ctx);

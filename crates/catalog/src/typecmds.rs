@@ -305,7 +305,7 @@ impl CatalogSnapshot {
 
     /// `CatalogTupleUpdate` of the row of `relid` whose first column is
     /// `key`; returns the typed row (`PgType`, `PgEnum`, ...).
-    fn update_catalog_row<R: crate::Row>(
+    pub(crate) fn update_catalog_row<R: crate::Row>(
         &self,
         x: &Transaction,
         relid: Oid,
@@ -1021,7 +1021,7 @@ impl CatalogSnapshot {
     /// type relations, functions, casts and columns of tables (dropped as
     /// columns), with their pg_depend rows. Other classes are an error.
     pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
-        let mut snap = self.clone_snapshot();
+        let mut snap = self.drop_op_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1044,7 +1044,17 @@ impl CatalogSnapshot {
         for p in &plan.objects {
             if !matches!(
                 p.0.0,
-                PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF
+                PG_TYPE
+                    | PG_CLASS
+                    | PG_PROC
+                    | PG_CAST
+                    | PG_CONSTRAINT
+                    | PG_ATTRDEF
+                    | crate::PG_OPERATOR
+                    | crate::PG_OPCLASS
+                    | crate::PG_OPFAMILY
+                    | crate::PG_AMOP
+                    | crate::PG_AMPROC
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1094,10 +1104,6 @@ impl CatalogSnapshot {
         rows.range.retain(|r| !types.contains(&r.rngtypid));
         rows.cast.retain(|c| !casts.contains(&c.oid));
         Ok(CatalogSnapshot::new(self.db, rows))
-    }
-
-    fn clone_snapshot(&self) -> CatalogSnapshot {
-        CatalogSnapshot::new(self.db, self.rows.clone())
     }
 
     /// The pg_class and pg_attribute rows of a composite type (it has no

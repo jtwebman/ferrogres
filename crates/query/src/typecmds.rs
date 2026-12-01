@@ -495,7 +495,7 @@ fn alter_enum(
 // --- DROP TYPE ---------------------------------------------------------------------
 
 /// `getObjectDescription`.
-fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
+pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
     let cat = cx.cat;
     let rel = |relid: Oid| -> String {
         let Some(r) = cat.rel(relid) else {
@@ -561,6 +561,11 @@ fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 args: args![rel(obj)],
             }
         }
+        catalog::PG_OPERATOR
+        | catalog::PG_OPCLASS
+        | catalog::PG_OPFAMILY
+        | catalog::PG_AMOP
+        | catalog::PG_AMPROC => crate::opcmds::describe(cx, class, obj),
         _ => Msg {
             id: "object %u of catalog %u",
             args: args![obj, class],
@@ -635,7 +640,20 @@ fn drop_types(
         return Ok(None);
     }
     let cascade = stmt.behavior == DropBehavior::Cascade;
-    let (plan, blocked) = cat.find_dependent_objects(ctx.xact, &roots, cascade)?;
+    perform_deletion(cx, ctx, &roots, cascade, notices).map(Some)
+}
+
+/// `performMultipleDeletions` of `roots`: what depends on them is an
+/// error (or, with `cascade`, goes along with a NOTICE).
+pub(crate) fn perform_deletion(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    roots: &[ObjAddr],
+    cascade: bool,
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let cat = cx.cat;
+    let (plan, blocked) = cat.find_dependent_objects(ctx.xact, roots, cascade)?;
     // An object that is internally part of another can't be dropped alone.
     for (o, from, k) in &plan.objects {
         if *k == b'I'
@@ -726,5 +744,5 @@ fn drop_types(
     }
     let snap = cat.drop_type_objects(ctx.xact, &plan)?;
     ctx.xact.command_counter_increment()?;
-    Ok(Some(snap))
+    Ok(snap)
 }
