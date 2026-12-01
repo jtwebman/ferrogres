@@ -86,6 +86,7 @@ dependencies = [
  "difftest",
  "errors",
  "parser",
+ "regex",
  "wire",
 ]
 

@@ -447,6 +447,82 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "similar_to_escape_2" => f2!(|p, e| similar_escape(p, Some(e))),
     }
 
+    // regular expressions: regexp.c (regexp.rs)
+    // ponytail: builtins get no session state yet, so each call compiles
+    // with a fresh RegexCache; the executor should own one per session and
+    // call regexp::* directly (upstream caches 32 patterns per backend).
+    {
+        use regexp::*;
+        fn c() -> RegexCache {
+            RegexCache::new()
+        }
+        let replace_ext: Builtin = |a| {
+            let n = a.get(4).map(Datum::as_i32);
+            let r = textregexreplace_extended(
+                &mut c(),
+                a[0].as_bytes(),
+                a[1].as_bytes(),
+                a[2].as_bytes(),
+                a[3].as_i32(),
+                n,
+                re_text(a, 5),
+            );
+            r.map(Datum::from_bytes)
+        };
+        let count: Builtin = |a| {
+            regexp_count(
+                &mut c(),
+                a[0].as_bytes(),
+                a[1].as_bytes(),
+                re_int(a, 2),
+                re_text(a, 3),
+            )
+            .map(Datum::from_i32)
+        };
+        let instr: Builtin = |a| {
+            let (s, p) = (a[0].as_bytes(), a[1].as_bytes());
+            regexp_instr(
+                &mut c(),
+                s,
+                p,
+                re_int(a, 2),
+                re_int(a, 3),
+                re_int(a, 4),
+                re_text(a, 5),
+                re_int(a, 6),
+            )
+            .map(Datum::from_i32)
+        };
+        let like: Builtin = |a| {
+            regexp_like(&mut c(), a[0].as_bytes(), a[1].as_bytes(), re_text(a, 2))
+                .map(Datum::from_bool)
+        };
+        let substr: Builtin = |a| Ret::ret(regexp_substr_datums(a));
+        add! {
+            "textregexeq" => f2!(|s, p| textregexeq(&mut c(), s, p)),
+            "textregexne" => f2!(|s, p| textregexeq(&mut c(), s, p).map(|b| !b)),
+            "texticregexeq" => f2!(|s, p| texticregexeq(&mut c(), s, p)),
+            "texticregexne" => f2!(|s, p| texticregexeq(&mut c(), s, p).map(|b| !b)),
+            "nameregexeq" => f2!(|n, p| textregexeq(&mut c(), name_str(n), p)),
+            "nameregexne" => f2!(|n, p| textregexeq(&mut c(), name_str(n), p).map(|b| !b)),
+            "nameicregexeq" => f2!(|n, p| texticregexeq(&mut c(), name_str(n), p)),
+            "nameicregexne" => f2!(|n, p| texticregexeq(&mut c(), name_str(n), p).map(|b| !b)),
+            "textregexsubstr" => f2!(|s, p| textregexsubstr(&mut c(), s, p)),
+            "textregexreplace_noopt" => f3!(|s, p, r| textregexreplace_noopt(&mut c(), s, p, r)),
+            "textregexreplace" => (|a: &[Datum]| {
+                textregexreplace(&mut c(), a[0].as_bytes(), a[1].as_bytes(), a[2].as_bytes(), a[3].as_bytes()).map(Datum::from_bytes)
+            }) as Builtin,
+            "textregexreplace_extended" => replace_ext, "textregexreplace_extended_no_flags" => replace_ext,
+            "textregexreplace_extended_no_n" => replace_ext,
+            "regexp_count" => count, "regexp_count_no_start" => count, "regexp_count_no_flags" => count,
+            "regexp_instr" => instr, "regexp_instr_no_start" => instr, "regexp_instr_no_n" => instr,
+            "regexp_instr_no_endoption" => instr, "regexp_instr_no_flags" => instr, "regexp_instr_no_subexpr" => instr,
+            "regexp_like" => like, "regexp_like_no_flags" => like,
+            "regexp_substr" => substr, "regexp_substr_no_start" => substr, "regexp_substr_no_n" => substr,
+            "regexp_substr_no_flags" => substr, "regexp_substr_no_subexpr" => substr,
+        }
+    }
+
     // string functions (strfuncs.rs)
     // The pattern operators' `=`/`<>` are texteq/bpchareq, already above.
     macro_rules! pattern_cmp {
@@ -789,6 +865,28 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     m.insert("timestamp_time", s1!(|t, _: C| timestamp_time(t)));
     m.insert("timestamptz_time", s1!(timestamptz_time));
     m.insert("timestamptz_timetz", s1!(timestamptz_timetz));
+    // regexp.c: substring(x from pat) and regexp_substr return NULL for
+    // "no match".
+    m.insert(
+        "textregexsubstr",
+        s2!(|s, p, _: C| regexp::textregexsubstr(&mut regexp::RegexCache::new(), s, p)),
+    );
+    fn substr_full(a: &[Option<Datum>], _: &DateTimeConfig) -> Result<Option<Datum>> {
+        let a: Option<Vec<Datum>> = a.iter().cloned().collect();
+        match a {
+            Some(a) => opt(regexp_substr_datums(&a)),
+            None => Ok(None),
+        }
+    }
+    for name in [
+        "regexp_substr",
+        "regexp_substr_no_start",
+        "regexp_substr_no_n",
+        "regexp_substr_no_flags",
+        "regexp_substr_no_subexpr",
+    ] {
+        m.insert(name, substr_full);
+    }
     // OVERLAPS is non-strict.
     fn ov<T: Copy>(
         a: &[Option<Datum>],
@@ -813,6 +911,29 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     });
     m
 });
+
+/// Optional text argument `i` (`PG_GETARG_TEXT_PP_IF_EXISTS`).
+fn re_text(a: &[Datum], i: usize) -> Option<&[u8]> {
+    a.get(i).map(Datum::as_bytes)
+}
+
+/// Optional int4 argument `i` (present when `PG_NARGS() > i`).
+fn re_int(a: &[Datum], i: usize) -> Option<i32> {
+    a.get(i).map(Datum::as_i32)
+}
+
+/// `regexp_substr` with however many arguments it was called with.
+fn regexp_substr_datums(a: &[Datum]) -> Result<Option<Vec<u8>>> {
+    regexp::regexp_substr(
+        &mut regexp::RegexCache::new(),
+        a[0].as_bytes(),
+        a[1].as_bytes(),
+        re_int(a, 2),
+        re_int(a, 3),
+        re_text(a, 4),
+        re_int(a, 5),
+    )
+}
 
 #[cfg(test)]
 mod tests {

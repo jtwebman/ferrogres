@@ -87,7 +87,11 @@ fn parse_flags(opts: &str) -> Result<Flags, String> {
             'S' => f.info |= REG_UUNSPEC,
             'T' => f.info |= REG_USHORTEST,
             'U' => f.info |= REG_UPBOTCH,
-            _ => return Err(format!("ERROR:  invalid regular expression test option: \"{c}\"")),
+            _ => {
+                return Err(format!(
+                    "ERROR:  invalid regular expression test option: \"{c}\""
+                ));
+            }
         }
     }
     Ok(f)
@@ -146,7 +150,8 @@ fn array_out(elems: &[Option<String>]) -> String {
 fn test_regex(pattern: &str, string: &str, opts: &str) -> Result<Vec<String>, String> {
     let f = parse_flags(opts)?;
     let pat: Vec<Chr> = pattern.chars().map(|c| c as Chr).collect();
-    let re = Regex::new(&pat, f.cflags).map_err(|e| format!("ERROR:  invalid regular expression: {}", e.message()))?;
+    let re = Regex::new(&pat, f.cflags)
+        .map_err(|e| format!("ERROR:  invalid regular expression: {}", e.message()))?;
 
     let mut info = vec![Some(re.nsub().to_string())];
     for &(bit, name) in INFONAMES {
@@ -200,17 +205,30 @@ fn test_regex(pattern: &str, string: &str, opts: &str) -> Result<Vec<String>, St
             .iter()
             .map(|x| {
                 if f.indices {
-                    Some(format!("{} {}", x.so, if x.so < 0 { x.eo } else { x.eo - 1 }))
+                    Some(format!(
+                        "{} {}",
+                        x.so,
+                        if x.so < 0 { x.eo } else { x.eo - 1 }
+                    ))
                 } else if x.so < 0 || x.eo < 0 {
                     None
                 } else {
-                    Some(s[x.so as usize..x.eo as usize].iter().map(|&c| char::from_u32(c).unwrap()).collect())
+                    Some(
+                        s[x.so as usize..x.eo as usize]
+                            .iter()
+                            .map(|&c| char::from_u32(c).unwrap())
+                            .collect(),
+                    )
                 }
             })
             .collect();
         if f.indices && f.cflags & REG_EXPECT != 0 {
             let d = last_details;
-            elems.push(Some(format!("{} {}", d.so, if d.so < 0 { d.eo } else { d.eo - 1 })));
+            elems.push(Some(format!(
+                "{} {}",
+                d.so,
+                if d.so < 0 { d.eo } else { d.eo - 1 }
+            )));
         }
         rows.push(array_out(&elems));
     }
@@ -236,7 +254,9 @@ fn display(cell: &str) -> String {
                 continue;
             }
             '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02X}", c as u32))
+            }
             c => out.push(c),
         }
         col = out.rsplit('\n').next().unwrap().chars().count();
@@ -296,7 +316,10 @@ impl P<'_> {
         self.ws();
         let t: Vec<char> = t.chars().collect();
         if self.s[self.i..].len() >= t.len()
-            && self.s[self.i..self.i + t.len()].iter().zip(&t).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            && self.s[self.i..self.i + t.len()]
+                .iter()
+                .zip(&t)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
         {
             self.i += t.len();
             true
@@ -478,8 +501,12 @@ fn blocks(text: &str) -> Vec<(String, Vec<String>)> {
 }
 
 fn run_file(name: &str) -> (usize, usize, usize, Vec<String>) {
-    let path = format!("{}/../../upstream/src/test/modules/test_regex/expected/{name}", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(&path).expect("read expected file (git submodule update --init?)");
+    let path = format!(
+        "{}/../../upstream/src/test/modules/test_regex/expected/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text =
+        std::fs::read_to_string(&path).expect("read expected file (git submodule update --init?)");
     let (mut pass, mut fail, mut skip) = (0, 0, 0);
     let mut failures = Vec::new();
     for (stmt, expected) in blocks(&text) {
@@ -513,7 +540,11 @@ fn run_file(name: &str) -> (usize, usize, usize, Vec<String>) {
             pass += 1;
         } else {
             fail += 1;
-            failures.push(format!("{stmt}expected:\n{}\ngot:\n{}\n", expected.join("\n"), got.join("\n")));
+            failures.push(format!(
+                "{stmt}expected:\n{}\ngot:\n{}\n",
+                expected.join("\n"),
+                got.join("\n")
+            ));
         }
     }
     (pass, fail, skip, failures)

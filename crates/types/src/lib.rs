@@ -53,6 +53,7 @@ pub mod hashfn;
 mod int;
 mod like;
 mod numeric;
+pub mod regexp;
 mod strfuncs;
 mod text;
 pub mod varlena;
