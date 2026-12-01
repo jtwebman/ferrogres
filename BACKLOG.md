@@ -241,7 +241,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `numeric.sql` cases (values and errors) match stock.
 
 ### P1-27 query — numeric switch-over cleanup
-- status: doing (agent p1-numeric-cols)
+- status: done
 - deps: P1-23, P1-24
 - owns: crates/query
 - do: delete the dead `NUMERIC` arms in `exec/typeio.rs`, the `numeric_float8/4` entries in `local_builtin` (`exec/expr.rs`), fix the lib.rs doc line; allow writing numeric columns (P1-24 refused them until numeric landed); a way for builtins to return NULL (`scale`, `min_scale`) and an SRF hook (`generate_series_numeric`).
@@ -346,7 +346,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: regex-using lines of `strings.sql`/`regex.sql` match through the server.
 
 ### P1-42 query — row constructors, RowCompareExpr, composite values
-- status: todo
+- status: doing (slice 1, agent p1-rows)
 - deps: P1-18
 - owns: crates/query, crates/types (record I/O)
 - do: `ROW(...)`/`(a, b)` values, record_in/out/send/recv, row comparisons `(a,b) < (c,d)` incl. subquery forms, whole-row references `t.*` as a value, field selection `(x).f`, composite-returning functions in FROM and target list.
@@ -724,6 +724,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-27 numeric columns: `numeric(p[,s])`/`decimal` typmods via numerictypmodin (that was the blocker), rounding/overflow on INSERT/UPDATE/COPY, indexes, ALTER TYPE; dead NUMERIC arms and text-based numeric_float stubs removed. `tests/sql/numeric_cols.sql` 60+ stmts 0 diffs (simple protocol; extended differs until constant folding P1-25). ALTER TYPE on indexed tables still refused (P2-4e).
 - P1-73 slice 1: COLLATE expressions (`Expr::Collate`, strength, coercions pushed under), `query/ruleutils.rs` (get_rule_expr port, pretty/non-pretty), pg_get_expr, pg_get_indexdef, pg_get_constraintdef (CHECK/NOT NULL/PK/UNIQUE), pg_table_is_visible + partition/publication/statistics stubs: stock psql `\d` on tables/indexes/sequences prints identically (`tests/sql/ruleutils.sql` via psql, byte-compared). Next slice: pg_get_viewdef; column COLLATE in CREATE TABLE.
 - P1-70 pg_sleep (cancel/statement_timeout), VOID SQL functions inline (pg_sleep_for/until), session DateTimeConfig through rewrite/inlining/PL validate, precision-reduced WARNINGs at analysis (thread-local, → P1-82). `ferro-direct.sh` uses PGTZ=America/Los_Angeles like pg_regress. timestamp.sql now 0 diff lines; timestamptz/timetz left = pg_get_viewdef; interval = IOS plan + ±infinity tie order.
 - P2-4b btree index paths: IndexScan/IndexOnlyScan/BitmapHeapScan(+BitmapAnd/Or) chosen by stock's costs (btcostestimate, default selectivities), qual ordering like order_qual_clauses, cross-type keys rechecked, `Disabled: true` in EXPLAIN. `tests/sql/indexscan.sql` 0 diffs. OR→SAOP matching → P2-4f.
