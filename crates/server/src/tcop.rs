@@ -990,7 +990,22 @@ impl Session {
             self.check_transaction_setting(name, v)?;
             self.check_role_setting(name, v)?;
         }
-        self.sync_role();
+        // The assign hooks of role and session_authorization set
+        // is_superuser before the variable itself is reported.
+        let target = match (name.to_ascii_lowercase().as_str(), v) {
+            ("session_authorization", Some(u)) => Some(u.to_string()),
+            ("session_authorization", None) => Some(self.auth_user.clone()),
+            ("role", Some(r)) if r != "none" => Some(r.to_string()),
+            ("role", _) => Some(self.guc.str("session_authorization").to_string()),
+            _ => None,
+        };
+        match target.and_then(|t| self.catalog.authid_by_name(&t).map(|a| a.rolsuper)) {
+            Some(su) => {
+                self.superuser = su;
+                self.sync_is_superuser();
+            }
+            None => self.sync_role(),
+        }
         let ctx = if self.superuser {
             Context::Suset
         } else {
@@ -1041,6 +1056,10 @@ impl Session {
         if let Some(a) = self.catalog.authid_by_name(&name) {
             self.superuser = a.rolsuper;
         }
+        self.sync_is_superuser();
+    }
+
+    fn sync_is_superuser(&mut self) {
         if self.guc.bool("is_superuser") != self.superuser {
             let _ = self.guc.set(
                 "is_superuser",

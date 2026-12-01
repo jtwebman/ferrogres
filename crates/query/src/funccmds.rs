@@ -976,6 +976,19 @@ fn create_function(
             )
         })?,
     };
+    // QualifiedNameGetCreationNamespace
+    if !ctx.superuser
+        && ctx.session.temp_namespace(ctx.xact) != Some(namespace)
+        && !cat.object_aclcheck(
+            catalog::PG_NAMESPACE_RELID,
+            namespace,
+            ctx.role,
+            catalog::ACL_CREATE,
+        )
+    {
+        let n = cat.namespace(namespace).map_or("", |n| n.nspname.as_str());
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, n));
+    }
 
     // compute_function_attributes
     let (mut as_item, mut lang_item, mut window_item) = (None, None, None);

@@ -79,8 +79,18 @@ impl St<'_, '_> {
             RoleSpecType::Public => "public".into(),
         }
     }
+    /// `get_rolespec_oid`, against the catalogs as edited so far.
     fn spec_oid(&self, s: &RoleSpec) -> Result<Oid> {
-        rolespec_oid(self.ctx, s, false)
+        match (s.roletype, &s.rolename) {
+            (RoleSpecType::CString, Some(n)) => match self.cat().authid_by_name(n) {
+                Some(a) => Ok(a.oid),
+                None => Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "role \"%s\" does not exist", n.as_str()
+                )),
+            },
+            _ => rolespec_oid(self.ctx, s, false),
+        }
     }
 }
 
