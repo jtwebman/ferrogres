@@ -30,7 +30,6 @@ const C_LANGUAGE_ID: Oid = 13;
 const PG_TYPE: Oid = 1247;
 const PG_PROC: Oid = 1255;
 const PG_CLASS: Oid = 1259;
-const PG_ATTRDEF: Oid = 2604;
 const VOID: Oid = 2278;
 const RECORD: Oid = catalog::pseudo::RECORD;
 const RECORDARRAY: Oid = catalog::pseudo::RECORDARRAY;
@@ -313,7 +312,7 @@ fn check_no_conflict(cx: &Cx, name: &str, argtypes: &[Oid], nsp: Oid) -> Result<
 }
 
 /// `TypeNameToString`.
-fn type_name_to_string(t: &TypeName) -> String {
+pub(crate) fn type_name_to_string(t: &TypeName) -> String {
     let mut s = t.names.join(".");
     if t.pct_type {
         s.push_str("%TYPE");
@@ -1865,55 +1864,6 @@ pub(crate) fn lookup_func_with_args(
     }
 }
 
-/// `getObjectDescription` for what can depend on a function.
-fn describe(cx: &Cx, class: Oid, obj: Oid, sub: i32) -> Msg {
-    let cat = cx.cat;
-    match class {
-        PG_PROC => Msg {
-            id: "function %s",
-            args: args![format_procedure(cx, obj)],
-        },
-        PG_ATTRDEF => {
-            let d = cat.rows.attrdef.iter().find(|d| d.oid == obj);
-            let rel = d.and_then(|d| cat.rel(d.adrelid));
-            let col = d
-                .and_then(|d| cat.attribute(d.adrelid, d.adnum))
-                .map_or(String::new(), |a| a.attname.clone());
-            Msg {
-                id: "default value for column %s of %s",
-                args: vec![
-                    Arg::from(col),
-                    Arg::Msg(Msg {
-                        id: "table %s",
-                        args: args![rel.map_or(String::new(), |r| r.relname.clone())],
-                    }),
-                ],
-            }
-        }
-        PG_CLASS => {
-            let name = cat.rel(obj).map_or(String::new(), |r| r.relname.clone());
-            if sub != 0 {
-                let col = cat
-                    .attribute(obj, sub as i16)
-                    .map_or(String::new(), |a| a.attname.clone());
-                Msg {
-                    id: "column %s of table %s",
-                    args: args![col, name],
-                }
-            } else {
-                Msg {
-                    id: "table %s",
-                    args: args![name],
-                }
-            }
-        }
-        _ => Msg {
-            id: "object %u of catalog %u",
-            args: args![obj, class],
-        },
-    }
-}
-
 /// DROP FUNCTION / PROCEDURE / ROUTINE (`RemoveObjects` +
 /// `performMultipleDeletions`).
 fn drop_functions(
@@ -1950,91 +1900,15 @@ fn drop_functions(
     if oids.is_empty() {
         return Ok(None);
     }
-    // Everything that would go: the functions, and with CASCADE what
-    // depends on them.
-    let mut doomed: Vec<(Oid, Oid, i32)> = oids.iter().map(|&o| (PG_PROC, o, 0)).collect();
-    let mut i = 0;
-    let mut cascaded = Vec::new();
-    while i < doomed.len() {
-        let (class, obj, _) = doomed[i];
-        i += 1;
-        if class != PG_PROC {
-            continue;
-        }
-        for (c, o, sub, _) in cat.proc_dependents(ctx.xact, obj)? {
-            if doomed.iter().any(|d| d.0 == c && d.1 == o) {
-                continue;
-            }
-            if stmt.behavior == ast::DropBehavior::Restrict {
-                let what = describe(cx, PG_PROC, oids[0], 0);
-                let dep = describe(cx, c, o, sub);
-                return Err(error!(
-                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop %s because other objects depend on it",
-                    Arg::Msg(what.clone())
-                )
-                .detail(
-                    "%s depends on %s",
-                    vec![Arg::Msg(dep), Arg::Msg(describe(cx, PG_PROC, obj, 0))],
-                )
-                .hint(
-                    "Use DROP ... CASCADE to drop the dependent objects too.",
-                    vec![],
-                ));
-            }
-            if c != PG_PROC {
-                return Err(crate::analyze::not_supported(
-                    "DROP ... CASCADE of objects other than functions",
-                ));
-            }
-            cascaded.push(describe(cx, c, o, sub));
-            doomed.push((c, o, sub));
-        }
-    }
-    match cascaded.len() {
-        0 => {}
-        1 => notices.push(report!(
-            Notice,
-            sqlstate::SUCCESSFUL_COMPLETION,
-            "drop cascades to %s",
-            Arg::Msg(cascaded[0].clone())
-        )),
-        n => {
-            let lines: Vec<Arg> = cascaded
-                .iter()
-                .map(|m| {
-                    Arg::Msg(Msg {
-                        id: "drop cascades to %s",
-                        args: vec![Arg::Msg(m.clone())],
-                    })
-                })
-                .collect();
-            let mut detail = lines[0].clone();
-            for l in &lines[1..] {
-                detail = Arg::Msg(Msg {
-                    id: "%s\n%s",
-                    args: vec![detail, l.clone()],
-                });
-            }
-            notices.push(
-                report!(
-                    Notice,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "drop cascades to %d other objects",
-                    n as i32
-                )
-                .detail("%s", vec![detail]),
-            );
-        }
-    }
-    let mut snap: Option<CatalogSnapshot> = None;
-    for (_, o, _) in doomed {
-        let cur = snap.as_ref().unwrap_or(cat);
-        let next = cur.drop_proc(ctx.xact, o)?;
-        ctx.xact.command_counter_increment()?;
-        snap = Some(next);
-    }
-    Ok(snap)
+    let roots: Vec<(Oid, Oid, i32)> = oids.iter().map(|&o| (PG_PROC, o, 0)).collect();
+    crate::typecmds::perform_deletion(
+        cx,
+        ctx,
+        &roots,
+        stmt.behavior == ast::DropBehavior::Cascade,
+        notices,
+    )
+    .map(Some)
 }
 
 /// `does_not_exist_skipping` for routines.

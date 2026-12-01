@@ -13,9 +13,7 @@ use crate::ddl::{
     BOOTSTRAP_SUPERUSERID, PG_AUTHID, PG_DEPEND, PG_NAMESPACE, PG_SHDEPEND, PG_TYPE, Vals, Writer,
     boolean, ch, int2, int4, is_pinned, name, oid,
 };
-use crate::{
-    CatalogSnapshot, DropPlan, PgAmop, PgAmproc, PgOpclass, PgOpfamily, PgOperator, Rows,
-};
+use crate::{CatalogSnapshot, DropPlan, PgAmop, PgAmproc, PgOpclass, PgOperator, PgOpfamily, Rows};
 use errors::{Result, error, sqlstate};
 use storage::{Oid, Transaction};
 use types::Datum;
@@ -117,7 +115,13 @@ fn owner_dep(w: &Writer, class: Oid, objid: Oid, owner: Oid) -> Result<()> {
 }
 
 /// `record_object_address_dependencies`: sorted, without duplicates.
-fn record_deps(w: &Writer, class: Oid, objid: Oid, mut refs: Vec<(Oid, Oid)>, ty: u8) -> Result<()> {
+fn record_deps(
+    w: &Writer,
+    class: Oid,
+    objid: Oid,
+    mut refs: Vec<(Oid, Oid)>,
+    ty: u8,
+) -> Result<()> {
     refs.sort_unstable();
     refs.dedup();
     for (c, o) in refs {
@@ -127,6 +131,11 @@ fn record_deps(w: &Writer, class: Oid, objid: Oid, mut refs: Vec<(Oid, Oid)>, ty
 }
 
 impl CatalogSnapshot {
+    /// A copy of this snapshot (rows and indexes).
+    pub fn clone_snapshot(&self) -> CatalogSnapshot {
+        CatalogSnapshot::new(self.db, self.rows.clone())
+    }
+
     /// `makeOperatorDependencies`: with `is_update`, the old rows go first
     /// (except extension membership).
     fn operator_deps(&self, x: &Transaction, op: &PgOperator, is_update: bool) -> Result<()> {
@@ -159,7 +168,11 @@ impl CatalogSnapshot {
     /// Insert a pg_operator row (`OperatorShellMake` or the insert of
     /// `OperatorCreate`; a shell has `oprresult` 0) with its dependencies,
     /// and make it visible. The row's `oid` is ignored.
-    pub fn operator_insert(&self, x: &Transaction, o: &PgOperator) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn operator_insert(
+        &self,
+        x: &Transaction,
+        o: &PgOperator,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let w = Writer { snap: self, x };
         let id = self.new_oid(x, |i| self.oper(i).is_some())?;
         let mut vals = oper_vals(o);
@@ -205,7 +218,9 @@ impl CatalogSnapshot {
         let (old_nsp, old_owner, new_nsp, new_owner);
         match class {
             PG_OPERATOR => {
-                let old = self.oper(objid).ok_or_else(|| lookup_failed("operator", objid))?;
+                let old = self
+                    .oper(objid)
+                    .ok_or_else(|| lookup_failed("operator", objid))?;
                 (old_nsp, old_owner) = (old.oprnamespace, old.oprowner);
                 let r: PgOperator = self.update_catalog_row(x, class, objid, vals)?;
                 (new_nsp, new_owner) = (r.oprnamespace, r.oprowner);
@@ -363,8 +378,36 @@ impl CatalogSnapshot {
         let w = Writer { snap: self, x };
         let (op_refs, proc_refs) = refs.split_at(ops.len());
         for (m, r) in ops.iter().zip(op_refs) {
-            let id = self.new_oid(x, |i| rows.amop.iter().any(|a| a.oid == i))?;
             let purpose = if m.sortfamily != 0 { b'o' } else { b's' };
+            // the unique indexes of pg_amop
+            if rows.amop.iter().any(|a| {
+                (
+                    a.amopfamily,
+                    a.amoplefttype,
+                    a.amoprighttype,
+                    a.amopstrategy as i32,
+                ) == (family, m.lefttype, m.righttype, m.number)
+            }) {
+                return Err(unique_violation(
+                    "pg_amop",
+                    "pg_amop_fam_strat_index",
+                    "amopfamily, amoplefttype, amoprighttype, amopstrategy",
+                    format!("{family}, {}, {}, {}", m.lefttype, m.righttype, m.number),
+                ));
+            }
+            if rows
+                .amop
+                .iter()
+                .any(|a| (a.amopopr, a.amoppurpose, a.amopfamily) == (m.object, purpose, family))
+            {
+                return Err(unique_violation(
+                    "pg_amop",
+                    "pg_amop_opr_fam_index",
+                    "amopopr, amoppurpose, amopfamily",
+                    format!("{}, {}, {family}", m.object, purpose as char),
+                ));
+            }
+            let id = self.new_oid(x, |i| rows.amop.iter().any(|a| a.oid == i))?;
             let row: PgAmop = w.insert_row(vec![
                 ("oid", oid(id)),
                 ("amopfamily", oid(family)),
@@ -380,6 +423,21 @@ impl CatalogSnapshot {
             self.member_deps(&w, PG_AMOP, id, m, r, m.sortfamily)?;
         }
         for (m, r) in procs.iter().zip(proc_refs) {
+            if rows.amproc.iter().any(|a| {
+                (
+                    a.amprocfamily,
+                    a.amproclefttype,
+                    a.amprocrighttype,
+                    a.amprocnum as i32,
+                ) == (family, m.lefttype, m.righttype, m.number)
+            }) {
+                return Err(unique_violation(
+                    "pg_amproc",
+                    "pg_amproc_fam_proc_index",
+                    "amprocfamily, amproclefttype, amprocrighttype, amprocnum",
+                    format!("{family}, {}, {}, {}", m.lefttype, m.righttype, m.number),
+                ));
+            }
             let id = self.new_oid(x, |i| rows.amproc.iter().any(|a| a.oid == i))?;
             let row: PgAmproc = w.insert_row(vec![
                 ("oid", oid(id)),
@@ -428,7 +486,11 @@ impl CatalogSnapshot {
 
     /// The insert part of `DefineOpClass`: pg_opclass row, members, and the
     /// class's own dependencies. The family exists already.
-    pub fn create_opclass(&self, x: &Transaction, d: &OpclassDef) -> Result<(Oid, CatalogSnapshot)> {
+    pub fn create_opclass(
+        &self,
+        x: &Transaction,
+        d: &OpclassDef,
+    ) -> Result<(Oid, CatalogSnapshot)> {
         let w = Writer { snap: self, x };
         let id = self.new_oid(x, |i| self.opclass(i).is_some())?;
         let row: PgOpclass = w.insert_row(vec![
@@ -481,7 +543,11 @@ impl CatalogSnapshot {
     /// `RemoveOperatorById` etc. for the operators, operator classes and
     /// families, and the pg_amop/pg_amproc rows of `plan` (`UpdateOperatorLinks`
     /// with `isDelete` first). Returns the snapshot without them.
-    pub(crate) fn drop_op_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
+    pub(crate) fn drop_op_objects(
+        &self,
+        x: &Transaction,
+        plan: &DropPlan,
+    ) -> Result<CatalogSnapshot> {
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -497,17 +563,25 @@ impl CatalogSnapshot {
             ids(PG_AMPROC),
         );
         let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
-        if ops.is_empty() && opcs.is_empty() && opfs.is_empty() && amops.is_empty() && amprocs.is_empty()
+        if ops.is_empty()
+            && opcs.is_empty()
+            && opfs.is_empty()
+            && amops.is_empty()
+            && amprocs.is_empty()
         {
             return Ok(cur);
         }
         for &op in &ops {
-            let Some(o) = cur.oper(op).cloned() else { continue };
+            let Some(o) = cur.oper(op).cloned() else {
+                continue;
+            };
             for other in [o.oprcom, o.oprnegate] {
                 if other == 0 || ops.contains(&other) {
                     continue;
                 }
-                let Some(mut t) = cur.oper(other).cloned() else { continue };
+                let Some(mut t) = cur.oper(other).cloned() else {
+                    continue;
+                };
                 if o.oprcom == other {
                     t.oprcom = 0;
                 }
@@ -543,13 +617,32 @@ impl CatalogSnapshot {
 
     /// The operator classes of a family.
     pub fn family_opclasses(&self, family: Oid) -> impl Iterator<Item = &PgOpclass> {
-        self.rows.opclass.iter().filter(move |c| c.opcfamily == family)
+        self.rows
+            .opclass
+            .iter()
+            .filter(move |c| c.opcfamily == family)
     }
+}
+
+/// The error a unique index of a catalog gives.
+fn unique_violation(table: &str, index: &str, cols: &str, vals: String) -> errors::PgError {
+    let mut e = error!(
+        sqlstate::UNIQUE_VIOLATION,
+        "duplicate key value violates unique constraint \"%s\"", index
+    )
+    .detail("Key (%s)=(%s) already exists.", errors::args![cols, vals]);
+    e.schema = Some("pg_catalog".into());
+    e.table = Some(table.into());
+    e.constraint = Some(index.into());
+    e
 }
 
 fn lookup_failed(what: &str, id: Oid) -> errors::PgError {
     match what {
-        "operator" => error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for operator %u", id),
+        "operator" => error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for operator %u", id
+        ),
         "opclass" => error!(
             sqlstate::INTERNAL_ERROR,
             "cache lookup failed for operator class %u", id
