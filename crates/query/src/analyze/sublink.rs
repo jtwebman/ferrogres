@@ -30,6 +30,25 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if matches!(
+            self.expr_kind,
+            ExprKind::IndexExpression | ExprKind::IndexPredicate
+        ) {
+            let m = if self.expr_kind == ExprKind::IndexExpression {
+                "cannot use subquery in index expression"
+            } else {
+                "cannot use subquery in index predicate"
+            };
+            return Err(self.pos(
+                errors::PgError::new(
+                    errors::Severity::Error,
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    m,
+                    vec![],
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::CopyWhere {
             return Err(self.pos(
                 error!(

@@ -111,21 +111,39 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
     let bitmap = if hasnull { desc.len().div_ceil(8) } else { 0 };
     let hoff = (HEADER_LEN + bitmap).next_multiple_of(8);
     let mut t = vec![0u8; hoff];
+    let infomask = fill_data(desc, values, &mut t, hasnull.then_some(HEADER_LEN))?;
+    t[18..20].copy_from_slice(&(desc.len() as u16).to_le_bytes());
+    t[20..22].copy_from_slice(&infomask.to_le_bytes());
+    t[22] = hoff as u8;
+    Ok(t)
+}
+
+/// `heap_fill_tuple`: append the values of `desc` to `t` (whose data
+/// starts at `t.len()`, a MAXALIGNed offset), setting bits in the null
+/// bitmap at `bitmap` if given. Returns the HASNULL/HASVARWIDTH bits.
+/// Index tuples (`index_form_tuple`) use it too.
+pub(crate) fn fill_data(
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    t: &mut Vec<u8>,
+    bitmap: Option<usize>,
+) -> Result<u16> {
+    let hoff = t.len();
     let mut infomask = 0u16;
     for (i, (a, v)) in desc.iter().zip(values).enumerate() {
         let Some(v) = v else {
             infomask |= HEAP_HASNULL;
             continue;
         };
-        if hasnull {
-            t[HEADER_LEN + i / 8] |= 1 << (i % 8);
+        if let Some(b) = bitmap {
+            t[b + i / 8] |= 1 << (i % 8);
         }
         let pad = |t: &mut Vec<u8>| {
             let off = (t.len() - hoff).next_multiple_of(alignby(a.align));
             t.resize(hoff + off, 0);
         };
         if a.len > 0 {
-            pad(&mut t);
+            pad(t);
             match v {
                 Datum::ByVal(w) => {
                     assert!(a.byval, "by-value datum for by-reference column {}", a.name);
@@ -145,13 +163,13 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
             infomask |= HEAP_HASVARWIDTH;
             let b = v.as_bytes();
             if a.storage != b'p' && types::varlena::can_make_short(b.len()) {
-                types::varlena::write_short(&mut t, b);
+                types::varlena::write_short(t, b);
             } else {
-                pad(&mut t);
+                pad(t);
                 if b.len() + 4 > types::varlena::MAX_SIZE {
                     return Err(error!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "tuple is too big"));
                 }
-                types::varlena::write_4b(&mut t, b);
+                types::varlena::write_4b(t, b);
             }
         } else {
             // cstring (-2): never aligned
@@ -160,10 +178,7 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
             t.push(0);
         }
     }
-    t[18..20].copy_from_slice(&(desc.len() as u16).to_le_bytes());
-    t[20..22].copy_from_slice(&infomask.to_le_bytes());
-    t[22] = hoff as u8;
-    Ok(t)
+    Ok(infomask)
 }
 
 impl HeapTuple {
@@ -508,6 +523,169 @@ pub fn satisfies_update(
         return Ok(Err(gone()));
     }
     Ok(Ok(())) // deleter aborted
+}
+
+/// `HeapTupleSatisfiesVacuum` results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacStatus {
+    Dead,
+    Live,
+    RecentlyDead,
+    InsertInProgress,
+    DeleteInProgress,
+}
+
+/// `HeapTupleSatisfiesVacuum` against `oldest_xmin` (no hint bits set,
+/// no multixacts).
+pub fn satisfies_vacuum(
+    t: &HeapTuple,
+    c: &Cluster,
+    oldest_xmin: TransactionId,
+) -> Result<VacStatus> {
+    let m = t.infomask;
+    let xmax_live = m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m);
+    if !xmin_committed(m) {
+        if xmin_invalid(m) {
+            return Ok(VacStatus::Dead);
+        }
+        if c.xid_in_progress(t.xmin) {
+            return Ok(if xmax_live || t.xmax != t.xmin {
+                VacStatus::InsertInProgress
+            } else {
+                VacStatus::DeleteInProgress
+            });
+        }
+        if !c.xid_did_commit(t.xmin)? {
+            return Ok(VacStatus::Dead);
+        }
+    }
+    if xmax_live {
+        return Ok(VacStatus::Live);
+    }
+    if m & HEAP_XMAX_IS_MULTI != 0 {
+        return Err(multi_unsupported());
+    }
+    if m & HEAP_XMAX_COMMITTED == 0 {
+        if c.xid_in_progress(t.xmax) {
+            return Ok(VacStatus::DeleteInProgress);
+        }
+        if !c.xid_did_commit(t.xmax)? {
+            return Ok(VacStatus::Live); // deleter aborted
+        }
+    }
+    Ok(if crate::xact::xid_precedes(t.xmax, oldest_xmin) {
+        VacStatus::Dead
+    } else {
+        VacStatus::RecentlyDead
+    })
+}
+
+/// `HeapTupleSatisfiesDirty`: `None` if invisible, else the xids of a
+/// still-running inserter and deleter (`SnapshotDirty.xmin`/`.xmax`).
+pub fn satisfies_dirty(
+    t: &HeapTuple,
+    x: &Transaction,
+) -> Result<Option<(Option<TransactionId>, Option<TransactionId>)>> {
+    let m = t.infomask;
+    let c = x.cluster();
+    let xmax_live = m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m);
+    let mut xmin_wait = None;
+    if !xmin_committed(m) {
+        if xmin_invalid(m) {
+            return Ok(None);
+        }
+        if x.is_current(t.xmin) {
+            if xmax_live {
+                return Ok(Some((None, None)));
+            }
+            if m & HEAP_XMAX_IS_MULTI != 0 {
+                return Err(multi_unsupported());
+            }
+            return Ok((!x.is_current(t.xmax)).then_some((None, None)));
+        }
+        if c.xid_in_progress(t.xmin) {
+            xmin_wait = Some(t.xmin);
+        } else if !c.xid_did_commit(t.xmin)? {
+            return Ok(None);
+        }
+    }
+    if xmax_live {
+        return Ok(Some((xmin_wait, None)));
+    }
+    if m & HEAP_XMAX_IS_MULTI != 0 {
+        return Err(multi_unsupported());
+    }
+    if m & HEAP_XMAX_COMMITTED != 0 || x.is_current(t.xmax) {
+        return Ok(None);
+    }
+    if c.xid_in_progress(t.xmax) {
+        return Ok(Some((xmin_wait, Some(t.xmax))));
+    }
+    if c.xid_did_commit(t.xmax)? {
+        return Ok(None);
+    }
+    Ok(Some((xmin_wait, None))) // deleter aborted
+}
+
+/// `heap_get_root_tuples`: for each line pointer (1-based, index `n - 1`)
+/// of a heap page holding a tuple, the line pointer of the root of its HOT
+/// chain (itself unless it's a heap-only tuple); 0 for the others.
+pub fn root_offsets(p: &[u8]) -> Vec<u16> {
+    let max = if page::is_new(p) {
+        0
+    } else {
+        page::max_offset(p)
+    };
+    let mut root = vec![0u16; max as usize];
+    let tuple = |n: u16| -> Option<&[u8]> {
+        let lp = page::item_id(p, n);
+        let (s, l) = (lp.off as usize, lp.len as usize);
+        (lp.flags == LP_NORMAL && l >= HEADER_LEN && s + l <= BLCKSZ).then(|| &p[s..s + l])
+    };
+    // A HOT update's new version is on the same page: t_ctid's offset.
+    let next_in_chain = |t: &[u8]| (u16_at(t, 18) & HEAP_HOT_UPDATED != 0).then(|| u16_at(t, 16));
+    for n in 1..=max {
+        let lp = page::item_id(p, n);
+        let mut cur = match lp.flags {
+            LP_NORMAL => match tuple(n) {
+                Some(t) if u16_at(t, 18) & HEAP_ONLY_TUPLE == 0 => n,
+                _ => continue,
+            },
+            crate::page::LP_REDIRECT => lp.off,
+            _ => continue,
+        };
+        if lp.flags == LP_NORMAL {
+            root[n as usize - 1] = n;
+        }
+        // Follow the chain: each member must be heap-only with xmin = the
+        // previous xmax (heap_get_root_tuples' checks).
+        let mut prev_xmax: Option<TransactionId> = None;
+        for _ in 0..max {
+            if cur == 0 || cur > max {
+                break;
+            }
+            let Some(t) = tuple(cur) else { break };
+            if let Some(x) = prev_xmax {
+                if u16_at(t, 18) & HEAP_ONLY_TUPLE == 0 || u32_at(t, 0) != x {
+                    break;
+                }
+                root[cur as usize - 1] = n;
+            } else if lp.flags == crate::page::LP_REDIRECT {
+                if u16_at(t, 18) & HEAP_ONLY_TUPLE == 0 {
+                    break;
+                }
+                root[cur as usize - 1] = n;
+            }
+            match next_in_chain(t) {
+                Some(next) if next != cur => {
+                    prev_xmax = Some(u32_at(t, 4));
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+    }
+    root
 }
 
 /// Which tuples a scan returns.

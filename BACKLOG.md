@@ -262,11 +262,11 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `sequence.sql` core cases match stock.
 
 ### P1-30 CREATE TABLE constraints (CHECK now, UNIQUE/PK/FK with btree)
-- status: todo
+- status: doing (agent p1-constraints)
 - deps: P1-15
 - owns: crates/catalog, crates/query
-- do: CHECK constraints in CREATE TABLE (catalog rows, naming like `ChooseConstraintName`, relchecks, dependencies, NOT VALID/NO INHERIT); UNIQUE/PRIMARY KEY/FOREIGN KEY parse+catalog once P2-4 btree exists.
-- done when: CHECK cases from `constraints.sql` match stock.
+- do: CHECK constraints in CREATE TABLE / ALTER TABLE ADD|DROP CONSTRAINT (catalog rows, naming like `ChooseConstraintName`, relchecks, dependencies, NOT VALID/VALIDATE, NO INHERIT, inherited CHECKs for P1-61 children); PRIMARY KEY / UNIQUE [NULLS NOT DISTINCT] via the P2-4a btree (`index_constraint_create`, pg_constraint + index rows identical to stock, ALTER TABLE ADD PRIMARY KEY USING INDEX, `relhasindex`); ON CONFLICT DO NOTHING/UPDATE (`ExecOnConflictUpdate`, arbiter inference). FOREIGN KEY waits for triggers (P1-65) → P2-4c.
+- done when: CHECK/PK/UNIQUE cases from `constraints.sql` and `insert_conflict.sql` core cases match stock.
 
 ### P1-31 views
 - status: done (pg_get_viewdef → P1-73, rest → P1-74)
@@ -653,14 +653,14 @@ Test for the phase: data folders swap both ways with stock.
 - P2-4 btree — split:
 
 ### P2-4a btree access method + CREATE INDEX
-- status: doing (agent p2-btree)
+- status: done (leftovers → P2-4e)
 - deps: P1-24, P1-56
 - owns: crates/storage (nbtree module), crates/catalog (pg_index rows, index DDL), crates/query (CREATE/DROP INDEX utility, index maintenance in ModifyTable)
 - do: `nbtree` with stock's on-disk format (metapage, page special, IndexTuple, posting lists/dedup, suffix truncation, high keys, `nbtsort.c` bulk build, `nbtinsert.c` incl. page splits and unique checks with stock's `duplicate key value violates unique constraint` + DETAIL, `nbtsearch.c` scan API for later planner use); CREATE [UNIQUE] INDEX [CONCURRENTLY parse] (expression/partial/INCLUDE/opclass/collation/DESC/NULLS), DROP INDEX, REINDEX; pg_class/pg_index/pg_depend rows identical to stock; drop P1-24's `relhasindex` refusal: INSERT/UPDATE maintain user-table indexes. Catalog indexes and index scans are separate (P2-4b/c).
 - done when: stock opens an index we built and returns the same rows via index scans (and we read stock-built indexes back — fuzz/oracle tests); unique violations match stock.
 
 ### P2-4b planner — index scans
-- status: todo
+- status: doing (agent p2-indexscan)
 - deps: P2-4a, P1-52
 - owns: crates/query (plan, exec index scan nodes)
 - do: IndexScan/IndexOnlyScan/BitmapHeapScan+BitmapIndexScan paths with costsize.c/selfuncs.c costs (btcostestimate, default selectivities until P2-9 stats), ORDER BY via index, `enable_*` GUCs, EXPLAIN output.
@@ -670,10 +670,17 @@ Test for the phase: data folders swap both ways with stock.
 - status: todo
 - deps: P2-4a
 - owns: crates/catalog, crates/query
-- do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`), unique-OID check across catalogs; PRIMARY KEY/UNIQUE constraints (pg_constraint + index), FOREIGN KEY with RI triggers after P1-65 (or a built-in RI path), ON CONFLICT.
+- do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`; then allow DML on system catalogs again), unique-OID check across catalogs, REINDEX SCHEMA/SYSTEM/DATABASE, FOREIGN KEY constraints with RI triggers after P1-65 (or a built-in RI path).
 - done when: stock reads a folder after our DDL with system indexes on; constraints.sql PK/UNIQUE cases match.
 
 - P2-4d btree vacuum/page deletion (with P2-9).
+
+### P2-4e btree leftovers
+- status: todo
+- deps: P2-4a
+- owns: crates/storage (nbtree, heapam), crates/query (tablecmds), fuzz/
+- do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
+- done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
 - P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout.
 - P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
@@ -696,6 +703,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- **pg_regress 34/243.** P2-4a btree (`storage::nbtree`): stock on-disk format (metapage, high keys, suffix-truncated pivots, posting lists/dedup, stock split-point choice — `pg_qsort` ported so ties split the same), bulk build, inserts with splits/new roots/posting splits, unique check (dirty-snapshot visibility, HOT chains), `BtScan` scan API. Oracle test: 6 builds + 30k out-of-order inserts byte-identical to stock; stock's `bt_index_parent_check(heapallindexed)` passes on ours. CREATE [UNIQUE] INDEX (names, opclass, collate, DESC/NULLS, INCLUDE, expressions, partial, fillfactor/dedup), DROP INDEX, REINDEX INDEX/TABLE, TRUNCATE; INSERT/UPDATE/COPY maintain indexes. `tests/sql/indexes.sql` 83 stmts 0 diffs. Gaps: no HOT, no catalog indexes (DML on catalogs still refused), text compares bytes for all collations, no lock waits → P2-4e/P2-4c/P2-5.
 - P1-78 CREATE SCHEMA (IF NOT EXISTS, AUTHORIZATION, embedded elements in stock order), ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] with stock DETAIL/NOTICE order; COMMENT ON ~20 object kinds (pg_description/pg_shdescription identical; obj_/col_/shobj_description work); comments removed on DROP. `find_dependent_objects` is now a depth-first walk in stock's report order. Search path is recomputed after DDL. `tests/sql/schemas.sql` ~200 stmts 0 diffs. Leftovers → P1-75, P1-80.
 - P1-63 CREATE/ALTER/DROP OPERATOR (shell operators for COMMUTATOR/NEGATOR, all checks), OPERATOR CLASS/FAMILY for btree/hash (support-fn signature checks, hard/soft member deps per amadjustmembers); pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc/pg_depend identical to stock; user operators run SQL/PL/pgSQL fns. DROP FUNCTION now uses the shared `typecmds::perform_deletion`. test_setup's hash opclasses work. `tests/sql/opcmds.sql` ~230 stmts 0 diffs. **pg_regress 33/243.** Leftovers → P1-79.
 - P1-31 views: stored `ev_action` read + view expansion (`query/rewrite.rs`); node reader handles joins/subqueries/function RTEs/VALUES/CTEs/setops/sublinks/aggs/windows; pg_tables/pg_roles/pg_user/pg_shadow/pg_group match stock, pg_settings via `pg_show_all_settings()`; domain casts execute with constraints; CREATE [OR REPLACE] [TEMP] VIEW (ev_action byte-identical on fresh folders), DROP/ALTER VIEW RENAME, DROP TABLE sees dependent views, auto-updatable views (+RETURNING). `tests/sql/views.sql` 0 diffs. Gaps: pg_get_viewdef (→ P1-73), CHECK OPTION/rules/checkAsUser (→ P1-74), information_schema needs FieldSelect (P1-42).

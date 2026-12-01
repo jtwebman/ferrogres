@@ -2,9 +2,10 @@
 //! nodeModifyTable.c `ExecInsert`/`ExecUpdate`/`ExecDelete`, execMain.c
 //! `ExecConstraints` for NOT NULL and CHECK, `ExecBuildSlotValueDescription`).
 //!
-//! Refused for now (clear errors, not silent wrong data): tables with
-//! indexes (btree is P2-4), triggers or rules, relations other than plain
-//! tables, and values of
+//! Indexes are maintained (`crate::indexcmds::insert_entries`; no HOT),
+//! except system catalogs' (P2-4b), whose tables are refused.
+//! Refused for now (clear errors, not silent wrong data): triggers or
+//! rules, relations other than plain tables, and values of
 //! types whose storage format we can't produce yet (numeric is kept as
 //! literal text until the types crate has it). A row being changed by a
 //! concurrent transaction is an error instead of a wait (no lock manager,
@@ -34,7 +35,9 @@ pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relkind != b'r' {
         return Err(cannot_write(rel, "relations other than plain tables"));
     }
-    if rel.relhasindex {
+    // Catalog indexes aren't kept up to date by our DDL yet (P2-4b), so
+    // don't start writing entries into them from DML either.
+    if rel.relhasindex && rel.oid < storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Err(cannot_write(rel, "indexes"));
     }
     if rel.relhastriggers {
@@ -241,6 +244,7 @@ struct Target<'c> {
     /// An inheritance child's attnum per parent column; `None` for the
     /// statement's own table.
     map: Option<Vec<i16>>,
+    indexes: Vec<crate::indexcmds::IndexInfo>,
 }
 
 fn target<'c>(
@@ -268,6 +272,10 @@ fn target<'c>(
             _ => check_constraints(cx, rel, attrs)?,
         },
         map,
+        indexes: match operation {
+            CmdType::Delete => Vec::new(),
+            _ => crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
+        },
     })
 }
 
@@ -419,6 +427,9 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 ));
             }
         };
+        if *operation != CmdType::Delete {
+            crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, wrow, tid)?;
+        }
         count += 1;
         if !ret.is_empty() {
             let mut row = row;

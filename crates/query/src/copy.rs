@@ -1312,7 +1312,7 @@ fn open_input<'a>(stmt: &CopyStmt, fe: &'a mut dyn Frontend) -> Result<Src<'a>> 
 }
 
 /// `ExecCx` for evaluating expressions outside any plan.
-fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
+pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
     let io = IoCx {
         cat: ctx.catalog,
         sp: ctx.search_path,
@@ -1501,6 +1501,7 @@ fn copy_from(
     let checks = modify_checks(&ecx, rel, attrs)?;
     let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
     let loc = cat.locator(ctx.xact.cluster(), relid)?;
+    let indexes = crate::indexcmds::open_indexes(cat, ctx.xact.cluster(), relid)?;
 
     if stmt.filename.is_none() {
         fe.copy_in_start(false, attnums.len())?;
@@ -1711,7 +1712,13 @@ fn copy_from(
             }
             modify::check_not_null(&ecx, rel, attrs, &row)?;
             modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
-            heapam::insert(ctx.xact, loc, &desc, &row)?;
+            let tid = heapam::insert(ctx.xact, loc, &desc, &row)?;
+            if !indexes.is_empty() {
+                // Stock indexes the rows when it flushes its multi-insert
+                // buffer, where the line is no longer at hand.
+                wh.line = None;
+                crate::indexcmds::insert_entries(&ecx, loc, &indexes, &row, tid)?;
+            }
             processed += 1;
         }
         Ok(())

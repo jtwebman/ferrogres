@@ -232,6 +232,14 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in DEFAULT expressions"
             ),
+            ExprKind::IndexExpression => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in index expressions"
+            ),
+            ExprKind::IndexPredicate => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in index predicates"
+            ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in transform expressions"
@@ -281,6 +289,12 @@ impl ParseState<'_> {
             }
             ExprKind::ColumnDefault => {
                 Some("window functions are not allowed in DEFAULT expressions")
+            }
+            ExprKind::IndexExpression => {
+                Some("window functions are not allowed in index expressions")
+            }
+            ExprKind::IndexPredicate => {
+                Some("window functions are not allowed in index predicates")
             }
             ExprKind::AlterColTransform => {
                 Some("window functions are not allowed in transform expressions")

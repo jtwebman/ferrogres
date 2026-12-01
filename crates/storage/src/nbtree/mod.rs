@@ -1,0 +1,948 @@
+//! Btree indexes in stock's on-disk format (src/include/access/nbtree.h,
+//! itup.h; src/backend/access/nbtree/README): the metapage, the
+//! `BTPageOpaqueData` special space, high keys, pivot tuples with suffix
+//! truncation, posting-list tuples (deduplication).
+//!
+//! - [`build`]: `CREATE INDEX` (nbtsort.c), from the heap scan in
+//!   [`build::heap_scan`];
+//! - [`insert`]: one new entry (nbtinsert.c, nbtsplitloc.c, nbtdedup.c),
+//!   with the unique check;
+//! - [`scan`]: index scans with scan keys (nbtsearch.c), for the planner.
+//!
+//! Only version 4 indexes (heap TID as a key column), which is all stock 19
+//! makes. Comparisons call the opclass's `BTORDER_PROC` (a [`types::Builtin`]
+//! handed in by the caller in [`BtIndex`]); collations other than "C" are
+//! the caller's problem (the builtins compare bytes).
+//!
+//! Not done (ponytail): WAL, page deletion and VACUUM, LP_DEAD hints
+//! (never set; LP_DEAD items stock left are dropped by a plain page
+//! rewrite when the page fills), bottom-up deletion (`_bt_bottomupdel_pass`),
+//! finishing incomplete splits after a crash, the free space map (new pages
+//! always extend the file), and compression of large values
+//! (`TOAST_INDEX_HACK`: values over `TOAST_INDEX_TARGET` are stored plain;
+//! stock reads both). Writers hold the page pool's lock for a whole insert,
+//! so there is no concurrent split to worry about.
+
+pub mod build;
+pub mod insert;
+pub mod scan;
+mod splitloc;
+
+use crate::bufmgr::Pool;
+use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};
+use errors::{error, sqlstate};
+use types::{Builtin, Datum};
+
+// btpo_flags
+pub const BTP_LEAF: u16 = 1 << 0;
+pub const BTP_ROOT: u16 = 1 << 1;
+pub const BTP_DELETED: u16 = 1 << 2;
+pub const BTP_META: u16 = 1 << 3;
+pub const BTP_HALF_DEAD: u16 = 1 << 4;
+pub const BTP_SPLIT_END: u16 = 1 << 5;
+pub const BTP_HAS_GARBAGE: u16 = 1 << 6;
+pub const BTP_INCOMPLETE_SPLIT: u16 = 1 << 7;
+
+pub const BTREE_METAPAGE: u32 = 0;
+pub const BTREE_MAGIC: u32 = 0x053162;
+pub const BTREE_VERSION: u32 = 4;
+pub const BTREE_NOVAC_VERSION: u32 = 3;
+pub const P_NONE: u32 = 0;
+pub const P_HIKEY: u16 = 1;
+pub const P_FIRSTKEY: u16 = 2;
+
+pub const BTREE_DEFAULT_FILLFACTOR: usize = 90;
+pub const BTREE_NONLEAF_FILLFACTOR: usize = 70;
+pub const BTREE_SINGLEVAL_FILLFACTOR: usize = 96;
+
+/// `sizeof(BTPageOpaqueData)`.
+const OPAQUE: usize = 16;
+const SPECIAL: usize = BLCKSZ - OPAQUE;
+const ITEMID: usize = 4;
+/// `sizeof(ItemPointerData)`, `MAXALIGN(sizeof(ItemPointerData))`.
+const TID_SIZE: usize = 6;
+const TID_ALIGNED: usize = 8;
+/// `sizeof(IndexTupleData)`.
+const ITUP_HDR: usize = 8;
+
+// IndexTupleData.t_info
+const INDEX_SIZE_MASK: u16 = 0x1FFF;
+const INDEX_ALT_TID_MASK: u16 = 0x2000;
+const INDEX_VAR_MASK: u16 = 0x4000;
+const INDEX_NULL_MASK: u16 = 0x8000;
+// t_tid offset of pivot and posting tuples
+const BT_OFFSET_MASK: u16 = 0x0FFF;
+const BT_PIVOT_HEAP_TID_ATTR: u16 = 0x1000;
+const BT_IS_POSTING: u16 = 0x2000;
+
+/// `INDEX_MAX_KEYS`.
+pub const INDEX_MAX_KEYS: usize = 32;
+
+/// `BTMaxItemSize` and `BTMaxItemSizeNoHeapTid` for 8 kB pages.
+pub const MAX_ITEM_SIZE: usize =
+    maxalign_down((BLCKSZ - maxalign(page::HEADER_SIZE + 3 * ITEMID) - maxalign(OPAQUE)) / 3)
+        - TID_ALIGNED;
+pub const MAX_ITEM_SIZE_NO_HEAP_TID: usize =
+    maxalign_down((BLCKSZ - maxalign(page::HEADER_SIZE + 3 * ITEMID) - maxalign(OPAQUE)) / 3);
+
+pub(crate) const fn maxalign(n: usize) -> usize {
+    (n + 7) & !7
+}
+pub(crate) const fn maxalign_down(n: usize) -> usize {
+    n & !7
+}
+
+pub type Page = Box<[u8; BLCKSZ]>;
+/// A leaf page reached by a descent: its block, a copy, and the path
+/// (parent block, downlink offset), root first.
+pub(crate) type Descent = (u32, Page, Vec<(u32, u16)>);
+
+pub(crate) fn new_page() -> Page {
+    Box::new([0u8; BLCKSZ])
+}
+
+/// One key column: the opclass's comparison proc (`BTORDER_PROC`, two
+/// arguments, returns int4) and the `indoption` bits.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyCol {
+    pub cmp: Builtin,
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+/// What an index operation needs to know about a btree index (the
+/// relcache entry's `rd_att`, `rd_indoption`, `rd_support`, reloptions).
+#[derive(Clone, Debug)]
+pub struct BtIndex {
+    pub loc: RelFileLocator,
+    /// For error messages.
+    pub name: String,
+    pub heap_name: String,
+    /// All columns, key columns first (INCLUDE columns after).
+    pub atts: Vec<Attr>,
+    pub keys: Vec<KeyCol>,
+    pub unique: bool,
+    pub nulls_not_distinct: bool,
+    /// Leaf fillfactor in percent (reloption `fillfactor`).
+    pub fillfactor: usize,
+    /// Reloption `deduplicate_items`.
+    pub deduplicate: bool,
+}
+
+impl BtIndex {
+    fn nkeyatts(&self) -> usize {
+        self.keys.len()
+    }
+    fn natts(&self) -> usize {
+        self.atts.len()
+    }
+}
+
+// --- page special space and metapage ---
+
+pub(crate) fn opaque_prev(p: &[u8]) -> u32 {
+    u32_at(p, SPECIAL)
+}
+pub(crate) fn opaque_next(p: &[u8]) -> u32 {
+    u32_at(p, SPECIAL + 4)
+}
+pub(crate) fn opaque_level(p: &[u8]) -> u32 {
+    u32_at(p, SPECIAL + 8)
+}
+pub(crate) fn opaque_flags(p: &[u8]) -> u16 {
+    u16_at(p, SPECIAL + 12)
+}
+pub(crate) fn set_prev(p: &mut [u8], v: u32) {
+    p[SPECIAL..SPECIAL + 4].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn set_next(p: &mut [u8], v: u32) {
+    p[SPECIAL + 4..SPECIAL + 8].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn set_level(p: &mut [u8], v: u32) {
+    p[SPECIAL + 8..SPECIAL + 12].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn set_flags(p: &mut [u8], v: u16) {
+    p[SPECIAL + 12..SPECIAL + 14].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn set_cycleid(p: &mut [u8], v: u16) {
+    p[SPECIAL + 14..SPECIAL + 16].copy_from_slice(&v.to_le_bytes());
+}
+pub(crate) fn is_leaf(p: &[u8]) -> bool {
+    opaque_flags(p) & BTP_LEAF != 0
+}
+pub(crate) fn is_rightmost(p: &[u8]) -> bool {
+    opaque_next(p) == P_NONE
+}
+pub(crate) fn is_leftmost(p: &[u8]) -> bool {
+    opaque_prev(p) == P_NONE
+}
+pub(crate) fn ignore(p: &[u8]) -> bool {
+    opaque_flags(p) & (BTP_DELETED | BTP_HALF_DEAD) != 0
+}
+/// `P_FIRSTDATAKEY`.
+pub(crate) fn first_data_key(p: &[u8]) -> u16 {
+    if is_rightmost(p) { P_HIKEY } else { P_FIRSTKEY }
+}
+
+/// `_bt_pageinit`.
+pub(crate) fn pageinit(p: &mut [u8]) {
+    page::init(p, OPAQUE);
+}
+
+/// `_bt_initmetapage`.
+pub fn init_metapage(p: &mut [u8], root: u32, level: u32, allequalimage: bool) {
+    pageinit(p);
+    let m = page::HEADER_SIZE;
+    for (i, w) in [BTREE_MAGIC, BTREE_VERSION, root, level, root, level, 0]
+        .iter()
+        .enumerate()
+    {
+        p[m + 4 * i..m + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    p[m + 32..m + 40].copy_from_slice(&(-1.0f64).to_le_bytes());
+    p[m + 40] = allequalimage as u8;
+    page::set_lower(p, (m + 48) as u16);
+    set_flags(p, BTP_META);
+}
+
+/// `BTMetaPageData`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Meta {
+    pub version: u32,
+    pub root: u32,
+    pub level: u32,
+    pub fastroot: u32,
+    pub fastlevel: u32,
+    pub allequalimage: bool,
+}
+
+const META: usize = page::HEADER_SIZE;
+
+/// `_bt_getmeta`: check and read the metapage.
+pub(crate) fn read_meta(p: &[u8], name: &str) -> Result<Meta> {
+    if opaque_flags(p) & BTP_META == 0 || u32_at(p, META) != BTREE_MAGIC {
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "index \"%s\" is not a btree", name
+        ));
+    }
+    let version = u32_at(p, META + 4);
+    if version != BTREE_VERSION {
+        // ponytail: v2/v3 indexes (no heap TID in the key space) only come
+        // from pg_upgrade of old clusters; REINDEX makes them v4.
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "version mismatch in index \"%s\": file version %d, current version %d, minimal supported version %d",
+            name,
+            version as i32,
+            BTREE_VERSION as i32,
+            BTREE_VERSION as i32
+        ));
+    }
+    Ok(Meta {
+        version,
+        root: u32_at(p, META + 8),
+        level: u32_at(p, META + 12),
+        fastroot: u32_at(p, META + 16),
+        fastlevel: u32_at(p, META + 20),
+        allequalimage: p[META + 40] != 0,
+    })
+}
+
+pub(crate) fn write_meta(p: &mut [u8], m: &Meta) {
+    for (i, w) in [m.root, m.level, m.fastroot, m.fastlevel]
+        .iter()
+        .enumerate()
+    {
+        let at = META + 8 + 4 * i;
+        p[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+// --- index tuples ---
+
+pub(crate) fn read_tid(b: &[u8], at: usize) -> Tid {
+    (
+        (u16_at(b, at) as u32) << 16 | u16_at(b, at + 2) as u32,
+        u16_at(b, at + 4),
+    )
+}
+pub(crate) fn write_tid(b: &mut [u8], at: usize, (blk, off): Tid) {
+    b[at..at + 2].copy_from_slice(&((blk >> 16) as u16).to_le_bytes());
+    b[at + 2..at + 4].copy_from_slice(&(blk as u16).to_le_bytes());
+    b[at + 4..at + 6].copy_from_slice(&off.to_le_bytes());
+}
+fn t_info(t: &[u8]) -> u16 {
+    u16_at(t, 6)
+}
+fn set_t_info(t: &mut [u8], v: u16) {
+    t[6..8].copy_from_slice(&v.to_le_bytes());
+}
+/// `IndexTupleSize`.
+pub fn tuple_size(t: &[u8]) -> usize {
+    (t_info(t) & INDEX_SIZE_MASK) as usize
+}
+fn set_size(t: &mut [u8], n: usize) {
+    set_t_info(t, t_info(t) & !INDEX_SIZE_MASK | n as u16);
+}
+fn tid_block(t: &[u8]) -> u32 {
+    read_tid(t, 0).0
+}
+fn tid_off(t: &[u8]) -> u16 {
+    u16_at(t, 4)
+}
+fn set_tid_block(t: &mut [u8], b: u32) {
+    t[0..2].copy_from_slice(&((b >> 16) as u16).to_le_bytes());
+    t[2..4].copy_from_slice(&(b as u16).to_le_bytes());
+}
+fn set_tid_off(t: &mut [u8], o: u16) {
+    t[4..6].copy_from_slice(&o.to_le_bytes());
+}
+/// `BTreeTupleIsPivot`.
+pub fn is_pivot(t: &[u8]) -> bool {
+    t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING == 0
+}
+/// `BTreeTupleIsPosting`.
+pub fn is_posting(t: &[u8]) -> bool {
+    t_info(t) & INDEX_ALT_TID_MASK != 0 && tid_off(t) & BT_IS_POSTING != 0
+}
+/// `BTreeTupleGetNAtts`.
+fn tuple_natts(t: &[u8], ix: &BtIndex) -> usize {
+    if is_pivot(t) {
+        (tid_off(t) & BT_OFFSET_MASK) as usize
+    } else {
+        ix.natts()
+    }
+}
+/// `BTreeTupleGetNPosting`.
+pub fn nposting(t: &[u8]) -> usize {
+    (tid_off(t) & BT_OFFSET_MASK) as usize
+}
+/// `BTreeTupleGetPostingOffset`.
+fn posting_offset(t: &[u8]) -> usize {
+    tid_block(t) as usize
+}
+/// `BTreeTupleGetPostingN`.
+pub fn posting_tid(t: &[u8], n: usize) -> Tid {
+    read_tid(t, posting_offset(t) + n * TID_SIZE)
+}
+/// `BTreeTupleGetHeapTID`.
+pub fn heap_tid(t: &[u8]) -> Option<Tid> {
+    if is_pivot(t) {
+        (tid_off(t) & BT_PIVOT_HEAP_TID_ATTR != 0).then(|| read_tid(t, tuple_size(t) - TID_SIZE))
+    } else if is_posting(t) {
+        Some(posting_tid(t, 0))
+    } else {
+        Some(read_tid(t, 0))
+    }
+}
+/// `BTreeTupleGetMaxHeapTID`.
+pub fn max_heap_tid(t: &[u8]) -> Tid {
+    if is_posting(t) {
+        posting_tid(t, nposting(t) - 1)
+    } else {
+        read_tid(t, 0)
+    }
+}
+/// The heap TIDs of a leaf tuple.
+pub fn heap_tids(t: &[u8]) -> Vec<Tid> {
+    if is_posting(t) {
+        (0..nposting(t)).map(|n| posting_tid(t, n)).collect()
+    } else {
+        vec![read_tid(t, 0)]
+    }
+}
+/// `BTreeTupleGetDownLink`.
+pub fn downlink(t: &[u8]) -> u32 {
+    tid_block(t)
+}
+fn set_downlink(t: &mut [u8], b: u32) {
+    set_tid_block(t, b);
+}
+/// `BTreeTupleSetNAtts`.
+fn set_natts(t: &mut [u8], n: usize, heaptid: bool) {
+    set_t_info(t, t_info(t) | INDEX_ALT_TID_MASK);
+    let mut v = n as u16;
+    if heaptid {
+        v |= BT_PIVOT_HEAP_TID_ATTR;
+    }
+    set_tid_off(t, v);
+}
+
+/// `index_form_tuple` (without `TOAST_INDEX_HACK` compression): header,
+/// null bitmap if any value is NULL, the values as `heap_fill_tuple`
+/// lays them out; the size is MAXALIGNed.
+pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<Vec<u8>> {
+    if atts.len() > INDEX_MAX_KEYS {
+        return Err(error!(
+            sqlstate::TOO_MANY_COLUMNS,
+            "number of index columns (%d) exceeds limit (%d)",
+            atts.len() as i32,
+            INDEX_MAX_KEYS as i32
+        ));
+    }
+    let hasnull = values.iter().any(Option::is_none);
+    let hoff = if hasnull { 16 } else { 8 };
+    let mut t = vec![0u8; hoff];
+    let mask = crate::heap::fill_data(atts, values, &mut t, hasnull.then_some(ITUP_HDR))?;
+    let size = maxalign(t.len());
+    t.resize(size, 0);
+    if size > INDEX_SIZE_MASK as usize {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "index row requires %zu bytes, maximum size is %zu", size, INDEX_SIZE_MASK as usize
+        ));
+    }
+    let mut info = size as u16;
+    if hasnull {
+        info |= INDEX_NULL_MASK;
+    }
+    if mask & crate::heap::HEAP_HASVARWIDTH != 0 {
+        info |= INDEX_VAR_MASK;
+    }
+    write_tid(&mut t, 0, tid);
+    set_t_info(&mut t, info);
+    Ok(t)
+}
+
+/// `index_deform_tuple` of the first `n` columns (detoasted: compressed
+/// values are decompressed).
+pub fn deform(t: &[u8], atts: &[Attr], n: usize) -> Result<Vec<Option<Datum>>> {
+    use types::varlena::Varlena;
+    let bad = || {
+        error!(
+            sqlstate::INDEX_CORRUPTED,
+            "corrupted index tuple of size %zu",
+            t.len()
+        )
+    };
+    let hasnull = t_info(t) & INDEX_NULL_MASK != 0;
+    let hoff = if hasnull { 16 } else { 8 };
+    let tp = t.get(hoff..).ok_or_else(bad)?;
+    let mut off = 0usize;
+    let mut out = Vec::with_capacity(n);
+    for (i, a) in atts.iter().take(n).enumerate() {
+        if hasnull && t[ITUP_HDR + i / 8] & (1 << (i % 8)) == 0 {
+            out.push(None);
+            continue;
+        }
+        let v = if a.len > 0 {
+            off = off.next_multiple_of(crate::heap::alignby(a.align));
+            let len = a.len as usize;
+            let b = tp.get(off..off + len).ok_or_else(bad)?;
+            off += len;
+            if a.byval {
+                let mut w = [0u8; 8];
+                w[..len.min(8)].copy_from_slice(&b[..len.min(8)]);
+                Datum::ByVal(u64::from_le_bytes(w))
+            } else {
+                Datum::from_bytes(b)
+            }
+        } else if a.len == -1 {
+            if *tp.get(off).ok_or_else(bad)? & 1 == 0 {
+                off = off.next_multiple_of(crate::heap::alignby(a.align));
+            }
+            let rest = tp.get(off..).ok_or_else(bad)?;
+            let size = types::varlena::total_size(rest).ok_or_else(bad)?;
+            let (v, _) = types::varlena::parse(rest)?;
+            off += size;
+            match v {
+                Varlena::Plain(p) => Datum::from_bytes(p),
+                Varlena::Compressed { tcinfo, data } => {
+                    Datum::from_bytes(types::varlena::decompress(tcinfo, data)?)
+                }
+                Varlena::External(_) => return Err(bad()),
+            }
+        } else {
+            let rest = tp.get(off..).ok_or_else(bad)?;
+            let len = rest.iter().position(|&c| c == 0).ok_or_else(bad)?;
+            off += len + 1;
+            Datum::from_bytes(&rest[..len])
+        };
+        out.push(Some(v));
+    }
+    Ok(out)
+}
+
+/// `datum_image_eq`.
+fn image_eq(a: &Datum, b: &Datum, att: &Attr) -> bool {
+    match (a, b) {
+        (Datum::ByVal(x), Datum::ByVal(y)) => {
+            let bits = 8 * (att.len.clamp(1, 8) as u32);
+            let mask = if bits == 64 { !0 } else { (1u64 << bits) - 1 };
+            x & mask == y & mask
+        }
+        _ => a.as_bytes() == b.as_bytes(),
+    }
+}
+
+/// `_bt_keep_natts_fast`: 1 + the number of leading key columns whose
+/// values are image-equal.
+pub(crate) fn keep_natts_fast(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
+    let n = ix.nkeyatts();
+    let va = deform(a, &ix.atts, n.min(tuple_natts(a, ix)))?;
+    let vb = deform(b, &ix.atts, n.min(tuple_natts(b, ix)))?;
+    let mut keep = 1;
+    for i in 0..n {
+        let (x, y) = (va.get(i).cloned().flatten(), vb.get(i).cloned().flatten());
+        match (x, y) {
+            (None, None) => {}
+            (Some(x), Some(y)) if image_eq(&x, &y, &ix.atts[i]) => {}
+            _ => break,
+        }
+        keep += 1;
+    }
+    Ok(keep)
+}
+
+/// `_bt_keep_natts`: like [`keep_natts_fast`] but with the opclass's
+/// equality (they agree when `allequalimage`).
+fn keep_natts(ix: &BtIndex, a: &[u8], b: &[u8]) -> Result<usize> {
+    let n = ix.nkeyatts();
+    let va = deform(a, &ix.atts, n)?;
+    let vb = deform(b, &ix.atts, n)?;
+    let mut keep = 1;
+    for (i, k) in ix.keys.iter().enumerate() {
+        match (&va[i], &vb[i]) {
+            (None, None) => {}
+            (Some(x), Some(y)) if call_cmp(k, x, y)? == 0 => {}
+            _ => break,
+        }
+        keep += 1;
+    }
+    Ok(keep)
+}
+
+pub(crate) fn call_cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
+    Ok((k.cmp)(&[a.clone(), b.clone()])?.as_i32())
+}
+
+/// `ApplySortComparator` for one key column.
+pub(crate) fn sort_cmp(k: &KeyCol, a: Option<&Datum>, b: Option<&Datum>) -> Result<i32> {
+    Ok(match (a, b) {
+        (None, None) => 0,
+        (None, Some(_)) => {
+            if k.nulls_first {
+                -1
+            } else {
+                1
+            }
+        }
+        (Some(_), None) => {
+            if k.nulls_first {
+                1
+            } else {
+                -1
+            }
+        }
+        (Some(a), Some(b)) => {
+            let c = call_cmp(k, a, b)?;
+            if k.desc { -c.signum() } else { c.signum() }
+        }
+    })
+}
+
+/// `index_truncate_tuple`: the first `n` columns of `t`, with its t_tid.
+fn truncate_tuple(ix: &BtIndex, t: &[u8], n: usize) -> Result<Vec<u8>> {
+    if n == ix.natts() {
+        return Ok(t[..tuple_size(t)].to_vec());
+    }
+    let vals = deform(t, &ix.atts, n)?;
+    let mut out = form_tuple(&ix.atts[..n], &vals, (0, 0))?;
+    out[0..6].copy_from_slice(&t[0..6]);
+    Ok(out)
+}
+
+/// `_bt_truncate`: the new high key between `lastleft` and `firstright`:
+/// `firstright` cut to the key columns needed to tell them apart, with
+/// `lastleft`'s max heap TID appended if all key columns are equal.
+pub(crate) fn truncate(ix: &BtIndex, lastleft: &[u8], firstright: &[u8]) -> Result<Vec<u8>> {
+    let nkeyatts = ix.nkeyatts();
+    let keepnatts = keep_natts(ix, lastleft, firstright)?;
+    let mut pivot = truncate_tuple(ix, firstright, keepnatts.min(nkeyatts))?;
+    if is_posting(&pivot) {
+        let n = maxalign(posting_offset(firstright));
+        set_size(&mut pivot, n);
+        pivot.truncate(n);
+    }
+    if keepnatts <= nkeyatts {
+        set_natts(&mut pivot, keepnatts, false);
+        return Ok(pivot);
+    }
+    let base = maxalign(tuple_size(&pivot));
+    let newsize = base + TID_ALIGNED;
+    let mut tidpivot = vec![0u8; newsize];
+    tidpivot[..base].copy_from_slice(&pivot[..base]);
+    set_size(&mut tidpivot, newsize);
+    set_natts(&mut tidpivot, nkeyatts, true);
+    write_tid(&mut tidpivot, newsize - TID_SIZE, max_heap_tid(lastleft));
+    Ok(tidpivot)
+}
+
+/// `_bt_form_posting`: `base`'s key with `htids` (one TID: a plain tuple).
+pub(crate) fn form_posting(base: &[u8], htids: &[Tid]) -> Vec<u8> {
+    let keysize = if is_posting(base) {
+        posting_offset(base)
+    } else {
+        tuple_size(base)
+    };
+    let newsize = if htids.len() > 1 {
+        maxalign(keysize + htids.len() * TID_SIZE)
+    } else {
+        keysize
+    };
+    let mut t = vec![0u8; newsize];
+    t[..keysize].copy_from_slice(&base[..keysize]);
+    set_size(&mut t, newsize);
+    if htids.len() > 1 {
+        let info = t_info(&t);
+        set_t_info(&mut t, info | INDEX_ALT_TID_MASK);
+        set_tid_off(&mut t, htids.len() as u16 | BT_IS_POSTING);
+        set_tid_block(&mut t, keysize as u32);
+        for (i, &tid) in htids.iter().enumerate() {
+            write_tid(&mut t, keysize + i * TID_SIZE, tid);
+        }
+    } else {
+        let info = t_info(&t);
+        set_t_info(&mut t, info & !INDEX_ALT_TID_MASK);
+        write_tid(&mut t, 0, htids[0]);
+    }
+    t
+}
+
+// --- page items (bufpage.c, for index pages) ---
+
+/// The item at line pointer `off` (`PageGetItem`, `lp_len` bytes).
+pub(crate) fn item(p: &[u8], off: u16) -> &[u8] {
+    let id = page::item_id(p, off);
+    &p[id.off as usize..id.off as usize + id.len as usize]
+}
+
+fn item_is_dead(p: &[u8], off: u16) -> bool {
+    page::item_id(p, off).flags == page::LP_DEAD
+}
+
+fn set_item_id(p: &mut [u8], n: u16, off: usize, len: usize) {
+    let w = off as u32 & 0x7FFF | (page::LP_NORMAL as u32) << 15 | (len as u32) << 17;
+    let at = page::HEADER_SIZE + (n as usize - 1) * ITEMID;
+    p[at..at + 4].copy_from_slice(&w.to_le_bytes());
+}
+
+fn lower(p: &[u8]) -> usize {
+    u16_at(p, 12) as usize
+}
+fn upper(p: &[u8]) -> usize {
+    u16_at(p, 14) as usize
+}
+fn set_lower(p: &mut [u8], v: usize) {
+    p[12..14].copy_from_slice(&(v as u16).to_le_bytes());
+}
+fn set_upper(p: &mut [u8], v: usize) {
+    p[14..16].copy_from_slice(&(v as u16).to_le_bytes());
+}
+
+/// `PageGetFreeSpace`: room for one more item, line pointer deducted.
+pub(crate) fn free_space(p: &[u8]) -> usize {
+    (upper(p).saturating_sub(lower(p))).saturating_sub(ITEMID)
+}
+/// `PageGetExactFreeSpace`.
+fn exact_free_space(p: &[u8]) -> usize {
+    upper(p).saturating_sub(lower(p))
+}
+
+/// `PageAddItem(page, item, size, off, false, false)`: put `item` at line
+/// pointer `off` (moving later ones up); `false` if it doesn't fit.
+pub(crate) fn add_item(p: &mut [u8], item: &[u8], size: usize, off: u16) -> bool {
+    let limit = page::max_offset(p) + 1;
+    if off > limit {
+        return false;
+    }
+    let low = lower(p) + ITEMID;
+    let Some(up) = upper(p).checked_sub(maxalign(size)) else {
+        return false;
+    };
+    if low > up {
+        return false;
+    }
+    if off < limit {
+        let at = page::HEADER_SIZE + (off as usize - 1) * ITEMID;
+        let end = page::HEADER_SIZE + (limit as usize - 1) * ITEMID;
+        p.copy_within(at..end, at + ITEMID);
+    }
+    set_item_id(p, off, up, size);
+    p[up..up + size].copy_from_slice(&item[..size]);
+    set_lower(p, low);
+    set_upper(p, up);
+    true
+}
+
+/// `PageIndexTupleOverwrite`.
+fn overwrite_item(p: &mut [u8], off: u16, new: &[u8]) -> bool {
+    let id = page::item_id(p, off);
+    let (offset, oldsize) = (id.off as usize, maxalign(id.len as usize));
+    let alignednew = maxalign(new.len());
+    if alignednew > oldsize + (upper(p) - lower(p)) {
+        return false;
+    }
+    let diff = oldsize as isize - alignednew as isize;
+    if diff != 0 {
+        let up = upper(p);
+        p.copy_within(up..offset, (up as isize + diff) as usize);
+        set_upper(p, (up as isize + diff) as usize);
+        for i in 1..=page::max_offset(p) {
+            let ii = page::item_id(p, i);
+            if ii.len > 0 && ii.off as usize <= offset {
+                let w = u32_at(p, page::HEADER_SIZE + (i as usize - 1) * 4);
+                let new_off = (ii.off as isize + diff) as u32;
+                let w = w & !0x7FFF | new_off & 0x7FFF;
+                let at = page::HEADER_SIZE + (i as usize - 1) * 4;
+                p[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+    let start = (offset as isize + diff) as usize;
+    set_item_id(p, off, start, new.len());
+    p[start..start + new.len()].copy_from_slice(new);
+    true
+}
+
+/// A page with the given items removed: rebuilt in offset order.
+// ponytail: not bufpage.c's compactify_tuples layout (only used to drop
+// LP_DEAD items stock left); stock reads either.
+fn delete_items(p: &mut [u8], dead: &[u16]) {
+    let mut np = new_page();
+    pageinit(&mut np[..]);
+    np[0..12].copy_from_slice(&p[0..12]); // lsn, checksum, flags
+    np[SPECIAL..].copy_from_slice(&p[SPECIAL..]);
+    let mut n = 1;
+    for off in 1..=page::max_offset(p) {
+        if dead.contains(&off) {
+            continue;
+        }
+        let it = item(p, off).to_vec();
+        add_item(&mut np[..], &it, it.len(), n);
+        n += 1;
+    }
+    p.copy_from_slice(&np[..]);
+}
+
+// --- insertion scan keys and comparisons (nbtsearch.c) ---
+
+/// `BTScanInsertData`: a search key (one value per key column, `None` =
+/// NULL) and how to position on it.
+#[derive(Clone, Debug)]
+pub struct ScanInsert {
+    pub keys: Vec<Option<Datum>>,
+    pub scantid: Option<Tid>,
+    pub nextkey: bool,
+    pub backward: bool,
+    pub allequalimage: bool,
+    pub anynullkeys: bool,
+}
+
+/// `_bt_mkscankey` for an index tuple.
+pub(crate) fn mkscankey(ix: &BtIndex, t: &[u8], allequalimage: bool) -> Result<ScanInsert> {
+    let n = ix.nkeyatts().min(tuple_natts(t, ix));
+    let keys = deform(t, &ix.atts, n)?;
+    let anynullkeys = keys.iter().any(Option::is_none) && !ix.nulls_not_distinct;
+    Ok(ScanInsert {
+        keys,
+        scantid: heap_tid(t),
+        nextkey: false,
+        backward: false,
+        allequalimage,
+        anynullkeys,
+    })
+}
+
+/// `_bt_compare`: the key against the item at `off` (< 0, 0, > 0).
+pub(crate) fn compare(ix: &BtIndex, key: &ScanInsert, p: &[u8], off: u16) -> Result<i32> {
+    if !is_leaf(p) && off == first_data_key(p) {
+        return Ok(1); // minus infinity
+    }
+    let t = item(p, off);
+    let ntupatts = tuple_natts(t, ix);
+    let ncmp = ntupatts.min(key.keys.len());
+    let vals = deform(t, &ix.atts, ncmp)?;
+    for (i, (k, v)) in ix.keys.iter().zip(&vals).enumerate().take(ncmp) {
+        let r = match (&key.keys[i], v) {
+            (None, None) => 0,
+            (None, Some(_)) => {
+                if k.nulls_first {
+                    -1
+                } else {
+                    1
+                }
+            }
+            (Some(_), None) => {
+                if k.nulls_first {
+                    1
+                } else {
+                    -1
+                }
+            }
+            (Some(arg), Some(d)) => {
+                let r = call_cmp(k, d, arg)?;
+                if k.desc { r.signum() } else { -r.signum() }
+            }
+        };
+        if r != 0 {
+            return Ok(r);
+        }
+    }
+    if key.keys.len() > ntupatts {
+        return Ok(1);
+    }
+    let htid = heap_tid(t);
+    let Some(scantid) = key.scantid else {
+        if !key.backward && key.keys.len() == ntupatts && htid.is_none() {
+            return Ok(1);
+        }
+        return Ok(0);
+    };
+    let Some(htid) = htid else { return Ok(1) };
+    let r = scantid.cmp(&htid) as i32;
+    if r <= 0 || !is_posting(t) {
+        return Ok(r);
+    }
+    Ok(if scantid > max_heap_tid(t) { 1 } else { 0 })
+}
+
+/// `_bt_binsrch`.
+pub(crate) fn binsrch(ix: &BtIndex, key: &ScanInsert, p: &[u8]) -> Result<u16> {
+    let mut low = first_data_key(p);
+    let mut high = page::max_offset(p);
+    if high < low {
+        return Ok(low);
+    }
+    high += 1;
+    let cmpval = if key.nextkey { 0 } else { 1 };
+    while high > low {
+        let mid = low + (high - low) / 2;
+        if compare(ix, key, p, mid)? >= cmpval {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if is_leaf(p) {
+        return Ok(if key.backward { low - 1 } else { low });
+    }
+    Ok(low - 1)
+}
+
+// --- pages through the pool ---
+
+/// An index's pages under the pool lock.
+pub(crate) struct Rel<'a> {
+    pub pool: &'a mut Pool,
+    pub c: &'a Cluster,
+    pub ix: &'a BtIndex,
+}
+
+impl Rel<'_> {
+    pub fn read(&self, blk: u32) -> Result<Page> {
+        read_page(self.pool, self.c, self.ix, blk)
+    }
+    pub fn write(&mut self, blk: u32, p: &[u8]) -> Result<()> {
+        let dst = (self.pool).page(
+            &self.c.smgr,
+            self.c.checksums(),
+            self.ix.loc,
+            Fork::Main,
+            blk,
+        )?;
+        dst.copy_from_slice(p);
+        Ok(())
+    }
+    /// `_bt_allocbuf`: a new, initialized page at the end of the file.
+    pub fn alloc(&mut self) -> Result<(u32, Page)> {
+        let (blk, p) = self
+            .pool
+            .extend(&self.c.smgr, self.ix.loc, Fork::Main, pageinit)?;
+        let mut out = new_page();
+        out.copy_from_slice(&p[..]);
+        Ok((blk, out))
+    }
+    pub fn meta(&self) -> Result<(Page, Meta)> {
+        let p = self.read(BTREE_METAPAGE)?;
+        let m = read_meta(&p[..], &self.ix.name)?;
+        Ok((p, m))
+    }
+
+    /// `_bt_moveright`.
+    pub fn moveright(&self, key: &ScanInsert, mut blk: u32, mut p: Page) -> Result<(u32, Page)> {
+        let cmpval = if key.nextkey { 0 } else { 1 };
+        loop {
+            if is_rightmost(&p[..]) {
+                break;
+            }
+            if ignore(&p[..]) || compare(self.ix, key, &p[..], P_HIKEY)? >= cmpval {
+                blk = opaque_next(&p[..]);
+                p = self.read(blk)?;
+                continue;
+            }
+            break;
+        }
+        if ignore(&p[..]) {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "fell off the end of index \"%s\"", &self.ix.name
+            ));
+        }
+        Ok((blk, p))
+    }
+
+    /// `_bt_search` from the fast root: the leaf page for `key` and the
+    /// path to it (parent block, downlink offset), root first. `None` for
+    /// an empty index.
+    pub fn search(&self, key: &ScanInsert) -> Result<Option<Descent>> {
+        let (_, m) = self.meta()?;
+        if m.root == P_NONE {
+            return Ok(None);
+        }
+        let mut blk = m.fastroot;
+        let mut p = self.read(blk)?;
+        while ignore(&p[..]) {
+            if is_rightmost(&p[..]) {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "no live root page found in index \"%s\"", &self.ix.name
+                ));
+            }
+            blk = opaque_next(&p[..]);
+            p = self.read(blk)?;
+        }
+        let mut stack = Vec::new();
+        loop {
+            (blk, p) = self.moveright(key, blk, p)?;
+            if is_leaf(&p[..]) {
+                return Ok(Some((blk, p, stack)));
+            }
+            let off = binsrch(self.ix, key, &p[..])?;
+            let child = downlink(item(&p[..], off));
+            stack.push((blk, off));
+            blk = child;
+            p = self.read(blk)?;
+        }
+    }
+}
+
+/// A page of the index (`_bt_getbuf` + `_bt_checkpage`).
+pub(crate) fn read_page(pool: &Pool, c: &Cluster, ix: &BtIndex, blk: u32) -> Result<Page> {
+    let mut p = new_page();
+    pool.get(&c.smgr, c.checksums(), ix.loc, Fork::Main, blk, &mut p)?;
+    if page::is_new(&p[..]) {
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "index \"%s\" contains unexpected zero page at block %u", &ix.name, blk
+        ));
+    }
+    if page::header(&p[..]).special as usize != SPECIAL {
+        return Err(error!(
+            sqlstate::INDEX_CORRUPTED,
+            "index \"%s\" contains corrupted page at block %u", &ix.name, blk
+        ));
+    }
+    Ok(p)
+}

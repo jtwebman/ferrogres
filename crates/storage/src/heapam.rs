@@ -264,3 +264,19 @@ pub fn init_block(
     let mut pool = c.buffers.lock();
     Ok(pool.extend(&c.smgr, rel, fork, fill)?.0)
 }
+
+/// `visibilitymap_count`: heap pages marked all-visible and all-frozen.
+pub fn visibilitymap_count(c: &Cluster, rel: RelFileLocator) -> Result<(u32, u32)> {
+    let mut pool = c.buffers.lock();
+    let n = pool.nblocks(&c.smgr, rel, Fork::Vm)?;
+    let (mut visible, mut frozen) = (0, 0);
+    let mut p = Box::new([0u8; BLCKSZ]);
+    for blk in 0..n {
+        pool.get(&c.smgr, c.checksums(), rel, Fork::Vm, blk, &mut p)?;
+        for &b in &p[page::HEADER_SIZE..] {
+            visible += (b & 0x55).count_ones();
+            frozen += (b & 0xAA).count_ones();
+        }
+    }
+    Ok((visible, frozen))
+}

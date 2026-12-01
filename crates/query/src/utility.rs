@@ -48,6 +48,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Explain(_))
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
+        || crate::indexcmds::handles(stmt)
         || crate::typecmds::handles(stmt)
         || crate::opcmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
@@ -141,6 +142,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
+    }
+    if crate::indexcmds::handles(stmt) {
+        return crate::indexcmds::run(sql, stmt, ctx);
     }
     if crate::typecmds::handles(stmt) {
         return crate::typecmds::run(sql, stmt, ctx);
@@ -392,6 +396,16 @@ pub(crate) fn reloptions(
     defs: &[ast::DefElem],
     reset: bool,
 ) -> Result<Vec<String>> {
+    reloptions_for(old, defs, reset, heap_option)
+}
+
+/// [`reloptions`] for the options `kind` knows (kind, bounds).
+pub(crate) fn reloptions_for(
+    old: &[String],
+    defs: &[ast::DefElem],
+    reset: bool,
+    kind: fn(&str) -> Option<(u8, f64, f64)>,
+) -> Result<Vec<String>> {
     let mut out: Vec<String> = (old.iter())
         .filter(|o| {
             let n = o.split('=').next().unwrap_or_default();
@@ -425,7 +439,7 @@ pub(crate) fn reloptions(
     }
     for o in &out {
         let (name, value) = o.split_once('=').unwrap_or((o, ""));
-        let Some((kind, lo, hi)) = heap_option(name) else {
+        let Some((kind, lo, hi)) = kind(name) else {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
                 "unrecognized parameter \"%s\"", name
@@ -720,7 +734,7 @@ pub(crate) fn create_relation(
 /// The tablespace for a new table (tablecmds.c `DefineRelation`,
 /// tablespace.c `GetDefaultTablespace`): 0 for the database's default.
 // ponytail: temp tables always use the default tablespace (no temp_tablespaces).
-fn relation_tablespace(
+pub(crate) fn relation_tablespace(
     cx: &Cx,
     ctx: &QueryCtx,
     name: Option<&str>,
@@ -877,7 +891,7 @@ pub(crate) fn expr_references(cat: &CatalogSnapshot, e: &Expr) -> Result<Vec<(Oi
 }
 
 /// `DropErrorMsgWrongType`'s hints, by the relkind found.
-fn wrong_kind_hint(relkind: u8) -> Option<&'static str> {
+pub(crate) fn wrong_kind_hint(relkind: u8) -> Option<&'static str> {
     Some(match relkind {
         b'S' => "Use DROP SEQUENCE to remove a sequence.",
         b'v' => "Use DROP VIEW to remove a view.",

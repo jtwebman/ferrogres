@@ -1,0 +1,1118 @@
+//! CREATE INDEX, DROP INDEX and REINDEX (src/backend/commands/
+//! indexcmds.c `DefineIndex`, `ComputeIndexAttrs`, `ResolveOpClass`,
+//! `ChooseIndexName`, `ChooseIndexColumnNames`, `CheckPredicate`,
+//! `ReindexIndex`/`ReindexTable`; parse_utilcmd.c `transformIndexStmt`;
+//! catalog/index.c `index_build`, `reindex_index`; tablecmds.c
+//! `RemoveRelations` for indexes), and keeping indexes up to date as rows
+//! are written (executor/execIndexing.c `ExecOpenIndices`,
+//! `ExecInsertIndexTuples`, `FormIndexDatum`; access/index/genam.c
+//! `BuildIndexValueDescription`).
+//!
+//! Btree only. CONCURRENTLY runs the plain (blocking) way; there are no
+//! locks yet, so another session writing the table during CREATE INDEX
+//! won't add its rows to the new index (P2-5). No HOT: every UPDATE adds
+//! entries to every index. Index expressions in error details show the
+//! index column's name, not the deparsed expression.
+
+use crate::QueryCtx;
+use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::{Cx, ExprKind, ParseState, not_supported};
+use crate::exec::expr::{ExprState, Layout, Row, compile};
+use crate::exec::{ExecCx, typeio};
+use crate::nodes::Expr;
+use crate::nodes::out::{list_to_string, node_to_string};
+use crate::utility::{UtilityResult, reloptions_for};
+use catalog::{CatalogSnapshot, CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
+use errors::{Arg, PgError, Result, error, report, sqlstate};
+use parser::ast::{self, Node, ObjectType, ReindexObjectType, SortByDir, SortByNulls, Stmt};
+use storage::nbtree::{self, BtIndex};
+use storage::{Oid, RelFileLocator, Tid};
+use types::Datum;
+
+const BTREE_AM: Oid = 403;
+const PG_CLASS: Oid = 1259;
+const PG_TYPE: Oid = 1247;
+const BOOL: Oid = 16;
+const NAMEDATALEN: usize = 64;
+
+/// Whether [`run`] handles `stmt`.
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Index(_) | Stmt::Reindex(_) => true,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Index,
+        _ => false,
+    }
+}
+
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let tag = match stmt {
+        Stmt::Index(_) => "CREATE INDEX",
+        Stmt::Reindex(_) => "REINDEX",
+        _ => "DROP INDEX",
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag
+        ));
+    }
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+    };
+    let mut notices = Vec::new();
+    let catalog = match stmt {
+        Stmt::Index(s) => define_index(&cx, s, ctx, &mut notices)?,
+        Stmt::Reindex(s) => reindex(&cx, s, ctx, &mut notices)?,
+        Stmt::Drop(d) => drop_index(&cx, d, ctx, &mut notices)?,
+        _ => unreachable!(),
+    };
+    Ok(UtilityResult {
+        tag: tag.into(),
+        catalog,
+        notices,
+        rows: None,
+    })
+}
+
+/// Btree reloptions (reloptions.c, `RELOPT_KIND_BTREE`).
+fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
+    Some(match name {
+        "fillfactor" => (b'i', 10.0, 100.0),
+        "deduplicate_items" => (b'b', 0.0, 0.0),
+        "vacuum_cleanup_index_scale_factor" => (b'r', 0.0, 1e10),
+        _ => return None,
+    })
+}
+
+/// indexcmds.c `makeObjectName`'s cousin `ChooseRelationName`: a name
+/// unused in `nsp`, with a number after `label` if needed.
+fn choose_relation_name(
+    cat: &CatalogSnapshot,
+    name1: &str,
+    name2: &str,
+    label: &str,
+    nsp: Oid,
+) -> String {
+    let mut pass = 0;
+    let mut modlabel = label.to_string();
+    loop {
+        let n = catalog_make_object_name(name1, name2, &modlabel);
+        if cat.rel_by_name(&n, nsp).is_none() {
+            return n;
+        }
+        pass += 1;
+        modlabel = format!("{label}{pass}");
+    }
+}
+
+/// `makeObjectName`.
+fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
+    let clip = |s: &str, mut n: usize| -> String {
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s[..n].to_string()
+    };
+    let overhead =
+        if name2.is_empty() { 0 } else { 1 } + if label.is_empty() { 0 } else { label.len() + 1 };
+    let avail = NAMEDATALEN - 1 - overhead;
+    let (mut n1, mut n2) = (name1.len(), name2.len());
+    while n1 + n2 > avail {
+        if n1 > n2 { n1 -= 1 } else { n2 -= 1 }
+    }
+    let mut s = clip(name1, n1);
+    if !name2.is_empty() {
+        s.push('_');
+        s.push_str(&clip(name2, n2));
+    }
+    if !label.is_empty() {
+        s.push('_');
+        s.push_str(label);
+    }
+    s
+}
+
+/// `ChooseIndexNameAddition`.
+fn index_name_addition(colnames: &[String]) -> String {
+    let mut buf = String::new();
+    for n in colnames {
+        if !buf.is_empty() {
+            buf.push('_');
+        }
+        let mut take = n.len().min(NAMEDATALEN - 1);
+        while !n.is_char_boundary(take) {
+            take -= 1;
+        }
+        buf.push_str(&n[..take]);
+        if buf.len() >= NAMEDATALEN {
+            break;
+        }
+    }
+    buf
+}
+
+/// `ChooseIndexColumnNames`.
+fn index_column_names(elems: &[&ast::IndexElem]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in elems {
+        let orig = e
+            .indexcolname
+            .clone()
+            .or_else(|| e.name.clone())
+            .or_else(|| {
+                e.expr
+                    .as_ref()
+                    .and_then(crate::analyze::target::figure_index_colname)
+            })
+            .unwrap_or_else(|| "expr".into());
+        let mut cur = orig.clone();
+        let mut i = 1;
+        while out.contains(&cur) {
+            let nbuf = i.to_string();
+            let mut n = orig.len().min(NAMEDATALEN - 1 - nbuf.len());
+            while !orig.is_char_boundary(n) {
+                n -= 1;
+            }
+            cur = format!("{}{nbuf}", &orig[..n]);
+            i += 1;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+/// `contain_mutable_functions`.
+fn is_mutable(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    crate::inline::volatility(cat, e) != b'i'
+}
+
+/// A `COLLATE` name's collation (`get_collation_oid`).
+fn collation_oid(cat: &CatalogSnapshot, names: &[String]) -> Result<Oid> {
+    let n = names.last().unwrap();
+    let enc = cat.database(cat.db.oid).map_or(6, |d| d.encoding);
+    (cat.rows.collation.iter())
+        .find(|c| &c.collname == n && (c.collencoding == -1 || c.collencoding == enc))
+        .map(|c| c.oid)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "collation \"%s\" for encoding \"%s\" does not exist",
+                names.join("."),
+                catalog::encoding_name(enc)
+            )
+        })
+}
+
+/// `ResolveOpClass`.
+fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
+    let cat = cx.cat;
+    if names.is_empty() {
+        return cat.default_opclass(typ, BTREE_AM)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "data type %s has no default operator class for access method \"%s\"",
+                cx.format_type(typ),
+                "btree"
+            )
+            .hint(
+                "You must specify an operator class for the index or define a default operator class for the data type.",
+                vec![],
+            )
+        });
+    }
+    let strs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (schema, name) = cat.deconstruct_qualified_name(&strs)?;
+    let found = match schema {
+        Some(s) => {
+            let nsp = cat.lookup_explicit_namespace(cx.sp, s, false)?.unwrap();
+            cat.opclass_by_name(BTREE_AM, name, nsp)
+        }
+        None => {
+            let o = (cx.sp.path.iter()).find_map(|&n| cat.opclass_by_name(BTREE_AM, name, n));
+            if o.is_none() {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "operator class \"%s\" does not exist for access method \"%s\"", name, "btree"
+                ));
+            }
+            o
+        }
+    };
+    let Some(o) = found else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "operator class \"%s\" does not exist for access method \"%s\"",
+            names.join("."),
+            "btree"
+        ));
+    };
+    if !cat.is_binary_coercible(typ, o.opcintype) {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "operator class \"%s\" does not accept data type %s",
+            names.join("."),
+            cx.format_type(typ)
+        ));
+    }
+    Ok(o.oid)
+}
+
+/// What an expression or predicate depends on: the table's columns and
+/// the rest (`find_expr_references_walker`).
+fn deps_of(cat: &CatalogSnapshot, relid: Oid, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
+    let mut out = crate::utility::expr_references(cat, e)?;
+    for v in e.vars() {
+        out.push((PG_CLASS, relid, v.varattno as i32));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// `DefineIndex` (no constraint).
+fn define_index(
+    cx: &Cx,
+    stmt: &ast::IndexStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let rv = stmt.relation.as_ref().expect("CREATE INDEX relation");
+    let relid = cat
+        .range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            false,
+        )?
+        .unwrap();
+    let rel = cat.rel(relid).unwrap().clone();
+    if !crate::aclchk::owns(ctx, rel.relowner) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of table %s", &rel.relname
+        ));
+    }
+    let nkey = stmt.index_params.len();
+    let all: Vec<&ast::IndexElem> = (stmt.index_params.iter())
+        .chain(&stmt.index_including_params)
+        .collect();
+    if nkey == 0 {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "must specify at least one column"
+        ));
+    }
+    if all.len() > nbtree::INDEX_MAX_KEYS {
+        return Err(error!(
+            sqlstate::TOO_MANY_COLUMNS,
+            "cannot use more than %d columns in an index",
+            nbtree::INDEX_MAX_KEYS as i32
+        ));
+    }
+    match rel.relkind {
+        b'r' | b'm' => {}
+        b'p' => return Err(not_supported("indexes on partitioned tables")),
+        k => {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot create index on relation \"%s\"", &rel.relname
+            )
+            .detail(crate::tablecmds::relkind_detail(k), vec![]));
+        }
+    }
+    if crate::tablecmds::others_temp(cat, ctx, relid) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot create indexes on temporary tables of other sessions"
+        ));
+    }
+    if stmt.primary || stmt.isconstraint || !stmt.exclude_op_names.is_empty() {
+        return Err(not_supported("index constraints"));
+    }
+    let namespace = rel.relnamespace;
+    let tablespace = crate::utility::relation_tablespace(
+        cx,
+        ctx,
+        stmt.table_space.as_deref(),
+        rel.relpersistence,
+    )?;
+    let colnames = index_column_names(&all);
+    let name = match &stmt.idxname {
+        Some(n) => n.clone(),
+        None => choose_relation_name(
+            cat,
+            &rel.relname,
+            &index_name_addition(&colnames),
+            "idx",
+            namespace,
+        ),
+    };
+    let am = stmt.access_method.as_deref().unwrap_or("btree");
+    if cat.am_by_name(am).is_none() {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "access method \"%s\" does not exist", am
+        ));
+    }
+    if am != "btree" {
+        return Err(not_supported("index access methods other than btree"));
+    }
+    // transformIndexStmt: the predicate and the expressions, against the
+    // table alone.
+    let mut ps = ParseState::new(cx);
+    let relrv = ast::RangeVar {
+        catalogname: None,
+        schemaname: cat.namespace(namespace).map(|n| n.nspname.clone()),
+        relname: rel.relname.clone(),
+        inh: false,
+        relpersistence: rel.relpersistence,
+        alias: None,
+        location: -1,
+    };
+    let ns = ps.add_relation(&relrv)?;
+    ps.namespace.push(ns);
+    let pred = match &stmt.where_clause {
+        Some(w) => {
+            let e = ps.with_kind(ExprKind::IndexPredicate, |ps| ps.transform_expr(w))?;
+            let mut e = ps.cx.coerce_to_boolean(e, "WHERE")?;
+            assign_expr_collations(cat, &mut e);
+            if is_mutable(cat, &e) {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "functions in index predicate must be marked IMMUTABLE"
+                ));
+            }
+            Some(e)
+        }
+        None => None,
+    };
+    let options = reloptions_for(&[], &stmt.options, false, btree_option)?;
+    // ComputeIndexAttrs
+    let mut columns = Vec::new();
+    let mut exprs: Vec<Expr> = Vec::new();
+    for (i, elem) in all.iter().enumerate() {
+        let iskey = i < nkey;
+        let loc = elem.location;
+        let (attnum, typid, mut collation, typmod, heap_att) = if let Some(n) = &elem.name {
+            let a = cat
+                .attributes(relid)
+                .iter()
+                .find(|a| a.attname == *n && !a.attisdropped)
+                .ok_or_else(|| {
+                    ps.pos(
+                        error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" does not exist", n
+                        ),
+                        loc,
+                    )
+                })?;
+            (
+                a.attnum,
+                a.atttypid,
+                a.attcollation,
+                a.atttypmod,
+                Some(a.clone()),
+            )
+        } else {
+            let raw = elem.expr.as_ref().unwrap();
+            if !iskey {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "expressions are not supported in included columns"
+                    ),
+                    loc,
+                ));
+            }
+            let mut e = ps.with_kind(ExprKind::IndexExpression, |ps| ps.transform_expr(raw))?;
+            assign_expr_collations(cat, &mut e);
+            let (t, c, m) = (e.typ(), e.collation(), e.typmod());
+            match &e {
+                Expr::Var(v) if v.varattno != 0 => {
+                    let a = cat.attribute(relid, v.varattno).unwrap().clone();
+                    (v.varattno, t, c, m, Some(a))
+                }
+                _ => {
+                    if is_mutable(cat, &e) {
+                        return Err(ps.pos(
+                            error!(
+                                sqlstate::INVALID_OBJECT_DEFINITION,
+                                "functions in index expression must be marked IMMUTABLE"
+                            ),
+                            loc,
+                        ));
+                    }
+                    exprs.push(e);
+                    (0, t, c, m, None)
+                }
+            }
+        };
+        if attnum < 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "index creation on system columns is not supported"
+            ));
+        }
+        if heap_att.as_ref().is_some_and(|a| a.attgenerated == b'v') {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "indexes on virtual generated columns are not supported"
+            ));
+        }
+        let ty = cat.typ(typid).unwrap();
+        let (mut opclass, mut option) = (0, 0i16);
+        if !iskey {
+            let bad = |m: &'static str| {
+                ps.pos(
+                    PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::INVALID_OBJECT_DEFINITION,
+                        m,
+                        vec![],
+                    ),
+                    loc,
+                )
+            };
+            if !elem.collation.is_empty() {
+                return Err(bad("including column does not support a collation"));
+            }
+            if !elem.opclass.is_empty() {
+                return Err(bad("including column does not support an operator class"));
+            }
+            if elem.ordering != SortByDir::Default {
+                return Err(bad("including column does not support ASC/DESC options"));
+            }
+            if elem.nulls_ordering != SortByNulls::Default {
+                return Err(bad(
+                    "including column does not support NULLS FIRST/LAST options",
+                ));
+            }
+            collation = 0;
+        } else {
+            if !elem.collation.is_empty() {
+                collation = collation_oid(cat, &elem.collation)?;
+            }
+            if ty.typcollation != 0 {
+                if collation == 0 {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::INDETERMINATE_COLLATION,
+                            "could not determine which collation to use for index expression"
+                        )
+                        .hint(
+                            "Use the COLLATE clause to set the collation explicitly.",
+                            vec![],
+                        ),
+                        loc,
+                    ));
+                }
+            } else if collation != 0 {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "collations are not supported by type %s",
+                        cx.format_type(typid)
+                    ),
+                    loc,
+                ));
+            }
+            opclass = resolve_opclass(cx, &elem.opclass, typid)?;
+            if elem.ordering == SortByDir::Using {
+                return Err(not_supported("USING in index columns"));
+            }
+            if elem.ordering == SortByDir::Desc {
+                option |= INDOPTION_DESC;
+            }
+            match elem.nulls_ordering {
+                SortByNulls::Default if elem.ordering == SortByDir::Desc => {
+                    option |= INDOPTION_NULLS_FIRST
+                }
+                SortByNulls::First => option |= INDOPTION_NULLS_FIRST,
+                _ => {}
+            }
+            if !elem.opclassopts.is_empty() {
+                return Err(not_supported("operator class options"));
+            }
+        }
+        // ConstructTupleDescriptor
+        let mut col = match &heap_att {
+            Some(a) => IndexColumn {
+                attnum,
+                name: colnames[i].clone(),
+                typid,
+                typmod,
+                ndims: a.attndims,
+                len: a.attlen,
+                byval: a.attbyval,
+                align: a.attalign,
+                storage: a.attstorage,
+                collation,
+                opclass,
+                option,
+            },
+            None => IndexColumn {
+                attnum: 0,
+                name: colnames[i].clone(),
+                typid,
+                typmod,
+                ndims: 0,
+                len: ty.typlen,
+                byval: ty.typbyval,
+                align: ty.typalign,
+                storage: ty.typstorage,
+                collation,
+                opclass,
+                option,
+            },
+        };
+        if let Some(o) = cat.opclass(opclass)
+            && o.opckeytype != 0
+            && o.opckeytype != col.typid
+            && let Some(kt) = cat.typ(o.opckeytype)
+        {
+            col.typid = kt.oid;
+            col.typmod = -1;
+            col.len = kt.typlen;
+            col.byval = kt.typbyval;
+            col.align = kt.typalign;
+            col.storage = kt.typstorage;
+        }
+        columns.push(col);
+    }
+    // index_create: the name must be free.
+    if cat.rel_by_name(&name, namespace).is_some() {
+        if stmt.if_not_exists {
+            notices.push(report!(
+                Notice,
+                sqlstate::DUPLICATE_TABLE,
+                "relation \"%s\" already exists, skipping",
+                &name
+            ));
+            return Ok(None);
+        }
+        return Err(error!(
+            sqlstate::DUPLICATE_TABLE,
+            "relation \"%s\" already exists", &name
+        ));
+    }
+    let mut expr_deps = Vec::new();
+    for e in &exprs {
+        expr_deps.extend(deps_of(cat, relid, e)?);
+        expr_deps.push((PG_TYPE, e.typ(), 0));
+    }
+    let pred_deps = match &pred {
+        Some(p) => {
+            let mut d = deps_of(cat, relid, p)?;
+            d.push((PG_TYPE, BOOL, 0));
+            d
+        }
+        None => Vec::new(),
+    };
+    let def = CreateIndex {
+        name,
+        heap: relid,
+        columns,
+        nkeyatts: nkey,
+        unique: stmt.unique,
+        nulls_not_distinct: stmt.nulls_not_distinct,
+        exprs: (!exprs.is_empty()).then(|| list_to_string(&exprs)),
+        pred: pred.as_ref().map(node_to_string),
+        expr_deps,
+        pred_deps,
+        options,
+        tablespace,
+    };
+    let x = ctx.xact;
+    let (index, snap) = cat.create_index(x, &def)?;
+    x.command_counter_increment()?;
+    let snap = build_index(ctx, &snap, index, false)?;
+    Ok(Some(snap))
+}
+
+/// One index of a table being written (`IndexInfo` + its relation).
+pub(crate) struct IndexInfo {
+    pub bt: BtIndex,
+    /// Per index column: the heap column, or 0 for the next expression.
+    attnums: Vec<i16>,
+    exprs: Vec<ExprState>,
+    pred: Option<ExprState>,
+    /// `(a, b)` of the error detail.
+    key_cols: String,
+    /// Output types of the key columns (`rd_opcintype`).
+    key_types: Vec<Oid>,
+    schema: Option<String>,
+}
+
+/// The layout of a heap row: the table's columns, in order, as range
+/// table entry 1.
+fn heap_layout(cat: &CatalogSnapshot, relid: Oid) -> Layout {
+    (cat.columns(relid).iter().enumerate())
+        .map(|(i, a)| ((1, a.attnum), i))
+        .collect()
+}
+
+/// `ExecOpenIndices`: the table's ready indexes, by OID.
+pub(crate) fn open_indexes(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    relid: Oid,
+) -> Result<Vec<IndexInfo>> {
+    let rel = cat.rel(relid);
+    if !rel.is_some_and(|r| r.relhasindex) {
+        return Ok(Vec::new());
+    }
+    let layout = heap_layout(cat, relid);
+    let mut out = Vec::new();
+    for ind in cat.indexes_of(relid) {
+        if !ind.indisready || !ind.indislive {
+            continue;
+        }
+        out.push(index_info(cat, c, ind.indexrelid, &layout)?);
+    }
+    Ok(out)
+}
+
+fn index_info(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+    layout: &Layout,
+) -> Result<IndexInfo> {
+    let ind = cat.index(index).unwrap();
+    let bt = cat.btree(c, index)?;
+    let exprs = match &ind.indexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let pred = match &ind.indpred {
+        Some(s) => Some(compile(
+            cat,
+            &crate::nodes::read::string_to_node(s)?,
+            layout,
+        )?),
+        None => None,
+    };
+    let heap = ind.indrelid;
+    let nkey = ind.indnkeyatts as usize;
+    let cols: Vec<String> = (0..nkey)
+        .map(|i| match ind.indkey[i] {
+            0 => bt.atts[i].name.clone(),
+            n => {
+                let name = cat.attribute(heap, n).map_or("", |a| a.attname.as_str());
+                guc::quote_identifier(name, false)
+            }
+        })
+        .collect();
+    let key_types = (0..nkey)
+        .map(|i| {
+            cat.opclass(ind.indclass[i])
+                .map_or(bt.atts[i].typid, |o| o.opcintype)
+        })
+        .map(|t| {
+            if cat.typ(t).is_some_and(|t| t.typtype == b'p') {
+                0
+            } else {
+                t
+            }
+        })
+        .zip(&bt.atts)
+        .map(|(t, a)| if t == 0 { a.typid } else { t })
+        .collect();
+    let schema = cat
+        .rel(heap)
+        .and_then(|r| cat.namespace(r.relnamespace))
+        .map(|n| n.nspname.clone());
+    Ok(IndexInfo {
+        attnums: ind.indkey.clone(),
+        exprs: exprs
+            .iter()
+            .map(|e| compile(cat, e, layout))
+            .collect::<Result<_>>()?,
+        pred,
+        key_cols: cols.join(", "),
+        key_types,
+        bt,
+        schema,
+    })
+}
+
+impl IndexInfo {
+    /// `FormIndexDatum`; `None` if the row is outside a partial index.
+    fn values(&self, cx: &ExecCx, row: &Row) -> Result<Option<Vec<Option<Datum>>>> {
+        if let Some(p) = &self.pred
+            && !p.eval(row, cx, None)?.is_some_and(|v| v.as_bool())
+        {
+            return Ok(None);
+        }
+        let mut exprs = self.exprs.iter();
+        let mut out = Vec::with_capacity(self.attnums.len());
+        for &a in &self.attnums {
+            out.push(match a {
+                0 => exprs.next().unwrap().eval(row, cx, None)?,
+                n => row[n as usize - 1].clone(),
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// `BuildIndexValueDescription`: `(a, b)=(1, 2)`.
+    fn describe(&self, cx: &ExecCx, values: &[Option<Datum>]) -> Result<String> {
+        let mut vals = Vec::new();
+        for (v, &t) in values.iter().zip(&self.key_types) {
+            vals.push(match v {
+                None => "null".to_string(),
+                Some(d) => typeio::output(&cx.io, t, d)?,
+            });
+        }
+        Ok(format!("({})=({})", self.key_cols, vals.join(", ")))
+    }
+
+    /// `errtableconstraint`.
+    fn constraint_error(&self, mut e: PgError) -> PgError {
+        e.schema = self.schema.clone();
+        e.table = Some(self.bt.heap_name.clone());
+        e.constraint = Some(self.bt.name.clone());
+        e
+    }
+}
+
+/// `ExecInsertIndexTuples`: index the new heap tuple at `tid` in every
+/// index of the table (unique ones checked right away).
+pub(crate) fn insert_entries(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    indexes: &[IndexInfo],
+    row: &Row,
+    tid: Tid,
+) -> Result<()> {
+    for ix in indexes {
+        let Some(values) = ix.values(cx, row)? else {
+            continue;
+        };
+        let dup = || {
+            let detail = ix.describe(cx, &values[..ix.bt.keys.len()]);
+            let mut e = error!(
+                sqlstate::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"%s\"", &ix.bt.name
+            );
+            if let Ok(d) = detail {
+                e = e.detail("Key %s already exists.", errors::args![d]);
+            }
+            ix.constraint_error(e)
+        };
+        nbtree::insert::insert(cx.xact, &ix.bt, heap, &values, tid, ix.bt.unique, &dup)?;
+    }
+    Ok(())
+}
+
+/// `index_build`: fill index `index` (empty, or a new file of REINDEX)
+/// from its table and update both relations' stats. Returns the catalogs.
+fn build_index(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    index: Oid,
+    reindex: bool,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let c = x.cluster();
+    let ind = cat.index(index).unwrap().clone();
+    let heap = ind.indrelid;
+    let layout = heap_layout(cat, heap);
+    let info = index_info(cat, c, index, &layout)?;
+    let ecx = crate::copy::bare_cx(ctx);
+    let desc = cat.tuple_desc(heap);
+    let heap_loc = cat.locator(c, heap)?;
+    let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
+    let mut tuples = Vec::new();
+    let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
+        ctx_check_cancel(ctx)?;
+        let row = t.deform(c, &desc)?;
+        let row: Row = (row.into_iter().enumerate())
+            .map(|(i, v)| match v {
+                None if i >= t.natts() => cat.columns(heap)[i].missing_value(),
+                v => v,
+            })
+            .collect();
+        if let Some(values) = info.values(&ecx, &row)? {
+            tuples.push(nbtree::build::BuildTuple { tid, values, alive });
+        }
+        Ok(())
+    })?;
+    let allequalimage = cat.index_allequalimage(index);
+    let dup = |values: &[Option<Datum>]| {
+        let detail = info.describe(&ecx, &values[..info.bt.keys.len()]);
+        let mut e = error!(
+            sqlstate::UNIQUE_VIOLATION,
+            "could not create unique index \"%s\"", &info.bt.name
+        );
+        e = match detail {
+            Ok(d) => e.detail("Key %s is duplicated.", errors::args![d]),
+            Err(_) => e.detail("Duplicate keys exist.", vec![]),
+        };
+        info.constraint_error(e)
+    };
+    let ntuples = nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?;
+    let autovacuum = ctx
+        .guc
+        .guc()
+        .get("autovacuum")
+        .and_then(|v| crate::utility::guc_bool(&v))
+        .unwrap_or(true);
+    let mut snap = cat.index_update_stats(x, heap, true, stats.heap_tuples, autovacuum)?;
+    snap = snap.index_update_stats(x, index, false, ntuples, autovacuum)?;
+    if stats.broken_hot_chain && !reindex {
+        snap = snap.set_index_checkxmin(x, index)?;
+    }
+    x.command_counter_increment()?;
+    Ok(snap)
+}
+
+fn ctx_check_cancel(ctx: &QueryCtx) -> Result<()> {
+    if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(error!(
+            sqlstate::QUERY_CANCELED,
+            "canceling statement due to user request"
+        ));
+    }
+    Ok(())
+}
+
+/// The relation named by a DROP/REINDEX name list.
+fn lookup(cx: &Cx, names: &[&str]) -> Result<(Option<String>, String, Option<Oid>)> {
+    let cat = cx.cat;
+    let (schema, relname) = cat.deconstruct_qualified_name(names)?;
+    let relid = match schema {
+        Some(s) => match cat.lookup_explicit_namespace(cx.sp, s, true)? {
+            Some(n) => cat.rel_by_name(relname, n).map(|r| r.oid),
+            None => {
+                return Err(error!(
+                    sqlstate::UNDEFINED_SCHEMA,
+                    "schema \"%s\" does not exist", s
+                ));
+            }
+        },
+        None => cat.relname_get_relid(cx.sp, relname),
+    };
+    Ok((schema.map(String::from), relname.to_string(), relid))
+}
+
+/// DROP INDEX (`RemoveRelations` with `OBJECT_INDEX`).
+fn drop_index(
+    cx: &Cx,
+    stmt: &ast::DropStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    if stmt.concurrent {
+        if stmt.objects.len() > 1 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DROP INDEX CONCURRENTLY does not support dropping multiple objects"
+            ));
+        }
+        if stmt.behavior == ast::DropBehavior::Cascade {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DROP INDEX CONCURRENTLY does not support CASCADE"
+            ));
+        }
+    }
+    let mut targets = Vec::new();
+    for obj in &stmt.objects {
+        let Node::List(l) = obj else {
+            return Err(not_supported("this DROP target"));
+        };
+        let names: Vec<&str> = l
+            .iter()
+            .filter_map(|n| match n {
+                Node::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let schema_missing = |e: &PgError| e.code == sqlstate::UNDEFINED_SCHEMA;
+        let (_, relname, relid) = match lookup(cx, &names) {
+            Ok(v) => v,
+            Err(e) if stmt.missing_ok && schema_missing(&e) => {
+                let (schema, _) = cat.deconstruct_qualified_name(&names)?;
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "schema \"%s\" does not exist, skipping",
+                    schema.unwrap_or_default()
+                ));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(relid) = relid else {
+            if stmt.missing_ok {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "index \"%s\" does not exist, skipping",
+                    &relname
+                ));
+                continue;
+            }
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "index \"%s\" does not exist", &relname
+            ));
+        };
+        let rel = cat.rel(relid).unwrap();
+        if rel.relkind != b'i' {
+            let mut e = error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not an index", &relname
+            );
+            if let Some(h) = crate::utility::wrong_kind_hint(rel.relkind) {
+                e = e.hint(h, vec![]);
+            }
+            return Err(e);
+        }
+        if !crate::aclchk::owns(ctx, rel.relowner) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be owner of index %s", &relname
+            ));
+        }
+        if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog", &relname
+            ));
+        }
+        // An index a constraint owns can't go on its own.
+        if let Some(con) = cat
+            .constraints_of(cat.index(relid).map_or(0, |i| i.indrelid))
+            .find(|c| c.conindid == relid && matches!(c.contype, b'p' | b'u' | b'x'))
+        {
+            let table = cat.rel(con.conrelid).map_or("", |r| r.relname.as_str());
+            let m = |id: &'static str, args: Vec<Arg>| Arg::Msg(errors::Msg { id, args });
+            return Err(error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because %s requires it",
+                m("index %s", errors::args![&relname]),
+                m(
+                    "constraint %s on table %s",
+                    errors::args![&con.conname, table]
+                )
+            )
+            .hint(
+                "You can drop %s instead.",
+                vec![m(
+                    "constraint %s on table %s",
+                    errors::args![&con.conname, table],
+                )],
+            ));
+        }
+        targets.push(relid);
+    }
+    let mut snap: Option<CatalogSnapshot> = None;
+    for relid in targets {
+        let cur = snap.as_ref().unwrap_or(cat);
+        let next = cur.drop_index(ctx.xact, relid)?;
+        ctx.xact.command_counter_increment()?;
+        snap = Some(next);
+    }
+    Ok(snap)
+}
+
+/// REINDEX INDEX / TABLE (`ReindexIndex`, `ReindexTable`): each index
+/// gets a new file, built from the table. CONCURRENTLY runs the plain way.
+fn reindex(
+    cx: &Cx,
+    stmt: &ast::ReindexStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    for p in &stmt.params {
+        match p.defname.as_str() {
+            "concurrently" | "verbose" => {}
+            "tablespace" => return Err(not_supported("REINDEX (TABLESPACE)")),
+            n => {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "unrecognized %s option \"%s\"", "REINDEX", n
+                ));
+            }
+        }
+    }
+    let rv = match (&stmt.kind, &stmt.relation) {
+        (ReindexObjectType::Index | ReindexObjectType::Table, Some(rv)) => rv,
+        _ => return Err(not_supported("REINDEX SCHEMA, SYSTEM and DATABASE")),
+    };
+    let relid = cat
+        .range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            false,
+        )?
+        .unwrap();
+    let rel = cat.rel(relid).unwrap().clone();
+    let indexes: Vec<Oid> = match stmt.kind {
+        ReindexObjectType::Index => {
+            if rel.relkind != b'i' {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not an index", &rv.relname
+                ));
+            }
+            if !crate::aclchk::owns(ctx, rel.relowner) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for index %s", &rel.relname
+                ));
+            }
+            vec![relid]
+        }
+        _ => {
+            if !matches!(rel.relkind, b'r' | b'm' | b't') {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not a table or materialized view", &rv.relname
+                ));
+            }
+            if !crate::aclchk::owns(ctx, rel.relowner) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied for table %s", &rel.relname
+                ));
+            }
+            let mut v: Vec<Oid> = cat.indexes_of(relid).map(|i| i.indexrelid).collect();
+            if rel.reltoastrelid != 0 {
+                v.extend(cat.indexes_of(rel.reltoastrelid).map(|i| i.indexrelid));
+            }
+            if v.is_empty() {
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "table \"%s\" has no indexes to reindex",
+                    &rel.relname
+                ));
+                return Ok(None);
+            }
+            v
+        }
+    };
+    let x = ctx.xact;
+    let mut snap: Option<CatalogSnapshot> = None;
+    for index in indexes {
+        let cur = snap.as_ref().unwrap_or(cat);
+        let next = cur.reindex_new_file(x, index)?;
+        x.command_counter_increment()?;
+        snap = Some(build_index(ctx, &next, index, true)?);
+    }
+    Ok(snap)
+}

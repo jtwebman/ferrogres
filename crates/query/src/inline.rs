@@ -88,7 +88,7 @@ fn inline_expr(
 }
 
 /// `provolatile` of the functions an expression calls, at most.
-fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
+pub(crate) fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
     let rank = |v: u8| match v {
         b'i' => 0,
         b's' => 1,

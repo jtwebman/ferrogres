@@ -1,0 +1,375 @@
+//! Index scans (src/backend/access/nbtree/nbtsearch.c `_bt_first`,
+//! `_bt_next`, `_bt_readpage`; nbtutils.c `_bt_checkkeys`), for the
+//! planner's index scans: the heap TIDs whose index entries satisfy the
+//! scan keys, in index order (or backward). Heap visibility is the
+//! caller's.
+//!
+//! Simplified preprocessing (nbtpreprocesskeys.c): the caller passes at
+//! most one key per column and strategy, already deduplicated; no array
+//! keys (`= ANY`), skip scans, or cross-type redundancy checks.
+
+use super::*;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub const BT_LESS: u16 = 1;
+pub const BT_LESS_EQUAL: u16 = 2;
+pub const BT_EQUAL: u16 = 3;
+pub const BT_GREATER_EQUAL: u16 = 4;
+pub const BT_GREATER: u16 = 5;
+
+/// `ScanKeyData` for a btree: `column <op> arg`. `cmp` compares the index
+/// value (left) with `arg` (right), like the operator's opfamily's
+/// cross-type `BTORDER_PROC`. `arg: None` is `IS NULL`.
+#[derive(Clone, Debug)]
+pub struct ScanKey {
+    /// 1-based index column.
+    pub attno: usize,
+    pub strategy: u16,
+    pub arg: Option<Datum>,
+    pub cmp: Builtin,
+}
+
+#[derive(Clone, Debug)]
+struct Key {
+    k: ScanKey,
+    /// The strategy in index order (commuted for DESC columns).
+    eff: u16,
+    req_fwd: bool,
+    req_bkwd: bool,
+}
+
+/// An open scan. Iterating gives each matching heap TID with its index
+/// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
+pub struct BtScan<'a> {
+    c: &'a Cluster,
+    ix: &'a BtIndex,
+    keys: Vec<Key>,
+    backward: bool,
+    buf: VecDeque<(Tid, Arc<[u8]>)>,
+    cur: u32,
+    next: u32,
+    started: bool,
+    done: bool,
+}
+
+fn commute(s: u16) -> u16 {
+    6 - s
+}
+
+impl<'a> BtScan<'a> {
+    pub fn new(c: &'a Cluster, ix: &'a BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
+        // Leading columns with an = (or IS NULL) key: all their keys are
+        // required; on the next column, the inequality bounding each
+        // direction is (`_bt_mark_scankey_required`).
+        let has_eq = |a: usize| {
+            keys.iter()
+                .any(|k| k.attno == a && (k.strategy == BT_EQUAL || k.arg.is_none()))
+        };
+        let mut neq = 0;
+        while neq < ix.nkeyatts() && has_eq(neq + 1) {
+            neq += 1;
+        }
+        let keys = keys
+            .into_iter()
+            .map(|k| {
+                let desc = ix.keys.get(k.attno - 1).is_some_and(|c| c.desc);
+                let eff = if desc && k.strategy != BT_EQUAL {
+                    commute(k.strategy)
+                } else {
+                    k.strategy
+                };
+                let (req_fwd, req_bkwd) = if k.attno <= neq {
+                    (true, true)
+                } else if k.attno == neq + 1 {
+                    (eff <= BT_LESS_EQUAL, eff >= BT_GREATER_EQUAL)
+                } else {
+                    (false, false)
+                };
+                Key {
+                    k,
+                    eff,
+                    req_fwd,
+                    req_bkwd,
+                }
+            })
+            .collect();
+        BtScan {
+            c,
+            ix,
+            keys,
+            backward,
+            buf: VecDeque::new(),
+            cur: P_NONE,
+            next: P_NONE,
+            started: false,
+            done: false,
+        }
+    }
+
+    fn page(&self, blk: u32) -> Result<Page> {
+        read_page(&self.c.buffers.lock(), self.c, self.ix, blk)
+    }
+
+    /// `_bt_first`: position on the first leaf page and read it.
+    fn first(&mut self) -> Result<()> {
+        // The start key per column, in order, while each is = (or the
+        // last one is a bound in the scan's direction).
+        let mut start: Vec<&Key> = Vec::new();
+        let mut strat_total = BT_EQUAL;
+        for a in 1..=self.ix.nkeyatts() {
+            let eq = self
+                .keys
+                .iter()
+                .find(|k| k.k.attno == a && (k.eff == BT_EQUAL || k.k.arg.is_none()));
+            if let Some(k) = eq {
+                start.push(k);
+                continue;
+            }
+            let bound = self.keys.iter().find(|k| {
+                k.k.attno == a
+                    && k.k.arg.is_some()
+                    && if self.backward {
+                        k.eff <= BT_LESS_EQUAL
+                    } else {
+                        k.eff >= BT_GREATER_EQUAL
+                    }
+            });
+            if let Some(k) = bound {
+                start.push(k);
+                strat_total = k.eff;
+            }
+            break;
+        }
+        let (_, meta) = {
+            let p = self.page(BTREE_METAPAGE)?;
+            let m = read_meta(&p[..], &self.ix.name)?;
+            (p, m)
+        };
+        if meta.root == P_NONE {
+            self.done = true;
+            return Ok(());
+        }
+        if start.is_empty() {
+            return self.endpoint(meta);
+        }
+        // Cross-type keys compare index value against arg; the insertion
+        // key compares the same way, so only same-type cmp procs work in
+        // _bt_compare. ponytail: a key with another cmp than the column's
+        // can't position the scan; start from the end instead.
+        if start
+            .iter()
+            .any(|k| !std::ptr::fn_addr_eq(k.k.cmp, self.ix.keys[k.k.attno - 1].cmp))
+        {
+            return self.endpoint(meta);
+        }
+        let (nextkey, goback) = match (self.backward, strat_total) {
+            (false, BT_EQUAL | BT_GREATER_EQUAL) => (false, false),
+            (false, _) => (true, false),
+            (true, BT_LESS) => (false, true),
+            (true, _) => (true, true),
+        };
+        let key = ScanInsert {
+            keys: start.iter().map(|k| k.k.arg.clone()).collect(),
+            scantid: None,
+            nextkey,
+            backward: goback,
+            allequalimage: meta.allequalimage,
+            anynullkeys: false,
+        };
+        let found = {
+            let mut pool = self.c.buffers.lock();
+            let r = Rel {
+                pool: &mut pool,
+                c: self.c,
+                ix: self.ix,
+            };
+            r.search(&key)?
+        };
+        let Some((blk, p, _)) = found else {
+            self.done = true;
+            return Ok(());
+        };
+        let off = binsrch(self.ix, &key, &p[..])?;
+        self.readpage(blk, &p[..], off)
+    }
+
+    /// `_bt_endpoint`: the first (or last) leaf page.
+    fn endpoint(&mut self, meta: Meta) -> Result<()> {
+        let mut blk = meta.fastroot;
+        loop {
+            let mut p = self.page(blk)?;
+            while ignore(&p[..]) && !is_rightmost(&p[..]) {
+                blk = opaque_next(&p[..]);
+                p = self.page(blk)?;
+            }
+            if self.backward {
+                while !is_rightmost(&p[..]) {
+                    blk = opaque_next(&p[..]);
+                    p = self.page(blk)?;
+                }
+            }
+            if is_leaf(&p[..]) {
+                let off = if self.backward {
+                    page::max_offset(&p[..])
+                } else {
+                    first_data_key(&p[..])
+                };
+                return self.readpage(blk, &p[..], off);
+            }
+            let off = if self.backward {
+                page::max_offset(&p[..])
+            } else {
+                first_data_key(&p[..])
+            };
+            blk = downlink(item(&p[..], off));
+        }
+    }
+
+    /// `_bt_checkkeys` for one tuple: `(matches, continue the scan)`.
+    fn checkkeys(&self, t: &[u8]) -> Result<(bool, bool)> {
+        let n = self.keys.iter().map(|k| k.k.attno).max().unwrap_or(0);
+        let vals = deform(t, &self.ix.atts, n)?;
+        for k in &self.keys {
+            let col = &self.ix.keys[k.k.attno - 1];
+            let req = if self.backward { k.req_bkwd } else { k.req_fwd };
+            let v = &vals[k.k.attno - 1];
+            let pass = match (&k.k.arg, v) {
+                (None, v) => v.is_none(),
+                (Some(_), None) => {
+                    // NULLs sort at one end: past them nothing matches.
+                    let stop = (k.req_fwd || k.req_bkwd) && (col.nulls_first == self.backward);
+                    if stop {
+                        return Ok((false, false));
+                    }
+                    false
+                }
+                (Some(arg), Some(v)) => {
+                    let c = call_cmp(
+                        &KeyCol {
+                            cmp: k.k.cmp,
+                            ..*col
+                        },
+                        v,
+                        arg,
+                    )?;
+                    match k.k.strategy {
+                        BT_LESS => c < 0,
+                        BT_LESS_EQUAL => c <= 0,
+                        BT_EQUAL => c == 0,
+                        BT_GREATER_EQUAL => c >= 0,
+                        _ => c > 0,
+                    }
+                }
+            };
+            if !pass {
+                return Ok((false, !req));
+            }
+        }
+        Ok((true, true))
+    }
+
+    /// `_bt_readpage`: the matching items of leaf page `blk` from `off`
+    /// on, in scan order.
+    fn readpage(&mut self, blk: u32, p: &[u8], off: u16) -> Result<()> {
+        self.cur = blk;
+        self.next = if self.backward {
+            opaque_prev(p)
+        } else {
+            opaque_next(p)
+        };
+        let minoff = first_data_key(p);
+        let maxoff = page::max_offset(p);
+        let mut cont = true;
+        let offs: Box<dyn Iterator<Item = u16>> = if self.backward {
+            Box::new((minoff..=off.min(maxoff)).rev())
+        } else {
+            Box::new(off.max(minoff)..=maxoff)
+        };
+        for o in offs {
+            let t = item(p, o);
+            let (ok, c) = self.checkkeys(t)?;
+            if ok {
+                let shared: Arc<[u8]> = Arc::from(&t[..tuple_size(t)]);
+                let mut tids = heap_tids(t);
+                if self.backward {
+                    tids.reverse();
+                }
+                for tid in tids {
+                    self.buf.push_back((tid, shared.clone()));
+                }
+            }
+            if !c {
+                cont = false;
+                break;
+            }
+        }
+        if !cont || self.next == P_NONE {
+            self.done = true;
+        }
+        Ok(())
+    }
+
+    /// `_bt_steppage`: read the next page in scan order.
+    fn steppage(&mut self) -> Result<()> {
+        if self.backward {
+            // `_bt_lock_and_validate_left`: the left page may have split.
+            let mut blk = self.next;
+            let mut p = self.page(blk)?;
+            while opaque_next(&p[..]) != self.cur && !is_rightmost(&p[..]) {
+                blk = opaque_next(&p[..]);
+                p = self.page(blk)?;
+            }
+            if ignore(&p[..]) {
+                self.cur = blk;
+                self.next = opaque_prev(&p[..]);
+                self.done = self.next == P_NONE;
+                return Ok(());
+            }
+            let max = page::max_offset(&p[..]);
+            self.readpage(blk, &p[..], max)
+        } else {
+            let blk = self.next;
+            let p = self.page(blk)?;
+            if ignore(&p[..]) {
+                self.cur = blk;
+                self.next = opaque_next(&p[..]);
+                self.done = self.next == P_NONE;
+                return Ok(());
+            }
+            let first = first_data_key(&p[..]);
+            self.readpage(blk, &p[..], first)
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<(Tid, Arc<[u8]>)>> {
+        if !self.started {
+            self.started = true;
+            self.first()?;
+        }
+        loop {
+            if let Some(v) = self.buf.pop_front() {
+                return Ok(Some(v));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            self.steppage()?;
+        }
+    }
+}
+
+impl Iterator for BtScan<'_> {
+    type Item = Result<(Tid, Arc<[u8]>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.step() {
+            Ok(v) => v.map(Ok),
+            Err(e) => {
+                self.done = true;
+                self.buf.clear();
+                Some(Err(e))
+            }
+        }
+    }
+}

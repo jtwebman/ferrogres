@@ -8,6 +8,12 @@ use errors::{Result, error, sqlstate};
 use parser::ast::{self, CoercionForm, Node};
 use types::typoid::TEXT;
 
+/// `FigureIndexColname`: the column name for an index expression, if a
+/// good one can be picked.
+pub(crate) fn figure_index_colname(n: &Node) -> Option<String> {
+    figure_colname_internal(n).filter(|r| r.1 > 0).map(|r| r.0)
+}
+
 /// `FigureColnameInternal`: (name, strength).
 fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
     use ast::SqlValueFunctionOp::*;
