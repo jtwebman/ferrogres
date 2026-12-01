@@ -65,7 +65,22 @@ pub struct Cx<'a> {
     pub warnings: std::cell::RefCell<Vec<PgError>>,
 }
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
+    /// The same context over another catalog snapshot (fresh warnings list).
+    pub(crate) fn with_cat<'b>(&self, cat: &'b CatalogSnapshot) -> Cx<'b>
+    where
+        'a: 'b,
+    {
+        Cx {
+            cat,
+            sp: self.sp,
+            sql: self.sql,
+            dt: self.dt,
+            params: self.params,
+            warnings: Default::default(),
+        }
+    }
+
     pub(crate) fn warn(&self, e: PgError) {
         self.warnings.borrow_mut().push(e);
     }

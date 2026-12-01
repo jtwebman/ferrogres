@@ -451,7 +451,16 @@ fn on_conflict_update(
     };
     crate::indexcmds::insert_entries(cx, t.loc, &t.indexes, &new, newtid)?;
     if let Some(rt) = &t.trigs {
-        after.add(cx, rt, ROW, UPDATE, Some(&old), Some(&new), upd)?;
+        after.add(
+            cx,
+            rt,
+            ROW,
+            UPDATE,
+            Some(&old),
+            Some(&new),
+            upd,
+            (Some(tid), Some(newtid)),
+        )?;
     }
     Ok(Some((new, newtid)))
 }
@@ -459,6 +468,18 @@ fn on_conflict_update(
 /// Run a `Plan::ModifyTable`: the number of rows written and the
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
+    let mut after = AfterQueue::default();
+    let out = run_into(cx, plan, &mut after)?;
+    after.fire(cx)?;
+    Ok(out)
+}
+
+/// [`run`], its AFTER trigger events queued to `after` instead of fired.
+pub(crate) fn run_into(
+    cx: &ExecCx,
+    plan: &Plan,
+    after: &mut AfterQueue,
+) -> Result<(u64, Vec<Row>)> {
     let Plan::ModifyTable {
         operation,
         relid,
@@ -548,7 +569,6 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             rt.before_statement(cx, UPDATE, Some(&c.set_cols))?;
         }
     }
-    let mut after = AfterQueue::default();
     // The rows this statement changed (to tell those from rows its
     // triggers changed).
     let mut mine: HashSet<(storage::Oid, Tid)> = HashSet::new();
@@ -662,7 +682,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             }
             if let Some(h) = hit {
                 if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, &mut after)?
+                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, after)?
                 {
                     count += 1;
                     if !ret.is_empty() {
@@ -731,7 +751,17 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         }
         if let Some(rt) = trig {
             let new = (*operation != CmdType::Delete).then_some(&wrow);
-            after.add(cx, rt, ROW, event, oldrow.as_ref(), new, upd)?;
+            let new_tid = (*operation != CmdType::Delete).then_some(tid);
+            after.add(
+                cx,
+                rt,
+                ROW,
+                event,
+                oldrow.as_ref(),
+                new,
+                upd,
+                (old, new_tid),
+            )?;
         }
         count += 1;
         if !ret.is_empty() {
@@ -748,11 +778,19 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     // fireASTriggers, then AfterTriggerEndQuery
     if let Some(rt) = &main.trigs {
         if let Some(c) = conflict_update {
-            after.add(cx, rt, 0, UPDATE, None, None, Some(&c.set_cols))?;
+            after.add(
+                cx,
+                rt,
+                0,
+                UPDATE,
+                None,
+                None,
+                Some(&c.set_cols),
+                (None, None),
+            )?;
         }
-        after.add(cx, rt, 0, event, None, None, upd)?;
+        after.add(cx, rt, 0, event, None, None, upd, (None, None))?;
     }
-    after.fire(cx)?;
     Ok((count, out))
 }
 
@@ -827,7 +865,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         }
     }
     let mut after = AfterQueue::default();
-    after.add(cx, &rt, 0, event, None, None, None)?;
+    after.add(cx, &rt, 0, event, None, None, None, (None, None))?;
     after.fire(cx)?;
     Ok((count, out))
 }

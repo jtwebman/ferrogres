@@ -41,6 +41,12 @@ pub struct NewTrigger {
     pub newtable: Option<String>,
     /// CREATE OR REPLACE of this existing trigger.
     pub replace: Option<Oid>,
+    /// An internal trigger of this existing constraint (a foreign key's):
+    /// named `name_OID`, `tgisinternal`, an internal dependency on the
+    /// constraint instead of ones on the tables.
+    pub internal_for: Oid,
+    /// `tgconstrindid` (the index a foreign key uses).
+    pub constrindid: Oid,
 }
 
 impl CatalogSnapshot {
@@ -77,6 +83,14 @@ impl CatalogSnapshot {
             Some(o) => o,
             None => self.new_oid(x, |o| self.trigger(o).is_some())?,
         };
+        let internal = t.internal_for != 0;
+        if internal {
+            con = t.internal_for;
+        }
+        let tgname = match internal {
+            true => format!("{}_{}", t.name, trig),
+            false => t.name.clone(),
+        };
         let mut args = Vec::new();
         for a in &t.args {
             args.extend_from_slice(a.as_bytes());
@@ -92,13 +106,13 @@ impl CatalogSnapshot {
             ("oid", oid(trig)),
             ("tgrelid", oid(t.relid)),
             ("tgparentid", oid(0)),
-            ("tgname", name(&t.name)),
+            ("tgname", name(&tgname)),
             ("tgfoid", oid(t.funcoid)),
             ("tgtype", int2(t.tgtype)),
             ("tgenabled", ch(b'O')),
-            ("tgisinternal", boolean(false)),
+            ("tgisinternal", boolean(internal)),
             ("tgconstrrelid", oid(t.constrrelid)),
-            ("tgconstrindid", oid(0)),
+            ("tgconstrindid", oid(t.constrindid)),
             ("tgconstraint", oid(con)),
             ("tgdeferrable", boolean(t.deferrable)),
             ("tginitdeferred", boolean(t.initdeferred)),
@@ -124,12 +138,16 @@ impl CatalogSnapshot {
         }
         let me = (PG_TRIGGER, trig, 0);
         w.depend(me, (PG_PROC, t.funcoid, 0), b'n')?;
-        w.depend(me, (PG_CLASS, t.relid, 0), b'a')?;
-        if t.constrrelid != 0 {
-            w.depend(me, (PG_CLASS, t.constrrelid, 0), b'a')?;
-        }
-        if con != 0 {
-            w.depend((PG_CONSTRAINT, con, 0), me, b'i')?;
+        if internal {
+            w.depend(me, (PG_CONSTRAINT, con, 0), b'i')?;
+        } else {
+            w.depend(me, (PG_CLASS, t.relid, 0), b'a')?;
+            if t.constrrelid != 0 {
+                w.depend(me, (PG_CLASS, t.constrrelid, 0), b'a')?;
+            }
+            if con != 0 {
+                w.depend((PG_CONSTRAINT, con, 0), me, b'i')?;
+            }
         }
         for &a in &t.attrs {
             w.depend(me, (PG_CLASS, t.relid, a as i32), b'n')?;

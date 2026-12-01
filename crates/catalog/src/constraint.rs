@@ -42,6 +42,34 @@ pub struct IndexConstraint {
     pub initdeferred: bool,
 }
 
+/// A FOREIGN KEY constraint, checked and resolved by the caller
+/// (tablecmds.c `ATAddForeignKeyConstraint`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewForeignKey {
+    pub name: String,
+    /// The referencing table and columns.
+    pub relid: Oid,
+    pub fkattnum: Vec<i16>,
+    /// The referenced table, its unique index and columns.
+    pub pkrel: Oid,
+    pub index: Oid,
+    pub pkattnum: Vec<i16>,
+    /// PK = FK, PK = PK and FK = FK equality operators per column.
+    pub pfeqop: Vec<Oid>,
+    pub ppeqop: Vec<Oid>,
+    pub ffeqop: Vec<Oid>,
+    /// `FKCONSTR_ACTION_*` / `FKCONSTR_MATCH_*` codes.
+    pub upd_action: u8,
+    pub del_action: u8,
+    pub match_type: u8,
+    /// ON DELETE SET NULL/DEFAULT's column list.
+    pub del_set_cols: Vec<i16>,
+    pub deferrable: bool,
+    pub initdeferred: bool,
+    pub enforced: bool,
+    pub validated: bool,
+}
+
 /// The pg_constraint row of a CHECK, PRIMARY KEY or UNIQUE constraint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn constraint_vals(
@@ -134,6 +162,188 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
+    /// `addFkConstraint` + `createForeignKeyActionTriggers` +
+    /// `createForeignKeyCheckTriggers` for a plain (unpartitioned) pair of
+    /// tables: the pg_constraint row and its dependencies, then (if
+    /// enforced) the ON DELETE and ON UPDATE action triggers on the
+    /// referenced table and the INSERT and UPDATE check triggers on the
+    /// referencing one.
+    pub fn add_foreign_key(
+        &self,
+        x: &Transaction,
+        fk: &NewForeignKey,
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let rel = self.rel_row(fk.relid)?;
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let con = self.new_oid(x, |o| self.constraint(o).is_some())?;
+        let int2s = |v: &[i16]| {
+            let d: Vec<Datum> = v.iter().map(|&k| Datum::from_i16(k)).collect();
+            Some(make_array(21, 1, &d, 2, b's'))
+        };
+        let oids = |v: &[Oid]| {
+            let d: Vec<Datum> = v.iter().map(|&k| Datum::from_oid(k)).collect();
+            Some(make_array(26, 1, &d, 4, b'i'))
+        };
+        let mut vals = constraint_vals(
+            con,
+            &fk.name,
+            rel.relnamespace,
+            b'f',
+            (fk.deferrable, fk.initdeferred),
+            (fk.enforced, fk.validated),
+            fk.relid,
+            fk.index,
+            (true, 0, rel.relkind != b'p'),
+            &fk.fkattnum,
+            None,
+        );
+        for (k, v) in vals.iter_mut() {
+            *v = match *k {
+                "confrelid" => oid(fk.pkrel),
+                "confupdtype" => ch(fk.upd_action),
+                "confdeltype" => ch(fk.del_action),
+                "confmatchtype" => ch(fk.match_type),
+                "confkey" => int2s(&fk.pkattnum),
+                "conpfeqop" => oids(&fk.pfeqop),
+                "conppeqop" => oids(&fk.ppeqop),
+                "conffeqop" => oids(&fk.ffeqop),
+                "confdelsetcols" if !fk.del_set_cols.is_empty() => int2s(&fk.del_set_cols),
+                _ => continue,
+            };
+        }
+        rows.constraint.push(w.insert_row(vals)?);
+        let me = (PG_CONSTRAINT, con, 0);
+        let mut auto: Vec<(Oid, Oid, i32)> = fk
+            .fkattnum
+            .iter()
+            .map(|&k| (PG_CLASS, fk.relid, k as i32))
+            .collect();
+        sort_deps(&mut auto);
+        for d in auto {
+            w.depend(me, d, b'a')?;
+        }
+        let mut normal: Vec<(Oid, Oid, i32)> = fk
+            .pkattnum
+            .iter()
+            .map(|&k| (PG_CLASS, fk.pkrel, k as i32))
+            .collect();
+        normal.push((PG_CLASS, fk.index, 0));
+        for i in 0..fk.pfeqop.len() {
+            for op in [fk.pfeqop[i], fk.ppeqop[i], fk.ffeqop[i]] {
+                normal.push((crate::PG_OPERATOR, op, 0));
+            }
+        }
+        sort_deps(&mut normal);
+        for d in normal {
+            w.depend(me, d, b'n')?;
+        }
+        let mut snap = CatalogSnapshot::new(self.db, rows);
+        if !fk.enforced {
+            return Ok((con, snap));
+        }
+        // trigger.h TRIGGER_TYPE_ROW, _INSERT, _DELETE, _UPDATE (AFTER = 0)
+        const ROW: i16 = 1;
+        const INSERT: i16 = 4;
+        const DELETE: i16 = 8;
+        const UPDATE: i16 = 16;
+        let action = |a: u8, del: bool| match a {
+            b'r' => (
+                if del {
+                    "RI_FKey_restrict_del"
+                } else {
+                    "RI_FKey_restrict_upd"
+                },
+                false,
+            ),
+            b'c' => (
+                if del {
+                    "RI_FKey_cascade_del"
+                } else {
+                    "RI_FKey_cascade_upd"
+                },
+                false,
+            ),
+            b'n' => (
+                if del {
+                    "RI_FKey_setnull_del"
+                } else {
+                    "RI_FKey_setnull_upd"
+                },
+                false,
+            ),
+            b'd' => (
+                if del {
+                    "RI_FKey_setdefault_del"
+                } else {
+                    "RI_FKey_setdefault_upd"
+                },
+                false,
+            ),
+            _ => (
+                if del {
+                    "RI_FKey_noaction_del"
+                } else {
+                    "RI_FKey_noaction_upd"
+                },
+                true,
+            ),
+        };
+        let (del_fn, del_defer) = action(fk.del_action, true);
+        let (upd_fn, upd_defer) = action(fk.upd_action, false);
+        let trigs = [
+            (
+                fk.pkrel,
+                fk.relid,
+                "RI_ConstraintTrigger_a",
+                del_fn,
+                DELETE,
+                del_defer,
+            ),
+            (
+                fk.pkrel,
+                fk.relid,
+                "RI_ConstraintTrigger_a",
+                upd_fn,
+                UPDATE,
+                upd_defer,
+            ),
+            (
+                fk.relid,
+                fk.pkrel,
+                "RI_ConstraintTrigger_c",
+                "RI_FKey_check_ins",
+                INSERT,
+                true,
+            ),
+            (
+                fk.relid,
+                fk.pkrel,
+                "RI_ConstraintTrigger_c",
+                "RI_FKey_check_upd",
+                UPDATE,
+                true,
+            ),
+        ];
+        for (on, other, tname, func, event, defer) in trigs {
+            let t = crate::NewTrigger {
+                relid: on,
+                name: tname.into(),
+                funcoid: snap.proc_named(func),
+                tgtype: ROW | event,
+                constrrelid: other,
+                deferrable: defer && fk.deferrable,
+                initdeferred: defer && fk.initdeferred,
+                internal_for: con,
+                constrindid: fk.index,
+                ..Default::default()
+            };
+            snap = snap.create_trigger(x, &t)?.1;
+            x.command_counter_increment()?;
+        }
+        Ok((con, snap))
+    }
+
     /// Change a constraint's inheritance state and flags (what merging a
     /// definition into an existing constraint does).
     pub fn set_constraint_state(
@@ -181,6 +391,14 @@ impl CatalogSnapshot {
             .ok_or_else(|| crate::lookup_failed(con))?
             .clone();
         let mut rows = self.rows.clone();
+        if c.contype == b'f' {
+            // the RI triggers on both tables (internal to the constraint)
+            let trigs: Vec<Oid> = (self.rows.trigger.iter())
+                .filter(|t| t.tgconstraint == con)
+                .map(|t| t.oid)
+                .collect();
+            self.delete_triggers(x, &mut rows, &trigs, &[])?;
+        }
         self.remove_constraint(x, &mut rows, con)?;
         if c.contype == b'c' {
             self.update_class(x, &mut rows, c.conrelid, |r, e| {
@@ -188,7 +406,7 @@ impl CatalogSnapshot {
             })?;
         }
         let snap = CatalogSnapshot::new(self.db, rows);
-        if c.conindid != 0 {
+        if c.conindid != 0 && c.contype != b'f' {
             return snap.drop_index(x, c.conindid);
         }
         Ok(snap)

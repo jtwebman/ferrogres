@@ -1751,7 +1751,16 @@ fn copy_from(
                 crate::indexcmds::insert_entries(&ecx, loc, &indexes, &row, tid)?;
             }
             if let Some(rt) = &trigs {
-                after.add(&ecx, rt, ROW, INSERT, None, Some(&row), None)?;
+                after.add(
+                    &ecx,
+                    rt,
+                    ROW,
+                    INSERT,
+                    None,
+                    Some(&row),
+                    None,
+                    (None, Some(tid)),
+                )?;
             }
             processed += 1;
         }
@@ -1774,7 +1783,7 @@ fn copy_from(
         return Err(program_failed(stmt.filename.as_deref().unwrap_or(""), st));
     }
     if let Some(rt) = &trigs {
-        after.add(&ecx, rt, 0, INSERT, None, None, None)?;
+        after.add(&ecx, rt, 0, INSERT, None, None, None, (None, None))?;
     }
     after.fire(&ecx)?;
     if num_errors > 0 && o.log_verbosity >= 1 {

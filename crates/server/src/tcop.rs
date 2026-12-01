@@ -639,8 +639,11 @@ impl Session {
                     self.xact.end_implicit();
                 }
                 self.finish_xact_command()?;
+                // raised by deferred triggers at commit
+                self.send_notices(out);
             } else if matches!(raw.stmt, Stmt::Transaction(_)) {
                 self.finish_xact_command()?;
+                self.send_notices(out);
             } else {
                 self.xact.command_counter_increment()?;
                 // Each statement of the string gets its own timeout.
@@ -1570,6 +1573,7 @@ impl Session {
         }
         if matches!(raw.stmt, Stmt::Transaction(_)) {
             self.finish_xact_command()?;
+            self.send_notices(out);
         } else {
             self.xact.command_counter_increment()?;
             self.xact.pipelining = true;

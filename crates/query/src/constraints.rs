@@ -6,7 +6,7 @@
 //! `ATExecValidateConstraint`). The rows are written by `catalog`'s
 //! constraint module and the indexes by [`crate::indexcmds`].
 //!
-//! Not here: FOREIGN KEY and EXCLUDE constraints, NOT ENFORCED CHECKs'
+//! FOREIGN KEYs are [`crate::fkeys`]. Not here: EXCLUDE constraints, NOT ENFORCED CHECKs'
 //! effects beyond the catalog flag, deferred checking (DEFERRABLE is stored;
 //! a unique violation is always reported at once and there is no
 //! `unique_key_recheck` trigger), partitioned tables.
@@ -611,9 +611,7 @@ pub(crate) fn collect_table(
     match c.contype {
         ConstrType::Check => out.checks.push(c.clone()),
         ConstrType::Primary | ConstrType::Unique => out.index_cons.push(c.clone()),
-        ConstrType::Foreign => {
-            return Err(cx.pos(not_supported("FOREIGN KEY constraints"), c.location));
-        }
+        ConstrType::Foreign => out.fkeys.push(c.clone()),
         ConstrType::Exclusion => {
             return Err(cx.pos(not_supported("exclusion constraints"), c.location));
         }
@@ -627,11 +625,12 @@ pub(crate) fn collect_table(
 pub(crate) struct TableConstraints {
     pub checks: Vec<ast::Constraint>,
     pub index_cons: Vec<ast::Constraint>,
+    pub fkeys: Vec<ast::Constraint>,
 }
 
 /// Sort a column's (attribute-folded) constraints into `out`.
 pub(crate) fn collect_column(
-    cx: &Cx,
+    _cx: &Cx,
     col: &str,
     cons: &[ast::Constraint],
     out: &mut TableConstraints,
@@ -644,9 +643,7 @@ pub(crate) fn collect_column(
                 c.keys = vec![col.to_string()];
                 out.index_cons.push(c);
             }
-            ConstrType::Foreign => {
-                return Err(cx.pos(not_supported("FOREIGN KEY constraints"), c.location));
-            }
+            ConstrType::Foreign => out.fkeys.push(crate::fkeys::column_fk(col, c)),
             _ => {}
         }
     }
@@ -1060,6 +1057,12 @@ pub(crate) fn validate_constraint(
     }
     if con.convalidated {
         return Ok(cat);
+    }
+    if con.contype == b'f' {
+        crate::fkeys::validate(ctx, &cat, con.oid)?;
+        let next = cat.validate_constraint(ctx.xact, con.oid)?;
+        ctx.xact.command_counter_increment()?;
+        return Ok(next);
     }
     if con.contype != b'c' {
         return Err(not_supported(

@@ -354,12 +354,16 @@ fn check_one(cat: &CatalogSnapshot, role: Oid, p: &RelPerm) -> bool {
 
 /// `ExecCheckPermissions` and the EXECUTE checks of function calls.
 pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
-    if ctx.superuser {
+    check_as(ctx.catalog, ctx.role, ctx.superuser, p)
+}
+
+/// [`check`] for role `role`.
+pub fn check_as(cat: &CatalogSnapshot, role: Oid, superuser: bool, p: &Perms) -> Result<()> {
+    if superuser {
         return Ok(());
     }
-    let cat = ctx.catalog;
     for r in &p.rels {
-        if !check_one(cat, ctx.role, r) {
+        if !check_one(cat, role, r) {
             let rel = cat.rel(r.relid);
             return Err(aclcheck_error(
                 relkind_objtype(rel.map_or(b'r', |r| r.relkind)),
@@ -368,7 +372,7 @@ pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
         }
     }
     for &(f, agg) in &p.funcs {
-        if !cat.object_aclcheck(PG_PROC_RELID, f, ctx.role, ACL_EXECUTE) {
+        if !cat.object_aclcheck(PG_PROC_RELID, f, role, ACL_EXECUTE) {
             let name = cat.proc(f).map_or("", |p| p.proname.as_str());
             return Err(aclcheck_error(
                 if agg {
