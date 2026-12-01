@@ -220,7 +220,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: cases from `arrays.sql` for int/text arrays match stock.
 
 ### P1-21 types — LIKE/pattern and most-used missing builtins
-- status: doing (agent p1-builtins)
+- status: done (top-300 list mostly needs other types; see BUILTINS_TODO.md)
 - deps: P1-7
 - owns: crates/types
 - do: textlike/textnlike/like_escape, ILIKE, `~` regex (needs a Postgres-compatible regex engine — Spencer's, `src/backend/regex`; decide: port it or find a compatible approach; ask under Questions before adding a dependency), then the most-used missing builtins ranked by how often regression files call them (use the catalog's unimplemented list + a grep of `upstream/src/test/regress/sql`).
@@ -248,7 +248,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numeric columns round-trip through INSERT/SELECT matching stock.
 
 ### P1-28 types — date/time
-- status: todo
+- status: doing (agent p1-datetime)
 - deps: P1-6
 - owns: crates/types (datetime modules)
 - do: date, time, timetz, timestamp, timestamptz, interval (`datetime.c`, `date.c`, `timestamp.c`, `formatting.c` later): input parsing in all DateStyles, output per DateStyle/IntervalStyle, time zones (read `share/timezone` tzdata like stock; `PGTZ`/`TimeZone` guc), arithmetic, `now()`/`CURRENT_*` (transaction start time from the xact), `extract`/`date_part`/`date_trunc`, exact errors. On-disk format = stock (int64 µs, int32 days, interval struct).
@@ -274,6 +274,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (Query/RTE node read/write, rewriter), crates/catalog
 - do: CREATE VIEW storing `pg_rewrite.ev_action` identical to stock, view expansion in the rewriter (`rewriteHandler.c`), so system views (pg_tables, pg_settings, pg_stats…) work.
 - done when: selecting from `pg_tables`, `pg_views`, `pg_settings` matches stock.
+
+### P1-32 regex — port Spencer's engine
+- status: todo
+- deps: P1-6
+- owns: crates/regex (new), crates/types (regexp.c SQL functions)
+- do: faithful port of `src/backend/regex` (~9.9k C lines w/o comments): index-based NFA arenas, color map, lazy DFA cache, backtracking only for backrefs, ARE/ERE/BRE flavors, exact error texts; per-session compiled-regex cache (upstream keeps 32); then `regexp.c` (`~`, `~*`, `regexp_match/matches/replace/split_*`, `substring(... similar ...)`). Tests: `src/test/modules/test_regex` cases + random differential runs vs stock. Est. 6–8k Rust lines.
+- done when: test_regex's cases pass and `~` cases in strings.out match.
+
+### P1-33 query — function call machinery: non-strict, variadic "any", SRFs, session functions
+- status: todo
+- deps: P1-8
+- owns: crates/query
+- do: non-strict builtins and NULL-returning ones (`scale`, `concat`, `concat_ws`, `num_nulls`, `quote_nullable`); variadic `"any"` (`format` via `types::text_format`); set-returning functions in FROM and in the target list (`generate_series` first — 113 files — then `unnest`, `string_to_table`; ProjectSet semantics); session/catalog functions: `pg_input_is_valid`/`pg_input_error_info` (48 files), `current_setting`/`set_config`, `current_database`, `version`, `pg_backend_pid`, `random`/`setseed` (per-session PRNG matching stock's algorithm).
+- done when: stock-comparison tests for each family match.
+
+### P1-34 types — to_char / to_number (formatting.c)
+- status: todo
+- deps: P1-23, P1-28
+- owns: crates/types (formatting module)
+- do: `formatting.c` (~6k lines): numeric/int/float/timestamp/interval to_char, to_number, to_date, to_timestamp, exact errors.
+- done when: to_char/to_number cases in numeric.out, int8.out, horology.out match.
+
+### P1-35 types — geometric types
+- status: todo
+- deps: P1-6
+- owns: crates/types (geo module)
+- do: point, lseg, line, box, path, polygon, circle (`geo_ops.c`, `geo_spgist` later): I/O, operators, functions, exact float formatting.
+- done when: point/lseg/line/box/path/polygon/circle/geometry .out cases match.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -335,6 +363,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-21 types: +265 builtins (2,939 → 2,674 unimplemented): LIKE/ILIKE/escape, most string fns, bytea type + fns + encode/decode, sha*/crc32c, all float math, hash fns, pg_size_*. `crates/types/BUILTINS_TODO.md` (ranked top 300, regenerate with `rank_builtins.py`). 300k random diff cases vs stock match. `types` depends on `parser` (keyword list for quote_ident). bt*cmp return raw byte difference like stock on macOS. gamma/lgamma/erf skipped (need libm port). Query-side needs → P1-33. Regex → P1-32.
 - P1-15 `query::nodes` read/out: 99/99 stored trees in a stock cluster round-trip byte-identical; our adbin = stock's for 40 defaults; pg_depend for defaults matches. Defaults applied on INSERT/UPDATE, function default args, CHECK enforcement on existing constraints. Collation fields now assigned (`analyze/collate.rs`). Gaps: now()/SQL value fns can be stored but not evaluated (P1-28), sequences (P1-29), CHECK creation (P1-30), views (P1-31).
 - P1-24 writes end to end: real storage transactions behind the server's xact hooks (RC snapshot per stmt, RR/SER per xact), INSERT/UPDATE/DELETE (+RETURNING, FROM/USING, assignment coercion, NOT NULL errors with DETAIL), CREATE/DROP TABLE with stock errors/notices, shared snapshot swap at commit, shutdown checkpoint on SIGINT/SIGTERM. `writes.sql` 129 stmts 0 diffs. SAVEPOINT ok; ROLLBACK TO errors if it would need to undo writes (P2-7). Gaps: non-NULL defaults (P1-15), indexed tables (P2-4), waits/EPQ (P2-5), SERIALIZABLE = RR, no catalog locks. Direct metric: 5,957 leading lines.
 - P1-23 `types::numeric`: on-disk bytes identical to stock; all 939 runnable numeric.out stmts + 552/552 numeric_big pass; ~1.1M randomized diff cases vs stock, 0 differ (`numeric_diff` test, `--ignored`). `NumericAggState` for sum/avg/variance (P1-17 should call it directly). `make_const` now builds real numerics. Not done: to_char/to_number, sortsupport.
