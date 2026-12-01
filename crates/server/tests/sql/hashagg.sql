@@ -78,3 +78,14 @@ select count(*) from (select distinct k % 77 from hb) s;
 set enable_hashagg = off;
 explain (costs off) select distinct a from ha;
 reset enable_hashagg;
+-- hashed UNION
+explain select a from ha union select d from ha;
+select a from ha union select d from ha where d < 20;
+select b from ha union select t from hb where k < 30;
+select a, b from ha union select k, t from hb where k < 15;
+explain (costs off) select a from ha union select k from hb union select 7;
+select a from ha union select k from hb where k < 12 union select 7;
+select * from (select c from ha union select a from ha) s;
+set enable_hashagg = off;
+select a from ha union select d from ha where d < 15;
+reset enable_hashagg;

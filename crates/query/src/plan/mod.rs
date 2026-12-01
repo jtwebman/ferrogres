@@ -1648,39 +1648,7 @@ impl Planner<'_, '_> {
                         nulls_first: false,
                     })
                     .collect::<Vec<_>>();
-                let (nbuckets, partitions) = match self.estimator() {
-                    Some(est) => {
-                        let e = est.est(&plan, LVL);
-                        let ngroups = if q.has_aggs
-                            || !q.group_clause.is_empty()
-                            || q.having_qual.is_some()
-                        {
-                            e.rows
-                        } else {
-                            est.groups(&plan, LVL, group.iter().map(|k| k.col), e.rows)
-                        };
-                        let entry = est.hash_entry_size(&[], e.width);
-                        (
-                            est.cp.hashagg_buckets(entry, ngroups, 0),
-                            est.cp.hash_agg_set_limits(entry, ngroups).2,
-                        )
-                    }
-                    None => (200, 0),
-                };
-                cands.push((
-                    Plan::Agg {
-                        group,
-                        hashed: Some(AggHash {
-                            procs,
-                            nbuckets,
-                            partitions,
-                        }),
-                        aggs: Vec::new(),
-                        layout: Vec::new(),
-                        child: Box::new(plan.clone()),
-                    },
-                    Vec::new(),
-                ));
+                cands.push((self.hashed_distinct(plan.clone(), group, procs), Vec::new()));
             }
             if can_sort {
                 // DISTINCT ON sorts by the ORDER BY if that is longer.
@@ -1732,6 +1700,36 @@ impl Planner<'_, '_> {
             out.push(plan);
         }
         Ok(out)
+    }
+
+    /// A hashed Agg de-duplicating `child`'s rows on columns `group`
+    /// (DISTINCT, UNION): its output is its input's columns.
+    fn hashed_distinct(&self, child: Plan, group: Vec<SortKey>, procs: Vec<(Oid, Oid)>) -> Plan {
+        let (nbuckets, partitions) = match self.estimator() {
+            Some(est) => {
+                let e = est.est(&child, LVL);
+                let cols = group.iter().map(|k| k.col);
+                let ngroups = est.distinct_groups(&child, LVL, cols, e.rows);
+                let entry = est.hash_entry_size(&[], e.width);
+                (
+                    est.cp.hashagg_buckets(entry, ngroups, 0),
+                    est.cp.hash_agg_set_limits(entry, ngroups).2,
+                )
+            }
+            // ponytail: without costs, the default group estimate.
+            None => (200, 0),
+        };
+        Plan::Agg {
+            group,
+            hashed: Some(AggHash {
+                procs,
+                nbuckets,
+                partitions,
+            }),
+            aggs: Vec::new(),
+            layout: Vec::new(),
+            child: Box::new(child),
+        }
     }
 
     /// An estimator of this level's plans (with costs only).
@@ -2126,13 +2124,44 @@ impl Planner<'_, '_> {
             if op.all {
                 return Ok(plan);
             }
-            let keys = self.set_op_keys(op)?;
-            return Ok(Plan::Unique {
-                keys: keys.clone(),
-                child: Box::new(Plan::Sort {
-                    keys,
-                    child: Box::new(plan),
-                }),
+            // generate_union_paths: hashed and sorted, the cheaper
+            let can_sort = op.group_clauses.iter().all(|c| c.sortop != 0);
+            let procs: Option<Vec<(Oid, Oid)>> = op
+                .group_clauses
+                .iter()
+                .map(|c| group_hash_procs(self.cat, c.eqop))
+                .collect();
+            let mut cands = Vec::new();
+            if let Some(procs) = procs
+                && (!can_sort || self.g.env.is_some())
+            {
+                let group = (0..op.group_clauses.len())
+                    .map(|col| SortKey {
+                        col,
+                        cmp_proc: 0,
+                        reverse: false,
+                        nulls_first: false,
+                    })
+                    .collect();
+                cands.push(self.hashed_distinct(plan.clone(), group, procs));
+            }
+            if can_sort || cands.is_empty() {
+                let keys = self.set_op_keys(op)?;
+                cands.insert(
+                    0,
+                    Plan::Unique {
+                        keys: keys.clone(),
+                        child: Box::new(Plan::Sort {
+                            keys,
+                            child: Box::new(plan),
+                        }),
+                    },
+                );
+            }
+            return Ok(if cands.len() == 1 {
+                cands.pop().unwrap()
+            } else {
+                self.cheapest_plan(cands)
             });
         }
         let keys = self.set_op_keys(op)?;

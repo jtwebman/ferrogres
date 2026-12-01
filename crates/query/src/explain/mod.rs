@@ -1835,12 +1835,12 @@ impl<'a> Estimator<'a> {
                         width: 0,
                     }
                 } else if hashed.is_some() {
-                    // cost_agg, AGG_HASHED; a DISTINCT over grouping takes
-                    // every row as distinct
-                    let ng = if layout.is_empty() && matches!(shown(child, lvl).p, Plan::Agg { .. }) {
-                        input.rows
+                    // cost_agg, AGG_HASHED
+                    let cols = group.iter().map(|k| k.col);
+                    let ng = if layout.is_empty() {
+                        self.distinct_groups(child, lvl, cols, input.rows)
                     } else {
-                        self.groups(child, lvl, group.iter().map(|k| k.col), input.rows)
+                        self.groups(child, lvl, cols, input.rows)
                     };
                     let startup = input.total
                         + trans.startup
@@ -2229,6 +2229,25 @@ impl<'a> Estimator<'a> {
             }
         }
         cost::hash_agg_entry_size(aggs.len(), width, space)
+    }
+
+    /// The groups a de-duplication of `child`'s rows on `cols` expects:
+    /// every row distinct over grouping (`create_final_distinct_paths`) or
+    /// over a UNION's inputs (`generate_union_paths`), else
+    /// `estimate_num_groups`.
+    pub(crate) fn distinct_groups(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        cols: impl Iterator<Item = usize>,
+        input_rows: f64,
+    ) -> f64 {
+        let sh = shown(child, lvl);
+        match sh.p {
+            Plan::Agg { .. } if sh.lvl == lvl => input_rows,
+            Plan::Append { children, .. } if children.len() > 1 => input_rows,
+            _ => self.groups(child, lvl, cols, input_rows),
+        }
     }
 
     /// `estimate_num_groups` over output columns `cols` of `child`.
