@@ -45,6 +45,8 @@ pub enum ExprState {
     NextValue(Oid, Oid),
     /// A function from [`super::funcs`].
     Native(Box<NativeCall>),
+    /// A record-returning function outside FROM: its (single) row.
+    RowCall(Box<SetCall>),
     Distinct(Builtin, Box<[ExprState; 2]>),
     NullIf(Builtin, Box<[ExprState; 2]>),
     ScalarArrayOp {
@@ -182,6 +184,59 @@ pub struct SetCall {
     pub collation: Oid,
     /// The FROM item's column definition list (functions returning `record`).
     pub coldefs: Vec<(String, Oid, i32)>,
+    /// Outside FROM, a row of columns is one composite value: how to form it.
+    pub form: Option<std::sync::Arc<RowForm>>,
+    /// Called outside FROM (see [`FnCx::scalar`]).
+    pub scalar: bool,
+}
+
+/// How a function's result row becomes one composite datum.
+pub struct RowForm {
+    typid: Oid,
+    desc: Vec<storage::heap::Attr>,
+    trailer: Vec<u8>,
+}
+
+impl SetCall {
+    /// Make the call give one composite value per row (a function
+    /// returning a named composite type or OUT parameters, used outside FROM).
+    pub fn make_record(&mut self, cat: &CatalogSnapshot, f: &FuncExpr) -> Result<()> {
+        use super::record;
+        self.scalar = true;
+        if let SetImpl::Native(_) = self.f
+            && cat
+                .proc(f.funcid)
+                .is_some_and(|p| super::jsonfuncs::forms_own_record(&p.prosrc))
+        {
+            return Ok(());
+        }
+        let typid = f.funcresulttype;
+        let desc = if cat.typ(typid).is_some_and(|t| t.typrelid != 0) {
+            record::named_desc(cat, typid)?
+        } else if typid == catalog::pseudo::RECORD {
+            let Some(p) = cat.proc(f.funcid) else {
+                return Ok(());
+            };
+            let (Some(modes), Some(types)) = (&p.proargmodes, &p.proallargtypes) else {
+                return Ok(());
+            };
+            modes
+                .iter()
+                .zip(types)
+                .filter(|(m, _)| matches!(m, b'o' | b'b' | b't'))
+                .map(|(_, &t)| record::attr_of_type(cat, t))
+                .collect()
+        } else {
+            return Ok(());
+        };
+        let trailer = record::trailer(cat, &desc);
+        self.form = Some(std::sync::Arc::new(RowForm {
+            typid,
+            desc,
+            trailer,
+        }));
+        Ok(())
+    }
 }
 
 impl SetCall {
@@ -197,22 +252,32 @@ impl SetCall {
         if self.strict && vals.iter().any(Option::is_none) {
             return Ok(Box::new(std::iter::empty()));
         }
-        let f = match &self.f {
-            SetImpl::Native(f) => f,
-            SetImpl::Sql(s) => {
-                let rows = s.rows(row, cx)?;
-                return Ok(Box::new(rows.into_iter().map(Ok)));
+        let rows: super::funcs::Rows = match &self.f {
+            SetImpl::Native(f) => {
+                let cx = FnCx {
+                    io,
+                    argtypes: &self.argtypes,
+                    rettype: self.rettype,
+                    variadic: self.variadic,
+                    collation: self.collation,
+                    coldefs: &self.coldefs,
+                    scalar: self.scalar,
+                };
+                f(&cx, &vals)?
             }
+            SetImpl::Sql(s) => Box::new(s.rows(row, cx)?.into_iter().map(Ok)),
         };
-        let cx = FnCx {
-            io,
-            argtypes: &self.argtypes,
-            rettype: self.rettype,
-            variadic: self.variadic,
-            collation: self.collation,
-            coldefs: &self.coldefs,
-        };
-        f(&cx, &vals)
+        Ok(match &self.form {
+            None => rows,
+            Some(rf) => {
+                let rf = rf.clone();
+                Box::new(rows.map(move |r| {
+                    Ok(vec![Some(super::record::form(
+                        rf.typid, &rf.desc, &rf.trailer, &r?,
+                    )?)])
+                }))
+            }
+        })
     }
 }
 
@@ -433,6 +498,8 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 variadic: f.funcvariadic,
                 collation: f.inputcollid,
                 coldefs: Vec::new(),
+                form: None,
+                scalar: false,
             });
         }
         _ => {
@@ -452,6 +519,8 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         variadic: f.funcvariadic,
         collation: f.inputcollid,
         coldefs: Vec::new(),
+        form: None,
+        scalar: false,
     })
 }
 
@@ -665,9 +734,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                     collation: f.inputcollid,
                 })),
                 Impl::Native(Native::Set(_)) => {
-                    return Err(crate::analyze::not_supported(
-                        "functions returning records outside FROM",
-                    ));
+                    let mut call = compile_set_call(cat, f, layout)?;
+                    call.make_record(cat, f)?;
+                    if call.form.is_none() && !matches!(call.f, SetImpl::Native(_)) {
+                        return Err(crate::analyze::not_supported(
+                            "functions returning records outside FROM",
+                        ));
+                    }
+                    ExprState::RowCall(Box::new(call))
                 }
             }
         }
@@ -993,6 +1067,10 @@ impl ExprState {
                     .expect("checked at compile time");
                 Some(r?.1)
             }
+            ExprState::RowCall(call) => match call.start(row, cx)?.next() {
+                Some(r) => r?.into_iter().next().flatten(),
+                None => None,
+            },
             ExprState::Native(n) => {
                 let mut vals = Vec::with_capacity(n.args.len());
                 for a in &n.args {
@@ -1009,6 +1087,7 @@ impl ExprState {
                     variadic: n.variadic,
                     collation: n.collation,
                     coldefs: &[],
+                    scalar: false,
                 };
                 (n.f)(&cx, &vals)?
             }

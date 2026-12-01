@@ -1210,7 +1210,7 @@ fn replace_srfs(e: &mut Expr, srfs: &[Expr], varno: usize) {
 /// first level runs the calls whose arguments have none, the next the
 /// calls over those, and so on; the projection reads their results. The
 /// projection's qual (WHERE or HAVING) filters the lowest level's input.
-fn project_set(cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
+fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     let Plan::Result {
         mut tlist,
         qual,
@@ -1233,13 +1233,6 @@ fn project_set(cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
             break;
         }
         let srfs: Vec<Expr> = found.into_iter().cloned().collect();
-        if srfs.iter().any(|e| {
-            e.typ() == catalog::pseudo::RECORD || cat.typ(e.typ()).is_some_and(|t| t.typrelid != 0)
-        }) {
-            return Err(crate::analyze::not_supported(
-                "set-returning functions returning rows in the target list",
-            ));
-        }
         for e in tlist.iter_mut() {
             replace_srfs(e, &srfs, varno);
         }

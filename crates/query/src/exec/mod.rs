@@ -610,7 +610,11 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             let srfs = srfs
                 .iter()
                 .map(|e| match e {
-                    crate::nodes::Expr::Func(f) => expr::compile_set_call(cat, f, &l),
+                    crate::nodes::Expr::Func(f) => {
+                        let mut c = expr::compile_set_call(cat, f, &l)?;
+                        c.make_record(cat, f)?;
+                        Ok(c)
+                    }
                     _ => unreachable!("ProjectSet item is not a function call"),
                 })
                 .collect::<Result<_>>()?;

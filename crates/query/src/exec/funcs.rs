@@ -29,6 +29,8 @@ pub struct FnCx<'a, 'b> {
     /// The FROM item's column definition list (name, type, typmod) when
     /// the function returns `record`.
     pub coldefs: &'a [(String, Oid, i32)],
+    /// A record-returning function called outside FROM: one composite value.
+    pub scalar: bool,
 }
 
 impl<'b> FnCx<'_, 'b> {

@@ -577,7 +577,7 @@ fn populate_field(
         return populate_scalar(io, typid, typmod, js);
     }
     if is_array {
-        return populate_array(io, typid, colname, js);
+        return populate_array(io, typid, typmod, colname, js);
     }
     populate_composite(io, typid, js, default).map(Some)
 }
@@ -590,14 +590,17 @@ fn malformed_array() -> PgError {
 }
 
 /// `populate_array`.
-fn populate_array(io: &IoCx, typid: Oid, colname: &str, js: &Js) -> Result<Option<Datum>> {
+fn populate_array(
+    io: &IoCx,
+    typid: Oid,
+    typmod: i32,
+    colname: &str,
+    js: &Js,
+) -> Result<Option<Datum>> {
     let et = io.cat.element_type(typid);
-    let expected = || {
-        error!(sqlstate::INVALID_TEXT_REPRESENTATION, "expected JSON array")
-            .hint("See the value of key \"%s\".", errors::args![colname])
-    };
     if !js.is_array() {
-        return Err(expected());
+        return Err(error!(sqlstate::INVALID_TEXT_REPRESENTATION, "expected JSON array")
+            .hint("See the value of key \"%s\".", errors::args![colname]));
     }
     // The nesting depth is that of the first elements.
     let mut ndims = 1;
@@ -606,49 +609,63 @@ fn populate_array(io: &IoCx, typid: Oid, colname: &str, js: &Js) -> Result<Optio
         ndims += 1;
         cur = cur.remove(0).elements()?;
     }
-    let mut dims: Vec<i32> = vec![-1; ndims];
-    let mut items = Vec::new();
-    fn walk(
-        io: &IoCx,
+    struct W<'a, 'b> {
+        io: &'a IoCx<'b>,
         et: Oid,
-        colname: &str,
-        js: &Js,
-        level: usize,
-        dims: &mut Vec<i32>,
-        items: &mut Vec<Option<Datum>>,
-    ) -> Result<()> {
+        typmod: i32,
+        colname: &'a str,
+        dims: Vec<i32>,
+        items: Vec<Option<Datum>>,
+        path: Vec<i32>,
+    }
+    fn walk(w: &mut W, js: &Js, level: usize) -> Result<()> {
         let els = js.elements()?;
         let n = els.len() as i32;
-        if dims[level] == -1 {
-            dims[level] = n;
-        } else if dims[level] != n {
+        if w.dims[level] == -1 {
+            w.dims[level] = n;
+        } else if w.dims[level] != n {
             return Err(malformed_array());
         }
-        for e in &els {
-            if level + 1 < dims.len() {
+        for (i, e) in els.iter().enumerate() {
+            w.path.truncate(level);
+            w.path.push(i as i32);
+            if level + 1 < w.dims.len() {
                 if !e.is_array() {
-                    return Err(malformed_array());
+                    let idx: String = w.path.iter().map(|i| format!("[{i}]")).collect();
+                    return Err(error!(
+                        sqlstate::INVALID_TEXT_REPRESENTATION,
+                        "expected JSON array"
+                    )
+                    .hint(
+                        "See the array element %s of key \"%s\".",
+                        errors::args![idx.as_str(), w.colname],
+                    ));
                 }
-                walk(io, et, colname, e, level + 1, dims, items)?;
+                walk(w, e, level + 1)?;
             } else {
-                if e.is_array() && io.cat.element_type(et) == 0 && !e.is_string() {
-                    return Err(malformed_array());
-                }
-                items.push(populate_field(io, et, -1, colname, e, None)?);
+                let v = populate_field(w.io, w.et, w.typmod, w.colname, e, None)?;
+                w.items.push(v);
             }
         }
         Ok(())
     }
-    walk(io, et, colname, js, 0, &mut dims, &mut items)?;
-    if items.is_empty() {
-        dims = vec![0];
-    }
+    let mut w = W {
+        io,
+        et,
+        typmod,
+        colname,
+        dims: vec![-1; ndims],
+        items: Vec::new(),
+        path: Vec::new(),
+    };
+    walk(&mut w, js, 0)?;
     let e = typeio::elem_info(io.cat, et)?;
+    let empty = w.items.is_empty();
     let a = Array {
         elemtype: et,
-        lbounds: vec![1; dims.len()],
-        dims: if items.is_empty() { vec![] } else { dims },
-        items,
+        lbounds: vec![1; if empty { 0 } else { w.dims.len() }],
+        dims: if empty { vec![] } else { w.dims },
+        items: w.items,
     };
     a.build(&e).map(Some)
 }
@@ -661,52 +678,86 @@ fn populate_composite(
     defaultval: Option<&Datum>,
 ) -> Result<Datum> {
     let fields = js.object("populate_composite")?;
-    populate_record_value(io, typid, defaultval, &fields)
+    let row = RowDesc::of(io, typid, defaultval)?;
+    populate_record_value(io, &row, defaultval, &fields)
 }
 
-fn composite_typ(io: &IoCx, typid: Oid, defaultval: Option<&Datum>) -> Result<Oid> {
-    if typid != RECORD {
-        return Ok(typid);
-    }
-    defaultval
-        .and_then(record::type_of)
-        .filter(|t| *t != RECORD)
-        .ok_or_else(|| {
-            let _ = io;
-            error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "could not determine row type for result of %s", "json_populate_record"
-            )
-            .hint(
-                "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.",
-                vec![],
-            )
+/// The columns of the record being populated.
+struct RowDesc {
+    /// The composite type (or `record`) the result is formed as.
+    typ: Oid,
+    desc: Vec<storage::heap::Attr>,
+    mods: Vec<i32>,
+    /// The domain the result must satisfy, if the declared type was one.
+    domain: Oid,
+}
+
+impl RowDesc {
+    fn of(io: &IoCx, declared: Oid, base: Option<&Datum>) -> Result<RowDesc> {
+        let cat = io.cat;
+        let typ = cat.base_type(declared);
+        let domain = if typ != declared { declared } else { 0 };
+        if typ == RECORD {
+            // The columns come from the value passed in.
+            let d = base.ok_or_else(|| undetermined("populate_composite"))?;
+            let mut desc = record::deform(cat, d)?.desc;
+            for (i, a) in desc.iter_mut().enumerate() {
+                if a.name.is_empty() {
+                    a.name = format!("f{}", i + 1);
+                }
+            }
+            let mods = vec![-1; desc.len()];
+            return Ok(RowDesc {
+                typ,
+                desc,
+                mods,
+                domain,
+            });
+        }
+        let desc = record::named_desc(cat, typ)?;
+        let relid = cat.typ(typ).map_or(0, |t| t.typrelid);
+        let mods = cat.columns(relid).iter().map(|a| a.atttypmod).collect();
+        Ok(RowDesc {
+            typ,
+            desc,
+            mods,
+            domain,
         })
+    }
 }
 
-/// `populate_record`: a composite value of `typid` from the object's fields.
+fn undetermined(funcname: &str) -> PgError {
+    PgError::new(
+        errors::Severity::Error,
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "could not determine row type for result of %s",
+        errors::args![funcname],
+    )
+    .hint(
+        "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.",
+        vec![],
+    )
+}
+
+/// `populate_record`: a composite value from the object's fields.
 fn populate_record_value(
     io: &IoCx,
-    typid: Oid,
+    row: &RowDesc,
     defaultval: Option<&Datum>,
     fields: &[(String, Js)],
 ) -> Result<Datum> {
-    let typid = composite_typ(io, typid, defaultval)?;
     if let Some(d) = defaultval
         && fields.is_empty()
     {
         return Ok(d.clone());
     }
     let cat = io.cat;
-    let desc = record::named_desc(cat, typid)?;
-    let relid = cat.typ(typid).map_or(0, |t| t.typrelid);
-    let mods: Vec<i32> = cat.columns(relid).iter().map(|a| a.atttypmod).collect();
     let mut vals: Vec<Option<Datum>> = match defaultval {
         Some(d) => record::deform(cat, d)?.vals,
-        None => vec![None; desc.len()],
+        None => vec![None; row.desc.len()],
     };
     let null = Js::V(Jv::Null);
-    for (i, at) in desc.iter().enumerate() {
+    for (i, at) in row.desc.iter().enumerate() {
         if at.typid == 0 {
             vals[i] = None;
             continue;
@@ -719,42 +770,72 @@ fn populate_record_value(
         vals[i] = populate_field(
             io,
             at.typid,
-            mods.get(i).copied().unwrap_or(-1),
+            row.mods.get(i).copied().unwrap_or(-1),
             &at.name,
             f.unwrap_or(&null),
             cur.as_ref(),
         )?;
     }
-    record::form(typid, &desc, &record::trailer(cat, &desc), &vals)
+    let d = record::form(row.typ, &row.desc, &record::trailer(cat, &row.desc), &vals)?;
+    if row.domain != 0 {
+        super::expr::domain_check(io, row.domain, Some(d.clone()))?;
+    }
+    Ok(d)
 }
 
 /// The columns a record-returning call fills: the FROM item's column
-/// definition list, or the columns of the named result type.
+/// definition list, or the columns of a record type.
 enum Target {
     Coldefs(Vec<(String, Oid, i32)>),
-    Typ(Oid),
+    Row(RowDesc),
 }
 
+/// `get_record_type_from_argument` / `get_record_type_from_query`.
 fn target(cx: &FnCx, funcname: &str, base: Option<&Datum>) -> Result<Target> {
+    let io = cx.io;
+    let cat = io.cat;
+    if cx.rettype == RECORD
+        && let Some(b) = base
+    {
+        let row = RowDesc::of(io, RECORD, Some(b))?;
+        if !cx.coldefs.is_empty() {
+            // the executor's check of the returned row against the query's
+            let n = row.desc.len();
+            if n != cx.coldefs.len() {
+                let e = error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "function return row and query-specified return row do not match"
+                );
+                let args = errors::args![n as i32, cx.coldefs.len() as i32];
+                return Err(if n == 1 {
+                    e.detail("Returned row contains %d attribute, but query expects %d.", args)
+                } else {
+                    e.detail("Returned row contains %d attributes, but query expects %d.", args)
+                });
+            }
+            for (i, (a, c)) in row.desc.iter().zip(cx.coldefs).enumerate() {
+                if a.typid != c.1 {
+                    let name = |t| crate::analyze::format_type_be(cat, io.sp, t);
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "function return row and query-specified return row do not match"
+                    )
+                    .detail(
+                        "Returned type %s at ordinal position %d, but query expects %s.",
+                        errors::args![name(a.typid), (i + 1) as i32, name(c.1)],
+                    ));
+                }
+            }
+        }
+        return Ok(Target::Row(row));
+    }
     if !cx.coldefs.is_empty() {
         return Ok(Target::Coldefs(cx.coldefs.to_vec()));
     }
-    let t = if cx.rettype == RECORD {
-        base.and_then(record::type_of).filter(|t| *t != RECORD)
-    } else {
-        Some(cx.rettype)
-    };
-    match t {
-        Some(t) => Ok(Target::Typ(t)),
-        None => Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "could not determine row type for result of %s", funcname
-        )
-        .hint(
-            "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.",
-            vec![],
-        )),
+    if cx.rettype == RECORD {
+        return Err(undetermined(funcname));
     }
+    RowDesc::of(io, cx.rettype, None).map(Target::Row)
 }
 
 fn input_js(a: &[Option<Datum>], i: usize, is_jsonb: bool) -> Result<Js> {
@@ -766,13 +847,15 @@ fn input_js(a: &[Option<Datum>], i: usize, is_jsonb: bool) -> Result<Js> {
     })
 }
 
-/// One output row for `fields`.
+/// One output row for `fields`: the record's columns, or (`scalar`) the
+/// record itself.
 fn record_row(
-    io: &IoCx,
+    cx: &FnCx,
     t: &Target,
     base: Option<&Datum>,
     fields: &[(String, Js)],
 ) -> Result<Row> {
+    let io = cx.io;
     match t {
         Target::Coldefs(cols) => {
             let null = Js::V(Jv::Null);
@@ -783,20 +866,28 @@ fn record_row(
                 })
                 .collect()
         }
-        Target::Typ(typ) => {
-            let d = populate_record_value(io, *typ, base, fields)?;
-            Ok(record::deform(io.cat, &d)?.vals)
+        Target::Row(row) => {
+            let d = populate_record_value(io, row, base, fields)?;
+            if cx.scalar {
+                Ok(vec![Some(d)])
+            } else {
+                Ok(record::deform(io.cat, &d)?.vals)
+            }
         }
     }
 }
 
-fn width(io: &IoCx, t: &Target) -> usize {
-    match t {
+/// The row for a NULL JSON argument: the base record, or NULL.
+fn null_row(cx: &FnCx, t: &Target, base: Option<&Datum>) -> Result<Row> {
+    let n = match t {
         Target::Coldefs(c) => c.len(),
-        Target::Typ(typ) => io
-            .cat
-            .columns(io.cat.typ(*typ).map_or(0, |t| t.typrelid))
-            .len(),
+        Target::Row(r) => r.desc.len(),
+    };
+    match (base, cx.scalar) {
+        (Some(b), true) => Ok(vec![Some(b.clone())]),
+        (None, true) => Ok(vec![None]),
+        (Some(b), false) => Ok(record::deform(cx.io.cat, b)?.vals),
+        (None, false) => Ok(vec![None; n]),
     }
 }
 
@@ -811,16 +902,12 @@ fn populate_record(cx: &FnCx, a: &[Option<Datum>], is_jsonb: bool, have_base: bo
     let base = if have_base { a[0].as_ref() } else { None };
     let t = target(cx, funcname, base)?;
     let ji = usize::from(have_base);
-    let io = cx.io;
     let row = match &a[ji] {
-        None => match base {
-            Some(b) => record::deform(io.cat, b)?.vals,
-            None => vec![None; width(io, &t)],
-        },
+        None => null_row(cx, &t, base)?,
         Some(_) => {
             let js = input_js(a, ji, is_jsonb)?;
             let fields = js.object("populate_composite")?;
-            record_row(io, &t, base, &fields)?
+            record_row(cx, &t, base, &fields)?
         }
     };
     rows([row])
@@ -869,11 +956,8 @@ fn populate_recordset(
         };
         if !is_obj {
             if e.is_null() && !is_jsonb {
-                // a JSON null element gives an all-NULL row
-                out.push(match base {
-                    Some(b) => record::deform(cx.io.cat, b)?.vals,
-                    None => vec![None; width(cx.io, &t)],
-                });
+                // a JSON null element gives a row from the base record
+                out.push(null_row(cx, &t, base)?);
                 continue;
             }
             return Err(param_err(
@@ -882,7 +966,18 @@ fn populate_recordset(
             ));
         }
         let fields = e.object("populate_composite")?;
-        out.push(record_row(cx.io, &t, base, &fields)?);
+        out.push(record_row(cx, &t, base, &fields)?);
     }
     rows(out)
+}
+
+/// Functions that give a whole record when called outside FROM.
+pub fn forms_own_record(prosrc: &str) -> bool {
+    matches!(
+        prosrc,
+        "json_populate_record"
+            | "jsonb_populate_record"
+            | "json_populate_recordset"
+            | "jsonb_populate_recordset"
+    )
 }
