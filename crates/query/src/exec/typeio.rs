@@ -29,13 +29,26 @@ pub mod oid {
     pub const REGTYPE: Oid = 2206;
     pub const PG_LSN: Oid = 3220;
     pub const XID8: Oid = 5069;
+    pub const VOID: Oid = 2278;
 }
 
-/// What a session's I/O needs besides the value.
+/// What a session's I/O needs besides the value. Functions that read
+/// session state find it in `env` (`None` during parse analysis, which
+/// evaluates nothing).
 pub struct IoCx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub sp: &'a SearchPath,
     pub cfg: OutputConfig,
+    pub env: Option<Env<'a>>,
+}
+
+/// The session behind a running query.
+#[derive(Clone, Copy)]
+pub struct Env<'a> {
+    pub guc: &'a dyn crate::GucCell,
+    pub session: &'a crate::Session,
+    /// The current user.
+    pub role: Oid,
 }
 
 fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors::PgError {
@@ -76,6 +89,7 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
     }
     Ok(match typ {
         XID | CID => d.as_oid().to_string(),
+        VOID => String::new(),
         XID8 => (d.word()).to_string(),
         TID => {
             let b = d.as_bytes();

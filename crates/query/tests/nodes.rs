@@ -264,6 +264,9 @@ fn node_trees_match_stock() {
     let role = cat.authid_by_name("postgres").unwrap().oid;
     let public = cat.namespace_by_name("public").unwrap().oid;
     let flag = AtomicBool::new(false);
+    let mut gucs = guc::Guc::new();
+    let guc = std::cell::RefCell::new(&mut gucs);
+    let session = query::Session::new(1);
     let xact = storage::Transaction::start(&cluster);
     let mut owned: Option<CatalogSnapshot> = None;
     for (i, cols) in TABLES.iter().enumerate() {
@@ -282,6 +285,8 @@ fn node_trees_match_stock() {
             search_path: &sp,
             output: Default::default(),
             cancel: &flag,
+            guc: &guc,
+            session: &session,
         };
         let stmt = parser::raw_parser(&sql, Default::default(), &mut Vec::new())
             .unwrap()
@@ -359,6 +364,8 @@ fn node_trees_match_stock() {
             search_path: &sp,
             output: Default::default(),
             cancel: &flag,
+            guc: &guc,
+            session: &session,
         };
         let stmt = parser::raw_parser(w, Default::default(), &mut Vec::new())
             .unwrap()

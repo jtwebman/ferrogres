@@ -1,6 +1,7 @@
 //! Expression evaluation: src/backend/executor/execExpr.c (compile an
 //! [`Expr`] against its input row layout) and execExprInterp.c (evaluate).
 
+use super::funcs::{FnCx, Native, ScalarFn, SetFn};
 use super::typeio::{self, IoCx};
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
@@ -21,6 +22,8 @@ pub enum ExprState {
         strict: bool,
         args: Vec<ExprState>,
     },
+    /// A function from [`super::funcs`].
+    Native(Box<NativeCall>),
     Distinct(Builtin, Box<[ExprState; 2]>),
     NullIf(Builtin, Box<[ExprState; 2]>),
     ScalarArrayOp {
@@ -47,6 +50,52 @@ pub enum ExprState {
     Coalesce(Vec<ExprState>),
     NullTest(Box<ExprState>, bool),
     BoolTest(Box<ExprState>, BoolTestType),
+}
+
+/// A call of a [`super::funcs`] function.
+pub struct NativeCall {
+    pub f: ScalarFn,
+    pub strict: bool,
+    pub args: Vec<ExprState>,
+    pub argtypes: Vec<Oid>,
+    pub variadic: bool,
+}
+
+/// A compiled set-returning (or record-returning) call: ProjectSet and
+/// FunctionScan run these.
+pub struct SetCall {
+    pub f: SetFn,
+    pub strict: bool,
+    pub args: Vec<ExprState>,
+    pub argtypes: Vec<Oid>,
+    pub variadic: bool,
+}
+
+impl SetCall {
+    /// Start the call on `row`: its rows (none if strict and an argument
+    /// is NULL).
+    pub fn start(&self, row: &[Option<Datum>], io: &IoCx) -> Result<super::funcs::Rows> {
+        let vals = self
+            .args
+            .iter()
+            .map(|a| a.eval(row, io, None))
+            .collect::<Result<Vec<_>>>()?;
+        if self.strict && vals.iter().any(Option::is_none) {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let cx = FnCx {
+            io,
+            argtypes: &self.argtypes,
+            variadic: self.variadic,
+        };
+        (self.f)(&cx, &vals)
+    }
+}
+
+/// How a function runs.
+pub enum Impl {
+    Builtin(Builtin),
+    Native(Native),
 }
 
 /// Where each `(varno, attno)` sits in the input row.
@@ -81,23 +130,80 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
 }
 
 /// The Rust implementation of function `funcid` and whether it's strict.
-pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
+pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)> {
     let p = cat.proc(funcid).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
             "cache lookup failed for function %u", funcid
         )
     })?;
-    let f = cat
-        .builtin(funcid)
-        .or_else(|| local_builtin(&p.prosrc))
-        .ok_or_else(|| {
-            error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "function %s is not implemented yet", &p.proname
-            )
-        })?;
+    let f = match cat.builtin(funcid).or_else(|| local_builtin(&p.prosrc)) {
+        Some(f) => Impl::Builtin(f),
+        None => match super::funcs::native(&p.prosrc) {
+            Some(n) if p.prolang == catalog::INTERNAL_LANGUAGE_ID => Impl::Native(n),
+            _ => {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "function %s is not implemented yet", &p.proname
+                ));
+            }
+        },
+    };
     Ok((f, p.proisstrict))
+}
+
+/// A strict [`types::Builtin`] function `funcid` (operators, sort and
+/// aggregate support functions) and whether it's strict.
+pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
+    match implementation(cat, funcid)? {
+        (Impl::Builtin(f), strict) => Ok((f, strict)),
+        _ => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "function %s is not implemented yet",
+            cat.proc(funcid).map_or("", |p| p.proname.as_str())
+        )),
+    }
+}
+
+/// The arguments of a call, defaults added, compiled, and their types.
+fn call_args(
+    cat: &CatalogSnapshot,
+    f: &FuncExpr,
+    layout: &Layout,
+) -> Result<(Vec<ExprState>, Vec<Oid>)> {
+    let mut exprs = f.args.clone();
+    if cat
+        .proc(f.funcid)
+        .is_some_and(|p| (p.pronargs as usize) > f.args.len())
+    {
+        exprs.extend(function_defaults(cat, f.funcid, f.args.len())?);
+    }
+    let args = exprs
+        .iter()
+        .map(|e| compile(cat, e, layout))
+        .collect::<Result<_>>()?;
+    Ok((args, exprs.iter().map(Expr::typ).collect()))
+}
+
+/// Compile a set-returning function call (or one returning a record) for
+/// ProjectSet or FunctionScan.
+pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) -> Result<SetCall> {
+    let (imp, strict) = implementation(cat, f.funcid)?;
+    let (args, argtypes) = call_args(cat, f, layout)?;
+    let Impl::Native(Native::Set(set)) = imp else {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "function %s is not implemented yet",
+            cat.proc(f.funcid).map_or("", |p| p.proname.as_str())
+        ));
+    };
+    Ok(SetCall {
+        f: set,
+        strict,
+        args,
+        argtypes,
+        variadic: f.funcvariadic,
+    })
 }
 
 /// The defaults for the arguments after the first `nargs` of function
@@ -138,18 +244,32 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         })?),
         Expr::Const(k) => ExprState::Const(k.value.clone()),
         Expr::Func(f) => {
-            let (func, strict) = function(cat, f.funcid)?;
-            let mut args = all(&f.args)?;
-            if cat
-                .proc(f.funcid)
-                .is_some_and(|p| (p.pronargs as usize) > f.args.len())
-            {
-                args.extend(all(&function_defaults(cat, f.funcid, f.args.len())?)?);
+            if f.funcretset {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "set-valued function called in context that cannot accept a set"
+                ));
             }
-            ExprState::Func {
-                f: func,
-                strict,
-                args,
+            let (imp, strict) = implementation(cat, f.funcid)?;
+            let (args, argtypes) = call_args(cat, f, layout)?;
+            match imp {
+                Impl::Builtin(func) => ExprState::Func {
+                    f: func,
+                    strict,
+                    args,
+                },
+                Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
+                    f: func,
+                    strict,
+                    args,
+                    argtypes,
+                    variadic: f.funcvariadic,
+                })),
+                Impl::Native(Native::Set(_)) => {
+                    return Err(crate::analyze::not_supported(
+                        "functions returning records outside FROM",
+                    ));
+                }
             }
         }
         Expr::Op(o) => {
@@ -254,6 +374,22 @@ impl ExprState {
                     }
                 }
                 Some(f(&vals)?)
+            }
+            ExprState::Native(n) => {
+                let mut vals = Vec::with_capacity(n.args.len());
+                for a in &n.args {
+                    let v = ev(a)?;
+                    if v.is_none() && n.strict {
+                        return Ok(None);
+                    }
+                    vals.push(v);
+                }
+                let cx = FnCx {
+                    io,
+                    argtypes: &n.argtypes,
+                    variadic: n.variadic,
+                };
+                (n.f)(&cx, &vals)?
             }
             ExprState::Distinct(f, ab) => match (ev(&ab[0])?, ev(&ab[1])?) {
                 (None, None) => Some(Datum::from_bool(false)),

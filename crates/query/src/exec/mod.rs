@@ -3,6 +3,7 @@
 
 pub mod agg;
 pub mod expr;
+pub mod funcs;
 pub mod modify;
 pub mod typeio;
 

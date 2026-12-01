@@ -502,6 +502,9 @@ fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
     let role = o.cat.authid_by_name("postgres").unwrap().oid;
     let sp = o.cat.search_path("\"$user\", public", role, None).unwrap();
     let flag = AtomicBool::new(cancel);
+    let mut gucs = guc::Guc::new();
+    let guc = std::cell::RefCell::new(&mut gucs);
+    let session = query::Session::new(1);
     let xact = storage::Transaction::start(&o.cluster);
     let snapshot = xact.snapshot();
     let ctx = query::QueryCtx {
@@ -515,6 +518,8 @@ fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
         search_path: &sp,
         output: Default::default(),
         cancel: &flag,
+        guc: &guc,
+        session: &session,
     };
     let mut notices = Vec::new();
     let stmts = match parser::raw_parser(sql, Default::default(), &mut notices) {

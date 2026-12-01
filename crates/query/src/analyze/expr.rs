@@ -588,3 +588,68 @@ impl ParseState<'_> {
         }))
     }
 }
+
+/// `parseTypeString` (parse_type.c): the type and typmod named by a
+/// string, e.g. `pg_input_is_valid`'s second argument. Errors have no
+/// position.
+// ponytail: parsed as `SELECT NULL::<s>` (the parser has no type-name
+// mode); syntax errors lack stock's `invalid type name` context line.
+pub(crate) fn parse_type_string(
+    cat: &catalog::CatalogSnapshot,
+    sp: &catalog::SearchPath,
+    s: &str,
+) -> Result<(Oid, i32)> {
+    let invalid = || {
+        error!(
+            sqlstate::SYNTAX_ERROR,
+            "invalid type name \"%s\"", s
+        )
+    };
+    let unpos = |mut e: errors::PgError| {
+        e.position = None;
+        e
+    };
+    if s.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']).is_empty() {
+        return Err(invalid());
+    }
+    let sql = format!("SELECT NULL::{s}");
+    let stmts = parser::raw_parser(&sql, Default::default(), &mut Vec::new()).map_err(unpos)?;
+    let tn = match stmts.as_slice() {
+        [st] => match &st.stmt {
+            ast::Stmt::Select(sel)
+                if sel.target_list.len() == 1
+                    && sel.from_clause.is_empty()
+                    && sel.where_clause.is_none()
+                    && sel.sort_clause.is_empty()
+                    && sel.limit_count.is_none()
+                    && sel.limit_offset.is_none()
+                    && sel.op == ast::SetOperation::None
+                    && sel.locking_clause.is_empty()
+                    && sel.into_clause.is_none()
+                    && sel.target_list[0].name.is_none() =>
+            {
+                match &sel.target_list[0].val {
+                    Some(Node::TypeCast(tc))
+                        if matches!(&tc.arg, Node::AConst(c) if c.val.is_none()) =>
+                    {
+                        Some(&tc.type_name)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let tn = tn.filter(|t| !t.setof).ok_or_else(invalid)?;
+    let cx = super::Cx { cat, sp, sql: s };
+    let ps = ParseState::new(&cx);
+    let (t, typmod) = ps.typename_type_id_and_mod(tn).map_err(unpos)?;
+    if !cat.typ(t).is_some_and(|t| t.typisdefined) {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "type \"%s\" is only a shell", s
+        ));
+    }
+    Ok((t, typmod))
+}

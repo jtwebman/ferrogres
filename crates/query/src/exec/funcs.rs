@@ -1,0 +1,575 @@
+//! Built-in functions that don't fit `types::Builtin` (strict, fixed
+//! arity, never NULL, no context): ones that take NULLs or return NULL,
+//! variadic `"any"` ones (which need their arguments' types), set-returning
+//! ones, and ones that read the session (settings, PRNG, user, database).
+//! Looked up by `pg_proc.prosrc` after `types::builtin`; see [`native`].
+//!
+//! Strictness still comes from `pg_proc.proisstrict`: the executor skips
+//! the call (NULL result, or no rows for a set-returning function) when a
+//! strict function gets a NULL, so strict ones here see only `Some`.
+
+use super::expr::Row;
+use super::typeio::{self, Env, IoCx};
+use errors::{PgError, Result, error, sqlstate};
+use storage::Oid;
+use types::typoid::{INT2, INT4, NAME};
+use types::{Datum, FormatArg};
+
+/// A call's context.
+pub struct FnCx<'a, 'b> {
+    pub io: &'a IoCx<'b>,
+    /// The argument types, defaults included (`get_fn_expr_argtype`).
+    pub argtypes: &'a [Oid],
+    /// Called with `VARIADIC`: the last argument is the variadic array.
+    pub variadic: bool,
+}
+
+impl<'b> FnCx<'_, 'b> {
+    fn env(&self) -> Result<Env<'b>> {
+        self.io.env.ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "function needs a session but has none"
+            )
+        })
+    }
+
+    /// The output function's text of argument `i`.
+    fn text_of(&self, i: usize, d: &Datum) -> Result<String> {
+        typeio::output(self.io, self.argtypes[i], d)
+    }
+
+    /// Variadic "any" called with an explicit array: arrays aren't
+    /// executable yet (P1-20).
+    fn no_variadic_array(&self) -> Result<()> {
+        if self.variadic {
+            return Err(crate::analyze::not_supported("VARIADIC arrays"));
+        }
+        Ok(())
+    }
+}
+
+pub type ScalarFn = fn(&FnCx, &[Option<Datum>]) -> Result<Option<Datum>>;
+/// The rows a set-returning (or record-returning) function produces, one
+/// value per result column.
+pub type Rows = Box<dyn Iterator<Item = Result<Row>>>;
+pub type SetFn = fn(&FnCx, &[Option<Datum>]) -> Result<Rows>;
+
+#[derive(Clone, Copy)]
+pub enum Native {
+    Scalar(ScalarFn),
+    /// Rows of the function's result columns: set-returning functions,
+    /// and functions returning a record (one row).
+    Set(SetFn),
+}
+
+/// The implementation of `prosrc`, if it lives here.
+pub fn native(prosrc: &str) -> Option<Native> {
+    use Native::*;
+    Some(match prosrc {
+        // varlena.c, misc.c: NULL-aware and variadic "any"
+        "text_concat" => Scalar(concat),
+        "text_concat_ws" => Scalar(concat_ws),
+        "text_format" | "text_format_nv" => Scalar(format),
+        "pg_num_nulls" => Scalar(|cx, a| num_nulls(cx, a, true)),
+        "pg_num_nonnulls" => Scalar(|cx, a| num_nulls(cx, a, false)),
+        "quote_nullable" => Scalar(|_, a| {
+            Ok(Some(text(match &a[0] {
+                None => b"NULL".to_vec(),
+                Some(d) => types::quote_literal(d.as_bytes()),
+            })))
+        }),
+        "similar_escape" => Scalar(|_, a| match &a[0] {
+            None => Ok(None),
+            Some(p) => {
+                let esc = a[1].as_ref().map(Datum::as_bytes);
+                Ok(Some(text(types::similar_escape(p.as_bytes(), esc)?)))
+            }
+        }),
+        "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
+        // numeric.c: NULL for NaN and infinities
+        "numeric_scale" => Scalar(|_, a| {
+            Ok(types::numeric_scale(bytes(&a[0])).map(Datum::from_i32))
+        }),
+        "numeric_min_scale" => Scalar(|_, a| {
+            Ok(types::numeric_min_scale(bytes(&a[0])).map(Datum::from_i32))
+        }),
+        // set-returning
+        "generate_series_int4" | "generate_series_step_int4" => Set(generate_series_int4),
+        "generate_series_int8" | "generate_series_step_int8" => Set(generate_series_int8),
+        "generate_series_numeric" | "generate_series_step_numeric" => {
+            Set(generate_series_numeric)
+        }
+        "text_to_table" | "text_to_table_null" => Set(text_to_table),
+        // session and catalog (guc_funcs.c, misc.c, name.c, version.c)
+        "show_config_by_name" => Scalar(|cx, a| current_setting(cx, a, false)),
+        "show_config_by_name_missing_ok" => {
+            Scalar(|cx, a| current_setting(cx, a, a[1].as_ref().unwrap().as_bool()))
+        }
+        "set_config_by_name" => Scalar(set_config),
+        "current_database" => Scalar(|cx, _| {
+            let db = cx.io.cat.database(cx.io.cat.db.oid);
+            Ok(db.map(|d| name(&d.datname)))
+        }),
+        "current_user" => Scalar(|cx, _| current_user(cx).map(Some)),
+        "session_user" => Scalar(|cx, _| session_user(cx).map(Some)),
+        "current_schema" => Scalar(|cx, _| Ok(current_schemas(cx, false).first().map(|s| name(s)))),
+        "current_schemas" => Scalar(|cx, a| {
+            let names: Vec<Datum> = current_schemas(cx, a[0].as_ref().unwrap().as_bool())
+                .iter()
+                .map(|s| name(s))
+                .collect();
+            Ok(Some(catalog::make_array(NAME, 1, &names, 64, b'c')))
+        }),
+        "pgsql_version" => Scalar(|_, _| Ok(Some(text(version().into_bytes())))),
+        "pg_backend_pid" => Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid)))),
+        "pg_input_is_valid" => Scalar(|cx, a| {
+            let r = input_check(cx, bytes(&a[0]), bytes(&a[1]))?;
+            Ok(Some(Datum::from_bool(r.is_none())))
+        }),
+        "pg_input_error_info" => Set(pg_input_error_info),
+        // pseudorandomfuncs.c
+        "setseed" => Scalar(setseed),
+        "drandom" => Scalar(|cx, _| Ok(Some(Datum::from_f64(prng(cx, |s| s.double())?)))),
+        "drandom_normal" => Scalar(|cx, a| {
+            let (mean, stddev) = (a[0].as_ref().unwrap(), a[1].as_ref().unwrap());
+            let z = prng(cx, |s| s.double_normal())?;
+            Ok(Some(Datum::from_f64(stddev.as_f64() * z + mean.as_f64())))
+        }),
+        "int4random" => Scalar(|cx, a| {
+            let (lo, hi) = (int_arg(&a[0]) as i32, int_arg(&a[1]) as i32);
+            check_bounds(lo <= hi)?;
+            let v = prng(cx, |s| s.int64_range(lo as i64, hi as i64))?;
+            Ok(Some(Datum::from_i32(v as i32)))
+        }),
+        "int8random" => Scalar(|cx, a| {
+            let (lo, hi) = (int_arg(&a[0]), int_arg(&a[1]));
+            check_bounds(lo <= hi)?;
+            Ok(Some(Datum::from_i64(prng(cx, |s| s.int64_range(lo, hi))?)))
+        }),
+        _ => return None,
+    })
+}
+
+fn text(b: Vec<u8>) -> Datum {
+    Datum::from_bytes(b)
+}
+
+fn name(s: &str) -> Datum {
+    Datum::from_bytes(types::namein(s))
+}
+
+/// The bytes of a strict function's argument.
+fn bytes(d: &Option<Datum>) -> &[u8] {
+    d.as_ref().unwrap().as_bytes()
+}
+
+fn int_arg(d: &Option<Datum>) -> i64 {
+    d.as_ref().unwrap().as_i64()
+}
+
+fn str_arg(d: &Option<Datum>) -> String {
+    String::from_utf8_lossy(bytes(d)).into_owned()
+}
+
+/// `concat(VARIADIC "any")`: NULLs are skipped.
+fn concat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    cx.no_variadic_array()?;
+    let mut out = String::new();
+    for (i, v) in a.iter().enumerate() {
+        if let Some(v) = v {
+            out.push_str(&cx.text_of(i, v)?);
+        }
+    }
+    Ok(Some(text(out.into_bytes())))
+}
+
+/// `concat_ws(sep, VARIADIC "any")`: NULL if `sep` is.
+fn concat_ws(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    cx.no_variadic_array()?;
+    let Some(sep) = &a[0] else { return Ok(None) };
+    let mut parts = Vec::new();
+    for (i, v) in a.iter().enumerate().skip(1) {
+        if let Some(v) = v {
+            parts.push(cx.text_of(i, v)?);
+        }
+    }
+    let sep = String::from_utf8_lossy(sep.as_bytes());
+    Ok(Some(text(parts.join(&sep).into_bytes())))
+}
+
+/// `format(fmt, VARIADIC "any")`: NULL if `fmt` is.
+fn format(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    cx.no_variadic_array()?;
+    let Some(fmt) = &a[0] else { return Ok(None) };
+    let mut args = Vec::with_capacity(a.len() - 1);
+    for (i, v) in a.iter().enumerate().skip(1) {
+        args.push(match v {
+            None => FormatArg {
+                text: None,
+                int: None,
+            },
+            Some(v) => FormatArg {
+                text: Some(cx.text_of(i, v)?.into_bytes()),
+                int: match cx.argtypes[i] {
+                    INT2 => Some(v.as_i16() as i32),
+                    INT4 => Some(v.as_i32()),
+                    _ => None,
+                },
+            },
+        });
+    }
+    Ok(Some(text(types::text_format(fmt.as_bytes(), &args)?)))
+}
+
+fn num_nulls(cx: &FnCx, a: &[Option<Datum>], nulls: bool) -> Result<Option<Datum>> {
+    cx.no_variadic_array()?;
+    let n = a.iter().filter(|v| v.is_none() == nulls).count();
+    Ok(Some(Datum::from_i32(n as i32)))
+}
+
+fn one_col<T: 'static>(
+    it: impl Iterator<Item = Result<T>> + 'static,
+    f: fn(T) -> Datum,
+) -> Rows {
+    Box::new(it.map(move |r| r.map(|v| vec![Some(f(v))])))
+}
+
+/// `generate_series_step_int4` (int.c): stops before the value would
+/// overflow.
+fn generate_series_int4(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let (mut cur, stop) = (int_arg(&a[0]) as i32, int_arg(&a[1]) as i32);
+    let mut step = a.get(2).map_or(1, |s| int_arg(s) as i32);
+    if step == 0 {
+        return Err(step_zero());
+    }
+    let it = std::iter::from_fn(move || {
+        if (step > 0 && cur <= stop) || (step < 0 && cur >= stop) {
+            let v = cur;
+            match cur.checked_add(step) {
+                Some(n) => cur = n,
+                None => step = 0,
+            }
+            Some(Ok(v))
+        } else {
+            None
+        }
+    });
+    Ok(one_col(it, Datum::from_i32))
+}
+
+/// `generate_series_step_int8` (int8.c).
+fn generate_series_int8(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let (mut cur, stop) = (int_arg(&a[0]), int_arg(&a[1]));
+    let mut step = a.get(2).map_or(1, int_arg);
+    if step == 0 {
+        return Err(step_zero());
+    }
+    let it = std::iter::from_fn(move || {
+        if (step > 0 && cur <= stop) || (step < 0 && cur >= stop) {
+            let v = cur;
+            match cur.checked_add(step) {
+                Some(n) => cur = n,
+                None => step = 0,
+            }
+            Some(Ok(v))
+        } else {
+            None
+        }
+    });
+    Ok(one_col(it, Datum::from_i64))
+}
+
+fn step_zero() -> PgError {
+    error!(
+        sqlstate::INVALID_PARAMETER_VALUE,
+        "step size cannot equal zero"
+    )
+}
+
+fn generate_series_numeric(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let step = a.get(2).map(bytes);
+    let it = types::generate_series_numeric(bytes(&a[0]), bytes(&a[1]), step)?;
+    Ok(one_col(it, Datum::from_bytes))
+}
+
+/// `string_to_table(str, sep [, null_str])` (varlena.c `split_text`): a
+/// NULL `sep` splits into characters, an empty one returns `str` whole.
+fn text_to_table(_: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let Some(s) = &a[0] else {
+        return Ok(Box::new(std::iter::empty()));
+    };
+    let s = s.as_bytes();
+    let null = a.get(2).and_then(|n| n.as_ref()).map(|n| n.as_bytes().to_vec());
+    let mut fields: Vec<&[u8]> = Vec::new();
+    match &a[1] {
+        Some(sep) if !s.is_empty() => {
+            let sep = sep.as_bytes();
+            if sep.is_empty() {
+                fields.push(s);
+            } else {
+                let mut start = 0;
+                while let Some(p) = find(&s[start..], sep) {
+                    fields.push(&s[start..start + p]);
+                    start += p + sep.len();
+                }
+                fields.push(&s[start..]);
+            }
+        }
+        Some(_) => {}
+        None => {
+            let st = String::from_utf8_lossy(s);
+            let mut i = 0;
+            for c in st.chars() {
+                fields.push(&s[i..i + c.len_utf8()]);
+                i += c.len_utf8();
+            }
+        }
+    }
+    let rows: Vec<Result<Row>> = fields
+        .into_iter()
+        .map(|f| Ok(vec![(null.as_deref() != Some(f)).then(|| text(f.to_vec()))]))
+        .collect();
+    Ok(Box::new(rows.into_iter()))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `current_setting(name [, missing_ok])`.
+fn current_setting(cx: &FnCx, a: &[Option<Datum>], missing_ok: bool) -> Result<Option<Datum>> {
+    let n = str_arg(&a[0]);
+    let mut guc = cx.env()?.guc.guc();
+    if missing_ok {
+        return Ok(guc.show_opt(&n).map(|v| text(v.into_bytes())));
+    }
+    Ok(Some(text(guc.show(&n)?.1.into_bytes())))
+}
+
+/// `set_config(name, value, is_local)` (guc_funcs.c `set_config_by_name`):
+/// the new value as SHOW shows it.
+fn set_config(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let Some(n) = &a[0] else {
+        return Err(error!(
+            sqlstate::NULL_VALUE_NOT_ALLOWED,
+            "SET requires parameter name"
+        ));
+    };
+    let n = String::from_utf8_lossy(n.as_bytes()).into_owned();
+    let value = a[1]
+        .as_ref()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let local = a[2].as_ref().is_some_and(Datum::as_bool);
+    let env = cx.env()?;
+    let superuser = cx.io.cat.authid(env.role).is_some_and(|r| r.rolsuper);
+    let mut guc = env.guc.guc();
+    // ponytail: the server's transaction_* check hooks (tcop.rs
+    // check_transaction_setting) don't run here.
+    guc.set(
+        &n,
+        value.as_deref(),
+        if superuser {
+            guc::Context::Suset
+        } else {
+            guc::Context::Userset
+        },
+        guc::Source::Session,
+        if local {
+            guc::Action::Local
+        } else {
+            guc::Action::Set
+        },
+    )?;
+    Ok(Some(text(guc.show(&n)?.1.into_bytes())))
+}
+
+fn current_user(cx: &FnCx) -> Result<Datum> {
+    let role = cx.env()?.role;
+    Ok(name(cx.io.cat.authid(role).map_or("", |a| &a.rolname)))
+}
+
+fn session_user(cx: &FnCx) -> Result<Datum> {
+    let guc = cx.env()?.guc.guc();
+    Ok(name(guc.str("session_authorization")))
+}
+
+/// `fetch_search_path`: the search path's schemas; without the implicit
+/// ones, it starts at the creation namespace.
+fn current_schemas(cx: &FnCx, implicit: bool) -> Vec<String> {
+    let sp = cx.io.sp;
+    let path: &[Oid] = if implicit {
+        &sp.path
+    } else {
+        match sp.creation.and_then(|c| sp.path.iter().position(|&o| o == c)) {
+            Some(i) => &sp.path[i..],
+            None => &[],
+        }
+    };
+    path.iter()
+        .filter_map(|&o| cx.io.cat.namespace(o).map(|n| n.nspname.clone()))
+        .collect()
+}
+
+/// `version()`: stock's `PG_VERSION_STR` layout.
+pub fn version() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        o => o,
+    };
+    format!(
+        "PostgreSQL 19.0 on {}-{os}, compiled by rustc, {}-bit",
+        std::env::consts::ARCH,
+        usize::BITS
+    )
+}
+
+/// Parse `typname` (`parseTypeString`) and run its input function on `s`:
+/// `None` if the value is valid, else the error it raised. Errors in the
+/// type name itself are raised.
+fn input_check(cx: &FnCx, s: &[u8], typname: &[u8]) -> Result<Option<PgError>> {
+    let typname = String::from_utf8_lossy(typname);
+    let (typ, typmod) = crate::analyze::parse_type_string(cx.io.cat, cx.io.sp, &typname)?;
+    let s = String::from_utf8_lossy(s);
+    Ok(typeio::input(cx.io, typ, &s, typmod).err())
+}
+
+/// `pg_input_error_info(value, type)`: (message, detail, hint,
+/// sql_error_code), all NULL if the value is valid.
+fn pg_input_error_info(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
+    let row = match input_check(cx, bytes(&a[0]), bytes(&a[1]))? {
+        None => vec![None; 4],
+        Some(e) => {
+            let t = |s: String| Some(text(s.into_bytes()));
+            vec![
+                t(e.message.render()),
+                e.detail.map(|m| m.render()).and_then(t),
+                e.hint.map(|m| m.render()).and_then(t),
+                t(e.code.as_str().to_string()),
+            ]
+        }
+    };
+    Ok(Box::new(std::iter::once(Ok(row))))
+}
+
+/// xoroshiro128** (src/common/pg_prng.c).
+pub(crate) struct Prng(pub [u64; 2]);
+
+impl Prng {
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut v = *state;
+        v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^ (v >> 31)
+    }
+
+    /// `pg_prng_seed`.
+    pub fn seed(mut seed: u64) -> Prng {
+        let s0 = Self::splitmix64(&mut seed);
+        let s1 = Self::splitmix64(&mut seed);
+        if s0 == 0 && s1 == 0 {
+            return Prng([0x5851_F42D_4C95_7F2D, 0x1405_7B7E_F767_814F]);
+        }
+        Prng([s0, s1])
+    }
+
+    fn next(&mut self) -> u64 {
+        let [s0, s1] = self.0;
+        let sx = s1 ^ s0;
+        let val = s0.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        self.0 = [s0.rotate_left(24) ^ sx ^ (sx << 16), sx.rotate_left(37)];
+        val
+    }
+
+    /// `pg_prng_double`: [0, 1).
+    pub fn double(&mut self) -> f64 {
+        (self.next() >> 12) as f64 * 2f64.powi(-52)
+    }
+
+    /// `pg_prng_double_normal` (Box-Muller).
+    fn double_normal(&mut self) -> f64 {
+        let u1 = 1.0 - self.double();
+        let u2 = 1.0 - self.double();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).sin()
+    }
+
+    /// `pg_prng_uint64_range`.
+    fn uint64_range(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        let range = hi - lo;
+        let rshift = range.leading_zeros();
+        loop {
+            let v = self.next() >> rshift;
+            if v <= range {
+                return lo + v;
+            }
+        }
+    }
+
+    /// `pg_prng_int64_range`.
+    fn int64_range(&mut self, lo: i64, hi: i64) -> i64 {
+        if hi <= lo {
+            return lo;
+        }
+        (lo as u64).wrapping_add(self.uint64_range(0, (hi as u64).wrapping_sub(lo as u64))) as i64
+    }
+}
+
+/// Run `f` on the session's PRNG, seeding it from OS randomness first if
+/// `setseed` hasn't (`initialize_prng`).
+fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
+    let cell = &cx.env()?.session.prng;
+    let mut p = match cell.get() {
+        Some(s) => Prng(s),
+        None => {
+            use std::hash::{BuildHasher, Hasher};
+            let seed = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            Prng::seed(seed)
+        }
+    };
+    let r = f(&mut p);
+    cell.set(Some(p.0));
+    Ok(r)
+}
+
+fn check_bounds(ok: bool) -> Result<()> {
+    if ok {
+        return Ok(());
+    }
+    Err(error!(
+        sqlstate::INVALID_PARAMETER_VALUE,
+        "lower bound must be less than or equal to upper bound"
+    ))
+}
+
+/// `setseed(float8)`: `pg_prng_fseed`.
+fn setseed(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let seed = a[0].as_ref().unwrap().as_f64();
+    if !(-1.0..=1.0).contains(&seed) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "setseed parameter %g is out of allowed range [-1,1]", seed
+        ));
+    }
+    let s = (((1u64 << 52) - 1) as f64 * seed) as i64;
+    cx.env()?.session.prng.set(Some(Prng::seed(s as u64).0));
+    Ok(Some(Datum::ByVal(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prng;
+
+    /// Stock 19.0: `select setseed(0.5); select random(), random();`
+    #[test]
+    fn prng_matches_stock() {
+        let mut p = Prng::seed((((1u64 << 52) - 1) as f64 * 0.5) as i64 as u64);
+        assert_eq!(p.double().to_string(), "0.9851677175347999");
+        assert_eq!(p.double().to_string(), "0.825301858027981");
+    }
+}

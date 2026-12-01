@@ -11,6 +11,9 @@
 //! let role = cat.authid_by_name("postgres").unwrap().oid;
 //! let sp = cat.search_path(guc.str("search_path"), role, None)?;
 //! let cancel = AtomicBool::new(false);
+//! let mut guc = guc.clone();
+//! let guc = std::cell::RefCell::new(&mut guc);
+//! let session = query::Session::new(1);
 //! let xact = storage::Transaction::start(cluster);
 //! let snapshot = xact.snapshot();
 //! let ctx = query::QueryCtx {
@@ -24,6 +27,8 @@
 //!     search_path: &sp,
 //!     output: query::output_config(guc),
 //!     cancel: &cancel,
+//!     guc: &guc,
+//!     session: &session,
 //! };
 //! let sql = "select relname from pg_class order by 1";
 //! let mut notices = Vec::new();
@@ -72,9 +77,10 @@ pub mod utility;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};
-use exec::typeio::{self, IoCx};
+use exec::typeio::{self, Env, IoCx};
 use nodes::{CmdType, Query};
 use parser::ast::{RawStmt, Stmt};
+use std::cell::{Cell, RefCell, RefMut};
 use std::sync::atomic::AtomicBool;
 use storage::{Oid, Snapshot, Transaction};
 use types::OutputConfig;
@@ -99,6 +105,43 @@ pub struct QueryCtx<'a> {
     pub output: OutputConfig,
     /// Set by a cancel request; checked between rows.
     pub cancel: &'a AtomicBool,
+    /// The session's settings (`current_setting`, `set_config`), e.g. a
+    /// `&RefCell<&mut guc::Guc>`.
+    pub guc: &'a dyn GucCell,
+    pub session: &'a Session,
+}
+
+/// Mutable access to the session's settings while a query runs. (A trait
+/// object, so a borrowed `RefCell<&mut Guc>` doesn't make [`QueryCtx`]
+/// invariant in its lifetime.)
+pub trait GucCell {
+    fn guc(&self) -> RefMut<'_, guc::Guc>;
+}
+
+impl GucCell for RefCell<&mut guc::Guc> {
+    fn guc(&self) -> RefMut<'_, guc::Guc> {
+        RefMut::map(self.borrow_mut(), |g| &mut **g)
+    }
+}
+
+/// What this crate keeps per session between statements; the session
+/// owns one and lends it to every [`QueryCtx`].
+#[derive(Debug, Default)]
+pub struct Session {
+    /// `pg_backend_pid()`.
+    pub backend_pid: i32,
+    /// `random()`'s xoroshiro128** state, seeded on first use or by
+    /// `setseed` (pseudorandomfuncs.c).
+    pub(crate) prng: Cell<Option<[u64; 2]>>,
+}
+
+impl Session {
+    pub fn new(backend_pid: i32) -> Session {
+        Session {
+            backend_pid,
+            prng: Cell::new(None),
+        }
+    }
 }
 
 /// The output settings from a session's GUCs.
@@ -211,6 +254,11 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
             cat: ctx.catalog,
             sp: ctx.search_path,
             cfg: ctx.output,
+            env: Some(Env {
+                guc: ctx.guc,
+                session: ctx.session,
+                role: ctx.role,
+            }),
         },
         cancel: ctx.cancel,
         notices: Default::default(),

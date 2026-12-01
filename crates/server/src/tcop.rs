@@ -397,17 +397,22 @@ impl Session {
             Some("repeatable read" | "serializable")
         );
         let snapshot = self.xact.statement_snapshot(xact_snapshot)?;
+        let read_only = self.guc.bool("transaction_read_only");
+        let output = query::output_config(&self.guc);
+        let guc = std::cell::RefCell::new(&mut self.guc);
         let ctx = query::QueryCtx {
             xact: self.xact.tx()?,
             snapshot: &snapshot,
             xact_snapshot,
-            read_only: self.guc.bool("transaction_read_only"),
+            read_only,
             role,
             superuser: self.superuser,
             catalog: &self.catalog,
             search_path: &self.search_path.as_ref().unwrap().2,
-            output: query::output_config(&self.guc),
+            output,
             cancel: &self.flags.cancel,
+            guc: &guc,
+            session: &self.query,
         };
         f(&ctx)
     }

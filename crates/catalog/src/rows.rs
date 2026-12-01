@@ -75,8 +75,13 @@ impl Elem for u8 {
     const LEN: i16 = 1;
     const ALIGN: u8 = b'c';
 }
+/// `text[]`.
+impl Elem for String {
+    const LEN: i16 = -1;
+    const ALIGN: u8 = b'i';
+}
 
-/// 1-D arrays without NULLs (`oidvector`, `int2vector`, `oid[]`, `int2[]`,
+/// 1-D arrays without NULLs (`oidvector`, `int2vector`, `oid[]`, `int2[]`, `text[]`,
 /// `"char"[]`).
 impl<T: Elem> FromDatum for Vec<T> {
     fn from_datum(d: Option<&Datum>) -> Option<Vec<T>> {
@@ -279,16 +284,16 @@ PgType = 1247; {
     typnotnull: bool, typbasetype: Oid, typtypmod: i32, typndims: i32, typcollation: Oid,
 });
 
-catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `proargnames` (named calls need
-/// it) and `prosqlbody` are not kept. `proargdefaults` is `nodeToString`
-/// text, read by the query crate.
+catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `prosqlbody` is not kept.
+/// `proargdefaults` is `nodeToString` text, read by the query crate.
 PgProc = 1255; {
     oid: Oid, proname: String, pronamespace: Oid, proowner: Oid, prolang: Oid,
     procost: f32, prorows: f32, provariadic: Oid, prosupport: Oid, prokind: u8,
     prosecdef: bool, proleakproof: bool, proisstrict: bool, proretset: bool,
     provolatile: u8, proparallel: u8, pronargs: i16, pronargdefaults: i16,
     prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
-    proargmodes: Option<Vec<u8>>, proargdefaults: Option<String>, prosrc: String,
+    proargmodes: Option<Vec<u8>>, proargnames: Option<Vec<String>>,
+    proargdefaults: Option<String>, prosrc: String,
 });
 
 catalog_row!(/// `pg_operator`.

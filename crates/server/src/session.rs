@@ -38,6 +38,8 @@ pub struct Session {
     pub notices: Vec<PgError>,
     /// Set by a cancel request; whoever runs a query checks it.
     pub flags: Arc<Flags>,
+    /// The query crate's per-session state (`random()`'s seed, ...).
+    pub query: query::Session,
 }
 
 struct Conn<S> {
@@ -278,8 +280,9 @@ fn run<S: Read + Write>(
         return c.report(&e);
     }
     let flags = Arc::new(Flags::default());
+    let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
     let mut sess = Session {
-        pid: shared.next_pid.fetch_add(1, Ordering::SeqCst),
+        pid,
         superuser,
         catalog,
         search_path: None,
@@ -295,6 +298,7 @@ fn run<S: Read + Write>(
         portals: HashMap::new(),
         notices: Vec::new(),
         flags: flags.clone(),
+        query: query::Session::new(pid),
     };
     // 4-byte key before protocol 3.2; 3.2 servers send 32 bytes.
     let key = random_bytes(if c.proto >= PROTOCOL_3_2 { 32 } else { 4 })?;

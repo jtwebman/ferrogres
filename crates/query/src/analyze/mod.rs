@@ -17,6 +17,7 @@ mod clause;
 mod coerce;
 pub(crate) mod collate;
 mod expr;
+pub(crate) use expr::parse_type_string;
 mod func;
 mod modify;
 mod relation;
@@ -61,6 +62,7 @@ impl<'a> Cx<'a> {
             cat: self.cat,
             sp: self.sp,
             cfg: Default::default(),
+            env: None,
         }
     }
 
