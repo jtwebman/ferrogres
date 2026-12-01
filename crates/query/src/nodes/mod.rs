@@ -1216,6 +1216,48 @@ pub enum Plan {
         cols: Vec<i16>,
         qual: Vec<Expr>,
     },
+    /// A btree index scan (nodeIndexscan.c, nodeIndexonlyscan.c): the
+    /// rows of `relid` whose `indexid` entries satisfy `indexqual`, in
+    /// index order (reversed if `backward`), that pass `qual`. Output as
+    /// [`Plan::SeqScan`]. An index-only scan still reads the heap (there
+    /// is no visibility map yet); it only differs in how it was costed
+    /// and is shown.
+    IndexScan {
+        scanrelid: usize,
+        relid: Oid,
+        cols: Vec<i16>,
+        qual: Vec<Expr>,
+        index: Box<IndexScanSpec>,
+        backward: bool,
+        index_only: bool,
+        cost: ScanCost,
+    },
+    /// The rows of `relid` at the TIDs `bitmap` gives (a tree of
+    /// `BitmapIndexScan`, `BitmapAnd`, `BitmapOr`), in physical order,
+    /// that pass `recheck` and `qual` (nodeBitmapHeapscan.c).
+    BitmapHeapScan {
+        scanrelid: usize,
+        relid: Oid,
+        cols: Vec<i16>,
+        qual: Vec<Expr>,
+        recheck: Vec<Expr>,
+        bitmap: Box<Plan>,
+        cost: ScanCost,
+    },
+    /// The TIDs of `index` entries matching its quals (nodeBitmapIndexscan.c).
+    BitmapIndexScan {
+        scanrelid: usize,
+        index: Box<IndexScanSpec>,
+        cost: ScanCost,
+    },
+    BitmapAnd {
+        children: Vec<Plan>,
+        cost: ScanCost,
+    },
+    BitmapOr {
+        children: Vec<Plan>,
+        cost: ScanCost,
+    },
     ValuesScan {
         scanrelid: usize,
         lists: Vec<Vec<Expr>>,
@@ -1370,6 +1412,26 @@ pub enum Plan {
     },
 }
 
+/// What an index scan reads: the index and its conditions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexScanSpec {
+    pub indexid: Oid,
+    /// The index conditions in index column order, each with its 1-based
+    /// column: `indexed_expr op value`, `indexed_expr op ANY (array)`, or
+    /// a NULL test (`indexqualorig`; the scan keys come from these).
+    pub quals: Vec<(usize, Expr)>,
+}
+
+/// The planner's estimates for a scan node (EXPLAIN shows them).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScanCost {
+    pub startup: f64,
+    pub total: f64,
+    pub rows: f64,
+    /// The table's tuple count (`baserel->tuples`).
+    pub tuples: f64,
+}
+
 /// A member table of an inheritance parent's scan (an `AppendRelInfo`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct InhChild {
@@ -1386,6 +1448,12 @@ impl Plan {
     pub fn layout(&self) -> Vec<(usize, i16)> {
         match self {
             Plan::SeqScan {
+                scanrelid, cols, ..
+            }
+            | Plan::IndexScan {
+                scanrelid, cols, ..
+            }
+            | Plan::BitmapHeapScan {
                 scanrelid, cols, ..
             } => cols.iter().map(|&a| (*scanrelid, a)).collect(),
             Plan::ValuesScan {

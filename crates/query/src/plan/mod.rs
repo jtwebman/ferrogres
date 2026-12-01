@@ -37,12 +37,16 @@
 //! joins (pull_up_sublinks) and subplans are never hashed: same answers,
 //! different speed.
 //!
-//! ponytail: no costs, no join order search, no hash/merge joins, no
-//! indexes, no constant folding. Upstream's cost model goes here (EXPLAIN
-//! needs it); keep `Plan` free of executor state so costs can be added as
-//! fields.
+//! A plain table's scan is chosen by cost among a Seq Scan and its btree
+//! index paths (`indxpath`), including ORDER BY / LIMIT through index
+//! order when the table is the whole FROM list.
+//!
+//! ponytail: costs drive only that scan choice; no join order search, no
+//! hash/merge joins, no parameterized index scans, constant folding only
+//! of scan quals. EXPLAIN computes the other nodes' costs.
 
 pub mod cost;
+pub mod indxpath;
 mod inherit;
 
 use inherit::expand_inherited_tables;
@@ -55,6 +59,8 @@ use parser::ast::{BoolExprType, JoinType};
 use std::collections::{BTreeSet, HashMap};
 
 const BTORDER_PROC: i16 = 1;
+/// `FirstNormalObjectId`.
+const FIRST_NORMAL_OBJECT_ID: storage::Oid = 16384;
 const HASH_AM_OID: storage::Oid = 405;
 
 /// A planned statement: what execution needs.
@@ -134,6 +140,8 @@ enum CtePlan {
 /// level's `plan_params` and WITH items).
 struct Glob<'a> {
     cat: &'a CatalogSnapshot,
+    /// For cost-based scan choice; `None`: every table is a Seq Scan.
+    env: Option<&'a indxpath::Env<'a>>,
     nparams: usize,
     /// Per query level being planned (outermost first): the values its
     /// subqueries need from it, each with its parameter number.
@@ -210,10 +218,21 @@ impl Glob<'_> {
     }
 }
 
-/// Plan an analyzed statement.
+/// Plan an analyzed statement with sequential scans only.
 pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
+    plan_with(cat, q, None)
+}
+
+/// Plan an analyzed statement; with `env`, scans of tables with indexes
+/// are chosen by cost (`indxpath`).
+pub fn plan_with<'a>(
+    cat: &'a CatalogSnapshot,
+    q: &Query,
+    env: Option<&'a indxpath::Env<'a>>,
+) -> Result<Planned> {
     let mut g = Glob {
         cat,
+        env,
         nparams: 0,
         levels: Vec::new(),
         cte_levels: Vec::new(),
@@ -558,6 +577,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         needed: HashMap::new(),
         pushed: HashMap::new(),
         inh,
+        upper_needed: HashMap::new(),
+        want: None,
+        presorted: false,
+        total_table_pages: 0.0,
     };
     let cat = p.cat;
 
@@ -597,6 +620,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 }
             }
         }
+        p.prepare_scans();
 
         let mut child: Option<Plan> = None;
         for n in &q.jointree.fromlist {
@@ -687,12 +711,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         };
         sorted = by;
     }
-    let satisfied = q.sort_clause.len() <= sorted.len()
-        && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
-            a.tle_sort_group_ref == b.tle_sort_group_ref
-                && a.sortop == b.sortop
-                && a.nulls_first == b.nulls_first
-        });
+    let satisfied = p.presorted
+        || (q.sort_clause.len() <= sorted.len()
+            && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+                a.tle_sort_group_ref == b.tle_sort_group_ref
+                    && a.sortop == b.sortop
+                    && a.nulls_first == b.nulls_first
+            }));
     if !satisfied {
         let keys = sort_keys(
             cat,
@@ -960,6 +985,144 @@ struct Planner<'a, 'g> {
     pushed: HashMap<usize, Vec<Expr>>,
     /// The member tables of each inheritance parent (`append_rel_list`).
     inh: HashMap<usize, Vec<InhChild>>,
+    /// Attnums used above each relation's scan (`reltarget`).
+    upper_needed: HashMap<usize, BTreeSet<i16>>,
+    /// The ORDER BY / LIMIT a lone table's scan may satisfy.
+    want: Option<(usize, indxpath::Want)>,
+    /// That scan returns the rows in ORDER BY order.
+    presorted: bool,
+    /// `total_table_pages`.
+    total_table_pages: f64,
+}
+
+/// A bit of `eval_const_expressions`: immutable built-in functions and
+/// operators of constants, relabeled constants and ARRAY[...] of
+/// constants become constants (bottom up). A call that fails is left for
+/// the executor.
+///
+/// ponytail: only scan quals are folded, and only calls with a built-in,
+/// context-free implementation.
+pub(crate) fn fold_consts(cat: &CatalogSnapshot, e: &mut Expr) {
+    for c in e.children_mut() {
+        fold_consts(cat, c);
+    }
+    let all_const = |args: &[Expr]| args.iter().all(|a| matches!(a, Expr::Const(_)));
+    let (funcid, args, typ, coll) = match &*e {
+        Expr::Func(f) if !f.funcretset && all_const(&f.args) => {
+            (f.funcid, &f.args, f.funcresulttype, f.funccollid)
+        }
+        Expr::Op(o) if o.kind == OpKind::Op && !o.opretset && all_const(&o.args) => {
+            (o.opfuncid, &o.args, o.opresulttype, o.opcollid)
+        }
+        Expr::Relabel(r) => {
+            if let Expr::Const(c) = &*r.arg {
+                *e = Expr::Const(Const {
+                    consttype: r.resulttype,
+                    consttypmod: r.resulttypmod,
+                    constcollid: r.resultcollid,
+                    ..c.clone()
+                });
+            }
+            return;
+        }
+        Expr::Array(a) if !a.multidims && all_const(&a.elements) => {
+            let Ok(elem) = crate::exec::typeio::elem_info(cat, a.element_typeid) else {
+                return;
+            };
+            let items = a
+                .elements
+                .iter()
+                .map(|x| match x {
+                    Expr::Const(c) => c.value.clone(),
+                    _ => None,
+                })
+                .collect();
+            let value = types::array::Array::from_items(a.element_typeid, items).encode(&elem);
+            *e = Expr::Const(Const {
+                consttype: a.array_typeid,
+                consttypmod: -1,
+                constcollid: a.array_collid,
+                constlen: -1,
+                value: Some(value),
+                location: a.location,
+            });
+            return;
+        }
+        _ => return,
+    };
+    let Some(p) = cat.proc(funcid) else { return };
+    if p.provolatile != b'i' || args.len() != p.pronargs as usize {
+        return;
+    }
+    let vals: Vec<Option<types::Datum>> = args
+        .iter()
+        .map(|a| match a {
+            Expr::Const(c) => c.value.clone(),
+            _ => None,
+        })
+        .collect();
+    let value = if vals.iter().any(|v| v.is_none()) {
+        if !p.proisstrict {
+            return;
+        }
+        None
+    } else {
+        let Some(f) = cat.builtin(funcid) else { return };
+        let vals: Vec<types::Datum> = vals.into_iter().flatten().collect();
+        match f(&vals) {
+            Ok(d) => Some(d),
+            Err(_) => return,
+        }
+    };
+    let typmod = e.typmod();
+    *e = Expr::Const(Const {
+        consttype: typ,
+        consttypmod: typmod,
+        constcollid: coll,
+        constlen: cat.typ(typ).map_or(-1, |t| t.typlen),
+        value,
+        location: Loc(-1),
+    });
+}
+
+/// A relation's restriction clauses in `baserestrictinfo` order: the
+/// mergejoinable equalities (which become EquivalenceClasses) after the
+/// rest, as `generate_base_implied_equalities` puts them back.
+fn ec_order(cat: &CatalogSnapshot, quals: Vec<Expr>) -> Vec<Expr> {
+    let is_ec = |e: &Expr| {
+        let Expr::Op(o) = e else { return false };
+        o.kind == OpKind::Op
+            && o.args.len() == 2
+            && cat.oper(o.opno).is_some_and(|op| op.oprcanmerge)
+            && !cost::func_volatility(cat, e, b'v')
+            && !has_sub(e)
+    };
+    fn has_sub(e: &Expr) -> bool {
+        matches!(e, Expr::SubPlan(_) | Expr::SubLink(_)) || e.children().into_iter().any(has_sub)
+    }
+    let (ec, rest): (Vec<Expr>, Vec<Expr>) = quals.into_iter().partition(is_ec);
+    rest.into_iter().chain(ec).collect()
+}
+
+fn has_subplan(e: &Expr) -> bool {
+    matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
+}
+
+/// `order_qual_clauses`: the order a scan evaluates its quals in,
+/// cheapest first (stable); SubPlans last (ponytail: their cost is
+/// EXPLAIN's to compute).
+pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>) -> Vec<Expr> {
+    let cp = cost::Params::default();
+    let key = |e: &Expr| {
+        let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
+        (has_subplan(e), c.per_tuple)
+    };
+    qs.sort_by(|a, b| {
+        let (ka, kb) = (key(a), key(b));
+        ka.0.cmp(&kb.0)
+            .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    qs
 }
 
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
@@ -1245,6 +1408,102 @@ impl Planner<'_, '_> {
         })
     }
 
+    /// Before the scans are planned: the pushed quals in stock's order
+    /// (with constant arrays folded), what each scan must return above
+    /// it, and what ORDER BY / LIMIT a lone table's scan could satisfy.
+    fn prepare_scans(&mut self) {
+        let (q, cat) = (self.q, self.cat);
+        for qs in self.pushed.values_mut() {
+            for e in qs.iter_mut() {
+                fold_consts(cat, e);
+            }
+            *qs = ec_order(cat, std::mem::take(qs));
+        }
+        let Some(env) = self.g.env else {
+            return;
+        };
+        // reltarget: every Var use except inside the pushed quals
+        let mut count: HashMap<(usize, i16), i64> = HashMap::new();
+        for e in q.exprs() {
+            for v in e.vars() {
+                *count.entry((v.varno, v.varattno)).or_default() += 1;
+            }
+        }
+        for rte in &q.rtable {
+            if let RteKind::Subquery(sq) = &rte.kind {
+                walk_query(sq, 1, &mut |e, depth| {
+                    if let Expr::Var(v) = e
+                        && v.varlevelsup == depth
+                    {
+                        *count.entry((v.varno, v.varattno)).or_default() += 1;
+                    }
+                    true
+                });
+            }
+        }
+        for qs in self.pushed.values() {
+            for e in qs {
+                for v in e.vars() {
+                    *count.entry((v.varno, v.varattno)).or_default() -= 1;
+                }
+            }
+        }
+        for ((varno, attno), n) in count {
+            if n > 0 {
+                self.upper_needed.entry(varno).or_default().insert(attno);
+            }
+        }
+        let mut rels = BTreeSet::new();
+        for n in &q.jointree.fromlist {
+            rels_of(n, &mut rels);
+        }
+        for &r in &rels {
+            if let RteKind::Relation { relid, .. } = q.rte(r).kind {
+                let cur = cat
+                    .locator(env.cluster, relid)
+                    .and_then(|l| env.cluster.nblocks(l))
+                    .unwrap_or(0);
+                self.total_table_pages += cost::rel_size(cat, relid, cur).0;
+            }
+        }
+        let [JoinNode::Rel(rti)] = q.jointree.fromlist.as_slice() else {
+            return;
+        };
+        let simple = q.command_type == CmdType::Select
+            && matches!(q.rte(*rti).kind, RteKind::Relation { .. })
+            && !self.inh.contains_key(rti)
+            && !q.has_aggs
+            && q.group_clause.is_empty()
+            && q.having_qual.is_none()
+            && !q.has_window_funcs
+            && q.distinct_clause.is_empty()
+            && !q.target_list.iter().any(|t| has_srf(&t.expr));
+        if !simple {
+            return;
+        }
+        let empty = Vec::new();
+        let quals = self.pushed.get(rti).unwrap_or(&empty);
+        let Some(pathkeys) = indxpath::sort_pathkeys(cat, &q.target_list, &q.sort_clause, quals)
+        else {
+            return;
+        };
+        let limit = (q.limit_count.is_some() || q.limit_offset.is_some())
+            .then(|| cost::limit_args(q.limit_offset.as_ref(), q.limit_count.as_ref()));
+        let width = q
+            .target_list
+            .iter()
+            .map(|t| cost::expr_width(cat, &t.expr))
+            .sum();
+        self.want = Some((
+            *rti,
+            indxpath::Want {
+                pathkeys,
+                limit,
+                width,
+            },
+        ));
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
@@ -1312,15 +1571,48 @@ impl Planner<'_, '_> {
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
                     self.inherited_scan(rti, qual)?
                 }
-                RteKind::Relation { relid, .. } => Plan::SeqScan {
-                    scanrelid: rti,
-                    relid: *relid,
-                    cols: self
+                RteKind::Relation { relid, .. } => {
+                    let cols: Vec<i16> = self
                         .needed
                         .get(&rti)
-                        .map_or(Vec::new(), |s| s.iter().copied().collect()),
-                    qual,
-                },
+                        .map_or(Vec::new(), |s| s.iter().copied().collect());
+                    match self.g.env {
+                        // ponytail: system catalogs' indexes aren't kept up
+                        // to date yet (P2-4c), so catalogs are always seq scanned.
+                        Some(env)
+                            if *relid >= FIRST_NORMAL_OBJECT_ID
+                                && self.cat.rel(*relid).is_some_and(|r| r.relhasindex) =>
+                        {
+                            let want = match self.want.take() {
+                                Some((r, w)) if r == rti => Some(w),
+                                other => {
+                                    self.want = other;
+                                    None
+                                }
+                            };
+                            let empty = BTreeSet::new();
+                            let sr = indxpath::ScanRel {
+                                rti,
+                                relid: *relid,
+                                cols,
+                                quals: qual,
+                                reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
+                                total_table_pages: self.total_table_pages,
+                                is_target: rti == self.q.result_relation,
+                            };
+                            let w = want.clone().unwrap_or_default();
+                            let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
+                            self.presorted = want.is_some() && sorted;
+                            plan
+                        }
+                        _ => Plan::SeqScan {
+                            scanrelid: rti,
+                            relid: *relid,
+                            cols,
+                            qual: order_qual_clauses(self.cat, qual),
+                        },
+                    }
+                }
                 RteKind::Values { lists, .. } => Plan::ValuesScan {
                     scanrelid: rti,
                     lists: lists.clone(),

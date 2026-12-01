@@ -1,0 +1,2220 @@
+//! Access paths for a plain table: a sequential scan and the btree index
+//! scans, index-only scans and bitmap scans its restriction clauses allow,
+//! costed like stock and chosen the way `add_path` and
+//! `create_ordered_paths` choose. Matches src/backend/optimizer:
+//! path/indxpath.c (clause matching, `build_index_paths`,
+//! `generate_bitmap_or_paths`, `choose_bitmap_and`, `check_index_only`),
+//! util/plancat.c `get_relation_info`, path/costsize.c `cost_index`,
+//! `cost_bitmap_*`, `index_pages_fetched`, utils/adt/selfuncs.c
+//! `btcostestimate` / `genericcostestimate`, path/pathkeys.c,
+//! util/pathnode.c `add_path`, util/predtest.c (a subset) and
+//! plan/createplan.c `create_indexscan_plan` / `create_bitmap_scan_plan`.
+//!
+//! ponytail: no parameterized (nested loop inner) index paths, no
+//! incremental sort, no index support functions (LIKE prefixes), no
+//! row comparisons, no skip-scan descents beyond what default
+//! statistics give, and predicate proofs only for the btree operator,
+//! IS NOT NULL and AND/OR shapes.
+
+use super::cost::{self, ColStat, Params, QualCost, clamp_row_est, strip};
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use errors::Result;
+use parser::ast::{BoolExprType, BoolTestType, NullTestType};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use storage::Oid;
+
+const BTREE_AM_OID: Oid = 403;
+/// `BOOL_BTREE_FAM_OID`, `BOOL_HASH_FAM_OID`.
+const BOOL_FAMILIES: [Oid; 2] = [424, 2222];
+/// `BooleanEqualOperator`.
+const BOOLEAN_EQUAL_OPERATOR: Oid = 91;
+const BT_LT: i16 = 1;
+const BT_LE: i16 = 2;
+const BT_EQ: i16 = 3;
+const BT_GE: i16 = 4;
+const BT_GT: i16 = 5;
+/// `indoption` bits.
+const INDOPTION_DESC: i16 = 1;
+const INDOPTION_NULLS_FIRST: i16 = 2;
+/// `STD_FUZZ_FACTOR`.
+const FUZZ: f64 = 1.01;
+/// `DEFAULT_PAGE_CPU_MULTIPLIER`.
+const PAGE_CPU_MULTIPLIER: f64 = 50.0;
+
+/// The `enable_*` settings the planner obeys.
+#[derive(Clone, Copy, Debug)]
+pub struct Enable {
+    pub seqscan: bool,
+    pub indexscan: bool,
+    pub indexonlyscan: bool,
+    pub bitmapscan: bool,
+    pub sort: bool,
+}
+
+impl Default for Enable {
+    fn default() -> Enable {
+        Enable {
+            seqscan: true,
+            indexscan: true,
+            indexonlyscan: true,
+            bitmapscan: true,
+            sort: true,
+        }
+    }
+}
+
+/// What cost-based planning needs besides the catalog.
+pub struct Env<'a> {
+    pub cluster: &'a storage::Cluster,
+    pub cp: Params,
+    pub enable: Enable,
+}
+
+impl<'a> Env<'a> {
+    pub fn from_guc(cluster: &'a storage::Cluster, g: &guc::Guc) -> Env<'a> {
+        Env {
+            cluster,
+            cp: Params::from_guc(g),
+            enable: Enable {
+                seqscan: g.bool("enable_seqscan"),
+                indexscan: g.bool("enable_indexscan"),
+                indexonlyscan: g.bool("enable_indexonlyscan"),
+                bitmapscan: g.bool("enable_bitmapscan"),
+                sort: g.bool("enable_sort"),
+            },
+        }
+    }
+}
+
+/// A sort order (`PathKey`): an expression, the btree opfamily and
+/// collation it is sorted by, the direction.
+#[derive(Clone, Debug)]
+pub(crate) struct PathKey {
+    pub expr: Expr,
+    pub opfamily: Oid,
+    pub collation: Oid,
+    pub reverse: bool,
+    pub nulls_first: bool,
+}
+
+/// `equal()` for the planner's purposes: Vars by their column.
+fn same_expr(a: &Expr, b: &Expr) -> bool {
+    match (strip(a), strip(b)) {
+        (Expr::Var(x), Expr::Var(y)) => {
+            x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup
+        }
+        (x, y) => x == y,
+    }
+}
+
+impl PartialEq for PathKey {
+    fn eq(&self, o: &PathKey) -> bool {
+        same_expr(&self.expr, &o.expr)
+            && self.opfamily == o.opfamily
+            && self.collation == o.collation
+            && self.reverse == o.reverse
+            && self.nulls_first == o.nulls_first
+    }
+}
+
+/// What the query above a lone table scan wants of it: ORDER BY's
+/// pathkeys (`query_pathkeys`), LIMIT/OFFSET (as `Params::limit` takes
+/// them) and the width of the rows a Sort would sort.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Want {
+    pub pathkeys: Vec<PathKey>,
+    pub limit: Option<cost::LimitArgs>,
+    pub width: i32,
+}
+
+/// The table to scan (a `RelOptInfo`'s inputs).
+pub(crate) struct ScanRel<'q> {
+    pub rti: usize,
+    pub relid: Oid,
+    /// The columns the scan returns (as `Plan::SeqScan`'s).
+    pub cols: Vec<i16>,
+    /// `baserestrictinfo`, in stock's order.
+    pub quals: Vec<Expr>,
+    /// The columns needed above the scan (`reltarget`).
+    pub reltarget: &'q BTreeSet<i16>,
+    /// `root->total_table_pages`.
+    pub total_table_pages: f64,
+    /// UPDATE/DELETE target: quals implied by an index predicate stay.
+    pub is_target: bool,
+}
+
+/// `IndexOptInfo`.
+struct IndexOpt {
+    oid: Oid,
+    ncolumns: usize,
+    nkeycolumns: usize,
+    /// `indexkeys`: the table column per index column, 0 for expressions.
+    keys: Vec<i16>,
+    /// The expression of each 0 in `keys`, over the scanned table.
+    exprs: Vec<Expr>,
+    opfamily: Vec<Oid>,
+    collation: Vec<Oid>,
+    reverse: Vec<bool>,
+    nulls_first: Vec<bool>,
+    unique: bool,
+    /// `indpred`, implicit AND.
+    pred: Vec<Expr>,
+    pred_ok: bool,
+    pages: f64,
+    tuples: f64,
+    tree_height: f64,
+    /// `indrestrictinfo`.
+    restrict: Vec<Expr>,
+}
+
+impl IndexOpt {
+    /// The indexed expression of column `col` (0-based).
+    fn col_expr(&self, rti: usize, cat: &CatalogSnapshot, relid: Oid, col: usize) -> Expr {
+        if self.keys[col] != 0 {
+            let a = self.keys[col];
+            let at = cat.columns(relid).get(a as usize - 1);
+            return crate::analyze::var(
+                rti,
+                a,
+                at.map_or(0, |a| a.atttypid),
+                at.map_or(-1, |a| a.atttypmod),
+                at.map_or(0, |a| a.attcollation),
+            );
+        }
+        let k = self.keys[..col].iter().filter(|&&a| a == 0).count();
+        self.exprs[k].clone()
+    }
+}
+
+/// An `IndexClause`: a restriction clause (`rinfo`), the index
+/// conditions derived from it (`indexquals`: the clause itself, commuted,
+/// or `b = true` for a boolean column) and the 0-based column.
+#[derive(Clone, Debug)]
+struct IClause {
+    rinfo: Expr,
+    /// The clause matched (identity, like stock's RestrictInfo pointers).
+    id: *const Expr,
+    quals: Vec<Expr>,
+    col: usize,
+}
+
+/// `IndexPath`.
+#[derive(Debug)]
+struct IndexPath {
+    index: usize,
+    clauses: Vec<IClause>,
+    pathkeys: Vec<PathKey>,
+    backward: bool,
+    only: bool,
+    indextotalcost: f64,
+    indexselectivity: f64,
+    startup: f64,
+    total: f64,
+    rows: f64,
+    disabled: u32,
+}
+
+/// A bitmap tree path (`IndexPath` / `BitmapAndPath` / `BitmapOrPath`).
+#[derive(Clone, Debug)]
+enum Bitmap {
+    Index(Rc<IndexPath>),
+    And(Vec<Bitmap>, f64, f64),
+    Or(Vec<Bitmap>, f64, f64),
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Seq,
+    Index(Rc<IndexPath>),
+    Bitmap(Bitmap),
+}
+
+#[derive(Clone, Debug)]
+struct Path {
+    kind: Kind,
+    startup: f64,
+    total: f64,
+    rows: f64,
+    disabled: u32,
+    pathkeys: Vec<PathKey>,
+    /// For the final relation's paths: which scan path it ends in.
+    tag: usize,
+}
+
+/// Planning state for one table.
+struct Rel<'a, 'q> {
+    cat: &'a CatalogSnapshot,
+    cp: Params,
+    en: Enable,
+    r: &'a ScanRel<'q>,
+    want: &'a Want,
+    pages: f64,
+    tuples: f64,
+    allvisfrac: f64,
+    rows: f64,
+    indexes: Vec<IndexOpt>,
+    /// Expressions some qual equates to a constant, with the btree
+    /// opfamilies of the equality (EquivalenceClasses with constants).
+    consts: Vec<(Expr, Vec<Oid>)>,
+    consider_startup: bool,
+}
+
+/// The cheapest scan of `r` for `want`, and whether it returns the rows
+/// in `want.pathkeys` order.
+pub(crate) fn best_scan(
+    cat: &CatalogSnapshot,
+    env: &Env,
+    want: &Want,
+    r: &ScanRel,
+) -> Result<(Plan, bool)> {
+    let cur = cat
+        .locator(env.cluster, r.relid)
+        .and_then(|l| env.cluster.nblocks(l))
+        .unwrap_or(0);
+    let (pages, tuples) = cost::rel_size(cat, r.relid, cur);
+    let relallvisible = cat.rel(r.relid).map_or(0, |c| c.relallvisible) as f64;
+    let allvisfrac = if relallvisible == 0.0 || pages <= 0.0 {
+        0.0
+    } else if relallvisible >= pages {
+        1.0
+    } else {
+        relallvisible / pages
+    };
+    let mut rel = Rel {
+        cat,
+        cp: env.cp,
+        en: env.enable,
+        r,
+        want,
+        pages,
+        tuples,
+        allvisfrac,
+        rows: 0.0,
+        indexes: Vec::new(),
+        consts: const_exprs(cat, &r.quals),
+        consider_startup: want.limit.is_some(),
+    };
+    rel.indexes = rel.relation_info(env)?;
+    rel.rows = clamp_row_est(tuples * rel.selectivity(&r.quals.iter().collect::<Vec<_>>()));
+    let mut paths: Vec<Path> = Vec::new();
+    let seq = rel.seqscan();
+    rel.add_path(&mut paths, seq);
+    rel.index_paths(&mut paths);
+    let (best, sorted) = rel.choose(&paths);
+    Ok((rel.create_plan(&best), sorted))
+}
+
+/// Restriction clauses `expr = constant` by a btree equality: the
+/// expression and the opfamilies (`process_equivalence` with a constant).
+fn const_exprs(cat: &CatalogSnapshot, quals: &[Expr]) -> Vec<(Expr, Vec<Oid>)> {
+    let mut out = Vec::new();
+    for q in quals {
+        let Expr::Op(o) = q else { continue };
+        if o.kind != OpKind::Op || o.args.len() != 2 {
+            continue;
+        }
+        let side = if cost::is_pseudo_constant(cat, &o.args[1]) {
+            &o.args[0]
+        } else if cost::is_pseudo_constant(cat, &o.args[0]) {
+            &o.args[1]
+        } else {
+            continue;
+        };
+        if side.vars().is_empty() || cost::func_volatility(cat, side, b'v') {
+            continue;
+        }
+        let fams: Vec<Oid> = cat
+            .amops_of(o.opno)
+            .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQ)
+            .map(|a| a.amopfamily)
+            .collect();
+        if !fams.is_empty() {
+            out.push((strip(side).clone(), fams));
+        }
+    }
+    out
+}
+
+/// `make_pathkeys_for_sortclauses`: ORDER BY as pathkeys, without the
+/// redundant ones (repeated, or equated to a constant by `quals`).
+pub(crate) fn sort_pathkeys(
+    cat: &CatalogSnapshot,
+    tlist: &[TargetEntry],
+    clauses: &[SortGroupClause],
+    quals: &[Expr],
+) -> Option<Vec<PathKey>> {
+    let consts = const_exprs(cat, quals);
+    let mut out: Vec<PathKey> = Vec::new();
+    for sc in clauses {
+        let (family, _, strategy) = crate::analyze::ordering_op_properties(cat, sc.sortop)?;
+        let e = &tlist[super::sort_group_col(tlist, sc)].expr;
+        let pk = PathKey {
+            expr: strip(e).clone(),
+            opfamily: family,
+            collation: e.collation(),
+            reverse: strategy == BT_GT,
+            nulls_first: sc.nulls_first,
+        };
+        if redundant(&consts, &out, &pk) {
+            continue;
+        }
+        out.push(pk);
+    }
+    Some(out)
+}
+
+/// `pathkey_is_redundant`: an earlier key on the same expression, or one
+/// a qual makes constant.
+fn redundant(consts: &[(Expr, Vec<Oid>)], so_far: &[PathKey], pk: &PathKey) -> bool {
+    consts
+        .iter()
+        .any(|(e, fams)| same_expr(e, &pk.expr) && fams.contains(&pk.opfamily))
+        || so_far
+            .iter()
+            .any(|k| same_expr(&k.expr, &pk.expr) && k.opfamily == pk.opfamily)
+}
+
+/// `compare_pathkeys`.
+#[derive(PartialEq)]
+enum KeysCmp {
+    Equal,
+    Better1,
+    Better2,
+    Different,
+}
+
+fn compare_pathkeys(a: &[PathKey], b: &[PathKey]) -> KeysCmp {
+    let n = a.len().min(b.len());
+    if a[..n] != b[..n] {
+        return KeysCmp::Different;
+    }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => KeysCmp::Equal,
+        std::cmp::Ordering::Greater => KeysCmp::Better1,
+        std::cmp::Ordering::Less => KeysCmp::Better2,
+    }
+}
+
+/// `pathkeys_contained_in(want, have)`.
+fn contained_in(want: &[PathKey], have: &[PathKey]) -> bool {
+    want.len() <= have.len() && want == &have[..want.len()]
+}
+
+/// `compare_path_costs_fuzzily`.
+#[derive(PartialEq, Clone, Copy)]
+enum CostCmp {
+    Equal,
+    Better1,
+    Better2,
+    Different,
+}
+
+fn compare_costs(a: &Path, b: &Path, fuzz: f64, startup: bool) -> CostCmp {
+    if a.disabled != b.disabled {
+        return if a.disabled < b.disabled {
+            CostCmp::Better1
+        } else {
+            CostCmp::Better2
+        };
+    }
+    if a.total > b.total * fuzz {
+        if startup && b.startup > a.startup * fuzz {
+            return CostCmp::Different;
+        }
+        return CostCmp::Better2;
+    }
+    if b.total > a.total * fuzz {
+        if startup && a.startup > b.startup * fuzz {
+            return CostCmp::Different;
+        }
+        return CostCmp::Better1;
+    }
+    if a.startup > b.startup * fuzz {
+        return CostCmp::Better2;
+    }
+    if b.startup > a.startup * fuzz {
+        return CostCmp::Better1;
+    }
+    CostCmp::Equal
+}
+
+/// `add_path` (no parameterization, no parallelism).
+fn add_path(list: &mut Vec<Path>, new: Path, consider_startup: bool) {
+    let mut accept = true;
+    let mut insert_at = 0;
+    let mut i = 0;
+    while i < list.len() {
+        let old = &list[i];
+        let mut remove_old = false;
+        let costcmp = compare_costs(&new, old, FUZZ, consider_startup);
+        if costcmp != CostCmp::Different {
+            let keyscmp = compare_pathkeys(&new.pathkeys, &old.pathkeys);
+            if keyscmp != KeysCmp::Different {
+                match costcmp {
+                    CostCmp::Equal => match keyscmp {
+                        KeysCmp::Better1 => remove_old = new.rows <= old.rows,
+                        KeysCmp::Better2 => {
+                            if new.rows >= old.rows {
+                                accept = false;
+                            }
+                        }
+                        _ => {
+                            if new.rows < old.rows {
+                                remove_old = true;
+                            } else if new.rows > old.rows {
+                                accept = false;
+                            } else if compare_costs(&new, old, 1.0000000001, consider_startup)
+                                == CostCmp::Better1
+                            {
+                                remove_old = true;
+                            } else {
+                                accept = false;
+                            }
+                        }
+                    },
+                    CostCmp::Better1 => {
+                        if keyscmp != KeysCmp::Better2 {
+                            remove_old = new.rows <= old.rows;
+                        }
+                    }
+                    CostCmp::Better2 => {
+                        if keyscmp != KeysCmp::Better1 && new.rows >= old.rows {
+                            accept = false;
+                        }
+                    }
+                    CostCmp::Different => {}
+                }
+            }
+        }
+        if remove_old {
+            list.remove(i);
+        } else {
+            if new.disabled > old.disabled
+                || (new.disabled == old.disabled && new.total >= old.total)
+            {
+                insert_at = i + 1;
+            }
+            i += 1;
+        }
+        if !accept {
+            break;
+        }
+    }
+    if accept {
+        list.insert(insert_at, new);
+    }
+}
+
+/// `compare_path_costs(..., TOTAL_COST)` < 0.
+fn cheaper_total(a: &Path, b: &Path) -> bool {
+    if a.disabled != b.disabled {
+        return a.disabled < b.disabled;
+    }
+    a.total < b.total || (a.total == b.total && a.startup < b.startup)
+}
+
+/// `set_cheapest`'s cheapest total path.
+fn cheapest(list: &[Path]) -> usize {
+    let mut best = 0;
+    for (i, p) in list.iter().enumerate().skip(1) {
+        if cheaper_total(p, &list[best]) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// `make_ands_implicit` of an index predicate.
+fn ands(e: Expr) -> Vec<Expr> {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => b.args,
+        e => vec![e],
+    }
+}
+
+/// `ChangeVarNodes(e, 1, rti, 0)`.
+fn set_varno(e: &mut Expr, rti: usize) {
+    if let Expr::Var(v) = e
+        && v.varlevelsup == 0
+        && v.varno == 1
+    {
+        v.varno = rti;
+    }
+    for c in e.children_mut() {
+        set_varno(c, rti);
+    }
+}
+
+fn and_of(mut v: Vec<Expr>) -> Expr {
+    if v.len() == 1 {
+        return v.pop().unwrap();
+    }
+    Expr::Bool(BoolExpr {
+        boolop: BoolExprType::And,
+        args: v,
+        location: Loc(-1),
+    })
+}
+
+fn or_of(mut v: Vec<Expr>) -> Expr {
+    if v.len() == 1 {
+        return v.pop().unwrap();
+    }
+    Expr::Bool(BoolExpr {
+        boolop: BoolExprType::Or,
+        args: v,
+        location: Loc(-1),
+    })
+}
+
+fn bool_const(b: bool) -> Expr {
+    Expr::Const(Const {
+        consttype: types::typoid::BOOL,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: 1,
+        value: Some(types::Datum::from_bool(b)),
+        location: Loc(-1),
+    })
+}
+
+impl Rel<'_, '_> {
+    fn col_stat(&self, v: &Var) -> Option<ColStat> {
+        (v.varno == self.r.rti && v.varlevelsup == 0).then(|| ColStat {
+            tuples: self.tuples,
+            unique: self.indexes.iter().any(|i| {
+                i.unique
+                    && i.nkeycolumns == 1
+                    && i.keys[0] == v.varattno
+                    && (i.pred.is_empty() || i.pred_ok)
+            }),
+        })
+    }
+
+    fn selectivity(&self, quals: &[&Expr]) -> f64 {
+        cost::clauselist_selectivity_of(self.cat, quals, &|v| self.col_stat(v))
+    }
+
+    fn qual_cost<'e>(&self, es: impl IntoIterator<Item = &'e Expr>) -> QualCost {
+        // ponytail: SubPlans cost nothing here (EXPLAIN costs them).
+        self.cp.qual_cost(self.cat, es, &|_| QualCost::default())
+    }
+
+    /// `get_relation_info`'s index list (btree indexes only).
+    fn relation_info(&self, env: &Env) -> Result<Vec<IndexOpt>> {
+        let cat = self.cat;
+        let mut ids: Vec<Oid> = cat.indexes_of(self.r.relid).map(|i| i.indexrelid).collect();
+        // RelationGetIndexList's OID order, reversed by get_relation_info's lcons
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(ind) = cat.index(id) else { continue };
+            if !ind.indisvalid || cat.rel(id).is_none_or(|c| c.relam != BTREE_AM_OID) {
+                continue;
+            }
+            // Opclasses the storage layer can't compare yet.
+            let Ok(bt) = cat.btree(env.cluster, id) else {
+                continue;
+            };
+            let nkey = ind.indnkeyatts as usize;
+            let mut opfamily = Vec::new();
+            let mut collation = Vec::new();
+            for i in 0..nkey {
+                let Some(opc) = cat.opclass(ind.indclass[i]) else {
+                    continue;
+                };
+                opfamily.push(opc.opcfamily);
+                collation.push(ind.indcollation.get(i).copied().unwrap_or(0));
+            }
+            if opfamily.len() != nkey {
+                continue;
+            }
+            let opt = |i: usize| ind.indoption.get(i).copied().unwrap_or(0);
+            let mut exprs = match &ind.indexprs {
+                Some(s) => crate::nodes::read::string_to_list(s)?,
+                None => Vec::new(),
+            };
+            for e in &mut exprs {
+                set_varno(e, self.r.rti);
+            }
+            let mut pred = match &ind.indpred {
+                Some(s) => ands(crate::nodes::read::string_to_node(s)?),
+                None => Vec::new(),
+            };
+            for e in &mut pred {
+                set_varno(e, self.r.rti);
+            }
+            let ipages = cat
+                .locator(env.cluster, id)
+                .and_then(|l| env.cluster.nblocks(l))
+                .unwrap_or(0) as f64;
+            let (pages, tuples) = if pred.is_empty() {
+                (ipages, self.tuples)
+            } else {
+                (
+                    ipages,
+                    self.partial_index_tuples(id, ipages).min(self.tuples),
+                )
+            };
+            let tree_height = storage::nbtree::scan::tree_height(env.cluster, &bt)? as f64;
+            let pred_ok = !pred.is_empty() && implied_by_list(cat, &pred, &self.r.quals);
+            let restrict = if pred.is_empty() || self.r.is_target {
+                self.r.quals.clone()
+            } else {
+                self.r
+                    .quals
+                    .iter()
+                    .filter(|q| !implied_by(cat, q, &pred))
+                    .cloned()
+                    .collect()
+            };
+            out.push(IndexOpt {
+                oid: id,
+                ncolumns: ind.indnatts as usize,
+                nkeycolumns: nkey,
+                keys: ind.indkey.clone(),
+                exprs,
+                opfamily,
+                collation,
+                reverse: (0..nkey).map(|i| opt(i) & INDOPTION_DESC != 0).collect(),
+                nulls_first: (0..nkey)
+                    .map(|i| opt(i) & INDOPTION_NULLS_FIRST != 0)
+                    .collect(),
+                unique: ind.indisunique,
+                pred,
+                pred_ok,
+                pages,
+                tuples,
+                tree_height,
+                restrict,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `estimate_rel_size` for an index: tuples from pg_class density.
+    fn partial_index_tuples(&self, id: Oid, curpages: f64) -> f64 {
+        let cat = self.cat;
+        if curpages == 0.0 {
+            return 0.0;
+        }
+        let (mut relpages, reltuples) = cat
+            .rel(id)
+            .map_or((0.0, -1.0), |c| (c.relpages as f64, c.reltuples as f64));
+        let mut cur = curpages;
+        if relpages > 0.0 {
+            cur -= 1.0;
+            relpages -= 1.0;
+        }
+        let density = if reltuples >= 0.0 && relpages > 0.0 {
+            reltuples / relpages
+        } else {
+            let width: i32 = cat
+                .columns(id)
+                .iter()
+                .map(|a| cost::typavgwidth(cat, a.atttypid, a.atttypmod))
+                .sum::<i32>()
+                + 28;
+            ((storage::BLCKSZ as i32 - 24) / width) as f64
+        };
+        (density * cur).round_ties_even()
+    }
+
+    /// `cost_seqscan`.
+    fn seqscan(&self) -> Path {
+        let qc = self.qual_cost(&self.r.quals);
+        let startup = qc.startup;
+        let total = startup
+            + (self.cp.cpu_tuple_cost + qc.per_tuple) * self.tuples
+            + self.cp.seq_page_cost * self.pages;
+        Path {
+            kind: Kind::Seq,
+            startup,
+            total,
+            rows: self.rows,
+            disabled: !self.en.seqscan as u32,
+            pathkeys: Vec::new(),
+            tag: 0,
+        }
+    }
+
+    fn add_path(&self, list: &mut Vec<Path>, p: Path) {
+        add_path(list, p, self.consider_startup);
+    }
+
+    // --- clause matching ---
+
+    /// `match_index_to_operand`.
+    fn matches_col(&self, ix: &IndexOpt, col: usize, operand: &Expr) -> bool {
+        let operand = strip(operand);
+        if ix.keys[col] != 0 {
+            return matches!(operand, Expr::Var(v) if v.varno == self.r.rti
+                && v.varlevelsup == 0 && v.varattno == ix.keys[col]);
+        }
+        let e = ix.col_expr(self.r.rti, self.cat, self.r.relid, col);
+        same_expr(strip(&e), operand)
+    }
+
+    /// The other operand of an index clause: no Vars of this table, no
+    /// volatile functions.
+    fn other_ok(&self, e: &Expr) -> bool {
+        !e.vars()
+            .iter()
+            .any(|v| v.varno == self.r.rti && v.varlevelsup == 0)
+            && !cost::func_volatility(self.cat, e, b'v')
+    }
+
+    fn op_in_family(&self, opno: Oid, fam: Oid) -> bool {
+        self.cat
+            .amops_of(opno)
+            .any(|a| a.amopfamily == fam && a.amoppurpose == b's')
+    }
+
+    fn coll_ok(ix: &IndexOpt, col: usize, coll: Oid) -> bool {
+        ix.collation[col] == 0 || ix.collation[col] == coll
+    }
+
+    /// `match_clause_to_index`: the first key column the clause matches.
+    fn match_clause(&self, ix: &IndexOpt, clause: &Expr) -> Option<IClause> {
+        (0..ix.nkeycolumns).find_map(|col| self.match_clause_to_col(ix, col, clause))
+    }
+
+    /// `match_clause_to_indexcol`.
+    fn match_clause_to_col(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
+        let fam = ix.opfamily[col];
+        if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
+            && let Some(c) = self.match_boolean(ix, col, clause)
+        {
+            return Some(c);
+        }
+        let one = |q: Expr| {
+            Some(IClause {
+                rinfo: clause.clone(),
+                id: clause,
+                quals: vec![q],
+                col,
+            })
+        };
+        match clause {
+            Expr::Op(o) if o.kind == OpKind::Op && o.args.len() == 2 => {
+                let (l, r) = (&o.args[0], &o.args[1]);
+                if self.matches_col(ix, col, l) && self.other_ok(r) {
+                    if Self::coll_ok(ix, col, o.inputcollid) && self.op_in_family(o.opno, fam) {
+                        return one(clause.clone());
+                    }
+                    return None;
+                }
+                if self.matches_col(ix, col, r) && self.other_ok(l) {
+                    if !Self::coll_ok(ix, col, o.inputcollid) {
+                        return None;
+                    }
+                    let com = self.cat.oper(o.opno).map_or(0, |op| op.oprcom);
+                    if com != 0 && self.op_in_family(com, fam) {
+                        let mut c = o.clone();
+                        c.opno = com;
+                        c.opfuncid = self.cat.oper(com).map_or(0, |op| op.oprcode);
+                        c.args = vec![r.clone(), l.clone()];
+                        return one(Expr::Op(c));
+                    }
+                }
+                None
+            }
+            Expr::ScalarArrayOp(s) => {
+                if s.use_or
+                    && self.matches_col(ix, col, &s.args[0])
+                    && self.other_ok(&s.args[1])
+                    && Self::coll_ok(ix, col, s.inputcollid)
+                    && self.op_in_family(s.opno, fam)
+                {
+                    return one(clause.clone());
+                }
+                None
+            }
+            Expr::NullTest(n) if !n.argisrow && self.matches_col(ix, col, &n.arg) => {
+                one(clause.clone())
+            }
+            Expr::Bool(b) if b.boolop == BoolExprType::Or => {
+                self.match_orclause(ix, col, &b.args).and_then(one)
+            }
+            _ => None,
+        }
+    }
+
+    /// `match_orclause_to_indexcol`: `col op c1 OR col op c2 ...` (same
+    /// operator, constant type and collation) as `col op ANY (...)`.
+    fn match_orclause(&self, ix: &IndexOpt, col: usize, args: &[Expr]) -> Option<Expr> {
+        let mut first: Option<(Oid, Oid, Oid)> = None;
+        let mut ixe: Option<&Expr> = None;
+        let mut consts: Vec<Expr> = Vec::new();
+        for arg in args {
+            let Expr::Op(o) = arg else { return None };
+            if o.kind != OpKind::Op || o.args.len() != 2 {
+                return None;
+            }
+            let (l, r) = (&o.args[0], &o.args[1]);
+            let (ie, ce, opno) = if self.matches_col(ix, col, l) && self.other_ok(r) {
+                (l, r, o.opno)
+            } else if self.matches_col(ix, col, r) && self.other_ok(l) {
+                let com = self.cat.oper(o.opno).map_or(0, |op| op.oprcom);
+                if com == 0 {
+                    return None;
+                }
+                (r, l, com)
+            } else {
+                return None;
+            };
+            match first {
+                None => {
+                    let ct = ce.typ();
+                    let at = self.cat.typ(ct).map_or(0, |t| t.typarray);
+                    if !Self::coll_ok(ix, col, o.inputcollid)
+                        || !self.op_in_family(opno, ix.opfamily[col])
+                        || at == 0
+                        || ct == catalog::pseudo::RECORD
+                        || ie.typ() == catalog::pseudo::RECORD
+                    {
+                        return None;
+                    }
+                    first = Some((opno, ct, o.inputcollid));
+                }
+                Some((op, ct, coll)) => {
+                    if op != opno || coll != o.inputcollid || ct != ce.typ() {
+                        return None;
+                    }
+                }
+            }
+            ixe = Some(ie);
+            consts.push(ce.clone());
+        }
+        let (opno, ct, coll) = first?;
+        let at = self.cat.typ(ct).map_or(0, |t| t.typarray);
+        // make_SAOP_expr: an array constant if every element is one
+        let mut arr = Expr::Array(ArrayExpr {
+            array_typeid: at,
+            array_collid: coll,
+            element_typeid: ct,
+            elements: consts,
+            multidims: false,
+            location: Loc(-1),
+        });
+        super::fold_consts(self.cat, &mut arr);
+        Some(Expr::ScalarArrayOp(ScalarArrayOpExpr {
+            opno,
+            opfuncid: self.cat.oper(opno).map_or(0, |o| o.oprcode),
+            use_or: true,
+            inputcollid: coll,
+            args: vec![ixe?.clone(), arr],
+            location: Loc(-1),
+        }))
+    }
+
+    /// `match_boolean_index_clause`: `b`, `NOT b`, `b IS [NOT] TRUE` as
+    /// `b = true/false`.
+    fn match_boolean(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
+        let (arg, val) = match clause {
+            Expr::Bool(b) if b.boolop == BoolExprType::Not => (&b.args[0], false),
+            Expr::BooleanTest(t) if t.booltesttype == BoolTestType::IsTrue => (&*t.arg, true),
+            Expr::BooleanTest(t) if t.booltesttype == BoolTestType::IsFalse => (&*t.arg, false),
+            e => (e, true),
+        };
+        if !self.matches_col(ix, col, arg) {
+            return None;
+        }
+        let eq = Expr::Op(OpExpr {
+            kind: OpKind::Op,
+            opno: BOOLEAN_EQUAL_OPERATOR,
+            opfuncid: self
+                .cat
+                .oper(BOOLEAN_EQUAL_OPERATOR)
+                .map_or(0, |o| o.oprcode),
+            opresulttype: types::typoid::BOOL,
+            opretset: false,
+            opcollid: 0,
+            inputcollid: 0,
+            args: vec![arg.clone(), bool_const(val)],
+            location: Loc(-1),
+        });
+        Some(IClause {
+            rinfo: clause.clone(),
+            id: clause,
+            quals: vec![eq],
+            col,
+        })
+    }
+
+    /// `match_clauses_to_index` into per-column clause lists (a clause
+    /// already matched, by identity, is skipped).
+    fn match_clauses(&self, ix: &IndexOpt, clauses: &[&Expr], set: &mut [Vec<IClause>]) {
+        for &c in clauses {
+            if cost::is_pseudo_constant(self.cat, c) {
+                continue;
+            }
+            if set.iter().flatten().any(|ic| std::ptr::eq(ic.id, c)) {
+                continue;
+            }
+            if let Some(mut ic) = self.match_clause(ix, c) {
+                ic.id = c;
+                set[ic.col].push(ic);
+            }
+        }
+    }
+
+    // --- index paths ---
+
+    /// `build_index_pathkeys`.
+    fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
+        let mut out: Vec<PathKey> = Vec::new();
+        for col in 0..ix.nkeycolumns {
+            let pk = PathKey {
+                expr: strip(&ix.col_expr(self.r.rti, self.cat, self.r.relid, col)).clone(),
+                opfamily: ix.opfamily[col],
+                collation: ix.collation[col],
+                reverse: ix.reverse[col] != backward,
+                nulls_first: ix.nulls_first[col] != backward,
+            };
+            // indexcol_is_bool_constant_for_query
+            let fam = ix.opfamily[col];
+            let bool_const = (BOOL_FAMILIES.contains(&fam)
+                || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
+                && self
+                    .r
+                    .quals
+                    .iter()
+                    .any(|q| self.match_boolean(ix, col, q).is_some());
+            if !bool_const && !redundant(&self.consts, &out, &pk) {
+                out.push(pk);
+            }
+        }
+        out
+    }
+
+    /// `truncate_useless_pathkeys` for ordering (`pathkeys_useful_for_ordering`
+    /// with incremental sort: the common prefix with ORDER BY).
+    fn useful_pathkeys(&self, keys: Vec<PathKey>) -> Vec<PathKey> {
+        let want = &self.want.pathkeys;
+        let n = if contained_in(want, &keys) {
+            want.len()
+        } else {
+            keys.iter().zip(want).take_while(|(a, b)| a == b).count()
+        };
+        keys.into_iter().take(n).collect()
+    }
+
+    /// `check_index_only`.
+    fn check_index_only(&self, ix: &IndexOpt) -> bool {
+        if !self.en.indexonlyscan {
+            return false;
+        }
+        let mut used: BTreeSet<i16> = self.r.reltarget.clone();
+        for q in &ix.restrict {
+            for v in q.vars() {
+                if v.varno == self.r.rti && v.varlevelsup == 0 {
+                    used.insert(v.varattno);
+                }
+            }
+        }
+        let have: BTreeSet<i16> = ix.keys[..ix.ncolumns]
+            .iter()
+            .copied()
+            .filter(|&a| a != 0)
+            .collect();
+        used.is_subset(&have)
+    }
+
+    /// `build_index_paths`; `bitmap` is ST_BITMAPSCAN.
+    fn build_index_paths(
+        &self,
+        ixno: usize,
+        set: &[Vec<IClause>],
+        useful_predicate: bool,
+        bitmap: bool,
+    ) -> Vec<IndexPath> {
+        let ix = &self.indexes[ixno];
+        let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
+        let useful_possible = !bitmap && !self.want.pathkeys.is_empty();
+        let fwd_keys = if useful_possible {
+            self.useful_pathkeys(self.index_pathkeys(ix, false))
+        } else {
+            Vec::new()
+        };
+        let only = !bitmap && self.check_index_only(ix);
+        let mut out = Vec::new();
+        if !clauses.is_empty() || !fwd_keys.is_empty() || useful_predicate || only {
+            out.push(self.cost_index(ixno, clauses.clone(), fwd_keys, false, only));
+        }
+        if useful_possible {
+            let back = self.useful_pathkeys(self.index_pathkeys(ix, true));
+            if !back.is_empty() {
+                out.push(self.cost_index(ixno, clauses, back, true, only));
+            }
+        }
+        out
+    }
+
+    /// `create_index_paths` for the restriction clauses: plain index
+    /// paths into `paths`, then the best bitmap heap path.
+    fn index_paths(&self, paths: &mut Vec<Path>) {
+        let mut bitindexpaths: Vec<Bitmap> = Vec::new();
+        for (i, ix) in self.indexes.iter().enumerate() {
+            if !ix.pred.is_empty() && !ix.pred_ok {
+                continue;
+            }
+            let mut set = vec![Vec::new(); ix.nkeycolumns];
+            let restrict: Vec<&Expr> = ix.restrict.iter().collect();
+            self.match_clauses(ix, &restrict, &mut set);
+            for ip in self.build_index_paths(i, &set, ix.pred_ok, false) {
+                let ip = Rc::new(ip);
+                if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
+                    bitindexpaths.push(Bitmap::Index(ip.clone()));
+                }
+                self.add_path(
+                    paths,
+                    Path {
+                        kind: Kind::Index(ip.clone()),
+                        startup: ip.startup,
+                        total: ip.total,
+                        rows: ip.rows,
+                        disabled: ip.disabled,
+                        pathkeys: ip.pathkeys.clone(),
+                        tag: 0,
+                    },
+                );
+            }
+        }
+        let quals: Vec<&Expr> = self.r.quals.iter().collect();
+        bitindexpaths.extend(self.bitmap_or_paths(&quals, &[]));
+        if !bitindexpaths.is_empty() {
+            let bq = self.choose_bitmap_and(bitindexpaths);
+            let p = self.bitmap_heap_path(bq);
+            self.add_path(paths, p);
+        }
+    }
+
+    /// `build_paths_for_OR`: bitmap-capable index paths for one OR arm
+    /// (`clauses`), with `other` usable too.
+    fn paths_for_or(&self, clauses: &[&Expr], other: &[&Expr]) -> Vec<Bitmap> {
+        let all: Vec<Expr> = clauses.iter().chain(other).map(|e| (*e).clone()).collect();
+        let others: Vec<Expr> = other.iter().map(|e| (*e).clone()).collect();
+        let mut out = Vec::new();
+        for (i, ix) in self.indexes.iter().enumerate() {
+            let mut useful_predicate = false;
+            if !ix.pred.is_empty() && !ix.pred_ok {
+                if !implied_by_list(self.cat, &ix.pred, &all) {
+                    continue;
+                }
+                if !implied_by_list(self.cat, &ix.pred, &others) {
+                    useful_predicate = true;
+                }
+            }
+            let mut set = vec![Vec::new(); ix.nkeycolumns];
+            self.match_clauses(ix, clauses, &mut set);
+            if set.iter().all(|c| c.is_empty()) && !useful_predicate {
+                continue;
+            }
+            self.match_clauses(ix, other, &mut set);
+            for ip in self.build_index_paths(i, &set, useful_predicate, true) {
+                out.push(Bitmap::Index(Rc::new(ip)));
+            }
+        }
+        out
+    }
+
+    /// `generate_bitmap_or_paths`.
+    fn bitmap_or_paths(&self, clauses: &[&Expr], other: &[&Expr]) -> Vec<Bitmap> {
+        let all: Vec<&Expr> = clauses.iter().chain(other).copied().collect();
+        let mut out = Vec::new();
+        for &c in clauses {
+            let Some(args) = is_or(c) else { continue };
+            let grouped = self.group_similar_or_args(args);
+            let inner_other: Vec<&Expr> = match &grouped {
+                Some(_) => all
+                    .iter()
+                    .copied()
+                    .filter(|x| !std::ptr::eq(*x, c))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let arms: Vec<&Expr> = match &grouped {
+                Some(g) => g.iter().collect(),
+                None => args.iter().collect(),
+            };
+            let mut list = Vec::new();
+            let mut ok = true;
+            for arm in arms {
+                let ind = if let Some(and) = is_and(arm) {
+                    let and: Vec<&Expr> = and.iter().collect();
+                    let mut v = self.paths_for_or(&and, &all);
+                    v.extend(self.bitmap_or_paths(&and, &all));
+                    v
+                } else if is_or(arm).is_some() {
+                    let v = self.bitmap_paths_for_or_group(arm, &inner_other);
+                    if v.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    list.extend(v);
+                    continue;
+                } else {
+                    self.paths_for_or(&[arm], &all)
+                };
+                if ind.is_empty() {
+                    ok = false;
+                    break;
+                }
+                list.push(self.choose_bitmap_and(ind));
+            }
+            if ok && !list.is_empty() {
+                out.push(self.bitmap_or(list));
+            }
+        }
+        out
+    }
+
+    /// `make_bitmap_paths_for_or_group`: a group of similar OR arms as one
+    /// `= ANY` scan, or arm by arm, whichever is cheaper.
+    fn bitmap_paths_for_or_group(&self, ri: &Expr, other: &[&Expr]) -> Vec<Bitmap> {
+        let mut joint = Vec::new();
+        let mut jointcost = 0.0;
+        let ind = self.paths_for_or(&[ri], other);
+        if !ind.is_empty() {
+            let b = self.choose_bitmap_and(ind);
+            jointcost = self.path_total(&b);
+            joint.push(b);
+        }
+        if !joint.is_empty() && other.is_empty() {
+            return joint;
+        }
+        let mut split = Vec::new();
+        let mut splitcost = 0.0;
+        for arg in is_or(ri).unwrap_or(&[]) {
+            let ind = self.paths_for_or(&[arg], other);
+            if ind.is_empty() {
+                split.clear();
+                break;
+            }
+            let b = self.choose_bitmap_and(ind);
+            splitcost += self.path_total(&b);
+            split.push(b);
+        }
+        if split.is_empty() {
+            joint
+        } else if joint.is_empty() || jointcost >= splitcost {
+            split
+        } else {
+            joint
+        }
+    }
+
+    /// A bitmap tree path's `total_cost`.
+    fn path_total(&self, b: &Bitmap) -> f64 {
+        match b {
+            Bitmap::Index(ip) => ip.total,
+            Bitmap::And(_, c, _) | Bitmap::Or(_, c, _) => *c,
+        }
+    }
+
+    /// `group_similar_or_args`: OR arms `indexed_expr op constant` on the
+    /// same index column and operator become one OR (matchable as `= ANY`);
+    /// `None` if nothing groups.
+    fn group_similar_or_args(&self, args: &[Expr]) -> Option<Vec<Expr>> {
+        // (indexnum, colnum, opno, inputcollid, argindex, groupindex);
+        // -1: matches no index
+        type M = (i64, i64, Oid, Oid, usize, usize);
+        let mut m: Vec<M> = Vec::new();
+        let mut matched = false;
+        let mine = |x: &Expr| {
+            x.vars()
+                .iter()
+                .any(|v| v.varno == self.r.rti && v.varlevelsup == 0)
+        };
+        for (i, arg) in args.iter().enumerate() {
+            let mut e: M = (-1, -1, 0, 0, i, i);
+            if let Expr::Op(o) = arg
+                && o.kind == OpKind::Op
+                && o.args.len() == 2
+            {
+                let (l, r) = (strip(&o.args[0]), strip(&o.args[1]));
+                let side = if mine(r) && !mine(l) && !cost::func_volatility(self.cat, l, b'v') {
+                    let com = self.cat.oper(o.opno).map_or(0, |op| op.oprcom);
+                    (com != 0).then_some((r, com))
+                } else if mine(l) && !mine(r) && !cost::func_volatility(self.cat, r, b'v') {
+                    Some((l, o.opno))
+                } else {
+                    None
+                };
+                if let Some((nonconst, opno)) = side {
+                    'ix: for (n, ix) in self.indexes.iter().enumerate() {
+                        for col in 0..ix.nkeycolumns {
+                            if self.matches_col(ix, col, nonconst) {
+                                e = (n as i64, col as i64, opno, o.inputcollid, i, i);
+                                matched = true;
+                                break 'ix;
+                            }
+                        }
+                    }
+                }
+            }
+            m.push(e);
+        }
+        if !matched {
+            return None;
+        }
+        let key = |x: &M| (x.0, x.1, x.2, x.3);
+        m.sort_by_key(|x| (x.0, x.1, x.2, x.3, x.4));
+        for i in 1..m.len() {
+            if key(&m[i]) == key(&m[i - 1]) && m[i].0 != -1 {
+                m[i].5 = m[i - 1].5;
+            }
+        }
+        m.sort_by_key(|x| (x.5, x.4));
+        let mut out = Vec::new();
+        let mut start = 0;
+        for i in 1..=m.len() {
+            if i == m.len() || key(&m[i]) != key(&m[start]) || m[i].0 == -1 {
+                if i - start == 1 {
+                    out.push(args[m[start].4].clone());
+                } else {
+                    out.push(or_of(
+                        m[start..i].iter().map(|x| args[x.4].clone()).collect(),
+                    ));
+                }
+                start = i;
+            }
+        }
+        Some(out)
+    }
+
+    /// `cost_index` with `btcostestimate`.
+    fn cost_index(
+        &self,
+        ixno: usize,
+        clauses: Vec<IClause>,
+        pathkeys: Vec<PathKey>,
+        backward: bool,
+        only: bool,
+    ) -> IndexPath {
+        let ix = &self.indexes[ixno];
+        let cp = &self.cp;
+        let (istartup, itotal, isel) = self.btcostestimate(ix, &clauses);
+        let tuples_fetched = clamp_row_est(isel * self.tuples);
+        let mut pages_fetched = index_pages_fetched(
+            tuples_fetched,
+            self.pages,
+            ix.pages,
+            self.r.total_table_pages,
+            cp.effective_cache_size,
+        );
+        if only {
+            pages_fetched = (pages_fetched * (1.0 - self.allvisfrac)).ceil();
+        }
+        let max_io = pages_fetched * cp.random_page_cost;
+        let qpquals: Vec<&Expr> = ix
+            .restrict
+            .iter()
+            .filter(|q| !clauses.iter().any(|c| c.rinfo == **q))
+            .collect();
+        let qc = self.qual_cost(qpquals);
+        let startup = istartup + qc.startup;
+        let run =
+            (itotal - istartup) + max_io + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        // enable_indexscan disables index-only scans too
+        let en = self.en.indexscan;
+        IndexPath {
+            index: ixno,
+            clauses,
+            pathkeys,
+            backward,
+            only,
+            indextotalcost: itotal,
+            indexselectivity: isel,
+            startup,
+            total: startup + run,
+            rows: self.rows,
+            disabled: !en as u32,
+        }
+    }
+
+    /// `btcostestimate` + `genericcostestimate`: (startup, total,
+    /// selectivity) of reading the index.
+    fn btcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let mut indexcol = 0;
+        let mut eq_here = false;
+        let mut found_array = false;
+        let mut found_is_null = false;
+        let mut num_sa_scans: f64 = 1.0;
+        let mut bound: Vec<&Expr> = Vec::new();
+        let mut skip_quals: Vec<&Expr> = Vec::new();
+        for ic in clauses {
+            if indexcol < ic.col {
+                // skip arrays for the columns without an = qual
+                let prev = num_sa_scans;
+                if eq_here {
+                    indexcol += 1;
+                    skip_quals.clear();
+                }
+                eq_here = false;
+                while indexcol < ic.col {
+                    found_array = true;
+                    let (mut nd, isdefault) = self.indexcol_numdistinct();
+                    if isdefault {
+                        num_sa_scans = prev;
+                        break;
+                    }
+                    if !skip_quals.is_empty() {
+                        let mut q = self.pred_extra(ix, &skip_quals);
+                        q.extend(skip_quals.iter().copied());
+                        let frac = self.selectivity(&q);
+                        if frac < cost::DEFAULT_RANGE_INEQ_SEL {
+                            num_sa_scans = prev;
+                            break;
+                        }
+                        nd = (nd * frac).round_ties_even().max(1.0);
+                    } else {
+                        nd += 1.0;
+                    }
+                    num_sa_scans *= nd;
+                    if ix.pages < num_sa_scans {
+                        num_sa_scans = prev;
+                        break;
+                    }
+                    indexcol += 1;
+                    skip_quals.clear();
+                }
+                if indexcol != ic.col {
+                    break;
+                }
+            }
+            for q in &ic.quals {
+                let op = match q {
+                    Expr::Op(o) => o.opno,
+                    Expr::ScalarArrayOp(s) => {
+                        found_array = true;
+                        let n = cost::estimate_array_length(&s.args[1]);
+                        if n > 1.0 {
+                            num_sa_scans *= n;
+                        }
+                        s.opno
+                    }
+                    Expr::NullTest(n) => {
+                        if n.nulltesttype == NullTestType::IsNull {
+                            found_is_null = true;
+                            eq_here = true;
+                        }
+                        0
+                    }
+                    _ => 0,
+                };
+                if op != 0
+                    && self
+                        .cat
+                        .amops_of(op)
+                        .any(|a| a.amopfamily == ix.opfamily[indexcol] && a.amopstrategy == BT_EQ)
+                {
+                    eq_here = true;
+                }
+                bound.push(q);
+                if !eq_here && indexcol + 1 < ix.nkeycolumns {
+                    skip_quals.push(q);
+                }
+            }
+        }
+        let num_index_tuples = if ix.unique
+            && indexcol + 1 == ix.nkeycolumns
+            && eq_here
+            && !found_array
+            && !found_is_null
+        {
+            1.0
+        } else {
+            let mut q = self.pred_extra(ix, &bound);
+            q.extend(bound.iter().copied());
+            let sel = self.selectivity(&q);
+            let n = sel * self.tuples;
+            num_sa_scans = num_sa_scans.min((ix.pages * 0.3333333).ceil()).max(1.0);
+            (n / num_sa_scans).round_ties_even()
+        };
+        // genericcostestimate
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let mut sel_quals = self.pred_extra(ix, &quals);
+        sel_quals.extend(quals.iter().copied());
+        let isel = self.selectivity(&sel_quals);
+        let mut nit = num_index_tuples;
+        if nit <= 0.0 {
+            nit = (isel * self.tuples / num_sa_scans).round_ties_even();
+        }
+        nit = nit.min(ix.tuples).max(1.0);
+        let num_pages = if ix.pages > 1.0 && ix.tuples > 1.0 {
+            (nit * (ix.pages - 1.0) / ix.tuples).ceil()
+        } else {
+            1.0
+        };
+        let mut total = if num_sa_scans > 1.0 {
+            let pf = index_pages_fetched(
+                num_pages * num_sa_scans,
+                ix.pages,
+                ix.pages,
+                self.r.total_table_pages,
+                cp.effective_cache_size,
+            );
+            pf * cp.random_page_cost
+        } else {
+            num_pages * cp.random_page_cost
+        };
+        // index_other_operands_eval_cost
+        let mut arg_cost = 0.0;
+        for q in &quals {
+            let other = match q {
+                Expr::Op(o) => Some(&o.args[1]),
+                Expr::ScalarArrayOp(s) => Some(&s.args[1]),
+                _ => None,
+            };
+            if let Some(o) = other {
+                let c = self.qual_cost([o]);
+                arg_cost += c.startup + c.per_tuple;
+            }
+        }
+        let op_cost = cp.cpu_operator_cost * quals.len() as f64;
+        let mut startup = arg_cost;
+        total += arg_cost + nit * num_sa_scans * (cp.cpu_index_tuple_cost + op_cost);
+        if ix.tuples > 1.0 {
+            let d = ix.tuples.log2().ceil() * cp.cpu_operator_cost;
+            startup += d;
+            total += num_sa_scans * d;
+        }
+        let d = (ix.tree_height + 1.0) * PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
+        startup += d;
+        total += num_sa_scans * d;
+        (startup, total, isel)
+    }
+
+    /// `get_variable_numdistinct` of an index column: (estimate, is it
+    /// the default).
+    fn indexcol_numdistinct(&self) -> (f64, bool) {
+        // examine_indexcol_variable fills in neither the type nor
+        // uniqueness: without statistics only the table size counts
+        if self.tuples <= 0.0 || self.tuples >= cost::DEFAULT_NUM_DISTINCT {
+            (cost::DEFAULT_NUM_DISTINCT, true)
+        } else {
+            (clamp_row_est(self.tuples), false)
+        }
+    }
+
+    /// `add_predicate_to_index_quals`' extra clauses: the predicate's
+    /// parts `quals` don't imply.
+    fn pred_extra<'e>(&'e self, ix: &'e IndexOpt, quals: &[&Expr]) -> Vec<&'e Expr> {
+        let owned: Vec<Expr> = quals.iter().map(|q| (*q).clone()).collect();
+        ix.pred
+            .iter()
+            .filter(|p| !implied_by(self.cat, p, &owned))
+            .collect()
+    }
+
+    // --- bitmap paths ---
+
+    /// `cost_bitmap_tree_node`: (cost, selectivity).
+    fn tree_cost(&self, b: &Bitmap) -> (f64, f64) {
+        match b {
+            Bitmap::Index(ip) => (
+                ip.indextotalcost + 0.1 * self.cp.cpu_operator_cost * ip.rows,
+                ip.indexselectivity,
+            ),
+            Bitmap::And(_, c, s) | Bitmap::Or(_, c, s) => (*c, *s),
+        }
+    }
+
+    /// `create_bitmap_and_path` / `cost_bitmap_and_node`.
+    fn bitmap_and(&self, children: Vec<Bitmap>) -> Bitmap {
+        let mut total = 0.0;
+        let mut sel = 1.0;
+        for (i, c) in children.iter().enumerate() {
+            let (cost, s) = self.tree_cost(c);
+            sel *= s;
+            total += cost;
+            if i > 0 {
+                total += 100.0 * self.cp.cpu_operator_cost;
+            }
+        }
+        Bitmap::And(children, total, sel)
+    }
+
+    /// `create_bitmap_or_path` / `cost_bitmap_or_node`.
+    fn bitmap_or(&self, children: Vec<Bitmap>) -> Bitmap {
+        let mut total = 0.0;
+        let mut sel = 0.0;
+        for (i, c) in children.iter().enumerate() {
+            let (cost, s) = self.tree_cost(c);
+            sel += s;
+            total += cost;
+            if i > 0 && !matches!(c, Bitmap::Index(_)) {
+                total += 100.0 * self.cp.cpu_operator_cost;
+            }
+        }
+        Bitmap::Or(children, total, f64::min(sel, 1.0))
+    }
+
+    /// `cost_bitmap_heap_scan` (with `compute_bitmap_pages`).
+    fn bitmap_heap_path(&self, bq: Bitmap) -> Path {
+        let cp = &self.cp;
+        let (icost, isel) = self.tree_cost(&bq);
+        let mut tuples_fetched = clamp_row_est(isel * self.tuples);
+        let t = if self.pages > 1.0 { self.pages } else { 1.0 };
+        let mut pages_fetched = (2.0 * t * tuples_fetched) / (2.0 * t + tuples_fetched);
+        let heap_pages = pages_fetched.min(self.pages);
+        // tbm_calculate_entries: 64-byte entries
+        let maxentries = ((cp.work_mem * 1024.0 / 64.0).floor()).max(16.0);
+        pages_fetched = if pages_fetched >= t {
+            t
+        } else {
+            pages_fetched.ceil()
+        };
+        if maxentries < heap_pages {
+            let lossy = (heap_pages - maxentries / 2.0).max(0.0);
+            let exact = heap_pages - lossy;
+            if lossy > 0.0 {
+                tuples_fetched = clamp_row_est(
+                    isel * (exact / heap_pages) * self.tuples + (lossy / heap_pages) * self.tuples,
+                );
+            }
+        }
+        let cost_per_page = if pages_fetched >= 2.0 {
+            cp.random_page_cost
+                - (cp.random_page_cost - cp.seq_page_cost) * (pages_fetched / t).sqrt()
+        } else {
+            cp.random_page_cost
+        };
+        let qc = self.qual_cost(&self.r.quals);
+        let startup = icost + qc.startup;
+        let run =
+            pages_fetched * cost_per_page + (cp.cpu_tuple_cost + qc.per_tuple) * tuples_fetched;
+        Path {
+            kind: Kind::Bitmap(bq),
+            startup,
+            total: startup + run,
+            rows: self.rows,
+            disabled: !self.en.bitmapscan as u32,
+            pathkeys: Vec::new(),
+            tag: 0,
+        }
+    }
+
+    /// `find_indexpath_quals`: the clauses and predicates a bitmap tree uses.
+    fn tree_quals<'b>(
+        &'b self,
+        b: &'b Bitmap,
+        quals: &mut Vec<&'b Expr>,
+        preds: &mut Vec<&'b Expr>,
+    ) {
+        match b {
+            Bitmap::And(cs, ..) | Bitmap::Or(cs, ..) => {
+                for c in cs {
+                    self.tree_quals(c, quals, preds);
+                }
+            }
+            Bitmap::Index(ip) => {
+                quals.extend(ip.clauses.iter().map(|c| &c.rinfo));
+                preds.extend(self.indexes[ip.index].pred.iter());
+            }
+        }
+    }
+
+    /// `choose_bitmap_and`.
+    fn choose_bitmap_and(&self, paths: Vec<Bitmap>) -> Bitmap {
+        if paths.len() == 1 {
+            return paths.into_iter().next().unwrap();
+        }
+        // classify_index_clause_usage
+        let mut clauselist: Vec<Expr> = Vec::new();
+        struct Usage {
+            path: Bitmap,
+            quals: Vec<Expr>,
+            preds: Vec<Expr>,
+            ids: BTreeSet<usize>,
+        }
+        let mut infos: Vec<Usage> = Vec::new();
+        for p in paths {
+            let (mut q, mut pr) = (Vec::new(), Vec::new());
+            self.tree_quals(&p, &mut q, &mut pr);
+            let quals: Vec<Expr> = q.into_iter().cloned().collect();
+            let preds: Vec<Expr> = pr.into_iter().cloned().collect();
+            let mut ids = BTreeSet::new();
+            for n in quals.iter().chain(&preds) {
+                let pos = match clauselist.iter().position(|c| c == n) {
+                    Some(i) => i,
+                    None => {
+                        clauselist.push(n.clone());
+                        clauselist.len() - 1
+                    }
+                };
+                ids.insert(pos);
+            }
+            match infos.iter().position(|u| u.ids == ids) {
+                Some(i) => {
+                    if self.tree_cost(&p).0 < self.tree_cost(&infos[i].path).0 {
+                        infos[i] = Usage {
+                            path: p,
+                            quals,
+                            preds,
+                            ids,
+                        };
+                    }
+                }
+                None => infos.push(Usage {
+                    path: p,
+                    quals,
+                    preds,
+                    ids,
+                }),
+            }
+        }
+        if infos.len() == 1 {
+            return infos.pop().unwrap().path;
+        }
+        // path_usage_comparator (pg_qsort is an insertion sort for so few)
+        infos.sort_by(|a, b| {
+            let (ac, asel) = self.tree_cost(&a.path);
+            let (bc, bsel) = self.tree_cost(&b.path);
+            ac.partial_cmp(&bc)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(asel.partial_cmp(&bsel).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut best: Vec<Bitmap> = Vec::new();
+        let mut bestcost = 0.0;
+        for i in 0..infos.len() {
+            let mut paths = vec![infos[i].path.clone()];
+            let mut costsofar = self.bitmap_heap_path(infos[i].path.clone()).total;
+            let mut qualsofar: Vec<Expr> = infos[i].quals.clone();
+            qualsofar.extend(infos[i].preds.iter().cloned());
+            let mut idsofar = infos[i].ids.clone();
+            for u in &infos[i + 1..] {
+                if !u.ids.is_disjoint(&idsofar) {
+                    continue;
+                }
+                if u.preds.iter().any(|p| implied_by(self.cat, p, &qualsofar)) {
+                    continue;
+                }
+                paths.push(u.path.clone());
+                let newcost = self.bitmap_heap_path(self.bitmap_and(paths.clone())).total;
+                if newcost < costsofar {
+                    costsofar = newcost;
+                    qualsofar.extend(u.quals.iter().cloned());
+                    qualsofar.extend(u.preds.iter().cloned());
+                    idsofar.extend(u.ids.iter().copied());
+                } else {
+                    paths.pop();
+                }
+            }
+            if i == 0 || costsofar < bestcost {
+                best = paths;
+                bestcost = costsofar;
+            }
+        }
+        if best.len() == 1 {
+            return best.pop().unwrap();
+        }
+        self.bitmap_and(best)
+    }
+
+    // --- choosing ---
+
+    /// `create_ordered_paths` + the LIMIT + `add_path` into the final
+    /// relation, then its cheapest path; and whether it is sorted.
+    fn choose(&self, paths: &[Path]) -> (Path, bool) {
+        let want = &self.want;
+        if want.pathkeys.is_empty() && want.limit.is_none() {
+            return (paths[cheapest(paths)].clone(), true);
+        }
+        let cheapest_i = cheapest(paths);
+        let limit_tuples = match want.limit {
+            Some((off, Some(Some(n)))) if !matches!(off, Some(None)) => {
+                Some(n + off.flatten().unwrap_or(0.0))
+            }
+            _ => None,
+        };
+        // (final path, the scan path, sorted)
+        let mut fl: Vec<Path> = Vec::new();
+        let mut base: Vec<(Path, bool)> = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            let mut cand = p.clone();
+            let mut sorted = true;
+            if !want.pathkeys.is_empty() && !contained_in(&want.pathkeys, &p.pathkeys) {
+                if i != cheapest_i {
+                    continue;
+                }
+                let e = self.cp.sort(
+                    cost::Est {
+                        startup: p.startup,
+                        total: p.total,
+                        rows: p.rows,
+                        width: want.width,
+                    },
+                    limit_tuples,
+                );
+                cand.startup = e.startup;
+                cand.total = e.total;
+                cand.disabled += !self.en.sort as u32;
+                cand.pathkeys = want.pathkeys.clone();
+                sorted = false;
+            }
+            if let Some((off, cnt)) = want.limit {
+                let e = self.cp.limit(
+                    cost::Est {
+                        startup: cand.startup,
+                        total: cand.total,
+                        rows: cand.rows,
+                        width: 0,
+                    },
+                    off,
+                    cnt,
+                );
+                cand.startup = e.startup;
+                cand.total = e.total;
+                cand.rows = e.rows;
+            }
+            // The final path names its scan path by position.
+            cand.tag = base.len();
+            base.push((p.clone(), sorted));
+            add_path(&mut fl, cand, self.consider_startup);
+        }
+        let tag = fl[cheapest(&fl)].tag;
+        base.swap_remove(tag)
+    }
+
+    // --- plans ---
+
+    fn cost_of(p: &Path, tuples: f64) -> ScanCost {
+        ScanCost {
+            startup: p.startup,
+            total: p.total,
+            rows: p.rows,
+            tuples,
+        }
+    }
+
+    /// `create_scan_plan` for the chosen path.
+    fn create_plan(&self, p: &Path) -> Plan {
+        let r = self.r;
+        match &p.kind {
+            Kind::Seq => Plan::SeqScan {
+                scanrelid: r.rti,
+                relid: r.relid,
+                cols: r.cols.clone(),
+                qual: super::order_qual_clauses(self.cat, r.quals.clone()),
+            },
+            Kind::Index(ip) => {
+                let ix = &self.indexes[ip.index];
+                let stripped: Vec<Expr> = ip.clauses.iter().flat_map(|c| c.quals.clone()).collect();
+                // create_indexscan_plan's qpqual
+                let qual = ix
+                    .restrict
+                    .iter()
+                    .filter(|q| {
+                        !ip.clauses.iter().any(|c| c.rinfo == **q)
+                            && (cost::func_volatility(self.cat, q, b's')
+                                || !implied_by(self.cat, q, &stripped))
+                    })
+                    .cloned()
+                    .collect();
+                Plan::IndexScan {
+                    scanrelid: r.rti,
+                    relid: r.relid,
+                    cols: r.cols.clone(),
+                    qual: super::order_qual_clauses(self.cat, qual),
+                    index: Box::new(self.spec(ip)),
+                    backward: ip.backward,
+                    index_only: ip.only,
+                    cost: Self::cost_of(p, self.tuples),
+                }
+            }
+            Kind::Bitmap(bq) => {
+                let (bitmap, bqual, indexquals) = self.bitmap_subplan(bq);
+                let qual: Vec<Expr> = r
+                    .quals
+                    .iter()
+                    .filter(|q| {
+                        !indexquals.contains(q)
+                            && (cost::func_volatility(self.cat, q, b's')
+                                || !implied_by(self.cat, q, &indexquals))
+                    })
+                    .cloned()
+                    .collect();
+                let recheck = bqual.into_iter().filter(|q| !qual.contains(q)).collect();
+                let qual = super::order_qual_clauses(self.cat, qual);
+                Plan::BitmapHeapScan {
+                    scanrelid: r.rti,
+                    relid: r.relid,
+                    cols: r.cols.clone(),
+                    qual,
+                    recheck,
+                    bitmap: Box::new(bitmap),
+                    cost: Self::cost_of(p, self.tuples),
+                }
+            }
+        }
+    }
+
+    fn spec(&self, ip: &IndexPath) -> IndexScanSpec {
+        IndexScanSpec {
+            indexid: self.indexes[ip.index].oid,
+            quals: ip
+                .clauses
+                .iter()
+                .flat_map(|c| c.quals.iter().map(|q| (c.col + 1, q.clone())))
+                .collect(),
+        }
+    }
+
+    /// `create_bitmap_subplan`: the plan, its `bitmapqualorig` and
+    /// index quals (both implicit AND).
+    fn bitmap_subplan(&self, b: &Bitmap) -> (Plan, Vec<Expr>, Vec<Expr>) {
+        let tuples = self.tuples;
+        match b {
+            Bitmap::And(cs, cost, sel) => {
+                let mut plans = Vec::new();
+                let mut quals: Vec<Expr> = Vec::new();
+                let mut iquals: Vec<Expr> = Vec::new();
+                for c in cs {
+                    let (p, q, iq) = self.bitmap_subplan(c);
+                    plans.push(p);
+                    for x in q {
+                        if !quals.contains(&x) {
+                            quals.push(x);
+                        }
+                    }
+                    for x in iq {
+                        if !iquals.contains(&x) {
+                            iquals.push(x);
+                        }
+                    }
+                }
+                let plan = Plan::BitmapAnd {
+                    children: plans,
+                    cost: ScanCost {
+                        startup: *cost,
+                        total: *cost,
+                        rows: clamp_row_est(sel * tuples),
+                        tuples,
+                    },
+                };
+                (plan, quals, iquals)
+            }
+            Bitmap::Or(cs, cost, sel) => {
+                let mut plans = Vec::new();
+                let (mut quals, mut iquals) = (Vec::new(), Vec::new());
+                let (mut const_true_q, mut const_true_iq) = (false, false);
+                for c in cs {
+                    let (p, q, iq) = self.bitmap_subplan(c);
+                    plans.push(p);
+                    if q.is_empty() {
+                        const_true_q = true;
+                    } else if !const_true_q {
+                        quals.push(and_of(q));
+                    }
+                    if iq.is_empty() {
+                        const_true_iq = true;
+                    } else if !const_true_iq {
+                        iquals.push(and_of(iq));
+                    }
+                }
+                let plan = if plans.len() == 1 {
+                    plans.pop().unwrap()
+                } else {
+                    Plan::BitmapOr {
+                        children: plans,
+                        cost: ScanCost {
+                            startup: *cost,
+                            total: *cost,
+                            rows: clamp_row_est(sel * tuples),
+                            tuples,
+                        },
+                    }
+                };
+                let wrap = |t: bool, v: Vec<Expr>| {
+                    if t || v.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![or_of(v)]
+                    }
+                };
+                (plan, wrap(const_true_q, quals), wrap(const_true_iq, iquals))
+            }
+            Bitmap::Index(ip) => {
+                let plan = Plan::BitmapIndexScan {
+                    scanrelid: self.r.rti,
+                    index: Box::new(self.spec(ip)),
+                    cost: ScanCost {
+                        startup: 0.0,
+                        total: ip.indextotalcost,
+                        rows: clamp_row_est(ip.indexselectivity * tuples),
+                        tuples,
+                    },
+                };
+                let mut quals: Vec<Expr> = ip.clauses.iter().map(|c| c.rinfo.clone()).collect();
+                let mut iquals: Vec<Expr> =
+                    ip.clauses.iter().flat_map(|c| c.quals.clone()).collect();
+                for p in &self.indexes[ip.index].pred {
+                    if !implied_by(self.cat, p, &quals) {
+                        quals.push(p.clone());
+                        iquals.push(p.clone());
+                    }
+                }
+                (plan, quals, iquals)
+            }
+        }
+    }
+}
+
+/// `index_pages_fetched` (Mackert and Lohman).
+fn index_pages_fetched(
+    tuples_fetched: f64,
+    pages: f64,
+    index_pages: f64,
+    total_table_pages: f64,
+    effective_cache_size: f64,
+) -> f64 {
+    let t = if pages > 1.0 { pages } else { 1.0 };
+    let total = (total_table_pages + index_pages).max(1.0);
+    let b = effective_cache_size * t / total;
+    let b = if b <= 1.0 { 1.0 } else { b.ceil() };
+    if t <= b {
+        let pf = (2.0 * t * tuples_fetched) / (2.0 * t + tuples_fetched);
+        if pf >= t { t } else { pf.ceil() }
+    } else {
+        let lim = (2.0 * t * b) / (2.0 * t - b);
+        let pf = if tuples_fetched <= lim {
+            (2.0 * t * tuples_fetched) / (2.0 * t + tuples_fetched)
+        } else {
+            b + (tuples_fetched - lim) * (t - b) / t
+        };
+        pf.ceil()
+    }
+}
+
+// --- predicate proofs (predtest.c, a subset) ---
+
+/// `predicate_implied_by(preds, clauses)`: the AND of `preds` follows
+/// from the AND of `clauses`.
+pub(crate) fn implied_by_list(cat: &CatalogSnapshot, preds: &[Expr], clauses: &[Expr]) -> bool {
+    if preds.is_empty() {
+        return true;
+    }
+    if clauses.is_empty() {
+        return false;
+    }
+    implies(cat, &and_of(clauses.to_vec()), &and_of(preds.to_vec()))
+}
+
+/// `predicate_implied_by([pred], clauses)`.
+pub(crate) fn implied_by(cat: &CatalogSnapshot, pred: &Expr, clauses: &[Expr]) -> bool {
+    implied_by_list(cat, std::slice::from_ref(pred), clauses)
+}
+
+fn is_and(e: &Expr) -> Option<&[Expr]> {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => Some(&b.args),
+        _ => None,
+    }
+}
+
+fn is_or(e: &Expr) -> Option<&[Expr]> {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::Or => Some(&b.args),
+        _ => None,
+    }
+}
+
+/// `predicate_classify`.
+enum Class {
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Atom,
+}
+
+/// `MAX_SAOP_ARRAY_SIZE`.
+const MAX_SAOP_ARRAY_SIZE: usize = 100;
+
+fn classify(cat: &CatalogSnapshot, e: &Expr) -> Class {
+    match e {
+        Expr::Bool(b) if b.boolop == BoolExprType::And => Class::And(b.args.clone()),
+        Expr::Bool(b) if b.boolop == BoolExprType::Or => Class::Or(b.args.clone()),
+        Expr::ScalarArrayOp(s) => {
+            let elems: Vec<Expr> = match &s.args[1] {
+                Expr::Const(c) if c.value.is_some() => {
+                    let Some(items) = cost::const_array_elems(cat, c) else {
+                        return Class::Atom;
+                    };
+                    if items.len() > MAX_SAOP_ARRAY_SIZE {
+                        return Class::Atom;
+                    }
+                    let et = cat.element_type(c.consttype);
+                    let len = cat.typ(et).map_or(-1, |t| t.typlen);
+                    items
+                        .into_iter()
+                        .map(|value| {
+                            Expr::Const(Const {
+                                consttype: et,
+                                consttypmod: -1,
+                                constcollid: c.constcollid,
+                                constlen: len,
+                                value,
+                                location: Loc(-1),
+                            })
+                        })
+                        .collect()
+                }
+                Expr::Array(a) if !a.multidims && a.elements.len() <= MAX_SAOP_ARRAY_SIZE => {
+                    a.elements.clone()
+                }
+                _ => return Class::Atom,
+            };
+            let items = elems
+                .into_iter()
+                .map(|el| {
+                    Expr::Op(OpExpr {
+                        kind: OpKind::Op,
+                        opno: s.opno,
+                        opfuncid: s.opfuncid,
+                        opresulttype: types::typoid::BOOL,
+                        opretset: false,
+                        opcollid: 0,
+                        inputcollid: s.inputcollid,
+                        args: vec![s.args[0].clone(), el],
+                        location: Loc(-1),
+                    })
+                })
+                .collect();
+            if s.use_or {
+                Class::Or(items)
+            } else {
+                Class::And(items)
+            }
+        }
+        _ => Class::Atom,
+    }
+}
+
+/// `predicate_implied_by_recurse` (not weak).
+fn implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+    let pc = classify(cat, p);
+    match (classify(cat, c), pc) {
+        (Class::And(_), Class::And(ps)) | (Class::Atom, Class::And(ps)) => {
+            ps.iter().all(|x| implies(cat, c, x))
+        }
+        (Class::And(cs), Class::Or(ps)) => {
+            ps.iter().any(|x| implies(cat, c, x)) || cs.iter().any(|x| implies(cat, x, p))
+        }
+        (Class::And(cs), Class::Atom) => cs.iter().any(|x| implies(cat, x, p)),
+        (Class::Or(cs), Class::Or(ps)) => {
+            cs.iter().all(|ci| ps.iter().any(|pi| implies(cat, ci, pi)))
+        }
+        (Class::Or(cs), _) => cs.iter().all(|x| implies(cat, x, p)),
+        (Class::Atom, Class::Or(ps)) => ps.iter().any(|x| implies(cat, c, x)),
+        (Class::Atom, Class::Atom) => atom_implies(cat, c, p),
+    }
+}
+
+/// `predicate_implied_by_simple_clause` with `operator_predicate_proof`.
+fn atom_implies(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
+    if c == p {
+        return true;
+    }
+    // x = true implies x; x = false implies NOT x
+    if let Expr::Op(o) = c
+        && o.opno == BOOLEAN_EQUAL_OPERATOR
+        && let [l, Expr::Const(k)] = o.args.as_slice()
+        && let Some(v) = &k.value
+    {
+        let implied = if v.as_bool() {
+            same_expr(p, l)
+        } else {
+            matches!(p, Expr::Bool(b) if b.boolop == BoolExprType::Not && same_expr(&b.args[0], l))
+        };
+        if implied {
+            return true;
+        }
+    }
+    // x IS NOT NULL follows from a strict clause on x
+    if let Expr::NullTest(n) = p
+        && n.nulltesttype == NullTestType::IsNotNull
+        && !n.argisrow
+        && let Expr::Op(o) = c
+        && o.kind == OpKind::Op
+        && cat
+            .oper(o.opno)
+            .and_then(|op| cat.proc(op.oprcode))
+            .is_some_and(|f| f.proisstrict)
+        && o.args.iter().any(|a| same_expr(a, &n.arg))
+    {
+        return true;
+    }
+    let (Some((cx, cop, cc)), Some((px, pop, pc))) = (op_clause(cat, c), op_clause(cat, p)) else {
+        return false;
+    };
+    if !same_expr(cx, px) || cop.1 != pop.1 {
+        return false;
+    }
+    // a shared btree opfamily where both are members
+    let fams = |op: Oid| -> Vec<(Oid, i16, Oid, Oid)> {
+        cat.amops_of(op)
+            .filter(|a| a.amopmethod == BTREE_AM_OID)
+            .map(|a| {
+                (
+                    a.amopfamily,
+                    a.amopstrategy,
+                    a.amoplefttype,
+                    a.amoprighttype,
+                )
+            })
+            .collect()
+    };
+    for (fam, cs, _, ct) in fams(cop.0) {
+        let Some((_, ps, _, pt)) = fams(pop.0).into_iter().find(|f| f.0 == fam) else {
+            continue;
+        };
+        let (Some(cv), Some(pv)) = (&cc.value, &pc.value) else {
+            return false;
+        };
+        // compare the clause's constant with the predicate's
+        let Some(cmp) = cat
+            .amproc(fam, ct, pt, 1)
+            .and_then(|p| cat.builtin(p.amproc))
+        else {
+            continue;
+        };
+        let Ok(r) = cmp(&[cv.clone(), pv.clone()]) else {
+            continue;
+        };
+        let r = r.as_i32().signum();
+        // the clause's range lies within the predicate's
+        return match (ps, cs) {
+            (BT_LT, BT_LT) | (BT_LE, BT_LT) | (BT_LE, BT_LE) | (BT_LE, BT_EQ) => r <= 0,
+            (BT_LT, BT_LE) | (BT_LT, BT_EQ) => r < 0,
+            (BT_EQ, BT_EQ) => r == 0,
+            (BT_GE, BT_GT) | (BT_GE, BT_GE) | (BT_GE, BT_EQ) | (BT_GT, BT_GT) => r >= 0,
+            (BT_GT, BT_GE) | (BT_GT, BT_EQ) => r > 0,
+            _ => false,
+        };
+    }
+    false
+}
+
+/// An operator clause `expr op constant` (commuted if the constant is on
+/// the left): the expression, (operator, collation), the constant.
+fn op_clause<'e>(cat: &CatalogSnapshot, e: &'e Expr) -> Option<(&'e Expr, (Oid, Oid), &'e Const)> {
+    let Expr::Op(o) = e else { return None };
+    if o.kind != OpKind::Op || o.args.len() != 2 {
+        return None;
+    }
+    match (strip(&o.args[0]), strip(&o.args[1])) {
+        (x, Expr::Const(c)) if !matches!(x, Expr::Const(_)) => {
+            Some((x, (o.opno, o.inputcollid), c))
+        }
+        (Expr::Const(c), x) if !matches!(x, Expr::Const(_)) => {
+            let com = cat.oper(o.opno).map_or(0, |op| op.oprcom);
+            (com != 0).then_some((x, (com, o.inputcollid), c))
+        }
+        _ => None,
+    }
+}

@@ -287,8 +287,15 @@ impl CatalogSnapshot {
         if rel.relkind != b'i' && !autovacuum {
             update_stats = false;
         }
+        let off = |v: &str| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "off" | "no" | "0" | "f" | "n"
+            )
+        };
         if rel.relkind != b'i'
-            && (rel.reloptions.iter().flatten()).any(|o| o == "autovacuum_enabled=false")
+            && (rel.reloptions.iter().flatten())
+                .any(|o| o.strip_prefix("autovacuum_enabled=").is_some_and(off))
         {
             update_stats = false;
         }
@@ -299,7 +306,15 @@ impl CatalogSnapshot {
             let (v, f) = if rel.relkind == b'i' {
                 (0, 0)
             } else {
-                storage::heapam::visibilitymap_count(c, loc)?
+                match storage::heapam::visibilitymap_count(c, loc)? {
+                    // ponytail: no visibility map yet (P2-9); keep what
+                    // VACUUM counted, as stock's map would still say.
+                    (0, 0) => (
+                        rel.relallvisible.clamp(0, n) as u32,
+                        rel.relallfrozen.clamp(0, n) as u32,
+                    ),
+                    vf => vf,
+                }
             };
             (n, v as i32, f as i32)
         } else {
