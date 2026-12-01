@@ -79,6 +79,14 @@ pub(crate) fn define_partitioning(
         snap = snap.store_partition_key(x, relid, &k)?;
         x.command_counter_increment()?;
     }
+    // The parent's indexes, made on the new partition.
+    if stmt.partbound.is_some() {
+        let parent = snap.inheritance_parents(relid)[0];
+        let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+        for i in idxs {
+            snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
+        }
+    }
     Ok(snap)
 }
 
@@ -464,7 +472,7 @@ pub(crate) fn attach_partition(
     part::check_new_bound(&ps, ctx, &c.relname, &key, &desc, &spec)?;
     crate::inherit::merge_into_existing(cat, child, parent)?;
     let x = ctx.xact;
-    let snap = cat.attach_partition(
+    let mut snap = cat.attach_partition(
         x,
         child,
         parent,
@@ -472,6 +480,11 @@ pub(crate) fn attach_partition(
         spec.is_default,
     )?;
     x.command_counter_increment()?;
+    // AttachPartitionEnsureIndexes
+    let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+    for i in idxs {
+        snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
+    }
     // The new partition's rows must fit (QueuePartitionConstraintValidation),
     // and the default partition's must not now belong here.
     let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
@@ -518,5 +531,23 @@ pub(crate) fn detach_partition(
             cat.rel(parent).map_or("", |r| r.relname.as_str())
         ));
     }
-    cat.detach_partition(ctx.xact, child, parent)
+    let x = ctx.xact;
+    let mut snap = cat.detach_partition(x, child, parent)?;
+    x.command_counter_increment()?;
+    // DetachPartitionFinalize: the partition's indexes are its own again.
+    let pidx: Vec<Oid> = cat.indexes_of(parent).map(|i| i.indexrelid).collect();
+    let attached: Vec<Oid> = cat
+        .indexes_of(child)
+        .map(|i| i.indexrelid)
+        .filter(|&i| {
+            cat.inheritance_parents(i)
+                .first()
+                .is_some_and(|p| pidx.contains(p))
+        })
+        .collect();
+    for i in attached {
+        snap = snap.detach_index(x, i)?;
+        x.command_counter_increment()?;
+    }
+    Ok(snap)
 }

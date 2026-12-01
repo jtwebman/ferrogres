@@ -511,7 +511,9 @@ fn alter_table_rec(
                         | T::DisableTrigUser
                 )
                 || (cmd.subtype == T::AddConstraint
-                    && matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::Check)));
+                    && matches!(&cmd.def, Some(Node::Constraint(c))
+                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
+                            && c.indexname.is_none())));
         if (part_cmd && rel.relkind != b'p')
             || (rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner)
         {
@@ -589,7 +591,15 @@ fn alter_table_rec(
                     ConstrType::Unique | ConstrType::Primary => {
                         let primary = c.contype == ConstrType::Primary;
                         let rv = crate::constraints::rangevar_of(cat, relid);
-                        if primary && !cat.inheritance_children(relid).is_empty() {
+                        // ponytail: NOT NULL doesn't recurse to partitions
+                        // yet, so their key columns must have it already.
+                        let has_nn = c.keys.iter().all(|k| {
+                            cat.attribute_by_name(relid, k).is_some_and(|a| a.attnotnull)
+                        });
+                        if primary
+                            && !cat.inheritance_children(relid).is_empty()
+                            && !(rel.relkind == b'p' && has_nn)
+                        {
                             return Err(not_supported(
                                 "PRIMARY KEY on a table with inheritance children",
                             ));

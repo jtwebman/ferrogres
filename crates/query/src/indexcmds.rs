@@ -339,7 +339,7 @@ pub(crate) fn define_index(
     }
     match rel.relkind {
         b'r' | b'm' => {}
-        b'p' => return Err(not_supported("indexes on partitioned tables")),
+        b'p' => {}
         k => {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -712,12 +712,299 @@ pub(crate) fn define_index(
             deferrable: stmt.deferrable,
             initdeferred: stmt.initdeferred,
         }),
+        partitioned: rel.relkind == b'p',
+        parent: None,
     };
+    let (snap, _) = create_index_tree(ctx, cat, def, rv.inh)?;
+    Ok(Some(snap))
+}
+
+/// `DefineIndex`'s check that a unique index on a partitioned table has
+/// every partition key column, with the key's collation and equality.
+fn check_unique_partition_key(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    def: &CreateIndex,
+    primary: bool,
+) -> Result<()> {
+    let ctype = if primary { "PRIMARY KEY" } else { "UNIQUE" };
+    let key = crate::partition::part_key(cat, relid)?;
+    for k in &key.cols {
+        if k.attnum == 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "unsupported %s constraint with partition key definition", ctype
+            )
+            .detail(
+                "%s constraints cannot be used when partition keys include expressions.",
+                errors::args![ctype],
+            ));
+        }
+        let found = def.columns[..def.nkeyatts].iter().any(|c| {
+            c.attnum == k.attnum
+                && c.collation == k.collation
+                && cat
+                    .opclass(c.opclass)
+                    .is_some_and(|o| o.opcfamily == k.opfamily || key.strategy == b'h')
+        });
+        if !found {
+            let rel = cat.rel(relid).unwrap();
+            let att = cat.attribute(relid, k.attnum).unwrap();
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s constraint on partitioned table must include all partitioning columns", ctype
+            )
+            .detail(
+                "%s constraint on table \"%s\" lacks column \"%s\" which is part of the partition key.",
+                errors::args![ctype, &rel.relname, &att.attname],
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `index_create` + the build, or for a partitioned table its partitioned
+/// index and (unless ONLY) each partition's: an equivalent index it has
+/// already is attached, else one is made (`DefineIndex`'s recursion).
+pub(crate) fn create_index_tree(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    def: CreateIndex,
+    recurse: bool,
+) -> Result<(CatalogSnapshot, Oid)> {
     let x = ctx.xact;
+    if def.partitioned && def.unique {
+        let primary = def.constraint.as_ref().is_some_and(|c| c.primary);
+        check_unique_partition_key(cat, def.heap, &def, primary)?;
+    }
     let (index, snap) = cat.create_index(x, &def)?;
     x.command_counter_increment()?;
-    let snap = build_index(ctx, &snap, index, false)?;
-    Ok(Some(snap))
+    if !def.partitioned {
+        return Ok((build_index(ctx, &snap, index, false)?, index));
+    }
+    let mut snap = snap.index_update_stats(x, def.heap, true, -1.0, false)?;
+    x.command_counter_increment()?;
+    let key = crate::partition::part_key(&snap, def.heap)?;
+    let parts = crate::partition::part_desc(&snap, &key, def.heap)?.oids;
+    if !recurse {
+        if !parts.is_empty() {
+            snap = snap.set_index_valid(x, index, false)?;
+            x.command_counter_increment()?;
+        }
+        return Ok((snap, index));
+    }
+    for child in parts {
+        snap = attach_or_clone_index(ctx, &snap, index, child)?;
+    }
+    Ok((snap, index))
+}
+
+/// `AttachPartitionEnsureIndexes` for one parent index: partition `child`
+/// gets an index partition of `parent_index`.
+pub(crate) fn attach_or_clone_index(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    parent_index: Oid,
+    child: Oid,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let pind = cat.index(parent_index).unwrap();
+    let parent = pind.indrelid;
+    let map = crate::plan::inherit::translation(cat, parent, child)?;
+    let has_con = cat
+        .rows
+        .constraint
+        .iter()
+        .any(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u'));
+    let mut found = None;
+    for ci in cat.indexes_of(child) {
+        if cat.rel(ci.indexrelid).is_some_and(|r| r.relispartition)
+            || !same_index(cat, ci, pind, &map, parent, child)?
+        {
+            continue;
+        }
+        let ccon = cat
+            .rows
+            .constraint
+            .iter()
+            .any(|c| c.conindid == ci.indexrelid && matches!(c.contype, b'p' | b'u'));
+        if has_con && !ccon {
+            continue;
+        }
+        found = Some(ci.indexrelid);
+        break;
+    }
+    if let Some(ci) = found {
+        let snap = cat.attach_index(x, ci, parent_index, child)?;
+        x.command_counter_increment()?;
+        return Ok(snap);
+    }
+    let def = clone_index(cat, parent_index, child, &map)?;
+    Ok(create_index_tree(ctx, cat, def, true)?.0)
+}
+
+/// `CompareIndexInfo`: index `c` of `child` is `p` of `parent`.
+fn same_index(
+    cat: &CatalogSnapshot,
+    c: &catalog::PgIndex,
+    p: &catalog::PgIndex,
+    map: &[i16],
+    parent: Oid,
+    child: Oid,
+) -> Result<bool> {
+    if c.indnatts != p.indnatts
+        || c.indnkeyatts != p.indnkeyatts
+        || c.indisunique != p.indisunique
+        || c.indnullsnotdistinct != p.indnullsnotdistinct
+        || c.indclass != p.indclass
+        || c.indcollation != p.indcollation
+        || c.indoption != p.indoption
+        || cat.rel(c.indexrelid).map(|r| r.relam) != cat.rel(p.indexrelid).map(|r| r.relam)
+    {
+        return Ok(false);
+    }
+    for (a, b) in c.indkey.iter().zip(&p.indkey) {
+        let m = if *b > 0 { map[*b as usize - 1] } else { 0 };
+        if *a != m {
+            return Ok(false);
+        }
+    }
+    let mapped = |s: &Option<String>| -> Result<Option<Vec<Expr>>> {
+        match s {
+            None => Ok(None),
+            Some(s) => {
+                let mut l = crate::nodes::read::string_to_list(s)
+                    .or_else(|_| crate::nodes::read::string_to_node(s).map(|e| vec![e]))?;
+                for e in &mut l {
+                    crate::partition::map_vars(cat, e, parent, child)?;
+                }
+                Ok(Some(l))
+            }
+        }
+    };
+    let parse = |s: &Option<String>| -> Result<Option<Vec<Expr>>> {
+        match s {
+            None => Ok(None),
+            Some(s) => Ok(Some(
+                crate::nodes::read::string_to_list(s)
+                    .or_else(|_| crate::nodes::read::string_to_node(s).map(|e| vec![e]))?,
+            )),
+        }
+    };
+    Ok(mapped(&p.indexprs)? == parse(&c.indexprs)? && mapped(&p.indpred)? == parse(&c.indpred)?)
+}
+
+/// `generateClonedIndexStmt` + `DefineIndex` for partition `child`: the
+/// parent index's definition over the child's columns, named for the
+/// child.
+fn clone_index(
+    cat: &CatalogSnapshot,
+    parent_index: Oid,
+    child: Oid,
+    map: &[i16],
+) -> Result<CreateIndex> {
+    let pind = cat.index(parent_index).unwrap();
+    let parent = pind.indrelid;
+    let crel = cat.rel(child).unwrap();
+    let mut exprs = match &pind.indexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    for e in &mut exprs {
+        crate::partition::map_vars(cat, e, parent, child)?;
+    }
+    let mut pred = match &pind.indpred {
+        Some(s) => Some(crate::nodes::read::string_to_node(s)?),
+        None => None,
+    };
+    if let Some(p) = &mut pred {
+        crate::partition::map_vars(cat, p, parent, child)?;
+    }
+    let pcols = cat.columns(parent_index);
+    let mut columns = Vec::new();
+    for (i, pa) in pcols.iter().enumerate() {
+        let k = pind.indkey[i];
+        let attnum = if k > 0 { map[k as usize - 1] } else { 0 };
+        let key = i < pind.indnkeyatts as usize;
+        columns.push(IndexColumn {
+            attnum,
+            name: pa.attname.clone(),
+            typid: pa.atttypid,
+            typmod: pa.atttypmod,
+            ndims: pa.attndims,
+            len: pa.attlen,
+            byval: pa.attbyval,
+            align: pa.attalign,
+            storage: pa.attstorage,
+            collation: if key { pind.indcollation[i] } else { 0 },
+            opclass: if key { pind.indclass[i] } else { 0 },
+            option: if key { pind.indoption[i] } else { 0 },
+        });
+    }
+    let pcon = cat
+        .rows
+        .constraint
+        .iter()
+        .find(|c| c.conindid == parent_index && matches!(c.contype, b'p' | b'u'));
+    let colnames: Vec<String> = pcols.iter().map(|a| a.attname.clone()).collect();
+    let nsp = crel.relnamespace;
+    let name = match pcon {
+        Some(c) if c.contype == b'p' => {
+            choose_relation_name(cat, &crel.relname, "", "pkey", nsp, true)
+        }
+        Some(_) => choose_relation_name(
+            cat,
+            &crel.relname,
+            &index_name_addition(&colnames),
+            "key",
+            nsp,
+            true,
+        ),
+        None => choose_relation_name(
+            cat,
+            &crel.relname,
+            &index_name_addition(&colnames),
+            "idx",
+            nsp,
+            false,
+        ),
+    };
+    let mut expr_deps = Vec::new();
+    for e in &exprs {
+        expr_deps.extend(deps_of(cat, child, e)?);
+        expr_deps.push((PG_TYPE, e.typ(), 0));
+    }
+    let pred_deps = match &pred {
+        Some(p) => {
+            let mut d = deps_of(cat, child, p)?;
+            d.push((PG_TYPE, BOOL, 0));
+            d
+        }
+        None => Vec::new(),
+    };
+    let prel = cat.rel(parent_index).unwrap();
+    Ok(CreateIndex {
+        name: name.clone(),
+        heap: child,
+        columns,
+        nkeyatts: pind.indnkeyatts as usize,
+        unique: pind.indisunique,
+        nulls_not_distinct: pind.indnullsnotdistinct,
+        exprs: (!exprs.is_empty()).then(|| list_to_string(&exprs)),
+        pred: pred.as_ref().map(node_to_string),
+        expr_deps,
+        pred_deps,
+        options: prel.reloptions.clone().unwrap_or_default(),
+        tablespace: prel.reltablespace,
+        constraint: pcon.map(|c| catalog::IndexConstraint {
+            name,
+            primary: c.contype == b'p',
+            deferrable: c.condeferrable,
+            initdeferred: c.condeferred,
+        }),
+        partitioned: crel.relkind == b'p',
+        parent: Some((parent_index, pcon.map(|c| c.oid))),
+    })
 }
 
 /// One index of a table being written (`IndexInfo` + its relation).
@@ -1072,7 +1359,7 @@ fn drop_index(
             ));
         };
         let rel = cat.rel(relid).unwrap();
-        if rel.relkind != b'i' {
+        if !matches!(rel.relkind, b'i' | b'I') {
             let mut e = error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"%s\" is not an index", &relname
@@ -1092,6 +1379,23 @@ fn drop_index(
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "permission denied: \"%s\" is a system catalog", &relname
+            ));
+        }
+        // An index partition goes with its parent only (DEPENDENCY_PARTITION_PRI).
+        if rel.relispartition
+            && let Some(&p) = cat.inheritance_parents(relid).first()
+        {
+            let pname = cat.rel(p).map_or("", |r| r.relname.as_str());
+            let m = |id: &'static str, args: Vec<Arg>| Arg::Msg(errors::Msg { id, args });
+            return Err(error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because %s requires it",
+                m("index %s", errors::args![&relname]),
+                m("index %s", errors::args![pname])
+            )
+            .hint(
+                "You can drop %s instead.",
+                vec![m("index %s", errors::args![pname])],
             ));
         }
         // An index a constraint owns can't go on its own.
