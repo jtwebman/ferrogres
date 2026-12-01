@@ -113,7 +113,8 @@ fn role_oid(cx: &FnCx, d: &Datum, by_name: bool) -> Result<Oid> {
         Some(a) => Ok(a.oid),
         None => Err(error!(
             sqlstate::UNDEFINED_OBJECT,
-            "role \"%s\" does not exist", n.as_str()
+            "role \"%s\" does not exist",
+            n.as_str()
         )),
     }
 }
@@ -144,7 +145,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             None => {
                 return Err(error!(
                     sqlstate::UNDEFINED_DATABASE,
-                    "database \"%s\" does not exist", n.as_str()
+                    "database \"%s\" does not exist",
+                    n.as_str()
                 ));
             }
         },
@@ -155,7 +157,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 _ => {
                     return Err(error!(
                         sqlstate::UNDEFINED_FUNCTION,
-                        "function \"%s\" does not exist", n.as_str()
+                        "function \"%s\" does not exist",
+                        n.as_str()
                     ));
                 }
             }
@@ -165,7 +168,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             None => {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "language \"%s\" does not exist", n.as_str()
+                    "language \"%s\" does not exist",
+                    n.as_str()
                 ));
             }
         },
@@ -174,7 +178,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             None => {
                 return Err(error!(
                     sqlstate::UNDEFINED_SCHEMA,
-                    "schema \"%s\" does not exist", n.as_str()
+                    "schema \"%s\" does not exist",
+                    n.as_str()
                 ));
             }
         },
@@ -186,7 +191,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 None => {
                     return Err(error!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "type \"%s\" does not exist", n.as_str()
+                        "type \"%s\" does not exist",
+                        n.as_str()
                     ));
                 }
             }
@@ -253,16 +259,13 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
             } else {
                 colarg.as_i16()
             };
-            // column_privilege_check
-            if cat.pg_class_aclmask(obj, user, mode, MaskHow::Any) != 0 {
-                true
-            } else {
-                match cat.attribute(obj, attnum) {
-                    Some(at) if !at.attisdropped => {
-                        cat.pg_attribute_aclmask(obj, attnum, user, mode, MaskHow::Any) != 0
-                    }
-                    _ => return Ok(None),
+            // column_privilege_check: a missing or dropped column is NULL
+            match cat.attribute(obj, attnum) {
+                Some(at) if !at.attisdropped => {
+                    cat.pg_class_aclmask(obj, user, mode, MaskHow::Any) != 0
+                        || cat.pg_attribute_aclmask(obj, attnum, user, mode, MaskHow::Any) != 0
                 }
+                _ => return Ok(None),
             }
         }
         Kind::Database => {
@@ -427,7 +430,9 @@ fn aclcontains(_cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let acl = acl_from_datum(a[0].as_ref().unwrap()).unwrap_or_default();
     let it = AclItem::from_bytes(a[1].as_ref().unwrap().as_bytes()).unwrap();
     Ok(Some(Datum::from_bool(acl.iter().any(|x| {
-        x.grantee == it.grantee && x.grantor == it.grantor && x.rights() & it.rights() == it.rights()
+        x.grantee == it.grantee
+            && x.grantor == it.grantor
+            && x.rights() & it.rights() == it.rights()
     }))))
 }
 

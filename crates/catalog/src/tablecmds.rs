@@ -902,12 +902,42 @@ impl CatalogSnapshot {
             rels.extend(self.toast_index(rel.reltoastrelid));
         }
         let mut rows = self.rows.clone();
+        // The ACL follows the owner (aclnewowner); its role dependencies
+        // are adjusted below.
+        let old_acl = self.acl(PG_CLASS, relid, 0).cloned();
+        let new_acl = old_acl
+            .as_ref()
+            .map(|a| CatalogSnapshot::aclnewowner(a, rel.relowner, owner));
         let new = self.update::<PgClass>(
             x,
             |r| rels.contains(&r.oid),
-            |_, e| e.set("relowner", oid(owner)),
+            |r, e| {
+                e.set("relowner", oid(owner));
+                if r.oid == relid
+                    && let Some(a) = &new_acl
+                {
+                    e.set("relacl", Some(crate::acl_to_datum(a)));
+                }
+            },
         )?;
         swap_in(&mut rows.class, new, |r| r.oid);
+        if let (Some(old), Some(new)) = (&old_acl, &new_acl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_CLASS,
+                relid,
+                0,
+                0,
+                &strip(old, rel.relowner),
+                &strip(new, owner),
+            )?;
+            rows.acls.insert((PG_CLASS, relid, 0), new.clone());
+        }
         let types: Vec<Oid> = self
             .typ(rel.reltype)
             .map(|t| [t.oid, t.typarray])

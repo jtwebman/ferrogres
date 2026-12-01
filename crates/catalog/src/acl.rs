@@ -178,11 +178,7 @@ pub fn acl_default(kind: AclKind, owner: Oid) -> Acl {
         Language | Type => ACL_USAGE,
         _ => 0,
     };
-    let own = if kind == Column {
-        0
-    } else {
-        kind.all_rights()
-    };
+    let own = if kind == Column { 0 } else { kind.all_rights() };
     let mut acl = Vec::new();
     if world != 0 {
         acl.push(AclItem {
@@ -269,10 +265,12 @@ fn getid(s: &str) -> Result<(String, &str)> {
             i += 1;
         }
         if n.len() >= 63 {
-            return Err(error!(sqlstate::NAME_TOO_LONG, "identifier too long").detail(
-                "Identifier must be less than %d characters.",
-                errors::args![64],
-            ));
+            return Err(
+                error!(sqlstate::NAME_TOO_LONG, "identifier too long").detail(
+                    "Identifier must be less than %d characters.",
+                    errors::args![64],
+                ),
+            );
         }
         n.push(b[i]);
         i += 1;
@@ -294,15 +292,19 @@ pub fn aclitem_in(cat: &CatalogSnapshot, s: &str) -> Result<AclItem> {
                 sqlstate::INVALID_TEXT_REPRESENTATION,
                 "unrecognized key word: \"%s\"", &name
             )
-            .hint("ACL key word must be \"group\" or \"user\".", errors::args![]));
+            .hint(
+                "ACL key word must be \"group\" or \"user\".",
+                errors::args![],
+            ));
         }
         (name, rest) = getid(rest)?;
         if name.is_empty() {
-            return Err(error!(sqlstate::INVALID_TEXT_REPRESENTATION, "missing name")
-                .hint(
+            return Err(
+                error!(sqlstate::INVALID_TEXT_REPRESENTATION, "missing name").hint(
                     "A name must follow the \"group\" or \"user\" key word.",
                     errors::args![],
-                ));
+                ),
+            );
         }
     }
     if !rest.starts_with('=') {
@@ -331,9 +333,9 @@ pub fn aclitem_in(cat: &CatalogSnapshot, s: &str) -> Result<AclItem> {
     }
     rest = &rest[end..];
     let role = |n: &str| {
-        cat.authid_by_name(n).map(|r| r.oid).ok_or_else(|| {
-            error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n)
-        })
+        cat.authid_by_name(n)
+            .map(|r| r.oid)
+            .ok_or_else(|| error!(sqlstate::UNDEFINED_OBJECT, "role \"%s\" does not exist", n))
     };
     let grantee = if name.is_empty() {
         ACL_ID_PUBLIC
@@ -507,8 +509,7 @@ impl CatalogSnapshot {
         if self.is_superuser(member) {
             return true;
         }
-        member != role
-            && self.roles_is_member_of(member, RoleRecurse::Privs, role).1 != 0
+        member != role && self.roles_is_member_of(member, RoleRecurse::Privs, role).1 != 0
     }
     /// `select_best_admin`.
     pub fn select_best_admin(&self, member: Oid, role: Oid) -> Oid {
@@ -530,7 +531,13 @@ impl CatalogSnapshot {
         if mask == 0 {
             return 0;
         }
-        let done = |r: AclMode| if how == MaskHow::All { r == mask } else { r != 0 };
+        let done = |r: AclMode| {
+            if how == MaskHow::All {
+                r == mask
+            } else {
+                r != 0
+            }
+        };
         let mut result = 0;
         if mask & GOPTION_BITS != 0 && self.has_privs_of_role(roleid, owner) {
             result = mask & GOPTION_BITS;
@@ -573,7 +580,13 @@ impl CatalogSnapshot {
         if mask == 0 {
             return 0;
         }
-        let done = |r: AclMode| if how == MaskHow::All { r == mask } else { r != 0 };
+        let done = |r: AclMode| {
+            if how == MaskHow::All {
+                r == mask
+            } else {
+                r != 0
+            }
+        };
         let mut result = 0;
         if mask & GOPTION_BITS != 0 && roleid == owner {
             result = mask & GOPTION_BITS;
@@ -807,10 +820,7 @@ impl CatalogSnapshot {
                     self.role_name(g)
                 ));
             }
-            return Ok((
-                g,
-                Self::aclmask_direct(acl, g, owner, needed, MaskHow::All),
-            ));
+            return Ok((g, Self::aclmask_direct(acl, g, owner, needed, MaskHow::All)));
         }
         if current == owner || self.is_superuser(current) {
             return Ok((owner, needed));

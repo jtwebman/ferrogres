@@ -175,7 +175,9 @@ impl CatalogSnapshot {
     /// `pg_db_role_setting` rows.
     pub fn drop_role(&self, x: &Transaction, role: Oid) -> Result<CatalogSnapshot> {
         self.delete_where(x, PG_AUTHID, 1, |v| o(v, 0) == role)?;
-        let gone = self.delete_where(x, PG_AUTH_MEMBERS, 4, |v| o(v, 1) == role || o(v, 2) == role)?;
+        let gone = self.delete_where(x, PG_AUTH_MEMBERS, 4, |v| {
+            o(v, 1) == role || o(v, 2) == role
+        })?;
         for g in &gone {
             self.delete_where(x, PG_SHDEPEND, 4, |v| {
                 o(v, 1) == PG_AUTH_MEMBERS && o(v, 2) == o(g, 0)
@@ -355,6 +357,72 @@ impl CatalogSnapshot {
             };
         }
         CatalogSnapshot::new(self.db, rows)
+    }
+
+    /// ALTER SCHEMA ... OWNER TO / REASSIGN OWNED: the schema's owner, its
+    /// ACL (`aclnewowner`) and the dependencies on both.
+    pub fn change_namespace_owner(
+        &self,
+        x: &Transaction,
+        nsp: Oid,
+        owner: Oid,
+    ) -> Result<CatalogSnapshot> {
+        const PG_NAMESPACE: Oid = 2615;
+        let old_owner = self.namespace(nsp).map_or(0, |n| n.nspowner);
+        let old_acl = self.acl(PG_NAMESPACE, nsp, 0).cloned();
+        let new_acl = old_acl
+            .as_ref()
+            .map(|a| CatalogSnapshot::aclnewowner(a, old_owner, owner));
+        let new = self.update::<crate::PgNamespace>(
+            x,
+            |n| n.oid == nsp,
+            |_, e| {
+                e.set("nspowner", oid(owner));
+                if let Some(a) = &new_acl {
+                    e.set("nspacl", Some(acl_to_datum(a)));
+                }
+            },
+        )?;
+        let mut rows = self.rows.clone();
+        swap_in(&mut rows.namespace, new, |n| n.oid);
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            o(v, 0) == self.db.oid
+                && o(v, 1) == PG_NAMESPACE
+                && o(v, 2) == nsp
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'o')
+        })?;
+        if !is_pinned(PG_AUTHID, owner) {
+            Writer { snap: self, x }.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(self.db.oid)),
+                    ("classid", oid(PG_NAMESPACE)),
+                    ("objid", oid(nsp)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(owner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        if let (Some(old), Some(new)) = (&old_acl, &new_acl) {
+            let strip = |a: &[crate::AclItem], who: Oid| -> Vec<Oid> {
+                let mut m = CatalogSnapshot::aclmembers(a);
+                m.retain(|&r| r != who);
+                m
+            };
+            self.update_acl_dependencies(
+                x,
+                PG_NAMESPACE,
+                nsp,
+                0,
+                0,
+                &strip(old, old_owner),
+                &strip(new, owner),
+            )?;
+            rows.acls.insert((PG_NAMESPACE, nsp, 0), new.clone());
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// The shared dependencies on role `role` (`checkSharedDependencies`),

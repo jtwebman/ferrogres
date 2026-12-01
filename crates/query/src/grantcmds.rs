@@ -12,11 +12,11 @@ use crate::aclchk::aclcheck_error;
 use crate::analyze::Cx;
 use crate::utility::UtilityResult;
 use catalog::{
-    ACL_ALL_RIGHTS_COLUMN, ACL_ALL_RIGHTS_FUNCTION, ACL_ALL_RIGHTS_RELATION,
-    ACL_ALL_RIGHTS_SCHEMA, ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_RIGHTS_TYPE, ACL_ID_PUBLIC, Acl,
-    AclKind, AclMode, Behavior, CatalogSnapshot, MaskHow, PG_ATTRIBUTE_RELID, PG_CLASS_RELID,
-    PG_DATABASE_RELID, PG_LANGUAGE_RELID, PG_NAMESPACE_RELID, PG_PROC_RELID, PG_TYPE_RELID,
-    acl_default, grant_option_for, option_to_privs,
+    ACL_ALL_RIGHTS_COLUMN, ACL_ALL_RIGHTS_FUNCTION, ACL_ALL_RIGHTS_RELATION, ACL_ALL_RIGHTS_SCHEMA,
+    ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_RIGHTS_TYPE, ACL_ID_PUBLIC, Acl, AclKind, AclMode, Behavior,
+    CatalogSnapshot, MaskHow, PG_ATTRIBUTE_RELID, PG_CLASS_RELID, PG_DATABASE_RELID,
+    PG_LANGUAGE_RELID, PG_NAMESPACE_RELID, PG_PROC_RELID, PG_TYPE_RELID, acl_default,
+    grant_option_for, option_to_privs,
 };
 use errors::{PgError, Result, error, report, sqlstate};
 use parser::ast::{
@@ -166,7 +166,8 @@ fn target_oids(cx: &Cx, g: &GrantStmt) -> Result<Vec<Oid>> {
                         .class
                         .iter()
                         .filter(|c| {
-                            c.relnamespace == nsp && matches!(c.relkind, b'r' | b'v' | b'm' | b'f' | b'p')
+                            c.relnamespace == nsp
+                                && matches!(c.relkind, b'r' | b'v' | b'm' | b'f' | b'p')
                         })
                         .map(|c| c.oid),
                 ),
@@ -227,9 +228,10 @@ fn target_oids(cx: &Cx, g: &GrantStmt) -> Result<Vec<Oid>> {
                     }
                 }
             }
-            (ObjectType::Function | ObjectType::Procedure | ObjectType::Routine, Node::ObjectWithArgs(o)) => {
-                crate::funccmds::lookup_func_with_args(cx, g.objtype, o, false)?.unwrap()
-            }
+            (
+                ObjectType::Function | ObjectType::Procedure | ObjectType::Routine,
+                Node::ObjectWithArgs(o),
+            ) => crate::funccmds::lookup_func_with_args(cx, g.objtype, o, false)?.unwrap(),
             (ObjectType::Type | ObjectType::Domain, Node::List(names)) => {
                 let v: Vec<&str> = names.iter().map(node_string).collect();
                 let t = cat.lookup_type_name(cx.sp, &v, false, true)?;
@@ -249,7 +251,8 @@ fn target_oids(cx: &Cx, g: &GrantStmt) -> Result<Vec<Oid>> {
                     None => {
                         return Err(error!(
                             sqlstate::UNDEFINED_OBJECT,
-                            "type \"%s\" does not exist", v.join(".")
+                            "type \"%s\" does not exist",
+                            v.join(".")
                         ));
                     }
                 }
@@ -446,13 +449,8 @@ impl Grant<'_, '_> {
         let kind = cat.acl_kind_of(classid, objid).unwrap();
         let stored = self.stored(classid, objid, 0);
         let old = stored.clone().unwrap_or_else(|| acl_default(kind, owner));
-        let (grantor, avail) = cat.select_best_grantor(
-            self.ctx.role,
-            self.grantor,
-            privileges,
-            &old,
-            owner,
-        )?;
+        let (grantor, avail) =
+            cat.select_best_grantor(self.ctx.role, self.grantor, privileges, &old, owner)?;
         let name = object_name(cat, classid, objid);
         let this = self.restrict_and_check(
             avail,
@@ -466,7 +464,15 @@ impl Grant<'_, '_> {
             None,
         )?;
         let new = self.merge(&old, this, grantor, owner)?;
-        cat.write_acl(self.ctx.xact, classid, objid, 0, owner, stored.as_ref(), Some(&new))?;
+        cat.write_acl(
+            self.ctx.xact,
+            classid,
+            objid,
+            0,
+            owner,
+            stored.as_ref(),
+            Some(&new),
+        )?;
         self.pending.insert((classid, objid, 0), Some(new));
         self.ctx.xact.command_counter_increment()
     }
@@ -492,13 +498,8 @@ impl Grant<'_, '_> {
             .unwrap_or_else(|| acl_default(AclKind::Column, owner));
         let mut merged = old_rel_acl.clone();
         merged.extend(old.iter().copied());
-        let (grantor, avail) = cat.select_best_grantor(
-            self.ctx.role,
-            self.grantor,
-            col_privileges,
-            &merged,
-            owner,
-        )?;
+        let (grantor, avail) =
+            cat.select_best_grantor(self.ctx.role, self.grantor, col_privileges, &merged, owner)?;
         let this = self.restrict_and_check(
             avail,
             col_privileges == ACL_ALL_RIGHTS_COLUMN,
@@ -522,13 +523,19 @@ impl Grant<'_, '_> {
                 stored.as_ref(),
                 new_opt.as_ref(),
             )?;
-            self.pending.insert((PG_ATTRIBUTE_RELID, relid, attnum), new_opt);
+            self.pending
+                .insert((PG_ATTRIBUTE_RELID, relid, attnum), new_opt);
         }
         Ok(())
     }
 
     /// `ExecGrant_Relation` for one relation.
-    fn relation(&mut self, relid: Oid, objtype: ObjectType, col_privs: &[AccessPriv]) -> Result<()> {
+    fn relation(
+        &mut self,
+        relid: Oid,
+        objtype: ObjectType,
+        col_privs: &[AccessPriv],
+    ) -> Result<()> {
         let cat = self.ctx.catalog;
         let Some(c) = cat.rel(relid) else {
             return Err(error!(
@@ -540,19 +547,22 @@ impl Grant<'_, '_> {
         if matches!(c.relkind, b'i' | b'I') {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
-                "\"%s\" is an index", relname.as_str()
+                "\"%s\" is an index",
+                relname.as_str()
             ));
         }
         if c.relkind == b'c' {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
-                "\"%s\" is a composite type", relname.as_str()
+                "\"%s\" is a composite type",
+                relname.as_str()
             ));
         }
         if objtype == ObjectType::Sequence && c.relkind != b'S' {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
-                "\"%s\" is not a sequence", relname.as_str()
+                "\"%s\" is not a sequence",
+                relname.as_str()
             ));
         }
         let is_seq = c.relkind == b'S';
@@ -749,7 +759,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         });
     }
     let (all_rights, what): (AclMode, &str) = match g.objtype {
-        ObjectType::Table => (ACL_ALL_RIGHTS_RELATION | ACL_ALL_RIGHTS_SEQUENCE, "relation"),
+        ObjectType::Table => (
+            ACL_ALL_RIGHTS_RELATION | ACL_ALL_RIGHTS_SEQUENCE,
+            "relation",
+        ),
         ObjectType::Sequence => (ACL_ALL_RIGHTS_SEQUENCE, "sequence"),
         ObjectType::Database => (catalog::ACL_ALL_RIGHTS_DATABASE, "database"),
         ObjectType::Domain => (ACL_ALL_RIGHTS_TYPE, "domain"),
@@ -835,7 +848,11 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let mut gr = Grant {
         ctx,
         is_grant: g.is_grant,
-        grantor: g.grantor.as_ref().map(|r| rolespec_oid(ctx, r, false)).transpose()?,
+        grantor: g
+            .grantor
+            .as_ref()
+            .map(|r| rolespec_oid(ctx, r, false))
+            .transpose()?,
         grantees,
         grant_option: g.grant_option,
         behavior: if g.behavior == DropBehavior::Cascade {
@@ -851,7 +868,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     for &o in &objects {
         match g.objtype {
             ObjectType::Table | ObjectType::Sequence => gr.relation(o, g.objtype, &col_privs)?,
-            ObjectType::Database => gr.common(PG_DATABASE_RELID, o, catalog::ACL_ALL_RIGHTS_DATABASE)?,
+            ObjectType::Database => {
+                gr.common(PG_DATABASE_RELID, o, catalog::ACL_ALL_RIGHTS_DATABASE)?
+            }
             ObjectType::Domain | ObjectType::Type => {
                 let t = ctx.catalog.typ(o).unwrap();
                 if t.typelem != 0 && t.typlen == -1 && t.typsubscript == 6179 {
@@ -880,7 +899,13 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 gr.common(PG_PROC_RELID, o, ACL_ALL_RIGHTS_FUNCTION)?
             }
             ObjectType::Language => {
-                let l = ctx.catalog.rows.language.iter().find(|l| l.oid == o).unwrap();
+                let l = ctx
+                    .catalog
+                    .rows
+                    .language
+                    .iter()
+                    .find(|l| l.oid == o)
+                    .unwrap();
                 if !l.lanpltrusted {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
@@ -906,4 +931,40 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         notices,
         rows: None,
     })
+}
+
+/// `RemoveRoleFromObjectACL` for each `(classid, objid)`: revoke
+/// everything `role` holds (and has granted) on the objects. Returns the
+/// catalogs with the new ACLs.
+pub(crate) fn revoke_role_from_objects(
+    ctx: &QueryCtx,
+    role: Oid,
+    targets: &[(Oid, Oid)],
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let mut gr = Grant {
+        ctx,
+        is_grant: false,
+        grantor: None,
+        grantees: vec![role],
+        grant_option: false,
+        behavior: Behavior::Cascade,
+        all_privs: true,
+        privileges: 0,
+        pending: HashMap::new(),
+        notices,
+    };
+    for &(class, obj) in targets {
+        match class {
+            PG_CLASS_RELID => gr.relation(obj, ObjectType::Table, &[])?,
+            PG_DATABASE_RELID => gr.common(class, obj, catalog::ACL_ALL_RIGHTS_DATABASE)?,
+            PG_TYPE_RELID => gr.common(class, obj, ACL_ALL_RIGHTS_TYPE)?,
+            PG_PROC_RELID => gr.common(class, obj, ACL_ALL_RIGHTS_FUNCTION)?,
+            PG_LANGUAGE_RELID => gr.common(class, obj, catalog::ACL_ALL_RIGHTS_LANGUAGE)?,
+            PG_NAMESPACE_RELID => gr.common(class, obj, ACL_ALL_RIGHTS_SCHEMA)?,
+            _ => {}
+        }
+    }
+    let pending: Vec<_> = gr.pending.into_iter().collect();
+    Ok(ctx.catalog.with_acls(pending))
 }

@@ -1028,7 +1028,10 @@ impl Session {
                 "role \"%s\" does not exist", v
             ));
         };
-        let auth = self.catalog.authid_by_name(&self.auth_user).map_or(0, |a| a.oid);
+        let auth = self
+            .catalog
+            .authid_by_name(&self.auth_user)
+            .map_or(0, |a| a.oid);
         if is_role {
             let session = self
                 .catalog
@@ -1264,6 +1267,15 @@ impl Session {
                 result_formats.len(),
                 cols.len()
             ));
+        }
+        // PortalStart runs ExecutorStart (which checks permissions) for
+        // plain SELECTs; other statements start at Execute.
+        if let Some(plan) = p
+            .plan
+            .clone()
+            .filter(|p| p.query.command_type == query::nodes::CmdType::Select)
+        {
+            self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
         }
         let generation = self.xact.generation;
         self.portals.insert(

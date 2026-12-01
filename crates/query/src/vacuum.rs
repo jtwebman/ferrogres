@@ -261,11 +261,16 @@ fn vacopt_bool(d: &DefElem) -> Result<bool> {
 /// `vacuum_is_permitted_for_relation`.
 fn permitted(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid, vacuum: bool) -> Option<PgError> {
     let r = cat.rel(relid)?;
-    // ponytail: no ACL_MAINTAIN grants or pg_maintain.
     let db_owner = cat
         .database(cat.db.oid)
         .is_some_and(|d| d.datdba == ctx.role);
-    if crate::aclchk::owns(ctx, r.relowner) || (db_owner && !r.relisshared) {
+    let maintain = cat.pg_class_aclmask(
+        relid,
+        ctx.role,
+        catalog::ACL_MAINTAIN,
+        catalog::MaskHow::Any,
+    ) != 0;
+    if maintain || (db_owner && !r.relisshared) {
         return None;
     }
     Some(if vacuum {

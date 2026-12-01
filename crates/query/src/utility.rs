@@ -87,7 +87,12 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
 /// other sessions must reload them after commit.
 pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::CreateRole(_) | Stmt::AlterRole(_) | Stmt::DropRole(_) | Stmt::GrantRole(_) => true,
+        Stmt::CreateRole(_)
+        | Stmt::AlterRole(_)
+        | Stmt::DropRole(_)
+        | Stmt::GrantRole(_)
+        | Stmt::DropOwned(_)
+        | Stmt::ReassignOwned(_) => true,
         Stmt::Rename(r) => r.rename_type == ObjectType::Role,
         Stmt::Grant(g) => g.objtype == ObjectType::Database,
         _ => false,

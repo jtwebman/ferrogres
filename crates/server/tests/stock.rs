@@ -942,6 +942,36 @@ fn functions_ddl() {
     }
 }
 
+/// `sql/roles.sql` (P1-51: roles, membership, GRANT/REVOKE, SET ROLE,
+/// permission checks, `has_*_privilege`) through `difftest`, simple and
+/// extended protocol, each on fresh folders: zero differences.
+#[test]
+fn roles() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/roles.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "roles.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 90, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/plpgsql.sql` (P1-55: DO, PL/pgSQL functions and procedures)
 /// through `difftest`, simple and extended protocol: zero differences.
 #[test]

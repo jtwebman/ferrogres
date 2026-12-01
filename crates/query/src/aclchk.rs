@@ -158,7 +158,11 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
     let mut p = Perms::default();
     let inserted: Option<BTreeSet<i16>> = match stmt {
         Some(Stmt::Insert(i)) => {
-            let rel = match q.rtable.get(q.result_relation.wrapping_sub(1)).map(|r| &r.kind) {
+            let rel = match q
+                .rtable
+                .get(q.result_relation.wrapping_sub(1))
+                .map(|r| &r.kind)
+            {
                 Some(RteKind::Relation { relid, .. }) => *relid,
                 _ => 0,
             };
@@ -336,7 +340,8 @@ fn check_one(cat: &CatalogSnapshot, role: Oid, p: &RelPerm) -> bool {
         if cols.is_empty() {
             return cat.pg_attribute_aclcheck_all(p.relid, role, mode, MaskHow::Any);
         }
-        cols.iter().all(|&c| cat.pg_attribute_aclcheck(p.relid, c, role, mode))
+        cols.iter()
+            .all(|&c| cat.pg_attribute_aclcheck(p.relid, c, role, mode))
     };
     if remaining & ACL_INSERT != 0 && !modified(&p.inserted, ACL_INSERT) {
         return false;
@@ -379,7 +384,11 @@ pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
 }
 
 /// COPY FROM: INSERT on the relation or on each listed column.
-pub fn check_insert_cols(ctx: &QueryCtx, relid: Oid, cols: impl Iterator<Item = i16>) -> Result<()> {
+pub fn check_insert_cols(
+    ctx: &QueryCtx,
+    relid: Oid,
+    cols: impl Iterator<Item = i16>,
+) -> Result<()> {
     check(
         ctx,
         &Perms {

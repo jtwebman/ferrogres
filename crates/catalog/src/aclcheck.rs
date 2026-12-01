@@ -1,8 +1,8 @@
 //! Privilege checks on catalog objects (aclchk.c `pg_class_aclmask`,
 //! `pg_attribute_aclmask`, `object_aclmask`, `object_ownercheck`).
 
-use crate::acl::*;
 use crate::CatalogSnapshot;
+use crate::acl::*;
 use storage::Oid;
 
 pub const PG_CLASS_RELID: Oid = 1259;
@@ -84,8 +84,12 @@ impl CatalogSnapshot {
                 let n = self.namespace(objid)?;
                 if n.nspname.starts_with("pg_temp_") {
                     return Some(
-                        if self.object_aclcheck(PG_DATABASE_RELID, self.db.oid, role, ACL_CREATE_TEMP)
-                        {
+                        if self.object_aclcheck(
+                            PG_DATABASE_RELID,
+                            self.db.oid,
+                            role,
+                            ACL_CREATE_TEMP,
+                        ) {
                             mask & ACL_ALL_RIGHTS_SCHEMA
                         } else {
                             mask & ACL_USAGE
@@ -110,7 +114,17 @@ impl CatalogSnapshot {
             }
         }
         let (acl, owner) = self.acl_and_owner(classid, objid)?;
-        Some(self.aclmask(&acl, role, owner, mask, how))
+        let mut result = self.aclmask(&acl, role, owner, mask, how);
+        // pg_read_all_data and pg_write_all_data see every schema.
+        if classid == PG_NAMESPACE_RELID
+            && mask & ACL_USAGE != 0
+            && result & ACL_USAGE == 0
+            && (self.has_privs_of_role(role, ROLE_PG_READ_ALL_DATA)
+                || self.has_privs_of_role(role, ROLE_PG_WRITE_ALL_DATA))
+        {
+            result |= ACL_USAGE;
+        }
+        Some(result)
     }
 
     /// `object_aclcheck`; a missing object has no privileges.

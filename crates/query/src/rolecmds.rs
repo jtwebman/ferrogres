@@ -27,7 +27,12 @@ const SPEC_SET: u8 = 4;
 
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::CreateRole(_) | Stmt::AlterRole(_) | Stmt::DropRole(_) | Stmt::GrantRole(_) => true,
+        Stmt::CreateRole(_)
+        | Stmt::AlterRole(_)
+        | Stmt::DropRole(_)
+        | Stmt::GrantRole(_)
+        | Stmt::DropOwned(_)
+        | Stmt::ReassignOwned(_) => true,
         Stmt::Rename(r) => r.rename_type == ObjectType::Role,
         _ => false,
     }
@@ -42,6 +47,8 @@ fn tag(stmt: &Stmt) -> &'static str {
         },
         Stmt::AlterRole(_) | Stmt::Rename(_) => "ALTER ROLE",
         Stmt::DropRole(_) => "DROP ROLE",
+        Stmt::DropOwned(_) => "DROP OWNED",
+        Stmt::ReassignOwned(_) => "REASSIGN OWNED",
         Stmt::GrantRole(g) if g.is_grant => "GRANT ROLE",
         _ => "REVOKE ROLE",
     }
@@ -86,7 +93,8 @@ impl St<'_, '_> {
                 Some(a) => Ok(a.oid),
                 None => Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "role \"%s\" does not exist", n.as_str()
+                    "role \"%s\" does not exist",
+                    n.as_str()
                 )),
             },
             _ => rolespec_oid(self.ctx, s, false),
@@ -119,10 +127,11 @@ fn role_list(d: &DefElem) -> Vec<RoleSpec> {
 }
 
 fn reserved(name: &str) -> PgError {
-    error!(sqlstate::RESERVED_NAME, "role name \"%s\" is reserved", name).detail(
-        "Role names starting with \"pg_\" are reserved.",
-        args![],
+    error!(
+        sqlstate::RESERVED_NAME,
+        "role name \"%s\" is reserved", name
     )
+    .detail("Role names starting with \"pg_\" are reserved.", args![])
 }
 
 fn valid_until(cx: &Cx, s: &str) -> Result<i64> {
@@ -159,7 +168,11 @@ fn parse_opts<'d>(
         let slot = match d.defname.as_str() {
             "password" => &mut o.password,
             "sysid" if create => {
-                notices.push(report!(Notice, sqlstate::SUCCESSFUL_COMPLETION, "SYSID can no longer be specified"));
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "SYSID can no longer be specified"
+                ));
                 continue;
             }
             "superuser" => &mut o.superuser,
@@ -191,7 +204,9 @@ fn parse_opts<'d>(
 }
 
 fn connlimit(o: &Opts) -> Result<Option<i32>> {
-    let Some(d) = o.connlimit else { return Ok(None) };
+    let Some(d) = o.connlimit else {
+        return Ok(None);
+    };
     let v = match d.arg {
         Some(Node::Integer(i)) => i,
         _ => -1,
@@ -254,14 +269,21 @@ impl St<'_, '_> {
             };
             let _ = denied;
             if !cat.has_createrole_privilege(me) {
-                return Err(error!(sqlstate::INSUFFICIENT_PRIVILEGE, "permission denied to create role")
-                    .detail(
-                        "Only roles with the %s attribute may create roles.",
-                        args!["CREATEROLE"],
-                    ));
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to create role"
+                )
+                .detail(
+                    "Only roles with the %s attribute may create roles.",
+                    args!["CREATEROLE"],
+                ));
             }
             let attr = |attr: &'static str| {
-                error!(sqlstate::INSUFFICIENT_PRIVILEGE, "permission denied to create role").detail(
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to create role"
+                )
+                .detail(
                     "Only roles with the %s attribute may create roles with the %s attribute.",
                     args![attr, attr],
                 )
@@ -286,7 +308,8 @@ impl St<'_, '_> {
         if self.cat().authid_by_name(&s.role).is_some() {
             return Err(error!(
                 sqlstate::DUPLICATE_OBJECT,
-                "role \"%s\" already exists", s.role.as_str()
+                "role \"%s\" already exists",
+                s.role.as_str()
             ));
         }
         let valid = match o.valid.and_then(|d| d.arg.as_ref()) {
@@ -388,10 +411,20 @@ impl St<'_, '_> {
             && let Some(n) = &s.role.rolename
             && n.starts_with("pg_")
         {
-            return Err(error!(sqlstate::RESERVED_NAME, "role name \"%s\" is reserved", n.as_str())
-                .detail("Cannot alter reserved roles.", args![]));
+            return Err(error!(
+                sqlstate::RESERVED_NAME,
+                "role name \"%s\" is reserved",
+                n.as_str()
+            )
+            .detail("Cannot alter reserved roles.", args![]));
         }
-        let o = parse_opts(&self.cx, &s.options, false, s.action != 0, &mut self.notices)?;
+        let o = parse_opts(
+            &self.cx,
+            &s.options,
+            false,
+            s.action != 0,
+            &mut self.notices,
+        )?;
         let limit = connlimit(&o)?;
         let roleid = self.spec_oid(&s.role)?;
         let (rolename, rolsuper) = {
@@ -399,7 +432,12 @@ impl St<'_, '_> {
             (a.rolname.clone(), a.rolsuper)
         };
         let su = self.superuser();
-        let denied = || error!(sqlstate::INSUFFICIENT_PRIVILEGE, "permission denied to alter role");
+        let denied = || {
+            error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to alter role"
+            )
+        };
         if !su && rolsuper {
             return Err(denied().detail(
                 "Only roles with the %s attribute may alter roles with the %s attribute.",
@@ -505,7 +543,10 @@ impl St<'_, '_> {
             }
         }
         if let Some(Node::String(v)) = o.valid.and_then(|d| d.arg.as_ref()) {
-            sets.push(("rolvaliduntil", Some(Datum::from_i64(valid_until(&self.cx, v)?))));
+            sets.push((
+                "rolvaliduntil",
+                Some(Datum::from_i64(valid_until(&self.cx, v)?)),
+            ));
         }
         if !sets.is_empty() {
             let snap = self.cat().alter_authid(self.ctx.xact, roleid, sets)?;
@@ -571,7 +612,12 @@ impl St<'_, '_> {
                 "role \"%s\" already exists", new
             ));
         }
-        let denied = || error!(sqlstate::INSUFFICIENT_PRIVILEGE, "permission denied to rename role");
+        let denied = || {
+            error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to rename role"
+            )
+        };
         if rolsuper {
             if !self.superuser() {
                 return Err(denied().detail(
@@ -618,7 +664,8 @@ impl St<'_, '_> {
                 if !s.missing_ok {
                     return Err(error!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "role \"%s\" does not exist", name.as_str()
+                        "role \"%s\" does not exist",
+                        name.as_str()
                     ));
                 }
                 self.notices.push(report!(
@@ -642,7 +689,12 @@ impl St<'_, '_> {
                     "session user cannot be dropped"
                 ));
             }
-            let denied = || error!(sqlstate::INSUFFICIENT_PRIVILEGE, "permission denied to drop role");
+            let denied = || {
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to drop role"
+                )
+            };
             if rolsuper && !self.superuser() {
                 return Err(denied().detail(
                     "Only roles with the %s attribute may drop roles with the %s attribute.",
@@ -717,7 +769,9 @@ impl St<'_, '_> {
             }
         }
         for (db, n) in remote {
-            let name = cat.database(db).map_or(db.to_string(), |d| d.datname.clone());
+            let name = cat
+                .database(db)
+                .map_or(db.to_string(), |d| d.datname.clone());
             lines.push(if n == 1 {
                 format!("1 object in database {name}")
             } else {
@@ -766,7 +820,10 @@ impl St<'_, '_> {
                     b'a' => "aggregate",
                     _ => "function",
                 };
-                format!("{kind} {}", crate::funccmds::format_procedure(&self.cx, objid))
+                format!(
+                    "{kind} {}",
+                    crate::funccmds::format_procedure(&self.cx, objid)
+                )
             }
             1247 => format!(
                 "type {}",
@@ -797,19 +854,22 @@ impl St<'_, '_> {
         if is_grant && roleid == ROLE_PG_DATABASE_OWNER {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
-                "role \"%s\" cannot have explicit members", name.as_str()
+                "role \"%s\" cannot have explicit members",
+                name.as_str()
             ));
         }
         let denied = |g: bool| {
             if g {
                 error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to grant role \"%s\"", name.as_str()
+                    "permission denied to grant role \"%s\"",
+                    name.as_str()
                 )
             } else {
                 error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to revoke role \"%s\"", name.as_str()
+                    "permission denied to revoke role \"%s\"",
+                    name.as_str()
                 )
             }
         };
@@ -844,7 +904,13 @@ impl St<'_, '_> {
     }
 
     /// `check_role_grantor`.
-    fn check_role_grantor(&self, me: Oid, roleid: Oid, grantor: Oid, is_grant: bool) -> Result<Oid> {
+    fn check_role_grantor(
+        &self,
+        me: Oid,
+        roleid: Oid,
+        grantor: Oid,
+        is_grant: bool,
+    ) -> Result<Oid> {
         let cat = self.cat();
         if grantor == 0 {
             if cat.is_superuser(me) {
@@ -861,7 +927,8 @@ impl St<'_, '_> {
             if !cat.has_privs_of_role(me, grantor) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to grant privileges as role \"%s\"", gname.as_str()
+                    "permission denied to grant privileges as role \"%s\"",
+                    gname.as_str()
                 )
                 .detail(
                     "Only roles with privileges of role \"%s\" may grant privileges as this role.",
@@ -871,7 +938,8 @@ impl St<'_, '_> {
             if grantor != BOOTSTRAP && cat.select_best_admin(grantor, roleid) != grantor {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to grant privileges as role \"%s\"", gname.as_str()
+                    "permission denied to grant privileges as role \"%s\"",
+                    gname.as_str()
                 )
                 .detail(
                     "The grantor must have the %s option on role \"%s\".",
@@ -1040,7 +1108,13 @@ impl St<'_, '_> {
             } else if popt.specified & SPEC_SET != 0 {
                 acts[i] = Act::RemoveSet;
             } else {
-                recursive_revoke(&mem, &mut acts, i, popt.specified & SPEC_ADMIN != 0, behavior)?;
+                recursive_revoke(
+                    &mem,
+                    &mut acts,
+                    i,
+                    popt.specified & SPEC_ADMIN != 0,
+                    behavior,
+                )?;
             }
         }
         for (i, a) in acts.iter().enumerate() {
@@ -1113,7 +1187,8 @@ impl St<'_, '_> {
             let Some(a) = self.cat().authid_by_name(&rolename) else {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "role \"%s\" does not exist", rolename.as_str()
+                    "role \"%s\" does not exist",
+                    rolename.as_str()
                 ));
             };
             let roleid = a.oid;
@@ -1131,6 +1206,162 @@ impl St<'_, '_> {
                     popt,
                     g.behavior,
                 )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl St<'_, '_> {
+    /// The shared dependencies on `role` that live in this database or
+    /// in the shared catalogs.
+    fn local_deps(&self, role: Oid) -> Result<Vec<catalog::ShDep>> {
+        let here = self.cat().db.oid;
+        Ok(self
+            .cat()
+            .shared_dependents(self.ctx.xact, role)?
+            .into_iter()
+            .filter(|d| d.0 == here || d.0 == 0)
+            .collect())
+    }
+
+    fn pinned_error(&self, role: Oid, drop: bool) -> PgError {
+        let desc = format!("role {}", self.role_name(role));
+        if drop {
+            error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop objects owned by %s because they are required by the database system",
+                desc.as_str()
+            )
+        } else {
+            error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot reassign ownership of objects owned by %s because they are required by the database system",
+                desc.as_str()
+            )
+        }
+    }
+
+    /// `DropOwnedObjects` / `shdepDropOwned`.
+    fn drop_owned(&mut self, s: &parser::ast::DropOwnedStmt) -> Result<()> {
+        let me = self.me();
+        let ids = self.spec_ids(&s.roles)?;
+        for &r in &ids {
+            if !self.cat().has_privs_of_role(me, r) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to drop objects"
+                )
+                .detail(
+                    "Only roles with privileges of role \"%s\" may drop objects owned by it.",
+                    args![self.role_name(r).as_str()],
+                ));
+            }
+        }
+        let mut members: Vec<Oid> = Vec::new();
+        let mut tables: Vec<Oid> = Vec::new();
+        for &r in &ids {
+            if CatalogSnapshot::role_is_pinned(r) {
+                return Err(self.pinned_error(r, true));
+            }
+            let mut targets: Vec<(Oid, Oid)> = Vec::new();
+            for d in self.local_deps(r)? {
+                match (d.6, d.1) {
+                    (_, 1261) => {
+                        if !members.contains(&d.2) {
+                            members.push(d.2);
+                        }
+                    }
+                    (b'a', c) => {
+                        if !targets.contains(&(c, d.2)) {
+                            targets.push((c, d.2));
+                        }
+                    }
+                    (b'o', 1259) => {
+                        if !tables.contains(&d.2) {
+                            tables.push(d.2);
+                        }
+                    }
+                    (b'o', _) => {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "DROP OWNED of this kind of object is not supported yet"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if !targets.is_empty() {
+                let mut n = Vec::new();
+                let snap =
+                    crate::grantcmds::revoke_role_from_objects(self.ctx, r, &targets, &mut n)?;
+                self.notices.extend(n);
+                self.cur = Some(snap);
+                self.cci()?;
+            }
+        }
+        for m in members {
+            let snap = self.cat().delete_auth_member(self.ctx.xact, m)?;
+            self.cur = Some(snap);
+        }
+        for t in tables {
+            if self.cat().rel(t).is_some() {
+                let snap = self.cat().drop_table(self.ctx.xact, t)?;
+                self.cur = Some(snap);
+            }
+        }
+        Ok(())
+    }
+
+    /// `ReassignOwnedObjects` / `shdepReassignOwned`.
+    fn reassign_owned(&mut self, s: &parser::ast::ReassignOwnedStmt) -> Result<()> {
+        let me = self.me();
+        let ids = self.spec_ids(&s.roles)?;
+        for &r in &ids {
+            if !self.cat().has_privs_of_role(me, r) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to reassign objects"
+                )
+                .detail(
+                    "Only roles with privileges of role \"%s\" may reassign objects owned by it.",
+                    args![self.role_name(r).as_str()],
+                ));
+            }
+        }
+        let newrole = self.spec_oid(&s.newrole)?;
+        if !self.cat().member_can_set_role(me, newrole) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "must be able to SET ROLE \"%s\"",
+                self.role_name(newrole).as_str()
+            ));
+        }
+        for r in ids {
+            if CatalogSnapshot::role_is_pinned(r) {
+                return Err(self.pinned_error(r, false));
+            }
+            for d in self.local_deps(r)? {
+                if d.6 != b'o' {
+                    continue;
+                }
+                let snap = match d.1 {
+                    1259 => match self.cat().rel(d.2).map(|c| c.relkind) {
+                        Some(b'i' | b'I' | b't') | None => continue,
+                        Some(_) => self.cat().change_owner(self.ctx.xact, d.2, newrole)?,
+                    },
+                    2615 => self
+                        .cat()
+                        .change_namespace_owner(self.ctx.xact, d.2, newrole)?,
+                    1255 => self.cat().alter_proc(
+                        self.ctx.xact,
+                        d.2,
+                        &vec![("proowner", Some(Datum::from_oid(newrole)))],
+                    )?,
+                    _ => continue,
+                };
+                self.cur = Some(snap);
+                self.cci()?;
             }
         }
         Ok(())
@@ -1215,6 +1446,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 Stmt::CreateRole(_) => "CREATE ROLE",
                 Stmt::AlterRole(_) | Stmt::Rename(_) => "ALTER ROLE",
                 Stmt::DropRole(_) => "DROP ROLE",
+                Stmt::DropOwned(_) => "DROP OWNED",
+                Stmt::ReassignOwned(_) => "REASSIGN OWNED",
                 Stmt::GrantRole(g) if g.is_grant => "GRANT ROLE",
                 _ => "REVOKE ROLE",
             }
@@ -1237,6 +1470,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::AlterRole(a) => st.alter_role(a)?,
         Stmt::DropRole(d) => st.drop_roles(d)?,
         Stmt::GrantRole(g) => st.grant_role(g)?,
+        Stmt::DropOwned(d) => st.drop_owned(d)?,
+        Stmt::ReassignOwned(r) => st.reassign_owned(r)?,
         Stmt::Rename(r) => st.rename_role(r.subname.as_deref().unwrap_or_default(), &r.newname)?,
         _ => unreachable!(),
     }
