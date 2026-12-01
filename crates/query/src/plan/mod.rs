@@ -1563,7 +1563,9 @@ fn keyed(
 ) -> Option<(indxpath::PathKey, SortGroupClause, Expr)> {
     let mut pk = indxpath::sort_pathkeys(cat, tlist, std::slice::from_ref(sc), &[])?;
     // Constants are redundant keys.
-    let pk = pk.pop().filter(|_| !matches!(cost::strip(e), Expr::Const(_)))?;
+    let pk = pk
+        .pop()
+        .filter(|_| !matches!(cost::strip(e), Expr::Const(_)))?;
     Some((pk, sc.clone(), e.clone()))
 }
 
@@ -1614,10 +1616,7 @@ fn best_agg_pathkeys(
                     pk.push(k);
                 }
             }
-            if pk
-                .iter()
-                .any(|k| cost::func_volatility(cat, &k.2, b'v'))
-            {
+            if pk.iter().any(|k| cost::func_volatility(cat, &k.2, b'v')) {
                 unprocessed.retain(|&x| x != i);
                 continue;
             }

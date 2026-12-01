@@ -84,9 +84,15 @@ fn inet_abbrev(data: &[u8]) -> u64 {
     let v4 = ip.family == types::network::PGSQL_AF_INET;
     let bits = ip.bits as u32;
     let (mut res, ipaddr) = if v4 {
-        (0u64, u32::from_be_bytes(ip.addr[..4].try_into().unwrap()) as u64)
+        (
+            0u64,
+            u32::from_be_bytes(ip.addr[..4].try_into().unwrap()) as u64,
+        )
     } else {
-        (1u64 << 63, u64::from_be_bytes(ip.addr[..8].try_into().unwrap()))
+        (
+            1u64 << 63,
+            u64::from_be_bytes(ip.addr[..8].try_into().unwrap()),
+        )
     };
     let subnet_size = (if v4 { 32 } else { 128 } - bits) % 64;
     let (subnet_bitmask, network) = if bits == 0 {
