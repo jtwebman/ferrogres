@@ -691,6 +691,13 @@ impl Xact {
             .storage
             .as_ref()
             .map(|s| Transaction::start_at(&s.cluster, self.stmt_start));
+        if let Some(tx) = &self.tx {
+            // default_toast_compression: pglz or lz4 (the boot value)
+            let lz4 = guc
+                .get("default_toast_compression")
+                .is_none_or(|v| v != "pglz");
+            tx.set_default_toast_compression(if lz4 { b'l' } else { b'p' });
+        }
         self.snapshot = None;
         self.ddl = None;
         self.shared_ddl = false;

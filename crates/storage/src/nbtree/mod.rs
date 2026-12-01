@@ -384,7 +384,7 @@ pub fn form_tuple(atts: &[Attr], values: &[Option<Datum>], tid: Tid) -> Result<V
     let hasnull = values.iter().any(Option::is_none);
     let hoff = if hasnull { 16 } else { 8 };
     let mut t = vec![0u8; hoff];
-    let mask = crate::heap::fill_data(atts, values, &mut t, hasnull.then_some(ITUP_HDR))?;
+    let mask = crate::heap::fill_data(atts, values, &[], &mut t, hasnull.then_some(ITUP_HDR))?;
     let size = maxalign(t.len());
     t.resize(size, 0);
     if size > INDEX_SIZE_MASK as usize {

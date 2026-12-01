@@ -688,6 +688,33 @@ fn views() {
     }
 }
 
+/// `sql/toast.sql` (P2-6: big values compressed and stored out of line,
+/// updated and deleted; a view with a rule over a page) through `difftest`,
+/// simple protocol, on fresh folders: zero differences.
+#[test]
+fn toast_writes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/toast.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "toast.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 25, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/inherit.sql` (table inheritance, P1-61) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
 #[test]

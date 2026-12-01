@@ -98,6 +98,16 @@ pub struct HeapTuple {
 /// a 1-byte header, as `fill_val` does. Values must be plain (no TOAST
 /// pointers, which `Datum` can't hold anyway).
 pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
+    form_tuple_raw(desc, values, &[])
+}
+
+/// [`form_tuple`] with some varlenas given as stored (compressed or
+/// external), see [`fill_data`].
+pub(crate) fn form_tuple_raw(
+    desc: &[Attr],
+    values: &[Option<Datum>],
+    raw: &[Option<Vec<u8>>],
+) -> Result<Vec<u8>> {
     assert_eq!(desc.len(), values.len(), "form_tuple: one value per column");
     if desc.len() > HEAP_NATTS_MASK as usize {
         return Err(error!(
@@ -111,7 +121,7 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
     let bitmap = if hasnull { desc.len().div_ceil(8) } else { 0 };
     let hoff = (HEADER_LEN + bitmap).next_multiple_of(8);
     let mut t = vec![0u8; hoff];
-    let infomask = fill_data(desc, values, &mut t, hasnull.then_some(HEADER_LEN))?;
+    let infomask = fill_data(desc, values, raw, &mut t, hasnull.then_some(HEADER_LEN))?;
     t[18..20].copy_from_slice(&(desc.len() as u16).to_le_bytes());
     t[20..22].copy_from_slice(&infomask.to_le_bytes());
     t[22] = hoff as u8;
@@ -122,9 +132,15 @@ pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
 /// starts at `t.len()`, a MAXALIGNed offset), setting bits in the null
 /// bitmap at `bitmap` if given. Returns the HASNULL/HASVARWIDTH bits.
 /// Index tuples (`index_form_tuple`) use it too.
+///
+/// `raw[i]` (if present and `Some`) replaces the value of varlena column
+/// `i` with a stored varlena as is: a compressed one (4-byte header,
+/// aligned) or an external pointer (unaligned), as TOAST makes them; the
+/// value then only marks the column non-null.
 pub(crate) fn fill_data(
     desc: &[Attr],
     values: &[Option<Datum>],
+    raw: &[Option<Vec<u8>>],
     t: &mut Vec<u8>,
     bitmap: Option<usize>,
 ) -> Result<u16> {
@@ -161,6 +177,15 @@ pub(crate) fn fill_data(
             }
         } else if a.len == -1 {
             infomask |= HEAP_HASVARWIDTH;
+            if let Some(Some(r)) = raw.get(i) {
+                if r[0] == 0x01 {
+                    infomask |= HEAP_HASEXTERNAL;
+                } else {
+                    pad(t);
+                }
+                t.extend_from_slice(r);
+                continue;
+            }
             let b = v.as_bytes();
             if a.storage != b'p' && types::varlena::can_make_short(b.len()) {
                 types::varlena::write_short(t, b);

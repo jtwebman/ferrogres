@@ -269,3 +269,554 @@ pub fn detoast(c: &Cluster, heap: RelFileLocator, ptr: &External) -> Result<Vec<
     let tcinfo = u32::from_le_bytes(tcinfo.try_into().unwrap());
     varlena::decompress(tcinfo, &data[4..])
 }
+
+// ---------------------------------------------------------------------------
+// Writes: src/backend/access/heap/heaptoast.c heap_toast_insert_or_update,
+// src/backend/access/table/toast_helper.c, src/backend/access/common/
+// toast_internals.c (toast_compress_datum, toast_save_datum,
+// toast_delete_datum).
+
+use crate::Transaction;
+use crate::heap::{self, Attr, HeapTuple, Tid};
+use crate::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+use crate::nbtree::{self, BtIndex, KeyCol};
+use types::Datum;
+use types::varlena::{EXTSIZE_BITS, TOAST_LZ4_COMPRESSION_ID, TOAST_PGLZ_COMPRESSION_ID};
+
+/// `TOAST_TUPLE_THRESHOLD` = `TOAST_TUPLE_TARGET` for 8 kB pages: a tuple
+/// longer than this is toasted, down to this size.
+pub const TOAST_TUPLE_THRESHOLD: usize = 2032;
+/// `TOAST_TUPLE_TARGET_MAIN`: the size `MAIN` columns are squeezed to
+/// before going out of line (one tuple per page).
+const TOAST_TUPLE_TARGET_MAIN: usize = crate::page::MAX_HEAP_TUPLE_SIZE;
+/// `TOAST_POINTER_SIZE`: header, tag and `varatt_external`.
+const TOAST_POINTER_SIZE: usize = 18;
+
+/// The `pg_class` columns writers need.
+struct ClassRow {
+    oid: Oid,
+    name: String,
+    namespace: Oid,
+    filenode: Oid,
+    tablespace: Oid,
+    shared: bool,
+    temp: bool,
+    toastrelid: Oid,
+}
+
+/// All of `pg_class` as `x` sees it, for the database `db`.
+///
+/// ponytail: a full scan per toasted write (no relcache); the tuples that
+/// get here are over 2 kB so the scan is not the cost that matters. Cache
+/// it per transaction when bulk loading big rows matters.
+fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
+    let c = x.cluster();
+    let desc = bootstrap::desc(bootstrap::PG_CLASS).expect("pg_class descriptor");
+    let col = |name: &str| desc.iter().position(|a| a.name == name).unwrap();
+    let idx = [
+        col("oid"),
+        col("relname"),
+        col("relnamespace"),
+        col("relfilenode"),
+        col("reltablespace"),
+        col("relisshared"),
+        col("relpersistence"),
+        col("reltoastrelid"),
+    ];
+    let n = idx.into_iter().max().unwrap() + 1;
+    let loc = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
+    let snap = x.snapshot();
+    let mut rows = Vec::new();
+    for t in x.scan(loc, &snap)? {
+        let t = t?;
+        let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
+        let get = |i: usize| v[idx[i]].as_ref().ok_or_else(nested);
+        rows.push(ClassRow {
+            oid: get(0)?.as_oid(),
+            name: types::nameout(get(1)?.as_bytes()),
+            namespace: get(2)?.as_oid(),
+            filenode: get(3)?.as_oid(),
+            tablespace: get(4)?.as_oid(),
+            shared: get(5)?.as_bool(),
+            temp: get(6)?.as_char() == b't',
+            toastrelid: get(7)?.as_oid(),
+        });
+    }
+    Ok(rows)
+}
+
+fn locator_of(c: &Cluster, db: Db, r: &ClassRow, backend: Option<u32>) -> Result<RelFileLocator> {
+    let mut loc = c.locator(
+        (!r.shared).then_some(db),
+        r.oid,
+        &r.name,
+        r.filenode,
+        r.tablespace,
+    )?;
+    if r.temp {
+        loc.backend = backend;
+    }
+    Ok(loc)
+}
+
+/// A TOAST table and its `(chunk_id, chunk_seq)` unique btree.
+struct ToastRelAndIndex {
+    toast: RelFileLocator,
+    toastrelid: Oid,
+    index: BtIndex,
+}
+
+/// The TOAST table `toast` of `rows` and its index (named
+/// `<toast>_index`, in the same namespace).
+fn toast_and_index(
+    c: &Cluster,
+    db: Db,
+    rows: &[ClassRow],
+    toast: &ClassRow,
+    backend: Option<u32>,
+) -> Result<Option<ToastRelAndIndex>> {
+    let index_name = format!("{}_index", toast.name);
+    let Some(index) = rows
+        .iter()
+        .find(|r| r.namespace == toast.namespace && r.name == index_name)
+    else {
+        return Ok(None);
+    };
+    let att = |name: &str, typid| Attr {
+        name: name.into(),
+        typid,
+        len: 4,
+        byval: true,
+        align: b'i',
+        storage: b'p',
+    };
+    let key = |cmp: &str| KeyCol {
+        cmp: types::builtin(cmp).expect("btree comparison builtin"),
+        desc: false,
+        nulls_first: false,
+    };
+    Ok(Some(ToastRelAndIndex {
+        toast: locator_of(c, db, toast, backend)?,
+        toastrelid: toast.oid,
+        index: BtIndex {
+            loc: locator_of(c, db, index, backend)?,
+            name: index_name,
+            heap_name: toast.name.clone(),
+            atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
+            keys: vec![key("btoidcmp"), key("btint4cmp")],
+            unique: true,
+            nulls_not_distinct: false,
+            fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
+            deduplicate: true,
+        },
+    }))
+}
+
+fn db_of(rel: RelFileLocator) -> Db {
+    Db {
+        oid: if rel.db == 0 { TEMPLATE1 } else { rel.db },
+        tablespace: DEFAULT_TABLESPACE,
+    }
+}
+
+/// Where a relation's out-of-line values go, and its columns'
+/// `attcompression` (0 = the default).
+struct Target {
+    t: ToastRelAndIndex,
+    compression: Vec<u8>,
+}
+
+/// `rel`'s TOAST target; `None` if it has no TOAST table (or no `pg_class`
+/// row, as while bootstrapping).
+fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<Target>> {
+    let c = x.cluster();
+    let db = db_of(rel);
+    let rows = class_rows(x, db)?;
+    // Mapped catalogs have relfilenode 0 in pg_class: find them through
+    // the relation map.
+    let mapped = c
+        .relmap((rel.db != 0).then_some(db))?
+        .0
+        .iter()
+        .find(|m| m.1 == rel.rel)
+        .map(|m| m.0);
+    let Some(heap) = rows.iter().find(|r| match mapped {
+        Some(oid) => r.oid == oid && r.filenode == 0,
+        None => r.filenode == rel.rel && r.shared == (rel.db == 0),
+    }) else {
+        return Ok(None);
+    };
+    let Some(toast) = rows.iter().find(|r| r.oid == heap.toastrelid) else {
+        return Ok(None);
+    };
+    let Some(t) = toast_and_index(c, db, &rows, toast, rel.backend)? else {
+        return Ok(None);
+    };
+
+    // attcompression: ponytail: a pg_attribute scan per toasted write;
+    // needs the relcache's tuple descriptor to avoid it.
+    let adesc = bootstrap::desc(bootstrap::PG_ATTRIBUTE).expect("pg_attribute descriptor");
+    let acol = |name: &str| adesc.iter().position(|a| a.name == name).unwrap();
+    let (rel_i, num_i, comp_i) = (acol("attrelid"), acol("attnum"), acol("attcompression"));
+    let n = rel_i.max(num_i).max(comp_i) + 1;
+    let aloc = c.locator(Some(db), bootstrap::PG_ATTRIBUTE, "pg_attribute", 0, 0)?;
+    let snap = x.snapshot();
+    let mut compression = vec![0u8; ncols];
+    for tup in x.scan(aloc, &snap)? {
+        let tup = tup?;
+        let v = tup.deform_with(&adesc[..n], &mut |_| Err(nested()))?;
+        let get = |i: usize| v[i].as_ref().ok_or_else(nested);
+        if get(rel_i)?.as_oid() != heap.oid {
+            continue;
+        }
+        let num = get(num_i)?.as_i16();
+        if num >= 1 && (num as usize) <= ncols {
+            compression[num as usize - 1] = get(comp_i)?.as_char();
+        }
+    }
+    Ok(Some(Target { t, compression }))
+}
+
+/// A column's value while the tuple is being squeezed.
+enum Cell {
+    /// The caller's value (varlena payload, no header).
+    Plain,
+    /// `toast_compress_datum`'s result: a whole compressed varlena
+    /// (8-byte header, then data).
+    Compressed(Vec<u8>),
+    /// A whole external pointer (18 bytes).
+    External(Vec<u8>),
+}
+
+const TOASTCOL_IGNORE: u8 = 1;
+const TOASTCOL_INCOMPRESSIBLE: u8 = 2;
+
+struct Col {
+    flags: u8,
+    /// `tai_size`: the varlena's size as it stands.
+    size: usize,
+    cell: Cell,
+}
+
+impl Col {
+    fn external(&self) -> bool {
+        matches!(self.cell, Cell::External(_))
+    }
+    fn compressed(&self) -> bool {
+        matches!(self.cell, Cell::Compressed(_))
+    }
+}
+
+/// `heap_compute_data_size_ext(..., true)` for the tuple as it stands.
+fn data_size(desc: &[Attr], values: &[Option<Datum>], cols: &[Col]) -> usize {
+    let mut off = 0usize;
+    for ((a, v), col) in desc.iter().zip(values).zip(cols) {
+        let Some(v) = v else { continue };
+        let al = heap::alignby(a.align);
+        if a.len > 0 {
+            off = off.next_multiple_of(al) + a.len as usize;
+        } else if a.len == -1 {
+            match &col.cell {
+                Cell::External(r) => off += r.len(),
+                Cell::Compressed(r) => off = off.next_multiple_of(al) + r.len(),
+                Cell::Plain => {
+                    let n = v.as_bytes().len();
+                    if a.storage != b'p' && types::varlena::can_make_short(n) {
+                        off += 1 + n;
+                    } else {
+                        off = off.next_multiple_of(al) + 4 + n;
+                    }
+                }
+            }
+        } else {
+            off += v.as_bytes().len() + 1;
+        }
+    }
+    off
+}
+
+/// `toast_compress_datum`: the compressed varlena of `payload`, if it
+/// saves more than 2 bytes. `method`: `p` or `l`.
+fn compress_datum(payload: &[u8], method: u8) -> Result<Option<Vec<u8>>> {
+    let (data, cmid) = match method {
+        b'p' => (types::pglz::compress(payload), TOAST_PGLZ_COMPRESSION_ID),
+        b'l' => (
+            types::lz4::compress_default(payload).filter(|d| !d.is_empty()),
+            TOAST_LZ4_COMPRESSION_ID,
+        ),
+        m => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "invalid compression method %c", m as char
+            ));
+        }
+    };
+    let Some(data) = data else { return Ok(None) };
+    if 8 + data.len() >= payload.len().saturating_sub(2) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(8 + data.len());
+    out.extend_from_slice(&(((8 + data.len()) as u32) << 2 | 0x02).to_le_bytes());
+    out.extend_from_slice(&((payload.len() as u32) | cmid << EXTSIZE_BITS).to_le_bytes());
+    out.extend_from_slice(&data);
+    Ok(Some(out))
+}
+
+fn chunk_id_key(id: Oid) -> ScanKey {
+    ScanKey {
+        attno: 1,
+        strategy: BT_EQUAL,
+        arg: Some(Datum::from_oid(id)),
+        cmp: types::builtin("btoidcmp").expect("btoidcmp"),
+    }
+}
+
+/// The TOAST table's columns: `chunk_id oid, chunk_seq int4, chunk_data
+/// bytea` (all storage PLAIN).
+fn chunk_desc() -> [Attr; 3] {
+    let a = |name: &str, typid, len, byval| Attr {
+        name: name.into(),
+        typid,
+        len,
+        byval,
+        align: b'i',
+        storage: b'p',
+    };
+    [
+        a("chunk_id", 26, 4, true),
+        a("chunk_seq", 23, 4, true),
+        a("chunk_data", 17, -1, false),
+    ]
+}
+
+/// `toast_save_datum`: store a value in chunks of the TOAST table and
+/// return the external pointer. `data` is the payload, or (`compressed`)
+/// a compressed varlena's bytes after its 4-byte header (`va_tcinfo` and
+/// the compressed data).
+fn save_datum(
+    x: &Transaction,
+    t: &ToastRelAndIndex,
+    data: &[u8],
+    compressed: bool,
+) -> Result<Vec<u8>> {
+    let c = x.cluster();
+    let (rawsize, extinfo) = if compressed {
+        let tcinfo = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let extsize = tcinfo & types::varlena::EXTSIZE_MASK;
+        (
+            extsize as i32 + 4,
+            data.len() as u32 | (tcinfo >> EXTSIZE_BITS) << EXTSIZE_BITS,
+        )
+    } else {
+        (data.len() as i32 + 4, data.len() as u32)
+    };
+    // GetNewOidWithIndex
+    let valueid = loop {
+        let id = c.new_oid()?;
+        let mut scan = BtScan::new(c, &t.index, vec![chunk_id_key(id)], false);
+        if scan.next().transpose()?.is_none() {
+            break id;
+        }
+    };
+    let desc = chunk_desc();
+    for (seq, chunk) in data.chunks(TOAST_MAX_CHUNK_SIZE as usize).enumerate() {
+        let vals = [
+            Some(Datum::from_oid(valueid)),
+            Some(Datum::from_i32(seq as i32)),
+            Some(Datum::from_bytes(chunk)),
+        ];
+        let tid = crate::heapam::insert(x, t.toast, &desc, &vals)?;
+        nbtree::insert::insert(x, &t.index, t.toast, &vals[..2], tid, true, &|| {
+            error!(
+                sqlstate::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"%s\"",
+                t.index.name.as_str()
+            )
+        })?;
+    }
+    let mut p = vec![0x01, 18];
+    p.extend_from_slice(&rawsize.to_le_bytes());
+    p.extend_from_slice(&extinfo.to_le_bytes());
+    p.extend_from_slice(&valueid.to_le_bytes());
+    p.extend_from_slice(&t.toastrelid.to_le_bytes());
+    Ok(p)
+}
+
+/// `heap_toast_insert_or_update` for a tuple of `rel` whose plain form is
+/// over [`TOAST_TUPLE_THRESHOLD`]: the tuple bytes (as
+/// [`heap::form_tuple`] makes them) with big values compressed and moved
+/// to the TOAST table. Still too big if nothing more can be done (no
+/// TOAST table, or `PLAIN` columns).
+pub(crate) fn toast_tuple(
+    x: &Transaction,
+    rel: RelFileLocator,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Vec<u8>> {
+    let tgt = target(x, rel, desc.len())?;
+    let has_nulls = values.iter().any(Option::is_none);
+    let hoff =
+        (HEADER_LEN + if has_nulls { desc.len().div_ceil(8) } else { 0 }).next_multiple_of(8);
+    // toast_tuple_init
+    let mut cols: Vec<Col> = desc
+        .iter()
+        .zip(values)
+        .map(|(a, v)| match v {
+            Some(v) if a.len == -1 => Col {
+                flags: if a.storage == b'p' {
+                    TOASTCOL_IGNORE
+                } else {
+                    0
+                },
+                size: v.as_bytes().len() + 4,
+                cell: Cell::Plain,
+            },
+            _ => Col {
+                flags: TOASTCOL_IGNORE,
+                size: 0,
+                cell: Cell::Plain,
+            },
+        })
+        .collect();
+    let comp_of = |i: usize| match tgt.as_ref().map_or(0, |t| t.compression[i]) {
+        0 => x.default_toast_compression(),
+        m => m,
+    };
+    let find_biggest = |cols: &[Col], for_compression: bool, check_main: bool| -> Option<usize> {
+        let mut skip = TOASTCOL_IGNORE;
+        if for_compression {
+            skip |= TOASTCOL_INCOMPRESSIBLE;
+        }
+        let mut best = None;
+        let mut biggest = TOAST_POINTER_SIZE.next_multiple_of(8);
+        for (i, col) in cols.iter().enumerate() {
+            if col.flags & skip != 0 || col.external() {
+                continue;
+            }
+            if for_compression && col.compressed() {
+                continue;
+            }
+            let st = desc[i].storage;
+            if check_main && st != b'm' {
+                continue;
+            }
+            if !check_main && st != b'x' && st != b'e' {
+                continue;
+            }
+            if col.size > biggest {
+                best = Some(i);
+                biggest = col.size;
+            }
+        }
+        best
+    };
+    let try_compression = |cols: &mut [Col], i: usize| -> Result<()> {
+        let payload = values[i].as_ref().unwrap().as_bytes();
+        match compress_datum(payload, comp_of(i))? {
+            Some(v) => {
+                cols[i].size = v.len();
+                cols[i].cell = Cell::Compressed(v);
+            }
+            None => cols[i].flags |= TOASTCOL_INCOMPRESSIBLE,
+        }
+        Ok(())
+    };
+    let externalize = |cols: &mut [Col], i: usize| -> Result<()> {
+        let t = &tgt.as_ref().expect("checked by the caller").t;
+        cols[i].flags |= TOASTCOL_IGNORE;
+        let ptr = match &cols[i].cell {
+            Cell::Compressed(v) => save_datum(x, t, &v[4..], true)?,
+            _ => save_datum(x, t, values[i].as_ref().unwrap().as_bytes(), false)?,
+        };
+        cols[i].size = ptr.len();
+        cols[i].cell = Cell::External(ptr);
+        Ok(())
+    };
+    let has_toast = tgt.is_some();
+    let size = |cols: &[Col]| data_size(desc, values, cols);
+
+    let mut max_data = TOAST_TUPLE_THRESHOLD - hoff;
+    // First: compress inline and externalize, biggest first, EXTENDED and
+    // EXTERNAL columns.
+    while size(&cols) > max_data {
+        let Some(i) = find_biggest(&cols, true, false) else {
+            break;
+        };
+        if desc[i].storage == b'x' {
+            try_compression(&mut cols, i)?;
+        } else {
+            cols[i].flags |= TOASTCOL_INCOMPRESSIBLE;
+        }
+        if cols[i].size > max_data && has_toast {
+            externalize(&mut cols, i)?;
+        }
+    }
+    // Second: externalize whatever is left of EXTENDED/EXTERNAL.
+    while size(&cols) > max_data && has_toast {
+        let Some(i) = find_biggest(&cols, false, false) else {
+            break;
+        };
+        externalize(&mut cols, i)?;
+    }
+    // Third: compress MAIN columns inline.
+    while size(&cols) > max_data {
+        let Some(i) = find_biggest(&cols, true, true) else {
+            break;
+        };
+        try_compression(&mut cols, i)?;
+    }
+    // Last resort: MAIN columns out of line, to fit a page.
+    max_data = TOAST_TUPLE_TARGET_MAIN - hoff;
+    while size(&cols) > max_data && has_toast {
+        let Some(i) = find_biggest(&cols, false, true) else {
+            break;
+        };
+        externalize(&mut cols, i)?;
+    }
+
+    let raw: Vec<Option<Vec<u8>>> = cols
+        .into_iter()
+        .map(|c| match c.cell {
+            Cell::Plain => None,
+            Cell::Compressed(v) | Cell::External(v) => Some(v),
+        })
+        .collect();
+    heap::form_tuple_raw(desc, values, &raw)
+}
+
+/// The external pointers in a tuple of `desc`'s columns.
+pub(crate) fn external_pointers(t: &HeapTuple, desc: &[Attr]) -> Result<Vec<External>> {
+    let mut out = Vec::new();
+    t.deform_with(desc, &mut |p| {
+        out.push(*p);
+        Ok(Vec::new())
+    })?;
+    Ok(out)
+}
+
+/// `toast_delete_datum` for each pointer: delete the value's chunk rows
+/// (the TOAST table is found from the pointer, in `rel`'s database).
+pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[External]) -> Result<()> {
+    if ptrs.is_empty() {
+        return Ok(());
+    }
+    let c = x.cluster();
+    let db = db_of(rel);
+    let rows = class_rows(x, db)?;
+    for p in ptrs {
+        let Some(toast) = rows.iter().find(|r| r.oid == p.toastrelid) else {
+            continue;
+        };
+        let Some(t) = toast_and_index(c, db, &rows, toast, rel.backend)? else {
+            continue;
+        };
+        let tids: Vec<Tid> = BtScan::new(c, &t.index, vec![chunk_id_key(p.valueid)], false)
+            .map(|r| r.map(|(tid, _)| tid))
+            .collect::<Result<_>>()?;
+        for tid in tids {
+            // A chunk that is already dead (a TmFailure) is left alone.
+            let _ = crate::heapam::delete(x, t.toast, tid)?;
+        }
+    }
+    Ok(())
+}

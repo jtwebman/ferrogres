@@ -21,6 +21,7 @@ const ORACLE: &str = r#"
 #include <lz4.h>
 typedef struct { int32_t a, b, c, d, e, f; } PGLZ_Strategy;
 extern const PGLZ_Strategy *const PGLZ_strategy_always;
+extern const PGLZ_Strategy *const PGLZ_strategy_default;
 int32_t pglz_compress(const char *s, int32_t slen, char *d, const PGLZ_Strategy *st);
 int32_t pglz_decompress(const char *s, int32_t slen, char *d, int32_t rawsize, bool check);
 static uint32_t rd32(void) { uint32_t v; if (fread(&v, 4, 1, stdin) != 1) exit(0); return v; }
@@ -32,10 +33,10 @@ int main(void) {
         if (op == EOF) return 0;
         if (op == 'c') {
             uint32_t n = rd32(); char *s = rdbuf(n);
-            int cap = method ? LZ4_compressBound(n) : (int) n + 4;
+            int cap = method == 1 ? LZ4_compressBound(n) : (int) n + 4;
             char *d = calloc(cap + 1, 1);
-            int32_t r = method ? LZ4_compress_default(s, d, n, cap)
-                               : pglz_compress(s, n, d, PGLZ_strategy_always);
+            int32_t r = method == 1 ? LZ4_compress_default(s, d, n, cap)
+                      : pglz_compress(s, n, d, method == 2 ? PGLZ_strategy_default : PGLZ_strategy_always);
             reply(r, d); free(s); free(d);
         } else {
             int partial = getchar();
@@ -133,7 +134,11 @@ impl Oracle {
         Some(v)
     }
     fn compress(&mut self, lz4: bool, data: &[u8]) -> Option<Vec<u8>> {
-        self.w.write_all(&[b'c', lz4 as u8]).unwrap();
+        self.compress_method(lz4 as u8, data)
+    }
+    /// 0 pglz always, 1 lz4, 2 pglz default strategy.
+    fn compress_method(&mut self, method: u8, data: &[u8]) -> Option<Vec<u8>> {
+        self.w.write_all(&[b'c', method]).unwrap();
         self.w
             .write_all(&(data.len() as u32).to_le_bytes())
             .unwrap();
@@ -240,6 +245,17 @@ fn matches_c_decompressors() {
     let (mut cases, mut failing) = (0, 0);
     for round in 0..rounds {
         let raw = data(&mut rng);
+        // Our compressors produce the library's bytes.
+        assert_eq!(
+            types::pglz::compress(&raw),
+            o.compress_method(2, &raw),
+            "round {round}: pglz_compress (default strategy)"
+        );
+        assert!(
+            types::lz4::compress_default(&raw) == o.compress_method(1, &raw),
+            "round {round}: LZ4_compress_default differs (input {} bytes)",
+            raw.len()
+        );
         for lz4 in [false, true] {
             let Some(comp) = o.compress(lz4, &raw) else {
                 continue; // pglz: incompressible
