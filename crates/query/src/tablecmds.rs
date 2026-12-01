@@ -1496,9 +1496,6 @@ pub(crate) fn truncate(
                     "cannot truncate temporary tables of other sessions"
                 ));
             }
-            if rel.relhasindex {
-                return Err(not_supported("TRUNCATE of a table with indexes"));
-            }
             relids.push(relid);
         }
     }

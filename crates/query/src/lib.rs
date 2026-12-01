@@ -84,6 +84,7 @@ pub mod exec;
 pub mod explain;
 pub mod funccmds;
 mod grantcmds;
+mod indexcmds;
 mod inherit;
 mod inline;
 pub mod nodes;

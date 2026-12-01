@@ -245,7 +245,7 @@ PgClass = 1259; {
     relnatts: i16, relchecks: i16, relhasrules: bool, relhastriggers: bool,
     relhassubclass: bool, relrowsecurity: bool, relforcerowsecurity: bool,
     relispopulated: bool, relreplident: u8, relispartition: bool, relrewrite: Oid,
-    relfrozenxid: u32, relminmxid: u32,
+    relfrozenxid: u32, relminmxid: u32, reloptions: Option<Vec<String>>,
 });
 
 catalog_row!(/// `pg_attribute`. `attmissingval` is the raw one-element array; see
@@ -368,6 +368,15 @@ PgCollation = 3456; {
     oid: Oid, collname: String, collnamespace: Oid, collowner: Oid, collprovider: u8,
     collisdeterministic: bool, collencoding: i32, collcollate: Option<String>,
     collctype: Option<String>, colllocale: Option<String>,
+});
+
+catalog_row!(/// `pg_index`.
+PgIndex = 2610; {
+    indexrelid: Oid, indrelid: Oid, indnatts: i16, indnkeyatts: i16, indisunique: bool,
+    indnullsnotdistinct: bool, indisprimary: bool, indisexclusion: bool, indimmediate: bool,
+    indisclustered: bool, indisvalid: bool, indcheckxmin: bool, indisready: bool,
+    indislive: bool, indisreplident: bool, indkey: Vec<i16>, indcollation: Vec<Oid>,
+    indclass: Vec<Oid>, indoption: Vec<i16>, indexprs: Option<String>, indpred: Option<String>,
 });
 
 catalog_row!(/// `pg_am`.

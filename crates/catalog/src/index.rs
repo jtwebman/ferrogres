@@ -1,0 +1,403 @@
+//! Index catalog rows (src/backend/catalog/index.c `index_create`,
+//! `ConstructTupleDescriptor`, `UpdateIndexRelation`, `index_update_stats`,
+//! `index_drop`; nbtutils.c `_bt_allequalimage`) and the btree
+//! descriptor the storage crate works with ([`storage::nbtree::BtIndex`]).
+//!
+//! The query crate resolves the columns, opclasses and expressions and
+//! builds the index; these write the rows. Differences from stock: the
+//! pg_class stats updates are MVCC updates, not in-place ones (so an
+//! aborted CREATE INDEX leaves `relhasindex` as it was).
+
+use crate::ddl::*;
+use crate::rows::make_array;
+use crate::{CatalogSnapshot, PgIndex};
+use errors::{Result, error, sqlstate};
+use storage::nbtree::{BtIndex, KeyCol};
+use storage::{Oid, RelFileLocator, Transaction};
+use types::Datum;
+
+pub(crate) const PG_OPCLASS: Oid = 2616;
+
+/// `INDOPTION_DESC`, `INDOPTION_NULLS_FIRST`.
+pub const INDOPTION_DESC: i16 = 1;
+pub const INDOPTION_NULLS_FIRST: i16 = 2;
+
+/// One column of a new index, resolved (`ConstructTupleDescriptor`'s
+/// inputs): its pg_attribute fields and pg_index entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexColumn {
+    /// The heap column, or 0 for an expression.
+    pub attnum: i16,
+    pub name: String,
+    pub typid: Oid,
+    pub typmod: i32,
+    pub ndims: i16,
+    pub len: i16,
+    pub byval: bool,
+    pub align: u8,
+    pub storage: u8,
+    /// Key columns: the collation (0 if the type has none); INCLUDE: 0.
+    pub collation: Oid,
+    /// Key columns: the operator class; INCLUDE: 0.
+    pub opclass: Oid,
+    /// `indoption` bits (key columns).
+    pub option: i16,
+}
+
+/// CREATE INDEX, resolved by the analyzer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateIndex {
+    pub name: String,
+    pub heap: Oid,
+    pub columns: Vec<IndexColumn>,
+    pub nkeyatts: usize,
+    pub unique: bool,
+    pub nulls_not_distinct: bool,
+    /// `indexprs`: `nodeToString` of the expression list.
+    pub exprs: Option<String>,
+    /// `indpred`: `nodeToString` of the predicate (implicit-AND made explicit).
+    pub pred: Option<String>,
+    /// What the expressions and the predicate use (`(classid, objid,
+    /// objsubid)`, the heap's columns included), each list sorted.
+    pub expr_deps: Vec<(Oid, Oid, i32)>,
+    pub pred_deps: Vec<(Oid, Oid, i32)>,
+    pub options: Vec<String>,
+    pub tablespace: Oid,
+}
+
+/// `object_address_comparator` order: OID descending, then class, then
+/// sub-id.
+fn sort_deps(v: &mut Vec<(Oid, Oid, i32)>) {
+    v.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(a.0.cmp(&b.0))
+            .then((a.2 as u32).cmp(&(b.2 as u32)))
+    });
+    v.dedup();
+}
+
+impl CatalogSnapshot {
+    /// `index_create` (no constraint): the pg_class, pg_attribute,
+    /// pg_index and pg_depend rows and an empty file. The caller builds
+    /// the index and then calls [`CatalogSnapshot::index_update_stats`].
+    pub fn create_index(&self, x: &Transaction, def: &CreateIndex) -> Result<(Oid, CatalogSnapshot)> {
+        let heap = self.rel_row(def.heap)?.clone();
+        let backend = self.locator(x.cluster(), def.heap)?.backend;
+        let ioid = self.new_relfilenode(x, backend)?;
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        rows.class.push(w.insert_row(class_vals(&ClassRow {
+            oid: ioid,
+            name: &def.name,
+            namespace: heap.relnamespace,
+            reltype: 0,
+            owner: heap.relowner,
+            am: BTREE_AM,
+            pages: 0,
+            tuples: 0.0,
+            toastrelid: 0,
+            hasindex: false,
+            kind: b'i',
+            natts: def.columns.len() as i16,
+            replident: b'n',
+            frozenxid: 0,
+            minmxid: 0,
+            persistence: heap.relpersistence,
+            options: text_array(&def.options),
+            tablespace: def.tablespace,
+        }))?);
+        for (i, c) in def.columns.iter().enumerate() {
+            rows.attribute.push(w.insert_row(attribute_vals(
+                ioid,
+                &AttRow {
+                    name: &c.name,
+                    num: i as i16 + 1,
+                    typid: c.typid,
+                    typmod: c.typmod,
+                    ndims: c.ndims,
+                    len: c.len,
+                    byval: c.byval,
+                    align: c.align,
+                    storage: c.storage,
+                    notnull: false,
+                    hasdef: false,
+                    collation: c.collation,
+                    options: None,
+                    islocal: true,
+                    inhcount: 0,
+                },
+            ))?);
+        }
+        let keys = &def.columns[..def.nkeyatts];
+        let int2v = |v: Vec<i16>| {
+            let d: Vec<Datum> = v.into_iter().map(Datum::from_i16).collect();
+            Some(make_array(21, 0, &d, 2, b's'))
+        };
+        let oidv = |v: Vec<Oid>| {
+            let d: Vec<Datum> = v.into_iter().map(Datum::from_oid).collect();
+            Some(make_array(26, 0, &d, 4, b'i'))
+        };
+        rows.index.push(w.insert_row::<PgIndex>(vec![
+            ("indexrelid", oid(ioid)),
+            ("indrelid", oid(def.heap)),
+            ("indnatts", int2(def.columns.len() as i16)),
+            ("indnkeyatts", int2(def.nkeyatts as i16)),
+            ("indisunique", boolean(def.unique)),
+            ("indnullsnotdistinct", boolean(def.nulls_not_distinct)),
+            ("indisprimary", boolean(false)),
+            ("indisexclusion", boolean(false)),
+            ("indimmediate", boolean(true)),
+            ("indisclustered", boolean(false)),
+            ("indisvalid", boolean(true)),
+            ("indcheckxmin", boolean(false)),
+            ("indisready", boolean(true)),
+            ("indislive", boolean(true)),
+            ("indisreplident", boolean(false)),
+            ("indkey", int2v(def.columns.iter().map(|c| c.attnum).collect())),
+            ("indcollation", oidv(keys.iter().map(|c| c.collation).collect())),
+            ("indclass", oidv(keys.iter().map(|c| c.opclass).collect())),
+            ("indoption", int2v(keys.iter().map(|c| c.option).collect())),
+            ("indexprs", def.exprs.as_deref().and_then(text)),
+            ("indpred", def.pred.as_deref().and_then(text)),
+        ])?);
+        // Dependencies, in index_create's order.
+        let me = (PG_CLASS, ioid, 0);
+        let mut cols: Vec<(Oid, Oid, i32)> = (def.columns.iter())
+            .filter(|c| c.attnum != 0)
+            .map(|c| (PG_CLASS, def.heap, c.attnum as i32))
+            .collect();
+        if cols.is_empty() {
+            cols.push((PG_CLASS, def.heap, 0));
+        }
+        sort_deps(&mut cols);
+        for d in cols {
+            w.depend(me, d, b'a')?;
+        }
+        let mut normal: Vec<(Oid, Oid, i32)> = (keys.iter())
+            .filter(|c| c.collation != 0 && c.collation != DEFAULT_COLLATION_OID)
+            .map(|c| (PG_COLLATION, c.collation, 0))
+            .chain(keys.iter().map(|c| (PG_OPCLASS, c.opclass, 0)))
+            .collect();
+        sort_deps(&mut normal);
+        for d in normal {
+            w.depend(me, d, b'n')?;
+        }
+        for deps in [&def.expr_deps, &def.pred_deps] {
+            // recordDependencyOnSingleRelExpr: the table's columns (auto)
+            // first, then the rest (normal).
+            let (mut own, mut other): (Vec<_>, Vec<_>) =
+                deps.iter().partition(|d| d.0 == PG_CLASS && d.1 == def.heap);
+            sort_deps(&mut own);
+            sort_deps(&mut other);
+            for d in own {
+                w.depend(me, d, b'a')?;
+            }
+            for d in other {
+                w.depend(me, d, b'n')?;
+            }
+        }
+        let loc = RelFileLocator {
+            spc: if def.tablespace == 0 {
+                self.db.tablespace
+            } else {
+                def.tablespace
+            },
+            db: self.db.oid,
+            rel: ioid,
+            backend,
+        };
+        x.create_storage(loc)?;
+        if heap.relpersistence == b'u' {
+            x.create_init_fork(loc)?;
+        }
+        let snap = CatalogSnapshot::new(self.db, rows);
+        if heap.relpersistence == b'u' {
+            let all = snap.index_allequalimage(ioid);
+            storage::heapam::init_block(x.cluster(), loc, storage::Fork::Init, |p| {
+                btree_metapage(p, all)
+            })?;
+        }
+        Ok((ioid, snap))
+    }
+
+    /// `index_update_stats`: `relhasindex` and, if `reltuples` is known,
+    /// `relpages`/`reltuples` (and the visibility map counts of a table).
+    pub fn index_update_stats(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        hasindex: bool,
+        reltuples: f64,
+        autovacuum: bool,
+    ) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?.clone();
+        let mut reltuples = reltuples;
+        if reltuples == 0.0 && rel.reltuples < 0.0 {
+            reltuples = -1.0;
+        }
+        let mut update_stats = reltuples >= 0.0;
+        if rel.relkind != b'i' && !autovacuum {
+            update_stats = false;
+        }
+        if rel.relkind != b'i'
+            && (rel.reloptions.iter().flatten()).any(|o| o == "autovacuum_enabled=false")
+        {
+            update_stats = false;
+        }
+        let c = x.cluster();
+        let loc = self.locator(c, relid)?;
+        let (pages, allvisible, allfrozen) = if update_stats {
+            let n = c.nblocks(loc)? as i32;
+            let (v, f) = if rel.relkind == b'i' {
+                (0, 0)
+            } else {
+                storage::heapam::visibilitymap_count(c, loc)?
+            };
+            (n, v as i32, f as i32)
+        } else {
+            (0, 0, 0)
+        };
+        let dirty = rel.relhasindex != hasindex
+            || (update_stats
+                && (rel.relpages != pages
+                    || rel.reltuples != reltuples as f32
+                    || rel.relallvisible != allvisible
+                    || rel.relallfrozen != allfrozen));
+        let mut rows = self.rows.clone();
+        if dirty {
+            self.update_class(x, &mut rows, relid, |_, e| {
+                e.set("relhasindex", boolean(hasindex));
+                if update_stats {
+                    e.set("relpages", int4(pages));
+                    e.set("reltuples", Some(Datum::from_f32(reltuples as f32)));
+                    e.set("relallvisible", int4(allvisible));
+                    e.set("relallfrozen", int4(allfrozen));
+                }
+            })?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Set `pg_index.indcheckxmin` (a build found a broken HOT chain).
+    pub fn set_index_checkxmin(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        let new = self.update::<PgIndex>(
+            x,
+            |i| i.indexrelid == index,
+            |_, e| e.set("indcheckxmin", boolean(true)),
+        )?;
+        let mut rows = self.rows.clone();
+        crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `_bt_allequalimage`: whether every key column's opclass says equal
+    /// values are bitwise equal (so deduplication is safe).
+    pub fn index_allequalimage(&self, index: Oid) -> bool {
+        let Some(ind) = self.index(index) else {
+            return false;
+        };
+        if ind.indnatts != ind.indnkeyatts {
+            return false;
+        }
+        ind.indclass.iter().enumerate().all(|(i, &opc)| {
+            let Some(o) = self.opclass(opc) else {
+                return false;
+            };
+            let Some(p) = self
+                .amproc(o.opcfamily, o.opcintype, o.opcintype, 4)
+                .and_then(|p| self.proc(p.amproc))
+            else {
+                return false;
+            };
+            match p.prosrc.as_str() {
+                "btequalimage" => true,
+                "btvarstrequalimage" => {
+                    let coll = ind.indcollation.get(i).copied().unwrap_or(0);
+                    self.collation(coll)
+                        .is_some_and(|c| c.collisdeterministic)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// The btree descriptor of index `index` (its relcache entry).
+    pub fn btree(&self, c: &storage::Cluster, index: Oid) -> Result<BtIndex> {
+        let rel = self.rel_row(index)?;
+        let ind = self.index(index).ok_or_else(|| crate::lookup_failed(index))?;
+        let heap = self.rel_row(ind.indrelid)?;
+        let mut keys = Vec::new();
+        for i in 0..ind.indnkeyatts as usize {
+            let opc = ind.indclass[i];
+            let o = self.opclass(opc).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for opclass %u", opc
+                )
+            })?;
+            let cmp = self
+                .amproc(o.opcfamily, o.opcintype, o.opcintype, 1)
+                .and_then(|p| self.builtin(p.amproc))
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "btree operator class \"%s\" is not supported yet", &o.opcname
+                    )
+                })?;
+            let opt = ind.indoption.get(i).copied().unwrap_or(0);
+            keys.push(KeyCol {
+                cmp,
+                desc: opt & INDOPTION_DESC != 0,
+                nulls_first: opt & INDOPTION_NULLS_FIRST != 0,
+            });
+        }
+        let opt = |name: &str| {
+            (rel.reloptions.iter().flatten())
+                .find_map(|o| o.strip_prefix(name)?.strip_prefix('=').map(String::from))
+        };
+        let fillfactor = opt("fillfactor")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(storage::nbtree::BTREE_DEFAULT_FILLFACTOR);
+        let deduplicate = opt("deduplicate_items")
+            .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1" | "t" | "y"));
+        Ok(BtIndex {
+            loc: self.locator(c, index)?,
+            name: rel.relname.clone(),
+            heap_name: heap.relname.clone(),
+            atts: self.columns(index).iter().map(|a| a.attr()).collect(),
+            keys,
+            unique: ind.indisunique,
+            nulls_not_distinct: ind.indnullsnotdistinct,
+            fillfactor,
+            deduplicate,
+        })
+    }
+
+    /// `index_drop`: the index's rows; its file goes at commit.
+    pub fn drop_index(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        x.drop_storage(self.locator(x.cluster(), index)?);
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let me = |v: &[Option<Datum>], c: usize| o(v, c) == PG_CLASS && o(v, c + 1) == index;
+        self.delete_where(x, PG_CLASS, 1, |v| o(v, 0) == index)?;
+        self.delete_where(x, PG_ATTRIBUTE, 1, |v| o(v, 0) == index)?;
+        self.delete_where(x, PG_INDEX, 1, |v| o(v, 0) == index)?;
+        self.delete_where(x, PG_STATISTIC, 1, |v| o(v, 0) == index)?;
+        self.delete_where(x, PG_DEPEND, 5, |v| me(v, 0) || me(v, 3))?;
+        self.delete_where(x, PG_DESCRIPTION, 2, |v| o(v, 0) == index && o(v, 1) == PG_CLASS)?;
+        let mut rows = self.rows.clone();
+        rows.class.retain(|c| c.oid != index);
+        rows.attribute.retain(|a| a.attrelid != index);
+        rows.index.retain(|i| i.indexrelid != index);
+        rows.acls
+            .retain(|k, _| !(matches!(k.0, PG_CLASS | PG_ATTRIBUTE) && k.1 == index));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// REINDEX's catalog part (`RelationSetNewRelfilenumber` on an index):
+    /// a new, empty file; the caller builds into it and updates the stats.
+    pub fn reindex_new_file(&self, x: &Transaction, index: Oid) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.set_new_relfilenode(x, &mut rows, index)?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}

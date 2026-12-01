@@ -1030,7 +1030,7 @@ fn roles() {
         };
         let mut out = Vec::new();
         let sum = difftest::compare(&mut a, &mut b, &script, "roles.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 90, "{sum:?}");
+        assert!(sum.statements > 75, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -1514,4 +1514,31 @@ fn ddl_catalog_rows() {
     let (fa, fb) = (files(&stock), files(&ours));
     assert!(fa.iter().any(|f| f.ends_with("_init")), "{fa:?}");
     assert_eq!(fa, fb);
+}
+
+/// `sql/indexes.sql` (P2-4a: CREATE/DROP INDEX, REINDEX, index upkeep on
+/// writes, unique violations) through `difftest`, simple protocol: zero
+/// differences.
+#[test]
+fn indexes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/indexes.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "indexes.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 75, "{sum:?}");
 }

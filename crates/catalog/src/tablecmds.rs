@@ -135,7 +135,7 @@ impl CatalogSnapshot {
         Ok(out)
     }
 
-    fn update_class(
+    pub(crate) fn update_class(
         &self,
         x: &Transaction,
         rows: &mut crate::Rows,
@@ -1100,7 +1100,7 @@ impl CatalogSnapshot {
     /// `RelationSetNewRelfilenumber`: a new, empty file for `relid`
     /// (dropped at abort; the old one goes at commit) and its pg_class
     /// row updated. An index gets its empty btree (`reindex_index`).
-    fn set_new_relfilenode(
+    pub(crate) fn set_new_relfilenode(
         &self,
         x: &Transaction,
         rows: &mut crate::Rows,
@@ -1116,7 +1116,7 @@ impl CatalogSnapshot {
         self.create_rel_storage(x, new, rel.relpersistence)?;
         let index = rel.relkind == b'i';
         if index {
-            build_empty_btree(x.cluster(), new, rel.relpersistence)?;
+            build_empty_btree(x.cluster(), new, rel.relpersistence, self.index_allequalimage(relid))?;
         }
         let (xmin, mxid) = if index {
             (0, 0)
@@ -1139,7 +1139,7 @@ impl CatalogSnapshot {
 
     /// TRUNCATE of a table made in an earlier transaction
     /// (`ExecuteTruncateGuts`): new files for it, its TOAST table and the
-    /// TOAST index, in that order.
+    /// TOAST index, then its indexes (`reindex_relation`), in that order.
     pub fn truncate_new_files(&self, x: &Transaction, relid: Oid) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
         self.set_new_relfilenode(x, &mut rows, relid)?;
@@ -1149,6 +1149,10 @@ impl CatalogSnapshot {
             if let Some(i) = self.toast_index(toast) {
                 self.set_new_relfilenode(x, &mut rows, i)?;
             }
+        }
+        let indexes: Vec<Oid> = self.indexes_of(relid).map(|i| i.indexrelid).collect();
+        for i in indexes {
+            self.set_new_relfilenode(x, &mut rows, i)?;
         }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
@@ -1167,6 +1171,12 @@ impl CatalogSnapshot {
                 x.truncate_storage(loc)?;
                 heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, true))?;
             }
+        }
+        for i in self.indexes_of(relid) {
+            let loc = self.locator(c, i.indexrelid)?;
+            x.truncate_storage(loc)?;
+            let all = self.index_allequalimage(i.indexrelid);
+            heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, all))?;
         }
         Ok(())
     }
@@ -1309,6 +1319,7 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         rows.class.retain(|c| !rels.contains(&c.oid));
         rows.attribute.retain(|a| !rels.contains(&a.attrelid));
+        rows.index.retain(|i| !rels.contains(&i.indexrelid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

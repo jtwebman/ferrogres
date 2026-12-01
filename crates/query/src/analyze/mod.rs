@@ -30,7 +30,7 @@ pub use expr::type_name_type_id_and_mod;
 mod func;
 mod modify;
 mod relation;
-mod target;
+pub(crate) mod target;
 
 pub(crate) use clause::ordering_op_properties;
 pub use coerce::CoercionContext;
@@ -344,6 +344,8 @@ pub(crate) enum ExprKind {
     WindowFrameRange,
     WindowFrameRows,
     WindowFrameGroups,
+    IndexExpression,
+    IndexPredicate,
 }
 
 impl ExprKind {
@@ -368,6 +370,8 @@ impl ExprKind {
             ExprKind::UpdateSource => "UPDATE",
             ExprKind::Returning => "RETURNING",
             ExprKind::ColumnDefault => "DEFAULT",
+            ExprKind::IndexExpression => "index expression",
+            ExprKind::IndexPredicate => "index predicate",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -459,6 +463,14 @@ impl ParseState<'_> {
             ExprKind::ColumnDefault => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in DEFAULT expressions"
+            ),
+            ExprKind::IndexExpression => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in index expressions"
+            ),
+            ExprKind::IndexPredicate => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in index predicates"
             ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

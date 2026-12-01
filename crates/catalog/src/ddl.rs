@@ -314,10 +314,11 @@ pub(crate) fn build_empty_btree(
     c: &storage::Cluster,
     loc: RelFileLocator,
     persistence: u8,
+    allequalimage: bool,
 ) -> Result<()> {
-    heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, true))?;
+    heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, allequalimage))?;
     if persistence == b'u' {
-        heapam::init_block(c, loc, storage::Fork::Init, |p| btree_metapage(p, true))?;
+        heapam::init_block(c, loc, storage::Fork::Init, |p| btree_metapage(p, allequalimage))?;
     }
     Ok(())
 }
@@ -443,28 +444,28 @@ pub(crate) fn not_null_vals(
 }
 
 /// pg_class fields that differ between the relations we create.
-struct ClassRow<'a> {
-    oid: Oid,
-    name: &'a str,
-    namespace: Oid,
-    reltype: Oid,
-    owner: Oid,
-    am: Oid,
-    pages: i32,
-    tuples: f32,
-    toastrelid: Oid,
-    hasindex: bool,
-    kind: u8,
-    natts: i16,
-    replident: u8,
-    frozenxid: u32,
-    minmxid: u32,
-    persistence: u8,
-    options: Option<Datum>,
-    tablespace: Oid,
+pub(crate) struct ClassRow<'a> {
+    pub(crate) oid: Oid,
+    pub(crate) name: &'a str,
+    pub(crate) namespace: Oid,
+    pub(crate) reltype: Oid,
+    pub(crate) owner: Oid,
+    pub(crate) am: Oid,
+    pub(crate) pages: i32,
+    pub(crate) tuples: f32,
+    pub(crate) toastrelid: Oid,
+    pub(crate) hasindex: bool,
+    pub(crate) kind: u8,
+    pub(crate) natts: i16,
+    pub(crate) replident: u8,
+    pub(crate) frozenxid: u32,
+    pub(crate) minmxid: u32,
+    pub(crate) persistence: u8,
+    pub(crate) options: Option<Datum>,
+    pub(crate) tablespace: Oid,
 }
 
-fn class_vals(c: &ClassRow) -> Vals {
+pub(crate) fn class_vals(c: &ClassRow) -> Vals {
     vec![
         ("oid", oid(c.oid)),
         ("relname", name(c.name)),
@@ -712,8 +713,7 @@ impl CatalogSnapshot {
             |typ| -> Result<Oid> { Ok(self.default_opclass(typ, BTREE_AM)?.unwrap_or(0)) };
         let int2v = |v: [i16; 2]| Some(make_array(21, 0, &v.map(Datum::from_i16), 2, b's'));
         let oidv = |v: [Oid; 2]| Some(make_array(26, 0, &v.map(Datum::from_oid), 4, b'i'));
-        w.insert(
-            PG_INDEX,
+        rows.index.push(w.insert_row::<crate::PgIndex>(
             vec![
                 ("indexrelid", oid(toast_index)),
                 ("indrelid", oid(toast_oid)),
@@ -737,12 +737,12 @@ impl CatalogSnapshot {
                 ("indexprs", None),
                 ("indpred", None),
             ],
-        )?;
+        )?);
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 1), b'a')?;
         w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 2), b'a')?;
         w.depend((PG_CLASS, toast_oid, 0), (PG_CLASS, relid, 0), b'i')?;
         self.create_rel_storage(x, loc(toast_index), t.persistence)?;
-        build_empty_btree(x.cluster(), loc(toast_index), t.persistence)
+        build_empty_btree(x.cluster(), loc(toast_index), t.persistence, true)
     }
 
     /// CREATE TABLE: write every catalog row stock writes (relation,
@@ -1390,6 +1390,7 @@ impl CatalogSnapshot {
         rows.constraint.retain(|c| !cons.contains(&c.oid));
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
         rows.rewrite.retain(|r| !rules.contains(&r.oid));
+        rows.index.retain(|i| !rels.contains(&i.indexrelid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

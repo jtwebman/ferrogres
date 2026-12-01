@@ -32,6 +32,7 @@ mod acl;
 mod aclcheck;
 mod database;
 mod ddl;
+mod index;
 mod namespace;
 mod proc_ddl;
 mod roles;
@@ -45,6 +46,7 @@ pub use acl::*;
 pub use aclcheck::*;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
@@ -93,6 +95,7 @@ pub struct Rows {
     pub range: Vec<PgRange>,
     pub enums: Vec<PgEnum>,
     pub rewrite: Vec<PgRewrite>,
+    pub index: Vec<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -139,6 +142,9 @@ pub struct CatalogSnapshot {
     /// `enumtypid` → pg_enum positions in `enumsortorder` order.
     enum_type: Multi<Oid>,
     rule_rel: Multi<Oid>,
+    ind_oid: Ix<Oid>,
+    /// `indrelid` → the table's indexes, by OID (`RelationGetIndexList`).
+    ind_rel: Multi<Oid>,
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -285,6 +291,7 @@ impl CatalogSnapshot {
         rows.range = get(c, &s)?;
         rows.enums = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
+        rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
@@ -304,6 +311,7 @@ impl CatalogSnapshot {
             let key = |o: &PgOperator| (o.oprleft, o.oprright, o.oprnamespace);
             a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
         });
+        rows.index.sort_by_key(|i| i.indexrelid);
         let r = &rows;
 
         // Built-in function registry.
@@ -373,6 +381,8 @@ impl CatalogSnapshot {
                 m
             },
             rule_rel: multi(&r.rewrite, |w| w.ev_class),
+            ind_oid: ix(&r.index, |i| i.indexrelid),
+            ind_rel: multi(&r.index, |i| i.indrelid),
             coll_oid: ix(&r.collation, |c| c.oid),
             coll_key: ix(&r.collation, |c| {
                 (c.collname.clone(), c.collencoding, c.collnamespace)
@@ -585,6 +595,16 @@ impl CatalogSnapshot {
         v
     }
     /// The rules of relation `relid` (`RelationBuildRuleLock`), by name.
+    /// INDEXRELID
+    pub fn index(&self, indexrelid: Oid) -> Option<&PgIndex> {
+        get(&self.rows.index, &self.ind_oid, &indexrelid)
+    }
+
+    /// `RelationGetIndexList`: a table's indexes, by OID.
+    pub fn indexes_of(&self, relid: Oid) -> impl Iterator<Item = &PgIndex> {
+        list(&self.rows.index, &self.ind_rel, &relid)
+    }
+
     pub fn rules(&self, relid: Oid) -> Vec<&PgRewrite> {
         let mut v: Vec<&PgRewrite> = list(&self.rows.rewrite, &self.rule_rel, &relid).collect();
         v.sort_by(|a, b| a.rulename.cmp(&b.rulename));
