@@ -9,8 +9,8 @@
 //! `ts_rewrite(query, text)` (needs SPI;
 //! [`super::tsquery::tsquery_rewrite_rows`]), `ts_lexize`
 //! ([`super::dict::ts_lexize`], needs the dictionary), `ts_debug` (a SQL
-//! function upstream; [`super::config::ts_debug`]), the json/jsonb forms
-//! of `to_tsvector`/`ts_headline`, and `tsvector_update_trigger`.
+//! function upstream; [`super::config::ts_debug`]), and
+//! `tsvector_update_trigger`.
 
 use std::collections::HashMap;
 
@@ -123,6 +123,28 @@ pub fn builtin_ts(prosrc: &str) -> Option<(BuiltinTs, bool)> {
             n,
         )?))
     };
+    let jb_str: BuiltinTs = |c, a, n| {
+        let v = config::jsonb_values(b(&a[0]), config::JTI_STRING)?;
+        out(config::values_to_tsvector(c, &v, n)?)
+    };
+    let jb_flags: BuiltinTs = |c, a, n| {
+        let f = config::jsonb_index_flags(b(&a[1]))?;
+        let v = config::jsonb_values(b(&a[0]), f)?;
+        out(config::values_to_tsvector(c, &v, n)?)
+    };
+    let j_str: BuiltinTs = |c, a, n| {
+        let v = config::json_values(b(&a[0]), config::JTI_STRING)?;
+        out(config::values_to_tsvector(c, &v, n)?)
+    };
+    let j_flags: BuiltinTs = |c, a, n| {
+        let f = config::jsonb_index_flags(b(&a[1]))?;
+        let v = config::json_values(b(&a[0]), f)?;
+        out(config::values_to_tsvector(c, &v, n)?)
+    };
+    let hl_jb: BuiltinTs = |c, a, _| out(config::jsonb_headline(c, b(&a[0]), b(&a[1]), None)?);
+    let hl_jb_opt: BuiltinTs = |c, a, _| out(config::jsonb_headline(c, b(&a[0]), b(&a[1]), Some(b(&a[2])))?);
+    let hl_j: BuiltinTs = |c, a, _| out(config::json_headline(c, b(&a[0]), b(&a[1]), None)?);
+    let hl_j_opt: BuiltinTs = |c, a, _| out(config::json_headline(c, b(&a[0]), b(&a[1]), Some(b(&a[2])))?);
     Some(match prosrc {
         "to_tsvector_byid" => (t!(config::to_tsvector), true),
         "to_tsvector" => (t!(config::to_tsvector), false),
@@ -138,6 +160,22 @@ pub fn builtin_ts(prosrc: &str) -> Option<(BuiltinTs, bool)> {
         "ts_headline" => (hl, false),
         "ts_headline_byid_opt" => (hl_opt, true),
         "ts_headline_opt" => (hl_opt, false),
+        "jsonb_string_to_tsvector_byid" => (jb_str, true),
+        "jsonb_string_to_tsvector" => (jb_str, false),
+        "jsonb_to_tsvector_byid" => (jb_flags, true),
+        "jsonb_to_tsvector" => (jb_flags, false),
+        "json_string_to_tsvector_byid" => (j_str, true),
+        "json_string_to_tsvector" => (j_str, false),
+        "json_to_tsvector_byid" => (j_flags, true),
+        "json_to_tsvector" => (j_flags, false),
+        "ts_headline_jsonb_byid" => (hl_jb, true),
+        "ts_headline_jsonb" => (hl_jb, false),
+        "ts_headline_jsonb_byid_opt" => (hl_jb_opt, true),
+        "ts_headline_jsonb_opt" => (hl_jb_opt, false),
+        "ts_headline_json_byid" => (hl_j, true),
+        "ts_headline_json" => (hl_j, false),
+        "ts_headline_json_byid_opt" => (hl_j_opt, true),
+        "ts_headline_json_opt" => (hl_j_opt, false),
         "ts_match_tt" => (tt, false),
         "ts_match_tq" => (tq, false),
         _ => return None,

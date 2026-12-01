@@ -588,31 +588,6 @@ pub fn ts_headline(
     Ok(generate_headline(&prs))
 }
 
-/// Headlines of several string values sharing one parse state (stock's
-/// `headline_json_value`): returns one headline per value.
-pub fn ts_headline_values<'a>(
-    cfg: &TsConfig,
-    values: impl IntoIterator<Item = &'a [u8]>,
-    query: &[u8],
-    opts: Option<&[u8]>,
-    notices: &mut Vec<PgError>,
-) -> Result<Vec<Vec<u8>>> {
-    let q = TsQuery::from_bytes(query);
-    let opts: Vec<DefElem> = match opts {
-        Some(o) => super::dict::deserialize_deflist(o)?,
-        None => Vec::new(),
-    };
-    let mut prs = HeadlineParsedText::default();
-    let mut out = Vec::new();
-    for v in values {
-        prs.words.clear();
-        hlparsetext(cfg, &mut prs, &q, v, notices)?;
-        prsd_headline(&mut prs, &opts, &q)?;
-        out.push(generate_headline(&prs));
-    }
-    Ok(out)
-}
-
 // ---------- ts_debug ----------
 
 /// One row of `ts_debug`: (alias, description, token, dictionaries,
@@ -961,4 +936,241 @@ impl TsCache {
         }
         Ok(TsConfig { map })
     }
+}
+
+// ---------- json and jsonb (jsonfuncs.c iterate/transform helpers) ----------
+
+/// `jtiKey` etc.: which json values `json[b]_to_tsvector` indexes.
+pub const JTI_KEY: u32 = 0x01;
+pub const JTI_STRING: u32 = 0x02;
+pub const JTI_NUMERIC: u32 = 0x04;
+pub const JTI_BOOL: u32 = 0x08;
+pub const JTI_ALL: u32 = JTI_KEY | JTI_STRING | JTI_NUMERIC | JTI_BOOL;
+
+/// `parse_jsonb_index_flags`.
+pub fn jsonb_index_flags(jb: &[u8]) -> Result<u32> {
+    use crate::jsonb::Jv;
+    let v = crate::jsonb::decode(jb)?;
+    let elems: Vec<&Jv> = match &v {
+        Jv::Array(a) => a.iter().collect(),
+        Jv::Object(_) => {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "wrong flag type, only arrays and scalars are allowed"
+            ));
+        }
+        s => vec![s],
+    };
+    let hint = "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".";
+    let mut flags = 0;
+    for e in elems {
+        let Jv::String(s) = e else {
+            return Err(error!(sqlstate::INVALID_PARAMETER_VALUE, "flag array element is not a string").hint(hint, vec![]));
+        };
+        flags |= match s.to_ascii_lowercase().as_str() {
+            "all" => JTI_ALL,
+            "key" => JTI_KEY,
+            "string" => JTI_STRING,
+            "numeric" => JTI_NUMERIC,
+            "boolean" => JTI_BOOL,
+            _ => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "wrong flag in flag array: \"%s\"",
+                    s.clone()
+                )
+                .hint(hint, vec![]));
+            }
+        };
+    }
+    Ok(flags)
+}
+
+/// `iterate_jsonb_values`: the indexed values in iteration order.
+pub fn jsonb_values(jb: &[u8], flags: u32) -> Result<Vec<Vec<u8>>> {
+    use crate::jsonb::Jv;
+    fn walk(v: &Jv, flags: u32, out: &mut Vec<Vec<u8>>) {
+        match v {
+            Jv::String(s) if flags & JTI_STRING != 0 => out.push(s.as_bytes().to_vec()),
+            Jv::Numeric(n) if flags & JTI_NUMERIC != 0 => out.push(crate::numeric_out(n).into_bytes()),
+            Jv::Bool(b) if flags & JTI_BOOL != 0 => {
+                out.push(if *b { b"true".to_vec() } else { b"false".to_vec() })
+            }
+            Jv::Array(a) => a.iter().for_each(|x| walk(x, flags, out)),
+            Jv::Object(p) => {
+                for (k, x) in p {
+                    if flags & JTI_KEY != 0 {
+                        out.push(k.as_bytes().to_vec());
+                    }
+                    walk(x, flags, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&crate::jsonb::decode(jb)?, flags, &mut out);
+    Ok(out)
+}
+
+/// `iterate_json_values` over json text.
+pub fn json_values(json: &[u8], flags: u32) -> Result<Vec<Vec<u8>>> {
+    use crate::json::lex::{Lexer, Sem, Tok, parse_or_error};
+    struct It {
+        flags: u32,
+        out: Vec<Vec<u8>>,
+    }
+    impl Sem for It {
+        fn object_field_start(&mut self, _: &Lexer, fname: &str, _: bool) -> Result<()> {
+            if self.flags & JTI_KEY != 0 {
+                self.out.push(fname.as_bytes().to_vec());
+            }
+            Ok(())
+        }
+        fn scalar(&mut self, _: &Lexer, token: Option<String>, tt: Tok) -> Result<()> {
+            let want = match tt {
+                Tok::String => JTI_STRING,
+                Tok::Number => JTI_NUMERIC,
+                Tok::True | Tok::False => JTI_BOOL,
+                _ => 0,
+            };
+            if self.flags & want != 0 {
+                self.out.push(token.unwrap_or_default().into_bytes());
+            }
+            Ok(())
+        }
+    }
+    let s = String::from_utf8_lossy(json);
+    let mut it = It {
+        flags,
+        out: Vec::new(),
+    };
+    parse_or_error(&mut Lexer::new(&s, true), &mut it)?;
+    Ok(it.out)
+}
+
+/// `json[b]_to_tsvector`: the indexed values through the configuration.
+pub fn values_to_tsvector(cfg: &TsConfig, values: &[Vec<u8>], notices: &mut Vec<PgError>) -> Result<Vec<u8>> {
+    to_tsvector_values(cfg, values.iter().map(|v| v.as_slice()), notices)
+}
+
+/// Headlines of a document's string values, sharing one parse state
+/// (`HeadlineJsonState`).
+pub struct HeadlineState<'a> {
+    cfg: &'a TsConfig,
+    q: TsQuery,
+    opts: Vec<DefElem>,
+    prs: HeadlineParsedText,
+    pub notices: Vec<PgError>,
+}
+
+impl<'a> HeadlineState<'a> {
+    pub fn new(cfg: &'a TsConfig, query: &[u8], opts: Option<&[u8]>) -> Result<Self> {
+        Ok(HeadlineState {
+            cfg,
+            q: TsQuery::from_bytes(query),
+            opts: match opts {
+                Some(o) => super::dict::deserialize_deflist(o)?,
+                None => Vec::new(),
+            },
+            prs: HeadlineParsedText::default(),
+            notices: Vec::new(),
+        })
+    }
+    /// `headline_json_value`.
+    pub fn value(&mut self, text: &[u8]) -> Result<Vec<u8>> {
+        self.prs.words.clear();
+        hlparsetext(self.cfg, &mut self.prs, &self.q, text, &mut self.notices)?;
+        prsd_headline(&mut self.prs, &self.opts, &self.q)?;
+        Ok(generate_headline(&self.prs))
+    }
+}
+
+/// `ts_headline(jsonb)`: string values replaced by their headlines.
+pub fn jsonb_headline(cfg: &TsConfig, jb: &[u8], query: &[u8], opts: Option<&[u8]>) -> Result<Vec<u8>> {
+    use crate::jsonb::Jv;
+    fn walk(v: &mut Jv, st: &mut HeadlineState) -> Result<()> {
+        match v {
+            Jv::String(s) => {
+                let h = st.value(s.as_bytes())?;
+                *s = String::from_utf8_lossy(&h).into_owned();
+            }
+            Jv::Array(a) => {
+                for x in a.iter_mut() {
+                    walk(x, st)?;
+                }
+            }
+            Jv::Object(p) => {
+                for (_, x) in p.iter_mut() {
+                    walk(x, st)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut st = HeadlineState::new(cfg, query, opts)?;
+    let mut v = crate::jsonb::decode(jb)?;
+    walk(&mut v, &mut st)?;
+    crate::jsonb::encode(&v)
+}
+
+/// `ts_headline(json)`: the text rebuilt (`transform_json_string_values`).
+pub fn json_headline(cfg: &TsConfig, json: &[u8], query: &[u8], opts: Option<&[u8]>) -> Result<Vec<u8>> {
+    use crate::json::lex::{Lexer, Sem, Tok, escape_json, parse_or_error};
+    struct Tr<'a> {
+        st: HeadlineState<'a>,
+        out: String,
+    }
+    impl Sem for Tr<'_> {
+        fn object_start(&mut self, _: &Lexer) -> Result<()> {
+            self.out.push('{');
+            Ok(())
+        }
+        fn object_end(&mut self, _: &Lexer) -> Result<()> {
+            self.out.push('}');
+            Ok(())
+        }
+        fn array_start(&mut self, _: &Lexer) -> Result<()> {
+            self.out.push('[');
+            Ok(())
+        }
+        fn array_end(&mut self, _: &Lexer) -> Result<()> {
+            self.out.push(']');
+            Ok(())
+        }
+        fn object_field_start(&mut self, _: &Lexer, fname: &str, _: bool) -> Result<()> {
+            if !self.out.ends_with('{') {
+                self.out.push(',');
+            }
+            escape_json(&mut self.out, fname);
+            self.out.push(':');
+            Ok(())
+        }
+        fn array_element_start(&mut self, _: &Lexer, _: bool) -> Result<()> {
+            if !self.out.ends_with('[') {
+                self.out.push(',');
+            }
+            Ok(())
+        }
+        fn scalar(&mut self, lex: &Lexer, token: Option<String>, tt: Tok) -> Result<()> {
+            if tt == Tok::String {
+                let h = self.st.value(token.unwrap_or_default().as_bytes())?;
+                escape_json(&mut self.out, &String::from_utf8_lossy(&h));
+            } else {
+                match token {
+                    Some(t) => self.out.push_str(&t),
+                    None => self.out.push_str(lex.token()),
+                }
+            }
+            Ok(())
+        }
+    }
+    let s = String::from_utf8_lossy(json);
+    let mut tr = Tr {
+        st: HeadlineState::new(cfg, query, opts)?,
+        out: String::new(),
+    };
+    parse_or_error(&mut Lexer::new(&s, true), &mut tr)?;
+    Ok(tr.out.into_bytes())
 }
