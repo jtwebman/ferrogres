@@ -951,6 +951,21 @@ impl Db {
     }
 
     fn op(&self, name: &str, l: Option<V>, r: V) -> R<V> {
+        if let (true, Some(lv)) = (name == "||", &l) {
+            let texty = |t: u32| t == TEXT || t == UNKNOWN;
+            if texty(lv.typ) != texty(r.typ) {
+                // textanycat / anytextcat (polymorphic): `$1 || $2::text`
+                let (Some(_), Some(_)) = (&lv.d, &r.d) else {
+                    return Ok(V::null(TEXT));
+                };
+                let s = self.output(lv)? + &self.output(&r)?;
+                return Ok(V {
+                    typ: TEXT,
+                    typmod: -1,
+                    d: Some(Datum::from_bytes(s.into_bytes())),
+                });
+            }
+        }
         let p = self.resolve_op(name, l.as_ref().map(|v| v.typ), r.typ)?;
         let at = self.cat.procs[p].args.clone();
         let mut args = vec![];
