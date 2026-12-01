@@ -1182,7 +1182,14 @@ fn exec_cmd<'a>(
                 .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
             {
                 let cur = copy(&tab.cur);
-                let ccx = Cx { cat: &cur, sp: cx.sp, sql: cx.sql, dt: cx.dt, params: cx.params, warnings: Default::default() };
+                let ccx = Cx {
+                    cat: &cur,
+                    sp: cx.sp,
+                    sql: cx.sql,
+                    dt: cx.dt,
+                    params: cx.params,
+                    warnings: Default::default(),
+                };
                 let root = (1259, relid, a.attnum as i32);
                 tab.cur = crate::typecmds::perform_deletion(&ccx, ctx, &[root], cascade, notices)?;
             } else {

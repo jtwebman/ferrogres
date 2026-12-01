@@ -352,13 +352,15 @@ pub(crate) fn tsvector_update_trigger(
             ));
         }
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        io.cat.ts_config_oid_by_names(io.sp, &refs)?.ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_OBJECT,
-                "text search configuration \"%s\" does not exist",
-                names.join(".")
-            )
-        })?
+        io.cat
+            .ts_config_oid_by_names(io.sp, &refs)?
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "text search configuration \"%s\" does not exist",
+                    names.join(".")
+                )
+            })?
     };
     let cfg = cache_io(io).config(cfg_oid)?;
     let mut prs = types::tsearch::config::ParsedText::default();
@@ -366,7 +368,10 @@ pub(crate) fn tsvector_update_trigger(
     let mut needed = old.is_none();
     for a in &args[2..] {
         let i = find(a).ok_or_else(|| {
-            error!(sqlstate::UNDEFINED_COLUMN, "column \"%s\" does not exist", a)
+            error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" does not exist", a
+            )
         })?;
         if !matches!(cols[i].typ, 25 | 1043) {
             return Err(error!(
@@ -383,7 +388,9 @@ pub(crate) fn tsvector_update_trigger(
     }
     let mut out = new.clone();
     if needed {
-        out[ts_attr] = Some(Datum::from_bytes(types::tsearch::config::make_tsvector(prs)?));
+        out[ts_attr] = Some(Datum::from_bytes(types::tsearch::config::make_tsvector(
+            prs,
+        )?));
     }
     Ok(out)
 }

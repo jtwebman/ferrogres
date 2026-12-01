@@ -17,6 +17,7 @@ a diff for every statement whose replies differ. Exit code 1 if any differ.
   -d, --dbname NAME      database (default $PGDATABASE, then the user name)
   --set NAME=VALUE       startup parameter for both sessions (repeatable),
                          e.g. --set 'DateStyle=Postgres, MDY'
+  --binary               extended protocol with binary result formats (rows shown as hex)
   --extended             extended protocol (Parse/Bind/Describe/Execute/Sync)
   --timeout SECS         per-statement read timeout (default 60, 0 = none)
   --ignore-notices       ignore NOTICE/WARNING/... messages
@@ -64,6 +65,7 @@ fn run() -> Result<bool, String> {
                 timeout = (s > 0).then(|| Duration::from_secs(s));
             }
             "--extended" => opts.extended = true,
+            "--binary" => opts.binary = true,
             "--ignore-notices" => opts.ignore.notices = true,
             "--ignore-params" => opts.ignore.params = true,
             "--ignore-messages" => opts.ignore.messages = true,

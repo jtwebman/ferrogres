@@ -354,7 +354,10 @@ impl<'a> Spi<'a> {
             return Ok(SpiStmt::Utility(raw));
         }
         let analyzed = crate::analyze::analyze(&cx, &raw.stmt);
-        self.session().notices.borrow_mut().extend(cx.take_warnings());
+        self.session()
+            .notices
+            .borrow_mut()
+            .extend(cx.take_warnings());
         let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         crate::rewrite::rewrite(cat, self.sp, self.dt, &mut query)?;
