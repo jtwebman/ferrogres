@@ -6,6 +6,7 @@ pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;
 pub mod modify;
+mod sort;
 pub mod typeio;
 pub mod window;
 
@@ -152,7 +153,7 @@ pub enum Node<'a> {
     NestLoop(Box<NestLoop<'a>>),
     Sort {
         child: Box<Node<'a>>,
-        keys: Vec<(SortKey, Builtin)>,
+        sort: sort::Tuplesort,
         rows: Option<std::vec::IntoIter<Row>>,
     },
     Limit {
@@ -463,10 +464,7 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
         }
         Plan::Sort { keys, child } => Node::Sort {
             child: Box::new(init(cx, child)?),
-            keys: keys
-                .iter()
-                .map(|k| Ok((k.clone(), expr::function(cat, k.cmp_proc)?.0)))
-                .collect::<Result<_>>()?,
+            sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
             rows: None,
         },
         Plan::Limit {
@@ -679,6 +677,24 @@ fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Ro
 }
 
 impl<'a> Node<'a> {
+    /// `ExecSetTupleBound`: tell Sorts below that only the first `n` rows
+    /// are needed (through nodes that don't drop rows).
+    fn set_bound(&mut self, n: Option<i64>) {
+        match self {
+            Node::Sort { sort, .. } => sort.set_bound(n),
+            Node::Result {
+                child: Some(c),
+                qual,
+                ..
+            }
+            | Node::Subquery {
+                child: c, qual, ..
+            } if qual.is_empty() => c.set_bound(n),
+            Node::Append { children, .. } => children.iter_mut().for_each(|c| c.set_bound(n)),
+            _ => {}
+        }
+    }
+
     /// `ExecProcNode`: the next row, or `None` at the end.
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
@@ -875,13 +891,12 @@ impl<'a> Node<'a> {
                 }
             },
             Node::RecursiveUnion(u) => u.next(cx),
-            Node::Sort { child, keys, rows } => {
+            Node::Sort { child, sort, rows } => {
                 if rows.is_none() {
-                    let mut all = Vec::new();
                     while let Some(r) = child.next(cx)? {
-                        all.push(r);
+                        sort.put(r)?;
                     }
-                    *rows = Some(agg::sort_rows(all, keys)?.into_iter());
+                    *rows = Some(sort.finish()?.into_iter());
                 }
                 Ok(rows.as_mut().unwrap().next())
             }
@@ -913,6 +928,8 @@ impl<'a> Node<'a> {
                         ));
                     }
                     *left = Some(cnt);
+                    // compute_tuples_needed
+                    child.set_bound(cnt.and_then(|c| c.checked_add(off)));
                     if cnt != Some(0) {
                         for _ in 0..off {
                             if child.next(cx)?.is_none() {
@@ -945,8 +962,8 @@ impl<'a> SetOp<'a> {
                 }
             }
             let [l, r] = sides;
-            let l = agg::sort_rows(l, &self.keys)?;
-            let r = agg::sort_rows(r, &self.keys)?;
+            let l = sort::sort_rows(l, &self.keys)?;
+            let r = sort::sort_rows(r, &self.keys)?;
             let mut out = Vec::new();
             let (mut i, mut j) = (0, 0);
             while i < l.len() {

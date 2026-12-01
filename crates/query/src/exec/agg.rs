@@ -5,6 +5,7 @@
 
 use super::expr::{ExprState, Layout, Row, compile, function};
 use super::typeio::IoCx;
+use super::sort::sort_rows;
 use super::{ExecCx, Node, compare};
 use crate::nodes::{Aggref, SortKey};
 use catalog::CatalogSnapshot;
@@ -607,20 +608,5 @@ impl<'a> AggNode<'a> {
             out.push(a.finish(g.state)?);
         }
         Ok(Some(out))
-    }
-}
-
-/// Sort rows by `keys`, the first comparison error winning.
-pub(super) fn sort_rows(mut rows: Vec<Row>, keys: &[(SortKey, Builtin)]) -> Result<Vec<Row>> {
-    let mut err = None;
-    rows.sort_by(|a, b| {
-        compare(keys, a, b).unwrap_or_else(|e| {
-            err.get_or_insert(e);
-            Ordering::Equal
-        })
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(rows),
     }
 }

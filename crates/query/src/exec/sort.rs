@@ -1,0 +1,636 @@
+//! Stock's in-memory tuplesort, so rows that tie on the sort keys come out
+//! in the same order as stock 19.0: `qsort_tuple` (src/include/lib/
+//! sort_template.h), the radix sort PG 19 uses for integer-like leading keys
+//! (tuplesort.c `radix_sort_tuple`), the bounded heap for `ORDER BY ...
+//! LIMIT` (`make_bounded_heap`/`sort_bounded_heap`) and the abbreviated keys
+//! with their abort heuristics (varlena.c/bytea.c `*_abbrev_convert`/
+//! `*_abbrev_abort`, lib/hyperloglog.c).
+//!
+//! Quicksort and the heap only look at the sign of each comparison, and an
+//! abbreviated comparison always has the sign of the full one, so they use
+//! the full comparator. The radix sort looks at the bits of `datum1`, so
+//! those are stock's exactly: the value for int4/date (`ssup_datum_int32_cmp`)
+//! and int8/timestamp/timestamptz (`ssup_datum_signed_cmp`), the abbreviated
+//! key for text/varchar/bpchar (C collation) and bytea
+//! (`ssup_datum_unsigned_cmp`). numeric's abbreviation has its own comparator
+//! (never radix), so it can't change the order and isn't ported.
+//!
+//! Only the in-memory paths: stock switches to an external merge sort (other
+//! tie order) once the input passes `work_mem` (4MB by default, roughly
+//! work_mem / (MAXALIGN(minimal tuple) + 24..48) rows), and to the bounded
+//! heap early when memory runs out (`LACKMEM`); neither is modelled.
+
+use super::compare;
+use super::expr::Row;
+use crate::nodes::SortKey;
+use errors::Result;
+use std::cmp::Ordering;
+use std::mem::take;
+use types::Builtin;
+
+/// `QSORT_THRESHOLD`: below this, quicksort instead of radix sort.
+const QSORT_THRESHOLD: usize = 40;
+
+#[derive(Default)]
+struct SortTuple {
+    /// Leading key as an order-preserving unsigned word (ascending), for
+    /// [`Lead::Int32`]/[`Lead::Signed`]/[`Lead::Abbrev`].
+    datum1: u64,
+    isnull1: bool,
+    curbyte: u8,
+    row: Row,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lead {
+    /// Comparator isn't one of the `ssup_datum_*_cmp`: quicksort only.
+    Full,
+    Int32,
+    Signed,
+    /// Abbreviated (`ssup_datum_unsigned_cmp`) until aborted.
+    Abbrev(Varlena),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Varlena {
+    Text,
+    Bpchar,
+    Bytea,
+}
+
+fn lead_of(cmp_proc: u32) -> Lead {
+    match cmp_proc {
+        351 | 1092 => Lead::Int32,         // btint4cmp, date_cmp
+        842 | 2045 | 1314 => Lead::Signed, // btint8cmp, timestamp_cmp, timestamptz_cmp
+        // bttextcmp (our text compares under C only), bttext_pattern_cmp
+        360 | 2166 => Lead::Abbrev(Varlena::Text),
+        1078 | 2180 => Lead::Abbrev(Varlena::Bpchar), // bpcharcmp, btbpchar_pattern_cmp
+        1954 => Lead::Abbrev(Varlena::Bytea),         // byteacmp
+        _ => Lead::Full,
+    }
+}
+
+/// HyperLogLog with stock's register width 10 (lib/hyperloglog.c).
+struct Hll {
+    regs: Vec<u8>,
+}
+
+const HLL_WIDTH: u32 = 10;
+
+impl Hll {
+    fn new() -> Hll {
+        Hll {
+            regs: vec![0; 1 << HLL_WIDTH],
+        }
+    }
+
+    fn add(&mut self, hash: u32) {
+        let index = (hash >> (32 - HLL_WIDTH)) as usize;
+        // rho(hash << width, 32 - width)
+        let x = hash << HLL_WIDTH;
+        let b = (32 - HLL_WIDTH) as u8;
+        let count = if x == 0 {
+            b + 1
+        } else {
+            (x.leading_zeros() as u8 + 1).min(b + 1)
+        };
+        self.regs[index] = self.regs[index].max(count);
+    }
+
+    fn estimate(&self) -> f64 {
+        let m = self.regs.len() as f64;
+        let alpha = 0.7213 / (1.0 + 1.079 / m);
+        let sum: f64 = self.regs.iter().map(|&r| 1.0 / 2f64.powi(r as i32)).sum();
+        let mut result = alpha * m * m / sum;
+        const POW_2_32: f64 = 4294967296.0;
+        if result <= 2.5 * m {
+            let zeros = self.regs.iter().filter(|&&r| r == 0).count();
+            if zeros != 0 {
+                result = m * (m / zeros as f64).ln();
+            }
+        } else if result > POW_2_32 / 30.0 {
+            result = -POW_2_32 * (1.0 - result / POW_2_32).ln();
+        }
+        result
+    }
+}
+
+/// `hash_bytes_uint32` (common/hashfn.c).
+fn hash_uint32(k: u32) -> u32 {
+    let mut a = 0x9e3779b9u32.wrapping_add(4).wrapping_add(3923095);
+    let mut b = a;
+    let mut c = a;
+    a = a.wrapping_add(k);
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(14));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(11));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(25));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(16));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(4));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(14));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(24));
+    c
+}
+
+/// Abbreviation state (`VarStringSortSupport`/`ByteaSortSupport`).
+struct Abbrev {
+    abbr_card: Hll,
+    full_card: Hll,
+    prop_card: f64,
+}
+
+impl Abbrev {
+    /// `varstr_abbrev_convert` (C collation) / `bytea_abbrev_convert`.
+    fn convert(&mut self, kind: Varlena, data: &[u8]) -> u64 {
+        let mut len = data.len();
+        if kind == Varlena::Bpchar {
+            len = data[..len].iter().rposition(|&c| c != b' ').map_or(0, |p| p + 1);
+        }
+        let mut res = [0u8; 8];
+        let n = len.min(8);
+        res[..n].copy_from_slice(&data[..n]);
+        // PG_CACHE_LINE_SIZE
+        let mut hash = types::hashfn::hash_bytes(&data[..len.min(128)]);
+        if len > 128 {
+            hash ^= hash_uint32(len as u32);
+        }
+        self.full_card.add(hash);
+        let native = u64::from_le_bytes(res);
+        self.abbr_card
+            .add(hash_uint32(native as u32 ^ (native >> 32) as u32));
+        u64::from_be_bytes(res)
+    }
+
+    /// `varstr_abbrev_abort` / `bytea_abbrev_abort` (same rules).
+    fn abort(&mut self, memtupcount: usize) -> bool {
+        if memtupcount < 100 {
+            return false;
+        }
+        let abbrev_distinct = self.abbr_card.estimate().max(1.0);
+        let key_distinct = self.full_card.estimate().max(1.0);
+        if abbrev_distinct > key_distinct * self.prop_card {
+            if memtupcount > 10000 {
+                self.prop_card *= 0.65;
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// The comparator: `comparetup_heap`, reversed while the bounded heap is
+/// built (`reversedirection` negates every key).
+struct Cmp {
+    keys: Vec<(SortKey, Builtin)>,
+    /// Leading key's `datum1` is exact (int-like), so compare it directly.
+    exact1: bool,
+    reversed: bool,
+}
+
+impl Cmp {
+    fn cmp(&self, a: &SortTuple, b: &SortTuple) -> Result<Ordering> {
+        let o = if self.exact1 && !a.isnull1 && !b.isnull1 {
+            let k = &self.keys[0].0;
+            let o = a.datum1.cmp(&b.datum1);
+            let o = if k.reverse { o.reverse() } else { o };
+            match o {
+                Ordering::Equal => compare(&self.keys[1..], &a.row, &b.row)?,
+                o => o,
+            }
+        } else {
+            compare(&self.keys, &a.row, &b.row)?
+        };
+        Ok(if self.reversed { o.reverse() } else { o })
+    }
+
+    /// `qsort_tuple`: sort_template.h, comparisons by sign only.
+    fn qsort(&self, mut a: &mut [SortTuple]) -> Result<()> {
+        loop {
+            let n = a.len();
+            if n < 7 {
+                for pm in 1..n {
+                    let mut pl = pm;
+                    while pl > 0 && self.cmp(&a[pl - 1], &a[pl])? == Ordering::Greater {
+                        a.swap(pl, pl - 1);
+                        pl -= 1;
+                    }
+                }
+                return Ok(());
+            }
+            let mut presorted = true;
+            for pm in 1..n {
+                if self.cmp(&a[pm - 1], &a[pm])? == Ordering::Greater {
+                    presorted = false;
+                    break;
+                }
+            }
+            if presorted {
+                return Ok(());
+            }
+            let mut pm = n / 2;
+            if n > 7 {
+                let mut pl = 0;
+                let mut pn = n - 1;
+                if n > 40 {
+                    let d = n / 8;
+                    pl = self.med3(a, pl, pl + d, pl + 2 * d)?;
+                    pm = self.med3(a, pm - d, pm, pm + d)?;
+                    pn = self.med3(a, pn - 2 * d, pn - d, pn)?;
+                }
+                pm = self.med3(a, pl, pm, pn)?;
+            }
+            a.swap(0, pm);
+            let (mut pa, mut pb) = (1, 1);
+            // pc/pd as one past, so they can't underflow
+            let (mut pc, mut pd) = (n, n);
+            loop {
+                while pb < pc {
+                    let r = self.cmp(&a[pb], &a[0])?;
+                    if r == Ordering::Greater {
+                        break;
+                    }
+                    if r == Ordering::Equal {
+                        a.swap(pa, pb);
+                        pa += 1;
+                    }
+                    pb += 1;
+                }
+                while pb < pc {
+                    let r = self.cmp(&a[pc - 1], &a[0])?;
+                    if r == Ordering::Less {
+                        break;
+                    }
+                    if r == Ordering::Equal {
+                        a.swap(pc - 1, pd - 1);
+                        pd -= 1;
+                    }
+                    pc -= 1;
+                }
+                if pb >= pc {
+                    break;
+                }
+                a.swap(pb, pc - 1);
+                pb += 1;
+                pc -= 1;
+            }
+            let d1 = pa.min(pb - pa);
+            swapn(a, 0, pb - d1, d1);
+            let d1 = (pd - pc).min(n - pd);
+            swapn(a, pb, n - d1, d1);
+            let d1 = pb - pa;
+            let d2 = pd - pc;
+            let rest = a;
+            if d1 <= d2 {
+                self.qsort(&mut rest[..d1])?;
+                a = &mut rest[n - d2..];
+            } else {
+                self.qsort(&mut rest[n - d2..])?;
+                a = &mut rest[..d1];
+            }
+        }
+    }
+
+    fn med3(&self, v: &[SortTuple], a: usize, b: usize, c: usize) -> Result<usize> {
+        use Ordering::{Greater, Less};
+        Ok(if self.cmp(&v[a], &v[b])? == Less {
+            if self.cmp(&v[b], &v[c])? == Less {
+                b
+            } else if self.cmp(&v[a], &v[c])? == Less {
+                c
+            } else {
+                a
+            }
+        } else if self.cmp(&v[b], &v[c])? == Greater {
+            b
+        } else if self.cmp(&v[a], &v[c])? == Less {
+            a
+        } else {
+            c
+        })
+    }
+
+    /// `tuplesort_heap_insert`.
+    fn heap_insert(&self, heap: &mut Vec<SortTuple>, t: SortTuple) -> Result<()> {
+        let mut j = heap.len();
+        heap.push(SortTuple::default());
+        while j > 0 {
+            let i = (j - 1) >> 1;
+            if self.cmp(&t, &heap[i])? != Ordering::Less {
+                break;
+            }
+            heap[j] = take(&mut heap[i]);
+            j = i;
+        }
+        heap[j] = t;
+        Ok(())
+    }
+
+    /// `tuplesort_heap_replace_top`: `heap[0]` is a hole.
+    fn heap_replace_top(&self, heap: &mut [SortTuple], t: SortTuple) -> Result<()> {
+        let n = heap.len();
+        let mut i = 0;
+        loop {
+            let mut j = 2 * i + 1;
+            if j >= n {
+                break;
+            }
+            if j + 1 < n && self.cmp(&heap[j], &heap[j + 1])? == Ordering::Greater {
+                j += 1;
+            }
+            if self.cmp(&t, &heap[j])? != Ordering::Greater {
+                break;
+            }
+            heap[i] = take(&mut heap[j]);
+            i = j;
+        }
+        heap[i] = t;
+        Ok(())
+    }
+}
+
+fn swapn(a: &mut [SortTuple], x: usize, y: usize, n: usize) {
+    for i in 0..n {
+        a.swap(x + i, y + i);
+    }
+}
+
+/// A sort in progress (`Tuplesortstate`, in-memory states only).
+pub struct Tuplesort {
+    cmp: Cmp,
+    lead: Lead,
+    abbrev: Option<Abbrev>,
+    abbrev_next: usize,
+    bound: Option<usize>,
+    /// `TSS_BOUNDED`: `tuples` is a heap of the `bound` smallest.
+    heap: bool,
+    tuples: Vec<SortTuple>,
+}
+
+impl Tuplesort {
+    pub(crate) fn new(keys: &[(SortKey, Builtin)]) -> Tuplesort {
+        let lead = keys.first().map_or(Lead::Full, |k| lead_of(k.0.cmp_proc));
+        Tuplesort {
+            cmp: Cmp {
+                keys: keys.to_vec(),
+                exact1: matches!(lead, Lead::Int32 | Lead::Signed),
+                reversed: false,
+            },
+            lead,
+            abbrev: matches!(lead, Lead::Abbrev(_)).then(|| Abbrev {
+                abbr_card: Hll::new(),
+                full_card: Hll::new(),
+                prop_card: 0.20,
+            }),
+            abbrev_next: 10,
+            bound: None,
+            heap: false,
+            tuples: Vec::new(),
+        }
+    }
+
+    /// `tuplesort_set_bound` (before any row): keep only the first `n`;
+    /// `None` or negative = all.
+    pub(crate) fn set_bound(&mut self, n: Option<i64>) {
+        self.bound = match n {
+            Some(n) if (1..=(i32::MAX / 2) as i64).contains(&n) => Some(n as usize),
+            _ => None,
+        };
+        if self.bound.is_some() && self.abbrev.take().is_some() {
+            // bounded sorts don't abbreviate
+            self.lead = Lead::Full;
+        }
+    }
+
+    /// `tuplesort_puttupleslot`.
+    pub(crate) fn put(&mut self, row: Row) -> Result<()> {
+        let mut t = SortTuple {
+            row,
+            ..SortTuple::default()
+        };
+        if let Some((k, _)) = self.cmp.keys.first() {
+            match &t.row[k.col] {
+                None => t.isnull1 = true,
+                Some(d) => match self.lead {
+                    Lead::Int32 => t.datum1 = (d.as_i32() as u32 ^ 0x8000_0000) as u64,
+                    Lead::Signed => t.datum1 = d.as_i64() as u64 ^ (1 << 63),
+                    _ => {}
+                },
+            }
+        }
+        if let (Lead::Abbrev(kind), false) = (self.lead, t.isnull1) {
+            // consider_abort_common
+            let n = self.tuples.len();
+            let abort = n >= self.abbrev_next && {
+                self.abbrev_next *= 2;
+                self.abbrev.as_mut().unwrap().abort(n)
+            };
+            if abort {
+                self.lead = Lead::Full;
+                self.abbrev = None;
+            } else {
+                let d = t.row[self.cmp.keys[0].0.col].as_ref().unwrap();
+                t.datum1 = self.abbrev.as_mut().unwrap().convert(kind, d.as_bytes());
+            }
+        }
+        if !self.heap {
+            self.tuples.push(t);
+            if let Some(b) = self.bound
+                && self.tuples.len() > b * 2
+            {
+                self.make_bounded_heap()?;
+            }
+        } else if self.cmp.cmp(&t, &self.tuples[0])? != Ordering::Greater {
+            // not among the `bound` smallest
+        } else {
+            self.cmp.heap_replace_top(&mut self.tuples, t)?;
+        }
+        Ok(())
+    }
+
+    fn make_bounded_heap(&mut self) -> Result<()> {
+        let bound = self.bound.unwrap();
+        self.cmp.reversed = true;
+        let all = take(&mut self.tuples);
+        let mut heap = Vec::with_capacity(bound);
+        for t in all {
+            if heap.len() < bound {
+                self.cmp.heap_insert(&mut heap, t)?;
+            } else if self.cmp.cmp(&t, &heap[0])? == Ordering::Greater {
+                self.cmp.heap_replace_top(&mut heap, t)?;
+            }
+        }
+        self.tuples = heap;
+        self.heap = true;
+        Ok(())
+    }
+
+    /// `tuplesort_performsort`, then all rows in order.
+    pub(crate) fn finish(&mut self) -> Result<Vec<Row>> {
+        let mut v = take(&mut self.tuples);
+        if self.heap {
+            // sort_bounded_heap
+            let mut n = v.len();
+            while n > 1 {
+                let top = take(&mut v[0]);
+                n -= 1;
+                let last = take(&mut v[n]);
+                self.cmp.heap_replace_top(&mut v[..n], last)?;
+                v[n] = top;
+            }
+            self.cmp.reversed = false;
+            self.heap = false;
+        } else if v.len() > 1 {
+            // tuplesort_sort_memtuples
+            if v.len() >= QSORT_THRESHOLD && self.lead != Lead::Full {
+                self.radix_sort_tuple(&mut v)?;
+            } else {
+                self.cmp.qsort(&mut v)?;
+            }
+        }
+        Ok(v.into_iter().map(|t| t.row).collect())
+    }
+
+    /// `base.onlyKey`: one key and no abbreviation, so ties need no
+    /// tiebreak sort.
+    fn only_key(&self) -> bool {
+        self.cmp.keys.len() == 1 && !matches!(self.lead, Lead::Abbrev(_))
+    }
+
+    /// `normalize_datum`.
+    fn norm(&self, d: u64) -> u64 {
+        if self.cmp.keys[0].0.reverse { !d } else { d }
+    }
+
+    /// `radix_sort_tuple`: NULLs apart (branchless cyclic permutation),
+    /// then radix sort the rest.
+    fn radix_sort_tuple(&self, data: &mut [SortTuple]) -> Result<()> {
+        let n = data.len();
+        let nulls_first = self.cmp.keys[0].0.nulls_first;
+        let mut d1 = 0;
+        while d1 < n && data[d1].isnull1 == nulls_first {
+            d1 += 1;
+        }
+        if d1 + 1 < n {
+            let (mut i, mut j) = (d1, d1);
+            let tmp = take(&mut data[d1]);
+            while j < n - 1 {
+                data[j] = take(&mut data[i]);
+                j += 1;
+                data[i] = take(&mut data[j]);
+                i += (data[i].isnull1 == nulls_first) as usize;
+            }
+            data[j] = take(&mut data[i]);
+            data[i] = tmp;
+            i += (data[i].isnull1 == nulls_first) as usize;
+            d1 = i;
+        }
+        let (nulls, not_nulls) = if nulls_first {
+            let (a, b) = data.split_at_mut(d1);
+            (a, b)
+        } else {
+            let (a, b) = data.split_at_mut(d1);
+            (b, a)
+        };
+        if !self.only_key() && nulls.len() > 1 {
+            self.cmp.qsort(nulls)?;
+        }
+        if not_nulls.len() < QSORT_THRESHOLD {
+            self.cmp.qsort(not_nulls)?;
+        } else {
+            for i in 1..not_nulls.len() {
+                if self.cmp.cmp(&not_nulls[i - 1], &not_nulls[i])? == Ordering::Greater {
+                    return self.radix_sort_recursive(not_nulls, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `radix_sort_recursive` (after ska_byte_sort): one byte of the
+    /// normalized `datum1` per level, MSB first.
+    fn radix_sort_recursive(&self, v: &mut [SortTuple], level: usize) -> Result<()> {
+        let byte = |d: u64, level: usize| (d >> ((7 - level) * 8)) as u8;
+        let mut offset = [0usize; 256];
+        let mut next_offset = [0usize; 256];
+        let mut remaining = [0u8; 256];
+        let mut num_partitions = 0;
+        let ref_datum = self.norm(v[0].datum1);
+        let mut common_upper_bits = 0u64;
+        for st in v.iter_mut() {
+            let d = self.norm(st.datum1);
+            common_upper_bits |= ref_datum ^ d;
+            st.curbyte = byte(d, level);
+            offset[st.curbyte as usize] += 1;
+        }
+        let mut total = 0;
+        for i in 0..256 {
+            let count = offset[i];
+            if count != 0 {
+                offset[i] = total;
+                total += count;
+                remaining[num_partitions] = i as u8;
+                num_partitions += 1;
+            }
+            next_offset[i] = total;
+        }
+        let mut num_remaining = num_partitions;
+        while num_remaining > 1 {
+            num_remaining = num_partitions;
+            for &idx in &remaining[..num_partitions] {
+                let idx = idx as usize;
+                for st in offset[idx]..next_offset[idx] {
+                    let b = v[st].curbyte as usize;
+                    let o = offset[b];
+                    offset[b] += 1;
+                    v.swap(st, o);
+                }
+                if offset[idx] == next_offset[idx] {
+                    num_remaining -= 1;
+                }
+            }
+        }
+        let next_level = if num_partitions == 1 {
+            if common_upper_bits == 0 {
+                8
+            } else {
+                let diffpos = 63 - common_upper_bits.leading_zeros() as usize;
+                7 - diffpos / 8
+            }
+        } else {
+            level + 1
+        };
+        let mut start = 0;
+        for &p in &remaining[..num_partitions] {
+            let end = next_offset[p as usize];
+            let part = &mut v[start..end];
+            if part.len() > 1 {
+                if next_level < 8 {
+                    if part.len() < QSORT_THRESHOLD {
+                        self.cmp.qsort(part)?;
+                    } else {
+                        self.radix_sort_recursive(part, next_level)?;
+                    }
+                } else if !self.only_key() {
+                    self.cmp.qsort(part)?;
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+}
+
+/// Sort `rows` on `keys` the way stock's tuplesort does.
+pub(crate) fn sort_rows(rows: Vec<Row>, keys: &[(SortKey, Builtin)]) -> Result<Vec<Row>> {
+    let mut s = Tuplesort::new(keys);
+    for r in rows {
+        s.put(r)?;
+    }
+    s.finish()
+}
