@@ -1,0 +1,12 @@
+create table wt(i int, j int, x int, y int);
+explain (costs off) select i, sum(j) over (partition by i % 2 order by j) from wt;
+explain (costs off) select sum(j) over w from wt window w as (partition by i, j % 3 order by i + 1, j desc);
+explain (costs off) select * from (values (1),(2)) t(a);
+explain (verbose, costs off) select * from (values (1),(2)) t(a) where a > 1;
+explain (verbose, costs off) select * from (values (1,'a'),(2,'b')) t(a,b), wt where wt.i = t.a;
+select * from (values (1),(2)) t(a) where a > 1;
+select t.b, a from (values (1,'a'),(2,'b')) t(a,b) order by 1;
+explain (format json, costs off) select 1;
+explain (format xml, costs off) select 1;
+explain (format yaml, costs off) select 1;
+drop table wt;

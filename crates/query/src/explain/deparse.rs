@@ -443,13 +443,82 @@ impl<'a> Ex<'a> {
                 self.expr(buf, &t.expr, ctx, lvl, prefix, true);
             }
         }
-        // ponytail: an aggregate's ORDER BY isn't shown.
+        if !a.aggorder.is_empty() {
+            buf.push_str(" ORDER BY ");
+            self.orderby(buf, &a.aggorder, &a.args, ctx, lvl, prefix);
+        }
         buf.push_str(options);
         buf.push(')');
         if let Some(f) = &a.aggfilter {
             buf.push_str(" FILTER (WHERE ");
             self.expr(buf, f, ctx, lvl, prefix, false);
             buf.push(')');
+        }
+    }
+
+    /// `get_rule_orderby` (`force_colno` false).
+    fn orderby(
+        &self,
+        buf: &mut String,
+        list: &[SortGroupClause],
+        tlist: &[TargetEntry],
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        for (i, s) in list.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            let Some(t) = tlist
+                .iter()
+                .find(|t| t.ressortgroupref == s.tle_sort_group_ref)
+            else {
+                continue;
+            };
+            let need = matches!(
+                t.expr,
+                Expr::Func(_) | Expr::Aggref(_) | Expr::WindowFunc(_)
+            );
+            if need {
+                buf.push('(');
+            }
+            self.expr(buf, &t.expr, ctx, lvl, prefix, true);
+            if need {
+                buf.push(')');
+            }
+            // The type's default btree `<` and `>` (`lookup_type_cache`).
+            let (lt, gt) = self
+                .cat
+                .default_opclass(t.expr.typ(), 403)
+                .ok()
+                .flatten()
+                .and_then(|o| self.cat.opclass(o))
+                .map_or((0, 0), |o| {
+                    let get = |n| {
+                        self.cat
+                            .amop(o.opcfamily, o.opcintype, o.opcintype, n)
+                            .map_or(0, |a| a.amopopr)
+                    };
+                    (get(1), get(5))
+                });
+            if s.sortop == lt {
+                if s.nulls_first {
+                    buf.push_str(" NULLS FIRST");
+                }
+            } else if s.sortop == gt {
+                buf.push_str(" DESC");
+                if !s.nulls_first {
+                    buf.push_str(" NULLS LAST");
+                }
+            } else {
+                let _ = write!(buf, " USING {}", self.opname(s.sortop));
+                buf.push_str(if s.nulls_first {
+                    " NULLS FIRST"
+                } else {
+                    " NULLS LAST"
+                });
+            }
         }
     }
 

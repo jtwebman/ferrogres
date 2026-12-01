@@ -203,3 +203,9 @@ select id, cardinality(i), array_ndims(i), array_to_string(t, ',', '?') from arr
 select array_agg(id order by id), array_agg(i order by id) from arr where id in (1, 3);
 delete from arr where i @> '{30}' returning id;
 select * from arr order by id;
+create type unct as (a int, b text);
+select * from unnest(array[row(1,'x')::unct, row(2,'y')::unct, null]);
+select unnest(array[row(1,'x')::unct, row(2,'y')::unct]);
+select * from unnest(array[row(1,'x')::unct]) with ordinality;
+select (unnest(array[row(1,'x')::unct])).b;
+drop type unct;

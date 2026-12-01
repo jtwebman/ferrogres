@@ -1314,6 +1314,8 @@ impl Session {
             } else if let Stmt::Call(c) = &raw.stmt {
                 result = self
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
+            } else if let Stmt::Explain(e) = &raw.stmt {
+                result = Some(query::explain::result_columns(sql, e)?);
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
                 let (p, types) = self.with_query_ctx(|ctx| {

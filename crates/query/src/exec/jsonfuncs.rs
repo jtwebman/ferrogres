@@ -1050,5 +1050,6 @@ pub fn forms_own_record(prosrc: &str) -> bool {
             | "jsonb_populate_record"
             | "json_populate_recordset"
             | "jsonb_populate_recordset"
+            | "array_unnest"
     )
 }

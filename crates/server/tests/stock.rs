@@ -732,12 +732,8 @@ fn inherit() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut script = difftest::split::split(include_str!("sql/inherit.sql"));
+    let script = difftest::split::split(include_str!("sql/inherit.sql"));
     for extended in [false, true] {
-        if extended {
-            // EXPLAIN's Describe in the extended protocol isn't stock's yet.
-            script.statements.retain(|s| !s.sql.contains("explain"));
-        }
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -2142,12 +2138,8 @@ fn constfold() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let mut script = difftest::split::split(include_str!("sql/constfold.sql"));
+    let script = difftest::split::split(include_str!("sql/constfold.sql"));
     for extended in [false, true] {
-        if extended {
-            // EXPLAIN's Describe in the extended protocol isn't stock's yet.
-            script.statements.retain(|s| !s.sql.starts_with("explain"));
-        }
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -2568,9 +2560,7 @@ fn sqljson() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/sqljson.sql"));
-    // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
-    {
-        let extended = false;
+    for extended in [false, true] {
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -2600,9 +2590,7 @@ fn sqljson_queryfuncs() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/sqljson_queryfuncs.sql"));
-    // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
-    {
-        let extended = false;
+    for extended in [false, true] {
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -2621,6 +2609,36 @@ fn sqljson_queryfuncs() {
         )
         .unwrap();
         assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// P1-97: EXPLAIN's result description (text/json/xml) in both protocols,
+/// window-key deparse and `FROM (VALUES ...)` as a Values Scan.
+#[test]
+fn explainfix() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/explainfix.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "explainfix.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 10, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

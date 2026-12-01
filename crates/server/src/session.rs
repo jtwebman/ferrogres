@@ -7,7 +7,7 @@
 use crate::xact::Xact;
 use crate::{Flags, Handle, Shared, tcop};
 use catalog::{CatalogSnapshot, SearchPath};
-use errors::{PgError, Severity, report, sqlstate};
+use errors::{PgError, Severity, error, report, sqlstate};
 use guc::Guc;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -597,57 +597,11 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
         }
         let out = &mut c.out;
         let r = match msg {
-            F::Query(q) => {
-                sess.flags.cancel.store(false, Ordering::SeqCst);
-                sess.flags.timeout.store(false, Ordering::SeqCst);
-                send_ready = true;
-                sess.simple_query(out, &mut c.r, &q)
-            }
-            F::FunctionCall { .. } => {
-                send_ready = true;
-                sess.function_call()
-            }
-            F::Parse {
-                name,
-                query,
-                param_types,
-            } => sess.parse_message(out, name, &query, param_types),
-            F::Bind {
-                portal,
-                statement,
-                param_formats,
-                params,
-                result_formats,
-            } => sess.bind_message(
-                out,
-                portal,
-                &statement,
-                &param_formats,
-                &params,
-                result_formats,
-            ),
-            F::Describe(t, name) => sess.describe_message(out, t, &name),
-            F::Execute { portal, max_rows } => {
-                sess.execute_message(out, &mut c.r, &portal, max_rows)
-            }
-            // Closing something that doesn't exist is not an error.
-            F::Close(t, name) => {
-                sess.close_message(t, &name);
-                B::CloseComplete.encode(out);
-                Ok(())
-            }
             F::Flush => {
                 c.flush()?;
                 Ok(())
             }
-            F::Sync => {
-                ignore_till_sync = false;
-                send_ready = true;
-                sess.sync_message()
-            }
             F::Terminate => return Ok(()),
-            // Leftovers from a failed COPY: ignored, per protocol.
-            F::CopyData(_) | F::CopyDone | F::CopyFail(_) => Ok(()),
             F::AuthResponse(_) => {
                 return c.report(&report!(
                     Fatal,
@@ -656,6 +610,58 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                     b'p'
                 ));
             }
+            // A panic in query processing is an ERROR for this session
+            // (XX000), not the end of the connection thread.
+            msg => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+                F::Query(q) => {
+                    sess.flags.cancel.store(false, Ordering::SeqCst);
+                    sess.flags.timeout.store(false, Ordering::SeqCst);
+                    send_ready = true;
+                    sess.simple_query(out, &mut c.r, &q)
+                }
+                F::FunctionCall { .. } => {
+                    send_ready = true;
+                    sess.function_call()
+                }
+                F::Parse {
+                    name,
+                    query,
+                    param_types,
+                } => sess.parse_message(out, name, &query, param_types),
+                F::Bind {
+                    portal,
+                    statement,
+                    param_formats,
+                    params,
+                    result_formats,
+                } => sess.bind_message(
+                    out,
+                    portal,
+                    &statement,
+                    &param_formats,
+                    &params,
+                    result_formats,
+                ),
+                F::Describe(t, name) => sess.describe_message(out, t, &name),
+                F::Execute { portal, max_rows } => {
+                    sess.execute_message(out, &mut c.r, &portal, max_rows)
+                }
+                // Closing something that doesn't exist is not an error.
+                F::Close(t, name) => {
+                    sess.close_message(t, &name);
+                    B::CloseComplete.encode(out);
+                    Ok(())
+                }
+                F::Sync => {
+                    ignore_till_sync = false;
+                    send_ready = true;
+                    sess.sync_message()
+                }
+                // Leftovers from a failed COPY: ignored, per protocol.
+                F::CopyData(_) | F::CopyDone | F::CopyFail(_) => Ok(()),
+                F::Flush | F::Terminate | F::AuthResponse(_) => unreachable!(),
+            }))
+            .unwrap_or_else(|p| Err(panic_error(&*p))),
         };
         if let Err(e) = r {
             sess.error(&mut c.out, e);
@@ -666,5 +672,25 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 ignore_till_sync = true;
             }
         }
+    }
+}
+
+/// A caught panic as the ERROR a failed `elog(ERROR, ...)` would send.
+fn panic_error(p: &(dyn std::any::Any + Send)) -> PgError {
+    let msg = p
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    error!(sqlstate::INTERNAL_ERROR, "%s", msg)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn panic_becomes_internal_error() {
+        let p = std::panic::catch_unwind(|| panic!("boom")).unwrap_err();
+        let e = super::panic_error(&*p);
+        assert_eq!(e.code, super::sqlstate::INTERNAL_ERROR);
     }
 }
