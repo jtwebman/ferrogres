@@ -352,9 +352,20 @@ fn strfromd(v: f64, precision: i32) -> String {
         }
     };
     if x < -4 || x >= p {
+        // macOS libc (gdtoa) keeps the trailing zeros when an integer below
+        // 1e15 ties and rounds down with at most 14 digits: the quick path
+        // gives up on the tie and the "small integer" path doesn't strip
+        // (`%.4g` of 10005 is "1.000e+04").
+        let keep = cfg!(target_os = "macos") && p <= 14 && a < 1e15 && a.fract() == 0.0 && {
+            let exact = format!("{a:.0}");
+            let (head, tail) = exact.split_at(p as usize);
+            tail.starts_with('5')
+                && tail[1..].bytes().all(|c| c == b'0')
+                && mant.replace('.', "") == head
+        };
         format!(
             "{sign}{}e{}{:02}",
-            trim(mant),
+            if keep { mant.to_string() } else { trim(mant) },
             if x < 0 { '-' } else { '+' },
             x.abs()
         )
@@ -668,6 +679,14 @@ mod tests {
         assert_eq!(float4out(123456.0, 1), "123456");
         assert_eq!(float4out(1.2345679e-20, 0), "1.23457e-20");
         assert_eq!(float4out(f32::NEG_INFINITY, 0), "-Infinity");
+        // macOS %g: a tie rounding down keeps its zeros
+        let tie = if cfg!(target_os = "macos") {
+            "7.56313444370e+12"
+        } else {
+            "7.5631344437e+12"
+        };
+        assert_eq!(float8out(7563134443705.0, -3), tie);
+        assert_eq!(float8out(19995.0, -11), "2e+04");
     }
 
     #[test]
