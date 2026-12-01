@@ -17,6 +17,8 @@ use wire::{BackendMessage as B, FrontendMessage as F};
 
 /// Each must give the same answer from us and from stock.
 const QUERIES: &[&str] = &[
+    // Built-in SQL-language functions (P1-22).
+    "select 'x' || 1, 2 || 'y', quote_nullable(5), quote_literal(5), quote_nullable(null::int)",
     // constants, operators, output
     "select 1+1",
     "select 2.5::float8 * 2",
@@ -710,7 +712,6 @@ const SETUP: &[&str] = &[
 const GAPS: &[&str] = &[
     "select percentile_cont(0.5) within group (order by relnatts) from pg_class", // ordered-set aggregates
     "select count(*) from pg_class group by rollup(relkind)",                     // grouping sets
-    "select 'x' || 1", // textanycat is a SQL function
 ];
 
 fn bin_dir() -> Option<PathBuf> {
