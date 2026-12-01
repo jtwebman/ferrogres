@@ -57,7 +57,9 @@ def show(rev, path):
 
 
 base = implemented(show(BASE, 'crates/types/src/builtins.rs'), show(BASE, 'crates/types/src/lib.rs'))
-now = implemented(open(f'{repo}/crates/types/src/builtins.rs').read(),
+# the json/jsonpath registries live in their own files
+now = implemented(''.join(open(f'{repo}/crates/types/src/{f}').read() for f in
+                          ('builtins.rs', 'json/registry.rs', 'jsonpath/registry.rs')),
                   open(f'{repo}/crates/types/src/lib.rs').read())
 
 by_name = collections.defaultdict(set)

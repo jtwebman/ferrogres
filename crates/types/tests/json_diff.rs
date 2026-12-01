@@ -991,3 +991,266 @@ fn jsonpath_exec_against_stock() {
     eprintln!("jsonpath exec: {checked} cases, {} differ", fails.len());
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// The set-returning json functions and the "any"-argument constructors
+/// (`to_json[b]`, `json[b]_build_*`, `json[b]_object`) with random
+/// arguments of built-in types.
+#[test]
+fn srfs_and_constructors_against_stock() {
+    use types::json::{self, BuiltinHooks};
+    use types::jsonb::funcs as jf;
+    let Some(mut c) = stock() else {
+        eprintln!("skipping: stock server not running");
+        return;
+    };
+    query(
+        &mut c,
+        "set timezone = 'GMT'; set datestyle = 'ISO, MDY'; set extra_float_digits = 1",
+    );
+    let n: usize = std::env::var("JSON_DIFF_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let mut r = Rng(0x5eed_5eed | 1);
+    let cfg = DateTimeConfig::default();
+    let h = BuiltinHooks {
+        cfg: &cfg,
+        out: OutputConfig::default(),
+    };
+    let mut fails = vec![];
+    let mut checked = 0;
+    let mut check = |sql: String, ours: String, c: &mut Client, fails: &mut Vec<String>| {
+        checked += 1;
+        let st = query(c, &sql);
+        if st != ours && fails.len() < 50 {
+            fails.push(format!("{sql}\n  stock: {st}\n  ours:  {ours}"));
+        }
+    };
+    let rows = |v: Result<Vec<String>>| match v {
+        Ok(v) => v.join("\n"),
+        Err(e) => ours_err(&e),
+    };
+    let nul = |s: &Option<String>| s.clone().unwrap_or_else(|| "NULL".into());
+    // (sql type, oid, literal generator)
+    let scalar = |r: &mut Rng| -> (&'static str, Oid, String) {
+        match r.below(11) {
+            0 => (
+                "int4",
+                typoid::INT4,
+                format!("{}", r.below(2000) as i64 - 1000),
+            ),
+            1 => (
+                "text",
+                typoid::TEXT,
+                r.pick(&["a", "", "x\"y", "é\n", "\\t"]).into(),
+            ),
+            2 => (
+                "numeric",
+                typoid::NUMERIC,
+                r.pick(&["1.50", "-0", "NaN", "1e20", "Infinity"]).into(),
+            ),
+            3 => ("bool", typoid::BOOL, r.pick(&["true", "false"]).into()),
+            4 => (
+                "float8",
+                typoid::FLOAT8,
+                r.pick(&["1.5", "-0", "1e300", "NaN", "-Infinity", "0.1"])
+                    .into(),
+            ),
+            5 => (
+                "date",
+                typoid::DATE,
+                r.pick(&["2020-02-29", "infinity", "0001-01-01 BC"]).into(),
+            ),
+            6 => (
+                "timestamp",
+                typoid::TIMESTAMP,
+                r.pick(&["2020-02-29 12:34:56.5", "-infinity"]).into(),
+            ),
+            7 => (
+                "timestamptz",
+                typoid::TIMESTAMPTZ,
+                r.pick(&["2020-02-29 12:34:56+05:30", "1999-12-31 23:59:59.999999-08"])
+                    .into(),
+            ),
+            8 => (
+                "jsonb",
+                typoid::JSONB,
+                r.pick(&["{\"a\": [1, 2]}", "\"s\"", "null", "[]"]).into(),
+            ),
+            9 => (
+                "json",
+                typoid::JSON,
+                r.pick(&["{ \"a\" : 1 }", " [1,2] ", "\"s\""]).into(),
+            ),
+            _ => (
+                "int4[]",
+                1007,
+                r.pick(&["{1,2,3}", "{{1,2},{3,4}}", "{}", "{NULL,1}"])
+                    .into(),
+            ),
+        }
+    };
+    let val = |t: Oid, lit: &str| -> Datum {
+        if t == 1007 {
+            let e = types::json::builtin_elem(typoid::INT4).unwrap();
+            return types::array::array_in(lit, &e, &mut |x| {
+                (type_io(typoid::INT4).unwrap().input)(x, -1)
+            })
+            .unwrap();
+        }
+        type_io(t).unwrap().input_with(lit, -1, &cfg).unwrap()
+    };
+    for _ in 0..n {
+        let d = doc(&mut r, 1);
+        let jb = input(T::Jsonb, &d).unwrap();
+        let jv = types::jsonb::from_datum(&jb).unwrap();
+        let q = quote(&d);
+        // SRFs
+        check(
+            format!("select key, value from jsonb_each({q}::jsonb)"),
+            rows(jf::each(&jv, "jsonb_each").map(|v| {
+                v.iter()
+                    .map(|(k, v)| format!("{k}|{}", types::jsonb::to_string(v)))
+                    .collect()
+            })),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from jsonb_each_text({q}::jsonb)"),
+            rows(
+                jf::each_text(&jv)
+                    .map(|v| v.iter().map(|(k, v)| format!("{k}|{}", nul(v))).collect()),
+            ),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from jsonb_array_elements_text({q}::jsonb)"),
+            rows(jf::array_elements_text(&jv).map(|v| v.iter().map(nul).collect())),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from jsonb_object_keys({q}::jsonb)"),
+            rows(jf::object_keys(&jv)),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select key, value from json_each({q}::json)"),
+            rows(
+                json::funcs::each(&d, false)
+                    .map(|v| v.iter().map(|(k, v)| format!("{k}|{}", nul(v))).collect()),
+            ),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from json_each_text({q}::json)"),
+            rows(
+                json::funcs::each(&d, true)
+                    .map(|v| v.iter().map(|(k, v)| format!("{k}|{}", nul(v))).collect()),
+            ),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from json_array_elements({q}::json)"),
+            rows(json::funcs::array_elements(&d, false).map(|v| v.iter().map(nul).collect())),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from json_array_elements_text({q}::json)"),
+            rows(json::funcs::array_elements(&d, true).map(|v| v.iter().map(nul).collect())),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select * from json_object_keys({q}::json)"),
+            rows(json::funcs::object_keys(&d)),
+            &mut c,
+            &mut fails,
+        );
+        // constructors
+        let k = r.below(5) as usize;
+        let args: Vec<(&str, Oid, String, bool)> = (0..k)
+            .map(|_| {
+                let (t, o, l) = scalar(&mut r);
+                (t, o, l, r.chance(8))
+            })
+            .collect();
+        let sqlargs: Vec<String> = args
+            .iter()
+            .map(|(t, _, l, null)| {
+                if *null {
+                    format!("null::{t}")
+                } else {
+                    format!("{}::{t}", quote(l))
+                }
+            })
+            .collect();
+        let any: Vec<json::AnyArg> = args
+            .iter()
+            .map(|(_, o, l, null)| (*o, (!*null).then(|| val(*o, l))))
+            .collect();
+        let j = |r: Result<String>| r.unwrap_or_else(|e| ours_err(&e));
+        let jb2 = |r: Result<types::jsonb::Jv>| match r {
+            Ok(v) => types::jsonb::to_string(&v),
+            Err(e) => ours_err(&e),
+        };
+        if k == 0 {
+            continue;
+        }
+        let one = &any[0];
+        check(
+            format!("select to_json({})", sqlargs[0]),
+            match &one.1 {
+                None => "NULL".into(),
+                Some(d) => j(json::to_json(d, one.0, &h)),
+            },
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select to_jsonb({})", sqlargs[0]),
+            match &one.1 {
+                None => "NULL".into(),
+                Some(d) => jb2(json::to_jsonb(d, one.0, &h)),
+            },
+            &mut c,
+            &mut fails,
+        );
+        let list = sqlargs.join(", ");
+        check(
+            format!("select json_build_array({list})"),
+            j(json::json_build_array(&any, false, &h)),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select jsonb_build_array({list})"),
+            jb2(json::jsonb_build_array(&any, false, &h)),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select json_build_object({list})"),
+            j(json::json_build_object(&any, false, false, &h)),
+            &mut c,
+            &mut fails,
+        );
+        check(
+            format!("select jsonb_build_object({list})"),
+            jb2(json::jsonb_build_object(&any, false, false, &h)),
+            &mut c,
+            &mut fails,
+        );
+    }
+    eprintln!(
+        "json srfs/constructors: {checked} cases, {} differ",
+        fails.len()
+    );
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
