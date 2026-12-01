@@ -51,6 +51,8 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::typecmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::rolecmds::handles(stmt)
+        || crate::schemacmds::handles(stmt)
+        || crate::comment::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -147,6 +149,12 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::rolecmds::handles(stmt) {
         return crate::rolecmds::run(sql, stmt, ctx);
+    }
+    if crate::schemacmds::handles(stmt) {
+        return crate::schemacmds::run(sql, stmt, ctx);
+    }
+    if crate::comment::handles(stmt) {
+        return crate::comment::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {
@@ -989,15 +997,7 @@ fn drop_table(
     // findDependentObjects + reportDependentObjects, for the tables that
     // depend on these (inheritance children).
     let targets = cat.find_dependent_tables(ctx.xact, &relids)?;
-    let table = |r: Oid| {
-        Arg::Msg(Msg {
-            id: match cat.rel(r).map(|c| c.relkind) {
-                Some(b'v') => "view %s",
-                _ => "table %s",
-            },
-            args: vec![Arg::from(cat.rel(r).map_or("", |c| c.relname.as_str()))],
-        })
-    };
+    let table = |r: Oid| Arg::Msg(crate::typecmds::describe(cx, (1259, r, 0)));
     let lines: Vec<Arg> = (targets.iter().rev())
         .filter_map(|&(r, from)| {
             let from = from?;

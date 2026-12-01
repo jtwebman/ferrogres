@@ -325,7 +325,7 @@ fn type_name_to_string(t: &TypeName) -> String {
 }
 
 /// `func_signature_string`.
-fn func_signature(cx: &Cx, name: &[String], argtypes: &[Oid]) -> String {
+pub(crate) fn func_signature(cx: &Cx, name: &[String], argtypes: &[Oid]) -> String {
     let args: Vec<String> = argtypes.iter().map(|&t| cx.format_type(t)).collect();
     format!("{}({})", name.join("."), args.join(", "))
 }

@@ -945,75 +945,93 @@ impl CatalogSnapshot {
         Ok(out)
     }
 
-    /// `findDependentObjects` for dropping `roots`: everything that goes
-    /// along (automatic and internal dependents, and, with `cascade`, normal
-    /// ones). Objects an internal dependency makes inseparable are pulled in
-    /// with their owner (a multirange with its range, an array type with its
-    /// element type). Without `cascade`, normal dependents are in
-    /// `blocked`: `(dependent, referenced)`.
+    /// `findDependentObjects` for dropping `roots`: a depth-first walk of
+    /// the dependents (latest pg_depend row first), so that `plan.objects`
+    /// comes out in the order stock reports them (the reverse of its
+    /// deletion order: the roots first). Automatic and internal dependents
+    /// go along; so do normal ones, which are `blocked` (as
+    /// `(dependent, referenced)`, in report order) unless `cascade`.
+    /// Objects an internal dependency makes inseparable are pulled in with
+    /// their owner (a multirange with its range, an array type with its
+    /// element type).
     pub fn find_dependent_objects(
         &self,
         x: &Transaction,
         roots: &[ObjAddr],
         cascade: bool,
     ) -> Result<(DropPlan, Vec<(ObjAddr, ObjAddr)>)> {
+        struct Walk<'a> {
+            deps: &'a [(ObjAddr, ObjAddr, u8)],
+            roots: &'a [ObjAddr],
+            /// Deletion order (dependents first): object, reached from, kind.
+            done: Vec<(ObjAddr, Option<ObjAddr>, u8)>,
+            stack: Vec<ObjAddr>,
+            /// Roots that are internal parts of another object: `(root, owner)`.
+            owners: Vec<(ObjAddr, ObjAddr)>,
+        }
+        impl Walk<'_> {
+            fn has(&self, o: ObjAddr) -> bool {
+                self.done.iter().any(|d| d.0 == o) || self.stack.contains(&o)
+            }
+            fn visit(&mut self, obj: ObjAddr, from: Option<ObjAddr>, kind: u8) {
+                if self.has(obj) {
+                    return;
+                }
+                // part of another object: that one goes (or blocks) instead
+                if let Some(&(_, owner, _)) = self.deps.iter().find(|d| d.0 == obj && d.2 == b'i')
+                    && from != Some(owner)
+                {
+                    if self.roots.contains(&obj) {
+                        self.owners.push((obj, owner));
+                    } else if !self.has(owner) {
+                        self.visit(owner, from, kind);
+                        return;
+                    }
+                }
+                self.stack.push(obj);
+                let kids: Vec<(ObjAddr, u8)> = self
+                    .deps
+                    .iter()
+                    .rev()
+                    .filter(|&&(_, refd, _)| {
+                        refd == obj || (obj.2 == 0 && refd.0 == obj.0 && refd.1 == obj.1)
+                    })
+                    .map(|&(dep, _, ty)| (dep, ty))
+                    .collect();
+                for (dep, ty) in kids {
+                    self.visit(dep, Some(obj), ty);
+                }
+                self.stack.pop();
+                self.done.push((obj, from, kind));
+            }
+        }
         let deps = self.all_deps(x)?;
-        let mut plan = DropPlan::default();
-        let mut blocked: Vec<(ObjAddr, ObjAddr)> = Vec::new();
-        for &r in roots {
-            plan.objects.push((r, None, 0));
-        }
-        let refs = |refd: ObjAddr, obj: ObjAddr| {
-            refd == obj || (obj.2 == 0 && refd.0 == obj.0 && refd.1 == obj.1)
+        let mut w = Walk {
+            deps: &deps,
+            roots,
+            done: Vec::new(),
+            stack: Vec::new(),
+            owners: Vec::new(),
         };
-        let mut i = 0;
-        loop {
-            // automatic and internal dependents, and the objects `obj`
-            // is an internal part of
-            while i < plan.objects.len() {
-                let obj = plan.objects[i].0;
-                for &(dep, refd, ty) in &deps {
-                    if matches!(ty, b'a' | b'i')
-                        && refs(refd, obj)
-                        && !plan.objects.iter().any(|p| p.0 == dep)
-                    {
-                        plan.objects.push((dep, Some(obj), ty));
-                    }
-                    if dep == obj && ty == b'i' && !plan.objects.iter().any(|p| p.0 == refd) {
-                        plan.objects.push((refd, Some(obj), b'I'));
-                    }
-                }
-                i += 1;
-            }
-            // normal dependents that aren't going anyway
-            let mut grew = false;
-            for k in 0..plan.objects.len() {
-                let obj = plan.objects[k].0;
-                for &(dep, refd, ty) in &deps {
-                    if ty != b'n' || !refs(refd, obj) || plan.objects.iter().any(|p| p.0 == dep) {
-                        continue;
-                    }
-                    // an object that is internally part of another is
-                    // dropped (or blocks the drop) as that owner
-                    let dep = deps
-                        .iter()
-                        .find(|d| d.0 == dep && d.2 == b'i')
-                        .map_or(dep, |d| d.1);
-                    if plan.objects.iter().any(|p| p.0 == dep) {
-                        continue;
-                    }
-                    if cascade {
-                        plan.objects.push((dep, Some(obj), b'n'));
-                        grew = true;
-                    } else if !blocked.iter().any(|b| b.0 == dep && b.1 == obj) {
-                        blocked.push((dep, obj));
-                    }
-                }
-            }
-            if !grew {
-                break;
+        for &r in roots {
+            w.visit(r, None, 0);
+        }
+        let mut plan = DropPlan::default();
+        plan.objects = w.done.into_iter().rev().collect();
+        // an owner pulled in by an internal root (reported as 'I')
+        for (obj, owner) in w.owners {
+            if !plan.objects.iter().any(|p| p.0 == owner) {
+                plan.objects.push((owner, Some(obj), b'I'));
             }
         }
+        let blocked = if cascade {
+            Vec::new()
+        } else {
+            (plan.objects.iter())
+                .filter(|p| p.2 == b'n')
+                .filter_map(|p| Some((p.0, p.1?)))
+                .collect()
+        };
         Ok((plan, blocked))
     }
 
@@ -1044,7 +1062,14 @@ impl CatalogSnapshot {
         for p in &plan.objects {
             if !matches!(
                 p.0.0,
-                PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF
+                PG_TYPE
+                    | PG_CLASS
+                    | PG_PROC
+                    | PG_CAST
+                    | PG_CONSTRAINT
+                    | PG_ATTRDEF
+                    | 2618 // pg_rewrite
+                    | 2615 // pg_namespace
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1057,13 +1082,33 @@ impl CatalogSnapshot {
         let casts = ids(PG_CAST);
         let rels = ids(PG_CLASS);
         let mut cur = snap;
-        for &r in &rels {
-            if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
-                cur = cur.drop_composite_class(x, r)?;
-            } else if cur.rel(r).is_some() {
-                cur = cur.drop_table(x, r)?;
+        // dependents first: a table or view that something else still
+        // needs is retried after the rest
+        let mut pending = rels.clone();
+        while !pending.is_empty() {
+            let mut left = Vec::new();
+            let mut last_err = None;
+            for &r in &pending {
+                if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
+                    cur = cur.drop_composite_class(x, r)?;
+                } else if cur.rel(r).is_some_and(|c| matches!(c.relkind, b'r' | b'v')) {
+                    // (TOAST tables and indexes go with their table)
+                    match cur.drop_table(x, r) {
+                        Ok(c) => cur = c,
+                        Err(e) if e.code == sqlstate::DEPENDENT_OBJECTS_STILL_EXIST => {
+                            last_err = Some(e);
+                            left.push(r);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                x.command_counter_increment()?;
             }
-            x.command_counter_increment()?;
+            if left.len() == pending.len() {
+                return Err(last_err.unwrap());
+            }
+            pending = left;
         }
         for &p in &procs {
             if cur.proc(p).is_some() {
@@ -1088,6 +1133,12 @@ impl CatalogSnapshot {
         cur.delete_where(x, PG_SHDEPEND, 3, |v| {
             o(v, 0) == cur.db.oid && doomed.contains(&(o(v, 1), o(v, 2)))
         })?;
+        cur.delete_where(x, crate::ddl::PG_DESCRIPTION, 2, |v| {
+            doomed.contains(&(o(v, 1), o(v, 0)))
+        })?;
+        for n in ids(2615) {
+            cur = cur.drop_schema_row(x, n)?;
+        }
         let mut rows = cur.rows.clone();
         rows.typ.retain(|t| !types.contains(&t.oid));
         rows.enums.retain(|e| !types.contains(&e.enumtypid));

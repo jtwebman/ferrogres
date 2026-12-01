@@ -78,6 +78,7 @@
 //! knows. Writes: see [`exec::modify`] for what is refused.
 
 pub mod aclchk;
+mod comment;
 pub mod analyze;
 pub mod copy;
 pub mod exec;
@@ -90,6 +91,7 @@ pub mod nodes;
 pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;
+mod schemacmds;
 pub mod spi;
 mod tablecmds;
 pub mod typecmds;
