@@ -821,6 +821,9 @@ impl<'a> Ex<'a> {
                     hashed: Some(_), ..
                 } => ("HashAggregate".into(), "Aggregate", Some("Hashed"), None),
                 Plan::Agg { .. } => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
+                Plan::SetOp {
+                    hashed: Some(_), ..
+                } => ("HashSetOp".into(), "SetOp", Some("Hashed"), None),
                 Plan::SetOp { .. } => ("SetOp".into(), "SetOp", Some("Sorted"), None),
                 Plan::ModifyTable { operation, .. } => {
                     let op = match operation {
@@ -1939,8 +1942,9 @@ impl<'a> Estimator<'a> {
                 left,
                 right,
                 keys,
+                hashed,
             } => {
-                // generate_nonunion_paths + create_setop_path (sorted)
+                // generate_nonunion_paths + create_setop_path
                 let l = self.est(left, lvl);
                 let r = self.est(right, lvl);
                 let groups = self.groups(left, lvl, 0..keys.len(), l.rows);
@@ -1949,12 +1953,16 @@ impl<'a> Estimator<'a> {
                     (SetOpKind::Intersect, true) => l.rows.min(r.rows),
                     _ => groups,
                 };
+                let input = l.total
+                    + r.total
+                    + cp.cpu_operator_cost * (l.rows + r.rows) * keys.len() as f64;
                 Est {
-                    startup: l.startup + r.startup,
-                    total: l.total
-                        + r.total
-                        + cp.cpu_operator_cost * (l.rows + r.rows) * keys.len() as f64
-                        + cp.cpu_operator_cost * rows,
+                    startup: if hashed.is_some() {
+                        input
+                    } else {
+                        l.startup + r.startup
+                    },
+                    total: input + cp.cpu_operator_cost * rows,
                     rows,
                     width: l.width,
                 }

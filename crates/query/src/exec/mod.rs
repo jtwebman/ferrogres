@@ -211,6 +211,8 @@ pub struct SetOp<'a> {
     op: SetOpKind,
     all: bool,
     keys: Vec<(SortKey, Builtin)>,
+    /// Hashed: the keys and the initial table size.
+    hash: Option<(tuplehash::Keys, u32)>,
     left: Node<'a>,
     right: Node<'a>,
     out: Option<std::vec::IntoIter<Row>>,
@@ -642,12 +644,30 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             op,
             all,
             keys,
+            hashed,
             left,
             right,
         } => Node::SetOp(Box::new(SetOp {
             op: *op,
             all: *all,
-            keys: sort_fns(cat, keys)?,
+            keys: match hashed {
+                Some(_) => Vec::new(),
+                None => sort_fns(cat, keys)?,
+            },
+            hash: match hashed {
+                Some(h) => {
+                    let f = |p| Ok(expr::function(cat, p)?.0);
+                    Some((
+                        tuplehash::Keys(
+                            (keys.iter().zip(&h.procs))
+                                .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                                .collect::<Result<_>>()?,
+                        ),
+                        h.nbuckets,
+                    ))
+                }
+                None => None,
+            },
             left: init(cx, left)?,
             right: init(cx, right)?,
             out: None,
@@ -1006,7 +1026,53 @@ impl<'a> Node<'a> {
 }
 
 impl<'a> SetOp<'a> {
+    /// The number of copies of a group's row to return
+    /// (`set_output_count`).
+    fn output_count(&self, nl: usize, nr: usize) -> usize {
+        match (self.op, self.all) {
+            (SetOpKind::Intersect, false) => usize::from(nl > 0 && nr > 0),
+            (SetOpKind::Intersect, true) => nl.min(nr),
+            (_, false) => usize::from(nl > 0 && nr == 0),
+            (_, true) => nl.saturating_sub(nr),
+        }
+    }
+
+    /// `setop_fill_hash_table` + `setop_retrieve_hash_table`: the left
+    /// input's groups with their counts on both sides, in table order.
+    fn hashed(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
+        let (keys, nbuckets) = self.hash.as_ref().unwrap();
+        let mut table = tuplehash::SimpleHash::new(*nbuckets);
+        let mut groups: Vec<(Row, usize, usize)> = Vec::new();
+        while let Some(r) = self.left.next(cx)? {
+            cx.check_cancel()?;
+            let h = keys.hash(&r)?;
+            let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, &r))?;
+            if !found {
+                groups.push((r, 0, 0));
+            }
+            groups[g].1 += 1;
+        }
+        if !groups.is_empty() {
+            while let Some(r) = self.right.next(cx)? {
+                cx.check_cancel()?;
+                let h = keys.hash(&r)?;
+                if let Some(g) = table.lookup(h, |g| keys.equal(&groups[g].0, &r))? {
+                    groups[g].2 += 1;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for g in table.order() {
+            let (row, nl, nr) = &groups[g];
+            out.extend(std::iter::repeat_n(row.clone(), self.output_count(*nl, *nr)));
+        }
+        Ok(out)
+    }
+
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.out.is_none() && self.hash.is_some() {
+            self.out = Some(self.hashed(cx)?.into_iter());
+        }
         if self.out.is_none() {
             let mut sides = [Vec::new(), Vec::new()];
             for (side, node) in sides.iter_mut().zip([&mut self.left, &mut self.right]) {
@@ -1034,12 +1100,7 @@ impl<'a> SetOp<'a> {
                 {
                     nr += 1;
                 }
-                let n = match (self.op, self.all) {
-                    (SetOpKind::Intersect, false) => usize::from(nr > 0),
-                    (SetOpKind::Intersect, true) => nl.min(nr),
-                    (_, false) => usize::from(nr == 0),
-                    (_, true) => nl.saturating_sub(nr),
-                };
+                let n = self.output_count(nl, nr);
                 out.extend(std::iter::repeat_n(l[i].clone(), n));
                 i += nl;
                 j += nr;

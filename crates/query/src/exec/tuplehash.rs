@@ -189,6 +189,23 @@ impl SimpleHash {
         }
     }
 
+    /// `SH_LOOKUP_HASH`: the group of the entry `eq` matches.
+    pub fn lookup(
+        &self,
+        hash: u32,
+        mut eq: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        let mask = self.mask();
+        let mut cur = hash as usize & mask;
+        while let Some((h, g)) = self.data[cur] {
+            if h == hash && eq(g)? {
+                return Ok(Some(g));
+            }
+            cur = (cur + 1) & mask;
+        }
+        Ok(None)
+    }
+
     /// `SH_START_ITERATE` + `SH_ITERATE`: the groups in stock's order
     /// (backwards from the first empty bucket, wrapping around).
     pub fn order(&self) -> Vec<usize> {

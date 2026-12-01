@@ -1417,11 +1417,14 @@ pub enum Plan {
         relids: Vec<usize>,
     },
     /// INTERSECT / EXCEPT [ALL] of two inputs over all their columns
-    /// (nodeSetOp.c, sorted strategy).
+    /// (nodeSetOp.c): sorted inputs, or with `hashed` (`partitions`
+    /// unused) the left input in a hash table, its groups out in stock's
+    /// table order.
     SetOp {
         op: SetOpKind,
         all: bool,
         keys: Vec<SortKey>,
+        hashed: Option<AggHash>,
         left: Box<Plan>,
         right: Box<Plan>,
     },

@@ -1323,6 +1323,7 @@ fn has_pathkeys(mut p: &Plan) -> bool {
         p = match p {
             Plan::Sort { .. } => return true,
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
+            Plan::SetOp { hashed, .. } => return hashed.is_none(),
             Plan::Limit { child, .. } | Plan::Unique { child, .. } => child,
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
             _ => return false,
@@ -1359,6 +1360,20 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 child
             }
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
+            Plan::SetOp {
+                hashed,
+                left,
+                right,
+                ..
+            } => {
+                // ponytail: not disabled when the table looks too big for
+                // hash_mem
+                n += (hashed.is_some() && !en.hashagg) as u32;
+                for c in [left, right] {
+                    n += (matches!(**c, Plan::Sort { .. }) && !en.sort) as u32;
+                }
+                return n;
+            }
             _ => return n,
         }
     }
@@ -2164,19 +2179,99 @@ impl Planner<'_, '_> {
                 self.cheapest_plan(cands)
             });
         }
-        let keys = self.set_op_keys(op)?;
-        let sorted = |child: Plan| {
-            Box::new(Plan::Sort {
-                keys: keys.clone(),
-                child: Box::new(child),
-            })
+        // generate_nonunion_paths
+        let can_sort = op.group_clauses.iter().all(|c| c.sortop != 0);
+        let procs: Option<Vec<(Oid, Oid)>> = op
+            .group_clauses
+            .iter()
+            .map(|c| group_hash_procs(self.cat, c.eqop))
+            .collect();
+        let keys = if can_sort || procs.is_none() {
+            self.set_op_keys(op)?
+        } else {
+            (0..op.group_clauses.len())
+                .map(|col| SortKey {
+                    col,
+                    cmp_proc: 0,
+                    reverse: false,
+                    nulls_first: false,
+                })
+                .collect()
         };
-        Ok(Plan::SetOp {
-            op: op.op,
-            all: op.all,
-            keys: keys.clone(),
-            left: sorted(self.set_op_child(&op.larg, &op.larg_tlist)?),
-            right: sorted(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
+        let mut left = self.set_op_child(&op.larg, &op.larg_tlist)?;
+        let mut right = self.set_op_child(&op.rarg, &op.rarg_tlist)?;
+        let mut cands = Vec::new();
+        if let Some(est) = self.estimator() {
+            let n = keys.len();
+            let el = est.est(&left, LVL);
+            let er = est.est(&right, LVL);
+            let mut gl = est.groups(&left, LVL, 0..n, el.rows);
+            let gr = est.groups(&right, LVL, 0..n, er.rows);
+            // INTERSECT puts the input with fewer groups first
+            if op.op == SetOpKind::Intersect && gl > gr {
+                std::mem::swap(&mut left, &mut right);
+                gl = gr;
+            }
+            if let Some(procs) = procs {
+                // BuildTupleHashTable for numGroups entries with a
+                // SetOpStatePerGroupData each
+                let cap = est.cp.hash_mem() as usize / 32;
+                let nbuckets = if gl >= u32::MAX as f64 {
+                    u32::MAX
+                } else {
+                    gl.max(1.0) as u32
+                };
+                cands.push(Plan::SetOp {
+                    op: op.op,
+                    all: op.all,
+                    keys: keys.clone(),
+                    hashed: Some(AggHash {
+                        procs,
+                        nbuckets: nbuckets.min(cap.min(u32::MAX as usize) as u32),
+                        partitions: 0,
+                    }),
+                    left: Box::new(left.clone()),
+                    right: Box::new(right.clone()),
+                });
+            }
+        } else if !can_sort && let Some(procs) = procs {
+            // ponytail: without costs, the default group estimate.
+            cands.push(Plan::SetOp {
+                op: op.op,
+                all: op.all,
+                keys: keys.clone(),
+                hashed: Some(AggHash {
+                    procs,
+                    nbuckets: 200,
+                    partitions: 0,
+                }),
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+            });
+        }
+        if can_sort {
+            let sorted = |child: Plan| {
+                Box::new(Plan::Sort {
+                    keys: keys.clone(),
+                    child: Box::new(child),
+                })
+            };
+            cands.insert(
+                0,
+                Plan::SetOp {
+                    op: op.op,
+                    all: op.all,
+                    keys: keys.clone(),
+                    hashed: None,
+                    left: sorted(left),
+                    right: sorted(right),
+                },
+            );
+        }
+        Ok(if cands.len() == 1 {
+            cands.pop().unwrap()
+        } else {
+            self.cheapest_plan(cands)
         })
     }
 
