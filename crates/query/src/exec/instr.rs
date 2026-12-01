@@ -125,7 +125,10 @@ impl ExecCx<'_> {
     pub fn trigger_fired(&self, relid: u32, t: &catalog::PgTrigger, secs: f64) {
         if let Some(i) = &self.instr {
             let mut v = i.trigs.borrow_mut();
-            match v.iter_mut().find(|x| x.relid == relid && x.name == t.tgname) {
+            match v
+                .iter_mut()
+                .find(|x| x.relid == relid && x.name == t.tgname)
+            {
                 Some(x) => {
                     x.firings += 1;
                     x.secs += secs;

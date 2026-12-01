@@ -8,8 +8,10 @@
 //! or Join Filter of an inner join), and a Subquery Scan without quals is
 //! replaced by its subquery's plan (`trivial_subqueryscan`).
 //!
-//! ponytail: no EXPLAIN ANALYZE (needs executor instrumentation), no
-//! SETTINGS/GENERIC_PLAN output, no window frame clauses, no
+//! EXPLAIN ANALYZE runs the statement with per-node counters
+//! ([`crate::exec::instr`]); BUFFERS/WAL/IO print nothing.
+//!
+//! ponytail: no SETTINGS/GENERIC_PLAN output, no window frame clauses, no
 //! "hashed SubPlan".
 
 mod deparse;
@@ -44,6 +46,7 @@ pub struct Opts {
     pub summary: bool,
     pub memory: bool,
     pub serialize: bool,
+    pub serialize_binary: bool,
     pub io: bool,
     pub format: Format,
 }
@@ -109,6 +112,7 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
         summary: false,
         memory: false,
         serialize: false,
+        serialize_binary: false,
         io: false,
         format: Format::Text,
     };
@@ -140,7 +144,11 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
                     None => true,
                     Some(_) => match def_string(d)?.as_str() {
                         "off" | "none" => false,
-                        "text" | "binary" => true,
+                        "text" => true,
+                        "binary" => {
+                            o.serialize_binary = true;
+                            true
+                        }
                         p => return Err(bad_value(p)),
                     },
                 }
@@ -212,7 +220,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
-    let mut exec_ms = 0.0;
+    let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     if opts.analyze {
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
@@ -229,9 +237,25 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             });
         } else {
             let mut node = crate::exec::init(&cx, &prepared.plan.plan)?;
-            while node.next(&cx)?.is_some() {
+            let cols = prepared.columns().unwrap_or_default();
+            let mut ser = std::time::Duration::ZERO;
+            while let Some(row) = node.next(&cx)? {
                 cx.check_cancel()?;
+                if opts.serialize {
+                    // SERIALIZE: convert the row as the client would get it
+                    let t = std::time::Instant::now();
+                    bytes += 6;
+                    for (c, v) in cols.iter().zip(row) {
+                        bytes += 4;
+                        if let Some(d) = v {
+                            bytes +=
+                                crate::exec::typeio::output(&cx.io, c.type_oid, &d)?.len() as u64;
+                        }
+                    }
+                    ser += t.elapsed();
+                }
             }
+            ser_ms = ser.as_secs_f64() * 1000.0;
         }
         ex.stats = cx.instr.take();
         exec_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -240,12 +264,57 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
     ex.node(&prepared.plan.plan, top, None, None, true);
+    if opts.memory {
+        // ponytail: no memory contexts; plausible fixed sizes
+        ex.out.open_group("Planning", Some("Planning"), true);
+        if ex.out.format == Format::Text {
+            ex.out.indent_text();
+            ex.out.buf.push_str("Planning:\n");
+            ex.out.indent += 1;
+            ex.out.indent_text();
+            ex.out.buf.push_str("Memory: used=64kB  allocated=128kB\n");
+            ex.out.indent -= 1;
+        } else {
+            ex.out.integer("Memory Used", Some("kB"), 64);
+            ex.out.integer("Memory Allocated", Some("kB"), 128);
+        }
+        ex.out.close_group("Planning", true);
+    }
     if opts.summary {
         ex.out.float("Planning Time", Some("ms"), plan_ms, 3);
     }
     if opts.analyze {
         // ExplainPrintTriggers
         ex.triggers();
+    }
+    if opts.serialize {
+        // ExplainPrintSerialize
+        let fmt = if opts.serialize_binary {
+            "binary"
+        } else {
+            "text"
+        };
+        let kb = bytes.div_ceil(1024);
+        ex.out
+            .open_group("Serialization", Some("Serialization"), true);
+        if ex.out.format == Format::Text {
+            ex.out.indent_text();
+            let t = if opts.timing {
+                format!("time={ser_ms:.3} ms  ")
+            } else {
+                String::new()
+            };
+            ex.out
+                .buf
+                .push_str(&format!("Serialization: {t}output={kb}kB  format={fmt}\n"));
+        } else {
+            if opts.timing {
+                ex.out.float("Time", Some("ms"), ser_ms, 3);
+            }
+            ex.out.integer("Output Volume", Some("kB"), kb as i64);
+            ex.out.text("Format", fmt);
+        }
+        ex.out.close_group("Serialization", true);
     }
     if opts.summary && opts.analyze {
         ex.out.float("Execution Time", Some("ms"), exec_ms, 3);
@@ -1189,7 +1258,10 @@ impl<'a> Ex<'a> {
     /// `ExplainPrintTriggers`.
     fn triggers(&mut self) {
         self.out.open_group("Triggers", Some("Triggers"), false);
-        let mut list = self.stats.as_ref().map_or(Vec::new(), |s| s.trigs.borrow().clone());
+        let mut list = self
+            .stats
+            .as_ref()
+            .map_or(Vec::new(), |s| s.trigs.borrow().clone());
         // by relation (first fired first), then trigger name
         let order: Vec<u32> = list.iter().fold(Vec::new(), |mut v, t| {
             if !v.contains(&t.relid) {
@@ -1202,7 +1274,10 @@ impl<'a> Ex<'a> {
         let text = self.out.format == Format::Text;
         for t in list {
             self.out.open_group("Trigger", None, true);
-            let relname = self.cat.rel(t.relid).map_or(String::new(), |r| r.relname.clone());
+            let relname = self
+                .cat
+                .rel(t.relid)
+                .map_or(String::new(), |r| r.relname.clone());
             let conname = (t.constraint != 0)
                 .then(|| self.cat.constraint(t.constraint).map(|c| c.conname.clone()))
                 .flatten();

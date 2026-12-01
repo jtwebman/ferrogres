@@ -1224,10 +1224,10 @@ impl<'a> NestLoop<'a> {
         let right_side = matches!(self.jointype, JoinType::Right | JoinType::Full);
         let left_side = matches!(self.jointype, JoinType::Left | JoinType::Full);
         loop {
-            if self.tail.is_some() {
-                if let Some(mut n) = self.lazy.take() {
-                    self.load(&mut n, cx)?;
-                }
+            if self.tail.is_some()
+                && let Some(mut n) = self.lazy.take()
+            {
+                self.load(&mut n, cx)?;
             }
             if let Some(i) = &mut self.tail {
                 while *i < self.inner.len() {

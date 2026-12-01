@@ -15,6 +15,9 @@ begin
         ln := regexp_replace(ln, 'time=[0-9.]+\.\.[0-9.]+', 'time=N..N', 'g');
         ln := regexp_replace(ln, '(Planning|Execution) Time: [0-9.]+ ms', '\1 Time: N ms', 'g');
         ln := regexp_replace(ln, 'time=[0-9.]+ calls', 'time=N calls', 'g');
+        ln := regexp_replace(ln, 'output=[0-9]+kB', 'output=NkB', 'g');
+        ln := regexp_replace(ln, 'time=[0-9.]+ ms', 'time=N ms', 'g');
+        ln := regexp_replace(ln, 'used=[0-9]+kB  allocated=[0-9]+kB', 'used=NkB  allocated=NkB', 'g');
         return next ln;
     end loop;
 end;
@@ -145,6 +148,13 @@ select ef('explain (analyze, costs off, timing off, summary off, buffers off) in
 select ef('explain (analyze, costs off, timing off, summary off, buffers off, verbose) insert into eac select i, i from generate_series(1, 3) i');
 select ef('explain (analyze, costs off, timing off, summary off, buffers off, format json) insert into eat values (10, 10)');
 select ef('explain (analyze, costs off, summary off, buffers off) delete from eat where a = 10');
+
+-- serialize and memory
+select ef('explain (analyze, costs off, summary off, buffers off, serialize) select * from ea1 where a > 98');
+select ef('explain (analyze, costs off, summary off, timing off, buffers off, serialize binary) select * from ea1 where a > 98');
+select ef('explain (analyze, costs off, summary off, timing off, buffers off, serialize text, format yaml) select * from ea1 where a > 98');
+select ef('explain (costs off, memory) select * from ea1 where a > 98');
+select ef('explain (analyze, costs off, summary off, timing off, buffers off, memory) select * from ea1 where a > 98');
 
 -- errors
 explain (analyze, generic_plan) select 1;
