@@ -210,8 +210,8 @@ create index qexpr on q ((b + 1)) where c is not null;
 create table q2 partition of q for values from (10) to (20) partition by list (b);
 create table q2a partition of q2 for values in (1, 2);
 select c.relname, c.relkind, c.relam, c.relpages, c.reltuples, c.relhasindex, c.relispartition, c.relfilenode<>0, c.relhassubclass, i.indisvalid, i.indisready, i.indislive, i.indisunique from pg_class c join pg_index i on i.indexrelid = c.oid where c.relname like 'q%' order by 1;
-select inhrelid::regclass, inhparent::regclass, inhseqno from pg_inherits where inhrelid in (select oid from pg_class where relkind in ('i', 'I')) order by inhrelid::regclass::text;
-select objid::regclass, refobjid::regclass, refobjsubid, deptype from pg_depend where classid = 'pg_class'::regclass and objid in (select oid from pg_class where relname like 'q%' and relkind in ('i','I')) order by objid::regclass::text, refobjid::regclass::text, refobjsubid, deptype;
+select inhrelid::regclass, inhparent::regclass, inhseqno from pg_inherits where inhrelid in (select oid from pg_class where relkind in ('i', 'I')) order by inhrelid::regclass::text collate "C";
+select objid::regclass, refobjid::regclass, refobjsubid, deptype from pg_depend where classid = 'pg_class'::regclass and objid in (select oid from pg_class where relname like 'q%' and relkind in ('i','I')) order by objid::regclass::text collate "C", refobjid::regclass::text collate "C", refobjsubid, deptype;
 select relname, relhasindex from pg_class where relname in ('q','q1','q2', 'q2a') order by 1;
 \d q
 \d q1
