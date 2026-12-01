@@ -640,7 +640,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: constfold-related explain blocks in the suite match.
 
 ### P1-84 join planning leftovers
-- status: todo
+- status: doing (slice 1: Merge Join, agent p1-mergejoin)
 - deps: P1-26 (slice 1)
 - owns: crates/query (plan/joinpath.rs, exec join nodes)
 - do: Merge Join (+ FULL JOIN on merge-only clauses), multi-batch hash joins and stock's bucket order for unmatched inner rows, equivalence classes (derive `a = c`, push constants through `=`), outer-join reduction and reordering, semi/anti joins (with P1-67 sublink pull-up), LATERAL in the join search, parameterized inner index scans + Memoize, unique-inner costing (`Inner Unique`), hashing arrays/records/ranges, cost-based joins for SQL fns/SPI/CTAS, store planner row estimates for EXPLAIN, VERBOSE `Output:` column order.
@@ -725,7 +725,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: LIKE cases of `create_table_like.sql` and collation DDL cases of `collate.sql` match stock.
 
 ### P1-96 MERGE
-- status: doing (agent p1-merge)
+- status: done (left: MERGE in WITH, on views/matviews, RLS, RETURNING old/new, EXPLAIN VERBOSE column lists)
 - deps: P1-30, P1-65, P1-90
 - owns: crates/query (analyze MERGE, ModifyTable merge actions), crates/parser only if the AST lacks pieces
 - do: MERGE INTO target USING source ON cond WHEN MATCHED [AND …] THEN UPDATE/DELETE/DO NOTHING, WHEN NOT MATCHED [BY TARGET] … THEN INSERT, WHEN NOT MATCHED BY SOURCE …, RETURNING with `merge_action()`, OLD/NEW (`parse_merge.c`, `nodeModifyTable.c` ExecMerge), the join planning (target outer-joined to source), triggers/constraints/partition routing/RLS hooks we have, stock's errors (`MERGE command cannot affect row a second time`, …), EXPLAIN (`Merge on t`), PREPARE of MERGE. ~200 regress errors.
@@ -842,6 +842,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-96 MERGE: all WHEN forms (MATCHED / NOT MATCHED [BY TARGET|SOURCE], conditions, DO NOTHING), INSERT forms, stock's analysis errors and per-action ACLs, target joined to source (inner/right/left/full by actions), first matching action wins, triggers in stock's order, constraints, partition routing + cross-partition UPDATE, RETURNING with merge_action(), `MERGE n`, EXPLAIN `Merge on` + ANALYZE Tuples line, PREPARE and PL/pgSQL. `tests/sql/merge.sql` (most of upstream merge.sql) 0 diffs.
 - **pg_regress 40/243** (full `check.sh --regress` after 10 merges: streaming, FKs, extensions/citext, partitioning + pruning, domains/uuidv7, pg_trgm, EXPLAIN ANALYZE, PREPARE, LIKE/COLLATE). Files fail on any missing feature, so the count lags the work.
 - P1-95 column COLLATE (CREATE/ALTER TABLE, `\d`), explicit-collation mismatch error, pg_collation_for; CREATE TABLE LIKE (`query/likeclause.rs`: defaults, identity, constraints, indexes, comments; named NOT NULL kept); CREATE/ALTER/DROP COLLATION + regcollation, pg_collation_actual_version; ALTER OWNER resolves the role first like stock. `tests/sql/like_collate.sql` 0 diffs. Non-C locales still compare as C.
 - P1-93 SQL PREPARE/EXECUTE/DEALLOCATE (`query/preparecmds.rs`): declared/inferred param types, coercion + count errors, one per-session map shared with protocol named statements (`query::Session.prepared`), `pg_prepared_statements` (all cols, generic/custom counts), re-analysis on EXECUTE after DDL (`cached plan must not change result type`), EXPLAIN EXECUTE with generic-plan `$1` + `Subplans Removed`, CTAS EXECUTE; extended protocol Parse infers `$n` types, Bind decodes text params with stock's error context. `tests/sql/prepare.sql` 0 diffs.
