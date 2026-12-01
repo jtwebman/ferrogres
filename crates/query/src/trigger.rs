@@ -865,6 +865,37 @@ impl RelTriggers {
         {
             return suppress_redundant_updates(event, old, new);
         }
+        if p.prolang == catalog::INTERNAL_LANGUAGE_ID
+            && p.prosrc.starts_with("tsvector_update_trigger")
+        {
+            let kind = |m: &'static str| err(sqlstate::INTERNAL_ERROR, m, vec![]);
+            if event & ROW == 0 {
+                return Err(kind("tsvector_update_trigger: must be fired for row"));
+            }
+            if event & BEFORE == 0 {
+                return Err(kind("tsvector_update_trigger: must be fired BEFORE event"));
+            }
+            if event & (INSERT | UPDATE) == 0 {
+                return Err(kind(
+                    "tsvector_update_trigger: must be fired for INSERT or UPDATE",
+                ));
+            }
+            let pick = |r: &Row| self.keep.iter().map(|&i| r[i].clone()).collect::<Row>();
+            let oldp = old.map(pick).filter(|_| event & UPDATE != 0);
+            let out = crate::exec::tsfuncs::tsvector_update_trigger(
+                &cx.io,
+                &self.cols,
+                &t.args,
+                p.prosrc.ends_with("bycolumn"),
+                oldp.as_ref(),
+                &pick(new.ok_or_else(|| kind("tsvector_update_trigger: no new row"))?),
+            )?;
+            let mut full = vec![None; self.natts];
+            for (k, &i) in self.keep.iter().enumerate() {
+                full[i] = out[k].clone();
+            }
+            return Ok(Some(full));
+        }
         let session = cx.io.env.map(|e| e.session);
         let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
             return Err(error!(

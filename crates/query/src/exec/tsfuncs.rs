@@ -34,13 +34,16 @@ fn text(b: &[u8]) -> Option<Datum> {
 /// The snapshot's text search cache; dictionary files live in the share
 /// directory's `tsearch_data`.
 fn cache<'a>(cx: &'a FnCx) -> &'a TsCache {
+    cache_io(cx.io)
+}
+
+fn cache_io<'a>(cx: &'a super::typeio::IoCx) -> &'a TsCache {
     let dir: PathBuf = cx
-        .io
         .env
         .and_then(|env| env.guc.guc().share_dir().map(|d| d.join("tsearch_data")))
         .or_else(dict::DictEnv::find_stock_dir)
         .unwrap_or_default();
-    cx.io.cat.ts_cache(&dir)
+    cx.cat.ts_cache(&dir)
 }
 
 /// `getTSCurrentConfig(true)`.
@@ -287,4 +290,100 @@ pub fn native(prosrc: &str) -> Option<Native> {
             "ts_headline_json_byid_opt" "ts_headline_json_opt"
             "ts_match_tt" "ts_match_tq"),
     }
+}
+
+/// `tsvector_update_trigger` / `tsvector_update_trigger_column`
+/// (tsvector_op.c): `new` (a row over `cols`) with the tsvector column
+/// recomputed from the text columns named in `args`.
+// ponytail: an UPDATE recomputes when a text column's value changed, not
+// when it merely appears in the SET list (tg_updatedcols).
+pub(crate) fn tsvector_update_trigger(
+    io: &super::typeio::IoCx,
+    cols: &[crate::spi::SpiColumn],
+    args: &[String],
+    by_column: bool,
+    old: Option<&Row>,
+    new: &Row,
+) -> Result<Row> {
+    if args.len() < 3 {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "tsvector_update_trigger: arguments must be tsvector_field, ts_config, text_field1, ...)"
+        ));
+    }
+    let find = |n: &str| cols.iter().position(|c| c.name == n);
+    let ts_attr = find(&args[0]).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_COLUMN,
+            "tsvector column \"%s\" does not exist", &args[0]
+        )
+    })?;
+    if cols[ts_attr].typ != TSVECTOR {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "column \"%s\" is not of tsvector type", &args[0]
+        ));
+    }
+    let cfg_oid = if by_column {
+        let a = find(&args[1]).ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "configuration column \"%s\" does not exist", &args[1]
+            )
+        })?;
+        if !matches!(cols[a].typ, 3734 | 26) {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" is not of regconfig type", &args[1]
+            ));
+        }
+        new[a].as_ref().map(|d| d.as_oid()).ok_or_else(|| {
+            error!(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                "configuration column \"%s\" must not be null", &args[1]
+            )
+        })?
+    } else {
+        let names = qualified_name_list(&args[1])?;
+        if names.len() < 2 {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "text search configuration name \"%s\" must be schema-qualified", &args[1]
+            ));
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        io.cat.ts_config_oid_by_names(io.sp, &refs)?.ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "text search configuration \"%s\" does not exist",
+                names.join(".")
+            )
+        })?
+    };
+    let cfg = cache_io(io).config(cfg_oid)?;
+    let mut prs = types::tsearch::config::ParsedText::default();
+    let mut notices = Vec::new();
+    let mut needed = old.is_none();
+    for a in &args[2..] {
+        let i = find(a).ok_or_else(|| {
+            error!(sqlstate::UNDEFINED_COLUMN, "column \"%s\" does not exist", a)
+        })?;
+        if !matches!(cols[i].typ, 25 | 1043) {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" is not of a character type", a
+            ));
+        }
+        if old.is_some_and(|o| o[i] != new[i]) {
+            needed = true;
+        }
+        if let Some(d) = &new[i] {
+            types::tsearch::config::parsetext(&cfg, &mut prs, d.as_bytes(), &mut notices)?;
+        }
+    }
+    let mut out = new.clone();
+    if needed {
+        out[ts_attr] = Some(Datum::from_bytes(types::tsearch::config::make_tsvector(prs)?));
+    }
+    Ok(out)
 }
