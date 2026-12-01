@@ -1,6 +1,7 @@
 //! The executor: volcano-style pull iterators, one per plan node
 //! (src/backend/executor/node*.c). Each `next()` returns one row.
 
+pub mod agg;
 pub mod expr;
 pub mod modify;
 pub mod typeio;
@@ -83,6 +84,7 @@ pub enum Node<'a> {
         /// Rows still to return; `None` = not started.
         left: Option<Option<i64>>,
     },
+    Agg(Box<agg::AggNode<'a>>),
 }
 
 pub struct NestLoop<'a> {
@@ -210,8 +212,53 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 .transpose()?,
             left: None,
         },
+        Plan::Agg {
+            group,
+            aggs,
+            layout,
+            child,
+        } => {
+            let width = layout.len() - aggs.len();
+            let input = layout_of(&layout[..width]);
+            Node::Agg(Box::new(agg::AggNode {
+                child: init(cx, child)?,
+                group: group
+                    .iter()
+                    .map(|k| Ok((k.clone(), expr::function(cat, k.cmp_proc)?.0)))
+                    .collect::<Result<_>>()?,
+                aggs: aggs
+                    .iter()
+                    .map(|a| agg::AggRun::new(&cx.io, a, &input))
+                    .collect::<Result<_>>()?,
+                width,
+                pending: None,
+                done: false,
+            }))
+        }
         Plan::ModifyTable { .. } => unreachable!("ModifyTable runs through modify::run"),
     })
+}
+
+/// Compare two rows on sort keys (NULLs as `nulls_first` says; equal to
+/// each other).
+pub(crate) fn compare(keys: &[(SortKey, Builtin)], a: &[Option<Datum>], b: &[Option<Datum>]) -> Result<Ordering> {
+    for (k, f) in keys {
+        let o = match (&a[k.col], &b[k.col]) {
+            (None, None) => Ordering::Equal,
+            (None, _) if k.nulls_first => Ordering::Less,
+            (None, _) => Ordering::Greater,
+            (_, None) if k.nulls_first => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(x), Some(y)) => {
+                let o = f(&[x.clone(), y.clone()])?.as_i32().cmp(&0);
+                if k.reverse { o.reverse() } else { o }
+            }
+        };
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    Ok(Ordering::Equal)
 }
 
 fn project(tlist: &[ExprState], row: &[Option<Datum>], io: &IoCx) -> Result<Row> {
@@ -310,42 +357,14 @@ impl<'a> Node<'a> {
                 }
             },
             Node::NestLoop(n) => n.next(cx),
+            Node::Agg(a) => a.next(cx),
             Node::Sort { child, keys, rows } => {
                 if rows.is_none() {
                     let mut all = Vec::new();
                     while let Some(r) = child.next(cx)? {
                         all.push(r);
                     }
-                    let mut err: Option<PgError> = None;
-                    all.sort_by(|a, b| {
-                        for (k, f) in keys.iter() {
-                            let o = match (&a[k.col], &b[k.col]) {
-                                (None, None) => Ordering::Equal,
-                                (None, _) if k.nulls_first => Ordering::Less,
-                                (None, _) => Ordering::Greater,
-                                (_, None) if k.nulls_first => Ordering::Greater,
-                                (_, None) => Ordering::Less,
-                                (Some(x), Some(y)) => match f(&[x.clone(), y.clone()]) {
-                                    Ok(c) => {
-                                        let o = c.as_i32().cmp(&0);
-                                        if k.reverse { o.reverse() } else { o }
-                                    }
-                                    Err(e) => {
-                                        err.get_or_insert(e);
-                                        Ordering::Equal
-                                    }
-                                },
-                            };
-                            if o != Ordering::Equal {
-                                return o;
-                            }
-                        }
-                        Ordering::Equal
-                    });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
-                    *rows = Some(all.into_iter());
+                    *rows = Some(agg::sort_rows(all, keys)?.into_iter());
                 }
                 Ok(rows.as_mut().unwrap().next())
             }

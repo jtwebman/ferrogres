@@ -453,6 +453,40 @@ impl Expr {
         }
     }
 
+    /// The direct sub-expressions, mutable (in [`children`](Self::children) order).
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Var(_)
+            | Expr::Const(_)
+            | Expr::CaseTest(_)
+            | Expr::CoerceToDomainValue(_)
+            | Expr::SqlValueFunction(_)
+            | Expr::NextValue(_) => vec![],
+            Expr::Func(f) => f.args.iter_mut().collect(),
+            Expr::Op(o) => o.args.iter_mut().collect(),
+            Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
+            Expr::Bool(b) => b.args.iter_mut().collect(),
+            Expr::Relabel(r) => vec![&mut r.arg],
+            Expr::CoerceViaIO(c) => vec![&mut c.arg],
+            Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
+            Expr::Case(c) => {
+                let mut v: Vec<&mut Expr> = c.arg.iter_mut().map(|a| &mut **a).collect();
+                for w in &mut c.args {
+                    v.push(&mut w.expr);
+                    v.push(&mut w.result);
+                }
+                v.push(&mut c.defresult);
+                v
+            }
+            Expr::Coalesce(c) => c.args.iter_mut().collect(),
+            Expr::Array(a) => a.elements.iter_mut().collect(),
+            Expr::NullTest(n) => vec![&mut n.arg],
+            Expr::BooleanTest(n) => vec![&mut n.arg],
+            Expr::CoerceToDomain(c) => vec![&mut c.arg],
+            Expr::Aggref(a) => a.args.iter_mut().map(|t| &mut t.expr).collect(),
+        }
+    }
+
     /// The first aggregate call in the tree, depth first (`locate_agg_of_level`).
     pub fn first_agg(&self) -> Option<&Aggref> {
         if let Expr::Aggref(a) = self {
@@ -610,6 +644,10 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// `varno` of the columns an [`Plan::Agg`] computes: its group keys
+/// (attno 1..) and then its aggregates (setrefs.c's `OUTER_VAR` role).
+pub const AGG_VARNO: usize = usize::MAX;
+
 /// A plan tree (plannodes.h). Scans and joins output rows laid out as the
 /// concatenation of their range table entries' needed columns
 /// ([`Plan::layout`]); `Result` and everything above it output the target
@@ -657,6 +695,20 @@ pub enum Plan {
         count: Option<Expr>,
         child: Box<Plan>,
     },
+    /// Aggregation (`Agg`, nodeAgg.c). The child's rows are the group key
+    /// values (`group.len()` of them, sorted on `group` unless plain) and
+    /// then the columns the upper level reads. One output row per group (one
+    /// row for plain aggregation, even with no input): the group's first
+    /// input row (NULLs for plain aggregation over no rows), then each
+    /// aggregate's result. `layout` names the output columns: group keys
+    /// and aggregates as `(AGG_VARNO, n)`, the others as their Vars.
+    Agg {
+        group: Vec<SortKey>,
+        /// Arguments are over the input row (the first columns of `layout`).
+        aggs: Vec<Aggref>,
+        layout: Vec<(usize, i16)>,
+        child: Box<Plan>,
+    },
     /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
     /// the child row holds the columns `attnums` (others are NULL).
     /// UPDATE/DELETE: the child row is the whole new (UPDATE) or old
@@ -692,6 +744,7 @@ impl Plan {
                 l.extend(inner.layout());
                 l
             }
+            Plan::Agg { layout, .. } => layout.clone(),
             _ => Vec::new(),
         }
     }

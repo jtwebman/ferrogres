@@ -1,0 +1,483 @@
+//! Aggregation: src/backend/executor/nodeAgg.c (sorted and plain). The
+//! transition and final functions whose state is `internal` or an array
+//! (numeric.c, float.c, varlena.c) run natively here; the others are
+//! ordinary built-ins called with nodeAgg.c's NULL rules.
+
+use super::expr::{ExprState, Layout, Row, compile, function};
+use super::typeio::IoCx;
+use super::{ExecCx, Node, compare};
+use crate::nodes::{Aggref, SortKey};
+use catalog::CatalogSnapshot;
+use errors::{Result, error, sqlstate};
+use std::cmp::Ordering;
+use storage::Oid;
+use types::{Builtin, Datum, NumericAggState, typoid};
+
+/// How a transition function runs.
+enum Trans {
+    /// A built-in over a plain state value.
+    Generic { f: Builtin, strict: bool },
+    /// `int2_sum` / `int4_sum`: non-strict, int8 state.
+    IntSum,
+    /// `int2_avg_accum` / `int4_avg_accum`: (count, sum).
+    IntAvg,
+    /// `numeric_avg_accum`, `numeric_accum`, `int8_avg_accum`,
+    /// `int2/4/8_accum`: exact sums (`x2`: and sums of squares).
+    Numeric { x2: bool },
+    /// `float4_accum` / `float8_accum`: (N, Sx, Sxx), Youngs-Cramer.
+    Float,
+    /// `string_agg_transfn` / `bytea_string_agg_transfn`.
+    StringAgg,
+}
+
+enum Final {
+    /// The state is the result.
+    None,
+    Generic { f: Builtin, strict: bool },
+    NumSum,
+    NumAvg,
+    NumVar { samp: bool, sqrt: bool },
+    Int8Avg,
+    FloatAvg,
+    FloatVar { samp: bool, sqrt: bool },
+    StringAgg,
+}
+
+enum State {
+    /// `transValue`; `no_value` = `noTransValue` (no initial value and no
+    /// input yet).
+    Value { v: Option<Datum>, no_value: bool },
+    IntAvg { count: i64, sum: i64 },
+    Numeric(NumericAggState),
+    Float([f64; 3]),
+    Str(Option<Vec<u8>>),
+}
+
+/// One aggregate call (`AggStatePerTrans` + `AggStatePerAgg`).
+pub struct AggRun {
+    /// Every argument entry, junk ORDER BY ones too.
+    args: Vec<ExprState>,
+    /// The non-junk arguments come first.
+    nargs: usize,
+    argtype: Oid,
+    /// Sort the group's inputs by these (ORDER BY, or DISTINCT's keys).
+    order: Vec<(SortKey, Builtin)>,
+    distinct: bool,
+    trans: Trans,
+    init: Option<Datum>,
+    fin: Final,
+}
+
+/// The `internal` pseudo-type.
+const INTERNAL: Oid = 2281;
+
+fn proc_src(cat: &CatalogSnapshot, oid: Oid) -> &str {
+    cat.proc(oid).map_or("", |p| p.prosrc.as_str())
+}
+
+fn float_overflow() -> errors::PgError {
+    error!(
+        sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "value out of range: overflow"
+    )
+}
+
+impl AggRun {
+    /// `ExecInitAgg`'s per-aggregate setup; `layout` is the input row's.
+    pub fn new(io: &IoCx, a: &Aggref, layout: &Layout) -> Result<AggRun> {
+        let cat = io.cat;
+        let agg = cat.aggregate(a.aggfnoid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for aggregate %u", a.aggfnoid
+            )
+        })?;
+        let trans = match proc_src(cat, agg.aggtransfn) {
+            "int2_sum" | "int4_sum" => Trans::IntSum,
+            "int2_avg_accum" | "int4_avg_accum" => Trans::IntAvg,
+            "numeric_avg_accum" | "int8_avg_accum" => Trans::Numeric { x2: false },
+            "numeric_accum" | "int2_accum" | "int4_accum" | "int8_accum" => {
+                Trans::Numeric { x2: true }
+            }
+            "float4_accum" | "float8_accum" => Trans::Float,
+            "string_agg_transfn" | "bytea_string_agg_transfn" => Trans::StringAgg,
+            _ => {
+                let (f, strict) = function(cat, agg.aggtransfn)?;
+                if agg.aggtranstype == INTERNAL {
+                    // An internal state only works natively.
+                    return Err(not_implemented(cat, agg.aggtransfn));
+                }
+                Trans::Generic { f, strict }
+            }
+        };
+        let fin = match (agg.aggfinalfn, proc_src(cat, agg.aggfinalfn)) {
+            (0, _) => Final::None,
+            (_, "numeric_sum" | "numeric_poly_sum") => Final::NumSum,
+            (_, "numeric_avg" | "numeric_poly_avg") => Final::NumAvg,
+            (_, "int8_avg") => Final::Int8Avg,
+            (_, "float8_avg") => Final::FloatAvg,
+            (_, "string_agg_finalfn" | "bytea_string_agg_finalfn") => Final::StringAgg,
+            (_, "numeric_var_pop" | "numeric_poly_var_pop") => Final::NumVar {
+                samp: false,
+                sqrt: false,
+            },
+            (_, "numeric_var_samp" | "numeric_poly_var_samp") => Final::NumVar {
+                samp: true,
+                sqrt: false,
+            },
+            (_, "numeric_stddev_pop" | "numeric_poly_stddev_pop") => Final::NumVar {
+                samp: false,
+                sqrt: true,
+            },
+            (_, "numeric_stddev_samp" | "numeric_poly_stddev_samp") => Final::NumVar {
+                samp: true,
+                sqrt: true,
+            },
+            (_, "float8_var_pop") => Final::FloatVar {
+                samp: false,
+                sqrt: false,
+            },
+            (_, "float8_var_samp") => Final::FloatVar {
+                samp: true,
+                sqrt: false,
+            },
+            (_, "float8_stddev_pop") => Final::FloatVar {
+                samp: false,
+                sqrt: true,
+            },
+            (_, "float8_stddev_samp") => Final::FloatVar {
+                samp: true,
+                sqrt: true,
+            },
+            (f, _) => {
+                let (f, strict) = function(cat, f)?;
+                Final::Generic { f, strict }
+            }
+        };
+        // A native transition needs its matching native final.
+        let ok = match &trans {
+            Trans::Generic { .. } | Trans::IntSum => {
+                matches!(fin, Final::None | Final::Generic { .. })
+            }
+            Trans::IntAvg => matches!(fin, Final::Int8Avg),
+            Trans::Numeric { .. } => {
+                matches!(fin, Final::NumSum | Final::NumAvg | Final::NumVar { .. })
+            }
+            Trans::Float => matches!(fin, Final::FloatAvg | Final::FloatVar { .. }),
+            Trans::StringAgg => matches!(fin, Final::StringAgg),
+        };
+        if !ok {
+            return Err(not_implemented(cat, agg.aggfinalfn));
+        }
+        let init = match (&trans, &agg.agginitval) {
+            (Trans::Generic { .. } | Trans::IntSum, Some(s)) => {
+                Some(super::typeio::input(io, agg.aggtranstype, s, -1)?)
+            }
+            _ => None,
+        };
+        let keys = if a.aggdistinct.is_empty() {
+            &a.aggorder
+        } else {
+            &a.aggdistinct
+        };
+        let order = keys
+            .iter()
+            .map(|sc| {
+                let col = crate::plan::sort_group_col(&a.args, sc);
+                let k = crate::plan::sort_key(cat, sc, col)?;
+                let f = function(cat, k.cmp_proc)?.0;
+                Ok((k, f))
+            })
+            .collect::<Result<_>>()?;
+        Ok(AggRun {
+            args: a
+                .args
+                .iter()
+                .map(|t| compile(cat, &t.expr, layout))
+                .collect::<Result<_>>()?,
+            nargs: a.args.iter().filter(|t| !t.resjunk).count(),
+            argtype: a.aggargtypes.first().copied().unwrap_or(0),
+            order,
+            distinct: !a.aggdistinct.is_empty(),
+            trans,
+            init,
+            fin,
+        })
+    }
+
+    fn new_state(&self) -> State {
+        match self.trans {
+            Trans::Generic { .. } | Trans::IntSum => State::Value {
+                v: self.init.clone(),
+                no_value: self.init.is_none(),
+            },
+            Trans::IntAvg => State::IntAvg { count: 0, sum: 0 },
+            Trans::Numeric { x2 } => State::Numeric(NumericAggState::new(x2)),
+            Trans::Float => State::Float([0.0; 3]),
+            Trans::StringAgg => State::Str(None),
+        }
+    }
+
+    fn int_arg(&self, d: &Datum) -> i64 {
+        match self.argtype {
+            typoid::INT2 => d.as_i16().into(),
+            typoid::INT4 => d.as_i32().into(),
+            _ => d.as_i64(),
+        }
+    }
+
+    /// `advance_transition_function` for one input row's arguments.
+    fn advance(&self, st: &mut State, a: &[Option<Datum>]) -> Result<()> {
+        match (&self.trans, st) {
+            (Trans::Generic { f, strict }, State::Value { v, no_value }) => {
+                if *strict {
+                    if a.iter().any(Option::is_none) {
+                        return Ok(());
+                    }
+                    if *no_value {
+                        // The first input becomes the state.
+                        *v = a[0].clone();
+                        *no_value = false;
+                        return Ok(());
+                    }
+                    if v.is_none() {
+                        return Ok(());
+                    }
+                }
+                let mut vals = Vec::with_capacity(a.len() + 1);
+                for x in std::iter::once(&*v).chain(a) {
+                    match x {
+                        Some(x) => vals.push(x.clone()),
+                        None => {
+                            return Err(crate::analyze::not_supported(
+                                "non-strict functions",
+                            ));
+                        }
+                    }
+                }
+                *v = Some(f(&vals)?);
+            }
+            (Trans::IntSum, State::Value { v, .. }) => {
+                if let Some(x) = &a[0] {
+                    let x = self.int_arg(x);
+                    let sum = v.as_ref().map_or(x, |s| s.as_i64().wrapping_add(x));
+                    *v = Some(Datum::from_i64(sum));
+                }
+            }
+            (Trans::IntAvg, State::IntAvg { count, sum }) => {
+                if let Some(x) = &a[0] {
+                    *count += 1;
+                    *sum = sum.wrapping_add(self.int_arg(x));
+                }
+            }
+            (Trans::Numeric { .. }, State::Numeric(s)) => {
+                if let Some(x) = &a[0] {
+                    if self.argtype == crate::exec::typeio::oid::NUMERIC {
+                        s.accum(x.as_bytes());
+                    } else {
+                        s.accum_i64(self.int_arg(x));
+                    }
+                }
+            }
+            (Trans::Float, State::Float(t)) => {
+                // float8_accum
+                if let Some(x) = &a[0] {
+                    let x = if self.argtype == typoid::FLOAT4 {
+                        x.as_f32().into()
+                    } else {
+                        x.as_f64()
+                    };
+                    let [n0, sx0, mut sxx] = *t;
+                    let n = n0 + 1.0;
+                    let sx = sx0 + x;
+                    if n0 > 0.0 {
+                        let tmp = x * n - sx;
+                        sxx += tmp * tmp / (n * n0);
+                        if sx.is_infinite() || sxx.is_infinite() {
+                            if !sx0.is_infinite() && !x.is_infinite() {
+                                return Err(float_overflow());
+                            }
+                            sxx = f64::NAN;
+                        }
+                    } else if x.is_nan() || x.is_infinite() {
+                        sxx = f64::NAN;
+                    }
+                    *t = [n, sx, sxx];
+                }
+            }
+            (Trans::StringAgg, State::Str(s)) => {
+                if let Some(x) = &a[0] {
+                    match s {
+                        // The first value: no delimiter before it.
+                        None => *s = Some(x.as_bytes().to_vec()),
+                        Some(buf) => {
+                            if let Some(d) = &a[1] {
+                                buf.extend_from_slice(d.as_bytes());
+                            }
+                            buf.extend_from_slice(x.as_bytes());
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("state of another transition"),
+        }
+        Ok(())
+    }
+
+    /// `finalize_aggregate`.
+    fn finish(&self, st: State) -> Result<Option<Datum>> {
+        let bytes = |r: Option<Vec<u8>>| r.map(Datum::from_bytes);
+        Ok(match (&self.fin, st) {
+            (Final::None, State::Value { v, .. }) => v,
+            (Final::Generic { f, strict }, State::Value { v, .. }) => match v {
+                Some(v) => Some(f(&[v])?),
+                None if *strict => None,
+                None => return Err(crate::analyze::not_supported("non-strict functions")),
+            },
+            (Final::NumSum, State::Numeric(s)) => bytes(s.sum()?),
+            (Final::NumAvg, State::Numeric(s)) => bytes(s.avg()?),
+            (Final::NumVar { samp, sqrt }, State::Numeric(s)) => bytes(if *sqrt {
+                s.stddev(*samp)?
+            } else {
+                s.variance(*samp)?
+            }),
+            (Final::Int8Avg, State::IntAvg { count, sum }) => bytes(types::int8_avg(count, sum)?),
+            (Final::FloatAvg, State::Float([n, sx, _])) => {
+                (n != 0.0).then(|| Datum::from_f64(sx / n))
+            }
+            (Final::FloatVar { samp, sqrt }, State::Float([n, _, sxx])) => {
+                let d = if *samp { n - 1.0 } else { n };
+                (d > 0.0).then(|| {
+                    let v = sxx / d;
+                    Datum::from_f64(if *sqrt { v.sqrt() } else { v })
+                })
+            }
+            (Final::StringAgg, State::Str(s)) => bytes(s),
+            _ => unreachable!("final function of another transition"),
+        })
+    }
+}
+
+fn not_implemented(cat: &CatalogSnapshot, f: Oid) -> errors::PgError {
+    let name = cat.proc(f).map_or("?", |p| p.proname.as_str());
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "function %s is not implemented yet", name
+    )
+}
+
+/// One group's aggregate states.
+struct Group {
+    state: State,
+    /// Argument rows, when the aggregate sorts or de-duplicates its input.
+    rows: Vec<Row>,
+}
+
+/// The `Agg` node's run-time state.
+pub struct AggNode<'a> {
+    pub(super) child: Node<'a>,
+    /// Group keys (the first input columns); empty for plain aggregation.
+    pub(super) group: Vec<(SortKey, Builtin)>,
+    pub(super) aggs: Vec<AggRun>,
+    /// Input row width.
+    pub(super) width: usize,
+    /// The first row of the next group, already read.
+    pub(super) pending: Option<Row>,
+    pub(super) done: bool,
+}
+
+impl<'a> AggNode<'a> {
+    pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        let first = match self.pending.take() {
+            Some(r) => Some(r),
+            None => self.child.next(cx)?,
+        };
+        if first.is_none() && !self.group.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        let mut groups: Vec<Group> = self
+            .aggs
+            .iter()
+            .map(|a| Group {
+                state: a.new_state(),
+                rows: Vec::new(),
+            })
+            .collect();
+        let mut row = first.clone();
+        while let Some(r) = row {
+            cx.check_cancel()?;
+            for (a, g) in self.aggs.iter().zip(&mut groups) {
+                let vals: Row = a
+                    .args
+                    .iter()
+                    .map(|e| e.eval(&r, &cx.io, None))
+                    .collect::<Result<_>>()?;
+                if a.order.is_empty() {
+                    a.advance(&mut g.state, &vals[..a.nargs])?;
+                } else {
+                    g.rows.push(vals);
+                }
+            }
+            row = match self.child.next(cx)? {
+                None => {
+                    self.done = true;
+                    None
+                }
+                Some(n) => {
+                    let same = match &first {
+                        Some(f) => compare(&self.group, f, &n)? == Ordering::Equal,
+                        None => true,
+                    };
+                    if same {
+                        Some(n)
+                    } else {
+                        self.pending = Some(n);
+                        None
+                    }
+                }
+            };
+        }
+        if first.is_none() {
+            self.done = true;
+        }
+        let mut out = first.unwrap_or_else(|| vec![None; self.width]);
+        for (a, mut g) in self.aggs.iter().zip(groups) {
+            if !a.order.is_empty() {
+                // process_ordered_aggregate_{single,multi}
+                let rows = sort_rows(std::mem::take(&mut g.rows), &a.order)?;
+                let mut prev: Option<&Row> = None;
+                for r in &rows {
+                    if a.distinct
+                        && let Some(p) = prev
+                        && compare(&a.order, p, r)? == Ordering::Equal
+                    {
+                        continue;
+                    }
+                    a.advance(&mut g.state, &r[..a.nargs])?;
+                    prev = Some(r);
+                }
+            }
+            out.push(a.finish(g.state)?);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Sort rows by `keys`, the first comparison error winning.
+pub(super) fn sort_rows(mut rows: Vec<Row>, keys: &[(SortKey, Builtin)]) -> Result<Vec<Row>> {
+    let mut err = None;
+    rows.sort_by(|a, b| {
+        compare(keys, a, b).unwrap_or_else(|e| {
+            err.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(rows),
+    }
+}

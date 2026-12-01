@@ -102,31 +102,6 @@ fn set_input_collation(e: &mut Expr, c: Oid) {
     }
 }
 
-fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
-    match e {
-        Expr::Var(_)
-        | Expr::Const(_)
-        | Expr::CaseTest(_)
-        | Expr::CoerceToDomainValue(_)
-        | Expr::SqlValueFunction(_)
-        | Expr::NextValue(_)
-        | Expr::Case(_)
-        | Expr::Aggref(_) => vec![],
-        Expr::Func(f) => f.args.iter_mut().collect(),
-        Expr::Op(o) => o.args.iter_mut().collect(),
-        Expr::ScalarArrayOp(o) => o.args.iter_mut().collect(),
-        Expr::Bool(b) => b.args.iter_mut().collect(),
-        Expr::Relabel(r) => vec![&mut r.arg],
-        Expr::CoerceViaIO(c) => vec![&mut c.arg],
-        Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
-        Expr::Coalesce(c) => c.args.iter_mut().collect(),
-        Expr::Array(a) => a.elements.iter_mut().collect(),
-        Expr::NullTest(n) => vec![&mut n.arg],
-        Expr::BooleanTest(n) => vec![&mut n.arg],
-        Expr::CoerceToDomain(c) => vec![&mut c.arg],
-    }
-}
-
 /// `assign_collations_walker`: set `e`'s collations, return its state.
 fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
     match e {
@@ -155,7 +130,7 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
             }
         }
     } else {
-        for c in children_mut(e) {
+        for c in e.children_mut() {
             loc.merge(walk(cat, c));
         }
     }

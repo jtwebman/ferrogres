@@ -67,6 +67,15 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
     match prosrc {
         "numeric_float8" => Some(|a| types::float8in(&text(&a[0])).map(Datum::from_f64)),
         "numeric_float4" => Some(|a| types::float4in(&text(&a[0])).map(Datum::from_f32)),
+        // Aggregate transition functions (int8.c, bool.c).
+        "int8inc" | "int8inc_any" => Some(|a| {
+            a[0].as_i64()
+                .checked_add(1)
+                .map(Datum::from_i64)
+                .ok_or_else(|| error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))
+        }),
+        "booland_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() && a[1].as_bool()))),
+        "boolor_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() || a[1].as_bool()))),
         _ => None,
     }
 }

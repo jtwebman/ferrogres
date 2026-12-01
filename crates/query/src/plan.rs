@@ -6,6 +6,16 @@
 //! join) is pushed into that scan; the rest filters the top. Then a
 //! projection (`Result`) computing the target list, `Sort`, `Limit`.
 //!
+//! A grouped query (aggregates, GROUP BY or HAVING) puts an `Agg` under
+//! that projection: a `Result` computing the group keys and the columns
+//! above need, sorted on the keys if there are any, then `Agg`; the
+//! projection reads the keys and aggregates from it (setrefs.c's job) and
+//! filters by HAVING.
+//!
+//! ponytail: grouping is always sorted. Stock often hashes (HashAgg) and
+//! then returns groups in hash order; that choice needs the cost model, so
+//! without ORDER BY our group order can differ from stock's.
+//!
 //! ponytail: no costs, no join order search, no hash/merge joins, no
 //! indexes, no constant folding. Upstream's cost model goes here (EXPLAIN
 //! needs it); keep `Plan` free of executor state so costs can be added as
@@ -111,49 +121,20 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
             },
         });
     }
-    let mut plan = Plan::Result {
-        tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-        qual: top_quals,
-        child: child.map(Box::new),
+    let mut plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+        p.agg(child, top_quals)?
+    } else {
+        Plan::Result {
+            tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+            qual: top_quals,
+            child: child.map(Box::new),
+        }
     };
 
     if !q.sort_clause.is_empty() {
         let mut keys = Vec::new();
         for sc in &q.sort_clause {
-            let col = q
-                .target_list
-                .iter()
-                .position(|t| t.ressortgroupref == sc.tle_sort_group_ref)
-                .unwrap();
-            let (family, intype, strategy) = crate::analyze::ordering_op_properties(cat, sc.sortop)
-                .ok_or_else(|| {
-                    error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "operator %u is not a valid ordering operator", sc.sortop
-                    )
-                })?;
-            let cmp = cat
-                .amproc(family, intype, intype, BTORDER_PROC)
-                .ok_or_else(|| {
-                    error!(
-                        sqlstate::INTERNAL_ERROR,
-                        "missing support function %d(%u,%u) in opfamily %u",
-                        BTORDER_PROC,
-                        intype,
-                        intype,
-                        family
-                    )
-                })?;
-            debug_assert!(
-                cat.opfamily(family)
-                    .is_some_and(|f| f.opfmethod == BTREE_AM_OID)
-            );
-            keys.push(SortKey {
-                col,
-                cmp_proc: cmp.amproc,
-                reverse: strategy == 5,
-                nulls_first: sc.nulls_first,
-            });
+            keys.push(sort_key(cat, sc, sort_group_col(&q.target_list, sc))?);
         }
         plan = Plan::Sort {
             keys,
@@ -183,10 +164,153 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Plan> {
     Ok(plan)
 }
 
+/// The target list position of a sort or group clause's expression.
+pub(crate) fn sort_group_col(tlist: &[TargetEntry], sc: &SortGroupClause) -> usize {
+    tlist
+        .iter()
+        .position(|t| t.ressortgroupref == sc.tle_sort_group_ref)
+        .unwrap()
+}
+
+/// Sort input column `col` by `sc`'s ordering operator, through its btree
+/// comparison function.
+pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) -> Result<SortKey> {
+    let (family, intype, strategy) = crate::analyze::ordering_op_properties(cat, sc.sortop)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "operator %u is not a valid ordering operator", sc.sortop
+            )
+        })?;
+    let cmp = cat
+        .amproc(family, intype, intype, BTORDER_PROC)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "missing support function %d(%u,%u) in opfamily %u",
+                BTORDER_PROC,
+                intype,
+                intype,
+                family
+            )
+        })?;
+    debug_assert!(
+        cat.opfamily(family)
+            .is_some_and(|f| f.opfmethod == BTREE_AM_OID)
+    );
+    Ok(SortKey {
+        col,
+        cmp_proc: cmp.amproc,
+        reverse: strategy == 5,
+        nulls_first: sc.nulls_first,
+    })
+}
+
+/// A column of an `Agg`'s output.
+fn agg_var(attno: usize, like: &Expr) -> Expr {
+    crate::analyze::var(AGG_VARNO, attno as i16, like.typ(), like.typmod(), like.collation())
+}
+
+/// `e` as the projection above an `Agg` computes it: grouped expressions
+/// and aggregate calls become `Agg` output columns (each distinct
+/// aggregate once, added to `aggs`). Other columns stay Vars (grouped by
+/// functional dependency: the group's first row has them).
+fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
+    if let Some(i) = groups.iter().position(|g| *g == e) {
+        return agg_var(i + 1, e);
+    }
+    if let Expr::Aggref(a) = e {
+        let j = aggs.iter().position(|x| x == &**a).unwrap_or_else(|| {
+            aggs.push((**a).clone());
+            aggs.len() - 1
+        });
+        return agg_var(groups.len() + j + 1, e);
+    }
+    let mut out = e.clone();
+    for c in out.children_mut() {
+        *c = upper_expr(c, groups, aggs);
+    }
+    out
+}
+
 impl Planner<'_> {
+    /// The plan of a grouped query up to its projection (see the module docs).
+    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Plan> {
+        let q = self.q;
+        let groups: Vec<&Expr> = q
+            .group_clause
+            .iter()
+            .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+            .collect();
+        let upper: Vec<&Expr> = q
+            .target_list
+            .iter()
+            .map(|t| &t.expr)
+            .chain(&q.having_qual)
+            .collect();
+        let mut vars: Vec<&Var> = Vec::new();
+        for v in upper.iter().flat_map(|e| e.vars()) {
+            if !vars
+                .iter()
+                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
+            {
+                vars.push(v);
+            }
+        }
+        let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
+        input_tlist.extend(vars.iter().map(|&v| Expr::Var(v.clone())));
+        let mut input = Plan::Result {
+            tlist: input_tlist,
+            qual: top_quals,
+            child: child.map(Box::new),
+        };
+        let mut group = Vec::new();
+        for (i, g) in q.group_clause.iter().enumerate() {
+            if g.sortop == 0 {
+                // ponytail: such types (equality but no btree ordering)
+                // need hashed grouping.
+                return Err(crate::analyze::not_supported(
+                    "GROUP BY of a type that cannot be sorted",
+                ));
+            }
+            group.push(sort_key(self.cat, g, i)?);
+        }
+        if !group.is_empty() {
+            input = Plan::Sort {
+                keys: group.clone(),
+                child: Box::new(input),
+            };
+        }
+        let mut aggs = Vec::new();
+        let tlist: Vec<Expr> = q
+            .target_list
+            .iter()
+            .map(|t| upper_expr(&t.expr, &groups, &mut aggs))
+            .collect();
+        let mut qual = Vec::new();
+        if let Some(h) = &q.having_qual {
+            conjuncts(upper_expr(h, &groups, &mut aggs), &mut qual);
+        }
+        let k = groups.len();
+        let mut layout: Vec<(usize, i16)> = (1..=k).map(|i| (AGG_VARNO, i as i16)).collect();
+        layout.extend(vars.iter().map(|v| (v.varno, v.varattno)));
+        layout.extend((0..aggs.len()).map(|j| (AGG_VARNO, (k + j + 1) as i16)));
+        Ok(Plan::Result {
+            tlist,
+            qual,
+            child: Some(Box::new(Plan::Agg {
+                group,
+                aggs,
+                layout,
+                child: Box::new(input),
+            })),
+        })
+    }
+
     fn collect_needed(&mut self) {
         let mut exprs: Vec<&Expr> = self.q.target_list.iter().map(|t| &t.expr).collect();
         exprs.extend(&self.q.jointree.quals);
+        exprs.extend(&self.q.having_qual);
         fn join_quals<'a>(n: &'a JoinNode, out: &mut Vec<&'a Expr>) {
             if let JoinNode::Join(j) = n {
                 out.extend(&j.quals);
