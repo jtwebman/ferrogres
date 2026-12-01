@@ -626,7 +626,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `constraints.sql`/`insert_conflict.sql` hunks left are other features.
 
 ### P1-82 analysis warnings off the thread-local; small leftovers
-- status: doing (agent p1-cleanup, + pg_describe_object, tsvector_update_trigger)
+- status: done (pg_identify_object[_as_address] left; no global mutable runtime state found elsewhere)
 - deps: P1-70
 - owns: crates/query (analyze), crates/difftest
 - do: `pg_describe_object`/`pg_identify_object` (reuse the DROP description code); `tsvector_update_trigger`/`_column` (triggers landed); P1-70 put analysis-time WARNINGs (TIME/TIMESTAMP precision reduced) in a thread-local in `analyze/mod.rs` drained by `prepare`/`utility` — against the no-global-state rule (breaks embedded/WASM with many sessions per thread). Move it onto `Cx` (~45 construction sites) and drain on the SPI/PL path too. Also: difftest binary-result option (cover `to_binary`), confirm docs-style `LMT` input.
@@ -654,7 +654,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `select 1/0`, `select true::text::int4` and similar match stock in simple and extended mode via difftest.
 
 ### P1-26 exec — hash join, streaming results, stop on disconnect
-- status: todo (slice 1 hash join done; left: stream rows to the client, stop executing on disconnect; join leftovers → P1-84)
+- status: doing (slice 2: streaming + stop on disconnect, agent p1-streaming)
 - deps: P1-8c
 - owns: crates/query (exec), crates/server (result streaming)
 - do: HashJoin (and the planner choosing it for equijoins until the real cost model exists — note it as a temporary heuristic), stream rows to the client instead of collecting, and stop executing when the client goes away (today threads keep running after disconnect). `type_sanity`/`opr_sanity` currently time out (pg_proc × pg_proc nested loops).
@@ -757,6 +757,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-82 analysis warnings now on `Cx` (no thread-local; drained by prepare/utility/SPI); workspace scan found no other global mutable runtime state. pg_describe_object; native tsvector_update_trigger(_column); difftest `--binary` (`tests/sql/datetime_binary.sql` 0 diffs). Left: pg_identify_object[_as_address], regprocedure input, binary output for void/regtype.
 - P1-57 slice 2 text search DDL (`query/tsearchcmds.rs`, `catalog/tsearch.rs`): CREATE/ALTER/DROP TEXT SEARCH DICTIONARY/CONFIGURATION/TEMPLATE/PARSER (dict options validated by template init, mappings ADD/ALTER/DROP/REPLACE), RENAME/OWNER/SET SCHEMA, COMMENT, DROP CASCADE; rows identical. `tests/sql/tsdicts.sql` = upstream tsdicts.sql + ~50 stmts, 0 diffs.
 - P1-65 slice 1 triggers: CREATE [OR REPLACE] [CONSTRAINT] TRIGGER / DROP / ALTER RENAME / ENABLE|DISABLE, pg_trigger+pg_depend (+pg_constraint for constraint triggers) identical; firing for INSERT/UPDATE/DELETE (incl. ON CONFLICT, inheritance), COPY FROM, TRUNCATE; BEFORE ROW modify/skip, AFTER ROW + statement queued to end of statement, WHEN with OLD/NEW, UPDATE OF, INSTEAD OF on views; pg_trigger_depth, pg_get_triggerdef (psql \d, information_schema.triggers), suppress_redundant_updates_trigger; PL/pgSQL trigger functions with NEW/OLD/TG_*. PL/pgSQL record vars are real composites. `tests/sql/triggers.sql` 180+ stmts 0 diffs. Slice 2 listed under P1-65.
 - P1-57 slice 1 text search wiring: pg_ts_* loaded into `TsCatalogData` + per-snapshot `TsCache`, regconfig/regdictionary I/O + casts, `default_text_search_config` (+ check in tcop `set_value`), all text search fns via `builtin_ts` with notices, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_stat), ts_rewrite(query,text), ts_debug. `Spi::from_io`. `tests/sql/tsearch.sql` ~900 lines 0 diffs = every runnable stmt of tstypes/tsearch. Left: DDL (slice 2), record SRFs in the target list, tsvectorin() as a fn, GIN/GiST.
