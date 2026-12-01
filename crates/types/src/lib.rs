@@ -678,6 +678,12 @@ pub(crate) fn getbyte(buf: &mut &[u8]) -> Result<u8> {
     Ok(b)
 }
 
+/// `pg_verify_mbstr` for UTF8 (also rejects a NUL byte).
+pub fn verify_utf8(b: &[u8]) -> Result<&str> {
+    let mut b = b;
+    getmsgtext(&mut b)
+}
+
 /// `pq_getmsgtext` of the rest of the buffer: takes it all and checks that it
 /// is valid in the server encoding (UTF8), like `pg_verify_mbstr`.
 pub(crate) fn getmsgtext<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {

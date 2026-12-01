@@ -286,6 +286,8 @@ impl<'a, 'b> Dp<'a, 'b> {
         };
         match node {
             Var(_) | Const(_) | Param(_) | CoerceToDomainValue(_) => true,
+            JsonConstructor(_) => true,
+            JsonValueExpr(j) => self.is_simple(&j.raw_expr, node),
             SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | SqlValueFunction(_)
             | NextValue(_) | Aggref(_) | WindowFunc(_) | Func(_) | Case(_) => true,
             CoerceToDomain(c) => self.is_simple(&c.arg, node),
@@ -505,6 +507,92 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             self.expr(a, true);
         }
+        self.buf.push(')');
+    }
+
+    /// The JsonExpr arm of `get_rule_expr`.
+    fn json_expr(&mut self, j: &JsonExpr, showimplicit: bool) {
+        use crate::jsondeparse as jd;
+        use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op};
+        self.buf.push_str(jd::op_name(j.op));
+        self.expr(&j.formatted_expr, showimplicit);
+        self.buf.push_str(", ");
+        match &j.path_spec {
+            Expr::Const(c) => self.constant(c, -1),
+            e => self.expr(e, showimplicit),
+        }
+        if !j.passing_values.is_empty() {
+            self.buf.push_str(" PASSING ");
+            for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(v, showimplicit);
+                let _ = write!(self.buf, " AS {}", quote(n));
+            }
+        }
+        if j.op != Op::Exists || j.returning.typid != types::typoid::BOOL {
+            let tn = self.type_name(j.returning.typid, j.returning.typmod);
+            self.buf
+                .push_str(&jd::returning(&j.returning, &tn, j.op == Op::Query));
+        }
+        self.buf.push_str(&jd::expr_options(j));
+        let default = if j.op != Op::Exists {
+            B::Null
+        } else {
+            B::False
+        };
+        for (b, on) in [(&j.on_empty, "EMPTY"), (&j.on_error, "ERROR")] {
+            if let Some(b) = b
+                && b.btype != default
+            {
+                self.buf.push_str(jd::behavior_name(b.btype));
+                if b.btype == B::Default
+                    && let Some(e) = &b.expr
+                {
+                    self.expr(e, false);
+                }
+                let _ = write!(self.buf, " ON {on}");
+            }
+        }
+        self.buf.push(')');
+    }
+
+    /// `get_json_constructor`.
+    fn json_constructor(&mut self, c: &JsonConstructorExpr) {
+        use crate::jsondeparse as jd;
+        let tn = self.type_name(c.returning.typid, c.returning.typmod);
+        let opts = jd::ctor_options(c, &tn);
+        if matches!(c.ctype, JsonCtorType::ObjectAgg | JsonCtorType::ArrayAgg) {
+            let name = jd::ctor_name(c.ctype);
+            let obj = c.ctype == JsonCtorType::ObjectAgg;
+            match c.func.as_ref() {
+                Some(Expr::Aggref(a)) => self.aggref_opts(a, Some(name), &opts, obj),
+                Some(Expr::WindowFunc(w)) => self.window_func_opts(w, Some(name), &opts, obj),
+                _ => self.buf.push_str("(json aggregate)"),
+            }
+            return;
+        }
+        let _ = write!(self.buf, "{}(", jd::ctor_name(c.ctype));
+        if c.ctype == JsonCtorType::ArrayQuery {
+            // ponytail: the original subquery isn't kept, so the executable
+            // COALESCE form is shown.
+            if let Some(f) = &c.func {
+                self.expr(f, true);
+            }
+        }
+        for (i, a) in c.args.iter().enumerate() {
+            if i > 0 {
+                self.buf
+                    .push_str(if c.ctype == JsonCtorType::Object && i % 2 == 1 {
+                        " : "
+                    } else {
+                        ", "
+                    });
+            }
+            self.expr(a, true);
+        }
+        self.buf.push_str(&opts);
         self.buf.push(')');
     }
 
@@ -783,6 +871,25 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
+            Expr::JsonValueExpr(j) => {
+                self.expr(&j.raw_expr, false);
+                self.buf.push_str(&crate::jsondeparse::format(&j.format));
+            }
+            Expr::JsonConstructor(c) => self.json_constructor(c),
+            Expr::JsonExpr(j) => self.json_expr(j, showimplicit),
+            Expr::JsonIsPredicate(p) => {
+                if !self.pretty.paren {
+                    self.buf.push('(');
+                }
+                self.expr_paren(&p.expr, true, e);
+                self.buf.push_str(&crate::jsondeparse::is_json_suffix(
+                    p.item_type,
+                    p.unique_keys,
+                ));
+                if !self.pretty.paren {
+                    self.buf.push(')');
+                }
+            }
             Expr::FieldSelect(fs) => {
                 let need = !matches!(fs.arg, Expr::SubscriptingRef(_) | Expr::FieldSelect(_));
                 if need {
@@ -827,6 +934,7 @@ fn looks_like_function(e: &Expr) -> bool {
     match e {
         Expr::Func(f) => f.funcformat == CoercionForm::ExplicitCall,
         Expr::Coalesce(_)
+        | Expr::JsonConstructor(_)
         | Expr::MinMax(_)
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)

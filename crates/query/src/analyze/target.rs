@@ -34,6 +34,21 @@ fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
             .or_else(|| figure_colname_internal(&ind.arg)),
         Node::FuncCall(f) => s(f.funcname.last().unwrap(), 2),
         Node::MergeSupportFunc(_) => s("merge_action", 2),
+        Node::JsonObjectConstructor(_) => s("json_object", 2),
+        Node::JsonArrayConstructor(_) | Node::JsonArrayQueryConstructor(_) => s("json_array", 2),
+        Node::JsonArrayAgg(_) => s("json_arrayagg", 2),
+        Node::JsonObjectAgg(_) => s("json_objectagg", 2),
+        Node::JsonParseExpr(_) => s("json", 2),
+        Node::JsonScalarExpr(_) => s("json_scalar", 2),
+        Node::JsonSerializeExpr(_) => s("json_serialize", 2),
+        Node::JsonFuncExpr(f) => s(
+            match f.op {
+                ast::JsonExprOp::Exists => "json_exists",
+                ast::JsonExprOp::Query => "json_query",
+                _ => "json_value",
+            },
+            2,
+        ),
         Node::AExpr(a) if a.kind == ast::AExprKind::Nullif => s("nullif", 2),
         Node::TypeCast(tc) => match figure_colname_internal(&tc.arg) {
             Some(r) if r.1 > 1 => Some(r),

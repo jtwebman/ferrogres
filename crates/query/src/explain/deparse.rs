@@ -406,7 +406,23 @@ impl<'a> Ex<'a> {
 
     /// `get_agg_expr`.
     fn aggref(&self, buf: &mut String, a: &Aggref, ctx: &'a Plan, lvl: usize, prefix: bool) {
-        let _ = write!(buf, "{}(", self.func_name(a.aggfnoid));
+        self.aggref_opts(buf, a, ctx, lvl, prefix, None, "", false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aggref_opts(
+        &self,
+        buf: &mut String,
+        a: &Aggref,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        funcname: Option<&str>,
+        options: &str,
+        is_json_objectagg: bool,
+    ) {
+        let fname = funcname.map_or_else(|| self.func_name(a.aggfnoid), str::to_string);
+        let _ = write!(buf, "{fname}(");
         if !a.aggdistinct.is_empty() {
             buf.push_str("DISTINCT ");
         }
@@ -415,18 +431,85 @@ impl<'a> Ex<'a> {
         } else {
             for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                 if i > 0 {
-                    buf.push_str(", ");
+                    if is_json_objectagg {
+                        if i > 1 {
+                            break;
+                        }
+                        buf.push_str(" : ");
+                    } else {
+                        buf.push_str(", ");
+                    }
                 }
                 self.expr(buf, &t.expr, ctx, lvl, prefix, true);
             }
         }
         // ponytail: an aggregate's ORDER BY isn't shown.
+        buf.push_str(options);
         buf.push(')');
         if let Some(f) = &a.aggfilter {
             buf.push_str(" FILTER (WHERE ");
             self.expr(buf, f, ctx, lvl, prefix, false);
             buf.push(')');
         }
+    }
+
+    /// `get_json_constructor`.
+    fn json_constructor(
+        &self,
+        buf: &mut String,
+        c: &JsonConstructorExpr,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+    ) {
+        use crate::jsondeparse as jd;
+        let tn = self.type_name(c.returning.typid, c.returning.typmod);
+        let opts = jd::ctor_options(c, &tn);
+        if matches!(c.ctype, JsonCtorType::ObjectAgg | JsonCtorType::ArrayAgg) {
+            let name = jd::ctor_name(c.ctype);
+            let obj = c.ctype == JsonCtorType::ObjectAgg;
+            // setrefs replaced the aggregate by a reference to the node computing it.
+            let mut f = c.func.as_ref();
+            let mut def = None;
+            if let Some(Expr::Var(v)) = f {
+                def = Some(self.resolve(v.varno, v.varattno, ctx, lvl));
+                f = None;
+            }
+            match (f, def) {
+                (Some(Expr::Aggref(a)), _) => {
+                    self.aggref_opts(buf, a, ctx, lvl, prefix, Some(name), &opts, obj)
+                }
+                (Some(Expr::WindowFunc(w)), _) => {
+                    self.window_func_opts(buf, w, ctx, lvl, prefix, Some(name), &opts, obj)
+                }
+                (_, Some(Def::Aggref(a, ctx, lvl))) => {
+                    self.aggref_opts(buf, a, ctx, lvl, prefix, Some(name), &opts, obj)
+                }
+                (_, Some(Def::Window(w, ctx, lvl))) => {
+                    self.window_func_opts(buf, w, ctx, lvl, prefix, Some(name), &opts, obj)
+                }
+                _ => buf.push_str("(json aggregate)"),
+            }
+            return;
+        }
+        let _ = write!(buf, "{}(", jd::ctor_name(c.ctype));
+        if c.ctype == JsonCtorType::ArrayQuery
+            && let Some(f) = &c.func
+        {
+            self.expr(buf, f, ctx, lvl, prefix, true);
+        }
+        for (i, a) in c.args.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(if c.ctype == JsonCtorType::Object && i % 2 == 1 {
+                    " : "
+                } else {
+                    ", "
+                });
+            }
+            self.expr(buf, a, ctx, lvl, prefix, true);
+        }
+        buf.push_str(&opts);
+        buf.push(')');
     }
 
     /// `get_windowfunc_expr`.
@@ -438,12 +521,33 @@ impl<'a> Ex<'a> {
         lvl: usize,
         prefix: bool,
     ) {
-        let _ = write!(buf, "{}(", self.func_name(w.winfnoid));
+        self.window_func_opts(buf, w, ctx, lvl, prefix, None, "", false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn window_func_opts(
+        &self,
+        buf: &mut String,
+        w: &WindowFunc,
+        ctx: &'a Plan,
+        lvl: usize,
+        prefix: bool,
+        funcname: Option<&str>,
+        options: &str,
+        is_json_objectagg: bool,
+    ) {
+        let fname = funcname.map_or_else(|| self.func_name(w.winfnoid), str::to_string);
+        let _ = write!(buf, "{fname}(");
         if w.winstar {
             buf.push('*');
+        } else if is_json_objectagg {
+            self.expr(buf, &w.args[0], ctx, lvl, prefix, true);
+            buf.push_str(" : ");
+            self.expr(buf, &w.args[1], ctx, lvl, prefix, true);
         } else {
             self.list(buf, &w.args, ctx, lvl, prefix);
         }
+        buf.push_str(options);
         buf.push(')');
         if let Some(f) = &w.aggfilter {
             buf.push_str(" FILTER (WHERE ");
@@ -749,6 +853,65 @@ impl<'a> Ex<'a> {
             }
             Expr::SubLink(_) => buf.push_str("(SubLink)"),
             Expr::MergeSupportFunc(_) => buf.push_str("MERGE_ACTION()"),
+            Expr::JsonValueExpr(j) => {
+                self.expr(buf, &j.raw_expr, ctx, lvl, prefix, false);
+                buf.push_str(&crate::jsondeparse::format(&j.format));
+            }
+            Expr::JsonConstructor(c) => self.json_constructor(buf, c, ctx, lvl, prefix),
+            Expr::JsonExpr(j) => {
+                use crate::jsondeparse as jd;
+                use parser::ast::{JsonBehaviorType as B, JsonExprOp as Op};
+                buf.push_str(jd::op_name(j.op));
+                self.expr(buf, &j.formatted_expr, ctx, lvl, prefix, showimplicit);
+                buf.push_str(", ");
+                match &j.path_spec {
+                    Expr::Const(c) => self.constant(buf, c, -1),
+                    e => self.expr(buf, e, ctx, lvl, prefix, showimplicit),
+                }
+                if !j.passing_values.is_empty() {
+                    buf.push_str(" PASSING ");
+                    for (i, (n, v)) in j.passing_names.iter().zip(&j.passing_values).enumerate() {
+                        if i > 0 {
+                            buf.push_str(", ");
+                        }
+                        self.expr(buf, v, ctx, lvl, prefix, showimplicit);
+                        let _ = write!(buf, " AS {}", quote(n));
+                    }
+                }
+                if j.op != Op::Exists || j.returning.typid != types::typoid::BOOL {
+                    let tn = self.type_name(j.returning.typid, j.returning.typmod);
+                    buf.push_str(&jd::returning(&j.returning, &tn, j.op == Op::Query));
+                }
+                buf.push_str(&jd::expr_options(j));
+                let default = if j.op != Op::Exists {
+                    B::Null
+                } else {
+                    B::False
+                };
+                for (b, on) in [(&j.on_empty, "EMPTY"), (&j.on_error, "ERROR")] {
+                    if let Some(b) = b
+                        && b.btype != default
+                    {
+                        buf.push_str(jd::behavior_name(b.btype));
+                        if b.btype == B::Default
+                            && let Some(e) = &b.expr
+                        {
+                            self.expr(buf, e, ctx, lvl, prefix, false);
+                        }
+                        let _ = write!(buf, " ON {on}");
+                    }
+                }
+                buf.push(')');
+            }
+            Expr::JsonIsPredicate(p) => {
+                buf.push('(');
+                self.expr(buf, &p.expr, ctx, lvl, prefix, true);
+                buf.push_str(&crate::jsondeparse::is_json_suffix(
+                    p.item_type,
+                    p.unique_keys,
+                ));
+                buf.push(')');
+            }
             Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
         }
     }

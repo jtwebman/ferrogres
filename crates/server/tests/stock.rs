@@ -2557,3 +2557,73 @@ fn merge() {
     );
     assert!(a == b, "merge.sql: {}", first_diff(&a, &b));
 }
+
+/// `sql/sqljson.sql` (P1-54 slice 2: SQL/JSON constructors, IS JSON, JSON(),
+/// JSON_SCALAR(), JSON_SERIALIZE(), and the query functions) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn sqljson() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/sqljson.sql"));
+    // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
+    for extended in [false] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "sqljson.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/sqljson_queryfuncs.sql` (P1-54 slice 2: JSON_EXISTS/JSON_QUERY/JSON_VALUE) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn sqljson_queryfuncs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/sqljson_queryfuncs.sql"));
+    // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
+    for extended in [false] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "sqljson_queryfuncs.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

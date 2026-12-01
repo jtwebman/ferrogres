@@ -95,6 +95,7 @@ mod grantcmds;
 mod indexcmds;
 mod inherit;
 mod inline;
+mod jsondeparse;
 mod likeclause;
 pub mod nodes;
 pub mod opcmds;

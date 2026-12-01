@@ -608,6 +608,40 @@ fn populate_field(
     populate_composite(io, typid, js, default).map(Some)
 }
 
+/// `json_populate_type` for a jsonb value (SQL/JSON coercion). With
+/// `omit_quotes` a scalar string is taken without its quotes.
+pub fn json_populate_type(
+    io: &IoCx,
+    v: &Jv,
+    typid: Oid,
+    typmod: i32,
+    omit_quotes: bool,
+) -> Result<Option<Datum>> {
+    // populate_scalar sees a string without its quotes (OMIT QUOTES), or a
+    // scalar as the text of its jsonb (a binary JsonbValue).
+    if omit_quotes {
+        return typeio::input(io, typid, &jsonb::unquote(v), typmod).map(Some);
+    }
+    if v.is_scalar() {
+        let cat = io.cat;
+        let base = cat.base_type(typid);
+        if cat.element_type(base) != 0 {
+            return Err(error!(
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "expected JSON array"
+            ));
+        }
+        if base == RECORD || cat.typ(base).is_some_and(|t| t.typtype == b'c') {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot call populate_composite on a scalar"
+            ));
+        }
+        return typeio::input(io, typid, &jsonb::to_string(v), typmod).map(Some);
+    }
+    populate_field(io, typid, typmod, "", &Js::V(v.clone()), None)
+}
+
 fn malformed_array() -> PgError {
     error!(
         sqlstate::INVALID_TEXT_REPRESENTATION,

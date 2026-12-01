@@ -366,7 +366,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .to_ascii_lowercase()
                 .replace(['-', '_'], "");
             match enc.as_str() {
-                "utf8" | "unicode" | "sqlascii" => Ok(Some(text(b.to_vec()))),
+                "utf8" | "unicode" | "sqlascii" => {
+                    types::verify_utf8(b)?;
+                    Ok(Some(text(b.to_vec())))
+                }
                 "latin1" | "iso88591" => {
                     let s: String = b.iter().map(|&c| c as char).collect();
                     Ok(Some(text(s.into_bytes())))
@@ -374,6 +377,25 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 _ => Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
                     "invalid source encoding name \"%s\"",
+                    String::from_utf8_lossy(bytes(&a[1])).trim_end_matches('\0')
+                )),
+            }
+        }),
+        // matches src/backend/utils/mb/mbutils.c pg_convert_to
+        "pg_convert_to" => Scalar(|_, a| {
+            let (b, enc) = (
+                bytes(&a[0]),
+                String::from_utf8_lossy(bytes(&a[1])).to_string(),
+            );
+            let enc = enc
+                .trim_end_matches('\0')
+                .to_ascii_lowercase()
+                .replace(['-', '_'], "");
+            match enc.as_str() {
+                "utf8" | "unicode" | "sqlascii" => Ok(Some(text(b.to_vec()))),
+                _ => Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "invalid destination encoding name \"%s\"",
                     String::from_utf8_lossy(bytes(&a[1])).trim_end_matches('\0')
                 )),
             }
