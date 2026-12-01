@@ -1170,7 +1170,24 @@ impl ParseState<'_> {
         }
         if composite {
             if outs.iter().any(|o| super::coerce::is_polymorphic(o.1)) {
-                return Err(self.pos(not_supported("polymorphic OUT parameters"), e.location()));
+                // resolve_polymorphic_tupdesc: from the actual arguments.
+                let Expr::Func(f) = e else {
+                    return Err(self.pos(not_supported("polymorphic OUT parameters"), e.location()));
+                };
+                let args = crate::exec::expr::expand_function_arguments(cat, f)?;
+                let actual: Vec<Oid> = args.iter().map(Expr::typ).collect();
+                let declared = cat
+                    .proc(f.funcid)
+                    .map_or(Vec::new(), |p| p.proargtypes.clone());
+                for o in &mut outs {
+                    if super::coerce::is_polymorphic(o.1) {
+                        o.1 = self.cx.enforce_generic_type_consistency(
+                            &actual,
+                            &mut declared.clone(),
+                            o.1,
+                        )?;
+                    }
+                }
             }
             return Ok(outs
                 .into_iter()

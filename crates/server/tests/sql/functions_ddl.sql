@@ -22,6 +22,9 @@ create function tab(lim int) returns table (x int, y text) language sql as 'sele
 select * from tab(2);
 create function outs(in i int, out d int, out s text) language sql as 'select i * 2, i::text';
 select * from outs(4);
+create function polyout(anyelement, out a anyelement, out b int) language sql as 'select $1, 2';
+select * from polyout(42);
+select * from polyout('x'::text);
 create function voidf() returns void language sql as 'select 1';
 select voidf();
 create function coerced() returns numeric language sql as 'select 1::int';
