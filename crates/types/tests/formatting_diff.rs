@@ -397,6 +397,143 @@ fn random_against_stock() {
         );
     }
 
+    // edge cases: overflow paths (wrapping in C) and extreme values
+    {
+        let cfg = DateTimeConfig::from_gucs(
+            tzdb.clone(),
+            AbbrevTable::default_set(),
+            "ISO, MDY",
+            "postgres",
+            "UTC",
+        );
+        query(&mut c, "set timezone = 'UTC'");
+        let ivs = [
+            "178000000 years",
+            "-178000000 years -11 mons",
+            "-2147483648 days",
+            "2147483647 days -2562047788 hours",
+        ];
+        for i in ivs {
+            let pic = "IYYY IW IDDD J WW W YYYY Y,YYY CC Q RM DDD DD MM HH HH24 SSSS FF6 THth";
+            let iv = interval_in(i, -1, &cfg).unwrap();
+            check(
+                format!("to_char({i}::interval)"),
+                opt_text(interval_to_char(iv, pic.as_bytes())),
+                query(
+                    &mut c,
+                    &format!("select to_char({}::interval, {})", lit(i), lit(pic)),
+                ),
+            );
+        }
+        let parse = [
+            ("99999999999", "FMYYYY"),
+            ("2147483647", "FMJ"),
+            ("2147483647", "FMIW"),
+            ("-2147483648 1", "FMIW ID"),
+            ("2000 2147483647", "YYYY FMDDD"),
+            ("2147483647", "FMDDD"),
+            ("2000 2147483647", "YYYY FMMS"),
+            ("2000 999999999", "YYYY FMUS"),
+            ("1,999999", "Y,YYY"),
+            ("2147483,647", "Y,YYY"),
+            ("99999999999999999999,000", "Y,YYY"),
+            ("2147483647", "FMCC"),
+            ("-2147483648", "FMCC"),
+            ("2147483647 47", "FMCC YY"),
+            ("-2147483647 47 BC", "FMCC YY BC"),
+            ("2000 -2147483648", "YYYY FMWW"),
+            ("2000 2147483647", "YYYY FMW"),
+            ("2000 -5", "IYYY FMIDDD"),
+            ("2147483647", "FMIYYY"),
+            ("1 -2147483648", "IYYY FMIW"),
+            ("13 PM", "HH PM"),
+            ("2020 99999999999999999999", "YYYY FMDD"),
+            ("12:00 +16", "HH24:MI TZH"),
+            ("12:00 -15:59", "HH24:MI OF"),
+            ("12:00 PST", "HH24:MI TZ"),
+            ("12:00 xyz", "HH24:MI TZ"),
+            ("2020-01-01 12:00 America/New_York", "YYYY-MM-DD HH24:MI TZ"),
+        ];
+        for (s, p) in parse {
+            check(
+                format!("to_timestamp({s:?}, {p:?})"),
+                to_timestamp(s.as_bytes(), p.as_bytes(), &cfg)
+                    .and_then(|v| timestamptz_out(v, &cfg))
+                    .unwrap_or_else(err),
+                query(
+                    &mut c,
+                    &format!("select to_timestamp({}, {})", lit(s), lit(p)),
+                ),
+            );
+        }
+        let nums: &[(&str, &str)] = &[
+            ("1e300", "9.99EEEE"),
+            ("1e300", "9999"),
+            ("1e-300", "9.99999999999999999999999EEEE"),
+            ("12", "9V99999999999999999999"),
+            ("2147483647", "V9"),
+            ("12", "9V9999999999"),
+            ("-0", "9.99"),
+            ("0.5", "9"),
+            ("2.5", "9"),
+            ("1e15", "9999999999999999.99"),
+        ];
+        for (v, p) in nums {
+            let q = |t: &str| format!("select to_char({}::{t}, {})", lit(v), lit(p));
+            let f = float8in(v).unwrap();
+            check(
+                format!("to_char({v}::float8, {p:?})"),
+                text(float8_to_char(f, p.as_bytes())),
+                query(&mut c, &q("float8")),
+            );
+            if let Ok(f) = float4in(v) {
+                check(
+                    format!("to_char({v}::float4, {p:?})"),
+                    text(float4_to_char(f, p.as_bytes())),
+                    query(&mut c, &q("float4")),
+                );
+            }
+            let num = numeric_in(v, -1).unwrap();
+            check(
+                format!("to_char({v}::numeric, {p:?})"),
+                text(numeric_to_char(&num, p.as_bytes())),
+                query(&mut c, &q("numeric")),
+            );
+            if let Ok(i) = int8in(v) {
+                check(
+                    format!("to_char({v}::int8, {p:?})"),
+                    text(int8_to_char(i, p.as_bytes())),
+                    query(&mut c, &q("int8")),
+                );
+            }
+            if let Ok(i) = int4in(v) {
+                check(
+                    format!("to_char({v}::int4, {p:?})"),
+                    text(int4_to_char(i, p.as_bytes())),
+                    query(&mut c, &q("int4")),
+                );
+            }
+        }
+        for (s, p) in [
+            ("12345678901234567890123", "99999999999999999999999V99"),
+            ("", "9"),
+            (" ", "9"),
+            ("1", "S"),
+            ("MMMM", "RN"),
+            ("1.2.3", "9.9.9"),
+            ("<12>", "99PR"),
+        ] {
+            check(
+                format!("to_number({s:?}, {p:?})"),
+                opt_text(
+                    numeric_to_number(s.as_bytes(), p.as_bytes())
+                        .map(|o| o.map(|b| numeric_out(&b).into_bytes())),
+                ),
+                query(&mut c, &format!("select to_number({}, {})", lit(s), lit(p))),
+            );
+        }
+    }
+
     // dates and times, per zone
     for zone in ZONES {
         query(&mut c, &format!("set timezone = {}", lit(zone)));
