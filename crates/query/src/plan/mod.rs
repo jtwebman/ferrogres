@@ -40,6 +40,8 @@
 //! needs it); keep `Plan` free of executor state so costs can be added as
 //! fields.
 
+pub mod cost;
+
 use crate::analyze::BTREE_AM_OID;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
@@ -60,6 +62,53 @@ pub struct Planned {
     pub ctes: Vec<Plan>,
     /// The number of `RecursiveUnion` working tables.
     pub nworktables: usize,
+    /// Per materialized WITH query: its plan name and query level.
+    pub cte_info: Vec<(String, usize)>,
+    /// What EXPLAIN shows of each query level, in the order the levels
+    /// were planned (the statement's own level is last).
+    pub levels: Vec<Level>,
+}
+
+/// One query level as EXPLAIN names it: its range table entries and the
+/// WITH queries it materializes.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Level {
+    pub rtes: Vec<RteName>,
+    /// Indexes into [`Planned::ctes`].
+    pub ctes: Vec<usize>,
+}
+
+/// A range table entry's names (what ruleutils reads of it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RteName {
+    /// The alias, else `eref`'s name; `None` for an unnamed join.
+    pub refname: Option<String>,
+    pub colnames: Vec<String>,
+    /// The table of a relation entry, else 0.
+    pub relid: storage::Oid,
+    /// The WITH query a CTE entry reads.
+    pub ctename: Option<String>,
+}
+
+impl RteName {
+    fn of(rte: &RangeTblEntry) -> RteName {
+        RteName {
+            refname: match (&rte.alias, &rte.kind) {
+                (Some(a), _) => Some(a.aliasname.clone()),
+                (None, RteKind::Join { .. }) => None,
+                (None, _) => Some(rte.eref.aliasname.clone()),
+            },
+            colnames: rte.eref.colnames.clone(),
+            relid: match rte.kind {
+                RteKind::Relation { relid, .. } => relid,
+                _ => 0,
+            },
+            ctename: match &rte.kind {
+                RteKind::Cte { ctename, .. } => Some(ctename.clone()),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// How a reference to a WITH item is planned.
@@ -91,6 +140,15 @@ struct Glob<'a> {
     /// The next query planned is this recursive WITH item's (its working
     /// table).
     recursive: Option<usize>,
+    cte_info: Vec<(String, usize)>,
+    /// Finished query levels, and per level being planned the WITH
+    /// queries it materializes.
+    done_levels: Vec<Level>,
+    level_ctes: Vec<Vec<usize>>,
+    /// `subplanNames`.
+    subplan_names: Vec<String>,
+    /// Subplans made so far (orders InitPlans).
+    nsubplans: usize,
 }
 
 impl Glob<'_> {
@@ -121,6 +179,18 @@ impl Glob<'_> {
         })
     }
 
+    /// `choose_plan_name` (planner.c).
+    fn choose_plan_name(&mut self, name: &str, always_number: bool) -> String {
+        let mut chosen = name.to_string();
+        let mut n = 0;
+        while always_number && n == 0 || self.subplan_names.contains(&chosen) {
+            n += 1;
+            chosen = format!("{name}_{n}");
+        }
+        self.subplan_names.push(chosen.clone());
+        chosen
+    }
+
     fn new_param(&mut self) -> usize {
         self.nparams += 1;
         self.nparams - 1
@@ -145,8 +215,13 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
         ctes: Vec::new(),
         nworktables: 0,
         recursive: None,
+        cte_info: Vec::new(),
+        done_levels: Vec::new(),
+        level_ctes: Vec::new(),
+        subplan_names: Vec::new(),
+        nsubplans: 0,
     };
-    let plan = plan_query(&mut g, q)?;
+    let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
         plan,
         nparams: g.nparams,
@@ -156,27 +231,40 @@ pub fn plan(cat: &CatalogSnapshot, q: &Query) -> Result<Planned> {
             .map(|c| c.expect("planned CTE"))
             .collect(),
         nworktables: g.nworktables,
+        cte_info: g.cte_info,
+        levels: g.done_levels,
     })
 }
 
-/// Plan `q` as a new query level.
-fn plan_query(g: &mut Glob, q: &Query) -> Result<Plan> {
+/// Plan `q` as a new query level: its plan and its index in
+/// [`Planned::levels`].
+fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.levels.push(Vec::new());
     g.cte_levels.push(Vec::new());
+    g.level_ctes.push(Vec::new());
     let r = plan_level(g, q);
     g.cte_levels.pop();
     g.levels.pop();
-    r
+    let ctes = g.level_ctes.pop().unwrap_or_default();
+    g.done_levels.push(Level {
+        rtes: q.rtable.iter().map(RteName::of).collect(),
+        ctes,
+    });
+    Ok((r?, g.done_levels.len() - 1))
 }
 
-/// Plan `q` one level below the current one: its plan and the values it
-/// needs from the current level (its `plan_params`).
-fn plan_child(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<(Expr, usize)>)> {
+/// A planned subquery: its plan, `plan_params` and level index.
+type Child = (Plan, Vec<(Expr, usize)>, usize);
+
+/// Plan `q` one level below the current one: its plan, the values it
+/// needs from the current level (its `plan_params`) and its level index.
+fn plan_child(g: &mut Glob, q: &Query) -> Result<Child> {
     let cur = g.level();
     let saved = std::mem::take(&mut g.levels[cur]);
     let r = plan_query(g, q);
     let pp = std::mem::replace(&mut g.levels[cur], saved);
-    Ok((r?, pp))
+    let (p, level) = r?;
+    Ok((p, pp, level))
 }
 
 /// `contain_volatile_functions` over a whole query tree.
@@ -229,10 +317,57 @@ fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
             },
         ));
         g.recursive = wt;
-        let (p, _) = plan_child(g, &cte.query)?;
+        let name = g.choose_plan_name(&cte.ctename, false);
+        let (p, _, level) = plan_child(g, &cte.query)?;
         g.ctes[id] = Some(p);
+        g.cte_info.push((name, level));
+        g.level_ctes[cur].push(id);
     }
     Ok(())
+}
+
+/// `subquery_planner`'s HAVING clauses without aggregates, volatile
+/// functions or subqueries are WHERE clauses (also kept in HAVING if there
+/// is no GROUP BY).
+fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
+    fn keep(cat: &CatalogSnapshot, e: &Expr) -> bool {
+        let volatile = |f: storage::Oid| cat.proc(f).is_some_and(|p| p.provolatile == b'v');
+        match e {
+            Expr::Aggref(_) | Expr::SubLink(_) | Expr::SubPlan(_) => return true,
+            Expr::Func(f) if volatile(f.funcid) => return true,
+            Expr::Op(o) if volatile(o.opfuncid) => return true,
+            _ => {}
+        }
+        e.children().into_iter().any(|c| keep(cat, c))
+    }
+    let Some(h) = q.having_qual.take() else {
+        return;
+    };
+    let mut cs = Vec::new();
+    conjuncts(h, &mut cs);
+    let (stay, moved): (Vec<Expr>, Vec<Expr>) = cs.into_iter().partition(|c| keep(cat, c));
+    let and = |mut v: Vec<Expr>| match v.len() {
+        0 => None,
+        1 => v.pop(),
+        _ => Some(Expr::Bool(BoolExpr {
+            boolop: BoolExprType::And,
+            args: v,
+            location: Loc(-1),
+        })),
+    };
+    let mut having = stay;
+    if q.group_clause.is_empty() {
+        having.extend(moved.iter().cloned());
+    }
+    if !moved.is_empty() {
+        let mut w = Vec::new();
+        if let Some(old) = q.jointree.quals.take() {
+            conjuncts(old, &mut w);
+        }
+        w.extend(moved);
+        q.jointree.quals = and(w);
+    }
+    q.having_qual = and(having);
 }
 
 /// Replace references to outer query levels in `e` by parameters (not
@@ -275,7 +410,9 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         return Ok(());
     };
     let ctes_start = g.ctes.len();
-    let (plan, pp) = plan_child(g, &s.subselect)?;
+    let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
+    let (plan, pp, level) = plan_child(g, &s.subselect)?;
+    g.nsubplans += 1;
     let ctes = ctes_start..g.ctes.len();
     let mut ids = HashMap::new();
     let mut param_ids = Vec::new();
@@ -313,11 +450,26 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         args,
         ctes,
         first_col_type: s.subselect.target_list.first().map_or(0, |t| t.expr.typ()),
+        plan_name,
+        plan_id: g.nsubplans,
+        level,
         typ: s.typ,
         typmod: s.typmod,
         collid: s.collid,
     }));
     Ok(())
+}
+
+/// `sublinktype_to_string` (subselect.c).
+fn sublink_type_name(t: SubLinkType) -> &'static str {
+    match t {
+        SubLinkType::Exists => "exists",
+        SubLinkType::All => "all",
+        SubLinkType::Any => "any",
+        SubLinkType::RowCompare => "rowcompare",
+        SubLinkType::Expr => "expr",
+        SubLinkType::Array => "array",
+    }
 }
 
 /// The leftmost leaf of a set operation tree.
@@ -351,6 +503,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
             rte.kind = RteKind::Subquery(Box::new(cq));
         }
     }
+    having_to_where(g.cat, &mut q);
     for e in q.exprs_mut() {
         replace_correlation(g, e);
     }
@@ -380,6 +533,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<Plan> {
                 ncols: op.col_types.len(),
                 child: Box::new(body),
                 qual: Vec::new(),
+                level: None,
             })),
         }
     } else {
@@ -772,9 +926,14 @@ impl Planner<'_, '_> {
             .collect();
         let mut vars: Vec<&Var> = Vec::new();
         for v in upper.iter().flat_map(|e| e.vars()) {
-            if !vars
-                .iter()
-                .any(|x| x.varno == v.varno && x.varattno == v.varattno)
+            // A grouped column is read as its group key (upper_expr).
+            let grouped = groups.iter().any(|g| {
+                matches!(g, Expr::Var(x) if x.varno == v.varno && x.varattno == v.varattno && x.varlevelsup == v.varlevelsup)
+            });
+            if !grouped
+                && !vars
+                    .iter()
+                    .any(|x| x.varno == v.varno && x.varattno == v.varattno)
             {
                 vars.push(v);
             }
@@ -913,12 +1072,15 @@ impl Planner<'_, '_> {
                     qual,
                 },
                 RteKind::Subquery(sub) => {
-                    let (child, pp) = plan_child(self.g, sub)?;
+                    self.g
+                        .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
+                    let (child, pp, level) = plan_child(self.g, sub)?;
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
                         child: Box::new(child),
                         qual,
+                        level: Some(level),
                     };
                     return Ok((plan, pp.into_iter().map(|(e, id)| (id, e)).collect()));
                 }
@@ -971,15 +1133,17 @@ impl Planner<'_, '_> {
     /// A set operation child's rows in the parent's column types
     /// (`recurse_set_operations` + `generate_setop_tlist`).
     fn set_op_child(&mut self, c: &SetOpChild, tlist: &[Expr]) -> Result<Plan> {
-        let (child, ncols) = match c {
+        let (child, ncols, level) = match c {
             SetOpChild::Leaf(rti) => {
                 let RteKind::Subquery(sq) = &self.q.rte(*rti).kind else {
                     unreachable!("set operation leaf is not a subquery")
                 };
-                let (p, _) = plan_child(self.g, sq)?;
-                (p, sq.target_list.iter().filter(|t| !t.resjunk).count())
+                self.g.choose_plan_name("setop", true);
+                let (p, _, level) = plan_child(self.g, sq)?;
+                let n = sq.target_list.iter().filter(|t| !t.resjunk).count();
+                (p, n, Some(level))
             }
-            SetOpChild::Op(o) => (self.set_op(o)?, o.col_types.len()),
+            SetOpChild::Op(o) => (self.set_op(o)?, o.col_types.len(), None),
         };
         Ok(Plan::Result {
             tlist: tlist.to_vec(),
@@ -989,6 +1153,7 @@ impl Planner<'_, '_> {
                 ncols,
                 child: Box::new(child),
                 qual: Vec::new(),
+                level,
             })),
         })
     }
@@ -1221,6 +1386,25 @@ impl Planner<'_, '_> {
             .collect();
         // pg's qsort is an insertion sort at these sizes: stable.
         active.sort_by(|a, b| common_prefix_cmp(&a.1, &b.1));
+        // name_active_windows: made-up names for EXPLAIN.
+        let mut names: Vec<String> = Vec::new();
+        let mut next = 1;
+        for (w, _) in &active {
+            let name = match &w.name {
+                Some(n) => n.clone(),
+                None => loop {
+                    let n = format!("w{next}");
+                    next += 1;
+                    if !active
+                        .iter()
+                        .any(|(x, _)| x.name.as_deref() == Some(n.as_str()))
+                    {
+                        break n;
+                    }
+                },
+            };
+            names.push(name);
+        }
         for (w, _) in &active {
             for (l, what, detail) in [
                 (
@@ -1281,7 +1465,7 @@ impl Planner<'_, '_> {
             qual,
             child,
         };
-        for (w, order) in active {
+        for ((w, order), name) in active.into_iter().zip(names) {
             let col = |sc: &SortGroupClause| {
                 let i = sort_group_col(&q.target_list, sc);
                 keys.iter().position(|&k| k == i).expect("window key")
@@ -1308,7 +1492,10 @@ impl Planner<'_, '_> {
                 ids: ids.clone(),
                 partition: sk(&mut w.partition_clause.iter())?,
                 order: sk(&mut w.order_clause.iter())?,
-                clause: Box::new(w.clone()),
+                clause: Box::new(WindowClause {
+                    name: Some(name),
+                    ..w.clone()
+                }),
                 layout: layout.clone(),
                 child: Box::new(plan),
             };

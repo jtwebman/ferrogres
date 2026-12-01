@@ -447,6 +447,11 @@ pub struct SubPlan {
     pub ctes: std::ops::Range<usize>,
     /// The type of the subquery's first output column.
     pub first_col_type: Oid,
+    /// EXPLAIN's name for it (`plan_name`), its creation order among the
+    /// statement's subplans, and its query level (`Planned::levels`).
+    pub plan_name: String,
+    pub plan_id: usize,
+    pub level: usize,
     pub typ: Oid,
     pub typmod: i32,
     pub collid: Oid,
@@ -1168,6 +1173,9 @@ pub enum Plan {
         ncols: usize,
         child: Box<Plan>,
         qual: Vec<Expr>,
+        /// `child`'s query level (`Planned::levels`); `None`: this one's
+        /// (a set operation's inner node).
+        level: Option<usize>,
     },
     /// With `params` (a LATERAL inner side), each outer row sets them
     /// (expressions over the outer row) and the inner side runs again.

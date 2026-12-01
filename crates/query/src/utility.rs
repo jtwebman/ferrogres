@@ -43,7 +43,9 @@ pub struct UtilityResult {
 
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
-    crate::funccmds::handles(stmt) || handles_table_utility(stmt)
+    matches!(stmt, Stmt::Explain(_))
+        || crate::funccmds::handles(stmt)
+        || handles_table_utility(stmt)
 }
 
 /// The table statements of [`handles_utility`].
@@ -90,6 +92,9 @@ fn command_name(stmt: &Stmt) -> &'static str {
 
 /// Run a table utility statement in `ctx.xact`.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if let Stmt::Explain(e) = stmt {
+        return crate::explain::explain(sql, e, ctx);
+    }
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
     }

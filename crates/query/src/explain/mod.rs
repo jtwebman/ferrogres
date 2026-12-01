@@ -1,4 +1,1624 @@
-//! EXPLAIN (src/backend/commands/explain.c): plan trees printed in
-//! text, XML, JSON or YAML.
+//! EXPLAIN (src/backend/commands/explain.c, explain_state.c): plan trees
+//! printed in text, XML, JSON or YAML, with the cost model's estimates
+//! ([`crate::plan::cost`]).
+//!
+//! Our plans have shapes stock's setrefs.c would simplify; EXPLAIN shows
+//! them as stock would: a projection `Result` over a node that can
+//! project is folded into that node (its quals become the node's Filter,
+//! or Join Filter of an inner join), and a Subquery Scan without quals is
+//! replaced by its subquery's plan (`trivial_subqueryscan`).
+//!
+//! ponytail: no EXPLAIN ANALYZE (needs executor instrumentation), no
+//! SETTINGS/GENERIC_PLAN output, no window frame clauses, no
+//! "hashed SubPlan".
 
+mod deparse;
 pub mod format;
+
+use crate::exec::typeio::IoCx;
+use crate::nodes::*;
+use crate::plan::Planned;
+use crate::plan::cost::{self, Est, Params, QualCost, clamp_row_est};
+use crate::utility::UtilityResult;
+use crate::{Column, QueryCtx};
+use catalog::{CatalogSnapshot, SearchPath};
+use deparse::{out_col, same_level_children};
+use errors::{Result, error, sqlstate};
+use format::{Format, Out};
+use parser::ast::{DefElem, ExplainStmt, JoinType, Node, RawStmt};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+/// The options of an `ExplainState`.
+#[derive(Clone, Debug)]
+pub struct Opts {
+    pub analyze: bool,
+    pub verbose: bool,
+    pub costs: bool,
+    pub buffers: bool,
+    pub wal: bool,
+    pub settings: bool,
+    pub generic: bool,
+    pub timing: bool,
+    pub summary: bool,
+    pub memory: bool,
+    pub serialize: bool,
+    pub io: bool,
+    pub format: Format,
+}
+
+/// define.c `defGetString`.
+fn def_string(d: &DefElem) -> Result<String> {
+    Ok(match &d.arg {
+        None => {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "%s requires a parameter", &d.defname
+            ));
+        }
+        Some(Node::Integer(i)) => i.to_string(),
+        Some(Node::Float(s) | Node::String(s)) => s.clone(),
+        Some(Node::Boolean(b)) => b.to_string(),
+        Some(_) => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "unrecognized node type in option \"%s\"", &d.defname
+            ));
+        }
+    })
+}
+
+/// define.c `defGetBoolean`.
+fn def_bool(d: &DefElem) -> Result<bool> {
+    match &d.arg {
+        None => return Ok(true),
+        Some(Node::Integer(0)) => return Ok(false),
+        Some(Node::Integer(1)) => return Ok(true),
+        Some(Node::Integer(_)) => {}
+        Some(_) => match def_string(d)?.to_ascii_lowercase().as_str() {
+            "true" | "on" => return Ok(true),
+            "false" | "off" => return Ok(false),
+            _ => {}
+        },
+    }
+    Err(error!(
+        sqlstate::SYNTAX_ERROR,
+        "%s requires a Boolean value", &d.defname
+    ))
+}
+
+/// `ParseExplainOptionList`.
+pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
+    let pos = |e: errors::PgError, loc: i32| {
+        if loc >= 0 {
+            e.position(parser::char_position(sql, loc as usize))
+        } else {
+            e
+        }
+    };
+    let mut o = Opts {
+        analyze: false,
+        verbose: false,
+        costs: true,
+        buffers: false,
+        wal: false,
+        settings: false,
+        generic: false,
+        timing: false,
+        summary: false,
+        memory: false,
+        serialize: false,
+        io: false,
+        format: Format::Text,
+    };
+    let (mut timing, mut buffers, mut summary) = (None, None, None);
+    for d in list {
+        let bad_value = |p: &str| {
+            pos(
+                error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "unrecognized value for %s option \"%s\": \"%s\"", "EXPLAIN", &d.defname, p
+                ),
+                d.location,
+            )
+        };
+        match d.defname.as_str() {
+            "analyze" => o.analyze = def_bool(d)?,
+            "verbose" => o.verbose = def_bool(d)?,
+            "costs" => o.costs = def_bool(d)?,
+            "buffers" => buffers = Some(def_bool(d)?),
+            "wal" => o.wal = def_bool(d)?,
+            "settings" => o.settings = def_bool(d)?,
+            "generic_plan" => o.generic = def_bool(d)?,
+            "timing" => timing = Some(def_bool(d)?),
+            "summary" => summary = Some(def_bool(d)?),
+            "memory" => o.memory = def_bool(d)?,
+            "io" => o.io = def_bool(d)?,
+            "serialize" => {
+                o.serialize = match &d.arg {
+                    None => true,
+                    Some(_) => match def_string(d)?.as_str() {
+                        "off" | "none" => false,
+                        "text" | "binary" => true,
+                        p => return Err(bad_value(p)),
+                    },
+                }
+            }
+            "format" => {
+                o.format = match def_string(d)?.as_str() {
+                    "text" => Format::Text,
+                    "xml" => Format::Xml,
+                    "json" => Format::Json,
+                    "yaml" => Format::Yaml,
+                    p => return Err(bad_value(p)),
+                }
+            }
+            _ => {
+                return Err(pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "unrecognized %s option \"%s\"", "EXPLAIN", &d.defname
+                    ),
+                    d.location,
+                ));
+            }
+        }
+    }
+    let requires = |what: &str| {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "EXPLAIN option %s requires ANALYZE", what
+        )
+    };
+    if o.wal && !o.analyze {
+        return Err(requires("WAL"));
+    }
+    o.timing = timing.unwrap_or(o.analyze);
+    o.buffers = buffers.unwrap_or(o.analyze);
+    if o.timing && !o.analyze {
+        return Err(requires("TIMING"));
+    }
+    if o.io && !o.analyze {
+        return Err(requires("IO"));
+    }
+    if o.serialize && !o.analyze {
+        return Err(requires("SERIALIZE"));
+    }
+    if o.generic && o.analyze {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "%s options %s and %s cannot be used together", "EXPLAIN", "ANALYZE", "GENERIC_PLAN"
+        ));
+    }
+    o.summary = summary.unwrap_or(o.analyze);
+    Ok(o)
+}
+
+/// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
+pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let opts = options(sql, &stmt.options)?;
+    if opts.analyze {
+        return Err(crate::analyze::not_supported("EXPLAIN ANALYZE"));
+    }
+    if !crate::handles(&stmt.query) {
+        return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
+    }
+    let raw = RawStmt {
+        stmt: (*stmt.query).clone(),
+        stmt_location: 0,
+        stmt_len: 0,
+    };
+    let start = std::time::Instant::now();
+    let prepared = crate::prepare(sql, &raw, ctx)?;
+    let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let params = Params::from_guc(&ctx.guc.guc());
+    let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
+    ex.out.begin();
+    ex.out.open_group("Query", None, true);
+    let top = prepared.plan.levels.len().saturating_sub(1);
+    ex.node(&prepared.plan.plan, top, None, None, true);
+    if opts.summary {
+        ex.out.float("Planning Time", Some("ms"), plan_ms, 3);
+    }
+    ex.out.close_group("Query", true);
+    ex.out.end();
+    let text = std::mem::take(&mut ex.out.buf);
+    let rows = if opts.format == Format::Text {
+        text.lines().map(|l| vec![Some(l.to_string())]).collect()
+    } else {
+        vec![vec![Some(text)]]
+    };
+    Ok(UtilityResult {
+        tag: "EXPLAIN".into(),
+        catalog: None,
+        notices: Vec::new(),
+        rows: Some((vec![result_column(&opts)], rows)),
+    })
+}
+
+/// `ExplainResultDesc`.
+fn result_column(o: &Opts) -> Column {
+    Column {
+        name: "QUERY PLAN".into(),
+        table_oid: 0,
+        column: 0,
+        type_oid: match o.format {
+            Format::Xml => 142,
+            Format::Json => 114,
+            _ => types::typoid::TEXT,
+        },
+        type_size: -1,
+        type_modifier: -1,
+    }
+}
+
+/// Whether stock makes `sp` an InitPlan (uncorrelated, and not a
+/// comparison with each subquery row).
+pub(crate) fn is_init_plan(sp: &SubPlan) -> bool {
+    sp.par_params.is_empty() && !matches!(sp.sub_link_type, SubLinkType::Any | SubLinkType::All)
+}
+
+/// The SubPlans in `e` (and in their arguments and test expressions).
+fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
+    if let Expr::SubPlan(sp) = e {
+        out.push(sp);
+    }
+    for c in e.children() {
+        subplans(c, out);
+    }
+}
+
+/// An expression with the node (and level) it is evaluated over.
+type At<'a> = (&'a Expr, &'a Plan, usize);
+
+/// A plan node as EXPLAIN shows it (see the module doc).
+struct Shown<'a> {
+    p: &'a Plan,
+    lvl: usize,
+    /// The target list of a projection folded into this node.
+    proj: Option<(&'a [Expr], &'a Plan, usize)>,
+    /// Quals of projections folded into this node.
+    quals: Vec<At<'a>>,
+}
+
+fn has_vars(e: &Expr) -> bool {
+    !e.vars().is_empty() || {
+        let mut sps = Vec::new();
+        subplans(e, &mut sps);
+        !sps.is_empty()
+    }
+}
+
+fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
+    let mut proj = None;
+    let mut quals = Vec::new();
+    loop {
+        match p {
+            Plan::Result {
+                tlist,
+                qual,
+                child: Some(c),
+            } if qual.iter().all(has_vars) => {
+                proj.get_or_insert((&tlist[..], &**c, lvl));
+                quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
+                p = c;
+            }
+            Plan::SubqueryScan {
+                qual, child, level, ..
+            } if qual.is_empty() => {
+                p = child;
+                lvl = level.unwrap_or(lvl);
+            }
+            _ => break,
+        }
+    }
+    Shown {
+        p,
+        lvl,
+        proj,
+        quals,
+    }
+}
+
+/// The number of output columns of `p`.
+fn ncols(p: &Plan) -> usize {
+    match p {
+        Plan::Result { tlist, .. } => tlist.len(),
+        Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
+            ncols(child)
+        }
+        Plan::Append { children } => children.first().map_or(0, ncols),
+        Plan::SetOp { left, .. } => ncols(left),
+        Plan::RecursiveUnion { nonrec, .. } => ncols(nonrec),
+        _ => p.layout().len(),
+    }
+}
+
+/// A constant LIMIT/OFFSET value: `None` if not a constant
+/// (`estimate_expression_value` aside), `Some(None)` for NULL.
+fn const_count(e: &Expr) -> Option<Option<f64>> {
+    let e = match e {
+        Expr::Func(f) if f.args.len() == 1 => &f.args[0],
+        _ => e,
+    };
+    match e {
+        Expr::Const(c) => Some(c.value.as_ref().map(|d| match c.constlen {
+            8 => d.as_i64() as f64,
+            _ => d.as_i32() as f64,
+        })),
+        _ => None,
+    }
+}
+
+/// `ExplainState` plus the deparse context.
+pub(crate) struct Ex<'a> {
+    cat: &'a CatalogSnapshot,
+    sp: &'a SearchPath,
+    io: IoCx<'a>,
+    cluster: &'a storage::Cluster,
+    p: &'a Planned,
+    opts: &'a Opts,
+    cp: Params,
+    out: Out,
+    /// Unique alias of each scanned range table entry, by (level, rti)
+    /// (`select_rtable_names_for_explain`).
+    names: HashMap<(usize, usize), String>,
+    rtable_size: usize,
+    /// What a PARAM_EXEC Param prints as (`find_param_referent`).
+    params: RefCell<HashMap<usize, String>>,
+    printed: HashSet<usize>,
+    windows: HashMap<u32, String>,
+    memo: RefCell<HashMap<*const Plan, Est>>,
+    /// (level, rti) → (tuples, rows) of costed table scans.
+    rels: RefCell<HashMap<(usize, usize), (f64, f64)>>,
+    worktables: RefCell<HashMap<usize, f64>>,
+}
+
+impl<'a> Ex<'a> {
+    fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &'a Opts, cp: Params) -> Ex<'a> {
+        let mut ex = Ex {
+            cat: ctx.catalog,
+            sp: ctx.search_path,
+            io: IoCx {
+                cat: ctx.catalog,
+                sp: ctx.search_path,
+                cfg: ctx.output,
+                env: None,
+            },
+            cluster: ctx.xact.cluster(),
+            p,
+            opts,
+            cp,
+            out: Out::new(opts.format),
+            names: HashMap::new(),
+            rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum(),
+            params: RefCell::default(),
+            printed: HashSet::new(),
+            windows: HashMap::new(),
+            memo: RefCell::default(),
+            rels: RefCell::default(),
+            worktables: RefCell::default(),
+        };
+        // ExplainPreScanNode: the entries scans read.
+        let mut used = HashSet::new();
+        let top = p.levels.len().saturating_sub(1);
+        ex.prescan(&p.plan, top, &mut used);
+        for (i, c) in p.ctes.iter().enumerate() {
+            ex.prescan(c, p.cte_info.get(i).map_or(top, |c| c.1), &mut used);
+        }
+        // set_rtable_names over the flattened range table: the
+        // statement's level first, then the others as planned.
+        let mut taken: HashSet<String> = HashSet::new();
+        let order = std::iter::once(top).chain(0..top);
+        for lvl in order {
+            for (i, r) in p.levels[lvl].rtes.iter().enumerate() {
+                let (Some(name), true) = (&r.refname, used.contains(&(lvl, i + 1))) else {
+                    continue;
+                };
+                let mut n = name.clone();
+                let mut k = 0;
+                while taken.contains(&n) {
+                    k += 1;
+                    n = format!("{name}_{k}");
+                }
+                taken.insert(n.clone());
+                ex.names.insert((lvl, i + 1), n);
+            }
+        }
+        ex
+    }
+
+    fn prescan(&mut self, p: &Plan, lvl: usize, used: &mut HashSet<(usize, usize)>) {
+        let sh = shown(p, lvl);
+        let (p, lvl) = (sh.p, sh.lvl);
+        match p {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::ValuesScan { scanrelid, .. }
+            | Plan::FunctionScan { scanrelid, .. }
+            | Plan::CteScan { scanrelid, .. }
+            | Plan::WorkTableScan { scanrelid, .. } => {
+                used.insert((lvl, *scanrelid));
+            }
+            Plan::SubqueryScan { scanrelid, .. } if *scanrelid != SETOP_VARNO => {
+                used.insert((lvl, *scanrelid));
+            }
+            Plan::ModifyTable { rti, .. } => {
+                used.insert((lvl, *rti));
+            }
+            Plan::WindowAgg { clause, .. } => {
+                if let Some(n) = &clause.name {
+                    self.windows.insert(clause.winref, n.clone());
+                }
+            }
+            _ => {}
+        }
+        let mut sps = Vec::new();
+        for e in self.node_exprs(&sh) {
+            subplans(e.0, &mut sps);
+        }
+        for sp in sps {
+            let kind = if is_init_plan(sp) {
+                "InitPlan"
+            } else {
+                "SubPlan"
+            };
+            for (i, id) in sp.param_ids.iter().enumerate() {
+                let s = format!("({kind} {}).col{}", sp.plan_name, i + 1);
+                self.params.borrow_mut().insert(*id, s);
+            }
+            self.prescan(&sp.plan, sp.level, used);
+        }
+        for c in self.children(&sh) {
+            self.prescan(c.0, c.1, used);
+        }
+    }
+
+    pub(super) fn window_name(&self, winref: u32) -> String {
+        self.windows
+            .get(&winref)
+            .cloned()
+            .unwrap_or_else(|| format!("w{winref}"))
+    }
+
+    /// Every expression the shown node evaluates (tlist first).
+    fn node_exprs(&self, sh: &Shown<'a>) -> Vec<At<'a>> {
+        let (p, lvl) = (sh.p, sh.lvl);
+        let mut v: Vec<At<'a>> = Vec::new();
+        if let Some((tl, ctx, l)) = sh.proj {
+            v.extend(tl.iter().map(|e| (e, ctx, l)));
+        }
+        let own = |es: &'a [Expr], v: &mut Vec<At<'a>>| v.extend(es.iter().map(|e| (e, p, lvl)));
+        match p {
+            Plan::Result { tlist, qual, .. } => {
+                own(tlist, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::SeqScan { qual, .. }
+            | Plan::SubqueryScan { qual, .. }
+            | Plan::CteScan { qual, .. }
+            | Plan::WorkTableScan { qual, .. } => own(qual, &mut v),
+            Plan::ValuesScan { lists, qual, .. } => {
+                for l in lists {
+                    own(l, &mut v);
+                }
+                own(qual, &mut v);
+            }
+            Plan::FunctionScan {
+                functions, qual, ..
+            } => {
+                v.extend(functions.iter().map(|f| (&f.funcexpr, p, lvl)));
+                own(qual, &mut v);
+            }
+            Plan::ProjectSet { srfs, qual, .. } => {
+                own(srfs, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::NestLoop {
+                joinqual,
+                qual,
+                params,
+                outer,
+                ..
+            } => {
+                v.extend(params.iter().map(|(_, e)| (e, &**outer, lvl)));
+                own(joinqual, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::Limit { offset, count, .. } => {
+                v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
+            }
+            Plan::ModifyTable { returning, .. } => own(returning, &mut v),
+            _ => {}
+        }
+        v.extend(sh.quals.iter().copied());
+        v
+    }
+
+    /// The children EXPLAIN shows under the node, with relationship.
+    fn children(&self, sh: &Shown<'a>) -> Vec<(&'a Plan, usize, &'static str)> {
+        let (p, lvl) = (sh.p, sh.lvl);
+        match p {
+            Plan::NestLoop { outer, inner, .. } => {
+                vec![(outer, lvl, "Outer"), (inner, lvl, "Inner")]
+            }
+            Plan::SetOp { left, right, .. } => vec![(left, lvl, "Outer"), (right, lvl, "Inner")],
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
+            }
+            Plan::Append { children } => children.iter().map(|c| (c, lvl, "Member")).collect(),
+            Plan::SubqueryScan { child, level, .. } => {
+                vec![(child, level.unwrap_or(lvl), "Subquery")]
+            }
+            _ => same_level_children(p)
+                .into_iter()
+                .map(|c| (c, lvl, "Outer"))
+                .collect(),
+        }
+    }
+
+    /// The InitPlans of the level whose top node is `p`, in creation order.
+    fn init_plans(&self, p: &'a Plan, lvl: usize, out: &mut Vec<&'a SubPlan>) {
+        let sh = shown(p, lvl);
+        if sh.lvl != lvl {
+            return;
+        }
+        let mut sps = Vec::new();
+        for e in self.node_exprs(&sh) {
+            subplans(e.0, &mut sps);
+        }
+        out.extend(sps.into_iter().filter(|s| is_init_plan(s)));
+        for (c, l, _) in self.children(&sh) {
+            if l == lvl {
+                self.init_plans(c, lvl, out);
+            }
+        }
+    }
+
+    /// `show_qual`: `quals` as one AND, labeled.
+    fn show_qual(&mut self, label: &str, quals: &[At<'a>], prefix: bool) {
+        if quals.is_empty() {
+            return;
+        }
+        // order_qual_clauses: cheapest first (stable).
+        let mut quals = quals.to_vec();
+        quals.sort_by(|a, b| {
+            let (ca, cb) = (
+                self.qual_cost([a.0]).per_tuple,
+                self.qual_cost([b.0]).per_tuple,
+            );
+            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let parts: Vec<String> = quals
+            .iter()
+            .map(|(e, ctx, l)| self.deparse(e, ctx, *l, prefix, false))
+            .collect();
+        let s = if parts.len() == 1 {
+            parts.into_iter().next().unwrap_or_default()
+        } else {
+            format!("({})", parts.join(" AND "))
+        };
+        self.out.text(label, &s);
+    }
+
+    /// Sort or group keys of `child`'s output columns.
+    fn keys(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        keys: impl Iterator<Item = (usize, Option<&'a SortKey>)>,
+    ) -> Vec<String> {
+        let prefix = self.rtable_size > 1 || self.opts.verbose;
+        let sh = shown(child, lvl);
+        keys.map(|(col, sk)| {
+            let mut s = match out_col(child, col, lvl).or_else(|| out_col(sh.p, col, sh.lvl)) {
+                Some(c) => self.deparse(&c.expr, c.ctx, c.lvl, prefix, true),
+                None => "?".into(),
+            };
+            if let Some(k) = sk {
+                // show_sortorder_options (ponytail: no COLLATE)
+                if k.reverse {
+                    s.push_str(" DESC");
+                }
+                if k.nulls_first && !k.reverse {
+                    s.push_str(" NULLS FIRST");
+                } else if !k.nulls_first && k.reverse {
+                    s.push_str(" NULLS LAST");
+                }
+            }
+            s
+        })
+        .collect()
+    }
+
+    /// `ExplainTargetRel`.
+    fn target_rel(&mut self, p: &Plan, lvl: usize) {
+        let (rti, objectname, tag): (usize, Option<String>, &str) = match p {
+            Plan::SeqScan {
+                scanrelid, relid, ..
+            } => (
+                *scanrelid,
+                self.cat.rel(*relid).map(|r| r.relname.clone()),
+                "Relation Name",
+            ),
+            Plan::ModifyTable { rti, relid, .. } => (
+                *rti,
+                self.cat.rel(*relid).map(|r| r.relname.clone()),
+                "Relation Name",
+            ),
+            Plan::FunctionScan {
+                scanrelid,
+                functions,
+                ..
+            } => {
+                let name = match functions.as_slice() {
+                    [f] => match &f.funcexpr {
+                        Expr::Func(fe) => self.cat.proc(fe.funcid).map(|p| p.proname.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                (*scanrelid, name, "Function Name")
+            }
+            Plan::ValuesScan { scanrelid, .. } | Plan::SubqueryScan { scanrelid, .. } => {
+                (*scanrelid, None, "")
+            }
+            Plan::CteScan { scanrelid, .. } | Plan::WorkTableScan { scanrelid, .. } => {
+                let rte = self.p.levels[lvl].rtes.get(scanrelid - 1);
+                (*scanrelid, rte.and_then(|r| r.ctename.clone()), "CTE Name")
+            }
+            _ => return,
+        };
+        let namespace = match p {
+            Plan::SeqScan { relid, .. } | Plan::ModifyTable { relid, .. } if self.opts.verbose => {
+                self.cat
+                    .rel(*relid)
+                    .and_then(|r| self.cat.namespace(r.relnamespace))
+                    .map(|n| n.nspname.clone())
+            }
+            _ => None,
+        };
+        let refname = self
+            .names
+            .get(&(lvl, rti))
+            .cloned()
+            .or_else(|| {
+                self.p.levels[lvl]
+                    .rtes
+                    .get(rti - 1)
+                    .and_then(|r| r.refname.clone())
+            })
+            .unwrap_or_default();
+        let q = |s: &str| guc::quote_identifier(s, false);
+        if self.out.format == Format::Text {
+            let b = &mut self.out.buf;
+            b.push_str(" on");
+            match (&namespace, &objectname) {
+                (Some(n), Some(o)) => b.push_str(&format!(" {}.{}", q(n), q(o))),
+                (None, Some(o)) => b.push_str(&format!(" {}", q(o))),
+                _ => {}
+            }
+            if objectname.as_deref() != Some(refname.as_str()) {
+                b.push_str(&format!(" {}", q(&refname)));
+            }
+        } else {
+            if let (false, Some(o)) = (tag.is_empty(), &objectname) {
+                self.out.text(tag, o);
+            }
+            if let Some(n) = &namespace {
+                self.out.text("Schema", n);
+            }
+            self.out.text("Alias", &refname);
+        }
+    }
+
+    /// `ExplainNode`.
+    fn node(
+        &mut self,
+        raw: &'a Plan,
+        lvl: usize,
+        relationship: Option<&str>,
+        plan_name: Option<String>,
+        top: bool,
+    ) {
+        let sh = shown(raw, lvl);
+        let est = self.est(raw, lvl);
+        let top = top || sh.lvl != lvl;
+        let (p, lvl) = (sh.p, sh.lvl);
+        let text = self.out.format == Format::Text;
+        let (pname, sname, strategy, operation): (String, &str, Option<&str>, Option<&str>) =
+            match p {
+                Plan::Result { .. } => ("Result".into(), "Result", None, None),
+                Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
+                Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::ValuesScan { .. } => ("Values Scan".into(), "Values Scan", None, None),
+                Plan::FunctionScan { .. } => ("Function Scan".into(), "Function Scan", None, None),
+                Plan::SubqueryScan { .. } => ("Subquery Scan".into(), "Subquery Scan", None, None),
+                Plan::CteScan { .. } => ("CTE Scan".into(), "CTE Scan", None, None),
+                Plan::WorkTableScan { .. } => {
+                    ("WorkTable Scan".into(), "WorkTable Scan", None, None)
+                }
+                Plan::NestLoop { .. } => ("Nested Loop".into(), "Nested Loop", None, None),
+                Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
+                Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
+                Plan::Unique { .. } => ("Unique".into(), "Unique", None, None),
+                Plan::Append { .. } => ("Append".into(), "Append", None, None),
+                Plan::RecursiveUnion { .. } => {
+                    ("Recursive Union".into(), "Recursive Union", None, None)
+                }
+                Plan::WindowAgg { .. } => ("WindowAgg".into(), "WindowAgg", None, None),
+                Plan::Agg { group, .. } if group.is_empty() => {
+                    ("Aggregate".into(), "Aggregate", Some("Plain"), None)
+                }
+                Plan::Agg { .. } => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
+                Plan::SetOp { .. } => ("SetOp".into(), "SetOp", Some("Sorted"), None),
+                Plan::ModifyTable { operation, .. } => {
+                    let op = match operation {
+                        CmdType::Insert => "Insert",
+                        CmdType::Update => "Update",
+                        CmdType::Delete => "Delete",
+                        CmdType::Select => "???",
+                    };
+                    (op.into(), "ModifyTable", None, Some(op))
+                }
+            };
+        self.out
+            .open_group("Plan", relationship.is_none().then_some("Plan"), true);
+        let save_indent = self.out.indent;
+        if text {
+            if let Some(n) = &plan_name {
+                self.out.indent_text();
+                self.out.buf.push_str(n);
+                self.out.buf.push('\n');
+                self.out.indent += 1;
+            }
+            if self.out.indent > 0 {
+                self.out.indent_text();
+                self.out.buf.push_str("->  ");
+                self.out.indent += 2;
+            }
+            self.out.buf.push_str(&pname);
+            self.out.indent += 1;
+        } else {
+            self.out.text("Node Type", sname);
+            if let Some(s) = strategy {
+                self.out.text("Strategy", s);
+            }
+            if let Some(o) = operation {
+                self.out.text("Operation", o);
+            }
+            if let Some(r) = relationship {
+                self.out.text("Parent Relationship", r);
+            }
+            if let Some(n) = &plan_name {
+                self.out.text("Subplan Name", n);
+            }
+            self.out.boolean("Parallel Aware", false);
+            self.out.boolean("Async Capable", false);
+        }
+        self.target_rel(p, lvl);
+        match p {
+            Plan::NestLoop { jointype, .. } => {
+                let jt = match jointype {
+                    JoinType::Inner => "Inner",
+                    JoinType::Left => "Left",
+                    JoinType::Full => "Full",
+                    JoinType::Right => "Right",
+                };
+                if !text {
+                    self.out.text("Join Type", jt);
+                } else if *jointype != JoinType::Inner {
+                    self.out.buf.push_str(&format!(" {jt} Join"));
+                }
+            }
+            Plan::SetOp { op, all, .. } => {
+                let cmd = match (op, all) {
+                    (SetOpKind::Intersect, false) => "Intersect",
+                    (SetOpKind::Intersect, true) => "Intersect All",
+                    (SetOpKind::Except, false) => "Except",
+                    (SetOpKind::Except, true) => "Except All",
+                    _ => "???",
+                };
+                if text {
+                    self.out.buf.push_str(&format!(" {cmd}"));
+                } else {
+                    self.out.text("Command", cmd);
+                }
+            }
+            _ => {}
+        }
+        if self.opts.costs {
+            if text {
+                self.out.buf.push_str(&format!(
+                    "  (cost={:.2}..{:.2} rows={:.0} width={})",
+                    est.startup, est.total, est.rows, est.width
+                ));
+            } else {
+                self.out.float("Startup Cost", None, est.startup, 2);
+                self.out.float("Total Cost", None, est.total, 2);
+                self.out.float("Plan Rows", None, est.rows, 0);
+                self.out.integer("Plan Width", None, est.width as i64);
+            }
+        }
+        if text {
+            self.out.buf.push('\n');
+        } else {
+            self.out.boolean("Disabled", false);
+        }
+        // SubPlans used here: their outer values print as the expressions
+        // computing them.
+        let exprs = self.node_exprs(&sh);
+        let mut sps = Vec::new();
+        for &(e, ctx, l) in &exprs {
+            let mut here = Vec::new();
+            subplans(e, &mut here);
+            for sp in here {
+                for (id, a) in sp.par_params.iter().zip(&sp.args) {
+                    let s = self.referent(a, ctx, l);
+                    self.params.borrow_mut().insert(*id, s);
+                }
+                sps.push(sp);
+            }
+        }
+        if self.opts.verbose {
+            self.show_tlist(&sh);
+        }
+        self.show_details(&sh);
+        if let Plan::NestLoop { params, outer, .. } = p {
+            for (id, e) in params {
+                let s = self.referent(e, outer, lvl);
+                self.params.borrow_mut().insert(*id, s);
+            }
+        }
+        // Children: InitPlans (WITH queries first), lefttree, righttree,
+        // members, then SubPlans.
+        let mut kids: Vec<(&'a Plan, usize, &str, Option<String>, bool)> = Vec::new();
+        if top {
+            for &id in &self.p.levels[lvl].ctes {
+                if self.printed.insert(usize::MAX - id) {
+                    let (name, l) = &self.p.cte_info[id];
+                    kids.push((
+                        &self.p.ctes[id],
+                        *l,
+                        "InitPlan",
+                        Some(format!("CTE {name}")),
+                        true,
+                    ));
+                }
+            }
+            let mut inits = Vec::new();
+            self.init_plans(raw, lvl, &mut inits);
+            inits.sort_by_key(|s| s.plan_id);
+            for sp in inits {
+                if self.printed.insert(sp.plan_id) {
+                    kids.push((
+                        &sp.plan,
+                        sp.level,
+                        "InitPlan",
+                        Some(format!("InitPlan {}", sp.plan_name)),
+                        true,
+                    ));
+                }
+            }
+        }
+        for (c, l, rel) in self.children(&sh) {
+            kids.push((c, l, rel, None, l != lvl));
+        }
+        for sp in sps {
+            if !is_init_plan(sp) && self.printed.insert(sp.plan_id) {
+                kids.push((
+                    &sp.plan,
+                    sp.level,
+                    "SubPlan",
+                    Some(format!("SubPlan {}", sp.plan_name)),
+                    true,
+                ));
+            }
+        }
+        if !kids.is_empty() {
+            self.out.open_group("Plans", Some("Plans"), false);
+            for (c, l, rel, name, top) in kids {
+                self.node(c, l, Some(rel), name, top);
+            }
+            self.out.close_group("Plans", false);
+        }
+        if text {
+            self.out.indent = save_indent;
+        }
+        self.out.close_group("Plan", true);
+    }
+
+    /// A Param's referent, prefixed, parenthesized unless atomic.
+    fn referent(&self, e: &Expr, ctx: &'a Plan, lvl: usize) -> String {
+        let s = self.deparse(e, ctx, lvl, true, false);
+        match e {
+            Expr::Var(_) | Expr::Aggref(_) | Expr::Param(_) => s,
+            _ => format!("({s})"),
+        }
+    }
+
+    /// `show_plan_tlist`.
+    fn show_tlist(&mut self, sh: &Shown<'a>) {
+        if matches!(sh.p, Plan::Append { .. } | Plan::RecursiveUnion { .. })
+            || matches!(sh.p, Plan::ModifyTable { returning, .. } if returning.is_empty())
+        {
+            return;
+        }
+        let prefix = self.rtable_size > 1;
+        let items: Vec<String> = match sh.proj {
+            Some((tl, ctx, l)) => tl
+                .iter()
+                .map(|e| self.deparse(e, ctx, l, prefix, false))
+                .collect(),
+            None => (0..ncols(sh.p))
+                .filter_map(|i| out_col(sh.p, i, sh.lvl))
+                .map(|c| self.deparse(&c.expr, c.ctx, c.lvl, prefix, false))
+                .collect(),
+        };
+        if !items.is_empty() {
+            self.out.list("Output", &items);
+        }
+    }
+
+    /// The quals, keys and other details of each node type.
+    fn show_details(&mut self, sh: &Shown<'a>) {
+        let (p, lvl) = (sh.p, sh.lvl);
+        let upper = self.rtable_size > 1 || self.opts.verbose;
+        let own = |es: &'a [Expr]| -> Vec<At<'a>> { es.iter().map(|e| (e, p, lvl)).collect() };
+        let merged = sh.quals.clone();
+        match p {
+            Plan::SeqScan { qual, .. }
+            | Plan::ValuesScan { qual, .. }
+            | Plan::CteScan { qual, .. }
+            | Plan::WorkTableScan { qual, .. }
+            | Plan::FunctionScan { qual, .. }
+            | Plan::SubqueryScan { qual, .. } => {
+                if let Plan::FunctionScan { functions, .. } = p
+                    && self.opts.verbose
+                {
+                    let fs: Vec<String> = functions
+                        .iter()
+                        .map(|f| self.deparse(&f.funcexpr, p, lvl, true, false))
+                        .collect();
+                    self.out.text("Function Call", &fs.join(", "));
+                }
+                let prefix = matches!(p, Plan::SubqueryScan { .. }) || self.opts.verbose;
+                let mut q = own(qual);
+                q.extend(merged);
+                self.show_qual("Filter", &q, prefix);
+            }
+            Plan::ProjectSet { qual, .. } => {
+                let mut q = own(qual);
+                q.extend(merged);
+                self.show_qual("Filter", &q, upper);
+            }
+            Plan::NestLoop {
+                jointype,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let mut jq = own(joinqual);
+                let mut fq = own(qual);
+                if *jointype == JoinType::Inner {
+                    jq.extend(merged);
+                } else {
+                    fq.extend(merged);
+                }
+                self.show_qual("Join Filter", &jq, upper);
+                self.show_qual("Filter", &fq, upper);
+            }
+            Plan::Sort { keys, child } => {
+                let k = self.keys(child, lvl, keys.iter().map(|k| (k.col, Some(k))));
+                self.out.list("Sort Key", &k);
+            }
+            Plan::Agg { group, child, .. } => {
+                if !group.is_empty() {
+                    let k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
+                    self.out.list("Group Key", &k);
+                }
+                self.show_qual("Filter", &merged, upper);
+            }
+            Plan::WindowAgg {
+                clause,
+                partition,
+                order,
+                child,
+                ..
+            } => {
+                let mut w = format!(
+                    "{} AS (",
+                    guc::quote_identifier(&self.window_name(clause.winref), false)
+                );
+                if !partition.is_empty() {
+                    w.push_str("PARTITION BY ");
+                    w.push_str(
+                        &self
+                            .keys(child, lvl, partition.iter().map(|k| (k.col, None)))
+                            .join(", "),
+                    );
+                }
+                if !order.is_empty() {
+                    if !partition.is_empty() {
+                        w.push(' ');
+                    }
+                    w.push_str("ORDER BY ");
+                    w.push_str(
+                        &self
+                            .keys(child, lvl, order.iter().map(|k| (k.col, None)))
+                            .join(", "),
+                    );
+                }
+                let f = self.frame_options(clause, p, lvl, upper);
+                if !f.is_empty() {
+                    if !partition.is_empty() || !order.is_empty() {
+                        w.push(' ');
+                    }
+                    w.push_str(&f);
+                }
+                w.push(')');
+                self.out.text("Window", &w);
+                self.show_qual("Filter", &merged, upper);
+            }
+            Plan::Result { qual, .. } => {
+                let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
+                    own(qual).into_iter().partition(|(e, _, _)| !has_vars(e));
+                self.show_qual("One-Time Filter", &one, upper);
+                let mut f = rest;
+                f.extend(merged);
+                self.show_qual("Filter", &f, upper);
+            }
+            _ => {}
+        }
+    }
+
+    /// `get_window_frame_options`.
+    fn frame_options(&self, w: &WindowClause, p: &'a Plan, lvl: usize, prefix: bool) -> String {
+        let o = w.frame_options;
+        if o & 0x1 == 0 {
+            return String::new();
+        }
+        let mut b = String::new();
+        b.push_str(if o & 0x2 != 0 {
+            "RANGE "
+        } else if o & 0x4 != 0 {
+            "ROWS "
+        } else {
+            "GROUPS "
+        });
+        if o & 0x10 != 0 {
+            b.push_str("BETWEEN ");
+        }
+        let offset = |e: &Option<Expr>| {
+            e.as_ref()
+                .map_or(String::new(), |e| self.deparse(e, p, lvl, prefix, false))
+        };
+        if o & 0x20 != 0 {
+            b.push_str("UNBOUNDED PRECEDING ");
+        } else if o & 0x200 != 0 {
+            b.push_str("CURRENT ROW ");
+        } else if o & (0x800 | 0x2000) != 0 {
+            b.push_str(&offset(&w.start_offset));
+            b.push_str(if o & 0x800 != 0 {
+                " PRECEDING "
+            } else {
+                " FOLLOWING "
+            });
+        }
+        if o & 0x10 != 0 {
+            b.push_str("AND ");
+            if o & 0x100 != 0 {
+                b.push_str("UNBOUNDED FOLLOWING ");
+            } else if o & 0x400 != 0 {
+                b.push_str("CURRENT ROW ");
+            } else if o & (0x1000 | 0x4000) != 0 {
+                b.push_str(&offset(&w.end_offset));
+                b.push_str(if o & 0x1000 != 0 {
+                    " PRECEDING "
+                } else {
+                    " FOLLOWING "
+                });
+            }
+        }
+        if o & 0x8000 != 0 {
+            b.push_str("EXCLUDE CURRENT ROW ");
+        } else if o & 0x10000 != 0 {
+            b.push_str("EXCLUDE GROUP ");
+        } else if o & 0x20000 != 0 {
+            b.push_str("EXCLUDE TIES ");
+        }
+        b.pop();
+        b
+    }
+
+    /// The subplan's cost as an expression (`cost_subplan`).
+    fn subplan_cost(&self, sp: &'a SubPlan) -> QualCost {
+        let e = self.est(&sp.plan, sp.level);
+        let mut c = self
+            .cp
+            .qual_cost(self.cat, sp.testexpr.iter(), &|s| self.subplan_cost(s));
+        let run = e.total - e.startup;
+        if is_init_plan(sp) {
+            c.startup += e.total;
+            return c;
+        }
+        match sp.sub_link_type {
+            SubLinkType::Exists => c.per_tuple += run / clamp_row_est(e.rows),
+            SubLinkType::Any | SubLinkType::All => {
+                c.per_tuple += 0.5 * run + 0.5 * e.rows * self.cp.cpu_operator_cost
+            }
+            _ => c.per_tuple += run,
+        }
+        c.per_tuple += e.startup;
+        c
+    }
+
+    fn qual_cost(&self, es: impl IntoIterator<Item = &'a Expr>) -> QualCost {
+        self.cp.qual_cost(self.cat, es, &|s| self.subplan_cost(s))
+    }
+
+    fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
+        let rels = self.rels.borrow();
+        let col = |v: &Var| rels.get(&(lvl, v.varno)).map(|r| r.0);
+        quals
+            .iter()
+            .map(|e| cost::clause_selectivity(self.cat, e, &col))
+            .product()
+    }
+
+    fn width(&self, es: &[Expr]) -> i32 {
+        es.iter().map(|e| cost::expr_width(self.cat, e)).sum()
+    }
+
+    /// The estimates of `raw` as shown (memoized).
+    fn est(&self, raw: &'a Plan, lvl: usize) -> Est {
+        if let Some(e) = self.memo.borrow().get(&(raw as *const Plan)) {
+            return *e;
+        }
+        let e = self.est_bounded(raw, lvl, None);
+        self.memo.borrow_mut().insert(raw as *const Plan, e);
+        e
+    }
+
+    fn est_bounded(&self, raw: &'a Plan, lvl: usize, bound: Option<f64>) -> Est {
+        let sh = shown(raw, lvl);
+        let (p, lvl) = (sh.p, sh.lvl);
+        let cp = self.cp;
+        let merged: Vec<&Expr> = sh.quals.iter().map(|q| q.0).collect();
+        let scan = |own: &'a [Expr], tuples: f64, extra_per: f64, startup0: f64| -> Est {
+            let quals: Vec<&Expr> = own.iter().chain(merged.iter().copied()).collect();
+            let qc = self.qual_cost(quals.iter().copied());
+            let rows = clamp_row_est(tuples * self.selectivity(&quals, lvl));
+            let startup = startup0 + qc.startup;
+            Est {
+                startup,
+                total: startup + (cp.cpu_tuple_cost + qc.per_tuple + extra_per) * tuples,
+                rows,
+                width: 0,
+            }
+        };
+        let mut e = match p {
+            Plan::SeqScan {
+                scanrelid,
+                relid,
+                cols,
+                qual,
+            } => {
+                let cur = self
+                    .cat
+                    .locator(self.cluster, *relid)
+                    .and_then(|l| self.cluster.nblocks(l))
+                    .unwrap_or(0);
+                let (pages, tuples) = cost::rel_size(self.cat, *relid, cur);
+                self.rels
+                    .borrow_mut()
+                    .insert((lvl, *scanrelid), (tuples, tuples));
+                let mut e = scan(qual, tuples, 0.0, 0.0);
+                e.total += cp.seq_page_cost * pages;
+                self.rels
+                    .borrow_mut()
+                    .insert((lvl, *scanrelid), (tuples, e.rows));
+                let attrs = self.cat.columns(*relid);
+                e.width = cols
+                    .iter()
+                    .map(|&a| match a {
+                        a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
+                            cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
+                        }),
+                        -1 => 6,
+                        _ => 4,
+                    })
+                    .sum();
+                e
+            }
+            Plan::ValuesScan { lists, qual, .. } => {
+                let mut e = scan(qual, lists.len() as f64, cp.cpu_operator_cost, 0.0);
+                e.width = lists.first().map_or(0, |l| self.width(l));
+                e
+            }
+            Plan::FunctionScan {
+                functions,
+                qual,
+                child,
+                ..
+            } => {
+                let fc = self.qual_cost(functions.iter().map(|f| &f.funcexpr));
+                let tuples = functions
+                    .iter()
+                    .map(|f| self.function_rows(&f.funcexpr))
+                    .fold(1.0, f64::max);
+                let mut e = scan(qual, tuples, 0.0, fc.startup + fc.per_tuple);
+                e.width = functions
+                    .iter()
+                    .map(|f| cost::expr_width(self.cat, &f.funcexpr))
+                    .sum();
+                if let Some(c) = child {
+                    // ponytail: a LATERAL function scan costed as a nested loop.
+                    let o = self.est(c, lvl);
+                    e = cp.nestloop(
+                        o,
+                        e,
+                        cp.rescan(p, e),
+                        clamp_row_est(o.rows * e.rows),
+                        QualCost::default(),
+                    );
+                }
+                e
+            }
+            Plan::SubqueryScan {
+                qual, child, level, ..
+            } => {
+                let c = self.est(child, level.unwrap_or(lvl));
+                let mut e = scan(qual, c.rows, 0.0, c.startup);
+                e.total += c.total - c.startup;
+                e.width = c.width;
+                e
+            }
+            Plan::CteScan { cte, qual, .. } => {
+                let (_, l) = self.p.cte_info[*cte];
+                let c = self.est(&self.p.ctes[*cte], l);
+                let mut e = scan(qual, c.rows, 0.0, 0.0);
+                e.width = c.width;
+                e
+            }
+            Plan::WorkTableScan {
+                wt, qual, ncols, ..
+            } => {
+                let rows = self.worktables.borrow().get(wt).copied().unwrap_or(10.0);
+                let mut e = scan(qual, rows, 0.0, 0.0);
+                e.width = 4 * *ncols as i32;
+                e
+            }
+            Plan::NestLoop {
+                jointype,
+                outer,
+                inner,
+                joinqual,
+                qual,
+                ..
+            } => {
+                let o = self.est(outer, lvl);
+                let i = self.est(inner, lvl);
+                let jq: Vec<&Expr> = joinqual.iter().collect();
+                let mut fq: Vec<&Expr> = qual.iter().collect();
+                let mut all_jq = jq.clone();
+                if *jointype == JoinType::Inner {
+                    all_jq.extend(merged.iter().copied());
+                } else {
+                    fq.extend(merged.iter().copied());
+                }
+                let base = o.rows * i.rows * self.selectivity(&all_jq, lvl);
+                let rows = match jointype {
+                    JoinType::Inner => base,
+                    JoinType::Left => base.max(o.rows),
+                    JoinType::Right => base.max(i.rows),
+                    JoinType::Full => base.max(o.rows).max(i.rows),
+                };
+                let rows = clamp_row_est(rows * self.selectivity(&fq, lvl));
+                let qc = self.qual_cost(all_jq.iter().chain(&fq).copied());
+                let inner_shown = shown(inner, lvl);
+                cp.nestloop(o, i, cp.rescan(inner_shown.p, i), rows, qc)
+            }
+            Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
+            Plan::Limit {
+                offset,
+                count,
+                child,
+            } => {
+                // preprocess_limit: NULL means none; a non-constant is
+                // estimated (Some(None)).
+                let offset_arg = offset.as_ref().and_then(|e| match const_count(e) {
+                    None => Some(None),
+                    Some(Some(v)) if v > 0.0 => Some(Some(v)),
+                    Some(_) => None,
+                });
+                let count_arg = count.as_ref().and_then(|e| match const_count(e) {
+                    None => Some(None),
+                    Some(Some(v)) => Some(Some(v.max(1.0))),
+                    Some(None) => None,
+                });
+                let input = match (shown(child, lvl).p, count_arg, offset_arg) {
+                    (Plan::Sort { .. }, Some(Some(n)), None | Some(Some(_))) => {
+                        let off = offset_arg.flatten().unwrap_or(0.0);
+                        let e = self.est_bounded(child, lvl, Some(n + off));
+                        self.memo.borrow_mut().insert(&**child as *const Plan, e);
+                        e
+                    }
+                    _ => self.est(child, lvl),
+                };
+                cp.limit(input, offset_arg, count_arg)
+            }
+            Plan::Agg {
+                group, aggs, child, ..
+            } => {
+                let input = self.est(child, lvl);
+                let mut trans = QualCost::default();
+                let mut fin = QualCost::default();
+                for a in aggs {
+                    if let Some(ag) = self.cat.aggregate(a.aggfnoid) {
+                        trans.per_tuple += cp.function_cost(self.cat, ag.aggtransfn);
+                        if ag.aggfinalfn != 0 {
+                            fin.per_tuple += cp.function_cost(self.cat, ag.aggfinalfn);
+                        }
+                    }
+                    let ac = self.qual_cost(a.args.iter().map(|t| &t.expr).chain(&a.aggfilter));
+                    trans.startup += ac.startup;
+                    trans.per_tuple += ac.per_tuple;
+                }
+                if group.is_empty() {
+                    let startup = input.total
+                        + trans.startup
+                        + trans.per_tuple * input.rows
+                        + fin.startup
+                        + fin.per_tuple;
+                    Est {
+                        startup,
+                        total: startup + cp.cpu_tuple_cost,
+                        rows: 1.0,
+                        width: 0,
+                    }
+                } else {
+                    let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
+                    let total = input.total
+                        + trans.startup
+                        + trans.per_tuple * input.rows
+                        + cp.cpu_operator_cost * group.len() as f64 * input.rows
+                        + fin.startup
+                        + fin.per_tuple * ng
+                        + cp.cpu_tuple_cost * ng;
+                    Est {
+                        startup: input.startup,
+                        total,
+                        rows: ng,
+                        width: 0,
+                    }
+                }
+            }
+            Plan::WindowAgg {
+                funcs,
+                partition,
+                order,
+                child,
+                ..
+            } => {
+                let input = self.est(child, lvl);
+                let mut per = QualCost::default();
+                for f in funcs {
+                    per.per_tuple += cp.function_cost(self.cat, f.winfnoid);
+                    let ac = self.qual_cost(f.args.iter());
+                    per.startup += ac.startup;
+                    per.per_tuple += ac.per_tuple;
+                }
+                per.per_tuple += cp.cpu_operator_cost * (partition.len() + order.len()) as f64
+                    + cp.cpu_tuple_cost;
+                Est {
+                    startup: input.startup + per.startup,
+                    total: input.total + per.startup + per.per_tuple * input.rows,
+                    rows: input.rows,
+                    width: input.width,
+                }
+            }
+            Plan::Unique { keys, child } => {
+                let input = self.est(child, lvl);
+                let ng = self.groups(child, lvl, keys.iter().map(|k| k.col), input.rows);
+                Est {
+                    startup: input.startup,
+                    total: input.total + cp.cpu_operator_cost * input.rows * keys.len() as f64,
+                    rows: ng,
+                    width: input.width,
+                }
+            }
+            Plan::Append { children } => {
+                let es: Vec<Est> = children.iter().map(|c| self.est(c, lvl)).collect();
+                let rows: f64 = es.iter().map(|e| e.rows).sum();
+                Est {
+                    startup: es.first().map_or(0.0, |e| e.startup),
+                    total: es.iter().map(|e| e.total).sum::<f64>() + cp.cpu_tuple_cost * 0.5 * rows,
+                    rows,
+                    width: es.first().map_or(0, |e| e.width),
+                }
+            }
+            Plan::SetOp {
+                op,
+                left,
+                right,
+                keys,
+                ..
+            } => {
+                let l = self.est(left, lvl);
+                let r = self.est(right, lvl);
+                Est {
+                    startup: l.startup + r.startup,
+                    total: l.total
+                        + r.total
+                        + cp.cpu_operator_cost * (l.rows + r.rows) * keys.len() as f64,
+                    rows: if *op == SetOpKind::Intersect {
+                        l.rows.min(r.rows)
+                    } else {
+                        l.rows
+                    },
+                    width: l.width,
+                }
+            }
+            Plan::RecursiveUnion {
+                wt, nonrec, rec, ..
+            } => {
+                let n = self.est(nonrec, lvl);
+                self.worktables.borrow_mut().insert(*wt, n.rows * 10.0);
+                let r = self.est(rec, lvl);
+                let rows = n.rows + 10.0 * r.rows;
+                Est {
+                    startup: n.startup,
+                    total: n.total + 10.0 * r.total + cp.cpu_tuple_cost * rows,
+                    rows,
+                    width: n.width.max(r.width),
+                }
+            }
+            Plan::ProjectSet {
+                srfs, child, qual, ..
+            } => {
+                let input = match child {
+                    Some(c) => self.est(c, lvl),
+                    None => Est {
+                        startup: 0.0,
+                        total: cp.cpu_tuple_cost,
+                        rows: 1.0,
+                        width: 0,
+                    },
+                };
+                let srf_rows = srfs
+                    .iter()
+                    .map(|s| self.function_rows(s))
+                    .fold(1.0, f64::max);
+                let tc = self.qual_cost(srfs.iter().chain(qual));
+                let rows = clamp_row_est(input.rows * srf_rows);
+                Est {
+                    startup: input.startup + tc.startup,
+                    total: input.total
+                        + tc.startup
+                        + (cp.cpu_tuple_cost + tc.per_tuple) * input.rows
+                        + (rows - input.rows) * cp.cpu_tuple_cost / 2.0,
+                    rows,
+                    width: input.width + self.width(srfs),
+                }
+            }
+            Plan::Result { tlist, qual, child } => {
+                let qc = self.qual_cost(qual.iter());
+                let one = qc.startup + qc.per_tuple;
+                match child {
+                    Some(c) => {
+                        let i = self.est(c, lvl);
+                        Est {
+                            startup: i.startup + one,
+                            total: i.total + one,
+                            rows: i.rows,
+                            width: self.width(tlist),
+                        }
+                    }
+                    None => {
+                        let tc = self.qual_cost(tlist.iter());
+                        let startup = one + tc.startup;
+                        Est {
+                            startup,
+                            total: startup + cp.cpu_tuple_cost + tc.per_tuple,
+                            rows: 1.0,
+                            width: self.width(tlist),
+                        }
+                    }
+                }
+            }
+            Plan::ModifyTable {
+                child, returning, ..
+            } => {
+                let i = self.est(child, lvl);
+                Est {
+                    startup: i.startup,
+                    total: i.total,
+                    rows: if returning.is_empty() { 0.0 } else { i.rows },
+                    width: self.width(returning),
+                }
+            }
+        };
+        let quals_done = matches!(
+            p,
+            Plan::SeqScan { .. }
+                | Plan::ValuesScan { .. }
+                | Plan::FunctionScan { .. }
+                | Plan::SubqueryScan { .. }
+                | Plan::CteScan { .. }
+                | Plan::WorkTableScan { .. }
+                | Plan::NestLoop { .. }
+        );
+        if !quals_done && !merged.is_empty() {
+            let qc = self.qual_cost(merged.iter().copied());
+            e.startup += qc.startup;
+            e.total += qc.startup + e.rows * qc.per_tuple;
+            e.rows = clamp_row_est(e.rows * self.selectivity(&merged, lvl));
+        }
+        if let Some((tl, _, _)) = sh.proj {
+            let tc = self.qual_cost(tl.iter());
+            e.startup += tc.startup;
+            e.total += tc.startup + tc.per_tuple * e.rows;
+            e.width = self.width(tl);
+        }
+        e
+    }
+
+    /// `estimate_num_groups` over output columns `cols` of `child`.
+    fn groups(
+        &self,
+        child: &'a Plan,
+        lvl: usize,
+        cols: impl Iterator<Item = usize>,
+        input_rows: f64,
+    ) -> f64 {
+        let cs: Vec<_> = cols.filter_map(|c| out_col(child, c, lvl)).collect();
+        let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
+        let rels = self.rels.borrow();
+        cost::num_groups(&exprs, input_rows, &|v| {
+            rels.get(&(lvl, v.varno)).map(|r| (v.varno, r.0, r.1))
+        })
+    }
+
+    /// The rows a set-returning function call returns (`prorows`, or
+    /// `generate_series` over integer constants, like its support
+    /// function).
+    fn function_rows(&self, e: &Expr) -> f64 {
+        let Expr::Func(f) = e else {
+            return 1.0;
+        };
+        let Some(p) = self.cat.proc(f.funcid) else {
+            return 1.0;
+        };
+        if !p.proretset {
+            return 1.0;
+        }
+        if p.proname == "generate_series" {
+            let ints: Option<Vec<f64>> = f
+                .args
+                .iter()
+                .map(|a| match a {
+                    Expr::Const(Const {
+                        value: Some(d),
+                        consttype: types::typoid::INT4,
+                        ..
+                    }) => Some(d.as_i32() as f64),
+                    Expr::Const(Const {
+                        value: Some(d),
+                        consttype: types::typoid::INT8,
+                        ..
+                    }) => Some(d.as_i64() as f64),
+                    _ => None,
+                })
+                .collect();
+            if let Some(v) = ints
+                && (v.len() == 2 || v.len() == 3)
+            {
+                let step = v.get(2).copied().unwrap_or(1.0);
+                if step != 0.0 {
+                    return clamp_row_est(((v[1] - v[0]) / step).floor() + 1.0);
+                }
+            }
+        }
+        p.prorows as f64
+    }
+}
