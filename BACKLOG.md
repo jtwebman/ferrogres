@@ -704,7 +704,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_aggregate.sql`/`create_cast.sql` core cases match stock.
 
 ### P1-93 SQL PREPARE / EXECUTE / DEALLOCATE
-- status: doing (agent p1-prepare)
+- status: done (cost-based auto plan choice, binary Bind params, re-plan of protocol statements after DDL, PREPARE of MERGE left)
 - deps: P1-19
 - owns: crates/query (prepare.c equivalent), crates/server (session prepared-statement map)
 - do: PREPARE name [(types)] AS stmt, EXECUTE name(args), DEALLOCATE [ALL], `pg_prepared_statements`, sharing the session's prepared-statement map with the extended protocol's named statements like stock (`commands/prepare.c`), plan invalidation after DDL, EXPLAIN EXECUTE.
@@ -723,6 +723,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (tablecmds/utility CREATE TABLE, collation DDL, analyze collation), crates/catalog (pg_collation rows)
 - do: CREATE TABLE … (LIKE src [INCLUDING|EXCLUDING DEFAULTS|CONSTRAINTS|IDENTITY|GENERATED|INDEXES|STATISTICS|STORAGE|COMMENTS|COMPRESSION|ALL]) (`parse_utilcmd.c` transformTableLikeClause); column `COLLATE` in CREATE/ALTER TABLE (attcollation, collation checks `collations are not supported by type %s`); CREATE/ALTER/DROP COLLATION (FROM, provider libc/icu/builtin, LOCALE/LC_COLLATE/LC_CTYPE, DETERMINISTIC) with pg_collation rows identical; behaviour only needs C/POSIX/ucs_basic/builtin semantics now — ICU/libc locale comparison is later (note it). ~290 regress errors (LIKE 121, COLLATE in column definitions 86, collation does not exist 86).
 - done when: LIKE cases of `create_table_like.sql` and collation DDL cases of `collate.sql` match stock.
+
+### P1-96 MERGE
+- status: doing (agent p1-merge)
+- deps: P1-30, P1-65, P1-90
+- owns: crates/query (analyze MERGE, ModifyTable merge actions), crates/parser only if the AST lacks pieces
+- do: MERGE INTO target USING source ON cond WHEN MATCHED [AND …] THEN UPDATE/DELETE/DO NOTHING, WHEN NOT MATCHED [BY TARGET] … THEN INSERT, WHEN NOT MATCHED BY SOURCE …, RETURNING with `merge_action()`, OLD/NEW (`parse_merge.c`, `nodeModifyTable.c` ExecMerge), the join planning (target outer-joined to source), triggers/constraints/partition routing/RLS hooks we have, stock's errors (`MERGE command cannot affect row a second time`, …), EXPLAIN (`Merge on t`), PREPARE of MERGE. ~200 regress errors.
+- done when: `merge.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -835,6 +842,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-93 SQL PREPARE/EXECUTE/DEALLOCATE (`query/preparecmds.rs`): declared/inferred param types, coercion + count errors, one per-session map shared with protocol named statements (`query::Session.prepared`), `pg_prepared_statements` (all cols, generic/custom counts), re-analysis on EXECUTE after DDL (`cached plan must not change result type`), EXPLAIN EXECUTE with generic-plan `$1` + `Subplans Removed`, CTAS EXECUTE; extended protocol Parse infers `$n` types, Bind decodes text params with stock's error context. `tests/sql/prepare.sql` 0 diffs.
 - P1-68 EXPLAIN ANALYZE: per-node instrumentation (actual rows/loops, never executed, timing), Rows Removed by Filter/Join Filter/Index Recheck, Index Searches, Heap Fetches/Blocks, Sort/Hash/HashAggregate detail lines (memory figures estimated), Storage lines, trigger lines, DML executes, SERIALIZE/MEMORY, all formats; NestLoop inner read lazily. SPI returns utility rows (PL `FOR … IN EXECUTE 'explain …'`). `tests/sql/explainanalyze.sql` 0 diffs. No BUFFERS lines yet.
 - P1-90 slice 2 partition pruning (`plan/partprune.rs`, port of partprune.c): plan-time pruning for list/range/hash keys incl. cross-type, <>, NOT IN, IN/ANY, IS [NOT] NULL, boolean keys, AND/OR, multi-column range, NULL/DEFAULT rules, multi-level, UPDATE/DELETE targets; fully pruned → stock's Result + Replaces; executor-startup pruning for stable fns/external params with `Subplans Removed`; constraint exclusion of inheritance children (`constraint_exclusion`). `tests/sql/partition_prune.sql` ~400 upstream stmts 0 diffs; `partition` test now runs with pruning on.
 - P1-86 pg_trgm (`contrib/src/pg_trgm.rs`): CREATE EXTENSION pg_trgm runs; trigram extraction like stock, similarity/word_similarity/strict_word_similarity/show_trgm, all `%`/`<->` operators, show_limit/set_limit + threshold GUCs (placeholders, no range check yet); gist/gin support fns are stubs. Also: CREATE FUNCTION RETURNS undefined type creates a shell type; CREATE OPERATOR CLASS accepts gist/gin AM properties. `tests/sql/pg_trgm.sql` (seq-scan parts of the 3 upstream files) 0 diffs.

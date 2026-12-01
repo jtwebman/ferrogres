@@ -99,6 +99,7 @@ pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
 pub mod plan;
+pub mod preparecmds;
 pub(crate) mod rewrite;
 mod ri_triggers;
 mod rolecmds;
@@ -216,6 +217,9 @@ pub struct Session {
     /// `CurrentExtensionObject`: the extension whose script is running
     /// (0 if none; `creating_extension`).
     pub(crate) creating_extension: Cell<Oid>,
+    /// The named prepared statements (prepare.c `prepared_queries`), those
+    /// of SQL PREPARE and of the extended protocol's Parse alike.
+    pub prepared: RefCell<std::collections::BTreeMap<String, preparecmds::PreparedStmt>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -388,6 +392,35 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     prepare_with(sql, stmt, ctx, false)
 }
 
+/// [`prepare_for_bind`] for a statement with `$n` parameters: `given` are
+/// the types the client declared (0 = unspecified); the types they ended
+/// up with come back (`exec_parse_message`, `parse_analyze_varparams`).
+pub fn prepare_for_bind_params(
+    sql: &str,
+    stmt: &RawStmt,
+    ctx: &QueryCtx,
+    given: &[Oid],
+) -> Result<(Prepared, Vec<Oid>)> {
+    let unknown = exec::typeio::oid::UNKNOWN;
+    let pp = analyze::ParseParams {
+        types: RefCell::new(
+            given
+                .iter()
+                .map(|&t| if t == 0 { unknown } else { t })
+                .collect(),
+        ),
+        variable: true,
+    };
+    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None)?;
+    Ok((p, pp.types.into_inner()))
+}
+
+/// The input of a Bind parameter in text format.
+pub fn bind_param(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<types::Datum> {
+    let cx = copy::bare_cx(ctx);
+    typeio::input(&cx.io, typ, text, -1)
+}
+
 /// [`prepare`] for the extended protocol's Parse: analysis errors are
 /// raised, planning's are kept for Bind ([`Prepared::check_planned`]).
 pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
@@ -395,15 +428,31 @@ pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Pre
 }
 
 fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Result<Prepared> {
+    prepare_full(sql, stmt, ctx, defer, None, None)
+}
+
+/// [`prepare_with`] for a statement with `$n` parameters (`pp`) and, for a
+/// custom plan, their values (`bound`).
+pub(crate) fn prepare_full(
+    sql: &str,
+    stmt: &RawStmt,
+    ctx: &QueryCtx,
+    defer: bool,
+    pp: Option<&analyze::ParseParams>,
+    bound: Option<&[Option<types::Datum>]>,
+) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: None,
+        params: pp.map(|p| p as &dyn analyze::ParamHooks),
         warnings: Default::default(),
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    if let Some(pp) = pp {
+        pp.check(&cx, &query)?;
+    }
     let warnings = cx.take_warnings();
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
     rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
@@ -411,7 +460,11 @@ fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Resul
     aclchk::collect_funcs(&query, &mut perms);
     let mut folded = query.clone();
     let mut plan_error = None;
-    match plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded) {
+    let folded_ok = match bound {
+        Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
+        None => plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded),
+    };
+    match folded_ok {
         Ok(()) => query = folded,
         Err(e) if defer => plan_error = Some(e),
         Err(e) => return Err(e),
@@ -514,9 +567,18 @@ pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    execute_ext(p, ctx, &[])
+}
+
+/// [`execute`] of a plan with external Params, whose values are `ext`.
+pub fn execute_ext(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    ext: &[Option<types::Datum>],
+) -> Result<QueryResult> {
     let mut rows = Vec::new();
     let mut notices = Vec::new();
-    let tag = execute_with(p, ctx, &mut |r, n| {
+    let tag = execute_params(p, ctx, ext, &mut |r, n| {
         rows.push(r);
         notices.extend(n);
         Ok(())
@@ -540,8 +602,20 @@ pub fn execute_with(
     ctx: &QueryCtx,
     sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
 ) -> Result<(String, Vec<PgError>)> {
+    execute_params(p, ctx, &[], sink)
+}
+
+/// [`execute_with`] of a plan with external Params, whose values are `ext`.
+#[allow(clippy::type_complexity)]
+pub fn execute_params(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    ext: &[Option<types::Datum>],
+    sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
+) -> Result<(String, Vec<PgError>)> {
     aclchk::check(ctx, &p.perms)?;
-    let cx = exec_cx(p, ctx);
+    let mut cx = exec_cx(p, ctx);
+    cx.ext_params = ext.to_vec();
     let cols = p.columns.as_deref().unwrap_or_default();
     let mut first = true;
     let count = run_datums(&cx, p, &mut |r| {

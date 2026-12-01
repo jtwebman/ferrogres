@@ -623,7 +623,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 portal,
                 &statement,
                 &param_formats,
-                params.len(),
+                &params,
                 result_formats,
             ),
             F::Describe(t, name) => sess.describe_message(out, t, &name),

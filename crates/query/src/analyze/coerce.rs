@@ -224,6 +224,15 @@ impl Cx<'_> {
             return Ok(node);
         }
         if input == UNKNOWN
+            && let Expr::Param(p) = &node
+            && let Some(h) = self.params
+            && let Some(e) = h.coerce_param(self, p, target, typmod, location)?
+        {
+            // the hook gave the Param its type; coerce from there
+            let t = e.typ();
+            return self.coerce_type(e, t, target, typmod, cc, cformat, location);
+        }
+        if input == UNKNOWN
             && let Expr::Const(con) = &node
         {
             let (base, basemod) = self.cat.base_type_and_typmod(target, typmod);

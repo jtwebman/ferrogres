@@ -33,33 +33,21 @@ use wire::{BackendMessage as B, FieldDescription, Target};
 /// A result row: text values, NULL as `None`.
 type Row = Vec<Option<Vec<u8>>>;
 
-/// A prepared statement (upstream's `CachedPlanSource`).
-#[derive(Clone)]
-pub struct Prepared {
-    /// The query string it came from (for error positions).
-    sql: Rc<str>,
-    /// `None` for an empty query.
-    stmt: Option<Rc<RawStmt>>,
-    param_types: Vec<u32>,
-    /// Result columns for statements that return rows.
-    result: Option<Vec<Column>>,
-    /// The analyzed and planned statement, for those the query crate runs.
-    // ponytail: never replanned (plancache.c revalidates after DDL or a
-    // search_path change); needed once DDL lands.
-    plan: Option<Rc<query::Prepared>>,
-}
+/// A prepared statement (upstream's `CachedPlanSource`); the named ones
+/// live in the query crate's session map, shared with SQL PREPARE.
+pub type Prepared = query::preparecmds::PreparedStmt;
 
-impl Prepared {
-    /// Needs the executor but isn't one the query crate analyzed.
-    fn unknown(&self) -> bool {
-        self.plan.is_none() && self.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
-    }
+/// Needs the executor but isn't one the query crate analyzed.
+fn unknown(p: &Prepared) -> bool {
+    p.plan.is_none() && p.stmt.as_ref().is_some_and(|s| needs_executor(&s.stmt))
 }
 
 /// A portal: a bound statement, run by Execute.
 pub struct Portal {
     stmt: Prepared,
     formats: Vec<i16>,
+    /// The values of the statement's `$n`.
+    params: Vec<Option<types::Datum>>,
     /// Command tag and rows not sent yet, once it ran (Execute with a row limit).
     ran: Option<(String, VecDeque<Row>)>,
     done: bool,
@@ -405,6 +393,7 @@ impl Session {
     fn stream_plan(
         &mut self,
         p: &query::Prepared,
+        ext: &[Option<types::Datum>],
         formats: &[i16],
         desc: bool,
         out: &mut Vec<u8>,
@@ -418,7 +407,7 @@ impl Session {
         let mut desc = desc;
         let mut count = 0;
         let (tag, rest) = self.with_query_ctx(|ctx| {
-            query::execute_with(p, ctx, &mut |row, notices| {
+            query::execute_params(p, ctx, ext, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
@@ -619,7 +608,7 @@ impl Session {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }
-                self.stream_plan(&p, &[], !described, out, io)?.0
+                self.stream_plan(&p, &[], &[], !described, out, io)?.0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
@@ -829,8 +818,12 @@ impl Session {
     }
 
     /// `PortalRun` of a planned statement.
-    fn run_plan(&mut self, p: &query::Prepared) -> Result<Done, PgError> {
-        let r = self.with_query_ctx(|ctx| query::execute(p, ctx))?;
+    fn run_plan(
+        &mut self,
+        p: &query::Prepared,
+        ext: &[Option<types::Datum>],
+    ) -> Result<Done, PgError> {
+        let r = self.with_query_ctx(|ctx| query::execute_ext(p, ctx, ext))?;
         self.notices.extend(r.notices);
         let rows = r
             .rows
@@ -1269,7 +1262,12 @@ impl Session {
     }
 
     fn prepared(&self, name: &[u8]) -> Result<Prepared, PgError> {
-        self.prepared.get(name).cloned().ok_or_else(|| {
+        let found = if name.is_empty() {
+            self.prepared.get(name).cloned()
+        } else {
+            self.query.prepared.borrow().get(&lossy(name)).cloned()
+        };
+        found.ok_or_else(|| {
             if name.is_empty() {
                 error!(
                     sqlstate::UNDEFINED_PSTATEMENT,
@@ -1291,7 +1289,7 @@ impl Session {
         out: &mut Vec<u8>,
         name: Vec<u8>,
         query: &[u8],
-        param_types: Vec<u32>,
+        mut param_types: Vec<u32>,
     ) -> Result<(), PgError> {
         self.start_xact_command();
         if name.is_empty() {
@@ -1318,7 +1316,10 @@ impl Session {
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
-                let p = self.with_query_ctx(|ctx| query::prepare_for_bind(sql, raw, ctx))?;
+                let (p, types) = self.with_query_ctx(|ctx| {
+                    query::prepare_for_bind_params(sql, raw, ctx, &param_types)
+                })?;
+                param_types = types;
                 self.notices.extend(p.take_notices());
                 result = p.columns().map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
@@ -1327,23 +1328,21 @@ impl Session {
                 self.with_query_ctx(|ctx| query::utility::parse_analyze(sql, &raw.stmt, ctx))?;
             }
         }
-        if !name.is_empty() && self.prepared.contains_key(&name) {
-            return Err(error!(
-                sqlstate::DUPLICATE_PSTATEMENT,
-                "prepared statement \"%s\" already exists",
-                lossy(&name)
-            ));
+        let mut entry = Prepared::new(sql.into(), stmt, param_types, result, plan);
+        if name.is_empty() {
+            self.prepared.insert(name, entry);
+        } else {
+            let mut map = self.query.prepared.borrow_mut();
+            let key = lossy(&name);
+            if map.contains_key(&key) {
+                return Err(error!(
+                    sqlstate::DUPLICATE_PSTATEMENT,
+                    "prepared statement \"%s\" already exists", key
+                ));
+            }
+            entry.prepare_time = self.xact.stmt_start;
+            map.insert(key, entry);
         }
-        self.prepared.insert(
-            name,
-            Prepared {
-                sql: sql.into(),
-                stmt,
-                param_types,
-                result,
-                plan,
-            },
-        );
         self.send_notices(out);
         B::ParseComplete.encode(out);
         Ok(())
@@ -1358,9 +1357,10 @@ impl Session {
         portal: Vec<u8>,
         statement: &[u8],
         param_formats: &[i16],
-        nparams: usize,
+        values: &[Option<Vec<u8>>],
         result_formats: Vec<i16>,
     ) -> Result<(), PgError> {
+        let nparams = values.len();
         let p = self.prepared(statement)?;
         self.start_xact_command();
         if param_formats.len() > 1 && param_formats.len() != nparams {
@@ -1372,7 +1372,7 @@ impl Session {
             ));
         }
         // ponytail: statements we can't analyze don't know their $n count.
-        if !p.unknown() && nparams != p.param_types.len() {
+        if !unknown(&p) && nparams != p.param_types.len() {
             return Err(error!(
                 sqlstate::PROTOCOL_VIOLATION,
                 "bind message supplies %d parameters, but prepared statement \"%s\" requires %d",
@@ -1416,12 +1416,51 @@ impl Session {
         {
             self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
         }
+        // ponytail: text-format parameters only; a Bind always uses the
+        // generic plan (stock plans custom for the first five).
+        let mut params = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            if format(param_formats, i) != 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "binary parameters are not supported yet"
+                ));
+            }
+            params.push(match v {
+                None => None,
+                Some(b) => {
+                    let t = p.param_types.get(i).copied().unwrap_or(0);
+                    // BindParamCbData: the value stays hidden by default
+                    // (log_parameter_max_length_on_error = 0)
+                    let at = |mut e: PgError| {
+                        e.context = Some(if portal.is_empty() {
+                            errors::Msg {
+                                id: "unnamed portal parameter $%d = %s",
+                                args: errors::args![(i + 1) as i32, "'...'"],
+                            }
+                        } else {
+                            errors::Msg {
+                                id: "portal \"%s\" parameter $%d = %s",
+                                args: errors::args![lossy(&portal), (i + 1) as i32, "'...'"],
+                            }
+                        });
+                        e
+                    };
+                    let s = utf8(b).map_err(at)?;
+                    Some(
+                        self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
+                            .map_err(at)?,
+                    )
+                }
+            });
+        }
         let generation = self.xact.generation;
         self.portals.insert(
             portal,
             Portal {
                 stmt: p,
                 formats: result_formats,
+                params,
                 ran: None,
                 done: false,
                 generation,
@@ -1452,10 +1491,10 @@ impl Session {
                 }
             },
         };
-        if self.xact.is_aborted() && (p.result.is_some() || p.unknown()) {
+        if self.xact.is_aborted() && (p.result.is_some() || unknown(&p)) {
             return Err(aborted());
         }
-        if p.unknown() {
+        if unknown(&p) {
             return Err(not_implemented());
         }
         if target == Target::Statement {
@@ -1489,6 +1528,7 @@ impl Session {
         };
         let (done, started) = (portal.done, portal.ran.is_some());
         let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
+        let ext = portal.params.clone();
         let sql = portal.stmt.sql.clone();
         self.start_xact_command();
         if self.xact.is_aborted() && !is_exit(&raw.stmt) {
@@ -1509,11 +1549,11 @@ impl Session {
                 // buffers the rest in the portal (resuming a live executor
                 // needs a self-referential Node), memory O(result).
                 Some(p) if max_rows <= 0 => {
-                    let (d, n) = self.stream_plan(p, &formats, false, out, io)?;
+                    let (d, n) = self.stream_plan(p, &ext, &formats, false, out, io)?;
                     streamed = Some(n);
                     d
                 }
-                Some(p) => self.run_plan(p)?,
+                Some(p) => self.run_plan(p, &ext)?,
                 None => self.execute(&sql, &raw.stmt)?,
             };
             self.send_notices(out);
@@ -1587,6 +1627,7 @@ impl Session {
         match target {
             Target::Statement => {
                 self.prepared.remove(name);
+                self.query.prepared.borrow_mut().remove(&lossy(name));
             }
             Target::Portal => {
                 self.portals.remove(name);

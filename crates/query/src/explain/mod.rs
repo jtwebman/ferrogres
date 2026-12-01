@@ -206,19 +206,26 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
 /// `ExplainQuery`: the plan of `stmt.query` as rows of `QUERY PLAN`.
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let opts = options(sql, &stmt.options)?;
-    if !crate::handles(&stmt.query) {
-        return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
-    }
-    let raw = RawStmt {
-        stmt: (*stmt.query).clone(),
-        stmt_location: 0,
-        stmt_len: 0,
-    };
     let start = std::time::Instant::now();
-    let prepared = crate::prepare(sql, &raw, ctx)?;
+    let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = &*stmt.query {
+        crate::preparecmds::plan_execute(sql, e, ctx)?
+    } else {
+        if !crate::handles(&stmt.query) {
+            return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
+        }
+        let raw = RawStmt {
+            stmt: (*stmt.query).clone(),
+            stmt_location: 0,
+            stmt_len: 0,
+        };
+        (
+            std::rc::Rc::new(crate::prepare(sql, &raw, ctx)?),
+            Vec::new(),
+        )
+    };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());
-    let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
+    let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
     if opts.analyze {
@@ -546,6 +553,8 @@ pub(crate) struct Ex<'a> {
     stats: Option<Instrumentation>,
     /// Rescans of the node being shown (a nested loop's inner side).
     mult: f64,
+    /// Values of the external Params (EXPLAIN EXECUTE of a generic plan).
+    ext_params: Vec<Option<types::Datum>>,
 }
 
 impl<'a> std::ops::Deref for Ex<'a> {
@@ -562,7 +571,19 @@ impl std::ops::DerefMut for Ex<'_> {
 }
 
 impl<'a> Ex<'a> {
+    #[allow(dead_code)]
     fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &'a Opts, cp: Params) -> Ex<'a> {
+        Self::with_params(ctx, p, opts, cp, Vec::new())
+    }
+
+    /// [`new`](Self::new) for a plan whose external Params have values.
+    fn with_params(
+        ctx: &'a QueryCtx,
+        p: &'a Planned,
+        opts: &'a Opts,
+        cp: Params,
+        ext_params: Vec<Option<types::Datum>>,
+    ) -> Ex<'a> {
         let mut e = Estimator::new(ctx.catalog, ctx.xact.cluster(), cp);
         e.ctes = p
             .ctes
@@ -593,6 +614,7 @@ impl<'a> Ex<'a> {
             ctx,
             stats: None,
             mult: 1.0,
+            ext_params,
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
@@ -684,7 +706,8 @@ impl<'a> Ex<'a> {
                 used.insert((lvl, *apprelid));
                 // ExecDoInitialPruning, as ExecutorStart does it
                 if let Some(pr) = prune.as_ref().filter(|pr| pr.initial) {
-                    let cx = crate::copy::bare_cx(self.ctx);
+                    let mut cx = crate::copy::bare_cx(self.ctx);
+                    cx.ext_params = self.ext_params.clone();
                     let mask = crate::plan::partprune::initial_mask(&cx, pr, *apprelid)
                         .unwrap_or_else(|_| vec![true; children.len()]);
                     self.pruned.insert(p as *const Plan, mask);
