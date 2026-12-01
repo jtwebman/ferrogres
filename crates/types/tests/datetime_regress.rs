@@ -364,6 +364,7 @@ struct Table {
 struct Db {
     cat: Cat,
     cfg: DateTimeConfig,
+    out: OutputConfig,
     tables: HashMap<String, Table>,
     /// Tables a skipped write may have left incomplete.
     tainted: std::collections::HashSet<String>,
@@ -397,6 +398,7 @@ impl Db {
             tainted: Default::default(),
             xact: None,
             copy_data: HashMap::new(),
+            out: OutputConfig::default(),
         }
     }
 
@@ -415,7 +417,7 @@ impl Db {
             return Ok(if d.as_bool() { "t" } else { "f" }.into());
         }
         let io = self.io(v.typ)?;
-        Ok(io.output_with(d, &OutputConfig::default(), &self.cfg))
+        Ok(io.output_with(d, &self.out, &self.cfg))
     }
 
     fn input(&self, s: &str, typ: u32, typmod: i32) -> R<V> {
@@ -839,6 +841,41 @@ impl Db {
                     }
                 }
                 Ok(V::null(UNKNOWN))
+            }
+            // raw_array_subscript_handler: point[0], box[1], ... (0-based,
+            // out of range is NULL)
+            Node::AIndirection(ind) => {
+                let [IndirectionEl::AIndices(ix)] = &ind.indirection[..] else {
+                    return skip("indirection");
+                };
+                let (false, None, Some(u)) = (ix.is_slice, &ix.lidx, &ix.uidx) else {
+                    return skip("indirection");
+                };
+                let v = self.eval(&ind.arg, row, params)?;
+                let (elem, len, n) = match v.typ {
+                    600 => (701, 8, 2),
+                    601 | 603 => (600, 16, 2),
+                    628 => (701, 8, 3),
+                    _ => return skip("indirection"),
+                };
+                let i = self.eval(u, row, params)?;
+                let i = self.coerce(i, 23, -1, Ctx::Implicit)?;
+                let d = match (&v.d, &i.d) {
+                    (Some(d), Some(i)) if (0..n).contains(&i.as_i32()) => {
+                        let b = &d.as_bytes()[i.as_i32() as usize * len..][..len];
+                        Some(if len == 8 {
+                            Datum::from_f64(f64::from_le_bytes(b.try_into().unwrap()))
+                        } else {
+                            Datum::from_bytes(b.to_vec())
+                        })
+                    }
+                    _ => None,
+                };
+                Ok(V {
+                    typ: elem,
+                    typmod: -1,
+                    d,
+                })
             }
             _ => skip(format!("expr {:?}", std::mem::discriminant(e))),
         }
@@ -1326,8 +1363,8 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
             Ok(Res::Nothing)
         }
         Stmt::Select(s) => {
-            let ordered = !s.sort_clause.is_empty();
-            let (_, rows) = select(db, &s)?;
+            let (ties, rows) = select(db, &s)?;
+            let ordered = !s.sort_clause.is_empty() && !ties;
             let out = rows
                 .iter()
                 .map(|r| r.iter().map(|v| db.output(v)).collect::<R<Vec<_>>>())
@@ -1421,6 +1458,7 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
             "datestyle" => "Postgres, MDY".into(),
             "intervalstyle" => "postgres_verbose".into(),
             "timezone" => "America/Los_Angeles".into(),
+            "extra_float_digits" => "1".into(),
             _ => return Ok(()),
         },
         _ => return skip("set kind"),
@@ -1461,6 +1499,11 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
             db.cfg.timezone =
                 check_timezone(&value, &db.cfg.tzdb).map_err(|(_, d)| bad(&value, d))?;
         }
+        "extra_float_digits" => {
+            db.out.extra_float_digits = value.parse().map_err(|_| bad(&value, None))?;
+        }
+        // planner switches: results are the same
+        n if n.starts_with("enable_") => {}
         _ => return skip(format!("set {name}")),
     }
     Ok(())
@@ -1491,7 +1534,9 @@ fn values_table(db: &Db, q: &SelectStmt, colnames: &[String]) -> R<Table> {
     Ok(Table { cols, rows })
 }
 
-fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
+/// The rows, and whether ORDER BY left ties (rows whose order stock's
+/// unstable sort may differ in).
+fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
     if s.op != SetOperation::None {
         return skip("set operation");
     }
@@ -1505,7 +1550,7 @@ fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
                     .collect::<R<Vec<_>>>()
             })
             .collect::<R<Vec<_>>>()?;
-        return Ok((vec![], rows));
+        return Ok((false, rows));
     }
     if s.distinct_clause.is_some() || !s.group_clause.is_empty() || s.having_clause.is_some() {
         return skip("distinct/group");
@@ -1720,7 +1765,7 @@ fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
             typmod: -1,
             d: Some(Datum::from_i64(nmatch)),
         };
-        return Ok((vec![], vec![vec![v]]));
+        return Ok((false, vec![vec![v]]));
     }
     if s.target_list.iter().any(|t| matches!(&t.val, Some(Node::FuncCall(f)) if db.cat.procs_by_name.get(f.funcname.last().unwrap().as_str()).is_some_and(|v| v.iter().all(|&p| db.cat.procs[p].agg)))) {
         return skip("aggregate");
@@ -1751,7 +1796,18 @@ fn select(db: &Db, s: &SelectStmt) -> R<(Vec<String>, Vec<Vec<V>>)> {
             return Err(e);
         }
     }
-    Ok((vec![], out.into_iter().map(|r| r.1).collect()))
+    let mut ties = false;
+    if !s.sort_clause.is_empty() {
+        for w in out.windows(2) {
+            let same_keys = (0..w[0].0.len())
+                .all(|i| matches!(db.compare(&w[0].0[i], &w[1].0[i]), Ok(Ordering::Equal)));
+            let show = |r: &[V]| r.iter().map(|v| db.output(v).ok()).collect::<Vec<_>>();
+            if same_keys && show(&w[0].1) != show(&w[1].1) {
+                ties = true;
+            }
+        }
+    }
+    Ok((ties, out.into_iter().map(|r| r.1).collect()))
 }
 
 // ---------- the .out files ----------
@@ -1915,12 +1971,39 @@ fn is_formatting(sql: &str) -> bool {
     })
 }
 
+/// Marks the table a skipped INSERT/UPDATE/DELETE writes as incomplete.
+fn taint(sql: &str, db: &mut Db) {
+    let w: Vec<String> = sql
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let target = match w.first().map(String::as_str) {
+        Some("insert") => w.get(2).cloned(),
+        Some("update") | Some("delete") => w.get(1).cloned(),
+        _ => None,
+    };
+    if let Some(t) = target {
+        db.tainted.insert(
+            t.split('(')
+                .next()
+                .unwrap()
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_string(),
+        );
+    }
+}
+
 /// Runs one expected file. With `only_fmt`, only statements calling
 /// formatting functions count as failures (the rest is setup).
 fn run_file(name: &str, only_fmt: bool) -> Stats {
+    run_file_after(name, only_fmt, &[])
+}
+
+/// `run_file` after running the files `pre` (unchecked), for their tables.
+fn run_file_after(name: &str, only_fmt: bool, pre: &[&str]) -> Stats {
     let text = upstream(&format!("src/test/regress/expected/{name}.out"));
     let mut db = Db::new();
-    if only_fmt {
+    if only_fmt || !pre.is_empty() {
         // test_setup.sql's small tables (INT8_TBL, ...), as pg_regress
         // runs it first
         for (sql, _) in blocks(&upstream("src/test/regress/expected/test_setup.out")) {
@@ -1934,18 +2017,31 @@ fn run_file(name: &str, only_fmt: bool) -> Stats {
             }
         }
     }
-    let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
-    let mut it = src.lines();
-    while let Some(l) = it.next() {
-        if l.to_ascii_lowercase().trim_end().ends_with("from stdin;") {
-            let data = it
-                .by_ref()
-                .take_while(|l| *l != "\\.")
-                .map(String::from)
-                .collect();
-            db.copy_data.insert(l.trim().to_ascii_lowercase(), data);
+    let load_copy = |name: &str, db: &mut Db| {
+        let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
+        let mut it = src.lines();
+        while let Some(l) = it.next() {
+            if l.to_ascii_lowercase().trim_end().ends_with("from stdin;") {
+                let data = it
+                    .by_ref()
+                    .take_while(|l| *l != "\\.")
+                    .map(String::from)
+                    .collect();
+                db.copy_data.insert(l.trim().to_ascii_lowercase(), data);
+            }
         }
+    };
+    for p in pre.iter().filter(|p| **p != "test_setup") {
+        load_copy(p, &mut db);
+        for (sql, _) in blocks(&upstream(&format!("src/test/regress/expected/{p}.out"))) {
+            if let Err(E::Skip(_)) = statement(&sql, &mut db) {
+                taint(&sql, &mut db);
+            }
+        }
+        // each file is a new session
+        db.out = OutputConfig::default();
     }
+    load_copy(name, &mut db);
     let mut st = Stats {
         total: 0,
         run: 0,
@@ -1962,21 +2058,7 @@ fn run_file(name: &str, only_fmt: bool) -> Stats {
         st.fmt.1 += (fmt_stmt && !matches!(got, Err(E::Skip(_)))) as usize;
         let failed_before = st.failures.len();
         if let Err(E::Skip(_)) = &got {
-            let w: Vec<String> = sql
-                .split_whitespace()
-                .map(|w| w.to_ascii_lowercase())
-                .collect();
-            let target = match w.first().map(String::as_str) {
-                Some("insert") => w.get(2).cloned(),
-                Some("update") | Some("delete") => w.get(1).cloned(),
-                _ => None,
-            };
-            if let Some(t) = target {
-                db.tainted.insert(
-                    t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
-                        .to_string(),
-                );
-            }
+            taint(&sql, &mut db);
         }
         let fail = |st: &mut Stats, got: String| {
             st.failures.push(format!(
@@ -2111,6 +2193,39 @@ fn formatting_expected() {
     for name in ["numeric", "int4", "int8", "float4", "float8"] {
         failures.extend(run_file(name, true).failures);
     }
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The geometric types' files; `geometry` uses the tables the others
+/// create (pg_regress runs them first).
+#[test]
+fn geometry_expected() {
+    let files = [
+        "test_setup",
+        "point",
+        "lseg",
+        "line",
+        "box",
+        "path",
+        "polygon",
+        "circle",
+    ];
+    let mut failures = vec![];
+    for name in &files[1..] {
+        failures.extend(run_file_after(name, false, &files[..1]).failures);
+    }
+    failures.extend(run_file_after("geometry", false, &files).failures);
     if std::env::var("SHOW_FAILS").is_ok() {
         for f in &failures {
             eprintln!("{f}");
