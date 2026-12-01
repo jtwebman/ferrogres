@@ -290,14 +290,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests for each family match.
 
 ### P1-34 types — to_char / to_number (formatting.c)
-- status: doing (agent p1-formatting)
+- status: done
 - deps: P1-23, P1-28
 - owns: crates/types (formatting module)
 - do: `formatting.c` (~6k lines): numeric/int/float/timestamp/interval to_char, to_number, to_date, to_timestamp, exact errors.
 - done when: to_char/to_number cases in numeric.out, int8.out, horology.out match.
 
 ### P1-35 types — geometric types
-- status: todo
+- status: doing (agent p1-geo)
 - deps: P1-6
 - owns: crates/types (geo module)
 - do: point, lseg, line, box, path, polygon, circle (`geo_ops.c`, `geo_spgist` later): I/O, operators, functions, exact float formatting.
@@ -405,6 +405,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-34 `types::formatting`: to_char (numbers, timestamps, intervals), to_number, to_date, to_timestamp; all runnable formatting stmts in numeric/int4/int8/horology/timestamp/timestamptz/interval .out pass; ~1.48M random diff cases 0 diffs. No picture cache (speed only); jsonpath standard mode not ported; C locale only.
 - P1-32 `crates/regex`: our own port of Spencer's engine (6.5k lines, no deps) + `types::regexp` (regexp.c functions, `RegexCache`). test_regex 690/690 runnable cases, strings.out 137/137 and regex.out 95/95 regex stmts, ~1.8M random diff cases vs stock 0 diffs, "too complex" limits identical. Deep patterns run on a 256MB-stack scoped thread. ~2–3× slower than stock (DFA table allocation; Phase 5). Executor wiring → P1-41.
 - P1-20 arrays: `types::array` (stock layout, array_in/out with all error details, recv/send, comparisons/hash/containment), ARRAY[], casts with element coercion, subscripts/slices/assignment, ANY/ALL, `||`, ~25 array fns, unnest (multi-arg), array_agg, VARIADIC array. `arrays.sql` difftest ~230 stmts 0 diffs; stock reads our array table. Gaps: ARRAY(subquery) (P1-18), element compare only for built-in types, composites, numeric typmods.
 - P1-33 function calls: second registry for non-strict/NULL-returning fns (`exec/funcs.rs`), VARIADIC, GREATEST/LEAST, SRFs in FROM (aliases, ORDINALITY, ROWS FROM, OUT params) and target list (ProjectSet lockstep + errors), generate_series int4/int8/numeric, string_to_table, pg_input_is_valid/error_info, current_setting/set_config (`GucCell` in QueryCtx), random/setseed (stock's xoroshiro128**, identical sequences). 360 query stock tests + functions.sql 0 diffs. version() says "compiled by rustc". Named args → P1-39.
