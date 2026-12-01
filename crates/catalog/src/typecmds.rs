@@ -1101,7 +1101,10 @@ impl CatalogSnapshot {
             for &r in &pending {
                 if cur.rel(r).is_some_and(|c| c.relkind == b'c') {
                     cur = cur.drop_composite_class(x, r)?;
-                } else if cur.rel(r).is_some_and(|c| matches!(c.relkind, b'r' | b'v')) {
+                } else if cur
+                    .rel(r)
+                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'S'))
+                {
                     // (TOAST tables and indexes go with their table)
                     match cur.drop_table(x, r) {
                         Ok(c) => cur = c,
@@ -1119,6 +1122,15 @@ impl CatalogSnapshot {
                 return Err(last_err.unwrap());
             }
             pending = left;
+        }
+        // defaults that used a dropped object go (RemoveAttrDefaultById)
+        for d in ids(PG_ATTRDEF) {
+            if let Some(a) = cur.rows.attrdef.iter().find(|a| a.oid == d).cloned()
+                && cur.rel(a.adrelid).is_some()
+            {
+                cur = cur.set_default(x, a.adrelid, a.adnum, None)?;
+                x.command_counter_increment()?;
+            }
         }
         for &p in &procs {
             if cur.proc(p).is_some() {

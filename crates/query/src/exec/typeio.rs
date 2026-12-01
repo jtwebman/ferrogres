@@ -62,6 +62,10 @@ pub struct Env<'a> {
     /// The current user.
     pub role: Oid,
     pub superuser: bool,
+    /// The session's transaction (sequence pages, `pg_sequence`).
+    pub xact: &'a storage::Transaction,
+    /// `transaction_read_only`.
+    pub read_only: bool,
 }
 
 fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors::PgError {

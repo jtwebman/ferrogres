@@ -60,6 +60,7 @@ pub mod heapam;
 pub mod nbtree;
 pub mod page;
 pub mod relmap;
+pub mod sequence;
 pub mod smgr;
 pub mod toast;
 pub mod xact;

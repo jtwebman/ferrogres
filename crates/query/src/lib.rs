@@ -94,6 +94,7 @@ pub mod plan;
 pub(crate) mod rewrite;
 mod rolecmds;
 mod schemacmds;
+mod seqcmds;
 pub mod spi;
 mod tablecmds;
 pub mod typecmds;
@@ -163,6 +164,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
+    pub(crate) seqs: RefCell<exec::seqfuncs::SeqState>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
     /// A stack address of the outermost function call (`stack_base_ptr`).
@@ -390,6 +393,8 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             session: ctx.session,
             role: ctx.role,
             superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
         }),
     };
     let mut cx = exec::ExecCx::new(

@@ -164,6 +164,8 @@ fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec
             session: ctx.session,
             role: ctx.role,
             superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
         }),
     };
     let cx = crate::exec::ExecCx::new(
