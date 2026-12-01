@@ -1,0 +1,541 @@
+//! Index scans over `storage::nbtree::scan::BtScan`: executor/
+//! nodeIndexscan.c and nodeIndexonlyscan.c (heap rows in index order),
+//! nodeBitmapIndexscan.c, nodeBitmapAnd.c, nodeBitmapOr.c and
+//! nodeBitmapHeapscan.c (TID sets, then heap rows in physical order).
+//!
+//! Scan keys come from the plan's index conditions (`ExecIndexBuildScanKeys`):
+//! `col op value`, `col IS NULL`, and `col = ANY (array)` on the leading
+//! columns that all have an equality, run as one btree scan per
+//! combination of array elements in index order (what nbtree's array
+//! keys do). Conditions the keys don't enforce (other `ANY`s, `IS NOT
+//! NULL`, a second key of the same strategy on a column) are rechecked
+//! on the heap row, so results are exact whatever keys were used.
+//!
+//! ponytail: an index-only scan reads the heap like an index scan (no
+//! visibility map yet); bitmaps are exact TID sets, never lossy.
+
+use super::expr::{ExprState, Layout, Row, compile, layout_of, qual};
+use super::{ExecCx, modify};
+use crate::nodes::{Expr, IndexScanSpec, Plan};
+use catalog::CatalogSnapshot;
+use errors::{Result, error, sqlstate};
+use parser::ast::NullTestType;
+use std::collections::BTreeSet;
+use storage::nbtree::BtIndex;
+use storage::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+use storage::{Attr, Oid, RelFileLocator, Tid};
+use types::Datum;
+
+/// A table's rows as a scan returns them (`cols` of the plan).
+pub struct HeapCols {
+    loc: RelFileLocator,
+    relid: Oid,
+    desc: Vec<Attr>,
+    cols: Vec<i16>,
+    missing: Vec<Option<Datum>>,
+}
+
+impl HeapCols {
+    pub fn new(cx: &ExecCx, relid: Oid, cols: &[i16]) -> Result<HeapCols> {
+        let cat = cx.io.cat;
+        let maxatt = cols.iter().copied().max().unwrap_or(0).max(0) as usize;
+        let attrs = cat.columns(relid);
+        Ok(HeapCols {
+            loc: cat.locator(cx.cluster, relid)?,
+            relid,
+            desc: attrs[..maxatt].iter().map(|a| a.attr()).collect(),
+            cols: cols.to_vec(),
+            missing: attrs[..maxatt].iter().map(|a| a.missing_value()).collect(),
+        })
+    }
+
+    /// The row at `tid`, if visible to the statement's snapshot.
+    fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
+        let Some(t) = cx.xact.fetch(self.loc, tid, cx.snapshot)? else {
+            return Ok(None);
+        };
+        self.row(cx, &t).map(Some)
+    }
+
+    /// The scan's columns of tuple `t`.
+    pub fn row(&self, cx: &ExecCx, t: &storage::HeapTuple) -> Result<Row> {
+        let vals = t.deform(cx.cluster, &self.desc)?;
+        let natts = t.natts();
+        Ok(self
+            .cols
+            .iter()
+            .map(|&a| match a {
+                a if a > 0 => {
+                    let i = a as usize - 1;
+                    if i >= natts {
+                        self.missing[i].clone()
+                    } else {
+                        vals[i].clone()
+                    }
+                }
+                -1 => Some(modify::tid_datum(t.tid)),
+                -2 => Some(Datum::from_oid(t.xmin)),
+                -3 | -5 => Some(Datum::from_oid(t.cid)),
+                -4 => Some(Datum::from_oid(t.xmax)),
+                _ => Some(Datum::from_oid(self.relid)),
+            })
+            .collect())
+    }
+}
+
+/// One index condition, ready to make a scan key from.
+struct KeyQual {
+    /// 1-based column.
+    col: usize,
+    kind: KeyKind,
+    /// The value (or array) side, evaluated at scan start.
+    arg: Option<ExprState>,
+    /// The condition over the heap row, for a recheck.
+    recheck: ExprState,
+}
+
+enum KeyKind {
+    Op {
+        strategy: u16,
+        cmp: types::Builtin,
+    },
+    /// `= ANY`, compared with `cmp`; elements sorted by `elem_cmp`.
+    Array {
+        strategy: u16,
+        cmp: types::Builtin,
+        elem_cmp: types::Builtin,
+        elem: types::array::Elem,
+    },
+    IsNull,
+    /// Rechecked only.
+    Other,
+}
+
+/// An index's conditions, compiled.
+pub struct IndexKeys {
+    bt: BtIndex,
+    quals: Vec<KeyQual>,
+}
+
+fn not_btree(cat: &CatalogSnapshot, opno: Oid, fam: Oid) -> errors::PgError {
+    let _ = cat;
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "operator %u is not a member of opfamily %u", opno, fam
+    )
+}
+
+impl IndexKeys {
+    pub fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<IndexKeys> {
+        let cat = cx.io.cat;
+        let bt = cat.btree(cx.cluster, spec.indexid)?;
+        let ind = cat
+            .index(spec.indexid)
+            .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for index %u", spec.indexid))?;
+        let mut quals = Vec::new();
+        for (col, e) in &spec.quals {
+            let fam = cat
+                .opclass(ind.indclass[col - 1])
+                .map_or(0, |o| o.opcfamily);
+            let recheck = compile(cat, e, heap)?;
+            let amop = |opno: Oid| {
+                cat.amops_of(opno)
+                    .find(|a| a.amopfamily == fam)
+                    .map(|a| (a.amopstrategy as u16, a.amoplefttype, a.amoprighttype))
+                    .ok_or_else(|| not_btree(cat, opno, fam))
+            };
+            let cmp_of = |l: Oid, r: Oid| {
+                cat.amproc(fam, l, r, 1)
+                    .and_then(|p| cat.builtin(p.amproc))
+                    .ok_or_else(|| {
+                        error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "missing support function %d(%u,%u) in opfamily %u", 1, l, r, fam
+                        )
+                    })
+            };
+            let empty = Layout::new();
+            let (kind, arg) = match e {
+                Expr::Op(o) => {
+                    let (strategy, l, r) = amop(o.opno)?;
+                    (
+                        KeyKind::Op {
+                            strategy,
+                            cmp: cmp_of(l, r)?,
+                        },
+                        Some(compile(cat, &o.args[1], &empty)?),
+                    )
+                }
+                Expr::ScalarArrayOp(s) => {
+                    let (strategy, l, r) = amop(s.opno)?;
+                    let et = cat.element_type(cat.base_type(s.args[1].typ()));
+                    (
+                        KeyKind::Array {
+                            strategy,
+                            cmp: cmp_of(l, r)?,
+                            elem_cmp: cmp_of(r, r)?,
+                            elem: super::typeio::elem_info(cat, et)?,
+                        },
+                        Some(compile(cat, &s.args[1], &empty)?),
+                    )
+                }
+                Expr::NullTest(n) if n.nulltesttype == NullTestType::IsNull => {
+                    (KeyKind::IsNull, None)
+                }
+                _ => (KeyKind::Other, None),
+            };
+            quals.push(KeyQual {
+                col: *col,
+                kind,
+                arg,
+                recheck,
+            });
+        }
+        Ok(IndexKeys { bt, quals })
+    }
+
+    /// `ExecIndexEvalRuntimeKeys` + array key setup: the key sets to scan
+    /// with, in index order (reversed for a backward scan), and the
+    /// conditions to recheck on the heap row. No key sets: nothing can
+    /// match.
+    fn key_sets(&self, cx: &ExecCx, backward: bool) -> Result<(Vec<Vec<ScanKey>>, Vec<usize>)> {
+        let mut keys: Vec<ScanKey> = Vec::new();
+        let mut recheck: Vec<usize> = Vec::new();
+        // (column, sorted elements, cmp, strategy, qual) of array keys
+        let mut arrays: Vec<(usize, Vec<Datum>, types::Builtin, u16, usize)> = Vec::new();
+        let has = |keys: &[ScanKey], col: usize, s: u16| {
+            keys.iter().any(|k| k.attno == col && k.strategy == s)
+        };
+        for (qi, q) in self.quals.iter().enumerate() {
+            match &q.kind {
+                KeyKind::Op { strategy, cmp } => {
+                    let v = q.arg.as_ref().unwrap().eval(&[], cx, None)?;
+                    let Some(v) = v else {
+                        return Ok((Vec::new(), recheck));
+                    };
+                    if has(&keys, q.col, *strategy) {
+                        recheck.push(qi);
+                        continue;
+                    }
+                    keys.push(ScanKey {
+                        attno: q.col,
+                        strategy: *strategy,
+                        arg: Some(v),
+                        cmp: *cmp,
+                    });
+                }
+                KeyKind::IsNull => {
+                    if keys.iter().any(|k| k.attno == q.col && k.strategy == BT_EQUAL) {
+                        recheck.push(qi);
+                        continue;
+                    }
+                    keys.push(ScanKey {
+                        attno: q.col,
+                        strategy: BT_EQUAL,
+                        arg: None,
+                        cmp: self.bt.keys[q.col - 1].cmp,
+                    });
+                }
+                KeyKind::Array {
+                    strategy,
+                    cmp,
+                    elem_cmp,
+                    elem,
+                } => {
+                    let Some(a) = q.arg.as_ref().unwrap().eval(&[], cx, None)? else {
+                        return Ok((Vec::new(), recheck));
+                    };
+                    let arr = types::array::Array::decode(a.as_bytes(), elem)?;
+                    let mut vals: Vec<Datum> = arr.items.into_iter().flatten().collect();
+                    if vals.is_empty() {
+                        return Ok((Vec::new(), recheck));
+                    }
+                    if *strategy != BT_EQUAL || arrays.iter().any(|x| x.0 == q.col) {
+                        recheck.push(qi);
+                        continue;
+                    }
+                    let mut err = None;
+                    vals.sort_by(|x, y| match elem_cmp(&[x.clone(), y.clone()]) {
+                        Ok(d) => d.as_i32().cmp(&0),
+                        Err(e) => {
+                            err.get_or_insert(e);
+                            std::cmp::Ordering::Equal
+                        }
+                    });
+                    vals.dedup_by(|x, y| {
+                        elem_cmp(&[x.clone(), y.clone()]).is_ok_and(|d| d.as_i32() == 0)
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    if self.bt.keys[q.col - 1].desc {
+                        vals.reverse();
+                    }
+                    arrays.push((q.col, vals, *cmp, *strategy, qi));
+                }
+                KeyKind::Other => recheck.push(qi),
+            }
+        }
+        // Array keys only on the leading columns that each have an
+        // equality; the rest are rechecked.
+        let eq_col = |c: usize, keys: &[ScanKey], arrays: &[(usize, Vec<Datum>, types::Builtin, u16, usize)]| {
+            keys.iter().any(|k| k.attno == c && k.strategy == BT_EQUAL)
+                || arrays.iter().any(|a| a.0 == c)
+        };
+        let mut prefix = 0;
+        while prefix < self.bt.keys.len() && eq_col(prefix + 1, &keys, &arrays) {
+            prefix += 1;
+        }
+        let mut used = Vec::new();
+        for (i, a) in arrays.iter().enumerate() {
+            let shadowed = keys.iter().any(|k| k.attno == a.0 && k.strategy == BT_EQUAL);
+            if a.0 <= prefix && !shadowed {
+                used.push(i);
+            } else {
+                recheck.push(a.4);
+            }
+        }
+        used.sort_by_key(|&i| arrays[i].0);
+        let mut sets: Vec<Vec<ScanKey>> = vec![keys];
+        for i in used {
+            let (col, vals, cmp, strategy, _) = &arrays[i];
+            let mut next = Vec::with_capacity(sets.len() * vals.len());
+            for s in &sets {
+                for v in vals {
+                    let mut s = s.clone();
+                    s.push(ScanKey {
+                        attno: *col,
+                        strategy: *strategy,
+                        arg: Some(v.clone()),
+                        cmp: *cmp,
+                    });
+                    next.push(s);
+                }
+            }
+            sets = next;
+        }
+        if backward {
+            sets.reverse();
+        }
+        Ok((sets, recheck))
+    }
+
+    /// All the TIDs matching (for a bitmap).
+    fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<()> {
+        let (sets, _) = self.key_sets(cx, false)?;
+        for keys in sets {
+            for r in BtScan::new(cx.cluster, &self.bt, keys, false) {
+                cx.check_cancel()?;
+                out.insert(r?.0);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `IndexScanState` (and `IndexOnlyScanState`).
+pub struct IndexScanNode<'a> {
+    heap: HeapCols,
+    keys: IndexKeys,
+    backward: bool,
+    filter: Vec<ExprState>,
+    started: bool,
+    sets: std::vec::IntoIter<Vec<ScanKey>>,
+    recheck: Vec<usize>,
+    cur: Option<BtScan<'a>>,
+}
+
+impl<'a> IndexScanNode<'a> {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<IndexScanNode<'a>> {
+        let Plan::IndexScan {
+            relid,
+            cols,
+            qual: q,
+            index,
+            backward,
+            ..
+        } = plan
+        else {
+            unreachable!()
+        };
+        let l = layout_of(&plan.layout());
+        let cat = cx.io.cat;
+        Ok(IndexScanNode {
+            heap: HeapCols::new(cx, *relid, cols)?,
+            keys: IndexKeys::new(cx, index, &l)?,
+            backward: *backward,
+            filter: q.iter().map(|e| compile(cat, e, &l)).collect::<Result<_>>()?,
+            started: false,
+            sets: Vec::new().into_iter(),
+            recheck: Vec::new(),
+            cur: None,
+        })
+    }
+
+    pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if !self.started {
+            self.started = true;
+            let (sets, re) = self.keys.key_sets(cx, self.backward)?;
+            self.recheck = re;
+            self.sets = sets.into_iter();
+        }
+        loop {
+            cx.check_cancel()?;
+            if self.cur.is_none() {
+                let Some(keys) = self.sets.next() else {
+                    return Ok(None);
+                };
+                self.cur = Some(BtScan::owned(
+                    cx.cluster,
+                    self.keys.bt.clone(),
+                    keys,
+                    self.backward,
+                ));
+            }
+            let Some(r) = self.cur.as_mut().unwrap().next() else {
+                self.cur = None;
+                continue;
+            };
+            let (tid, _) = r?;
+            let Some(row) = self.heap.fetch(cx, tid)? else {
+                continue;
+            };
+            let mut ok = true;
+            for &i in &self.recheck {
+                if !self.keys.quals[i]
+                    .recheck
+                    .eval(&row, cx, None)?
+                    .is_some_and(|d| d.as_bool())
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && qual(&self.filter, &row, cx)? {
+                return Ok(Some(row));
+            }
+        }
+    }
+}
+
+/// A bitmap tree (BitmapIndexScan / BitmapAnd / BitmapOr), compiled.
+enum BitmapTree {
+    Index(IndexKeys),
+    And(Vec<BitmapTree>),
+    Or(Vec<BitmapTree>),
+}
+
+impl BitmapTree {
+    fn new(cx: &ExecCx, p: &Plan, heap: &Layout) -> Result<BitmapTree> {
+        Ok(match p {
+            Plan::BitmapIndexScan { index, .. } => BitmapTree::Index(IndexKeys::new(cx, index, heap)?),
+            Plan::BitmapAnd { children, .. } => BitmapTree::And(
+                children
+                    .iter()
+                    .map(|c| BitmapTree::new(cx, c, heap))
+                    .collect::<Result<_>>()?,
+            ),
+            Plan::BitmapOr { children, .. } => BitmapTree::Or(
+                children
+                    .iter()
+                    .map(|c| BitmapTree::new(cx, c, heap))
+                    .collect::<Result<_>>()?,
+            ),
+            _ => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unrecognized node type in bitmap tree"
+                ));
+            }
+        })
+    }
+
+    /// `MultiExecProcNode`: the TID set (`tbm_intersect` / `tbm_union`).
+    fn exec(&self, cx: &ExecCx) -> Result<BTreeSet<Tid>> {
+        Ok(match self {
+            BitmapTree::Index(k) => {
+                let mut s = BTreeSet::new();
+                k.tids(cx, &mut s)?;
+                s
+            }
+            BitmapTree::And(cs) => {
+                let mut acc: Option<BTreeSet<Tid>> = None;
+                for c in cs {
+                    let s = c.exec(cx)?;
+                    acc = Some(match acc {
+                        None => s,
+                        Some(a) => a.intersection(&s).copied().collect(),
+                    });
+                    if acc.as_ref().is_some_and(|a| a.is_empty()) {
+                        break;
+                    }
+                }
+                acc.unwrap_or_default()
+            }
+            BitmapTree::Or(cs) => {
+                let mut acc = BTreeSet::new();
+                for c in cs {
+                    acc.extend(c.exec(cx)?);
+                }
+                acc
+            }
+        })
+    }
+}
+
+/// `BitmapHeapScanState`: the bitmap's TIDs in order, rechecked.
+pub struct BitmapHeapNode {
+    heap: HeapCols,
+    tree: BitmapTree,
+    recheck: Vec<ExprState>,
+    filter: Vec<ExprState>,
+    tids: Option<std::collections::btree_set::IntoIter<Tid>>,
+}
+
+impl BitmapHeapNode {
+    pub fn new(cx: &ExecCx, plan: &Plan) -> Result<BitmapHeapNode> {
+        let Plan::BitmapHeapScan {
+            relid,
+            cols,
+            qual: q,
+            recheck,
+            bitmap,
+            ..
+        } = plan
+        else {
+            unreachable!()
+        };
+        let l = layout_of(&plan.layout());
+        let cat = cx.io.cat;
+        Ok(BitmapHeapNode {
+            heap: HeapCols::new(cx, *relid, cols)?,
+            tree: BitmapTree::new(cx, bitmap, &l)?,
+            recheck: recheck
+                .iter()
+                .map(|e| compile(cat, e, &l))
+                .collect::<Result<_>>()?,
+            filter: q.iter().map(|e| compile(cat, e, &l)).collect::<Result<_>>()?,
+            tids: None,
+        })
+    }
+
+    pub fn next(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        if self.tids.is_none() {
+            self.tids = Some(self.tree.exec(cx)?.into_iter());
+        }
+        let tids = self.tids.as_mut().unwrap();
+        loop {
+            cx.check_cancel()?;
+            let Some(tid) = tids.next() else {
+                return Ok(None);
+            };
+            let Some(row) = self.heap.fetch(cx, tid)? else {
+                continue;
+            };
+            // ponytail: always rechecked, as if every page were lossy
+            if qual(&self.recheck, &row, cx)? && qual(&self.filter, &row, cx)? {
+                return Ok(Some(row));
+            }
+        }
+    }
+}

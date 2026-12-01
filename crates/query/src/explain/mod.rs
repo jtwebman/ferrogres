@@ -355,22 +355,6 @@ fn ncols(p: &Plan) -> usize {
     }
 }
 
-/// A constant LIMIT/OFFSET value: `None` if not a constant
-/// (`estimate_expression_value` aside), `Some(None)` for NULL.
-fn const_count(e: &Expr) -> Option<Option<f64>> {
-    let e = match e {
-        Expr::Func(f) if f.args.len() == 1 => &f.args[0],
-        _ => e,
-    };
-    match e {
-        Expr::Const(c) => Some(c.value.as_ref().map(|d| match c.constlen {
-            8 => d.as_i64() as f64,
-            _ => d.as_i32() as f64,
-        })),
-        _ => None,
-    }
-}
-
 /// `ExplainState` plus the deparse context.
 pub(crate) struct Ex<'a> {
     cat: &'a CatalogSnapshot,
@@ -390,8 +374,8 @@ pub(crate) struct Ex<'a> {
     printed: HashSet<usize>,
     windows: HashMap<u32, String>,
     memo: RefCell<HashMap<*const Plan, Est>>,
-    /// (level, rti) → (tuples, rows) of costed table scans.
-    rels: RefCell<HashMap<(usize, usize), (f64, f64)>>,
+    /// (level, rti) → (tuples, rows, relid) of costed table scans.
+    rels: RefCell<HashMap<(usize, usize), (f64, f64, storage::Oid)>>,
     worktables: RefCell<HashMap<usize, f64>>,
     /// The root plan of each query level (where InitPlans are charged).
     roots: HashSet<*const Plan>,
@@ -489,6 +473,8 @@ impl<'a> Ex<'a> {
         let (p, lvl) = (sh.p, sh.lvl);
         match p {
             Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. }
             | Plan::ValuesScan { scanrelid, .. }
             | Plan::FunctionScan { scanrelid, .. }
             | Plan::CteScan { scanrelid, .. }
@@ -560,6 +546,17 @@ impl<'a> Ex<'a> {
             | Plan::SubqueryScan { qual, .. }
             | Plan::CteScan { qual, .. }
             | Plan::WorkTableScan { qual, .. } => own(qual, &mut v),
+            Plan::IndexScan { qual, index, .. } => {
+                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
+                own(qual, &mut v);
+            }
+            Plan::BitmapIndexScan { index, .. } => {
+                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
+            }
+            Plan::BitmapHeapScan { qual, recheck, .. } => {
+                own(recheck, &mut v);
+                own(qual, &mut v);
+            }
             Plan::ValuesScan { lists, qual, .. } => {
                 for l in lists {
                     own(l, &mut v);
@@ -608,7 +605,11 @@ impl<'a> Ex<'a> {
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
             }
-            Plan::Append { children, .. } => children.iter().map(|c| (c, lvl, "Member")).collect(),
+            Plan::Append { children, .. }
+            | Plan::BitmapAnd { children, .. }
+            | Plan::BitmapOr { children, .. } => {
+                children.iter().map(|c| (c, lvl, "Member")).collect()
+            }
             Plan::SubqueryScan { child, level, .. } => {
                 vec![(child, level.unwrap_or(lvl), "Subquery")]
             }
@@ -639,12 +640,21 @@ impl<'a> Ex<'a> {
 
     /// `show_qual`: `quals` as one AND, labeled.
     fn show_qual(&mut self, label: &str, quals: &[At<'a>], prefix: bool) {
+        self.show_qual_sorted(label, quals, prefix, true);
+    }
+
+    /// `show_qual`; `sort`: the quals are a Filter, whose order
+    /// `order_qual_clauses` set at plan time.
+    fn show_qual_sorted(&mut self, label: &str, quals: &[At<'a>], prefix: bool, sort: bool) {
         if quals.is_empty() {
             return;
         }
         // order_qual_clauses: cheapest first (stable).
         let mut quals = quals.to_vec();
         quals.sort_by(|a, b| {
+            if !sort {
+                return std::cmp::Ordering::Equal;
+            }
             let (ca, cb) = (
                 self.qual_cost([a.0]).per_tuple,
                 self.qual_cost([b.0]).per_tuple,
@@ -698,6 +708,12 @@ impl<'a> Ex<'a> {
         let (rti, objectname, tag): (usize, Option<String>, &str) = match p {
             Plan::SeqScan {
                 scanrelid, relid, ..
+            }
+            | Plan::IndexScan {
+                scanrelid, relid, ..
+            }
+            | Plan::BitmapHeapScan {
+                scanrelid, relid, ..
             } => (
                 *scanrelid,
                 self.cat.rel(*relid).map(|r| r.relname.clone()),
@@ -732,7 +748,12 @@ impl<'a> Ex<'a> {
             _ => return,
         };
         let namespace = match p {
-            Plan::SeqScan { relid, .. } | Plan::ModifyTable { relid, .. } if self.opts.verbose => {
+            Plan::SeqScan { relid, .. }
+            | Plan::IndexScan { relid, .. }
+            | Plan::BitmapHeapScan { relid, .. }
+            | Plan::ModifyTable { relid, .. }
+                if self.opts.verbose =>
+            {
                 self.cat
                     .rel(*relid)
                     .and_then(|r| self.cat.namespace(r.relnamespace))
@@ -803,6 +824,18 @@ impl<'a> Ex<'a> {
                 Plan::Result { .. } => ("Result".into(), "Result", None, None),
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
                 Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
+                Plan::IndexScan {
+                    index_only: false, ..
+                } => ("Index Scan".into(), "Index Scan", None, None),
+                Plan::IndexScan { .. } => ("Index Only Scan".into(), "Index Only Scan", None, None),
+                Plan::BitmapHeapScan { .. } => {
+                    ("Bitmap Heap Scan".into(), "Bitmap Heap Scan", None, None)
+                }
+                Plan::BitmapIndexScan { .. } => {
+                    ("Bitmap Index Scan".into(), "Bitmap Index Scan", None, None)
+                }
+                Plan::BitmapAnd { .. } => ("BitmapAnd".into(), "BitmapAnd", None, None),
+                Plan::BitmapOr { .. } => ("BitmapOr".into(), "BitmapOr", None, None),
                 Plan::ValuesScan { .. } => ("Values Scan".into(), "Values Scan", None, None),
                 Plan::FunctionScan { .. } => ("Function Scan".into(), "Function Scan", None, None),
                 Plan::SubqueryScan { .. } => ("Subquery Scan".into(), "Subquery Scan", None, None),
@@ -869,6 +902,36 @@ impl<'a> Ex<'a> {
             }
             self.out.boolean("Parallel Aware", false);
             self.out.boolean("Async Capable", false);
+        }
+        // ExplainIndexScanDetails
+        let idx = match p {
+            Plan::IndexScan {
+                index, backward, ..
+            } => Some((index, *backward)),
+            Plan::BitmapIndexScan { index, .. } => Some((index, false)),
+            _ => None,
+        };
+        if let Some((index, backward)) = idx {
+            let name = self
+                .cat
+                .rel(index.indexid)
+                .map_or(String::new(), |r| r.relname.clone());
+            let name = guc::quote_identifier(&name, false);
+            let bitmap = matches!(p, Plan::BitmapIndexScan { .. });
+            if text {
+                if backward {
+                    self.out.buf.push_str(" Backward");
+                }
+                self.out
+                    .buf
+                    .push_str(&format!(" {} {name}", if bitmap { "on" } else { "using" }));
+            } else {
+                if !bitmap {
+                    let dir = if backward { "Backward" } else { "Forward" };
+                    self.out.text("Scan Direction", dir);
+                }
+                self.out.text("Index Name", &name);
+            }
         }
         self.target_rel(p, lvl);
         match p {
@@ -1067,6 +1130,27 @@ impl<'a> Ex<'a> {
                     self.out.text("Function Call", &fs.join(", "));
                 }
                 let prefix = matches!(p, Plan::SubqueryScan { .. }) || self.opts.verbose;
+                let mut q = own(qual);
+                q.extend(merged);
+                self.show_qual("Filter", &q, prefix);
+            }
+            Plan::IndexScan {
+                qual, index, ..
+            } => {
+                let prefix = self.opts.verbose;
+                let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
+                self.show_qual_sorted("Index Cond", &iq, prefix, false);
+                let mut q = own(qual);
+                q.extend(merged);
+                self.show_qual("Filter", &q, prefix);
+            }
+            Plan::BitmapIndexScan { index, .. } => {
+                let iq: Vec<At<'a>> = index.quals.iter().map(|(_, e)| (e, p, lvl)).collect();
+                self.show_qual_sorted("Index Cond", &iq, self.opts.verbose, false);
+            }
+            Plan::BitmapHeapScan { qual, recheck, .. } => {
+                let prefix = self.opts.verbose;
+                self.show_qual_sorted("Recheck Cond", &own(recheck), prefix, false);
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
@@ -1282,11 +1366,27 @@ impl<'a> Ex<'a> {
 
     fn selectivity(&self, quals: &[&Expr], lvl: usize) -> f64 {
         let rels = self.rels.borrow();
-        let col = |v: &Var| rels.get(&(lvl, v.varno)).map(|r| r.0);
-        quals
-            .iter()
-            .map(|e| cost::clause_selectivity(self.cat, e, &col))
-            .product()
+        let col = |v: &Var| {
+            rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
+                tuples: r.0,
+                unique: cost::has_unique_index(self.cat, r.2, v.varattno),
+            })
+        };
+        cost::clauselist_selectivity_of(self.cat, quals, &col)
+    }
+
+    /// The width of a table scan returning `cols`.
+    fn cols_width(&self, relid: storage::Oid, cols: &[i16]) -> i32 {
+        let attrs = self.cat.columns(relid);
+        cols.iter()
+            .map(|&a| match a {
+                a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
+                    cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
+                }),
+                -1 => 6,
+                _ => 4,
+            })
+            .sum()
     }
 
     fn width(&self, es: &[Expr]) -> i32 {
@@ -1336,25 +1436,47 @@ impl<'a> Ex<'a> {
                 let (pages, tuples) = cost::rel_size(self.cat, *relid, cur);
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (tuples, tuples));
+                    .insert((lvl, *scanrelid), (tuples, tuples, *relid));
                 let mut e = scan(qual, tuples, 0.0, 0.0);
                 e.total += cp.seq_page_cost * pages;
                 self.rels
                     .borrow_mut()
-                    .insert((lvl, *scanrelid), (tuples, e.rows));
-                let attrs = self.cat.columns(*relid);
-                e.width = cols
-                    .iter()
-                    .map(|&a| match a {
-                        a if a > 0 => attrs.get(a as usize - 1).map_or(0, |at| {
-                            cost::typavgwidth(self.cat, at.atttypid, at.atttypmod)
-                        }),
-                        -1 => 6,
-                        _ => 4,
-                    })
-                    .sum();
+                    .insert((lvl, *scanrelid), (tuples, e.rows, *relid));
+                e.width = self.cols_width(*relid, cols);
                 e
             }
+            Plan::IndexScan {
+                scanrelid,
+                relid,
+                cols,
+                cost: c,
+                ..
+            }
+            | Plan::BitmapHeapScan {
+                scanrelid,
+                relid,
+                cols,
+                cost: c,
+                ..
+            } => {
+                self.rels
+                    .borrow_mut()
+                    .insert((lvl, *scanrelid), (c.tuples, c.rows, *relid));
+                Est {
+                    startup: c.startup,
+                    total: c.total,
+                    rows: c.rows,
+                    width: self.cols_width(*relid, cols),
+                }
+            }
+            Plan::BitmapIndexScan { cost: c, .. }
+            | Plan::BitmapAnd { cost: c, .. }
+            | Plan::BitmapOr { cost: c, .. } => Est {
+                startup: c.startup,
+                total: c.total,
+                rows: c.rows,
+                width: 0,
+            },
             Plan::ValuesScan { lists, qual, .. } => {
                 let mut e = scan(qual, lists.len() as f64, cp.cpu_operator_cost, 0.0);
                 e.width = lists.first().map_or(0, |l| self.width(l));
@@ -1451,16 +1573,7 @@ impl<'a> Ex<'a> {
             } => {
                 // preprocess_limit: NULL means none; a non-constant is
                 // estimated (Some(None)).
-                let offset_arg = offset.as_ref().and_then(|e| match const_count(e) {
-                    None => Some(None),
-                    Some(Some(v)) if v > 0.0 => Some(Some(v)),
-                    Some(_) => None,
-                });
-                let count_arg = count.as_ref().and_then(|e| match const_count(e) {
-                    None => Some(None),
-                    Some(Some(v)) => Some(Some(v.max(1.0))),
-                    Some(None) => None,
-                });
+                let (offset_arg, count_arg) = cost::limit_args(offset.as_ref(), count.as_ref());
                 let input = match (shown(child, lvl).p, count_arg, offset_arg) {
                     (Plan::Sort { .. }, Some(Some(n)), None | Some(Some(_))) => {
                         let off = offset_arg.flatten().unwrap_or(0.0);
@@ -1743,7 +1856,10 @@ impl<'a> Ex<'a> {
         let exprs: Vec<&Expr> = cs.iter().map(|c| &*c.expr).collect();
         let rels = self.rels.borrow();
         cost::num_groups(&exprs, input_rows, &|v| {
-            rels.get(&(lvl, v.varno)).map(|r| (v.varno, r.0, r.1))
+            rels.get(&(lvl, v.varno)).map(|r| {
+                let unique = cost::has_unique_index(self.cat, r.2, v.varattno);
+                (v.varno, r.0, r.1, unique)
+            })
         })
     }
 

@@ -9,6 +9,7 @@
 //! keys (`= ANY`), skip scans, or cross-type redundancy checks.
 
 use super::*;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ struct Key {
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
     c: &'a Cluster,
-    ix: &'a BtIndex,
+    ix: Cow<'a, BtIndex>,
     keys: Vec<Key>,
     backward: bool,
     buf: VecDeque<(Tid, Arc<[u8]>)>,
@@ -53,12 +54,29 @@ pub struct BtScan<'a> {
     done: bool,
 }
 
+/// `_bt_getrootheight`: the level of the fast root (0 with no root yet),
+/// for the planner's descent costs.
+pub fn tree_height(c: &Cluster, ix: &BtIndex) -> Result<u32> {
+    let p = read_page(&c.buffers.lock(), c, ix, BTREE_METAPAGE)?;
+    let m = read_meta(&p[..], &ix.name)?;
+    Ok(if m.root == P_NONE { 0 } else { m.fastlevel })
+}
+
 fn commute(s: u16) -> u16 {
     6 - s
 }
 
 impl<'a> BtScan<'a> {
     pub fn new(c: &'a Cluster, ix: &'a BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
+        Self::with(c, Cow::Borrowed(ix), keys, backward)
+    }
+
+    /// [`BtScan::new`] over an index descriptor the scan owns.
+    pub fn owned(c: &'a Cluster, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
+        Self::with(c, Cow::Owned(ix), keys, backward)
+    }
+
+    fn with(c: &'a Cluster, ix: Cow<'a, BtIndex>, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
         // Leading columns with an = (or IS NULL) key: all their keys are
         // required; on the next column, the inequality bounding each
         // direction is (`_bt_mark_scankey_required`).
@@ -108,7 +126,7 @@ impl<'a> BtScan<'a> {
     }
 
     fn page(&self, blk: u32) -> Result<Page> {
-        read_page(&self.c.buffers.lock(), self.c, self.ix, blk)
+        read_page(&self.c.buffers.lock(), self.c, &self.ix, blk)
     }
 
     /// `_bt_first`: position on the first leaf page and read it.
@@ -182,7 +200,7 @@ impl<'a> BtScan<'a> {
             let r = Rel {
                 pool: &mut pool,
                 c: self.c,
-                ix: self.ix,
+                ix: &self.ix,
             };
             r.search(&key)?
         };
@@ -190,7 +208,7 @@ impl<'a> BtScan<'a> {
             self.done = true;
             return Ok(());
         };
-        let off = binsrch(self.ix, &key, &p[..])?;
+        let off = binsrch(&self.ix, &key, &p[..])?;
         self.readpage(blk, &p[..], off)
     }
 

@@ -62,7 +62,10 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::SubqueryScan {
             child, level: None, ..
         } => vec![child],
-        Plan::Append { children, .. } => children.iter().collect(),
+        Plan::Append { children, .. }
+        | Plan::BitmapAnd { children, .. }
+        | Plan::BitmapOr { children, .. } => children.iter().collect(),
+        Plan::BitmapHeapScan { bitmap, .. } => vec![bitmap],
         Plan::SetOp { left, right, .. } => vec![left, right],
         Plan::RecursiveUnion { nonrec, rec, .. } => vec![nonrec, rec],
         _ => Vec::new(),
@@ -80,6 +83,8 @@ fn find<'a>(p: &'a Plan, f: &dyn Fn(&Plan) -> bool) -> Option<&'a Plan> {
 fn scanrelid(p: &Plan) -> Option<usize> {
     match p {
         Plan::SeqScan { scanrelid, .. }
+        | Plan::IndexScan { scanrelid, .. }
+        | Plan::BitmapHeapScan { scanrelid, .. }
         | Plan::ValuesScan { scanrelid, .. }
         | Plan::SubqueryScan { scanrelid, .. }
         | Plan::CteScan { scanrelid, .. }

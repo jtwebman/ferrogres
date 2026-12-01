@@ -6,6 +6,7 @@ pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;
+mod indexscan;
 pub mod modify;
 pub mod rangefuncs;
 mod sort;
@@ -147,6 +148,8 @@ pub enum Node<'a> {
         missing: Vec<Option<Datum>>,
         qual: Vec<ExprState>,
     },
+    IndexScan(Box<indexscan::IndexScanNode<'a>>),
+    BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
     Values {
         rows: Vec<Vec<ExprState>>,
         next: usize,
@@ -416,6 +419,16 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 missing,
                 qual: quals(qual, &layout_of(&plan.layout()))?,
             }
+        }
+        Plan::IndexScan { .. } => Node::IndexScan(Box::new(indexscan::IndexScanNode::new(cx, plan)?)),
+        Plan::BitmapHeapScan { .. } => {
+            Node::BitmapHeapScan(Box::new(indexscan::BitmapHeapNode::new(cx, plan)?))
+        }
+        Plan::BitmapIndexScan { .. } | Plan::BitmapAnd { .. } | Plan::BitmapOr { .. } => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "bitmap scan node outside a Bitmap Heap Scan"
+            ));
         }
         Plan::ValuesScan { lists, qual, .. } => Node::Values {
             rows: lists
@@ -762,6 +775,8 @@ impl<'a> Node<'a> {
                     return Ok(Some(row));
                 }
             },
+            Node::IndexScan(n) => n.next(cx),
+            Node::BitmapHeapScan(n) => n.next(cx),
             Node::Values {
                 rows,
                 next,

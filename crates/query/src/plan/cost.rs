@@ -12,7 +12,7 @@ use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use parser::ast::{BoolExprType, NullTestType};
 use storage::Oid;
-use types::typoid;
+use types::{Datum, typoid};
 
 /// `DEFAULT_EQ_SEL` and friends (selfuncs.h).
 pub const DEFAULT_EQ_SEL: f64 = 0.005;
@@ -20,6 +20,7 @@ pub const DEFAULT_INEQ_SEL: f64 = 0.3333333333333333;
 pub const DEFAULT_MATCH_SEL: f64 = 0.005;
 pub const DEFAULT_UNK_SEL: f64 = 0.005;
 pub const DEFAULT_NUM_DISTINCT: f64 = 200.0;
+pub const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
 
 /// The cost GUCs (`seq_page_cost`, ...).
 #[derive(Clone, Copy, Debug)]
@@ -28,8 +29,11 @@ pub struct Params {
     pub random_page_cost: f64,
     pub cpu_tuple_cost: f64,
     pub cpu_operator_cost: f64,
+    pub cpu_index_tuple_cost: f64,
     /// `work_mem` in kB.
     pub work_mem: f64,
+    /// `effective_cache_size` in pages.
+    pub effective_cache_size: f64,
 }
 
 impl Params {
@@ -39,7 +43,9 @@ impl Params {
             random_page_cost: g.real("random_page_cost"),
             cpu_tuple_cost: g.real("cpu_tuple_cost"),
             cpu_operator_cost: g.real("cpu_operator_cost"),
+            cpu_index_tuple_cost: g.real("cpu_index_tuple_cost"),
             work_mem: g.int("work_mem") as f64,
+            effective_cache_size: g.int("effective_cache_size") as f64,
         }
     }
 }
@@ -163,10 +169,7 @@ impl Params {
             Expr::Func(f) => c.per_tuple += self.function_cost(cat, f.funcid),
             Expr::Op(o) => c.per_tuple += self.function_cost(cat, o.opfuncid),
             Expr::ScalarArrayOp(s) => {
-                let n = match &s.args[1] {
-                    Expr::Array(a) => a.elements.len() as f64,
-                    _ => 10.0,
-                };
+                let n = estimate_array_length(&s.args[1]);
                 c.per_tuple += self.function_cost(cat, s.opfuncid) * n * 0.5;
             }
             Expr::Aggref(_) | Expr::WindowFunc(_) => return,
@@ -322,26 +325,142 @@ impl Params {
     }
 }
 
-/// What selectivity estimation knows of a column: its relation's tuple
-/// count (`None`: not a plain table column).
-pub type ColInfo<'a> = &'a dyn Fn(&Var) -> Option<f64>;
-
-/// `get_variable_numdistinct` without statistics.
-pub fn numdistinct(v: &Var, tuples: Option<f64>) -> f64 {
-    if v.vartype == typoid::BOOL {
-        return 2.0;
-    }
-    match tuples {
-        Some(t) if t < DEFAULT_NUM_DISTINCT => clamp_row_est(t),
-        _ => DEFAULT_NUM_DISTINCT,
+/// A constant LIMIT/OFFSET value: `None` if not a constant
+/// (`estimate_expression_value` aside), `Some(None)` for NULL.
+pub fn const_count(e: &Expr) -> Option<Option<f64>> {
+    let e = match e {
+        Expr::Func(f) if f.args.len() == 1 => &f.args[0],
+        _ => e,
+    };
+    match e {
+        Expr::Const(c) => Some(c.value.as_ref().map(|d| match c.constlen {
+            8 => d.as_i64() as f64,
+            _ => d.as_i32() as f64,
+        })),
+        _ => None,
     }
 }
 
-fn strip(e: &Expr) -> &Expr {
+/// `preprocess_limit`: OFFSET and LIMIT as [`Params::limit`] takes them
+/// (NULL means none; a non-constant is estimated, `Some(None)`).
+pub fn limit_args(
+    offset: Option<&Expr>,
+    count: Option<&Expr>,
+) -> (Option<Option<f64>>, Option<Option<f64>>) {
+    let offset_arg = offset.and_then(|e| match const_count(e) {
+        None => Some(None),
+        Some(Some(v)) if v > 0.0 => Some(Some(v)),
+        Some(_) => None,
+    });
+    let count_arg = count.and_then(|e| match const_count(e) {
+        None => Some(None),
+        Some(Some(v)) => Some(Some(v.max(1.0))),
+        Some(None) => None,
+    });
+    (offset_arg, count_arg)
+}
+
+/// What selectivity estimation knows of a column of a plain table
+/// (`examine_variable` without statistics).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColStat {
+    /// The relation's tuple count.
+    pub tuples: f64,
+    /// A unique single-column index covers it (`has_unique_index`).
+    pub unique: bool,
+}
+
+/// `None`: not a plain table column.
+pub type ColInfo<'a> = &'a dyn Fn(&Var) -> Option<ColStat>;
+
+/// `has_unique_index` (plancat.c); partial indexes never count (their
+/// predicate isn't proven here).
+pub fn has_unique_index(cat: &CatalogSnapshot, relid: Oid, attno: i16) -> bool {
+    cat.indexes_of(relid).any(|i| {
+        i.indisunique
+            && i.indnkeyatts == 1
+            && i.indkey.first() == Some(&attno)
+            && i.indpred.is_none()
+            && i.indexprs.is_none()
+    })
+}
+
+/// `get_variable_numdistinct` without statistics.
+pub fn numdistinct(v: &Var, stat: Option<ColStat>) -> f64 {
+    if v.vartype == typoid::BOOL {
+        return 2.0;
+    }
+    let Some(st) = stat else {
+        return DEFAULT_NUM_DISTINCT;
+    };
+    if v.varattno == -6 {
+        // tableoid: one value
+        return 1.0;
+    }
+    let unique = st.unique || v.varattno == -1;
+    if st.tuples <= 0.0 {
+        DEFAULT_NUM_DISTINCT
+    } else if unique || st.tuples < DEFAULT_NUM_DISTINCT {
+        clamp_row_est(st.tuples)
+    } else {
+        DEFAULT_NUM_DISTINCT
+    }
+}
+
+pub(crate) fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(r) => strip(&r.arg),
         _ => e,
     }
+}
+
+/// `estimate_array_length` without statistics.
+pub fn estimate_array_length(e: &Expr) -> f64 {
+    match strip(e) {
+        Expr::Const(c) => match &c.value {
+            None => 0.0,
+            Some(d) => types::array::cardinality(d.as_bytes()).unwrap_or(0) as f64,
+        },
+        Expr::Array(a) if !a.multidims => a.elements.len() as f64,
+        _ => 10.0,
+    }
+}
+
+/// The elements of a constant array (`deconstruct_array`).
+pub fn const_array_elems(cat: &CatalogSnapshot, c: &Const) -> Option<Vec<Option<Datum>>> {
+    let d = c.value.as_ref()?;
+    let elem = crate::exec::typeio::elem_info(cat, cat.element_type(c.consttype)).ok()?;
+    types::array::Array::decode(d.as_bytes(), &elem)
+        .ok()
+        .map(|a| a.items)
+}
+
+/// Whether `e` has no Vars and no volatile functions
+/// (`is_pseudo_constant_clause`).
+pub fn is_pseudo_constant(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    e.vars().is_empty() && !func_volatility(cat, e, b'v')
+}
+
+/// Whether `e` calls a function that is `v` (`b'v'`: volatile,
+/// `contain_volatile_functions`) or at most that stable (`b's'`:
+/// `contain_mutable_functions`).
+pub fn func_volatility(cat: &CatalogSnapshot, e: &Expr, v: u8) -> bool {
+    let rank = |c: u8| match c {
+        b'i' => 0,
+        b's' => 1,
+        _ => 2,
+    };
+    let f = match e {
+        Expr::Func(f) => f.funcid,
+        Expr::Op(o) => o.opfuncid,
+        Expr::ScalarArrayOp(o) => o.opfuncid,
+        Expr::NextValue(_) => return true,
+        _ => 0,
+    };
+    if f != 0 && cat.proc(f).is_some_and(|p| rank(p.provolatile) >= rank(v)) {
+        return true;
+    }
+    e.children().into_iter().any(|c| func_volatility(cat, c, v))
 }
 
 /// `clause_selectivity` with no statistics.
@@ -369,27 +488,203 @@ pub fn clause_selectivity(cat: &CatalogSnapshot, e: &Expr, col: ColInfo) -> f64 
         Expr::Op(o) if o.kind == OpKind::Distinct => {
             1.0 - op_selectivity(cat, o.opno, &o.args, col)
         }
-        Expr::ScalarArrayOp(s) => {
-            // scalararraysel: per element, combined as OR (ANY) or AND (ALL)
-            let s1 = op_selectivity(cat, s.opno, &s.args[..1], col);
-            let n = match &s.args[1] {
-                Expr::Array(a) => a.elements.len(),
-                _ => 10,
-            };
-            if s.use_or {
-                (0..n).fold(0.0, |acc, _| acc + s1 - acc * s1)
-            } else {
-                s1.powi(n as i32)
-            }
-        }
+        Expr::ScalarArrayOp(s) => scalararraysel(cat, s, col),
         Expr::BooleanTest(_) => DEFAULT_UNK_SEL.max(0.5),
         _ => 0.3333333333333333,
     }
 }
 
-/// `clauselist_selectivity`: the product.
+/// `scalararraysel` without statistics: per element, combined as OR
+/// (ANY) or AND (ALL); disjoint for `= ANY` and `<> ALL`.
+fn scalararraysel(cat: &CatalogSnapshot, s: &ScalarArrayOpExpr, col: ColInfo) -> f64 {
+    let rest = cat
+        .oper(s.opno)
+        .and_then(|o| cat.proc(o.oprrest))
+        .map_or("", |p| p.proname.as_str());
+    let (eq, neq) = (rest == "eqsel", rest == "neqsel");
+    let elems: Vec<Expr> = match strip(&s.args[1]) {
+        Expr::Const(c) => {
+            if c.value.is_none() {
+                return 0.0;
+            }
+            let Some(items) = const_array_elems(cat, c) else {
+                return 0.5;
+            };
+            if !s.use_or && items.iter().any(|i| i.is_none()) {
+                return 0.0;
+            }
+            let et = cat.element_type(c.consttype);
+            let len = cat.typ(et).map_or(-1, |t| t.typlen);
+            items
+                .into_iter()
+                .map(|value| {
+                    Expr::Const(Const {
+                        consttype: et,
+                        consttypmod: -1,
+                        constcollid: c.constcollid,
+                        constlen: len,
+                        value,
+                        location: Loc(-1),
+                    })
+                })
+                .collect()
+        }
+        Expr::Array(a) if !a.multidims => {
+            if !s.use_or
+                && a
+                    .elements
+                    .iter()
+                    .any(|e| matches!(e, Expr::Const(c) if c.value.is_none()))
+            {
+                return 0.0;
+            }
+            a.elements.clone()
+        }
+        _ => {
+            let s2 = op_selectivity(cat, s.opno, &s.args[..1], col);
+            let mut s1: f64 = if s.use_or { 0.0 } else { 1.0 };
+            for _ in 0..10 {
+                s1 = if s.use_or { s1 + s2 - s1 * s2 } else { s1 * s2 };
+            }
+            return s1.clamp(0.0, 1.0);
+        }
+    };
+    let mut s1: f64 = if s.use_or { 0.0 } else { 1.0 };
+    let mut disjoint = s1;
+    for el in elems {
+        let s2 = op_selectivity(cat, s.opno, &[s.args[0].clone(), el], col);
+        if s.use_or {
+            s1 = s1 + s2 - s1 * s2;
+            if eq {
+                disjoint += s2;
+            }
+        } else {
+            s1 *= s2;
+            if neq {
+                disjoint += s2 - 1.0;
+            }
+        }
+    }
+    if (if s.use_or { eq } else { neq }) && (0.0..=1.0).contains(&disjoint) {
+        s1 = disjoint;
+    }
+    s1.clamp(0.0, 1.0)
+}
+
+/// `clauselist_selectivity`: the product, except that a lower and an
+/// upper bound on the same expression count as one range
+/// (`addRangeClause`).
 pub fn clauselist_selectivity(cat: &CatalogSnapshot, es: &[Expr], col: ColInfo) -> f64 {
-    es.iter().map(|e| clause_selectivity(cat, e, col)).product()
+    let refs: Vec<&Expr> = es.iter().collect();
+    clauselist_selectivity_of(cat, &refs, col)
+}
+
+/// [`clauselist_selectivity`] over borrowed clauses.
+pub fn clauselist_selectivity_of(cat: &CatalogSnapshot, es: &[&Expr], col: ColInfo) -> f64 {
+    if es.len() == 1 {
+        return clause_selectivity(cat, es[0], col);
+    }
+    let mut s1 = 1.0;
+    // (expression, low bound, high bound), newest first like rqlist
+    let mut ranges: Vec<(&Expr, Option<f64>, Option<f64>)> = Vec::new();
+    for &e in es {
+        let s2 = clause_selectivity(cat, e, col);
+        if let Some((var, lo)) = range_clause(cat, e) {
+            let i = match ranges.iter().position(|r| r.0 == var) {
+                Some(i) => i,
+                None => {
+                    ranges.insert(0, (var, None, None));
+                    0
+                }
+            };
+            let slot = if lo {
+                &mut ranges[i].1
+            } else {
+                &mut ranges[i].2
+            };
+            *slot = Some(slot.map_or(s2, |old: f64| old.min(s2)));
+            continue;
+        }
+        s1 *= s2;
+    }
+    for (_, lo, hi) in ranges {
+        s1 *= match (lo, hi) {
+            (Some(lo), Some(hi)) if hi == DEFAULT_INEQ_SEL || lo == DEFAULT_INEQ_SEL => {
+                DEFAULT_RANGE_INEQ_SEL
+            }
+            (Some(lo), Some(hi)) => {
+                // + nulltestsel(IS NULL), DEFAULT_UNK_SEL without statistics
+                let s2 = hi + lo - 1.0 + DEFAULT_UNK_SEL;
+                if s2 > 0.0 {
+                    s2
+                } else if s2 < -0.01 {
+                    DEFAULT_RANGE_INEQ_SEL
+                } else {
+                    1.0e-10
+                }
+            }
+            (Some(b), None) | (None, Some(b)) => b,
+            (None, None) => 1.0,
+        };
+    }
+    s1
+}
+
+/// A `<`/`>`-style clause on one relation against a pseudo-constant:
+/// its variable side and whether it is a low bound.
+fn range_clause<'e>(cat: &CatalogSnapshot, e: &'e Expr) -> Option<(&'e Expr, bool)> {
+    let Expr::Op(o) = e else { return None };
+    if o.kind != OpKind::Op || o.args.len() != 2 {
+        return None;
+    }
+    let mut rels: Vec<usize> = e.vars().iter().map(|v| v.varno).collect();
+    rels.sort_unstable();
+    rels.dedup();
+    if rels.len() != 1 {
+        return None;
+    }
+    let varonleft = if is_pseudo_constant(cat, &o.args[1]) {
+        true
+    } else if is_pseudo_constant(cat, &o.args[0]) {
+        false
+    } else {
+        return None;
+    };
+    let rest = cat
+        .oper(o.opno)
+        .and_then(|op| cat.proc(op.oprrest))
+        .map_or("", |p| p.proname.as_str());
+    let lt = match rest {
+        "scalarltsel" | "scalarlesel" => true,
+        "scalargtsel" | "scalargesel" => false,
+        _ => return None,
+    };
+    Some(if varonleft {
+        (&o.args[0], !lt)
+    } else {
+        (&o.args[1], lt)
+    })
+}
+
+fn is_null_const(e: &Expr) -> bool {
+    matches!(strip(e), Expr::Const(c) if c.value.is_none())
+}
+
+/// `get_restriction_variable`: one side has Vars, the other none; that
+/// side (a column, if it is one) and the other.
+fn restriction_var(args: &[Expr]) -> Option<(Option<&Var>, &Expr)> {
+    let [l, r] = args else { return None };
+    fn col(e: &Expr) -> Option<&Var> {
+        match strip(e) {
+            Expr::Var(v) => Some(v),
+            _ => None,
+        }
+    }
+    match (l.vars().is_empty(), r.vars().is_empty()) {
+        (false, true) => Some((col(l), r)),
+        (true, false) => Some((col(r), l)),
+        _ => None,
+    }
 }
 
 /// An operator clause by its `oprrest` estimator's no-statistics answer.
@@ -398,8 +693,26 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         .oper(opno)
         .and_then(|o| cat.proc(o.oprrest))
         .map_or("", |p| p.proname.as_str());
+    let null_other = restriction_var(args).is_some_and(|(_, o)| is_null_const(o));
     let eq = || {
-        // var_eq_const / eqjoinsel: 1 / ndistinct of the column(s)
+        // var_eq_const / var_eq_non_const: 1 / ndistinct of the column
+        // (of an expression: its relation's size if small)
+        if let Some((v, _)) = restriction_var(args) {
+            return match v {
+                Some(v) => 1.0 / numdistinct(v, col(v)),
+                None => {
+                    let side = if args[0].vars().is_empty() { &args[1] } else { &args[0] };
+                    let vs = side.vars();
+                    let st = col(vs[0]).filter(|_| vs.iter().all(|v| v.varno == vs[0].varno));
+                    let fake = Var {
+                        varattno: 1,
+                        vartype: side.typ(),
+                        ..vs[0].clone()
+                    };
+                    1.0 / numdistinct(&fake, st.map(|s| ColStat { unique: false, ..s }))
+                }
+            };
+        }
         let vars: Vec<&Var> = args
             .iter()
             .filter_map(|a| match strip(a) {
@@ -419,6 +732,11 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
     };
     match rest {
+        "eqsel" | "neqsel" | "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel"
+            if null_other =>
+        {
+            0.0
+        }
         "eqsel" => eq(),
         "neqsel" => 1.0 - eq(),
         "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel" => DEFAULT_INEQ_SEL,
@@ -431,8 +749,9 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
     }
 }
 
-/// A column's relation: (key, tuples, rows after its restrictions).
-pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64)>;
+/// A column's relation: (key, tuples, rows after its restrictions, the
+/// column is unique).
+pub type RelInfo<'a> = &'a dyn Fn(&Var) -> Option<(usize, f64, f64, bool)>;
 
 /// `estimate_num_groups` without statistics: the Vars of the grouping
 /// expressions, per relation (`rel` gives its tuples and rows), each
@@ -456,7 +775,13 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
     let mut rels: Vec<(Option<usize>, f64, f64, f64, usize)> = Vec::new();
     for v in vars {
         let info = rel(v);
-        let nd = numdistinct(v, info.map(|i| i.1));
+        let nd = numdistinct(
+            v,
+            info.map(|i| ColStat {
+                tuples: i.1,
+                unique: i.3,
+            }),
+        );
         let key = info.map(|i| i.0);
         match rels.iter_mut().find(|r| r.0.is_some() && r.0 == key) {
             Some(r) => {
@@ -503,7 +828,9 @@ mod tests {
             random_page_cost: 4.0,
             cpu_tuple_cost: 0.01,
             cpu_operator_cost: 0.0025,
+            cpu_index_tuple_cost: 0.005,
             work_mem: 4096.0,
+            effective_cache_size: 524288.0,
         };
         let scan = Est {
             startup: 0.0,

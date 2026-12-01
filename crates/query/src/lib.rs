@@ -348,7 +348,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     rewrite::rewrite(ctx.catalog, ctx.search_path, &mut query)?;
     inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
-    let plan = plan::plan(ctx.catalog, &query)?;
+    let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
+    let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
