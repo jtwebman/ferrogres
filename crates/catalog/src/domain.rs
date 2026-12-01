@@ -139,6 +139,7 @@ impl CatalogSnapshot {
     /// `domainAddCheckConstraint` / `domainAddNotNullConstraint`: the
     /// pg_constraint row (`contype` `c` with `conbin`, or `n`) and its
     /// dependencies.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_domain_constraint(
         &self,
         x: &Transaction,

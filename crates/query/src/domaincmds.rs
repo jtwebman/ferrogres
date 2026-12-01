@@ -816,9 +816,9 @@ pub(crate) fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Cat
         else {
             return Err(error!(
                 sqlstate::UNDEFINED_OBJECT,
-                "constraint \"%s\" of domain \"%s\" does not exist",
+                "constraint \"%s\" for domain %s does not exist",
                 old,
-                names.join(".")
+                cx.format_type(id)
             ));
         };
         name_unused_fmt(cx, cat, id, &r.newname)?;
