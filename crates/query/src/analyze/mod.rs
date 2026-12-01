@@ -1089,6 +1089,15 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     ps.namespace = vec![target.clone()];
     q.result_relation = target_rti;
     if let Some(oc) = &stmt.on_conflict_clause {
+        if oc.action == ast::OnConflictAction::Select && stmt.returning_clause.is_none() {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "ON CONFLICT DO SELECT requires a RETURNING clause"
+                ),
+                oc.location,
+            ));
+        }
         q.on_conflict = Some(Box::new(
             ps.transform_on_conflict(oc, rel, relid, &target, &attrs)?,
         ));

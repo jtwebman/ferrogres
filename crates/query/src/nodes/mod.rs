@@ -976,6 +976,7 @@ pub struct Query {
 pub enum OnConflictKind {
     Nothing,
     Update,
+    Select,
 }
 
 /// One element of an ON CONFLICT inference clause (`InferenceElem`).
@@ -999,6 +1000,9 @@ pub struct OnConflictExpr {
     pub set: Vec<(i16, Expr)>,
     pub where_clause: Option<Expr>,
     pub excl_rel_index: usize,
+    /// DO SELECT's row lock: 0 none, 1 FOR KEY SHARE, 2 FOR SHARE, 3 FOR
+    /// NO KEY UPDATE, 4 FOR UPDATE. (Nothing is locked: no lock manager.)
+    pub lock_strength: u8,
 }
 
 /// The ON CONFLICT of a ModifyTable plan.
@@ -1011,6 +1015,7 @@ pub struct OnConflictPlan {
     pub excl_rel_index: usize,
     pub set: Vec<(i16, Expr)>,
     pub where_clause: Option<Expr>,
+    pub lock_strength: u8,
 }
 
 impl Query {

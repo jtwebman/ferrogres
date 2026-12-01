@@ -769,8 +769,7 @@ pub(crate) fn create_relation(
             params: None,
             dt: cx.dt,
         };
-        snap =
-            crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true), notices)?.0;
+        snap = crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true))?.0;
         for s in &ix_stmts {
             let pcx = Cx {
                 cat: &snap,

@@ -239,7 +239,6 @@ fn merge_existing(
     cooked: &Cooked,
     (allow_merge, is_local): (bool, bool),
     c: &ast::Constraint,
-    notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let Some(con) = cat
         .constraints_of(relid)
@@ -324,7 +323,6 @@ pub(crate) fn add_new_checks(
     relid: Oid,
     cons: &[&ast::Constraint],
     (allow_merge, is_local): (bool, bool),
-    notices: &mut Vec<PgError>,
 ) -> Result<(CatalogSnapshot, Vec<(String, Expr)>)> {
     let mut cat = CatalogSnapshot::new(cx.cat.db, cx.cat.rows.clone());
     let rel = cat.rel(relid).unwrap().clone();
@@ -349,16 +347,9 @@ pub(crate) fn add_new_checks(
                     ));
                 }
                 names.push(n.clone());
-                if let Some(next) = merge_existing(
-                    ctx,
-                    &cat,
-                    relid,
-                    n,
-                    &cooked,
-                    (allow_merge, is_local),
-                    c,
-                    notices,
-                )? {
+                if let Some(next) =
+                    merge_existing(ctx, &cat, relid, n, &cooked, (allow_merge, is_local), c)?
+                {
                     cat = next;
                     continue;
                 }
@@ -809,7 +800,6 @@ pub(crate) fn constraint_using_index(
     relid: Oid,
     ixoid: Oid,
     c: &ast::Constraint,
-    notices: &mut Vec<PgError>,
 ) -> Result<CatalogSnapshot> {
     let primary = c.contype == ConstrType::Primary;
     let ixname = cat
@@ -880,7 +870,6 @@ pub(crate) fn add_check_rec(
     relid: Oid,
     c: &ast::Constraint,
     (recurse, recursing): (bool, bool),
-    notices: &mut Vec<PgError>,
     verify: &mut Vec<(Oid, String, Expr)>,
 ) -> Result<CatalogSnapshot> {
     let inner = Cx {
@@ -891,13 +880,13 @@ pub(crate) fn add_check_rec(
         dt: cx.dt,
     };
     let rows_before = cat.constraints_of(relid).count();
-    let (mut cat, v) = add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing), notices)
-        .map_err(|mut e| {
-        if recursing {
-            e.position = None;
-        }
-        e
-    })?;
+    let (mut cat, v) =
+        add_new_checks(&inner, ctx, relid, &[c], (recursing, !recursing)).map_err(|mut e| {
+            if recursing {
+                e.position = None;
+            }
+            e
+        })?;
     for (n, e) in v {
         verify.push((relid, n, e));
     }
@@ -922,16 +911,7 @@ pub(crate) fn add_check_rec(
             .map(|k| k.conname.clone());
     }
     for child in children {
-        cat = add_check_rec(
-            cx,
-            ctx,
-            &cat,
-            child,
-            &named,
-            (recurse, true),
-            notices,
-            verify,
-        )?;
+        cat = add_check_rec(cx, ctx, &cat, child, &named, (recurse, true), verify)?;
     }
     Ok(cat)
 }

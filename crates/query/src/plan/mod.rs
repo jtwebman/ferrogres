@@ -730,6 +730,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     excl_rel_index: oc.excl_rel_index,
                     set: oc.set.clone(),
                     where_clause: oc.where_clause.clone(),
+                    lock_strength: oc.lock_strength,
                 })),
                 None => None,
             },
@@ -806,10 +807,15 @@ fn infer_arbiter_indexes(
         }
         if let Some(ci) = from_constraint {
             if ind.indexrelid == ci {
-                if ind.indisexclusion && oc.action == OnConflictKind::Update {
+                if ind.indisexclusion && oc.action != OnConflictKind::Nothing {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
-                        "%s not supported with exclusion constraints", "ON CONFLICT DO UPDATE"
+                        "%s not supported with exclusion constraints",
+                        if oc.action == OnConflictKind::Update {
+                            "ON CONFLICT DO UPDATE"
+                        } else {
+                            "ON CONFLICT DO SELECT"
+                        }
                     ));
                 }
                 results.push(ind.indexrelid);
@@ -895,12 +901,18 @@ fn infer_arbiter_indexes(
         if idx_nonvar.iter().any(|e| !infer_exprs.contains(e)) {
             continue;
         }
-        // partial index: the same predicate
+        // partial index: its predicate must be implied by the WHERE of the
+        // ON CONFLICT (predicate_implied_by, here: each conjunct of the
+        // predicate is one of the WHERE's)
         match (&ind.indpred, &oc.arbiter_where) {
             (None, _) => {}
             (Some(p), Some(w)) => {
-                let pe = crate::nodes::read::string_to_node(p)?;
-                if as_table_one(&pe) != as_table_one(w) {
+                let mut have = Vec::new();
+                conjuncts(w.clone(), &mut have);
+                let have: Vec<String> = have.iter().map(as_table_one).collect();
+                let mut need = Vec::new();
+                conjuncts(crate::nodes::read::string_to_node(p)?, &mut need);
+                if need.iter().any(|n| !have.contains(&as_table_one(n))) {
                     continue;
                 }
             }

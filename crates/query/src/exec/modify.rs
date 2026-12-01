@@ -331,6 +331,30 @@ fn conflict_target<'p>(
     })
 }
 
+/// `ExecOnConflictSelect`: the existing row, if the WHERE condition holds.
+fn select_row(
+    cx: &ExecCx,
+    t: &Target,
+    c: &Conflict,
+    tup: storage::heap::HeapTuple,
+    excluded: &Row,
+) -> Result<Option<(Row, Tid)>> {
+    let natts = tup.natts();
+    let tid = tup.tid;
+    let mut old = tup.deform(cx.cluster, &t.desc)?;
+    for (i, v) in old.iter_mut().enumerate().skip(natts) {
+        *v = t.attrs[i].missing_value();
+    }
+    let mut both = old.clone();
+    both.extend(excluded.iter().cloned());
+    if let Some(w) = &c.where_clause
+        && !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool())
+    {
+        return Ok(None);
+    }
+    Ok(Some((old, tid)))
+}
+
 /// `ExecOnConflictUpdate`: the row at `tid` conflicts with the proposed
 /// `excluded`; the updated row and its tid, or `None` if the WHERE
 /// condition says to leave it. (No lock waits: single session only.)
@@ -341,17 +365,24 @@ fn on_conflict_update(
     tid: Tid,
     excluded: &Row,
 ) -> Result<Option<(Row, Tid)>> {
+    let select = c.plan.action == OnConflictKind::Select;
     let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
         // Not visible to the snapshot: made by this command (a second
         // proposed row for the same key), or by a transaction we'd have to
         // wait for.
-        if let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
-            && cx.xact.is_current(raw.xmin)
-            && raw.cmin(cx.xact) >= cx.xact.command_id(false)
-        {
+        let raw = heapam::read_tuple(cx.cluster, t.loc, tid)?;
+        let ours = raw.as_ref().is_some_and(|r| {
+            cx.xact.is_current(r.xmin) && r.cmin(cx.xact) >= cx.xact.command_id(false)
+        });
+        // DO SELECT without a row lock reads it anyway.
+        if select && ours && c.plan.lock_strength == 0 {
+            return select_row(cx, t, c, raw.unwrap(), excluded);
+        }
+        if ours {
             return Err(error!(
                 sqlstate::CARDINALITY_VIOLATION,
-                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                "ON CONFLICT DO %s command cannot affect row a second time",
+                if select { "SELECT" } else { "UPDATE" }
             )
             .hint(
                 "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
@@ -363,6 +394,9 @@ fn on_conflict_update(
             "could not update a row a concurrent transaction is changing: waiting for it is not supported yet"
         ));
     };
+    if select {
+        return select_row(cx, t, c, tup, excluded);
+    }
     let natts = tup.natts();
     let mut old = tup.deform(cx.cluster, &t.desc)?;
     for (i, v) in old.iter_mut().enumerate().skip(natts) {
@@ -533,7 +567,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 }
             }
             if let Some(h) = hit {
-                if c.plan.action == OnConflictKind::Update
+                if c.plan.action != OnConflictKind::Nothing
                     && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, wrow)?
                 {
                     count += 1;

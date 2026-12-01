@@ -3,9 +3,9 @@
 //! `resolve_unique_index_expr`. The arbiter indexes are inferred by the
 //! planner (`crate::plan`, plancat.c `infer_arbiter_indexes`).
 //!
-//! Not here: DO SELECT, `excluded.*` as a whole row.
+//! Not here: `excluded.*` as a whole row.
 
-use super::{ExprKind, NsItem, ParseState, not_supported};
+use super::{ExprKind, NsItem, ParseState};
 use crate::nodes::{Expr, InferenceElem, OnConflictExpr, OnConflictKind};
 use catalog::PgAttribute;
 use errors::{Result, error, sqlstate};
@@ -26,12 +26,13 @@ impl ParseState<'_> {
         let action = match oc.action {
             OnConflictAction::Nothing => OnConflictKind::Nothing,
             OnConflictAction::Update => OnConflictKind::Update,
-            _ => return Err(self.pos(not_supported("ON CONFLICT DO SELECT"), oc.location)),
+            OnConflictAction::Select => OnConflictKind::Select,
+            OnConflictAction::None => unreachable!("ON CONFLICT without an action"),
         };
         // The EXCLUDED pseudo relation: another range table entry for the
         // table, under that name.
         let mut excl: Option<NsItem> = None;
-        if action == OnConflictKind::Update {
+        if action != OnConflictKind::Nothing {
             let mut rv = rel.clone();
             rv.alias = Some(ast::Alias {
                 aliasname: "excluded".into(),
@@ -47,11 +48,16 @@ impl ParseState<'_> {
             excl = Some(ns);
         }
         // transformOnConflictArbiter
-        if action == OnConflictKind::Update && oc.infer.is_none() {
+        if action != OnConflictKind::Nothing && oc.infer.is_none() {
             return Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,
-                    "ON CONFLICT DO UPDATE requires inference specification or constraint name"
+                    "ON CONFLICT DO %s requires inference specification or constraint name",
+                    if action == OnConflictKind::Update {
+                        "UPDATE"
+                    } else {
+                        "SELECT"
+                    }
                 )
                 .hint("For example, ON CONFLICT (column_name).", vec![]),
                 oc.location,
@@ -100,13 +106,15 @@ impl ParseState<'_> {
         if let Some(excl) = &excl {
             self.namespace.push(excl.clone());
             let r = (|| -> Result<()> {
-                set = self.transform_update_set(
-                    &oc.target_list,
-                    target.rtindex,
-                    &rel.relname,
-                    &target.names.aliasname,
-                    attrs,
-                )?;
+                if action == OnConflictKind::Update {
+                    set = self.transform_update_set(
+                        &oc.target_list,
+                        target.rtindex,
+                        &rel.relname,
+                        &target.names.aliasname,
+                        attrs,
+                    )?;
+                }
                 where_clause = self.transform_where_clause(oc.where_clause.as_ref(), "WHERE")?;
                 Ok(())
             })();
@@ -118,6 +126,27 @@ impl ParseState<'_> {
             if let Some(w) = &mut where_clause {
                 super::collate::assign_expr_collations(self.cx.cat, w);
             }
+            // EXCLUDED isn't a stored row: no system columns.
+            for e in set.iter().map(|s| &s.1).chain(where_clause.iter()) {
+                if let Some(v) = e
+                    .vars()
+                    .into_iter()
+                    .find(|v| v.varno == excl.rtindex && v.varattno < 0)
+                {
+                    let col = self
+                        .cx
+                        .cat
+                        .attribute(relid, v.varattno)
+                        .map_or("", |a| a.attname.as_str());
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column excluded.%s does not exist", col
+                        ),
+                        v.location.0,
+                    ));
+                }
+            }
         }
         Ok(OnConflictExpr {
             action,
@@ -127,6 +156,13 @@ impl ParseState<'_> {
             set,
             where_clause,
             excl_rel_index: excl.map_or(0, |e| e.rtindex),
+            lock_strength: match oc.lock_strength {
+                ast::LockClauseStrength::None => 0,
+                ast::LockClauseStrength::ForKeyShare => 1,
+                ast::LockClauseStrength::ForShare => 2,
+                ast::LockClauseStrength::ForNoKeyUpdate => 3,
+                ast::LockClauseStrength::ForUpdate => 4,
+            },
         })
     }
 

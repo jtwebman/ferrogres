@@ -1236,7 +1236,6 @@ fn exec_cmd<'a>(
                 relid,
                 &c,
                 (tab.recurse, tab.recursing),
-                notices,
                 &mut verify,
             )?;
             tab.verify.extend(verify);
@@ -1259,8 +1258,7 @@ fn exec_cmd<'a>(
             }
         }
         Work::UsingIndex(c, ix) => {
-            tab.cur =
-                crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c, notices)?;
+            tab.cur = crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c)?;
         }
         Work::DropConstraint { name, missing_ok } => {
             tab.cur = crate::constraints::drop_constraint_rec(
