@@ -46,10 +46,10 @@ Answered:
 - status: todo (needs a time with no agents running; ask the human or run between batches)
 - deps: P0-2, P0-4
 - owns: baseline/
-- do: rerun `scripts/check-world.sh` (wall time) and `scripts/bench-pgbench.sh 54320 "" 60` with nothing else running; update `baseline/check-world.md` and `baseline/pgbench.md`.
+- do: rerun `scripts/check-world.sh` (wall time), `scripts/bench-pgbench.sh 54320 "" 60` and `scripts/bench-tpch.sh` with nothing else running; update the files in `baseline/`.
 
 ### P0-5 TPC-H baseline
-- status: todo
+- status: done (provisional numbers; final in P0-6)
 - deps: P0-1
 - owns: scripts/bench-tpch.sh, baseline/tpch.md
 - do: SF1 load and the 22 queries on stock, timings recorded.
@@ -203,6 +203,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P0-5 `scripts/bench-tpch.sh`: SF1 load 62s, 22 queries 66s total (Q15 34s) on stock, default config, busy machine. `baseline/tpch.md`. Needs FK-column indexes or Q17 runs for hours.
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
 - P0-4 `scripts/bench-pgbench.sh`; provisional numbers in `baseline/pgbench.md` (busy machine).
 - P1-5 `crates/storage`: `Cluster::open(dir)`, `c.locator(db, relid, relname, relfilenode, reltablespace)` (handles relmapper), `c.scan(loc)` yields visible tuples, `t.deform(&desc)` (prefix of columns OK, missing trailing cols = NULL → apply `atthasmissing`). Bootstrap descs for pg_class/attribute/type/namespace/database only. Visibility = "committed now", no snapshots; multixact xmax errors; TOAST errors; no buffer cache (one read per block). `ControlFile.raw` + CRC recompute for writing; checksums on → writers must set `pd_checksum`. Tablespace dir `PG_19_202610061` hardcoded in smgr. `errors` printf treats `%m` as `%s` (pass OS error text).

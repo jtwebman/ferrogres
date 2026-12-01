@@ -26,8 +26,13 @@ done
 sed -e '/^CONNECT TO/d' -e 's/TPCD\.//g' \
     -e 's/ADD FOREIGN KEY \([A-Z0-9_]*\) (/ADD CONSTRAINT \1 FOREIGN KEY (/' \
     -e '/^COMMIT WORK;/d' "$kit/dss.ri" | psql -d tpch
+# Indexes on foreign-key columns (allowed by the spec; without them Q17/Q20 run for hours).
+psql -d tpch -c "create index on lineitem (l_orderkey)" -c "create index on lineitem (l_partkey, l_suppkey)" \
+  -c "create index on orders (o_custkey)" -c "create index on partsupp (ps_suppkey)" \
+  -c "create index on customer (c_nationkey)" -c "create index on supplier (s_nationkey)" \
+  -c "create index on nation (n_regionkey)"
 psql -d tpch -c "vacuum analyze"
-echo "load (copy + keys + vacuum analyze): $(( $(date +%s) - start ))s"
+echo "load (copy + keys + indexes + vacuum analyze): $(( $(date +%s) - start ))s"
 echo "| query | seconds |"; echo "|---|---|"
 total=0
 for q in $(seq 1 22); do
