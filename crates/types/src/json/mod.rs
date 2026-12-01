@@ -12,6 +12,7 @@
 
 pub mod funcs;
 pub mod lex;
+pub(crate) mod registry;
 
 use crate::array::{Array, Elem};
 use crate::datetime::DateTimeConfig;

@@ -196,6 +196,7 @@ macro_rules! c3 {
 
 static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, BuiltinCx> = HashMap::new();
+    json::registry::cx(&mut m);
     #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
@@ -306,6 +307,8 @@ static TABLE_CX: LazyLock<HashMap<&'static str, BuiltinCx>> = LazyLock::new(|| {
 
 static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, Builtin> = HashMap::new();
+    json::registry::strict(&mut m);
+    json::registry::strict_of_full(&mut m);
     #[allow(unused_macros)]
     macro_rules! add {
         ($($name:literal => $f:expr),* $(,)?) => { $( m.insert($name, $f); )* };
@@ -1081,6 +1084,7 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
     use datetime::date::*;
     use datetime::timestamp::*;
     let mut m: HashMap<&'static str, BuiltinFull> = HashMap::new();
+    json::registry::full(&mut m);
     fn opt<T: Ret>(r: Result<Option<T>>) -> Result<Option<Datum>> {
         r?.map(Ret::ret).transpose()
     }
