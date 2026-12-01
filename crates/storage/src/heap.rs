@@ -1,13 +1,18 @@
 //! Heap tuples: header and infomask bits (src/include/access/htup_details.h),
 //! null bitmap and attribute deforming (src/backend/access/common/
 //! heaptuple.c `heap_deform_tuple`, src/include/access/tupmacs.h
-//! `align_fetch_then_add`), simple visibility, and a sequential scan.
+//! `align_fetch_then_add`), tuple forming (`heap_form_tuple`), visibility
+//! (heapam_visibility.c), and a sequential scan.
 
-use crate::clog::{self, FIRST_NORMAL_XID, INVALID_XID, XidStatus};
+use crate::clog::INVALID_XID;
 use crate::page::{self, HEADER_SIZE, LP_NORMAL};
-use crate::{BLCKSZ, Cluster, Fork, Oid, RelFileLocator, Smgr, TransactionId, u16_at, u32_at};
+use crate::xact::{CommandId, Snapshot, Transaction};
+use crate::{BLCKSZ, Cluster, Fork, Oid, RelFileLocator, TransactionId, u16_at, u32_at};
 use errors::{PgError, Result, error, sqlstate};
 use types::Datum;
+
+/// Item pointer: (block, 1-based line pointer number) (`ItemPointerData`).
+pub type Tid = (u32, u16);
 
 /// `SizeofHeapTupleHeader` (offset of `t_bits`).
 pub const HEADER_LEN: usize = 23;
@@ -28,6 +33,12 @@ pub const HEAP_XMAX_INVALID: u16 = 0x0800;
 pub const HEAP_XMAX_IS_MULTI: u16 = 0x1000;
 pub const HEAP_UPDATED: u16 = 0x2000;
 const HEAP_LOCK_MASK: u16 = HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK;
+pub const HEAP_XMAX_BITS: u16 = HEAP_XMAX_COMMITTED
+    | HEAP_XMAX_INVALID
+    | HEAP_XMAX_IS_MULTI
+    | HEAP_LOCK_MASK
+    | HEAP_XMAX_LOCK_ONLY;
+pub const HEAP_MOVED: u16 = 0xC000;
 // t_infomask2
 pub const HEAP_NATTS_MASK: u16 = 0x07FF;
 pub const HEAP_KEYS_UPDATED: u16 = 0x2000;
@@ -49,7 +60,7 @@ pub struct Attr {
     pub storage: u8,
 }
 
-fn alignby(align: u8) -> usize {
+pub fn alignby(align: u8) -> usize {
     match align {
         b's' => 2,
         b'i' => 4,
@@ -75,6 +86,81 @@ pub struct HeapTuple {
     pub data: Vec<u8>,
     /// `lp_off`, for error messages.
     lp_off: u16,
+}
+
+/// `heap_form_tuple`: a tuple for `desc` from `values` (`None` = NULL),
+/// header fields zero except natts, `t_hoff` and the HASNULL/HASVARWIDTH
+/// bits; the inserter fills in xmin, cid, ctid and the xact bits.
+/// Varlenas of packable columns (`attstorage != 'p'`) under 127 bytes get
+/// a 1-byte header, as `fill_val` does. Values must be plain (no TOAST
+/// pointers, which `Datum` can't hold anyway).
+pub fn form_tuple(desc: &[Attr], values: &[Option<Datum>]) -> Result<Vec<u8>> {
+    assert_eq!(desc.len(), values.len(), "form_tuple: one value per column");
+    if desc.len() > HEAP_NATTS_MASK as usize {
+        return Err(error!(
+            sqlstate::TOO_MANY_COLUMNS,
+            "number of columns (%d) exceeds limit (%d)",
+            desc.len(),
+            HEAP_NATTS_MASK as i32
+        ));
+    }
+    let hasnull = values.iter().any(Option::is_none);
+    let bitmap = if hasnull { desc.len().div_ceil(8) } else { 0 };
+    let hoff = (HEADER_LEN + bitmap).next_multiple_of(8);
+    let mut t = vec![0u8; hoff];
+    let mut infomask = 0u16;
+    for (i, (a, v)) in desc.iter().zip(values).enumerate() {
+        let Some(v) = v else {
+            infomask |= HEAP_HASNULL;
+            continue;
+        };
+        if hasnull {
+            t[HEADER_LEN + i / 8] |= 1 << (i % 8);
+        }
+        let pad = |t: &mut Vec<u8>| {
+            let off = (t.len() - hoff).next_multiple_of(alignby(a.align));
+            t.resize(hoff + off, 0);
+        };
+        if a.len > 0 {
+            pad(&mut t);
+            match v {
+                Datum::ByVal(w) => {
+                    assert!(a.byval, "by-value datum for by-reference column {}", a.name);
+                    t.extend_from_slice(&w.to_le_bytes()[..a.len as usize]);
+                }
+                Datum::ByRef(b) => {
+                    assert_eq!(
+                        b.len(),
+                        a.len as usize,
+                        "wrong length for column {}",
+                        a.name
+                    );
+                    t.extend_from_slice(b);
+                }
+            }
+        } else if a.len == -1 {
+            infomask |= HEAP_HASVARWIDTH;
+            let b = v.as_bytes();
+            if a.storage != b'p' && types::varlena::can_make_short(b.len()) {
+                types::varlena::write_short(&mut t, b);
+            } else {
+                pad(&mut t);
+                if b.len() + 4 > types::varlena::MAX_SIZE {
+                    return Err(error!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "tuple is too big"));
+                }
+                types::varlena::write_4b(&mut t, b);
+            }
+        } else {
+            // cstring (-2): never aligned
+            infomask |= HEAP_HASVARWIDTH;
+            t.extend_from_slice(v.as_bytes());
+            t.push(0);
+        }
+    }
+    t[18..20].copy_from_slice(&(desc.len() as u16).to_le_bytes());
+    t[20..22].copy_from_slice(&infomask.to_le_bytes());
+    t[22] = hoff as u8;
+    Ok(t)
 }
 
 impl HeapTuple {
@@ -185,35 +271,34 @@ fn corrupted(lp_off: u16, len: usize) -> PgError {
 }
 
 /// `HEAP_XMAX_IS_LOCKED_ONLY`.
-fn xmax_locked_only(infomask: u16) -> bool {
+pub(crate) fn xmax_locked_only(infomask: u16) -> bool {
     infomask & HEAP_XMAX_LOCK_ONLY != 0
         || infomask & (HEAP_XMAX_IS_MULTI | HEAP_LOCK_MASK) == HEAP_XMAX_EXCL_LOCK
 }
 
-fn committed(smgr: &Smgr, xid: TransactionId) -> Result<bool> {
-    // Bootstrap and frozen xids are always committed; invalid never.
-    if xid < FIRST_NORMAL_XID {
-        return Ok(xid != INVALID_XID);
-    }
-    Ok(clog::status(smgr, xid)? == XidStatus::Committed)
+fn multi_unsupported() -> PgError {
+    // ponytail: no pg_multixact reader yet; add with multixacts (phase 2).
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "MultiXact updaters are not supported yet"
+    )
 }
 
 /// Simple visibility: the tuple's inserter committed (hint bits, frozen,
 /// or `pg_xact`) and its xmax is invalid, aborted, or only a locker.
 ///
-/// Not MVCC: no snapshot, so this is "the latest committed version", which
-/// is right for a stopped cluster only. In-progress and sub-committed xids
-/// count as not committed (true after a clean shutdown; after a crash they
-/// are aborted anyway). An updating MultiXact xmax is an error. Hint bits
-/// are read, never set.
-pub fn visible(t: &HeapTuple, smgr: &Smgr) -> Result<bool> {
+/// Not MVCC: no snapshot, so this is "the latest committed version", right
+/// for a stopped cluster and for loading catalogs. In-progress and
+/// sub-committed xids count as not committed. An updating MultiXact xmax is
+/// an error. Hint bits are read, never set.
+pub fn visible(t: &HeapTuple, c: &Cluster) -> Result<bool> {
     let m = t.infomask;
     let xmin_ok = if m & HEAP_XMIN_COMMITTED != 0 {
         true // also covers HEAP_XMIN_FROZEN
     } else if m & HEAP_XMIN_INVALID != 0 {
         false
     } else {
-        committed(smgr, t.xmin)?
+        c.xid_did_commit(t.xmin)?
     };
     if !xmin_ok {
         return Ok(false);
@@ -222,22 +307,189 @@ pub fn visible(t: &HeapTuple, smgr: &Smgr) -> Result<bool> {
         return Ok(true);
     }
     if m & HEAP_XMAX_IS_MULTI != 0 {
-        // ponytail: no pg_multixact reader yet; add with multixacts (phase 2).
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "MultiXact updaters are not supported yet"
-        ));
+        return Err(multi_unsupported());
     }
     if m & HEAP_XMAX_COMMITTED != 0 {
         return Ok(false);
     }
-    Ok(!committed(smgr, t.xmax)?)
+    Ok(!c.xid_did_commit(t.xmax)?)
+}
+
+impl HeapTuple {
+    /// `HeapTupleHeaderGetCmin` (only meaningful to the inserting xact).
+    pub fn cmin(&self, x: &Transaction) -> CommandId {
+        if self.infomask & HEAP_COMBOCID != 0 {
+            x.combo_parts(self.cid).0
+        } else {
+            self.cid
+        }
+    }
+    /// `HeapTupleHeaderGetCmax` (only meaningful to the deleting xact).
+    pub fn cmax(&self, x: &Transaction) -> CommandId {
+        if self.infomask & HEAP_COMBOCID != 0 {
+            x.combo_parts(self.cid).1
+        } else {
+            self.cid
+        }
+    }
+}
+
+fn xmin_committed(m: u16) -> bool {
+    m & HEAP_XMIN_COMMITTED != 0
+}
+fn xmin_invalid(m: u16) -> bool {
+    m & HEAP_XMIN_FROZEN == HEAP_XMIN_INVALID
+}
+
+/// `HeapTupleSatisfiesMVCC`, without setting hint bits (ponytail: stock
+/// sets them on read; ours would need the page dirtied, add with the
+/// buffer manager). MultiXact xmax is an error; no subtransactions.
+pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result<bool> {
+    let m = t.infomask;
+    let c = x.cluster();
+    if !xmin_committed(m) {
+        if xmin_invalid(m) {
+            return Ok(false);
+        }
+        if x.is_current(t.xmin) {
+            if t.cmin(x) >= snap.curcid {
+                return Ok(false); // inserted after scan started
+            }
+            if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) {
+                return Ok(true);
+            }
+            if m & HEAP_XMAX_IS_MULTI != 0 {
+                return Err(multi_unsupported());
+            }
+            if !x.is_current(t.xmax) {
+                return Ok(true); // deleting subtransaction aborted
+            }
+            return Ok(t.cmax(x) >= snap.curcid); // deleted after scan started?
+        }
+        if snap.xid_in_snapshot(t.xmin) || !c.xid_did_commit(t.xmin)? {
+            return Ok(false);
+        }
+    } else if m & HEAP_XMIN_FROZEN != HEAP_XMIN_FROZEN && snap.xid_in_snapshot(t.xmin) {
+        return Ok(false);
+    }
+    // xmin is committed and visible to us.
+    if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) {
+        return Ok(true);
+    }
+    if m & HEAP_XMAX_IS_MULTI != 0 {
+        return Err(multi_unsupported());
+    }
+    if m & HEAP_XMAX_COMMITTED == 0 {
+        if x.is_current(t.xmax) {
+            return Ok(t.cmax(x) >= snap.curcid);
+        }
+        if snap.xid_in_snapshot(t.xmax) {
+            return Ok(true);
+        }
+        return Ok(!c.xid_did_commit(t.xmax)?); // aborted or crashed deleter
+    }
+    Ok(snap.xid_in_snapshot(t.xmax))
+}
+
+/// Why an update or delete could not go ahead (upstream `TM_Result`
+/// minus `TM_Ok`; `TM_Invisible` is an error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TmFailure {
+    /// Already updated or deleted by this transaction, by the current
+    /// command or a later one than `curcid`.
+    SelfModified { cmax: CommandId },
+    /// Updated by a committed transaction; the new version is at `ctid`.
+    Updated { ctid: Tid, xmax: TransactionId },
+    /// Deleted by a committed transaction.
+    Deleted { xmax: TransactionId },
+    /// Another running transaction updated or deleted it. Upstream waits
+    /// for it; we have no lock manager yet, so the caller decides.
+    BeingModified { xmax: TransactionId },
+}
+
+/// `HeapTupleSatisfiesUpdate` for `curcid`: `Ok(Ok(()))` = free to update.
+/// Lock-only xmax counts as free (ponytail: no row locks yet).
+pub fn satisfies_update(
+    t: &HeapTuple,
+    curcid: CommandId,
+    x: &Transaction,
+) -> Result<Result<(), TmFailure>> {
+    let m = t.infomask;
+    let c = x.cluster();
+    let invisible = || {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "attempted to update invisible tuple"
+        )
+    };
+    let self_modified = |cmax: CommandId| {
+        if cmax >= curcid {
+            Ok(Err(TmFailure::SelfModified { cmax }))
+        } else {
+            Err(invisible())
+        }
+    };
+    if !xmin_committed(m) {
+        if xmin_invalid(m) {
+            return Err(invisible());
+        }
+        if x.is_current(t.xmin) {
+            if t.cmin(x) >= curcid {
+                return Err(invisible());
+            }
+            if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) || !x.is_current(t.xmax) {
+                return Ok(Ok(()));
+            }
+            return self_modified(t.cmax(x));
+        }
+        if c.xid_in_progress(t.xmin) || !c.xid_did_commit(t.xmin)? {
+            return Err(invisible());
+        }
+    }
+    if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m) {
+        return Ok(Ok(()));
+    }
+    if m & HEAP_XMAX_IS_MULTI != 0 {
+        return Err(multi_unsupported());
+    }
+    let gone = || {
+        if t.ctid != t.tid {
+            TmFailure::Updated {
+                ctid: t.ctid,
+                xmax: t.xmax,
+            }
+        } else {
+            TmFailure::Deleted { xmax: t.xmax }
+        }
+    };
+    if m & HEAP_XMAX_COMMITTED != 0 {
+        return Ok(Err(gone()));
+    }
+    if x.is_current(t.xmax) {
+        return self_modified(t.cmax(x));
+    }
+    if c.xid_in_progress(t.xmax) {
+        return Ok(Err(TmFailure::BeingModified { xmax: t.xmax }));
+    }
+    if c.xid_did_commit(t.xmax)? {
+        return Ok(Err(gone()));
+    }
+    Ok(Ok(())) // deleter aborted
+}
+
+/// Which tuples a scan returns.
+pub enum Vis<'a> {
+    /// [`visible`]: latest committed versions.
+    Latest,
+    /// [`satisfies_mvcc`].
+    Mvcc(&'a Transaction, Snapshot),
 }
 
 /// Sequential scan over a heap's main fork, yielding visible tuples in
 /// physical order. After an `Err` the scan is finished.
 pub struct HeapScan<'a> {
     cluster: &'a Cluster,
+    vis: Vis<'a>,
     rel: RelFileLocator,
     nblocks: u32,
     next_block: u32,
@@ -251,10 +503,18 @@ pub struct HeapScan<'a> {
 }
 
 impl<'a> HeapScan<'a> {
-    pub(crate) fn new(cluster: &'a Cluster, rel: RelFileLocator) -> Result<HeapScan<'a>> {
-        let nblocks = cluster.smgr.nblocks(&rel, Fork::Main)?;
+    pub(crate) fn new(
+        cluster: &'a Cluster,
+        rel: RelFileLocator,
+        vis: Vis<'a>,
+    ) -> Result<HeapScan<'a>> {
+        let nblocks = cluster
+            .buffers
+            .lock()
+            .nblocks(&cluster.smgr, rel, Fork::Main)?;
         Ok(HeapScan {
             cluster,
+            vis,
             rel,
             nblocks,
             next_block: 0,
@@ -267,9 +527,17 @@ impl<'a> HeapScan<'a> {
     }
 
     fn load(&mut self, blkno: u32) -> Result<()> {
-        let smgr = &self.cluster.smgr;
-        smgr.read_block(&self.rel, Fork::Main, blkno, &mut self.page)?;
-        if let Err(warning) = page::verify(&self.page[..], blkno, self.cluster.checksums()) {
+        let c = self.cluster;
+        let ours = c
+            .buffers
+            .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
+        // Pages we modified have no up-to-date checksum until written.
+        let checked = if ours {
+            Ok(())
+        } else {
+            page::verify(&self.page[..], blkno, c.checksums())
+        };
+        if let Err(warning) = checked {
             self.notices.extend(warning);
             return Err(error!(
                 sqlstate::DATA_CORRUPTED,
@@ -311,7 +579,11 @@ impl<'a> HeapScan<'a> {
                 (self.next_block - 1, self.off),
                 lp.off,
             )?;
-            if visible(&t, &self.cluster.smgr)? {
+            let ok = match &self.vis {
+                Vis::Latest => visible(&t, self.cluster)?,
+                Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
+            };
+            if ok {
                 return Ok(Some(t));
             }
         }
@@ -330,5 +602,112 @@ impl Iterator for HeapScan<'_> {
             self.done = true;
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn att(name: &str, typid: Oid, len: i16, byval: bool, align: u8, storage: u8) -> Attr {
+        Attr {
+            name: name.into(),
+            typid,
+            len,
+            byval,
+            align,
+            storage,
+        }
+    }
+
+    fn desc() -> Vec<Attr> {
+        vec![
+            att("b", 16, 1, true, b'c', b'p'),
+            att("i8", 20, 8, true, b'd', b'p'),
+            att("t", 25, -1, false, b'i', b'x'),
+            att("i2", 21, 2, true, b's', b'p'),
+            att("nm", 19, 64, false, b'c', b'p'),
+            att("vec", 22, -1, false, b'i', b'p'), // int2vector: never short
+            att("i4", 23, 4, true, b'i', b'p'),
+        ]
+    }
+
+    fn first_row() -> Vec<Option<Datum>> {
+        vec![
+            Some(Datum::from_bool(true)),
+            Some(Datum::from_i64(-5)),
+            Some(Datum::from_bytes(&b"hi"[..])),
+            Some(Datum::from_i16(7)),
+            Some(Datum::from_bytes(types::namein("abc"))),
+            Some(Datum::from_bytes(&[1u8, 2, 3][..])),
+            Some(Datum::from_i32(-1)),
+        ]
+    }
+
+    fn tuple(data: Vec<u8>) -> HeapTuple {
+        HeapTuple::parse(data, (0, 1), 100).unwrap()
+    }
+
+    #[test]
+    fn form_deform_round_trip() {
+        let d = desc();
+        let long = vec![b'x'; 300];
+        for vals in [
+            first_row(),
+            vec![
+                None,
+                None,
+                Some(Datum::from_bytes(long)),
+                None,
+                None,
+                None,
+                Some(Datum::from_i32(9)),
+            ],
+            vec![None; 7],
+        ] {
+            let t = tuple(form_tuple(&d, &vals).unwrap());
+            assert_eq!(t.deform(&d).unwrap(), vals);
+            assert_eq!(t.natts(), 7);
+            assert_eq!(t.hoff, 24); // 7 atts: the bitmap fits in byte 23
+            assert_eq!(
+                t.infomask & HEAP_HASNULL != 0,
+                vals.iter().any(Option::is_none)
+            );
+            let varwidth = vals[2].is_some() || vals[5].is_some();
+            assert_eq!(t.infomask & HEAP_HASVARWIDTH != 0, varwidth);
+        }
+    }
+
+    /// Byte layout of `first_row`, as heap_fill_tuple writes it.
+    #[test]
+    fn layout_matches_fill_val() {
+        let t = form_tuple(&desc(), &first_row()).unwrap();
+        let data = &t[24..];
+        assert_eq!(data[0], 1); // bool
+        assert_eq!(&data[1..8], &[0; 7]); // pad to 8 for int8
+        assert_eq!(&data[8..16], &(-5i64).to_le_bytes());
+        assert_eq!(&data[16..19], &[0x07, b'h', b'i']); // short varlena, unaligned
+        assert_eq!(data[19], 0); // pad to 2
+        assert_eq!(&data[20..22], &7i16.to_le_bytes());
+        assert_eq!(&data[22..25], b"abc"); // name, char-aligned
+        // int2vector is plain storage: 4-byte header, aligned to 4.
+        assert_eq!(&data[86..88], &[0, 0]);
+        assert_eq!(&data[88..92], &(7u32 << 2).to_le_bytes());
+        assert_eq!(&data[92..95], &[1, 2, 3]);
+        assert_eq!(&data[96..100], &(-1i32).to_le_bytes());
+        assert_eq!(data.len(), 100);
+    }
+
+    #[test]
+    fn many_columns_bitmap() {
+        let d: Vec<Attr> = (0..20)
+            .map(|i| att(&format!("c{i}"), 23, 4, true, b'i', b'p'))
+            .collect();
+        let vals: Vec<Option<Datum>> = (0..20)
+            .map(|i| (i % 3 != 0).then(|| Datum::from_i32(i)))
+            .collect();
+        let raw = form_tuple(&d, &vals).unwrap();
+        assert_eq!(raw[22], 32); // 23 + 3 bitmap bytes, MAXALIGNed
+        assert_eq!(tuple(raw).deform(&d).unwrap(), vals);
     }
 }

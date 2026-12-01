@@ -1,0 +1,522 @@
+//! Write into a folder made by stock 19.0, then let stock read it: stock
+//! creates and fills a table, stops; we insert/update/delete in committed
+//! and aborted transactions and shut down cleanly; stock starts again and
+//! must see exactly our committed rows. Plus MVCC rules on the same folder.
+//! Skips when the stock binaries aren't built (`scripts/build-upstream.sh`
+//! or `PG_BIN`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use storage::heapam;
+use storage::{Attr, Cluster, RelFileLocator, Tid, TmFailure, Transaction};
+use types::{Datum, OutputConfig};
+
+fn bin_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PG_BIN") {
+        return Some(p.into());
+    }
+    let here = env!("CARGO_MANIFEST_DIR");
+    let out = Command::new("git")
+        .args(["-C", here, "rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let bin = Path::new(here)
+        .join(common)
+        .parent()?
+        .join("build/pg-install/bin");
+    bin.join("initdb").exists().then_some(bin)
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "{cmd:?} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A stock server on a temp folder, started and stopped on demand.
+struct Stock {
+    bin: PathBuf,
+    dir: PathBuf,
+    port: String,
+}
+
+impl Stock {
+    fn init(name: &str) -> Option<Stock> {
+        let Some(bin) = bin_dir() else {
+            eprintln!(
+                "skipping: stock 19.0 binaries not found (scripts/build-upstream.sh or PG_BIN)"
+            );
+            return None;
+        };
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("storage-write-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        run(Command::new(bin.join("initdb"))
+            .args([
+                "-U",
+                "postgres",
+                "--auth=trust",
+                "--no-sync",
+                "--no-instructions",
+                "-D",
+            ])
+            .arg(&dir));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        Some(Stock { bin, dir, port })
+    }
+
+    fn start(&self) {
+        run(Command::new(self.bin.join("pg_ctl"))
+            .args(["start", "-w", "-l"])
+            .arg(self.dir.join("server.log"))
+            .arg("-o")
+            .arg(format!(
+                "-p {} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c autovacuum=off",
+                self.port
+            ))
+            .arg("-D")
+            .arg(&self.dir));
+    }
+
+    fn stop(&self) {
+        run(Command::new(self.bin.join("pg_ctl"))
+            .args(["stop", "-w", "-m", "fast", "-D"])
+            .arg(&self.dir));
+    }
+
+    fn psql(&self, q: &str) -> String {
+        run(Command::new(self.bin.join("psql"))
+            .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
+            .args([
+                "-p", &self.port, "-U", "postgres", "-d", "postgres", "-c", q,
+            ]))
+    }
+}
+
+impl Drop for Stock {
+    fn drop(&mut self) {
+        let _ = Command::new(self.bin.join("pg_ctl"))
+            .args(["stop", "-w", "-m", "immediate", "-D"])
+            .arg(&self.dir)
+            .output();
+    }
+}
+
+/// Table `t`'s files and descriptor (dropped columns included), as stock
+/// reports them, plus each column's typmod.
+struct Table {
+    loc: RelFileLocator,
+    desc: Vec<Attr>,
+    typmods: Vec<i32>,
+}
+
+/// Ask a running stock server.
+fn describe(s: &Stock) -> Table {
+    let ids = s.psql("select d.oid, c.relfilenode from pg_class c, pg_database d where c.relname = 't' and d.datname = 'postgres'");
+    let ids: Vec<u32> = ids.trim().split('|').map(|v| v.parse().unwrap()).collect();
+    let loc = RelFileLocator {
+        spc: storage::smgr::DEFAULT_TABLESPACE,
+        db: ids[0],
+        rel: ids[1],
+    };
+    let mut desc = Vec::new();
+    let mut typmods = Vec::new();
+    for line in s
+        .psql("select attname, atttypid, attlen, attbyval, attalign, attstorage, atttypmod from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum")
+        .lines()
+    {
+        let f: Vec<&str> = line.split('|').collect();
+        desc.push(Attr {
+            name: f[0].into(),
+            typid: f[1].parse().unwrap(),
+            len: f[2].parse().unwrap(),
+            byval: f[3] == "t",
+            align: f[4].as_bytes()[0],
+            storage: f[5].as_bytes()[0],
+        });
+        typmods.push(f[6].parse().unwrap());
+    }
+    Table { loc, desc, typmods }
+}
+
+impl Table {
+    /// A row from text values (`None` = NULL; dropped columns skipped in `vals`).
+    fn row(&self, vals: &[Option<&str>]) -> Vec<Option<Datum>> {
+        let mut it = vals.iter();
+        self.desc
+            .iter()
+            .zip(&self.typmods)
+            .map(|(a, &m)| {
+                if a.typid == 0 {
+                    return None; // dropped
+                }
+                let v = it.next().unwrap();
+                v.map(|v| (types::type_io(a.typid).unwrap().input)(v, m).unwrap())
+            })
+            .collect()
+    }
+
+    /// psql -At text of a row.
+    fn text(&self, row: &[Option<Datum>]) -> String {
+        self.desc
+            .iter()
+            .zip(row)
+            .filter(|(a, _)| a.typid != 0)
+            .map(|(a, v)| match v {
+                None => String::new(),
+                Some(d) => (types::type_io(a.typid).unwrap().output)(d, &OutputConfig::default()),
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+}
+
+const COLS: &str = "id, name, big, n, f, b, c, v, nm";
+
+/// Stock's rows, keyed by id.
+fn stock_rows(s: &Stock) -> Vec<String> {
+    s.psql(&format!("select {COLS} from t order by id"))
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn id_of(t: &Table, row: &[Option<Datum>]) -> i32 {
+    let i = t.desc.iter().position(|a| a.name == "id").unwrap();
+    row[i].as_ref().unwrap().as_i32()
+}
+
+/// All rows our MVCC scan sees, with their tids.
+fn scan(x: &Transaction, t: &Table) -> Vec<(Tid, Vec<Option<Datum>>)> {
+    let snap = x.snapshot();
+    x.scan(t.loc, &snap)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .map(|r| (r.tid, r.deform(&t.desc).unwrap()))
+        .collect()
+}
+
+#[test]
+fn stock_reads_our_writes() {
+    let Some(s) = Stock::init("rt") else { return };
+    s.start();
+    for q in [
+        "create table t (id int, junk int, name text, big int8, n int2, f float8, b bool, c char(5), v varchar(10), nm name)",
+        "alter table t drop column junk",
+        "insert into t select g, repeat('s', g % 200), g * 10000000000, (g % 100)::int2, g / 3.0, g % 2 = 0, 'c' || g % 10, 'v' || g, 'n' || g from generate_series(1, 3000) g",
+        // all-visible pages and a visibility map our writes must clear
+        "vacuum t",
+    ] {
+        s.psql(q);
+    }
+    let before = stock_rows(&s);
+    let t = describe(&s);
+    s.stop();
+
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    assert!(
+        c.smgr.exists(&t.loc, storage::Fork::Vm),
+        "vacuum made no VM"
+    );
+    // Model: id -> psql text.
+    let mut want: BTreeMap<i32, String> = before
+        .iter()
+        .map(|l| (l.split('|').next().unwrap().parse().unwrap(), l.clone()))
+        .collect();
+
+    // 1. committed: inserts (one with a 4-byte-header varlena), deletes, updates.
+    let x = Transaction::start(&c);
+    let rows = scan(&x, &t);
+    assert_eq!(rows.len(), 3000);
+    let big = "L".repeat(3000);
+    for (id, name) in [
+        (5001, Some("new")),
+        (5002, None),
+        (5003, Some(big.as_str())),
+    ] {
+        let idt = id.to_string();
+        let r = t.row(&[
+            Some(&idt),
+            name,
+            Some("-1"),
+            None,
+            Some("1.5"),
+            Some("t"),
+            Some("ab"),
+            Some("vv"),
+            Some("nn"),
+        ]);
+        heapam::insert(&x, t.loc, &t.desc, &r).unwrap();
+        want.insert(id, t.text(&r));
+    }
+    for (tid, row) in &rows {
+        let id = id_of(&t, row);
+        if id % 7 == 0 {
+            heapam::delete(&x, t.loc, *tid).unwrap().unwrap();
+            want.remove(&id);
+        } else if id % 11 == 0 {
+            let mut r = row.clone();
+            r[2] = Some(Datum::from_bytes(&b"updated"[..])); // name
+            heapam::update(&x, t.loc, *tid, &t.desc, &r)
+                .unwrap()
+                .unwrap();
+            want.insert(id, t.text(&r));
+        }
+    }
+    x.command_counter_increment().unwrap();
+    assert_eq!(scan(&x, &t).len(), want.len());
+    x.commit().unwrap();
+
+    // 2. aborted: none of it may show.
+    let x = Transaction::start(&c);
+    let rows = scan(&x, &t);
+    heapam::insert(
+        &x,
+        t.loc,
+        &t.desc,
+        &t.row(&[
+            Some("-1"),
+            Some("aborted"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+    )
+    .unwrap();
+    for (tid, row) in &rows {
+        match id_of(&t, row) {
+            1 => heapam::delete(&x, t.loc, *tid).unwrap().unwrap(),
+            2 => {
+                heapam::update(&x, t.loc, *tid, &t.desc, &rows[0].1)
+                    .unwrap()
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    x.abort().unwrap();
+
+    // 3. dropped without commit = abort.
+    {
+        let x = Transaction::start(&c);
+        heapam::insert(
+            &x,
+            t.loc,
+            &t.desc,
+            &t.row(&[Some("-2"), None, None, None, None, None, None, None, None]),
+        )
+        .unwrap();
+    }
+
+    // 4. own changes within one transaction (combo cids), committed.
+    let x = Transaction::start(&c);
+    let a = heapam::insert(
+        &x,
+        t.loc,
+        &t.desc,
+        &t.row(&[
+            Some("6001"),
+            Some("a"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+    )
+    .unwrap();
+    let b = heapam::insert(
+        &x,
+        t.loc,
+        &t.desc,
+        &t.row(&[
+            Some("6002"),
+            Some("b"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+    )
+    .unwrap();
+    x.command_counter_increment().unwrap();
+    let r = t.row(&[
+        Some("6001"),
+        Some("a2"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]);
+    heapam::update(&x, t.loc, a, &t.desc, &r).unwrap().unwrap();
+    heapam::delete(&x, t.loc, b).unwrap().unwrap();
+    want.insert(6001, t.text(&r));
+    x.commit().unwrap();
+
+    // Our own reader agrees before stock sees anything.
+    let x = Transaction::start(&c);
+    let mut ours: Vec<String> = scan(&x, &t).iter().map(|(_, r)| t.text(r)).collect();
+    ours.sort_by_key(|l| l.split('|').next().unwrap().parse::<i32>().unwrap());
+    let want: Vec<String> = want.into_values().collect();
+    assert_eq!(ours, want);
+    drop(x);
+    let xid_used = c.written_control().is_some();
+    assert!(xid_used);
+    c.shutdown().unwrap();
+    drop(c);
+
+    // Stock: clean start (no recovery), exactly our rows, and it goes on
+    // from our xids.
+    s.start();
+    assert_eq!(stock_rows(&s), want);
+    let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
+    assert!(!log.contains("not properly shut down"), "{log}");
+    assert_eq!(
+        s.psql("select count(*) from t where name = 'updated'")
+            .trim(),
+        (want.iter().filter(|l| l.contains("|updated|")).count()).to_string()
+    );
+    s.psql("insert into t (id, name) values (7000, 'stock again')");
+    assert_eq!(
+        s.psql("select count(*) from t").trim(),
+        (want.len() + 1).to_string()
+    );
+    // A seqscan with all-visible pages skips visibility checks: our VM
+    // clears must have happened for deleted rows to stay gone after vacuum.
+    s.psql("vacuum t");
+    assert_eq!(
+        s.psql("select count(*) from t").trim(),
+        (want.len() + 1).to_string()
+    );
+    s.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn mvcc_rules() {
+    let Some(s) = Stock::init("mvcc") else { return };
+    s.start();
+    s.psql("create table t (id int, name text, big int8, n int2, f float8, b bool, c char(5), v varchar(10), nm name)");
+    s.psql("insert into t (id) values (1), (2)");
+    let t = describe(&s);
+    s.stop();
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let row = |id: &str| t.row(&[Some(id), None, None, None, None, None, None, None, None]);
+    let ids = |x: &Transaction, snap: &storage::Snapshot| -> Vec<i32> {
+        let mut v: Vec<i32> = x
+            .scan(t.loc, snap)
+            .unwrap()
+            .map(|r| id_of(&t, &r.unwrap().deform(&t.desc).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+
+    // Own insert: invisible to the command that made it, visible after CCI.
+    let a = Transaction::start(&c);
+    let s0 = a.snapshot();
+    let tid10 = heapam::insert(&a, t.loc, &t.desc, &row("10")).unwrap();
+    assert_eq!(ids(&a, &a.snapshot()), [1, 2]);
+    a.command_counter_increment().unwrap();
+    let s1 = a.snapshot();
+    assert_eq!(ids(&a, &s1), [1, 2, 10]);
+    // Own delete of an own insert (combo cid 0/1): s1 still sees it.
+    heapam::delete(&a, t.loc, tid10).unwrap().unwrap();
+    // Deleting it again in the same command: self-modified.
+    assert!(matches!(
+        heapam::delete(&a, t.loc, tid10).unwrap(),
+        Err(TmFailure::SelfModified { .. })
+    ));
+    assert_eq!(ids(&a, &s1), [1, 2, 10]);
+    assert_eq!(ids(&a, &s0), [1, 2]);
+    a.command_counter_increment().unwrap();
+    assert_eq!(ids(&a, &a.snapshot()), [1, 2]);
+
+    // Another transaction sees none of a's work until a commits, and a
+    // snapshot taken before the commit never does.
+    let b = Transaction::start(&c);
+    let tid11 = heapam::insert(&a, t.loc, &t.desc, &row("11")).unwrap();
+    a.command_counter_increment().unwrap();
+    let before = b.snapshot();
+    assert_eq!(ids(&b, &before), [1, 2]);
+    assert!(before.xid_in_snapshot(a.xid_if_any().unwrap()));
+    // a deletes row 1; b trying to delete it too is blocked by a running xact.
+    let row1 = b
+        .scan(t.loc, &before)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .find(|r| id_of(&t, &r.deform(&t.desc).unwrap()) == 1)
+        .unwrap()
+        .tid;
+    heapam::delete(&a, t.loc, row1).unwrap().unwrap();
+    let axid = a.xid_if_any().unwrap();
+    assert_eq!(
+        heapam::delete(&b, t.loc, row1).unwrap(),
+        Err(TmFailure::BeingModified { xmax: axid })
+    );
+    a.commit().unwrap();
+    assert_eq!(ids(&b, &before), [1, 2]);
+    assert_eq!(ids(&b, &b.snapshot()), [2, 11]);
+    assert_eq!(
+        heapam::delete(&b, t.loc, row1).unwrap(),
+        Err(TmFailure::Deleted { xmax: axid })
+    );
+
+    // Updated rows point to their new version.
+    let new11 = heapam::update(&b, t.loc, tid11, &t.desc, &row("12"))
+        .unwrap()
+        .unwrap();
+    let bxid = b.xid_if_any().unwrap();
+    b.commit().unwrap();
+    let d = Transaction::start(&c);
+    assert_eq!(
+        heapam::delete(&d, t.loc, tid11).unwrap(),
+        Err(TmFailure::Updated {
+            ctid: new11,
+            xmax: bxid
+        })
+    );
+    assert!(d.fetch(t.loc, tid11, &d.snapshot()).unwrap().is_none());
+    assert!(d.fetch(t.loc, new11, &d.snapshot()).unwrap().is_some());
+
+    // Aborted delete leaves the row; aborted insert never shows.
+    heapam::delete(&d, t.loc, new11).unwrap().unwrap();
+    heapam::insert(&d, t.loc, &t.desc, &row("13")).unwrap();
+    d.abort().unwrap();
+    let e = Transaction::start(&c);
+    assert_eq!(ids(&e, &e.snapshot()), [2, 12]);
+    // Read-only transactions take no xid.
+    assert_eq!(e.xid_if_any(), None);
+    drop(e);
+
+    c.shutdown().unwrap();
+    s.start();
+    assert_eq!(s.psql("select id from t order by id"), "2\n12\n");
+    s.stop();
+    let _ = std::fs::remove_dir_all(&s.dir);
+}

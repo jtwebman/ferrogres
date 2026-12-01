@@ -149,6 +149,38 @@ pub fn array_elems(b: &[u8], len: i16, align: u8) -> Option<Vec<Option<Datum>>> 
     Some(out)
 }
 
+/// A 1-D array without NULLs, laid out as `construct_md_array` does (and
+/// `buildint2vector`/`buildoidvector` for `lbound = 0`): elements aligned,
+/// varlena elements with 4-byte headers. Returns the bytes without the
+/// varlena header (see [`array_elems`]).
+pub fn make_array(elemtype: Oid, lbound: i32, elems: &[Datum], len: i16, align: u8) -> Datum {
+    let a = match align {
+        b's' => 2,
+        b'i' => 4,
+        b'd' => 8,
+        _ => 1,
+    };
+    let mut v = vec![0u8; 4]; // stand-in for the varlena header
+    for w in [1, 0, elemtype as i32, elems.len() as i32, lbound] {
+        v.extend(w.to_le_bytes()); // ndim, dataoffset, elemtype, dims, lbound
+    }
+    v.resize(24, 0); // ARR_OVERHEAD_NONULLS(1)
+    for e in elems {
+        v.resize(v.len().next_multiple_of(a), 0);
+        match (len, e) {
+            (-1, _) => {
+                let b = e.as_bytes();
+                v.extend((((b.len() + 4) as u32) << 2).to_le_bytes());
+                v.extend_from_slice(b);
+            }
+            (_, Datum::ByVal(w)) => v.extend_from_slice(&w.to_le_bytes()[..len as usize]),
+            (_, Datum::ByRef(b)) => v.extend_from_slice(b),
+        }
+        v.resize(v.len().next_multiple_of(a), 0);
+    }
+    Datum::from_bytes(&v[4..])
+}
+
 macro_rules! catalog_row {
     ($(#[$m:meta])* $name:ident = $relid:expr; { $($f:ident: $t:ty),* $(,)? }) => {
         $(#[$m])*
@@ -338,5 +370,22 @@ mod tests {
         assert_eq!(v, [Some(1), None, Some(3)]);
         assert_eq!(Vec::<i16>::from_datum(Some(&Datum::from_bytes(b))), None);
         assert_eq!(array_elems(&[1, 2], 2, b's'), None);
+    }
+
+    #[test]
+    fn make_array_round_trips() {
+        let a = make_array(21, 0, &[Datum::from_i16(1), Datum::from_i16(2)], 2, b's');
+        assert_eq!(a.as_bytes().len(), 24); // int2vector "1 2": 24 + 2*2 - header
+        assert_eq!(Vec::<i16>::from_datum(Some(&a)), Some(vec![1, 2]));
+        let t = make_array(
+            25,
+            1,
+            &[Datum::from_bytes(&b"pg_attver=24771256"[..])],
+            -1,
+            b'i',
+        );
+        assert_eq!(t.as_bytes().len(), 44); // 48-byte array: 24 + 4 + 18 + pad
+        let e = array_elems(t.as_bytes(), -1, b'i').unwrap();
+        assert_eq!(e, [Some(Datum::from_bytes(&b"pg_attver=24771256"[..]))]);
     }
 }

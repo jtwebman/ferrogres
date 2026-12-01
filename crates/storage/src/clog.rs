@@ -1,13 +1,20 @@
-//! `pg_xact` (commit log) lookups: 2 status bits per xid, 4 xids per byte,
+//! `pg_xact` (commit log): 2 status bits per xid, 4 xids per byte,
 //! `BLCKSZ` bytes per page, 32 pages per segment file named `%04X`.
 //! Matches src/backend/access/transam/clog.c and slru.c `SlruFileName`.
+//!
+//! [`Clog`] is the shared SLRU buffer pool: pages are read on first use and
+//! kept; pages we change are written back by [`Clog::flush`] (at checkpoint).
+//! ponytail: one lock, no eviction (8 KB per 32K xids, so small); the
+//! group-commit LSN bookkeeping of clog.c waits for WAL.
 
 use crate::{BLCKSZ, Smgr, TransactionId, smgr::file_error};
 use errors::{Result, args, error, sqlstate};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 pub const SLRU_PAGES_PER_SEGMENT: u32 = 32;
 const XACTS_PER_BYTE: u32 = 4;
-const XACTS_PER_PAGE: u32 = BLCKSZ as u32 * XACTS_PER_BYTE;
+pub const XACTS_PER_PAGE: u32 = BLCKSZ as u32 * XACTS_PER_BYTE;
 
 /// Special xids (src/include/access/transam.h).
 pub const INVALID_XID: TransactionId = 0;
@@ -24,28 +31,63 @@ pub enum XidStatus {
     SubCommitted,
 }
 
-/// Where an xid's status bits live: (segment file, byte offset, bit shift).
-fn locate(xid: TransactionId) -> (String, u64, u64, u32) {
-    let pageno = xid / XACTS_PER_PAGE;
-    let segno = pageno / SLRU_PAGES_PER_SEGMENT;
-    let page_off = (pageno % SLRU_PAGES_PER_SEGMENT) as u64 * BLCKSZ as u64;
-    let byte = ((xid % XACTS_PER_PAGE) / XACTS_PER_BYTE) as u64;
-    let shift = (xid % XACTS_PER_BYTE) * 2;
-    (format!("pg_xact/{segno:04X}"), page_off, byte, shift)
+fn page_no(xid: TransactionId) -> u32 {
+    xid / XACTS_PER_PAGE
 }
 
-/// `TransactionIdGetStatus` for a normal xid, read from disk each call.
-pub fn status(smgr: &Smgr, xid: TransactionId) -> Result<XidStatus> {
-    // ponytail: one 8 KB read per lookup, no SLRU buffers; hint bits make this rare on catalogs. Add an SLRU cache with the writer (P1-9).
-    let (path, page_off, byte, shift) = locate(xid);
+/// A page's segment file and offset in it.
+fn page_file(pageno: u32) -> (String, u64) {
+    let segno = pageno / SLRU_PAGES_PER_SEGMENT;
+    let off = (pageno % SLRU_PAGES_PER_SEGMENT) as u64 * BLCKSZ as u64;
+    (format!("pg_xact/{segno:04X}"), off)
+}
+
+/// Byte index and bit shift of an xid within its page.
+fn bits(xid: TransactionId) -> (usize, u32) {
+    (
+        ((xid % XACTS_PER_PAGE) / XACTS_PER_BYTE) as usize,
+        (xid % XACTS_PER_BYTE) * 2,
+    )
+}
+
+#[derive(Default)]
+struct Pages {
+    pages: HashMap<u32, Box<[u8; BLCKSZ]>>,
+    dirty: HashSet<u32>,
+}
+
+impl Pages {
+    /// The page holding `xid`, read on first use (`SimpleLruReadPage`).
+    fn page(&mut self, smgr: &Smgr, xid: TransactionId) -> Result<&mut [u8; BLCKSZ]> {
+        use std::collections::hash_map::Entry;
+        Ok(match self.pages.entry(page_no(xid)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(read_page(smgr, page_no(xid), xid)?),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Clog {
+    inner: Mutex<Pages>,
+}
+
+impl std::fmt::Debug for Clog {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Clog").finish_non_exhaustive()
+    }
+}
+
+fn read_page(smgr: &Smgr, pageno: u32, xid: TransactionId) -> Result<Box<[u8; BLCKSZ]>> {
+    let (path, off) = page_file(pageno);
     let detail = |e: errors::PgError| {
         e.detail(
             "Could not access commit status of transaction %u.",
             args![xid],
         )
     };
-    let mut page = vec![0u8; BLCKSZ];
-    let n = smgr.read_at(&path, page_off, &mut page).map_err(|e| {
+    let mut page = Box::new([0u8; BLCKSZ]);
+    let n = smgr.read_at(&path, off, &mut page[..]).map_err(|e| {
         let (code, m) = file_error(&e);
         use std::io::ErrorKind::{NotFound, PermissionDenied};
         detail(if matches!(e.kind(), NotFound | PermissionDenied) {
@@ -53,22 +95,86 @@ pub fn status(smgr: &Smgr, xid: TransactionId) -> Result<XidStatus> {
         } else {
             error!(
                 code,
-                "could not read from file \"%s\" at offset %d: %m", &path, page_off, m
+                "could not read from file \"%s\" at offset %d: %m", &path, off, m
             )
         })
     })?;
     if n != BLCKSZ {
         return Err(detail(error!(
             sqlstate::INTERNAL_ERROR,
-            "could not read from file \"%s\" at offset %d: read too few bytes", path, page_off
+            "could not read from file \"%s\" at offset %d: read too few bytes", path, off
         )));
     }
-    Ok(match (page[byte as usize] >> shift) & 3 {
-        0 => XidStatus::InProgress,
-        1 => XidStatus::Committed,
-        2 => XidStatus::Aborted,
-        _ => XidStatus::SubCommitted,
-    })
+    Ok(page)
+}
+
+impl Clog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pages> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `TransactionIdGetStatus` for a normal xid.
+    pub fn status(&self, smgr: &Smgr, xid: TransactionId) -> Result<XidStatus> {
+        let mut p = self.lock();
+        let page = p.page(smgr, xid)?;
+        let (byte, shift) = bits(xid);
+        Ok(match (page[byte] >> shift) & 3 {
+            0 => XidStatus::InProgress,
+            1 => XidStatus::Committed,
+            2 => XidStatus::Aborted,
+            _ => XidStatus::SubCommitted,
+        })
+    }
+
+    /// `TransactionIdSetTreeStatus` for a top-level xid without subxacts.
+    pub fn set(&self, smgr: &Smgr, xid: TransactionId, status: XidStatus) -> Result<()> {
+        let mut p = self.lock();
+        p.page(smgr, xid)?;
+        let pageno = page_no(xid);
+        let (byte, shift) = bits(xid);
+        let v = match status {
+            XidStatus::InProgress => 0,
+            XidStatus::Committed => 1,
+            XidStatus::Aborted => 2,
+            XidStatus::SubCommitted => 3,
+        };
+        let b = &mut p.pages.get_mut(&pageno).unwrap()[byte];
+        *b = (*b & !(3 << shift)) | (v << shift);
+        p.dirty.insert(pageno);
+        Ok(())
+    }
+
+    /// `ExtendCLOG`: zero the page of a newly assigned xid if it is the
+    /// first xid on that page.
+    pub fn extend(&self, xid: TransactionId) {
+        if !xid.is_multiple_of(XACTS_PER_PAGE) && xid != FIRST_NORMAL_XID {
+            return;
+        }
+        let mut p = self.lock();
+        p.pages.insert(page_no(xid), Box::new([0; BLCKSZ]));
+        p.dirty.insert(page_no(xid));
+    }
+
+    /// Write and fsync the changed pages (`CheckPointCLOG`).
+    pub fn flush(&self, smgr: &Smgr) -> Result<()> {
+        let mut p = self.lock();
+        let mut dirty: Vec<u32> = p.dirty.drain().collect();
+        dirty.sort();
+        for &pageno in &dirty {
+            let (path, off) = page_file(pageno);
+            smgr.write_at(&path, off, &p.pages[&pageno][..])?;
+        }
+        dirty.dedup_by_key(|n| *n / SLRU_PAGES_PER_SEGMENT);
+        for &pageno in &dirty {
+            smgr.sync(&page_file(pageno).0)?;
+        }
+        Ok(())
+    }
+}
+
+/// `TransactionIdGetStatus` straight from disk, no cache.
+pub fn status(smgr: &Smgr, xid: TransactionId) -> Result<XidStatus> {
+    Clog::default().status(smgr, xid)
 }
 
 #[cfg(test)]
@@ -77,10 +183,48 @@ mod tests {
 
     #[test]
     fn page_math() {
-        assert_eq!(locate(3), ("pg_xact/0000".into(), 0, 0, 6));
-        assert_eq!(locate(32768), ("pg_xact/0000".into(), 8192, 0, 0));
+        assert_eq!(
+            (page_file(page_no(3)), bits(3)),
+            (("pg_xact/0000".into(), 0), (0, 6))
+        );
+        assert_eq!(page_file(page_no(32768)), ("pg_xact/0000".into(), 8192));
         // xid 1048576 = page 32 = first page of segment 1.
-        assert_eq!(locate(1048576 + 9), ("pg_xact/0001".into(), 0, 2, 2));
-        assert_eq!(locate(u32::MAX).0, "pg_xact/0FFF");
+        let x = 1048576 + 9;
+        assert_eq!(
+            (page_file(page_no(x)), bits(x)),
+            (("pg_xact/0001".into(), 0), (2, 2))
+        );
+        assert_eq!(page_file(page_no(u32::MAX)).0, "pg_xact/0FFF");
+    }
+
+    #[test]
+    fn set_and_flush() {
+        let dir = std::env::temp_dir().join(format!("clog-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pg_xact")).unwrap();
+        let smgr = Smgr::new(&dir);
+        let c = Clog::default();
+        c.extend(XACTS_PER_PAGE * 33); // page 1 of segment 1
+        c.set(&smgr, XACTS_PER_PAGE * 33 + 5, XidStatus::Committed)
+            .unwrap();
+        c.set(&smgr, XACTS_PER_PAGE * 33 + 6, XidStatus::Aborted)
+            .unwrap();
+        c.flush(&smgr).unwrap();
+        assert_eq!(
+            status(&smgr, XACTS_PER_PAGE * 33 + 5).unwrap(),
+            XidStatus::Committed
+        );
+        assert_eq!(
+            status(&smgr, XACTS_PER_PAGE * 33 + 6).unwrap(),
+            XidStatus::Aborted
+        );
+        assert_eq!(
+            status(&smgr, XACTS_PER_PAGE * 33 + 7).unwrap(),
+            XidStatus::InProgress
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("pg_xact/0001")).unwrap().len(),
+            2 * BLCKSZ as u64
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

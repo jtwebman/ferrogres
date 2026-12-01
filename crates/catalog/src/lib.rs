@@ -27,9 +27,11 @@
 //! own (callers pass the session's, if any), no TOAST (a TOASTed column we
 //! read is an error, so we read only short columns).
 
+mod ddl;
 mod namespace;
 mod rows;
 
+pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use rows::*;
 

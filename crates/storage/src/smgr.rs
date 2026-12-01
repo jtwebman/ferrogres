@@ -7,8 +7,8 @@
 
 use crate::{BLCKSZ, Oid, RELSEG_SIZE};
 use errors::{PgError, Result, error, sqlstate};
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// `GLOBALTABLESPACE_OID` (pg_global) and `DEFAULTTABLESPACE_OID` (pg_default).
@@ -20,7 +20,7 @@ pub const DEFAULT_TABLESPACE: Oid = 1663;
 const TABLESPACE_VERSION_DIRECTORY: &str = "PG_19_202610061";
 
 /// Relation forks (src/include/common/relpath.h `ForkNumber`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fork {
     Main,
     Fsm,
@@ -93,6 +93,16 @@ fn open_error(path: &str, e: &io::Error) -> PgError {
     error!(code, "could not open file \"%s\": %m", path, m)
 }
 
+fn write_error(path: &str, e: &io::Error) -> PgError {
+    let (code, m) = file_error(e);
+    error!(code, "could not write to file \"%s\": %m", path, m)
+}
+
+fn fsync_error(path: &str, e: &io::Error) -> PgError {
+    let (code, m) = file_error(e);
+    error!(code, "could not fsync file \"%s\": %m", path, m)
+}
+
 /// File access rooted at a data folder.
 #[derive(Clone, Debug)]
 pub struct Smgr {
@@ -147,6 +157,107 @@ impl Smgr {
             ));
         }
         Ok(buf)
+    }
+
+    /// Write `buf` to `path` at `offset`, creating the file (not its
+    /// directory) if missing. Not synced; see [`Smgr::sync`].
+    pub fn write_at(&self, path: &str, offset: u64, buf: &[u8]) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(path))
+            .map_err(|e| open_error(path, &e))?;
+        f.seek(SeekFrom::Start(offset))
+            .and_then(|_| f.write_all(buf))
+            .map_err(|e| write_error(path, &e))
+    }
+
+    /// Make the file at `path` at least `len` bytes (new bytes read as zeros).
+    pub fn extend_file(&self, path: &str, len: u64) -> Result<()> {
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(path))
+            .map_err(|e| open_error(path, &e))?;
+        let cur = f.metadata().map_err(|e| open_error(path, &e))?.len();
+        if cur < len {
+            f.set_len(len).map_err(|e| write_error(path, &e))?;
+        }
+        Ok(())
+    }
+
+    /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
+    pub fn sync(&self, path: &str) -> Result<()> {
+        match File::open(self.root.join(path)) {
+            Ok(f) => f.sync_all().map_err(|e| fsync_error(path, &e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(open_error(path, &e)),
+        }
+    }
+
+    /// Create an empty fork (`smgrcreate` / `mdcreate`). An existing file is
+    /// an error, as upstream (a relfilenode is never reused while its file
+    /// exists).
+    pub fn create(&self, rel: &RelFileLocator, fork: Fork) -> Result<()> {
+        let path = rel.path(fork);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.root.join(&path))
+            .map(drop)
+            .map_err(|e| {
+                let (code, m) = file_error(&e);
+                error!(code, "could not create file \"%s\": %m", &path, m)
+            })
+    }
+
+    /// Remove every fork and segment of a relation (`mdunlink`). Upstream
+    /// keeps an empty first segment until the next checkpoint so the
+    /// relfilenode isn't reused meanwhile; our OID counter only wraps after
+    /// 4 billion OIDs, so we unlink right away.
+    pub fn unlink(&self, rel: &RelFileLocator) -> Result<()> {
+        for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
+            for segno in 0.. {
+                let path = Self::seg_path(rel, fork, segno);
+                match std::fs::remove_file(self.root.join(&path)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        let (code, m) = file_error(&e);
+                        return Err(error!(code, "could not remove file \"%s\": %m", &path, m));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write one block (`mdwritev`/`mdextend`); the caller has set the
+    /// checksum. Blocks past the end extend the file.
+    pub fn write_block(
+        &self,
+        rel: &RelFileLocator,
+        fork: Fork,
+        blkno: u32,
+        buf: &[u8; BLCKSZ],
+    ) -> Result<()> {
+        let path = Self::seg_path(rel, fork, blkno / RELSEG_SIZE);
+        let offset = (blkno % RELSEG_SIZE) as u64 * BLCKSZ as u64;
+        self.write_at(&path, offset, buf)
+    }
+
+    /// `fsync` every segment of a fork.
+    pub fn sync_rel(&self, rel: &RelFileLocator, fork: Fork) -> Result<()> {
+        for segno in 0.. {
+            let path = Self::seg_path(rel, fork, segno);
+            if !self.root.join(&path).exists() {
+                return Ok(());
+            }
+            self.sync(&path)?;
+        }
+        Ok(())
     }
 
     fn seg_path(rel: &RelFileLocator, fork: Fork, segno: u32) -> String {

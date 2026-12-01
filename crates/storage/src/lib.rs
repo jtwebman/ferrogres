@@ -1,8 +1,10 @@
 //! Read a data folder written by stock Postgres 19: `pg_control`, the
 //! relation mapper, relation files, heap pages and tuples, and `pg_xact`.
 //!
-//! Read-only for now; no WAL, no buffer manager (each block is read straight
-//! from its file on demand).
+//! Writes (P1-9): heap insert/update/delete ([`heapam`]), transactions and
+//! snapshots ([`xact`]), `pg_xact` writes ([`clog`]), a stand-in page cache
+//! ([`bufmgr`]), and a clean shutdown stock accepts ([`Cluster::shutdown`],
+//! [`xlog`]). No WAL: see "Crash safety" below.
 //!
 //! # Reading a relation
 //!
@@ -19,28 +21,51 @@
 //! # Ok::<(), errors::PgError>(())
 //! ```
 //!
-//! # Simplifications (see `heap::visible`)
+//! # Simplifications
 //!
-//! Visibility is "committed as of now", not MVCC: no snapshots, no own
-//! transaction, no multixacts (a non-lock-only multi xmax is an error), no
-//! subtransactions (`SUB_COMMITTED` counts as not committed), no pre-9.0
-//! `HEAP_MOVED`. In-progress xids count as not committed, which is right for
-//! a cleanly stopped cluster. Missing trailing attributes deform as NULL
-//! (`atthasmissing` defaults are the catalog's job). TOASTed or compressed
-//! values are an error (see `types::varlena`).
+//! `Cluster::scan` is "committed as of now" (`heap::visible`);
+//! `Transaction::scan` is MVCC (`heap::satisfies_mvcc`). Neither has
+//! multixacts (a non-lock-only multi xmax is an error), subtransactions
+//! (`SUB_COMMITTED` counts as not committed), or pre-9.0 `HEAP_MOVED`.
+//! Missing trailing attributes deform as NULL (`atthasmissing` defaults are
+//! the catalog's job). TOASTed or compressed values are an error (see
+//! `types::varlena`); writers store every value inline (no TOAST), up to
+//! `MaxHeapTupleSize`. Writers don't maintain indexes, the FSM, or hint bits.
+//!
+//! # Crash safety (none yet)
+//!
+//! Nothing is WAL-logged. Modified pages and `pg_xact` stay in memory until
+//! `Cluster::shutdown`, which writes them, appends a shutdown checkpoint
+//! record and marks `pg_control` "shut down". If the process dies before:
+//! - `pg_control` says "in production" (set at our first write), so stock
+//!   runs crash recovery from the last checkpoint, which replays nothing of
+//!   ours; everything since then is lost, and since our pages never go to
+//!   disk between checkpoints there are no torn pages either;
+//! - but stock's `nextXid`/`nextOid` come from that checkpoint too, which is
+//!   fine only because none of our rows reached disk;
+//! - relation files we created (empty) or unlinked (DROP TABLE commits
+//!   unlink right away) stay that way: orphan files, or a catalog row whose
+//!   file is gone. A crash *during* `shutdown` (pages written, checkpoint
+//!   not yet) leaves rows whose xids stock will hand out again: treat that
+//!   folder as corrupt.
 
 pub mod bootstrap;
+pub mod bufmgr;
 pub mod clog;
 pub mod control;
 pub mod heap;
+pub mod heapam;
 pub mod page;
 pub mod relmap;
 pub mod smgr;
+pub mod xact;
+pub mod xlog;
 
 pub use control::ControlFile;
 pub use errors::{PgError, Result};
-pub use heap::{Attr, HeapScan, HeapTuple};
+pub use heap::{Attr, HeapScan, HeapTuple, Tid, TmFailure};
 pub use smgr::{Fork, RelFileLocator, Smgr};
+pub use xact::{CommandId, Snapshot, Transaction};
 
 use errors::{error, sqlstate};
 use std::path::PathBuf;
@@ -61,11 +86,20 @@ pub struct Db {
     pub tablespace: Oid,
 }
 
-/// An opened data folder.
+/// An opened data folder and the state shared by everyone using it
+/// (upstream's shared memory): page cache, `pg_xact` buffers, xid/OID
+/// counters and running transactions. Share it as `Arc<Cluster>`. It
+/// assumes it is the only process using the folder (like a postmaster);
+/// opening never writes, the first write (xid or OID assignment) marks
+/// `pg_control` in production, [`Cluster::shutdown`] hands it back.
 #[derive(Debug)]
 pub struct Cluster {
     pub smgr: Smgr,
+    /// `pg_control` as read at open.
     pub control: ControlFile,
+    pub(crate) buffers: bufmgr::Buffers,
+    pub(crate) clog: clog::Clog,
+    pub(crate) transam: xact::Transam,
 }
 
 impl Cluster {
@@ -73,7 +107,14 @@ impl Cluster {
     pub fn open(datadir: impl Into<PathBuf>) -> Result<Cluster> {
         let smgr = Smgr::new(datadir);
         let control = ControlFile::read(&smgr)?;
-        Ok(Cluster { smgr, control })
+        let transam = xact::Transam::new(control.next_xid, control.next_oid);
+        Ok(Cluster {
+            smgr,
+            control,
+            buffers: Default::default(),
+            clog: Default::default(),
+            transam,
+        })
     }
 
     /// Whether pages carry checksums to verify.
@@ -131,9 +172,10 @@ impl Cluster {
         })
     }
 
-    /// Sequential scan of a heap's visible tuples.
+    /// Sequential scan of a heap's latest committed tuples (no snapshot;
+    /// see `heap::visible`). For MVCC use `Transaction::scan`.
     pub fn scan(&self, rel: RelFileLocator) -> Result<HeapScan<'_>> {
-        HeapScan::new(self, rel)
+        HeapScan::new(self, rel, heap::Vis::Latest)
     }
 }
 

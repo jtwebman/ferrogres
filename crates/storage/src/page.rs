@@ -11,7 +11,13 @@ pub const HEADER_SIZE: usize = 24;
 pub const PG_PAGE_LAYOUT_VERSION: u16 = 4;
 /// `PD_VALID_FLAG_BITS`: `PD_HAS_FREE_LINES | PD_PAGE_FULL | PD_ALL_VISIBLE`.
 pub const PD_VALID_FLAG_BITS: u16 = 0x0007;
+pub const PD_HAS_FREE_LINES: u16 = 0x0001;
+pub const PD_PAGE_FULL: u16 = 0x0002;
 pub const PD_ALL_VISIBLE: u16 = 0x0004;
+/// `MaxHeapTuplesPerPage`.
+pub const MAX_HEAP_TUPLES_PER_PAGE: u16 = ((BLCKSZ - HEADER_SIZE) / (24 + 4)) as u16;
+/// `MaxHeapTupleSize`.
+pub const MAX_HEAP_TUPLE_SIZE: usize = BLCKSZ - (HEADER_SIZE + 4).next_multiple_of(8);
 
 /// `PageHeaderData`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +80,113 @@ pub fn item_id(page: &[u8], n: u16) -> ItemId {
         flags: ((w >> 15) & 3) as u8,
         len: (w >> 17) as u16,
     }
+}
+
+fn put16(page: &mut [u8], off: usize, v: u16) {
+    page[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+/// `PageInit`: an empty page with `special` bytes of special space.
+pub fn init(page: &mut [u8], special: usize) {
+    page[..BLCKSZ].fill(0);
+    put16(page, 12, HEADER_SIZE as u16);
+    put16(page, 14, (BLCKSZ - special) as u16);
+    put16(page, 16, (BLCKSZ - special) as u16);
+    put16(page, 18, BLCKSZ as u16 | PG_PAGE_LAYOUT_VERSION);
+}
+
+pub fn set_flags(page: &mut [u8], flags: u16) {
+    put16(page, 10, flags);
+}
+
+pub fn set_lower(page: &mut [u8], lower: u16) {
+    put16(page, 12, lower);
+}
+
+/// Store the checksum of the page as block `blkno` (done right before the
+/// page is written, like bufmgr.c `PageSetChecksumCopy`).
+pub fn set_checksum(page: &mut [u8], blkno: u32) {
+    let c = checksum(page, blkno);
+    put16(page, 8, c);
+}
+
+/// `PageSetPrunable`: remember the oldest xid that may leave dead tuples.
+pub fn set_prunable(page: &mut [u8], xid: u32) {
+    let old = u32_at(page, 20);
+    if old == 0 || crate::xact::xid_precedes(xid, old) {
+        page[20..24].copy_from_slice(&xid.to_le_bytes());
+    }
+}
+
+fn set_item_id(page: &mut [u8], n: u16, id: ItemId) {
+    let w = id.off as u32 & 0x7FFF | (id.flags as u32 & 3) << 15 | (id.len as u32) << 17;
+    let at = HEADER_SIZE + (n as usize - 1) * 4;
+    page[at..at + 4].copy_from_slice(&w.to_le_bytes());
+}
+
+/// `PageGetHeapFreeSpace`: room for one more heap tuple, line pointer
+/// already deducted.
+pub fn heap_free_space(page: &[u8]) -> usize {
+    let h = header(page);
+    let space = (h.upper as usize).saturating_sub(h.lower as usize + 4);
+    if space == 0 || max_offset(page) < MAX_HEAP_TUPLES_PER_PAGE {
+        return space;
+    }
+    let reusable = h.flags & PD_HAS_FREE_LINES != 0
+        && (1..=max_offset(page))
+            .any(|n| item_id(page, n).flags == LP_UNUSED && item_id(page, n).len == 0);
+    if reusable { space } else { 0 }
+}
+
+/// `PageAddItemExtended(page, item, size, InvalidOffsetNumber, PAI_IS_HEAP)`:
+/// put a heap tuple in the first unused line pointer (or a new one) and
+/// return its offset number, or `None` if it doesn't fit.
+pub fn add_heap_item(page: &mut [u8], item: &[u8]) -> Option<u16> {
+    let h = header(page);
+    assert!(
+        h.lower as usize >= HEADER_SIZE
+            && h.lower <= h.upper
+            && h.upper <= h.special
+            && h.special as usize <= BLCKSZ,
+        "corrupted page pointers: lower = {}, upper = {}, special = {}",
+        h.lower,
+        h.upper,
+        h.special
+    );
+    let limit = max_offset(page) + 1;
+    let mut off = limit;
+    if h.flags & PD_HAS_FREE_LINES != 0 {
+        off = (1..limit)
+            .find(|&n| {
+                let id = item_id(page, n);
+                id.flags == LP_UNUSED && id.len == 0
+            })
+            .unwrap_or(limit);
+        if off == limit {
+            set_flags(page, h.flags & !PD_HAS_FREE_LINES); // the hint was wrong
+        }
+    }
+    if off > MAX_HEAP_TUPLES_PER_PAGE {
+        return None;
+    }
+    let lower = if off == limit { h.lower + 4 } else { h.lower };
+    let upper = (h.upper as usize).checked_sub(item.len().next_multiple_of(8))?;
+    if (lower as usize) > upper {
+        return None;
+    }
+    set_item_id(
+        page,
+        off,
+        ItemId {
+            off: upper as u16,
+            flags: LP_NORMAL,
+            len: item.len() as u16,
+        },
+    );
+    page[upper..upper + item.len()].copy_from_slice(item);
+    put16(page, 12, lower);
+    put16(page, 14, upper as u16);
+    Some(off)
 }
 
 /// `PageIsNew`: never initialized (all zeros, or extended but not written).
@@ -151,4 +264,34 @@ pub fn verify(page: &[u8], blkno: u32, checksums: bool) -> Result<(), Option<PgE
             h.checksum
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_items_until_full() {
+        let mut p = vec![0u8; BLCKSZ];
+        init(&mut p, 0);
+        assert_eq!(header(&p).pagesize_version, 0x2004);
+        assert_eq!(heap_free_space(&p), BLCKSZ - HEADER_SIZE - 4);
+        assert_eq!(add_heap_item(&mut p, &[7; 30]), Some(1));
+        let id = item_id(&p, 1);
+        assert_eq!(
+            (id.off, id.flags, id.len),
+            (BLCKSZ as u16 - 32, LP_NORMAL, 30)
+        );
+        assert_eq!(&p[id.off as usize..id.off as usize + 30], &[7; 30]);
+        let mut n = 1;
+        while add_heap_item(&mut p, &[1; 24]).is_some() {
+            n += 1;
+        }
+        assert_eq!(n, MAX_HEAP_TUPLES_PER_PAGE); // 291 minimal tuples fit
+        assert_eq!(heap_free_space(&p), 0);
+        assert!(verify(&p, 0, false).is_ok());
+        set_checksum(&mut p, 3);
+        assert!(verify(&p, 3, true).is_ok());
+        assert!(verify(&p, 4, true).is_err());
+    }
 }
