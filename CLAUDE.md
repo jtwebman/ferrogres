@@ -63,3 +63,20 @@ At most three agents work at once. An agent working a task must not start sub-ag
 Tasks marked `doing` may have unmerged work in `.claude/worktrees/agent-*` (branch
 `worktree-agent-*` or a task-named branch). Check `git -C <worktree> status` and
 `git log main..<branch>` before restarting a task from scratch; resume from that branch.
+
+## Running the project as lead (keeps token use down)
+
+The lead session coordinates; agents do the tasks in git worktrees.
+
+- Up to 3 agents at once, each in its own worktree (`isolation: worktree`). Agents never
+  start sub-agents.
+- **Model per task:** Sonnet for well-specified work (type ports, built-in functions,
+  wiring tasks with a recipe in the backlog, test/infra fixes). Opus for design-heavy work
+  (planner/cost model, PL/pgSQL, WAL/recovery, buffer manager, locking, btree).
+- **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
+  whole files; run `scripts/check.sh` once at the end, not repeatedly; commit after each
+  working piece; reply with a short summary (branch, what landed, metrics, gaps).
+- After each merge: `scripts/check.sh`, `scripts/ferro-regress.sh --save` when the count
+  rises, update `BACKLOG.md` (status, Done-log line), push.
+- Restart the lead session when its context gets long: everything it needs is in
+  `BACKLOG.md` and this file.
