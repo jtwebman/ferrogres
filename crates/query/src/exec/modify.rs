@@ -30,7 +30,7 @@ fn cannot_write(rel: &PgClass, why: &str) -> PgError {
 }
 
 /// `CheckValidResultRel` and what we can't maintain yet.
-fn check_writable(rel: &PgClass) -> Result<()> {
+pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relkind != b'r' {
         return Err(cannot_write(rel, "relations other than plain tables"));
     }
@@ -78,7 +78,7 @@ fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<Stri
 
 /// `ExecRelCheck`'s constraints: the table's enforced CHECK constraints,
 /// by name, compiled over the new row (their Vars have varno 1).
-fn check_constraints(
+pub(crate) fn check_constraints(
     cx: &ExecCx,
     rel: &PgClass,
     attrs: &[PgAttribute],
@@ -112,7 +112,7 @@ fn check_constraints(
 }
 
 /// `ExecConstraints`, CHECK part: NULL passes.
-fn check_checks(
+pub(crate) fn check_checks(
     cx: &ExecCx,
     rel: &PgClass,
     attrs: &[PgAttribute],
@@ -144,7 +144,7 @@ fn check_checks(
 }
 
 /// `ExecConstraints`, NOT NULL part.
-fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<()> {
+pub(crate) fn check_not_null(cx: &ExecCx, rel: &PgClass, attrs: &[PgAttribute], row: &Row) -> Result<()> {
     for (a, v) in attrs.iter().zip(row) {
         if a.attnotnull && !a.attisdropped && v.is_none() {
             let mut e = error!(

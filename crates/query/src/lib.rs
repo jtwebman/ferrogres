@@ -77,6 +77,7 @@
 //! knows. Writes: see [`exec::modify`] for what is refused.
 
 pub mod analyze;
+pub mod copy;
 pub mod exec;
 pub mod funccmds;
 mod inline;
