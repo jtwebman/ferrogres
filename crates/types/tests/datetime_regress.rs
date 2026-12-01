@@ -100,6 +100,8 @@ struct Proc {
     defaults: Vec<String>,
     /// `provariadic` element type (0 if none).
     variadic: u32,
+    /// `proargnames` (input arguments).
+    argnames: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +206,10 @@ impl Cat {
                     .map(|d| split_defaults(d))
                     .unwrap_or_default(),
                 variadic: e.get("provariadic").map_or(0, |t| cat.oid(t)),
+                argnames: e
+                    .get("proargnames")
+                    .map(|d| split_defaults(d).into_iter().map(|s| s.trim().to_string()).collect())
+                    .unwrap_or_default(),
             };
             cat.procs_by_name
                 .entry(name)
@@ -214,13 +220,13 @@ impl Cat {
         for e in dat("pg_operator") {
             let left = e.get("oprleft").map_or(0, |t| cat.oid(t));
             let right = cat.oid(&e["oprright"]);
-            let code = &e["oprcode"];
+            let code = e["oprcode"].split('(').next().unwrap();
             let want: Vec<u32> = if left == 0 {
                 vec![right]
             } else {
                 vec![left, right]
             };
-            let proc_ = cat.procs_by_name.get(code.as_str()).and_then(|v| {
+            let proc_ = cat.procs_by_name.get(code).and_then(|v| {
                 v.iter()
                     .copied()
                     .find(|&i| cat.procs[i].args == want)
@@ -853,7 +859,7 @@ impl Db {
         let list: Vec<(usize, Vec<u32>)> = cands.iter().map(|c| (c.0, key(c.1))).collect();
         match self.select_candidate(&input, list) {
             Some(p) => Ok(p),
-            None => skip(format!("can't resolve operator {name}")),
+            None => skip(format!("can't resolve operator {name} {input:?} {:?}", cands.iter().map(|c| key(c.1)).collect::<Vec<_>>())),
         }
     }
 
@@ -1216,14 +1222,7 @@ impl Db {
             std::thread::sleep(std::time::Duration::from_secs_f64(secs.d.unwrap().as_f64()));
             return Ok(V::unknown(""));
         }
-        if f.args.iter().any(|a| matches!(a, Node::NamedArgExpr(_))) {
-            return skip("named args");
-        }
-        let args: Vec<V> = f
-            .args
-            .iter()
-            .map(|a| self.eval(a, row, params))
-            .collect::<R<_>>()?;
+        let args = self.eval_args(name, f, row, params)?;
         let input: Vec<u32> = args.iter().map(|a| a.typ).collect();
         // func_get_detail: typename('literal') is a coercion unless a
         // function matches exactly
@@ -1323,6 +1322,58 @@ impl Db {
             });
         }
         Ok((p, out))
+    }
+
+    /// The arguments of a call; named ones (`silent => true`) are put in
+    /// place by `proargnames`, the gaps filled from `proargdefaults`.
+    fn eval_args(&self, name: &str, f: &FuncCall, row: &Row, params: &[V]) -> R<Vec<V>> {
+        if !f.args.iter().any(|a| matches!(a, Node::NamedArgExpr(_))) {
+            return f.args.iter().map(|a| self.eval(a, row, params)).collect();
+        }
+        let mut pos = vec![];
+        let mut named = vec![];
+        for a in &f.args {
+            match a {
+                Node::NamedArgExpr(n) => named.push((n.name.clone(), self.eval(&n.arg, row, params)?)),
+                e => pos.push(self.eval(e, row, params)?),
+            }
+        }
+        let Some(list) = self.cat.procs_by_name.get(name) else {
+            return skip(format!("no function {name}"));
+        };
+        for &i in list {
+            let p = &self.cat.procs[i];
+            let na = p.args.len();
+            let mut slots: Vec<Option<V>> = vec![None; na];
+            if pos.len() > na {
+                continue;
+            }
+            for (k, v) in pos.iter().enumerate() {
+                slots[k] = Some(v.clone());
+            }
+            let mut ok = true;
+            for (n, v) in &named {
+                match p.argnames.iter().position(|x| x == n) {
+                    Some(k) if k < na && slots[k].is_none() => slots[k] = Some(v.clone()),
+                    _ => ok = false,
+                }
+            }
+            let first_default = na - p.defaults.len();
+            let last = slots.iter().rposition(Option::is_some).unwrap_or(0);
+            for (k, s) in slots.iter_mut().enumerate().take(last + 1) {
+                if s.is_none() {
+                    if k < first_default {
+                        ok = false;
+                    } else {
+                        *s = Some(V::unknown(&p.defaults[k - first_default]));
+                    }
+                }
+            }
+            if ok {
+                return Ok(slots.into_iter().take(last + 1).map(Option::unwrap).collect());
+            }
+        }
+        skip("named args")
     }
 
     /// The json functions taking "any"/anyelement arguments.
@@ -1471,11 +1522,7 @@ impl Db {
         if !srfs.contains(&name) {
             return Ok(None);
         }
-        let args: Vec<V> = f
-            .args
-            .iter()
-            .map(|a| self.eval(a, row, params))
-            .collect::<R<_>>()?;
+        let args = self.eval_args(name, f, row, params)?;
         let (p, args) = self.resolve_and_coerce(name, args, f.func_variadic)?;
         let src = self.cat.procs[p].src.clone();
         let t = |s: String| V {
