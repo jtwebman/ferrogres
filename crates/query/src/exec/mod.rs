@@ -2,6 +2,7 @@
 //! (src/backend/executor/node*.c). Each `next()` returns one row.
 
 pub mod agg;
+pub mod aclfuncs;
 pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;

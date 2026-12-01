@@ -108,7 +108,7 @@ pub(crate) fn merge_attributes(
                 "cannot inherit from temporary relation of another session"
             ));
         }
-        if !ctx.superuser && rel.relowner != ctx.role {
+        if !crate::aclchk::owns(ctx, rel.relowner) {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "must be owner of table %s", name
@@ -366,7 +366,7 @@ pub(crate) fn add_inherit(
         )
         .detail(crate::tablecmds::relkind_detail(p.relkind), vec![]));
     }
-    if !ctx.superuser && p.relowner != ctx.role {
+    if !crate::aclchk::owns(ctx, p.relowner) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "must be owner of table %s", &p.relname

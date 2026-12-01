@@ -170,7 +170,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             })?;
             Ok(Some(Datum::from_bytes(r?)))
         }),
-        _ => return super::arrayfuncs::native(prosrc),
+        _ => return super::aclfuncs::native(prosrc).or_else(|| super::arrayfuncs::native(prosrc)),
     })
 }
 

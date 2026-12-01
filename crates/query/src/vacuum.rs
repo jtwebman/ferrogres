@@ -265,7 +265,7 @@ fn permitted(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid, vacuum: bool) ->
     let db_owner = cat
         .database(cat.db.oid)
         .is_some_and(|d| d.datdba == ctx.role);
-    if ctx.superuser || r.relowner == ctx.role || (db_owner && !r.relisshared) {
+    if crate::aclchk::owns(ctx, r.relowner) || (db_owner && !r.relisshared) {
         return None;
     }
     Some(if vacuum {
@@ -611,7 +611,7 @@ fn drop_tablespace(
             "tablespace \"%s\" does not exist", name
         ));
     };
-    if !ctx.superuser && spc.spcowner != ctx.role {
+    if !crate::aclchk::owns(ctx, spc.spcowner) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "must be owner of tablespace %s", name

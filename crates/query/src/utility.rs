@@ -644,7 +644,7 @@ fn relation_tablespace(
         return Ok(0);
     }
     // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
-    if !ctx.superuser && t.spcowner != ctx.role {
+    if !crate::aclchk::owns(ctx, t.spcowner) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", &t.spcname
@@ -858,7 +858,7 @@ fn drop_table(
             }
             return Err(e);
         }
-        if !ctx.superuser && rel.relowner != ctx.role {
+        if !crate::aclchk::owns(ctx, rel.relowner) {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "must be owner of table %s", relname

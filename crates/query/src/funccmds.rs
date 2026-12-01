@@ -283,7 +283,7 @@ fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
 
 /// `object_ownercheck` for a function.
 fn check_owner(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
-    if ctx.superuser || p.proowner == ctx.role {
+    if crate::aclchk::owns(ctx, p.proowner) {
         return Ok(());
     }
     let what = if p.prokind == b'p' {
