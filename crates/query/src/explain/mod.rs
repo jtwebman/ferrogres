@@ -350,6 +350,11 @@ pub(crate) fn plan_children(p: &Plan) -> Vec<&Plan> {
     }
 }
 
+/// `ExplainResultDesc` of a parsed EXPLAIN (for Describe).
+pub fn result_columns(sql: &str, stmt: &ExplainStmt) -> Result<Vec<Column>> {
+    Ok(vec![result_column(&options(sql, &stmt.options)?)])
+}
+
 /// `ExplainResultDesc`.
 fn result_column(o: &Opts) -> Column {
     Column {
