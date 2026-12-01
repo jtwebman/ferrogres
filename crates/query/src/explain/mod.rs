@@ -788,6 +788,61 @@ impl<'a> Ex<'a> {
         self.out.text(label, &s);
     }
 
+    /// A merge join's "Merge Cond": a side computed by the Sort below
+    /// (a resjunk sort column) shows as a reference to it, parenthesized.
+    fn show_merge_cond(
+        &mut self,
+        conds: &'a [Expr],
+        p: &'a Plan,
+        sides: [&'a Plan; 2],
+        lvl: usize,
+        prefix: bool,
+    ) {
+        if conds.is_empty() {
+            return;
+        }
+        let computed = |side: &Plan, arg: &Expr| {
+            let side = match side {
+                Plan::Material { child, .. } => child,
+                s => s,
+            };
+            matches!(side, Plan::Sort { exprs, .. } if exprs.contains(cost::strip(arg)))
+        };
+        let parts: Vec<String> = conds
+            .iter()
+            .map(|c| {
+                let full = self.deparse(c, p, lvl, prefix, false);
+                let Expr::Op(o) = c else { return full };
+                let (Some(a), Some(b)) = (o.args.first(), o.args.get(1)) else {
+                    return full;
+                };
+                let (da, db) = (
+                    self.deparse(a, p, lvl, prefix, false),
+                    self.deparse(b, p, lvl, prefix, false),
+                );
+                let Some(mid) = (full.strip_prefix('('))
+                    .and_then(|r| r.strip_prefix(da.as_str()))
+                    .and_then(|r| r.strip_suffix(')'))
+                    .and_then(|r| r.strip_suffix(db.as_str()))
+                else {
+                    return full;
+                };
+                let wrap = |s: String, yes: bool| if yes { format!("({s})") } else { s };
+                format!(
+                    "({}{mid}{})",
+                    wrap(da, computed(sides[0], a)),
+                    wrap(db, computed(sides[1], b))
+                )
+            })
+            .collect();
+        let s = if parts.len() == 1 {
+            parts.into_iter().next().unwrap_or_default()
+        } else {
+            format!("({})", parts.join(" AND "))
+        };
+        self.out.text("Merge Cond", &s);
+    }
+
     /// Sort or group keys of `child`'s output columns.
     fn keys(
         &self,
@@ -1683,12 +1738,11 @@ impl<'a> Ex<'a> {
                 } else {
                     fq.extend(merged);
                 }
-                let label = if matches!(p, Plan::HashJoin { .. }) {
-                    "Hash Cond"
+                if let Plan::MergeJoin { outer, inner, .. } = p {
+                    self.show_merge_cond(conds, p, [outer, inner], lvl, upper);
                 } else {
-                    "Merge Cond"
-                };
-                self.show_qual_sorted(label, &own(conds), upper, false);
+                    self.show_qual_sorted("Hash Cond", &own(conds), upper, false);
+                }
                 self.show_qual("Join Filter", &jq, upper);
                 if !jq.is_empty() {
                     self.show_count("Rows Removed by Join Filter", 1, sh);
@@ -1700,8 +1754,8 @@ impl<'a> Ex<'a> {
             }
             Plan::Hash { .. } => self.show_hash_info(sh),
             Plan::Material { .. } | Plan::RecursiveUnion { .. } => self.show_storage(sh),
-            Plan::Sort { keys, child } => {
-                let k = self.keys(child, lvl, keys.iter().map(|k| (k.col, Some(k))));
+            Plan::Sort { keys, .. } => {
+                let k = self.keys(p, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
                 if let Some(Extra::Sort {
                     method,

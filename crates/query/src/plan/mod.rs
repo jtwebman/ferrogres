@@ -1642,6 +1642,7 @@ impl Planner<'_, '_> {
             if !group.is_empty() {
                 input = Plan::Sort {
                     keys: group.clone(),
+                    exprs: Vec::new(),
                     child: Box::new(input),
                 };
             }
@@ -1710,6 +1711,7 @@ impl Planner<'_, '_> {
                     keys: dkeys,
                     child: Box::new(Plan::Sort {
                         keys,
+                        exprs: Vec::new(),
                         child: Box::new(plan),
                     }),
                 };
@@ -1733,6 +1735,7 @@ impl Planner<'_, '_> {
                 )?;
                 plan = Plan::Sort {
                     keys,
+                    exprs: Vec::new(),
                     child: Box::new(plan),
                 };
             }
@@ -2292,6 +2295,7 @@ impl Planner<'_, '_> {
                         keys: keys.clone(),
                         child: Box::new(Plan::Sort {
                             keys,
+                            exprs: Vec::new(),
                             child: Box::new(plan),
                         }),
                     },
@@ -2377,6 +2381,7 @@ impl Planner<'_, '_> {
             let sorted = |child: Plan| {
                 Box::new(Plan::Sort {
                     keys: keys.clone(),
+                    exprs: Vec::new(),
                     child: Box::new(child),
                 })
             };
@@ -2656,6 +2661,7 @@ impl Planner<'_, '_> {
             if !sort.is_empty() {
                 plan = Plan::Sort {
                     keys: sort,
+                    exprs: Vec::new(),
                     child: Box::new(plan),
                 };
             }

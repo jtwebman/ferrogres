@@ -222,8 +222,50 @@ fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
     }
 }
 
-/// A Var by its column.
-type VarKey = (usize, i16);
+/// An equivalence class member: an index into [`Members`].
+type VarKey = usize;
+
+/// A side of a merge-joinable clause (`EquivalenceMember`): the
+/// expression, the relations it reads, the operator's input type.
+struct Member {
+    expr: Expr,
+    relids: BTreeSet<usize>,
+    typ: Oid,
+}
+
+#[derive(Default)]
+struct Members(Vec<Member>);
+
+impl Members {
+    /// The member `e` is, if any.
+    fn find(&self, e: &Expr) -> Option<VarKey> {
+        let e = cost::strip(e);
+        self.0.iter().position(|m| same_member(&m.expr, e))
+    }
+
+    fn add(&mut self, e: &Expr, typ: Oid) -> VarKey {
+        if let Some(k) = self.find(e) {
+            return k;
+        }
+        let e = cost::strip(e).clone();
+        self.0.push(Member {
+            relids: varnos(&e),
+            expr: e,
+            typ,
+        });
+        self.0.len() - 1
+    }
+}
+
+/// `equal()` of two members: Vars by their column.
+fn same_member(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Var(x), Expr::Var(y)) => {
+            x.varno == y.varno && x.varattno == y.varattno && x.varlevelsup == y.varlevelsup
+        }
+        (x, y) => x == y,
+    }
+}
 
 /// A path's sort order (`PathKey`): by btree `opfamily`, ascending
 /// unless `reverse`, on each of `vars` (all equal in the path's
@@ -236,25 +278,16 @@ struct Pk {
     nulls_first: bool,
 }
 
-/// A merge-joinable clause `l = r` between two plain Vars
-/// (`mergeopfamilies`): its first btree opfamily and the operator's
-/// input types.
+/// A merge-joinable clause `l = r` (`mergeopfamilies`): its sides and
+/// first btree opfamily.
 #[derive(Clone, Copy, Debug)]
 struct MClause {
     l: VarKey,
     r: VarKey,
-    ltype: Oid,
-    rtype: Oid,
     family: Oid,
     /// An inner join clause: its sides are equal wherever both are
     /// present (it makes an equivalence class).
     ec: bool,
-}
-
-impl MClause {
-    fn rels(&self) -> [usize; 2] {
-        [self.l.0, self.r.0]
-    }
 }
 
 /// How a join is done.
@@ -453,6 +486,7 @@ struct Solver<'s, 'a> {
     hashop: Vec<bool>,
     /// Per clause: a merge-joinable one.
     mclause: Vec<Option<MClause>>,
+    members: &'s Members,
     /// The join clauses (of inner joins and outer joins' ON).
     joinclauses: Vec<usize>,
     en: Enable,
@@ -537,7 +571,7 @@ impl<'a> Solver<'_, 'a> {
                 if !m.ec || m.family != family {
                     continue;
                 }
-                if rels.is_some_and(|r| !m.rels().iter().all(|x| r.contains(x))) {
+                if rels.is_some_and(|r| !self.rels(m).is_subset(r)) {
                     continue;
                 }
                 for (a, b) in [(m.l, m.r), (m.r, m.l)] {
@@ -573,6 +607,16 @@ impl<'a> Solver<'_, 'a> {
         n
     }
 
+    /// The relations a merge clause reads.
+    fn rels(&self, m: &MClause) -> BTreeSet<usize> {
+        let ms = &self.members.0;
+        ms[m.l].relids.union(&ms[m.r].relids).copied().collect()
+    }
+
+    fn member_rels(&self, v: VarKey) -> &BTreeSet<usize> {
+        &self.members.0[v].relids
+    }
+
     /// The outer and inner Var of merge clause `c`.
     fn sides(&self, c: usize, outer_is_left: bool) -> (MClause, VarKey, VarKey) {
         let m = self.mclause[c].expect("a merge clause");
@@ -594,8 +638,8 @@ impl<'a> Solver<'_, 'a> {
                         self.mclause[c].is_some_and(|m| {
                             m.family == pk.opfamily
                                 && (pk.vars.contains(&m.l) || pk.vars.contains(&m.r))
-                                && m.rels().iter().any(|r| rels.contains(r))
-                                && !m.rels().iter().all(|r| rels.contains(r))
+                                && !self.rels(&m).is_disjoint(rels)
+                                && !self.rels(&m).is_subset(rels)
                         })
                     })
             })
@@ -631,9 +675,10 @@ impl<'a> Solver<'_, 'a> {
                 }
                 continue;
             };
-            let left = if s.orels.contains(&m.l.0) && s.irels.contains(&m.r.0) {
+            let (l, r) = (self.member_rels(m.l), self.member_rels(m.r));
+            let left = if l.is_subset(s.orels) && r.is_subset(s.irels) {
                 true
-            } else if s.irels.contains(&m.l.0) && s.orels.contains(&m.r.0) {
+            } else if l.is_subset(s.irels) && r.is_subset(s.orels) {
                 let Expr::Op(o) = &self.clauses[c] else {
                     unreachable!()
                 };
@@ -667,7 +712,7 @@ impl<'a> Solver<'_, 'a> {
                 continue;
             }
             let score = (self.closure(&[o], None, m.family).iter())
-                .filter(|v| !s.jrels.contains(&v.0))
+                .filter(|&&v| self.member_rels(v).is_disjoint(s.jrels))
                 .count() as i64;
             ecs.push((pk, score));
         }
@@ -1068,14 +1113,13 @@ impl<'a> Solver<'_, 'a> {
                 .map(|(k, (plan, keys, disabled))| {
                     let pks = keys
                         .iter()
-                        .map_while(|pk| match cost::strip(&pk.expr) {
-                            Expr::Var(v) => Some(Pk {
-                                vars: vec![(v.varno, v.varattno)],
+                        .map_while(|pk| {
+                            Some(Pk {
+                                vars: vec![self.members.find(&pk.expr)?],
                                 opfamily: pk.opfamily,
                                 reverse: pk.reverse,
                                 nulls_first: pk.nulls_first,
-                            }),
-                            _ => None,
+                            })
                         })
                         .collect();
                     Path {
@@ -1461,8 +1505,12 @@ impl Planner<'_, '_> {
         let cat = self.cat;
         // the merge-joinable join clauses; inner join ones make
         // equivalence classes
-        let mut mclause: Vec<Option<MClause>> =
-            s.clauses.iter().map(|c| merge_clause(cat, c)).collect();
+        let mut members = Members::default();
+        let mut mclause: Vec<Option<MClause>> = s
+            .clauses
+            .iter()
+            .map(|c| merge_clause(cat, c, &mut members))
+            .collect();
         let (mut inner, mut on) = (Vec::new(), Vec::new());
         join_clauses(&s.top, &mut inner, &mut on);
         for &c in &inner {
@@ -1472,14 +1520,15 @@ impl Planner<'_, '_> {
         }
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
         for &c in &joinclauses {
-            let (Some(m), Expr::Op(o)) = (mclause[c], &s.clauses[c]) else {
-                continue;
-            };
-            for (k, arg) in [(m.l, &o.args[0]), (m.r, &o.args[1])] {
-                self.merge_keys
-                    .entry(k.0)
-                    .or_default()
-                    .push((cost::strip(arg).clone(), m.family));
+            let Some(m) = mclause[c] else { continue };
+            for k in [m.l, m.r] {
+                let mb = &members.0[k];
+                if let Some(&r) = mb.relids.first()
+                    && mb.relids.len() == 1
+                {
+                    let keys = self.merge_keys.entry(r).or_default();
+                    keys.push((mb.expr.clone(), m.family));
+                }
             }
         }
         let mut plans = HashMap::new();
@@ -1510,22 +1559,18 @@ impl Planner<'_, '_> {
                 plans: &plans,
                 clauses: &s.clauses,
                 hashop,
-                mclause: mclause.clone(),
+                mclause,
+                members: &members,
                 joinclauses,
                 en: env.enable,
             };
             cheapest(&solver.solve(&s.top)?)
         };
-        let mut types = HashMap::new();
-        for m in mclause.iter().flatten() {
-            types.entry(m.l).or_insert(m.ltype);
-            types.entry(m.r).or_insert(m.rtype);
-        }
         let b = Builder {
             cat,
             plans: &plans,
             clauses: &s.clauses,
-            types,
+            members: &members,
         };
         Ok(b.build(&best.shape))
     }
@@ -1548,19 +1593,26 @@ const BTREE_AM_OID: Oid = 403;
 const BT_EQUAL: i16 = 3;
 const BTORDER_PROC: i16 = 1;
 
-/// A clause a merge join can use (`check_mergejoinable`): `a = b` of two
-/// plain Vars of different relations by an operator in a btree opfamily
-/// whose comparison functions we can run, nothing volatile.
-fn merge_clause(cat: &catalog::CatalogSnapshot, c: &Expr) -> Option<MClause> {
+/// A clause a merge join can use (`check_mergejoinable`): `a = b` by an
+/// operator in a btree opfamily whose comparison functions we can run,
+/// its sides reading different relations of this level, nothing
+/// volatile. Its sides become `members`.
+fn merge_clause(
+    cat: &catalog::CatalogSnapshot,
+    c: &Expr,
+    members: &mut Members,
+) -> Option<MClause> {
     let Expr::Op(o) = c else { return None };
     if o.kind != OpKind::Op || o.args.len() != 2 || func_volatility(cat, c, b'v') {
         return None;
     }
     let op = cat.oper(o.opno).filter(|op| op.oprcanmerge)?;
-    let (Expr::Var(l), Expr::Var(r)) = (cost::strip(&o.args[0]), cost::strip(&o.args[1])) else {
-        return None;
+    let side = |e: &Expr| {
+        let vs = e.vars();
+        (!vs.is_empty() && vs.iter().all(|v| v.varlevelsup == 0)).then(|| varnos(e))
     };
-    if l.varlevelsup != 0 || r.varlevelsup != 0 || l.varno == r.varno {
+    let (l, r) = (side(&o.args[0])?, side(&o.args[1])?);
+    if !l.is_disjoint(&r) {
         return None;
     }
     let family = cat
@@ -1579,10 +1631,8 @@ fn merge_clause(cat: &catalog::CatalogSnapshot, c: &Expr) -> Option<MClause> {
         return None;
     }
     Some(MClause {
-        l: (l.varno, l.varattno),
-        r: (r.varno, r.varattno),
-        ltype: op.oprleft,
-        rtype: op.oprright,
+        l: members.add(&o.args[0], op.oprleft),
+        r: members.add(&o.args[1], op.oprright),
         family,
         ec: false,
     })
@@ -1620,8 +1670,7 @@ struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
     plans: &'b HashMap<usize, Vec<(Plan, Vec<PathKey>, u32)>>,
     clauses: &'b [Expr],
-    /// The (operator input) type of each merge clause Var.
-    types: HashMap<VarKey, Oid>,
+    members: &'b Members,
 }
 
 impl Builder<'_> {
@@ -1629,31 +1678,54 @@ impl Builder<'_> {
         ids.iter().map(|&i| self.clauses[i].clone()).collect()
     }
 
-    /// `make_sort_from_pathkeys`: each key on the first of its Vars
-    /// `child` returns.
+    /// `make_sort_from_pathkeys`: each key on the first of its members
+    /// `child` returns, else on the first it can compute (sorted on
+    /// as an extra column, like a resjunk tlist entry).
     fn sort(&self, child: Plan, keys: &[Pk]) -> Plan {
         let layout = child.layout();
-        let keys = keys
-            .iter()
-            .filter_map(|pk| {
-                let (col, v) = pk
-                    .vars
-                    .iter()
-                    .find_map(|v| Some((layout.iter().position(|l| l == v)?, v)))?;
-                let t = self.types.get(v).copied().unwrap_or(0);
-                Some(SortKey {
-                    col,
-                    cmp_proc: self
-                        .cat
-                        .amproc(pk.opfamily, t, t, BTORDER_PROC)
-                        .map_or(0, |p| p.amproc),
-                    reverse: pk.reverse,
-                    nulls_first: pk.nulls_first,
-                })
-            })
-            .collect();
+        let mut exprs: Vec<Expr> = Vec::new();
+        let mut sk = Vec::new();
+        for pk in keys {
+            let ms = &self.members.0;
+            let found = pk.vars.iter().find_map(|&v| match &ms[v].expr {
+                Expr::Var(x) => {
+                    let col = layout.iter().position(|l| *l == (x.varno, x.varattno))?;
+                    Some((col, v))
+                }
+                _ => None,
+            });
+            let found = found.or_else(|| {
+                let v = *pk.vars.iter().find(|&&v| {
+                    ms[v]
+                        .expr
+                        .vars()
+                        .iter()
+                        .all(|x| layout.contains(&(x.varno, x.varattno)))
+                })?;
+                let k = match exprs.iter().position(|e| same_member(e, &ms[v].expr)) {
+                    Some(k) => k,
+                    None => {
+                        exprs.push(ms[v].expr.clone());
+                        exprs.len() - 1
+                    }
+                };
+                Some((layout.len() + k, v))
+            });
+            let Some((col, v)) = found else { continue };
+            let t = ms[v].typ;
+            sk.push(SortKey {
+                col,
+                cmp_proc: self
+                    .cat
+                    .amproc(pk.opfamily, t, t, BTORDER_PROC)
+                    .map_or(0, |p| p.amproc),
+                reverse: pk.reverse,
+                nulls_first: pk.nulls_first,
+            });
+        }
         Plan::Sort {
-            keys,
+            keys: sk,
+            exprs,
             child: Box::new(child),
         }
     }

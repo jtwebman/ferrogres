@@ -1,11 +1,10 @@
 -- P1-26 slice 1: hash joins. Plans (EXPLAIN with and without costs) and
 -- results of joins chosen by cost among nested loops and hash joins,
--- against a stock server. Merge joins don't exist yet, so they are off.
+-- against a stock server (merge joins too, since P1-84).
 -- Tables are never analyzed (autovacuum off): both servers estimate
 -- without statistics. Results without ORDER BY are sorted by the test
 -- unless the row order is stock's too.
 
-set enable_mergejoin = off;
 create table hj1 (a int4, b text) with (autovacuum_enabled = off);
 create table hj2 (a int4, c int4) with (autovacuum_enabled = off);
 create table hj3 (c int4, d text) with (autovacuum_enabled = off);
@@ -110,8 +109,11 @@ reset enable_nestloop;
 -- row order of a hash join without ORDER BY: the outer side's, matches newest first
 explain (costs off) select hj2.c, hj4.a from hj2 join hj4 on hj2.c = hj4.e;
 select hj2.c, hj4.a from hj2 join hj4 on hj2.c = hj4.e;
+-- (a Sort's input lists the columns in reltarget order: not yet)
+set enable_mergejoin = off;
 explain (verbose, costs off) select hj1.a, hj1.b, hj2.c from hj1 left join hj2 on hj1.a = hj2.a
   where hj2.c is distinct from 7;
+reset enable_mergejoin;
 select * from hj1 full join hj2 on hj1.a < hj2.a;
 explain (costs off) select * from hj1 join hj3 on hj1.a = hj3.c
   join hj4 on hj4.e = hj1.a + 0;

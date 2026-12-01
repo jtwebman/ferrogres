@@ -1542,8 +1542,12 @@ pub enum Plan {
         rec_ctes: std::ops::Range<usize>,
         distinct: Option<Vec<Oid>>,
     },
+    /// `child`'s rows sorted on `keys`: columns of the rows, then of
+    /// `exprs` (computed per row over them for the sort only, like
+    /// resjunk sort columns).
     Sort {
         keys: Vec<SortKey>,
+        exprs: Vec<Expr>,
         child: Box<Plan>,
     },
     Limit {
