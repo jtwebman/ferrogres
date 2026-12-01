@@ -481,8 +481,15 @@ pub fn query_to_string(
     macro_rules! w {
         ($s:expr, $($arg:tt)*) => { let _ = write!($s, $($arg)*); };
     }
-    if q.command_type != CmdType::Select {
-        return Err(unstorable("INSERT, UPDATE or DELETE"));
+    // INSERT: the caller checked it has the shape stock stores (one VALUES
+    // row naming every column in order, so no defaults were filled in).
+    let insert = q.command_type == CmdType::Insert;
+    if !insert && q.command_type != CmdType::Select {
+        return Err(unstorable("UPDATE or DELETE"));
+    }
+    if insert && (q.rtable.len() != 1 || q.result_relation != 1 || !q.jointree.fromlist.is_empty())
+    {
+        return Err(unstorable("INSERT ... SELECT or multi-row VALUES"));
     }
     if !q.group_clause.is_empty() || q.having_qual.is_some() || q.has_aggs {
         return Err(unstorable("aggregates or GROUP BY"));
@@ -532,11 +539,13 @@ pub fn query_to_string(
     let mut s = String::new();
     w!(
         s,
-        "{{QUERY :commandType 1 :querySource 0 :canSetTag true :utilityStmt <> \
-         :resultRelation 0 :hasAggs false :hasWindowFuncs false :hasTargetSRFs {} \
+        "{{QUERY :commandType {} :querySource 0 :canSetTag true :utilityStmt <> \
+         :resultRelation {} :hasAggs false :hasWindowFuncs false :hasTargetSRFs {} \
          :hasSubLinks false :hasDistinctOn false :hasRecursive false :hasModifyingCTE false \
          :hasForUpdate false :hasRowSecurity false :hasGroupRTE false :isReturn {} \
          :cteList <> :rtable ",
+        if insert { 3 } else { 1 },
+        q.result_relation,
         b(tsrfs),
         b(is_return)
     );
@@ -564,22 +573,39 @@ pub fn query_to_string(
             alias(&mut s, &rte.eref);
             w!(
                 s,
-                " :rtekind 0 :relid {relid} :inh true :relkind {} :rellockmode 1 \
-                 :perminfoindex {} :tablesample <> :lateral false :inFromCl true \
+                " :rtekind 0 :relid {relid} :inh {} :relkind {} :rellockmode {} \
+                 :perminfoindex {} :tablesample <> :lateral false :inFromCl {} \
                  :securityQuals <>}}",
+                b(!insert),
                 *relkind as char,
-                i + 1
+                if insert { 3 } else { 1 },
+                i + 1,
+                b(!insert)
             );
             let c = &mut selected[i];
             c.sort_unstable();
             c.dedup();
+            // ACL_INSERT 1, ACL_SELECT 2.
+            let required = if insert {
+                1 | if c.is_empty() { 0 } else { 2 }
+            } else {
+                2
+            };
             w!(
                 perms,
-                "{{RTEPERMISSIONINFO :relid {relid} :inh true :requiredPerms 2 :checkAsUser 0 \
-                 :selectedCols "
+                "{{RTEPERMISSIONINFO :relid {relid} :inh {} :requiredPerms {required} \
+                 :checkAsUser 0 :selectedCols ",
+                b(!insert)
             );
             cols(&mut perms, c);
-            perms.push_str(" :insertedCols (b) :updatedCols (b)}");
+            perms.push_str(" :insertedCols ");
+            let ins: Vec<i16> = if insert {
+                q.target_list.iter().map(|t| t.resno).collect()
+            } else {
+                Vec::new()
+            };
+            cols(&mut perms, &ins);
+            perms.push_str(" :updatedCols (b)}");
         }
         s.push(')');
         perms.push(')');
@@ -603,9 +629,14 @@ pub fn query_to_string(
     opt(&mut s, q.jointree.quals.as_ref());
     s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
     list(&mut s, &q.target_list, target_entry);
+    if q.returning_list.is_empty() {
+        s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
+    } else {
+        s.push_str(" :override 0 :onConflict <> :returningOldAlias old :returningNewAlias new :returningList ");
+        list(&mut s, &q.returning_list, target_entry);
+    }
     s.push_str(
-        " :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> \
-         :returningList <> :groupClause <> :groupDistinct false :groupingSets <> \
+        " :groupClause <> :groupDistinct false :groupingSets <> \
          :havingQual <> :windowClause <> :distinctClause <> :sortClause ",
     );
     if q.sort_clause.is_empty() {

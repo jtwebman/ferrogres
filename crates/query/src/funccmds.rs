@@ -833,6 +833,17 @@ fn query_deps(cat: &CatalogSnapshot, qs: &[Query], out: &mut Vec<(Oid, Oid, i32)
                 out.push((PG_CLASS, relid, 0));
             }
         }
+        // INSERT: each target column.
+        if q.command_type == crate::nodes::CmdType::Insert
+            && let Some(RteKind::Relation { relid, .. }) = q
+                .rtable
+                .get(q.result_relation.wrapping_sub(1))
+                .map(|r| &r.kind)
+        {
+            for t in q.target_list.iter().filter(|t| !t.resjunk) {
+                out.push((PG_CLASS, *relid, t.resno as i32));
+            }
+        }
         let mut err = None;
         for e in q.exprs() {
             walk_expr(e, 0, &mut |e, depth| {
@@ -1179,7 +1190,17 @@ fn create_function(
         };
         let mut qs = Vec::new();
         for st in stmts {
-            qs.push(crate::analyze::analyze(&bcx, st)?);
+            let q = crate::analyze::analyze(&bcx, st)?;
+            if let Stmt::Insert(i) = st
+                && !insert_storable(cat, i, &q)
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "SQL function bodies with %s are not supported yet",
+                    "INSERT other than one VALUES row for every column"
+                ));
+            }
+            qs.push(q);
         }
         (String::new(), None, Some((qs, is_list)))
     } else {
@@ -1299,6 +1320,39 @@ fn create_function(
     ctx.xact.command_counter_increment()?;
     validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0))?;
     Ok(snap)
+}
+
+/// Whether an INSERT in a SQL-standard body analyzed to what stock stores:
+/// one VALUES row (no DEFAULT) for every column, in column order, so our
+/// analysis filled in no defaults (which stock leaves to the rewriter).
+fn insert_storable(cat: &CatalogSnapshot, i: &ast::InsertStmt, q: &Query) -> bool {
+    let Some(sel) = &i.select_stmt else {
+        return false;
+    };
+    let [row] = sel.values_lists.as_slice() else {
+        return false;
+    };
+    if row.iter().any(|n| matches!(n, Node::SetToDefault(_)))
+        || i.on_conflict_clause.is_some()
+        || i.with_clause.is_some()
+    {
+        return false;
+    }
+    let Some(RteKind::Relation { relid, .. }) = q.rtable.first().map(|r| &r.kind) else {
+        return false;
+    };
+    let live: Vec<&str> = cat
+        .columns(*relid)
+        .iter()
+        .filter(|a| !a.attisdropped)
+        .map(|a| a.attname.as_str())
+        .collect();
+    let given: Vec<&str> = if i.cols.is_empty() {
+        live.clone()
+    } else {
+        i.cols.iter().filter_map(|c| c.name.as_deref()).collect()
+    };
+    given == live && q.target_list.len() == live.len()
 }
 
 /// ProcedureCreate's checks before replacing `old` with `new`.

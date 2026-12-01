@@ -58,6 +58,11 @@ create function sb4() returns int begin atomic select 1; select 2; end;
 select sb4();
 create function sb5() returns void begin atomic end;
 select sb5();
+create procedure sbp(x int) begin atomic insert into ft values (x, 'sbp'); end;
+call sbp(30);
+create function sbi(x int) returns int begin atomic insert into ft values (x + 1, 'sbi') returning a * 2; end;
+select sbi(40);
+select * from ft where a >= 30 order by a;
 -- built-in SQL functions
 select 'x' || 1, 2 || 'y', quote_nullable(5), quote_literal(5);
 -- CREATE OR REPLACE

@@ -755,11 +755,20 @@ impl Reader<'_> {
     fn query(&mut self) -> Result<Query> {
         self.expect("{")?;
         self.expect("QUERY")?;
-        self.fixed("commandType", "1")?;
+        let cmd = match self.int("commandType")? {
+            1 => CmdType::Select,
+            3 => CmdType::Insert,
+            _ => {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "node field %s other than %s is not supported yet", "commandType", "1 or 3"
+                ));
+            }
+        };
         self.fixed("querySource", "0")?;
         self.fixed("canSetTag", "true")?;
         self.fixed("utilityStmt", "<>")?;
-        self.fixed("resultRelation", "0")?;
+        let result_relation: usize = self.num("resultRelation")?;
         for f in ["hasAggs", "hasWindowFuncs"] {
             self.fixed(f, "false")?;
         }
@@ -777,7 +786,8 @@ impl Reader<'_> {
         }
         self.boolean("isReturn")?;
         self.fixed("cteList", "<>")?;
-        let mut q = crate::analyze::empty_query(CmdType::Select);
+        let mut q = crate::analyze::empty_query(cmd);
+        q.result_relation = result_relation;
         q.rtable = self.list_field("rtable", Reader::rte)?;
         self.skip_field("rteperminfos")?;
         self.expect(":jointree")?;
@@ -791,15 +801,11 @@ impl Reader<'_> {
         self.fixed("mergeJoinCondition", "<>")?;
         q.target_list = self.list_field("targetList", Reader::target_entry)?;
         self.fixed("override", "0")?;
-        for f in [
-            "onConflict",
-            "returningOldAlias",
-            "returningNewAlias",
-            "returningList",
-            "groupClause",
-        ] {
-            self.fixed(f, "<>")?;
-        }
+        self.fixed("onConflict", "<>")?;
+        self.skip_field("returningOldAlias")?;
+        self.skip_field("returningNewAlias")?;
+        q.returning_list = self.list_field("returningList", Reader::target_entry)?;
+        self.fixed("groupClause", "<>")?;
         self.fixed("groupDistinct", "false")?;
         for f in [
             "groupingSets",
