@@ -410,6 +410,37 @@ impl Ece<'_, '_> {
                 _ => Expr::Param(p),
             },
             Expr::CaseTest(_) => self.case_val.clone().unwrap_or(e),
+            // JSON_ARRAY(query) is its executable form (the COALESCE).
+            Expr::JsonConstructor(c) if c.ctype == JsonCtorType::ArrayQuery => {
+                self.fold(c.func.expect("JSON_ARRAY(query) has func"))?
+            }
+            // The coercion is left alone: its CaseTest is the node's own.
+            Expr::JsonConstructor(mut c) => {
+                c.args = std::mem::take(&mut c.args)
+                    .into_iter()
+                    .map(|a| self.fold(a))
+                    .collect::<Result<_>>()?;
+                if let Some(f) = c.func.take() {
+                    c.func = Some(self.fold(f)?);
+                }
+                Expr::JsonConstructor(c)
+            }
+            Expr::JsonValueExpr(mut j) => {
+                // A constant formatted_expr stands for the whole node.
+                if let Some(f) = j.formatted_expr.take() {
+                    let f = self.fold(f)?;
+                    if matches!(f, Expr::Const(_)) {
+                        return Ok(f);
+                    }
+                    j.formatted_expr = Some(f);
+                }
+                j.raw_expr = self.fold(j.raw_expr)?;
+                Expr::JsonValueExpr(j)
+            }
+            Expr::JsonIsPredicate(mut p) => {
+                p.expr = self.fold(p.expr)?;
+                Expr::JsonIsPredicate(p)
+            }
             Expr::NamedArg(mut n) => {
                 n.arg = self.fold(n.arg)?;
                 Expr::NamedArg(n)

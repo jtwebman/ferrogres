@@ -128,6 +128,8 @@ pub enum ExprState {
     /// A SQL-language function.
     SqlFunc(Box<super::sqlfunc::SqlFnCall>),
     SubPlan(Box<SubPlanState>),
+    JsonCtor(Box<super::sqljson::JsonCtor>),
+    JsonIs(Box<super::sqljson::JsonIs>),
 }
 
 /// A compiled [`SubPlan`] (`SubPlanState`, nodeSubplan.c). The plan is
@@ -840,6 +842,33 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 BoolExprType::Not => ExprState::Not(Box::new(args.into_iter().next().unwrap())),
             }
         }
+        Expr::JsonValueExpr(j) => c(j.formatted_expr.as_ref().unwrap_or(&j.raw_expr))?,
+        Expr::JsonConstructor(k) => {
+            use crate::nodes::JsonCtorType as T;
+            // JSON() without UNIQUE KEYS and JSON_SERIALIZE() are their first argument.
+            if k.func.is_none()
+                && ((k.ctype == T::Parse && !k.unique) || k.ctype == T::Serialize)
+                && k.coercion.is_none()
+            {
+                return c(&k.args[0]);
+            }
+            ExprState::JsonCtor(Box::new(super::sqljson::JsonCtor {
+                ctype: k.ctype,
+                jsonb: k.returning.format.format_type == parser::ast::JsonFormatType::Jsonb,
+                absent_on_null: k.absent_on_null,
+                unique: k.unique,
+                args: all(&k.args)?,
+                argtypes: k.args.iter().map(Expr::typ).collect(),
+                func: k.func.as_ref().map(c).transpose()?,
+                coercion: k.coercion.as_ref().map(c).transpose()?,
+            }))
+        }
+        Expr::JsonIsPredicate(p) => ExprState::JsonIs(Box::new(super::sqljson::JsonIs {
+            arg: c(&p.expr)?,
+            item_type: p.item_type,
+            unique_keys: p.unique_keys,
+            base_type: p.expr_base_type,
+        })),
         Expr::Relabel(r) => c(&r.arg)?,
         Expr::Collate(r) => c(&r.arg)?,
         Expr::CoerceViaIO(io) => ExprState::CoerceViaIO {
@@ -1235,6 +1264,8 @@ impl ExprState {
                 ev(def)?
             }
             ExprState::CaseTest => case.cloned().flatten(),
+            ExprState::JsonCtor(j) => j.eval(row, cx, case)?,
+            ExprState::JsonIs(j) => j.eval(row, cx, case)?,
             // ExecEvalConstraintNotNull, ExecEvalConstraintCheck
             ExprState::Domain {
                 arg,

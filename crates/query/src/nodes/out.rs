@@ -95,6 +95,15 @@ fn list<T>(s: &mut Out, l: &[T], f: impl Fn(&mut Out, &T)) {
     s.push(')');
 }
 
+fn json_format(s: &mut Out, f: &parser::ast::JsonFormat) {
+    use std::fmt::Write;
+    let _ = write!(
+        s,
+        "{{JSONFORMAT :format_type {} :encoding {} :location -1}}",
+        f.format_type as i32, f.encoding as i32
+    );
+}
+
 fn opt(s: &mut Out, e: Option<&Expr>) {
     match e {
         Some(e) => node(s, e),
@@ -491,6 +500,42 @@ fn node(s: &mut Out, e: &Expr) {
             w!("{{NEXTVALUEEXPR :seqid {} :typeId {}}}", n.seqid, n.type_id);
         }
         Expr::Param(p) => param(s, p),
+        Expr::JsonValueExpr(j) => {
+            s.push_str("{JSONVALUEEXPR :raw_expr ");
+            node(s, &j.raw_expr);
+            s.push_str(" :formatted_expr ");
+            opt(s, j.formatted_expr.as_ref());
+            s.push_str(" :format ");
+            json_format(s, &j.format);
+            s.push('}');
+        }
+        Expr::JsonConstructor(c) => {
+            w!("{{JSONCONSTRUCTOREXPR :type {} :args ", c.ctype as i32);
+            list(s, &c.args, node);
+            s.push_str(" :func ");
+            opt(s, c.func.as_ref());
+            s.push_str(" :coercion ");
+            opt(s, c.coercion.as_ref());
+            s.push_str(" :returning {JSONRETURNING :format ");
+            json_format(s, &c.returning.format);
+            w!(
+                " :typid {} :typmod {}}} :orig_query <> :format <> :absent_on_null {} :unique {} :location -1}}",
+                c.returning.typid,
+                c.returning.typmod,
+                c.absent_on_null,
+                c.unique
+            );
+        }
+        Expr::JsonIsPredicate(p) => {
+            s.push_str("{JSONISPREDICATE :expr ");
+            node(s, &p.expr);
+            w!(
+                " :format <> :item_type {} :unique_keys {} :exprBaseType {} :location -1}}",
+                p.item_type as i32,
+                p.unique_keys,
+                p.expr_base_type
+            );
+        }
         Expr::MergeSupportFunc(m) => {
             w!(
                 "{{MERGESUPPORTFUNC :msftype {} :msfcollid {} :location {}}}",

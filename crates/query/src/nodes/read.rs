@@ -237,6 +237,35 @@ impl<'a> Reader<'a> {
         Ok(Loc(self.int("location")?))
     }
 
+    /// `:name {JSONFORMAT ...}`.
+    fn json_format(&mut self, name: &str) -> Result<parser::ast::JsonFormat> {
+        use parser::ast::{JsonEncoding as E, JsonFormatType as F};
+        match self.token() {
+            Some(t) if t.strip_prefix(':') == Some(name) => {}
+            _ => return Err(self.bad()),
+        }
+        self.expect("{")?;
+        self.expect("JSONFORMAT")?;
+        let format_type = match self.int("format_type")? {
+            0 => F::Default,
+            1 => F::Json,
+            _ => F::Jsonb,
+        };
+        let encoding = match self.int("encoding")? {
+            0 => E::Default,
+            1 => E::Utf8,
+            2 => E::Utf16,
+            _ => E::Utf32,
+        };
+        self.int("location")?;
+        self.expect("}")?;
+        Ok(parser::ast::JsonFormat {
+            format_type,
+            encoding,
+            location: -1,
+        })
+    }
+
     fn coercion_form(&mut self, name: &str) -> Result<CoercionForm> {
         let v = self.int(name)?;
         coercion_form(v).ok_or_else(|| self.bad())
@@ -458,6 +487,68 @@ impl<'a> Reader<'a> {
                 type_mod: self.int("typeMod")?,
                 collation: self.oid("collation")?,
             }),
+            "JSONVALUEEXPR" => Expr::JsonValueExpr(Box::new(JsonValueExpr {
+                raw_expr: *self.expr_field("raw_expr")?,
+                formatted_expr: self.node_field("formatted_expr")?,
+                format: self.json_format("format")?,
+            })),
+            "JSONCONSTRUCTOREXPR" => {
+                use JsonCtorType as T;
+                let ctype = match self.int("type")? {
+                    1 => T::Object,
+                    2 => T::Array,
+                    3 => T::ArrayQuery,
+                    4 => T::ObjectAgg,
+                    5 => T::ArrayAgg,
+                    6 => T::Parse,
+                    7 => T::Scalar,
+                    8 => T::Serialize,
+                    _ => return Err(self.bad()),
+                };
+                let args = self.list_field("args", Reader::expr)?;
+                let func = self.node_field("func")?;
+                let coercion = self.node_field("coercion")?;
+                self.expect(":returning")?;
+                self.expect("{")?;
+                self.expect("JSONRETURNING")?;
+                let format = self.json_format("format")?;
+                let typid = self.oid("typid")?;
+                let typmod = self.int("typmod")?;
+                self.expect("}")?;
+                self.fixed("orig_query", "<>")?;
+                self.fixed("format", "<>")?;
+                Expr::JsonConstructor(Box::new(JsonConstructorExpr {
+                    ctype,
+                    args,
+                    func,
+                    coercion,
+                    returning: JsonReturning {
+                        format,
+                        typid,
+                        typmod,
+                    },
+                    absent_on_null: self.boolean("absent_on_null")?,
+                    unique: self.boolean("unique")?,
+                    location: self.location()?,
+                }))
+            }
+            "JSONISPREDICATE" => {
+                use parser::ast::JsonValueType as V;
+                let expr = *self.expr_field("expr")?;
+                self.fixed("format", "<>")?;
+                Expr::JsonIsPredicate(Box::new(JsonIsPredicate {
+                    expr,
+                    item_type: match self.int("item_type")? {
+                        0 => V::Any,
+                        1 => V::Object,
+                        2 => V::Array,
+                        _ => V::Scalar,
+                    },
+                    unique_keys: self.boolean("unique_keys")?,
+                    expr_base_type: self.oid("exprBaseType")?,
+                    location: self.location()?,
+                }))
+            }
             "COALESCEEXPR" => Expr::Coalesce(CoalesceExpr {
                 coalescetype: self.oid("coalescetype")?,
                 coalescecollid: self.oid("coalescecollid")?,

@@ -956,10 +956,23 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `get_agg_expr`.
     pub(super) fn aggref(&mut self, a: &Aggref) {
+        self.aggref_opts(a, None, "", false);
+    }
+
+    /// `get_agg_expr_helper` (`funcname`, `options` and `is_json_objectagg`
+    /// are for JSON_OBJECTAGG and friends).
+    pub(super) fn aggref_opts(
+        &mut self,
+        a: &Aggref,
+        funcname: Option<&str>,
+        options: &str,
+        is_json_objectagg: bool,
+    ) {
+        let fname = funcname.map_or_else(|| self.func_name(a.aggfnoid), str::to_string);
         let _ = write!(
             self.buf,
             "{}({}",
-            self.func_name(a.aggfnoid),
+            fname,
             if a.aggdistinct.is_empty() {
                 ""
             } else {
@@ -971,7 +984,14 @@ impl<'a, 'b> Dp<'a, 'b> {
         } else {
             for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
                 if i > 0 {
-                    self.buf.push_str(", ");
+                    if is_json_objectagg {
+                        if i > 1 {
+                            break;
+                        }
+                        self.buf.push_str(" : ");
+                    } else {
+                        self.buf.push_str(", ");
+                    }
                 }
                 self.expr(&tle.expr, true);
             }
@@ -980,6 +1000,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.buf.push_str(" ORDER BY ");
             self.orderby(&a.aggorder, &a.args, false);
         }
+        self.buf.push_str(options);
         if let Some(f) = &a.aggfilter {
             self.buf.push_str(") FILTER (WHERE ");
             self.expr(f, false);
@@ -989,12 +1010,28 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `get_windowfunc_expr`.
     pub(super) fn window_func(&mut self, w: &WindowFunc) {
-        let _ = write!(self.buf, "{}(", self.func_name(w.winfnoid));
+        self.window_func_opts(w, None, "", false);
+    }
+
+    pub(super) fn window_func_opts(
+        &mut self,
+        w: &WindowFunc,
+        funcname: Option<&str>,
+        options: &str,
+        is_json_objectagg: bool,
+    ) {
+        let fname = funcname.map_or_else(|| self.func_name(w.winfnoid), str::to_string);
+        let _ = write!(self.buf, "{fname}(");
         if w.winstar {
             self.buf.push('*');
+        } else if is_json_objectagg {
+            self.expr(&w.args[0], true);
+            self.buf.push_str(" : ");
+            self.expr(&w.args[1], true);
         } else {
             self.list(&w.args);
         }
+        self.buf.push_str(options);
         if let Some(f) = &w.aggfilter {
             self.buf.push_str(") FILTER (WHERE ");
             self.expr(f, false);

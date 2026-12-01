@@ -140,6 +140,9 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::Param(_)
         | Expr::SubLink(_)
         | Expr::MergeSupportFunc(_)
+        | Expr::JsonConstructor(_)
+        | Expr::JsonValueExpr(_)
+        | Expr::JsonIsPredicate(_)
         | Expr::SubPlan(_) => {}
     }
 }

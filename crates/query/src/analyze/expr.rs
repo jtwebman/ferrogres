@@ -277,6 +277,15 @@ impl ParseState<'_> {
                     location: Loc(f.location),
                 }))
             }
+            Node::JsonObjectConstructor(c) => self.transform_json_object_constructor(c),
+            Node::JsonArrayConstructor(c) => self.transform_json_array_constructor(c),
+            Node::JsonArrayQueryConstructor(c) => self.transform_json_array_query_constructor(c),
+            Node::JsonObjectAgg(a) => self.transform_json_object_agg(a),
+            Node::JsonArrayAgg(a) => self.transform_json_array_agg(a),
+            Node::JsonParseExpr(j) => self.transform_json_parse_expr(j),
+            Node::JsonScalarExpr(j) => self.transform_json_scalar_expr(j),
+            Node::JsonSerializeExpr(j) => self.transform_json_serialize_expr(j),
+            Node::JsonIsPredicate(p) => self.transform_json_is_predicate(p),
             Node::SetToDefault(d) => Err(self.pos(
                 error!(
                     sqlstate::SYNTAX_ERROR,
