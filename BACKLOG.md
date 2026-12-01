@@ -646,6 +646,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: Merge Join (+ FULL JOIN on merge-only clauses), multi-batch hash joins and stock's bucket order for unmatched inner rows, equivalence classes (derive `a = c`, push constants through `=`), outer-join reduction and reordering, semi/anti joins (with P1-67 sublink pull-up), LATERAL in the join search, parameterized inner index scans + Memoize, unique-inner costing (`Inner Unique`), hashing arrays/records/ranges, cost-based joins for SQL fns/SPI/CTAS, store planner row estimates for EXPLAIN, VERBOSE `Output:` column order.
 - done when: `join.sql` explain (costs off) blocks match for shapes we can produce.
 
+### P1-85 CREATE EXTENSION + citext (contrib)
+- status: todo
+- deps: P1-50, P1-62, P2-4a
+- owns: crates/query (extension DDL), crates/catalog (pg_extension, pg_depend 'e'), new crate `crates/contrib` (or one module per extension)
+- do: CREATE/ALTER/DROP EXTENSION (`extension.c`: control files from stock's `share/extension`, run the SQL script with `@extschema@`, pg_extension rows, member dependencies, `pg_available_extensions`), with built-in Rust impls registered for the C symbols the script's `CREATE FUNCTION … LANGUAGE C` names (like regress.so). First extension: citext (type, I/O, comparisons, btree/hash opclasses, functions). The owner uses citext/pg_trgm/pgvector/PostGIS daily — keep this early.
+- done when: `contrib/citext` regression tests pass against ferrogres.
+
+### P1-86 pg_trgm (contrib), functions first
+- status: todo
+- deps: P1-85
+- owns: crates/contrib (pg_trgm)
+- do: similarity/word_similarity/strict_word_similarity, show_trgm, `%`/`<%`/`<<%`/`<->` operators, the GUC thresholds; GIN/GiST opclasses once GIN/GiST exist (Phase 4).
+- done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -752,7 +766,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 - P7-x Branding: list every user-visible "PostgreSQL" string (messages, `version()`, banners); change only what clients don't parse (keep `server_version`/ParameterStatus as stock for driver compatibility), each with a `DEVIATIONS.md` entry + `tests/overrides/` file. Do it once the suite mostly passes.
 
 ## Phase 8 — Extensions (split when reached)
-Rust extension API; compatibility layer for simple function-only C extensions (fmgr V1); then popular third-party extensions, each in its own GitHub repo (`ferrogres-ext-<name>`) on the extension API, pulled in behind default-on Cargo features, same SQL surface as the original (pgvector first, then PostGIS, TimescaleDB, Citus, others by demand). Permissive originals ported directly; copyleft/source-available ones via the two-context clean-room in plan.md. If an original team ships a Rust-API version, switch to theirs. `CREATE EXTENSION` for SQL extensions belongs in Phase 3, contrib in Phase 4.
+Rust extension API; compatibility layer for simple function-only C extensions (fmgr V1); then popular third-party extensions, each in its own GitHub repo (`ferrogres-ext-<name>`) on the extension API, pulled in behind default-on Cargo features, same SQL surface as the original (pgvector first, then PostGIS — the owner uses both daily — then TimescaleDB, Citus, others by demand; citext and pg_trgm are contrib → P1-85/P1-86). Permissive originals ported directly; copyleft/source-available ones via the two-context clean-room in plan.md. If an original team ships a Rust-API version, switch to theirs. `CREATE EXTENSION` for SQL extensions belongs in Phase 3, contrib in Phase 4.
 
 ## Done log
 One line per finished task, newest first.
