@@ -35,6 +35,7 @@ const QUERIES: &[&str] = &[
     "select int4(12), int8('42'), float8(2), text('x')",
     "select abs(-3), abs(-2.5::float8)",
     "select 1.5, 1.5 + 2, 10.0 / 3, 2.5::int4, 1e400::float8",
+    "select 1, 1e400000",
     // CASE, COALESCE, NULLIF, boolean logic, tests
     "select case when 1 = 1 then 'yes' else 'no' end",
     "select case 2 when 1 then 'one' when 2 then 'two' end, case when false then 1 end",

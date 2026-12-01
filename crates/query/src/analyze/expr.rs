@@ -147,7 +147,10 @@ impl ParseState<'_> {
             Some(ast::Value::Float(f)) => match types::int8in(f) {
                 Ok(v) if v as i32 as i64 == v => mk(INT4, 4, Datum::from_i32(v as i32)),
                 Ok(v) => mk(INT8, 8, Datum::from_i64(v)),
-                Err(_) => mk(NUMERIC, -1, Datum::from_bytes(types::numeric_in(f, -1)?)),
+                Err(_) => match types::numeric_in(f, -1) {
+                    Ok(n) => mk(NUMERIC, -1, Datum::from_bytes(n)),
+                    Err(e) => Err(self.pos(e, c.location)),
+                },
             },
             Some(ast::Value::Boolean(b)) => mk(BOOL, 1, Datum::from_bool(*b)),
             Some(ast::Value::String(s)) => mk(UNKNOWN, -2, Datum::from_bytes(s.as_bytes())),
