@@ -12,7 +12,7 @@
 //! RIGHT/FULL joins return the unmatched inner rows in input order, not
 //! stock's bucket order.
 
-use super::expr::{ExprState, Layout, Row, compile, layout_of, qual};
+use super::expr::{ExprState, Layout, Row, compile, layout_of, qual_n};
 use super::{ExecCx, Node, init};
 use crate::nodes::{Expr, Plan};
 use catalog::CatalogSnapshot;
@@ -49,6 +49,8 @@ pub struct HashJoin<'a> {
     jointype: JoinType,
     outer: Node<'a>,
     inner: Option<Node<'a>>,
+    /// Where the Hash node's statistics go.
+    hash_key: usize,
     /// Per hash clause: the outer key, the inner key, their hash functions.
     outer_keys: Vec<(ExprState, Builtin)>,
     inner_keys: Vec<(ExprState, Builtin)>,
@@ -100,6 +102,7 @@ impl<'a> HashJoin<'a> {
             unreachable!()
         };
         let cat = cx.io.cat;
+        let hash_plan: &Plan = inner;
         let inner = match &**inner {
             Plan::Hash { child } => child,
             other => other,
@@ -132,7 +135,8 @@ impl<'a> HashJoin<'a> {
         Ok(HashJoin {
             jointype: *jointype,
             outer: init(cx, outer)?,
-            inner: Some(init(cx, inner)?),
+            inner: Some(init(cx, hash_plan)?),
+            hash_key: cx.instr.as_ref().map_or(0, |i| i.resolve(hash_plan)),
             outer_keys,
             inner_keys,
             hashclauses: quals(hashclauses, &jl)?,
@@ -161,6 +165,18 @@ impl<'a> HashJoin<'a> {
             self.rows.push(r);
         }
         self.matched = vec![false; self.rows.len()];
+        if let Some(i) = &cx.instr {
+            let n = self.rows.len() as u64;
+            let buckets = n.next_power_of_two().max(1024);
+            let cells: u64 = self.rows.iter().map(|r| r.len() as u64).sum();
+            i.with(self.hash_key, |i| {
+                i.extra = super::instr::Extra::Hash {
+                    buckets,
+                    batches: 1,
+                    kb: (n * 24 + cells * 8 + buckets * 8) / 1024 + 1,
+                }
+            });
+        }
         Ok(())
     }
 
@@ -183,7 +199,7 @@ impl<'a> HashJoin<'a> {
                     if fill_inner && !self.matched[j] {
                         let mut row = vec![None; self.outer_width];
                         row.extend(self.rows[j].iter().cloned());
-                        if qual(&self.qual, &row, cx)? {
+                        if qual_n(&self.qual, &row, cx, 2)? {
                             return Ok(Some(row));
                         }
                     }
@@ -206,10 +222,10 @@ impl<'a> HashJoin<'a> {
                 cx.check_cancel()?;
                 let mut row = outer.clone();
                 row.extend(self.rows[j].iter().cloned());
-                if qual(&self.hashclauses, &row, cx)? && qual(&self.joinqual, &row, cx)? {
+                if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
                     self.matched[j] = true;
-                    if qual(&self.qual, &row, cx)? {
+                    if qual_n(&self.qual, &row, cx, 2)? {
                         return Ok(Some(row));
                     }
                 }
@@ -218,7 +234,7 @@ impl<'a> HashJoin<'a> {
             if fill_outer && !matched {
                 let mut row = outer;
                 row.extend(std::iter::repeat_n(None, self.inner_width));
-                if qual(&self.qual, &row, cx)? {
+                if qual_n(&self.qual, &row, cx, 2)? {
                     return Ok(Some(row));
                 }
             }

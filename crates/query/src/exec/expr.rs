@@ -135,7 +135,7 @@ pub struct SubPlanState {
     kind: SubLinkType,
     testexpr: Option<ExprState>,
     param_ids: Vec<usize>,
-    plan: Plan,
+    plan: std::sync::Arc<Plan>,
     par_params: Vec<usize>,
     args: Vec<ExprState>,
     ctes: std::ops::Range<usize>,
@@ -603,6 +603,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),
+        instr: None,
     };
     st.eval(&[], &ecx, None).map(drop)
 }
@@ -903,7 +904,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             kind: sp.sub_link_type,
             testexpr: sp.testexpr.as_ref().map(c).transpose()?,
             param_ids: sp.param_ids.clone(),
-            plan: (*sp.plan).clone(),
+            plan: sp.plan.clone(),
             par_params: sp.par_params.clone(),
             args: all(&sp.args)?,
             ctes: sp.ctes.clone(),
@@ -1406,8 +1407,17 @@ impl SubscriptState {
 
 /// `ExecQual`: all true (NULL counts as false).
 pub fn qual(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<bool> {
+    qual_n(q, row, cx, 1)
+}
+
+/// [`qual`], counting a failure in the running node's `nfiltered1` or
+/// `nfiltered2` (`which`; 0 = not counted, as for hash clauses).
+pub fn qual_n(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx, which: u8) -> Result<bool> {
     for e in q {
         if !e.eval(row, cx, None)?.is_some_and(|v| v.as_bool()) {
+            if which > 0 {
+                cx.filtered(which);
+            }
             return Ok(false);
         }
     }

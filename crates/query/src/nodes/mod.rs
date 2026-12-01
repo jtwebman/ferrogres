@@ -516,7 +516,7 @@ pub struct SubPlan {
     pub sub_link_type: SubLinkType,
     pub testexpr: Option<Expr>,
     pub param_ids: Vec<usize>,
-    pub plan: Box<Plan>,
+    pub plan: std::sync::Arc<Plan>,
     pub par_params: Vec<usize>,
     pub args: Vec<Expr>,
     /// CTEs defined inside `plan` (their state resets per run).
