@@ -19,6 +19,7 @@ use crate::exec::{self, ExecCx};
 use crate::trigger::AfterQueue;
 use catalog::{CatalogSnapshot, PgConstraint};
 use errors::{Arg, Msg, PgError, Result, error, sqlstate};
+use parser::ast::Stmt;
 use storage::{Oid, Tid};
 
 /// Which `RI_FKey_*` function a trigger calls.
@@ -234,39 +235,81 @@ pub(crate) fn qual(
     }
 }
 
+/// Whose permissions an RI query runs with.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Who {
+    /// The owner of this table (`ri_PerformCheck`'s
+    /// `SetUserIdAndSecContext`); `true`: a check of the referenced table,
+    /// whose table privileges stock tests before running SQL (the fast
+    /// path), so the error has no statement context.
+    Owner(Oid, bool),
+    /// The current user.
+    User,
+    /// No checks, every row (our own scan of a table).
+    Scan,
+}
+
+const KEY_SHARE: &str = " FOR KEY SHARE OF x";
+
 /// `ri_PerformCheck`'s execution (`SPI_execute_snapshot` without firing
 /// triggers): run `sql` with `vals` as `$1..`, of `types`. `fresh`: a new
 /// snapshot even under REPEATABLE READ (`detectNewRows`). The first row
-/// of a SELECT, or the number of rows changed; AFTER events go to `spill`.
+/// of a SELECT (all with [`Who::Scan`]), or the number of rows changed;
+/// AFTER events go to `spill`.
 pub(crate) fn run(
     cx: &ExecCx,
     sql: &str,
-    types: &[Oid],
-    vals: Row,
+    (types, vals): (&[Oid], Row),
     fresh: bool,
+    who: Who,
     spill: &mut AfterQueue,
-) -> Result<(u64, Option<Row>)> {
-    let ctx_line = || Msg {
-        id: "SQL statement \"%s\"",
-        args: vec![Arg::from(sql)],
+) -> Result<(u64, Vec<Row>)> {
+    let wrap = |e| {
+        crate::exec::sqlfunc::add_context(
+            e,
+            Msg {
+                id: "SQL statement \"%s\"",
+                args: vec![Arg::from(sql)],
+            },
+        )
     };
-    run_inner(cx, sql, types, vals, fresh, spill)
-        .map_err(|e| crate::exec::sqlfunc::add_context(e, ctx_line()))
-}
-
-fn run_inner(
-    cx: &ExecCx,
-    sql: &str,
-    types: &[Oid],
-    vals: Row,
-    fresh: bool,
-    spill: &mut AfterQueue,
-) -> Result<(u64, Option<Row>)> {
     let cat = cx.io.cat;
     // ponytail: no row locks yet (P2-5), so no FOR KEY SHARE either.
-    let text = sql.replace(" FOR KEY SHARE OF x", "");
+    let text = sql.replace(KEY_SHARE, "");
+    let (q, stmt) = analyze(cx, &text, types).map_err(wrap)?;
+    if who != Who::Scan {
+        let mut perms = crate::aclchk::collect(cat, &q, Some(&stmt));
+        // FOR KEY SHARE needs UPDATE on some column (ACL_SELECT_FOR_UPDATE).
+        if sql.ends_with(KEY_SHARE)
+            && let Some(r) = perms.rels.first_mut()
+        {
+            r.required |= catalog::ACL_UPDATE;
+        }
+        let (role, su) = match who {
+            Who::Owner(rel, _) => {
+                let o = cat.rel(rel).map_or(0, |r| r.relowner);
+                (o, cat.is_superuser(o))
+            }
+            _ => cx.io.env.map_or((0, true), |e| (e.role, e.superuser)),
+        };
+        let rels = crate::aclchk::Perms {
+            rels: std::mem::take(&mut perms.rels),
+            funcs: Vec::new(),
+        };
+        let r = crate::aclchk::check_as(cat, role, su, &rels);
+        match who {
+            Who::Owner(_, true) => r?,
+            _ => r.map_err(wrap)?,
+        }
+        crate::aclchk::check_as(cat, role, su, &perms).map_err(wrap)?;
+    }
+    execute(cx, q, vals, fresh, who == Who::Scan, spill).map_err(wrap)
+}
+
+fn analyze(cx: &ExecCx, text: &str, types: &[Oid]) -> Result<(crate::nodes::Query, Stmt)> {
+    let cat = cx.io.cat;
     let mut notices = Vec::new();
-    let raws = parser::raw_parser(&text, Default::default(), &mut notices)?;
+    let raws = parser::raw_parser(text, Default::default(), &mut notices)?;
     let raw = raws
         .into_iter()
         .next()
@@ -279,11 +322,23 @@ fn run_inner(
         cat,
         sp: cx.io.sp,
         dt: cx.io.dt,
-        sql: &text,
+        sql: text,
         params: Some(&hooks),
     };
     let mut q = crate::analyze::analyze(&acx, &raw.stmt)?;
     crate::analyze::collate::assign_query_collations(cat, &mut q);
+    Ok((q, raw.stmt))
+}
+
+fn execute(
+    cx: &ExecCx,
+    mut q: crate::nodes::Query,
+    vals: Row,
+    fresh: bool,
+    all: bool,
+    spill: &mut AfterQueue,
+) -> Result<(u64, Vec<Row>)> {
+    let cat = cx.io.cat;
     crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, &mut q)?;
     let planned = crate::plan::plan(cat, &q)?;
     cx.xact.command_counter_increment()?;
@@ -305,13 +360,18 @@ fn run_inner(
     ecx.ext_params = vals;
     let out = if let crate::nodes::Plan::ModifyTable { .. } = planned.plan {
         let (n, _) = exec::modify::run_into(&ecx, &planned.plan, spill)?;
-        (n, None)
+        (n, Vec::new())
     } else {
         let mut node = exec::init(&ecx, &planned.plan)?;
-        match node.next(&ecx)? {
-            Some(r) => (1, Some(r)),
-            None => (0, None),
+        let mut rows = Vec::new();
+        while let Some(r) = node.next(&ecx)? {
+            cx.check_cancel()?;
+            rows.push(r);
+            if !all {
+                break;
+            }
         }
+        (rows.len() as u64, rows)
     };
     cx.notices.borrow_mut().extend(ecx.notices.take());
     Ok(out)
@@ -433,6 +493,10 @@ pub(crate) fn fire(
     spill: &mut AfterQueue,
 ) -> Result<()> {
     let cat = cx.io.cat;
+    // A deferred event of a constraint dropped since.
+    if cat.constraint(con).is_none() {
+        return Ok(());
+    }
     let i = info(cat, con)?;
     match f {
         RiFn::CheckIns | RiFn::CheckUpd => {
@@ -444,7 +508,15 @@ pub(crate) fn fire(
         RiFn::CascadeDel => {
             let (sql, types) = fk_where(cat, &i, format!("DELETE FROM ONLY {}", fkrel(cat, &i)), 1);
             let vals = key_vals(old.unwrap(), &i.pk);
-            run(cx, &sql, &types, vals, true, spill).map(drop)
+            run(
+                cx,
+                &sql,
+                (&types, vals),
+                true,
+                Who::Owner(i.con.conrelid, false),
+                spill,
+            )
+            .map(drop)
         }
         RiFn::CascadeUpd => {
             let (old, new) = (old.unwrap(), new.unwrap());
@@ -463,7 +535,15 @@ pub(crate) fn fire(
             types.extend(pk_types);
             let mut vals = key_vals(new, &i.pk);
             vals.extend(key_vals(old, &i.pk));
-            run(cx, &sql, &types, vals, true, spill).map(drop)
+            run(
+                cx,
+                &sql,
+                (&types, vals),
+                true,
+                Who::Owner(i.con.conrelid, false),
+                spill,
+            )
+            .map(drop)
         }
         RiFn::SetNullDel | RiFn::SetNullUpd | RiFn::SetDefaultDel | RiFn::SetDefaultUpd => {
             let null = matches!(f, RiFn::SetNullDel | RiFn::SetNullUpd);
@@ -483,7 +563,8 @@ pub(crate) fn fire(
             }
             let (sql, types) = fk_where(cat, &i, sql, 1);
             let old = old.unwrap();
-            run(cx, &sql, &types, key_vals(old, &i.pk), true, spill)?;
+            let who = Who::Owner(i.con.conrelid, false);
+            run(cx, &sql, (&types, key_vals(old, &i.pk)), true, who, spill)?;
             if null {
                 return Ok(());
             }
@@ -569,7 +650,8 @@ fn check(
         types.push(ft);
     }
     sql.push_str(" FOR KEY SHARE OF x");
-    let (n, _) = run(cx, &sql, &types, key_vals(new, &i.fk), false, spill)?;
+    let who = Who::Owner(pk_rel, true);
+    let (n, _) = run(cx, &sql, (&types, key_vals(new, &i.fk)), false, who, spill)?;
     if n == 0 {
         return Err(violation(
             cx,
@@ -612,7 +694,16 @@ fn restrict(
             types.push(pt);
         }
         sql.push_str(" FOR KEY SHARE OF x");
-        if run(cx, &sql, &types, vals.clone(), true, spill)?.0 > 0 {
+        if run(
+            cx,
+            &sql,
+            (&types, vals.clone()),
+            true,
+            Who::Owner(pk_rel, false),
+            spill,
+        )?
+        .0 > 0
+        {
             return Ok(());
         }
     }
@@ -623,7 +714,16 @@ fn restrict(
         1,
     );
     sql.push_str(" FOR KEY SHARE OF x");
-    if run(cx, &sql, &types, vals, true, spill)?.0 > 0 {
+    if run(
+        cx,
+        &sql,
+        (&types, vals),
+        true,
+        Who::Owner(fk_rel, false),
+        spill,
+    )?
+    .0 > 0
+    {
         return Err(violation(
             cx,
             i,
@@ -652,7 +752,7 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
         qrel(cat, fk_rel),
         qrel(cat, pk_rel)
     ));
-    for k in 0..i.fk.len() {
+    for (k, (fname, ftype)) in fk_names.iter().enumerate() {
         let (pname, pt) = att(cat, pk_rel, i.pk[k]);
         let pcoll = cat.attribute(pk_rel, i.pk[k]).map_or(0, |a| a.attcollation);
         let fcoll = cat.attribute(fk_rel, i.fk[k]).map_or(0, |a| a.attcollation);
@@ -663,7 +763,7 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
             sep,
             (&format!("pk.{}", qname(&pname)), pt),
             i.pf[k],
-            (&format!("fk.{}", qname(&fk_names[k].0)), fk_names[k].1),
+            (&format!("fk.{}", qname(fname)), *ftype),
         );
         if pcoll != fcoll
             && let Some(c) = cat.collation(pcoll)
@@ -686,8 +786,25 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
     }
     sql.push(')');
     let mut spill = AfterQueue::default();
-    let (_, row) = run(cx, &sql, &[], Vec::new(), true, &mut spill)?;
-    let Some(row) = row else { return Ok(()) };
+    // SELECT on both tables' key columns, else a check of each row.
+    let sel = |relid: Oid, cols: &[i16]| crate::aclchk::RelPerm {
+        relid,
+        required: catalog::ACL_SELECT,
+        selected: cols.iter().copied().collect(),
+        ..Default::default()
+    };
+    let perms = crate::aclchk::Perms {
+        rels: vec![sel(pk_rel, &i.pk), sel(fk_rel, &i.fk)],
+        funcs: Vec::new(),
+    };
+    let (role, su) = cx.io.env.map_or((0, true), |e| (e.role, e.superuser));
+    if crate::aclchk::check_as(cat, role, su, &perms).is_err() {
+        return check_each(cx, &i, &fk_names);
+    }
+    let (_, rows) = run(cx, &sql, (&[], Vec::new()), true, Who::User, &mut spill)?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(());
+    };
     let keys: Vec<(String, Oid, Option<types::Datum>)> = fk_names
         .into_iter()
         .zip(row)
@@ -697,4 +814,24 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
         return Err(match_full_error(cat, &i));
     }
     Err(violation(cx, &i, &keys, true, false)?)
+}
+
+/// `validateForeignKeyConstraint`'s fallback: `RI_FKey_check_ins` for
+/// each existing row.
+fn check_each(cx: &ExecCx, i: &Info, fk_names: &[(String, Oid)]) -> Result<()> {
+    let cat = cx.io.cat;
+    let fk_rel = i.con.conrelid;
+    let cols: Vec<String> = fk_names.iter().map(|(n, _)| qname(n)).collect();
+    let sql = format!("SELECT {} FROM ONLY {}", cols.join(", "), qrel(cat, fk_rel));
+    let mut spill = AfterQueue::default();
+    let (_, rows) = run(cx, &sql, (&[], Vec::new()), true, Who::Scan, &mut spill)?;
+    let natts = cat.columns(fk_rel).len();
+    for r in rows {
+        let mut full: Row = vec![None; natts];
+        for (k, v) in r.into_iter().take(i.fk.len()).enumerate() {
+            full[i.fk[k] as usize - 1] = v;
+        }
+        check(cx, i, &full, None, &mut spill)?;
+    }
+    Ok(())
 }

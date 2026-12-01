@@ -1105,6 +1105,7 @@ fn drop_table(
                 )
             });
         }
+        crate::trigger::check_not_in_use(ctx, relid, "DROP TABLE")?;
         relids.push(relid);
     }
     // findDependentObjects + reportDependentObjects, for the tables that

@@ -277,3 +277,70 @@ select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint
 drop table pkr;
 drop table pkr cascade;
 select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'fk'::regclass or confrelid = 'fk'::regclass order by 1, 2;
+-- pending deferred events block ALTER/DROP/TRUNCATE
+create table ppk (id int primary key);
+create table pfk (a int references ppk deferrable initially deferred);
+begin;
+insert into pfk values (1);
+alter table pfk drop constraint pfk_a_fkey;
+rollback;
+begin;
+delete from ppk;
+insert into pfk values (1);
+truncate pfk;
+rollback;
+begin;
+insert into pfk values (1);
+drop table pfk;
+rollback;
+-- cascaded rows checked against other constraints, after the statement
+create table c1 (id int primary key);
+create table c2 (id int primary key, r int references c1 on update cascade);
+create table c3 (r int references c2 on update cascade on delete restrict, s int references c1);
+insert into c1 values (1), (2);
+insert into c2 values (10, 1), (20, 2);
+insert into c3 values (10, 1), (20, 2);
+update c1 set id = id + 100;
+select * from c2 order by id;
+update c2 set id = id + 1;
+select * from c3 order by r;
+delete from c2;
+delete from c1 where id = 101;
+-- check constraint on a cascaded update
+create table k1 (id int primary key);
+create table k2 (a int check (a < 5) references k1 on update cascade);
+insert into k1 values (1);
+insert into k2 values (1);
+update k1 set id = 7;
+-- user deferred constraint triggers
+create function note() returns trigger language plpgsql as $$
+begin raise notice 'deferred % on %', tg_op, tg_table_name; return null; end $$;
+create constraint trigger ct after insert on ppk deferrable initially deferred
+  for each row execute function note();
+begin;
+insert into ppk values (5);
+select 'before commit';
+commit;
+begin;
+insert into ppk values (6);
+set constraints ct immediate;
+select 'after set';
+commit;
+-- permissions: the checks run as the referenced table's owner
+create role regress_fk_owner;
+create table opk (id int primary key, x int);
+insert into opk values (1, 1);
+create table ofk (a int references opk);
+alter table opk owner to regress_fk_owner;
+insert into ofk values (1);
+revoke select on opk from regress_fk_owner;
+insert into ofk values (1);
+grant select (id) on opk to regress_fk_owner;
+insert into ofk values (1);
+revoke update on opk from regress_fk_owner;
+insert into ofk values (1);
+grant update (x) on opk to regress_fk_owner;
+insert into ofk values (1);
+delete from opk;
+drop table ofk, opk;
+drop role regress_fk_owner;

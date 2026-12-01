@@ -1023,6 +1023,21 @@ fn deferred_state<'s>(
     d
 }
 
+/// `CheckTableNotInUse`'s check of deferred events
+/// (`AfterTriggerPendingOnRel`), for statement `stmt`.
+pub(crate) fn check_not_in_use(ctx: &QueryCtx, relid: Oid, stmt: &str) -> Result<()> {
+    let d = deferred_state(ctx.session, ctx.xact);
+    if d.events.iter().any(|e| e.rt.rel.oid == relid) {
+        return Err(error!(
+            sqlstate::OBJECT_IN_USE,
+            "cannot %s \"%s\" because it has pending trigger events",
+            stmt,
+            ctx.catalog.rel(relid).map_or("", |r| r.relname.as_str())
+        ));
+    }
+    Ok(())
+}
+
 /// Whether COMMIT may have deferred trigger events to fire.
 pub(crate) fn has_deferred(session: &crate::Session) -> bool {
     !session.deferred.borrow().events.is_empty()

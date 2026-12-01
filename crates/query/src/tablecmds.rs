@@ -462,6 +462,7 @@ fn alter_table_rec(
             "cannot alter temporary tables of other sessions"
         ));
     }
+    crate::trigger::check_not_in_use(ctx, relid, "ALTER TABLE")?;
     // Phase 1 (ATPrepCmd): checks and transforms, then each into its pass.
     let mut passes: Vec<Vec<Work>> = (0..12).map(|_| Vec::new()).collect();
     const DROP: usize = 0;
@@ -1364,6 +1365,13 @@ fn exec_cmd<'a>(
             cascade,
         } => {
             // Foreign keys using a PRIMARY KEY or UNIQUE constraint's index.
+            // The referenced table of a foreign key (CheckAlterTableIsSafe).
+            if let Some(f) = (tab.cur.constraints_of(relid))
+                .find(|k| k.conname == name && k.contypid == 0 && k.contype == b'f')
+                && f.confrelid != relid
+            {
+                crate::trigger::check_not_in_use(ctx, f.confrelid, "ALTER TABLE")?;
+            }
             let pk = (tab.cur.constraints_of(relid))
                 .find(|k| k.conname == name && k.contypid == 0 && matches!(k.contype, b'p' | b'u'))
                 .cloned();
@@ -1797,6 +1805,7 @@ pub(crate) fn truncate(
                 continue;
             }
             check(relid)?;
+            crate::trigger::check_not_in_use(ctx, relid, "TRUNCATE")?;
             relids.push(relid);
         }
     }
