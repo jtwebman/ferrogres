@@ -293,6 +293,32 @@ explain (costs off) select count(*) from mt;
 select count(*) from mt;
 create schema part6;
 set search_path = part6;
+create table list_parted (a int) partition by list (a);
+create table part_default partition of list_parted default;
+\d+ part_default
+insert into part_default values (null);
+insert into part_default values (1);
+insert into list_parted values (-1);
+select tableoid::regclass, a from list_parted;
+explain (costs off) select * from list_parted;
+create table mlparted (a int, b int) partition by range (a, b);
+create table mlparted1 (b int not null, a int not null) partition by range ((b+0));
+create table mlparted11 (a int not null, b int not null);
+alter table mlparted1 attach partition mlparted11 for values from (2) to (5);
+alter table mlparted attach partition mlparted1 for values from (1, 2) to (1, 10);
+alter table mlparted11 add constraint check_b check (b = 3);
+insert into mlparted values (1, 2);
+insert into mlparted values (1, 3);
+select tableoid::regclass, * from mlparted;
+\d+ mlparted1
+create table sp (a int, b int) partition by list (a);
+create table sp1 partition of sp default;
+explain (costs off) select * from sp;
+explain (costs off, verbose) select a + 1 from sp;
+explain (costs off) update sp set b = 1;
+explain (costs off) select count(*) from sp where b > 1;
+create schema part7;
+set search_path = part7;
 --
 -- Tests for functions providing information about partitions
 --

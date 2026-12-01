@@ -1268,6 +1268,10 @@ fn drop_table(
     }
     for relid in targets.into_iter().map(|t| t.0) {
         let cur = snap.as_ref().unwrap_or(cat);
+        // A partition already went with its parent.
+        if cur.rel(relid).is_none() {
+            continue;
+        }
         let next = cur.drop_table(ctx.xact, relid)?;
         ctx.xact.command_counter_increment()?;
         snap = Some(next);

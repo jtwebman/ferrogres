@@ -1753,7 +1753,7 @@ fn copy_from(
             if let Some(r) = &router {
                 let (leaf, mut lrow) = r.route(&ecx, &row)?;
                 if !leaves.iter().any(|l| l.0 == leaf) {
-                    leaves.push((leaf, LeafRel::open(&ecx, leaf)?));
+                    leaves.push((leaf, LeafRel::open(&ecx, relid, leaf)?));
                 }
                 let l = &leaves.iter().find(|l| l.0 == leaf).unwrap().1;
                 if let Some(rt) = &l.trigs
@@ -1761,8 +1761,10 @@ fn copy_from(
                 {
                     continue;
                 }
-                modify::check_not_null(&ecx, l.rel, l.attrs, &lrow)?;
-                modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow)?;
+                let rr = modify::to_root(&l.map, &lrow);
+                let shown = |e| modify::in_root(&ecx, e, attrs, &rr);
+                modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
+                modify::check_checks(&ecx, l.rel, l.attrs, &l.checks, &lrow).map_err(shown)?;
                 let tid = heapam::insert(ctx.xact, l.loc, &l.desc, &lrow)?;
                 if !l.indexes.is_empty() {
                     wh.line = None;
@@ -1925,10 +1927,12 @@ struct LeafRel<'c> {
     checks: Vec<(String, ExprState)>,
     indexes: Vec<crate::indexcmds::IndexInfo>,
     trigs: Option<std::rc::Rc<crate::trigger::RelTriggers>>,
+    /// Per root column: this partition's attnum.
+    map: Vec<i16>,
 }
 
 impl<'c> LeafRel<'c> {
-    fn open(cx: &ExecCx<'c>, relid: storage::Oid) -> Result<LeafRel<'c>> {
+    fn open(cx: &ExecCx<'c>, root: storage::Oid, relid: storage::Oid) -> Result<LeafRel<'c>> {
         let cat = cx.io.cat;
         let rel = cat.rel(relid).unwrap();
         modify::check_writable(rel)?;
@@ -1941,6 +1945,7 @@ impl<'c> LeafRel<'c> {
             checks: modify::check_constraints(cx, rel, attrs)?,
             indexes: crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
+            map: crate::plan::inherit::translation(cat, root, relid)?,
         })
     }
 }

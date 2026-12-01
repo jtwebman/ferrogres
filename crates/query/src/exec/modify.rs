@@ -149,6 +149,26 @@ pub(crate) fn check_checks(
     Ok(())
 }
 
+/// `ExecConstraints` of a row routed to (or updated in) a child: the
+/// failing row is shown in the statement's table's columns.
+pub(crate) fn in_root(cx: &ExecCx, e: PgError, attrs: &[PgAttribute], row: &Row) -> PgError {
+    if e.code != sqlstate::CHECK_VIOLATION && e.code != sqlstate::NOT_NULL_VIOLATION {
+        return e;
+    }
+    match row_description(cx, attrs, row) {
+        Ok(d) => e.detail("Failing row contains %s.", errors::args![d]),
+        Err(_) => e,
+    }
+}
+
+/// `row` of a child (its columns by `map`, per parent column) in the
+/// parent's columns.
+pub(crate) fn to_root(map: &[i16], row: &Row) -> Row {
+    map.iter()
+        .map(|&m| if m > 0 { row[m as usize - 1].clone() } else { None })
+        .collect()
+}
+
 /// `ExecPartitionCheck`: `row` (in `t`'s columns) fits `t`'s partition
 /// constraint (NULL passes).
 fn part_ok(cx: &ExecCx, t: &Target, row: &Row) -> Result<bool> {
@@ -843,8 +863,10 @@ pub(crate) fn run_into(
             {
                 continue;
             }
-            check_not_null(cx, dt.rel, dt.attrs, &lrow)?;
-            check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)?;
+            let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
+            check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
+            check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
+                .map_err(|e| in_root(cx, e, attrs, &rr))?;
             let ntid = heapam::insert(cx.xact, dt.loc, &dt.desc, &lrow)?;
             mine.insert((dt.rel.oid, ntid));
             crate::indexcmds::insert_entries(cx, dt.loc, &dt.indexes, &lrow, ntid)?;
@@ -880,8 +902,12 @@ pub(crate) fn run_into(
             continue;
         }
         if *operation != CmdType::Delete {
-            check_not_null(cx, t.rel, t.attrs, &wrow)?;
-            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow)?;
+            let shown = |e| match &prow {
+                Some(p) => in_root(cx, e, attrs, p),
+                None => e,
+            };
+            check_not_null(cx, t.rel, t.attrs, &wrow).map_err(shown)?;
+            check_checks(cx, t.rel, t.attrs, &t.checks, &wrow).map_err(shown)?;
         }
         // ExecInsert: a partition written directly (or reached by routing
         // with BEFORE ROW triggers) must take the row.

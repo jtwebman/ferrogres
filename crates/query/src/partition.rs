@@ -1653,11 +1653,25 @@ fn no_partition(cx: &crate::exec::ExecCx, d: &Dispatch, vals: &[Option<Datum>]) 
     let mut e = error!(
         sqlstate::CHECK_VIOLATION,
         "no partition of relation \"%s\" found for row", &rel.relname
-    )
-    .detail(
-        "Partition key of the failing row contains %s.",
-        errors::args![format!("({cols}) = ({})", vs.join(", "))],
     );
+    // Shown only to who may read the key columns (or the table).
+    let shown = match &cx.io.env {
+        Some(env) if !env.superuser => {
+            let any = catalog::MaskHow::Any;
+            cat.pg_class_aclmask(d.relid, env.role, catalog::ACL_SELECT, any) != 0
+                || d.key.cols.iter().all(|k| {
+                    k.attnum != 0
+                        && cat.pg_attribute_aclcheck(d.relid, k.attnum, env.role, catalog::ACL_SELECT)
+                })
+        }
+        _ => true,
+    };
+    if shown {
+        e = e.detail(
+            "Partition key of the failing row contains %s.",
+            errors::args![format!("({cols}) = ({})", vs.join(", "))],
+        );
+    }
     e.schema = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
     e.table = Some(rel.relname.clone());
     e

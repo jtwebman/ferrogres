@@ -46,7 +46,7 @@ pub(super) fn expand_inherited_tables(
         } else {
             cat.find_all_inheritors(relid)
         };
-        if members.len() == 1 {
+        if relkind == b'r' && members.len() == 1 {
             // No children left: stock's single-member Append is removed
             // (setrefs.c), so this is a plain scan; the unused member
             // entry is kept for EXPLAIN (it qualifies column names when
