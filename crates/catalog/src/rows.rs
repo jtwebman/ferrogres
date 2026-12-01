@@ -227,6 +227,12 @@ PgAuthid = 1260; {
     rolconnlimit: i32,
 });
 
+catalog_row!(/// `pg_auth_members` (shared).
+PgAuthMembers = 1261; {
+    oid: Oid, roleid: Oid, member: Oid, grantor: Oid, admin_option: bool,
+    inherit_option: bool, set_option: bool,
+});
+
 catalog_row!(/// `pg_namespace`.
 PgNamespace = 2615; { oid: Oid, nspname: String, nspowner: Oid });
 

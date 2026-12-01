@@ -107,7 +107,7 @@ fn alter_target(
         return Ok(None);
     };
     let rel = cat.rel(relid).unwrap();
-    if !ctx.superuser && rel.relowner != ctx.role {
+    if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rv.relname));
     }
     if is_system_class(cat, relid) {
@@ -1296,7 +1296,7 @@ pub(crate) fn rename(
         )
         .detail(relkind_detail(rel.relkind), vec![]));
     }
-    if !ctx.superuser && rel.relowner != ctx.role {
+    if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rel.relname));
     }
     if is_system_class(cat, relid) {
@@ -1345,7 +1345,7 @@ fn rename_att(
     expected_parents: i16,
 ) -> Result<CatalogSnapshot> {
     let rel = cat.rel(relid).unwrap();
-    if !ctx.superuser && rel.relowner != ctx.role {
+    if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rel.relname));
     }
     let Some(a) = (cat.attributes(relid).iter()).find(|a| a.attname == old && !a.attisdropped)
@@ -1475,12 +1475,7 @@ pub(crate) fn truncate(
                 )
                 .detail(relkind_detail(rel.relkind), vec![]));
             }
-            if !ctx.superuser && rel.relowner != ctx.role {
-                return Err(error!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied for table %s", &rel.relname
-                ));
-            }
+            crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
             if is_system_class(cat, relid) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -1644,10 +1639,12 @@ pub(crate) fn create_table_as(
         return Ok(("CREATE TABLE AS".into(), Some(snap)));
     };
     let p = Prepared {
+        perms: crate::aclchk::collect(ctx.catalog, &query, None),
         query,
         plan,
         columns: None,
     };
+    crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
     let (_, rows) = crate::run_datums(&ecx, &p)?;
     let desc = snap.tuple_desc(relid);

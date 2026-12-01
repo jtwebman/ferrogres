@@ -530,6 +530,7 @@ impl Session {
             let mut described = false;
             let done = if query::handles(&raw.stmt) {
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
                 self.send_notices(out);
                 if let Some(cols) = p.columns() {
                     row_description(cols, &[]).encode(out);
@@ -638,6 +639,7 @@ impl Session {
             self.catalog = c;
             self.search_path = None;
         }
+        self.sync_role();
         let setting = self.guc.str("search_path");
         let user = self.current_user();
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
@@ -691,6 +693,9 @@ impl Session {
             self.xact.prevent_in_block(n)?;
         }
         let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))?;
+        if query::utility::changes_shared_catalogs(stmt) {
+            self.xact.shared_catalogs_changed();
+        }
         self.notices.extend(r.notices);
         self.ddl_done(r.catalog)?;
         let rows = r.rows.map(|(cols, rows)| {
@@ -770,9 +775,14 @@ impl Session {
     /// Runs one utility statement (`ProcessUtility` for the ones we have).
     fn execute(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
         match stmt {
-            Stmt::Transaction(t) => self.transaction_stmt(t),
+            Stmt::Transaction(t) => {
+                let r = self.transaction_stmt(t);
+                self.sync_role();
+                r
+            }
             Stmt::VariableSet(s) => {
                 self.set_stmt(s)?;
+                self.sync_role();
                 Ok(Done::tag(match s.kind {
                     V::Reset | V::ResetAll => "RESET",
                     _ => "SET",
@@ -978,6 +988,23 @@ impl Session {
     fn set_value(&mut self, name: &str, v: Option<&str>, action: Action) -> Result<(), PgError> {
         if let Some(v) = v {
             self.check_transaction_setting(name, v)?;
+            self.check_role_setting(name, v)?;
+        }
+        // The assign hooks of role and session_authorization set
+        // is_superuser before the variable itself is reported.
+        let target = match (name.to_ascii_lowercase().as_str(), v) {
+            ("session_authorization", Some(u)) => Some(u.to_string()),
+            ("session_authorization", None) => Some(self.auth_user.clone()),
+            ("role", Some(r)) if r != "none" => Some(r.to_string()),
+            ("role", _) => Some(self.guc.str("session_authorization").to_string()),
+            _ => None,
+        };
+        match target.and_then(|t| self.catalog.authid_by_name(&t).map(|a| a.rolsuper)) {
+            Some(su) => {
+                self.superuser = su;
+                self.sync_is_superuser();
+            }
+            None => self.sync_role(),
         }
         let ctx = if self.superuser {
             Context::Suset
@@ -987,6 +1014,64 @@ impl Session {
         self.guc
             .set(name, v, ctx, Source::Session, action)
             .map(|_| ())
+    }
+
+    /// `check_role` and `check_session_authorization` (commands/variable.c).
+    fn check_role_setting(&self, name: &str, v: &str) -> Result<(), PgError> {
+        let is_role = name.eq_ignore_ascii_case("role");
+        if !(is_role && v != "none" || name.eq_ignore_ascii_case("session_authorization")) {
+            return Ok(());
+        }
+        let Some(r) = self.catalog.authid_by_name(v) else {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "role \"%s\" does not exist", v
+            ));
+        };
+        let auth = self
+            .catalog
+            .authid_by_name(&self.auth_user)
+            .map_or(0, |a| a.oid);
+        if is_role {
+            let session = self
+                .catalog
+                .authid_by_name(self.guc.str("session_authorization"))
+                .map_or(0, |a| a.oid);
+            if !self.catalog.member_can_set_role(session, r.oid) {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to set role \"%s\"", v
+                ));
+            }
+        } else if r.oid != auth && !self.catalog.is_superuser(auth) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to set session authorization \"%s\"", v
+            ));
+        }
+        Ok(())
+    }
+
+    /// `SetCurrentRoleId`'s side effect: `superuser` and the
+    /// `is_superuser` setting follow the current user.
+    pub(crate) fn sync_role(&mut self) {
+        let name = self.current_user().to_string();
+        if let Some(a) = self.catalog.authid_by_name(&name) {
+            self.superuser = a.rolsuper;
+        }
+        self.sync_is_superuser();
+    }
+
+    fn sync_is_superuser(&mut self) {
+        if self.guc.bool("is_superuser") != self.superuser {
+            let _ = self.guc.set(
+                "is_superuser",
+                Some(if self.superuser { "on" } else { "off" }),
+                Context::Internal,
+                Source::DynamicDefault,
+                Action::Set,
+            );
+        }
     }
 
     /// The check hooks of `transaction_isolation`, `transaction_read_only`
@@ -1182,6 +1267,15 @@ impl Session {
                 result_formats.len(),
                 cols.len()
             ));
+        }
+        // PortalStart runs ExecutorStart (which checks permissions) for
+        // plain SELECTs; other statements start at Execute.
+        if let Some(plan) = p
+            .plan
+            .clone()
+            .filter(|p| p.query.command_type == query::nodes::CmdType::Select)
+        {
+            self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
         }
         let generation = self.xact.generation;
         self.portals.insert(

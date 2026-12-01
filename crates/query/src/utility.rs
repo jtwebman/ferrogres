@@ -49,6 +49,8 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::vacuum::handles(stmt)
         || crate::funccmds::handles(stmt)
         || crate::typecmds::handles(stmt)
+        || crate::grantcmds::handles(stmt)
+        || crate::rolecmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -80,6 +82,22 @@ pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
         params: None,
     };
     tablecmds::analyze_ctas(&cx, stmt)
+}
+
+/// Whether `stmt` writes shared catalogs (roles, ACLs of databases), so
+/// other sessions must reload them after commit.
+pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::CreateRole(_)
+        | Stmt::AlterRole(_)
+        | Stmt::DropRole(_)
+        | Stmt::GrantRole(_)
+        | Stmt::DropOwned(_)
+        | Stmt::ReassignOwned(_) => true,
+        Stmt::Rename(r) => r.rename_type == ObjectType::Role,
+        Stmt::Grant(g) => g.objtype == ObjectType::Database,
+        _ => false,
+    }
 }
 
 /// The `PreventInTransactionBlock` name of a statement that can't run
@@ -114,6 +132,12 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::typecmds::handles(stmt) {
         return crate::typecmds::run(sql, stmt, ctx);
+    }
+    if crate::grantcmds::handles(stmt) {
+        return crate::grantcmds::run(sql, stmt, ctx);
+    }
+    if crate::rolecmds::handles(stmt) {
+        return crate::rolecmds::run(sql, stmt, ctx);
     }
     let tag = command_name(stmt);
     if ctx.read_only {
@@ -171,8 +195,32 @@ fn access_temp(cx: &Cx, ctx: &QueryCtx, made: &mut Option<CatalogSnapshot>) -> R
     Ok(nsp)
 }
 
-/// `RangeVarGetCreationNamespace`: where a new relation named `rv` goes.
+/// `RangeVarGetCreationNamespace`: where a new relation named `rv` goes,
+/// if the current user may create there.
 pub(crate) fn creation_namespace_only(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rv: &ast::RangeVar,
+    made: &mut Option<CatalogSnapshot>,
+) -> Result<Oid> {
+    let nsp = creation_namespace_unchecked(cx, ctx, rv, made)?;
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    if ctx.session.temp_namespace(ctx.xact) != Some(nsp)
+        && !ctx.superuser
+        && !cat.object_aclcheck(
+            catalog::PG_NAMESPACE_RELID,
+            nsp,
+            ctx.role,
+            catalog::ACL_CREATE,
+        )
+    {
+        let name = cat.namespace(nsp).map_or("", |n| n.nspname.as_str());
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, name));
+    }
+    Ok(nsp)
+}
+
+fn creation_namespace_unchecked(
     cx: &Cx,
     ctx: &QueryCtx,
     rv: &ast::RangeVar,
@@ -678,7 +726,7 @@ fn relation_tablespace(
         return Ok(0);
     }
     // pg_tablespace_aclcheck(ACL_CREATE): superusers and the owner.
-    if !ctx.superuser && t.spcowner != ctx.role {
+    if !crate::aclchk::owns(ctx, t.spcowner) {
         return Err(error!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for tablespace %s", &t.spcname
@@ -892,7 +940,7 @@ fn drop_table(
             }
             return Err(e);
         }
-        if !ctx.superuser && rel.relowner != ctx.role {
+        if !crate::aclchk::owns(ctx, rel.relowner) {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
                 "must be owner of table %s", relname

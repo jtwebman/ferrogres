@@ -1,6 +1,7 @@
 //! The executor: volcano-style pull iterators, one per plan node
 //! (src/backend/executor/node*.c). Each `next()` returns one row.
 
+pub mod aclfuncs;
 pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;

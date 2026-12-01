@@ -1356,6 +1356,8 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         rows.class.retain(|c| !rels.contains(&c.oid));
         rows.attribute.retain(|a| !rels.contains(&a.attrelid));
+        rows.acls
+            .retain(|k, _| !(matches!(k.0, PG_CLASS | PG_ATTRIBUTE) && rels.contains(&k.1)));
         rows.typ.retain(|t| !types.contains(&t.oid));
         rows.inherits.retain(|i| !rels.contains(&i.inhrelid));
         rows.constraint.retain(|c| !cons.contains(&c.oid));

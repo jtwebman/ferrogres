@@ -1415,6 +1415,7 @@ fn copy_from(
     }
     let attrs = cat.columns(relid);
     let attnums = get_attnums(attrs, &rel.relname, &stmt.attlist)?;
+    crate::aclchk::check_insert_cols(ctx, relid, attnums.iter().map(|&i| attrs[i].attnum))?;
     let csv = o.format == Fmt::Csv;
     let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
     let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;

@@ -283,7 +283,7 @@ fn role_oid(ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
 
 /// `object_ownercheck` for a function.
 fn check_owner(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
-    if ctx.superuser || p.proowner == ctx.role {
+    if crate::aclchk::owns(ctx, p.proowner) {
         return Ok(());
     }
     let what = if p.prokind == b'p' {
@@ -976,6 +976,19 @@ fn create_function(
             )
         })?,
     };
+    // QualifiedNameGetCreationNamespace
+    if !ctx.superuser
+        && ctx.session.temp_namespace(ctx.xact) != Some(namespace)
+        && !cat.object_aclcheck(
+            catalog::PG_NAMESPACE_RELID,
+            namespace,
+            ctx.role,
+            catalog::ACL_CREATE,
+        )
+    {
+        let n = cat.namespace(namespace).map_or("", |n| n.nspname.as_str());
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, n));
+    }
 
     // compute_function_attributes
     let (mut as_item, mut lang_item, mut window_item) = (None, None, None);
@@ -1672,7 +1685,7 @@ fn sql_validator(
 }
 
 /// `LookupFuncWithArgs`. `Ok(None)` only if `missing_ok`.
-fn lookup_func_with_args(
+pub(crate) fn lookup_func_with_args(
     cx: &Cx,
     objtype: ObjectType,
     f: &ObjectWithArgs,

@@ -23,6 +23,8 @@ pub struct Session {
     pub pid: i32,
     /// `pg_authid.rolsuper` of the login role.
     pub superuser: bool,
+    /// The authenticated (login) user's name.
+    pub auth_user: String,
     pub catalog: Arc<CatalogSnapshot>,
     /// The search path and the (`search_path`, current user) it was
     /// computed for; recomputed when either changes.
@@ -325,6 +327,7 @@ fn run<S: Read + Write>(
     let mut sess = Session {
         pid,
         superuser,
+        auth_user: user.clone(),
         catalog,
         search_path: None,
         guc,

@@ -3,7 +3,7 @@
 //! upstream's name lists: `["t"]`, `["s", "t"]` or `["db", "s", "t"]`,
 //! already downcased/dequoted by the parser.
 
-use crate::{CatalogSnapshot, PG_CATALOG_NAMESPACE};
+use crate::{ACL_USAGE, CatalogSnapshot, PG_CATALOG_NAMESPACE, PG_NAMESPACE_RELID};
 use errors::{Result, error, sqlstate};
 use storage::Oid;
 
@@ -22,6 +22,8 @@ pub struct SearchPath {
     pub temp_creation_pending: bool,
     /// The session's temp namespace (`myTempNamespace`), if it has one.
     pub temp: Option<Oid>,
+    /// The role it was computed for (USAGE checks of explicit schemas).
+    pub role: Oid,
 }
 
 /// `FuncnameGetCandidates`/`OpernameGetCandidates` result flags (namespace.h
@@ -75,7 +77,6 @@ impl CatalogSnapshot {
     pub fn search_path(&self, setting: &str, roleid: Oid, temp: Option<Oid>) -> Result<SearchPath> {
         let names = guc::split_identifier_string(setting, b',')
             .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "invalid list syntax"))?;
-        // ponytail: no USAGE check on the namespaces (acts as superuser); add with ACLs.
         let mut path: Vec<Oid> = Vec::new();
         let mut temp_missing = false;
         for name in &names {
@@ -90,6 +91,10 @@ impl CatalogSnapshot {
                 }
                 _ => self.namespace_by_name(name).map(|n| n.oid),
             };
+            // Only schemas the role may USAGE (recomputeNamespacePath).
+            let nsp = nsp.filter(|&n| {
+                Some(n) == temp || self.object_aclcheck(PG_NAMESPACE_RELID, n, roleid, ACL_USAGE)
+            });
             if let Some(nsp) = nsp.filter(|n| !path.contains(n)) {
                 path.push(nsp);
             }
@@ -106,6 +111,7 @@ impl CatalogSnapshot {
             creation,
             temp_creation_pending: temp_missing,
             temp,
+            role: roleid,
         })
     }
 
@@ -160,7 +166,16 @@ impl CatalogSnapshot {
         {
             return Ok(Some(t));
         }
-        self.get_namespace_oid(name, missing_ok)
+        let nsp = self.get_namespace_oid(name, missing_ok)?;
+        if let Some(n) = nsp
+            && !self.object_aclcheck(PG_NAMESPACE_RELID, n, sp.role, ACL_USAGE)
+        {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied for schema %s", name
+            ));
+        }
+        Ok(nsp)
     }
 
     /// `RelnameGetRelid`: an unqualified relation name through the path.

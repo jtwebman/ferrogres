@@ -27,6 +27,8 @@ pub mod oid {
     pub const NUMERIC: Oid = 1700;
     pub const REGPROCEDURE: Oid = 2202;
     pub const REGCLASS: Oid = 2205;
+    pub const REGROLE: Oid = 4096;
+    pub const REGNAMESPACE: Oid = 4089;
     pub const REGTYPE: Oid = 2206;
     pub const PG_LSN: Oid = 3220;
     pub const XID8: Oid = 5069;
@@ -88,6 +90,33 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         NUMERIC => Ok(Datum::from_bytes(s.as_bytes())),
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
         REGTYPE => regtypein(cx, s).map(Datum::from_oid),
+        REGROLE | REGNAMESPACE => {
+            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+                return types::oidin(s).map(Datum::from_oid);
+            }
+            let n = guc::split_identifier_string(s, b'.')
+                .filter(|n| n.len() == 1)
+                .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
+            if typ == REGROLE {
+                match cx.cat.authid_by_name(&n[0]) {
+                    Some(a) => Ok(Datum::from_oid(a.oid)),
+                    None => Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "role \"%s\" does not exist",
+                        n[0].as_str()
+                    )),
+                }
+            } else {
+                match cx.cat.namespace_by_name(&n[0]) {
+                    Some(a) => Ok(Datum::from_oid(a.oid)),
+                    None => Err(error!(
+                        sqlstate::UNDEFINED_SCHEMA,
+                        "schema \"%s\" does not exist",
+                        n[0].as_str()
+                    )),
+                }
+            }
+        }
         // int2vectorin / oidvectorin: space-separated, lower bound 0.
         // ponytail: errors quote the bad number, not the rest of the string.
         INT2VECTOR => {
@@ -105,6 +134,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             Ok(catalog::make_array(types::typoid::OID, 0, &v, 4, b'i'))
         }
         PG_NODE_TREE => Ok(Datum::from_bytes(s.as_bytes())),
+        ACLITEM => catalog::aclitem_in(cx.cat, s).map(|a| a.to_datum()),
         _ => match cx.cat.typ(typ) {
             Some(t) if t.typtype == b'r' => super::rangefuncs::range_input(cx, typ, s),
             Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_input(cx, typ, s),
@@ -142,13 +172,30 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
         INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),
+        REGROLE | REGNAMESPACE => match d.as_oid() {
+            0 => "-".into(),
+            o => {
+                let name = if typ == REGROLE {
+                    cx.cat.authid(o).map(|a| a.rolname.clone())
+                } else {
+                    cx.cat.namespace(o).map(|a| a.nspname.clone())
+                };
+                match name {
+                    Some(n) => guc::quote_identifier(&n, false),
+                    None => o.to_string(),
+                }
+            }
+        },
         REGPROC | REGPROCEDURE => regprocout(cx, d.as_oid()),
         REGTYPE => match d.as_oid() {
             0 => "-".into(),
             t if cx.cat.typ(t).is_some() => crate::analyze::format_type_be(cx.cat, cx.sp, t),
             t => t.to_string(),
         },
-        ACLITEM => aclitemout(cx.cat, d.as_bytes()),
+        ACLITEM => match catalog::AclItem::from_bytes(d.as_bytes()) {
+            Some(a) => catalog::aclitem_out(cx.cat, &a),
+            None => return Err(not_supported(cx.cat, "output", typ)),
+        },
         NUMERIC => return Err(not_supported(cx.cat, "output", typ)),
         _ => match cx.cat.typ(typ) {
             Some(t) if t.typtype == b'r' => super::rangefuncs::range_output(cx, typ, d)?,
@@ -330,44 +377,4 @@ fn regprocout(cx: &IoCx, proid: Oid) -> String {
         .then(|| cx.cat.namespace(p.pronamespace).map(|n| n.nspname.as_str()))
         .flatten();
     quote_qualified(nsp, &p.proname)
-}
-
-/// `aclitemout` (acl.c): `grantee=privs/grantor`.
-fn aclitemout(cat: &CatalogSnapshot, b: &[u8]) -> String {
-    const RIGHTS: &[u8] = b"arwdDxtXUCTcsAm";
-    let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    let (grantee, grantor) = (u32_at(0), u32_at(4));
-    let privs = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let putid = |out: &mut String, role: Oid| match cat.authid(role) {
-        Some(a) => {
-            let safe = a
-                .rolname
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80);
-            if !safe {
-                out.push('"');
-            }
-            out.push_str(&a.rolname.replace('"', "\"\""));
-            if !safe {
-                out.push('"');
-            }
-        }
-        None => out.push_str(&role.to_string()),
-    };
-    let mut out = String::new();
-    if grantee != 0 {
-        putid(&mut out, grantee);
-    }
-    out.push('=');
-    for (i, &c) in RIGHTS.iter().enumerate() {
-        if privs & (1 << i) != 0 {
-            out.push(c as char);
-        }
-        if (privs >> 32) & (1 << i) != 0 {
-            out.push('*');
-        }
-    }
-    out.push('/');
-    putid(&mut out, grantor);
-    out
 }

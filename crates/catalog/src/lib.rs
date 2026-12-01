@@ -28,19 +28,25 @@
 //! remember (it passes it to `search_path`). No TOAST (a TOASTed column we
 //! read is an error, so we read only short columns).
 
+mod acl;
+mod aclcheck;
 mod database;
 mod ddl;
 mod namespace;
 mod proc_ddl;
+mod roles;
 mod rows;
 mod tablecmds;
 mod tablespace;
 mod typecmds;
 
+pub use acl::*;
+pub use aclcheck::*;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
+pub use roles::{NewRole, ShDep};
 pub use rows::*;
 pub use tablecmds::{ColumnType, NewStorage};
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
@@ -61,6 +67,9 @@ pub const PG_CATALOG_NAMESPACE: Oid = 11;
 pub struct Rows {
     pub database: Vec<PgDatabase>,
     pub authid: Vec<PgAuthid>,
+    pub auth_members: Vec<PgAuthMembers>,
+    /// The non-NULL ACL columns, by `(classid, objid, objsubid)`.
+    pub acls: HashMap<(Oid, Oid, i16), Vec<AclItem>>,
     pub namespace: Vec<PgNamespace>,
     pub class: Vec<PgClass>,
     pub attribute: Vec<PgAttribute>,
@@ -251,6 +260,8 @@ impl CatalogSnapshot {
             read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
         }
         rows.authid = get(c, &s)?;
+        rows.auth_members = get(c, &s)?;
+        rows.acls = acl::read_acls(c, &s)?;
         rows.namespace = get(c, &s)?;
         rows.typ = get(c, &s)?;
         rows.proc = get(c, &s)?;
