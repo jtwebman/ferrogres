@@ -297,7 +297,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: to_char/to_number cases in numeric.out, int8.out, horology.out match.
 
 ### P1-35 types — geometric types
-- status: doing (agent p1-geo)
+- status: done
 - deps: P1-6
 - owns: crates/types (geo module)
 - do: point, lseg, line, box, path, polygon, circle (`geo_ops.c`, `geo_spgist` later): I/O, operators, functions, exact float formatting.
@@ -359,6 +359,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: INSERT/UPDATE/DELETE inside WITH (with RETURNING feeding the outer query, snapshot rules), SEARCH DEPTH/BREADTH FIRST, CYCLE.
 - done when: those sections of `with.sql` match stock.
 
+### P1-44 types — small scalar types
+- status: doing (agent p1-smalltypes)
+- deps: P1-6
+- owns: crates/types
+- do: uuid (incl. uuidv4/uuidv7, extract fns), money (C locale), bit/varbit, inet/cidr (+ network fns/operators), macaddr/macaddr8, pg_lsn, xid8/txid functions that need no snapshot, oid8 (new in 19 if present), and hex float input in the shared float parser. On-disk formats identical; exact errors.
+- done when: the matching `.out` files (uuid, money, bit, inet, macaddr, macaddr8, pg_lsn, xid, oid8) pass for statements the harness can run; random diff vs stock 0 diffs.
+
+### P1-45 types — json, jsonb, jsonpath
+- status: todo
+- deps: P1-20, P1-34
+- owns: crates/types (json modules), crates/query (SQL/JSON constructors/query functions)
+- do: json (text), jsonb (binary format identical to stock — JEntry layout), all operators/functions, jsonpath (parser + executor, `.datetime()` needs formatting's standard mode), SQL/JSON (`JSON_OBJECT`, `JSON_TABLE`, `JSON_QUERY`…).
+- done when: json/jsonb/jsonpath .out cases match.
+
+### P1-46 types — ranges and multiranges
+- status: todo
+- deps: P1-20, P1-28
+- owns: crates/types, crates/catalog (pg_range)
+- do: range/multirange I/O, operators, functions, canonicalization, for built-in range types (and user range types once CREATE TYPE exists).
+- done when: rangetypes/multirangetypes cases match.
+
+### P1-47 types — text search
+- status: todo
+- deps: P1-32
+- owns: crates/types (tsearch modules)
+- do: tsvector/tsquery types, parser, `simple`/`english` configs (snowball stemmer port), ts_* functions, ranking.
+- done when: tstypes/tsearch cases match.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -419,6 +447,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-35 `types::geo`: all of geo_ops.c (189 fns), stock byte formats; all runnable stmts in the 8 geometry .out files pass; ~6.6M random diff cases 0 diffs. Fixed float8out to match macOS `%g` halfway rounding with extra_float_digits ≤ 0. Unimplemented builtins now 1,932. Gaps: geo arrays, `p[0]` subscripts in query, GiST support.
 - P1-18 DISTINCT/DISTINCT ON (Sort+Unique), UNION/INTERSECT/EXCEPT [ALL], sublinks (EXISTS, IN/NOT IN, ANY/ALL, scalar, ARRAY(subquery), correlated any depth, outer-level aggregates), LATERAL subqueries, WITH (inline/materialize rules) and WITH RECURSIVE. ~230 stock comparisons 0 diffs. No hashing anywhere (row order without ORDER BY may differ). Gaps → P1-42 (rows), P1-43 (DML in WITH), P1-37 (hashing).
 - P1-34 `types::formatting`: to_char (numbers, timestamps, intervals), to_number, to_date, to_timestamp; all runnable formatting stmts in numeric/int4/int8/horology/timestamp/timestamptz/interval .out pass; ~1.48M random diff cases 0 diffs. No picture cache (speed only); jsonpath standard mode not ported; C locale only.
 - P1-32 `crates/regex`: our own port of Spencer's engine (6.5k lines, no deps) + `types::regexp` (regexp.c functions, `RegexCache`). test_regex 690/690 runnable cases, strings.out 137/137 and regex.out 95/95 regex stmts, ~1.8M random diff cases vs stock 0 diffs, "too complex" limits identical. Deep patterns run on a 256MB-stack scoped thread. ~2–3× slower than stock (DFA table allocation; Phase 5). Executor wiring → P1-41.
