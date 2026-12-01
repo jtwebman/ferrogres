@@ -92,6 +92,31 @@ A blank page gives no test signal until the server can run. So we build one thin
 7. **Clients.** A Rust client library, then psql and pg_dump.
 8. **Extensions.** The Rust extension API and the C compatibility layer, then popular third-party extensions in their own repos, shipped on by default with the same SQL surface (pgvector first). `CREATE EXTENSION` for SQL extensions and the contrib ports come earlier, in phases 3 and 4.
 
+## Wishlist (after compatibility)
+
+Things engineers and DBAs have long wanted from Postgres. None of it competes with phases 1–4: compatibility comes first. Check upstream before starting any item, since Postgres keeps adding things (e.g. `uuidv7()` in 18). Features that are new SQL live in `ferrogres_extras`, never `pg_catalog`.
+
+**Fits as an extra or a server feature (no on-disk change):**
+- Many cheap connections / built-in pooling (threads already aim here) and the embedded mode.
+- Query hints and plan pinning / plan baselines.
+- Incremental materialized views (refresh only what changed).
+- Built-in job scheduler (pg_cron-style).
+- Audit logging (pgaudit-style).
+- DDL in logical replication, toward zero-downtime major-version upgrades.
+- Plan history and regressed-query views (auto_explain-style data built in).
+- System-versioned temporal tables (`FOR SYSTEM_TIME AS OF`).
+- Global unique indexes across partitions.
+- `ALTER TYPE … DROP VALUE` for enums, autonomous transactions, online table repack without long locks.
+- An HTTP/REST or GraphQL endpoint.
+
+**Opt-in only, because stock Postgres can't read it** (new table access methods, each listed in `DEVIATIONS.md`):
+- No-vacuum / undo-based storage.
+- Columnar tables for analytics.
+- Transparent data encryption.
+- Column reordering.
+
+**Out of scope for now:** multi-master writes and built-in sharding (the Citus-style extension route covers these).
+
 ## Hard parts
 
 - **Matching behavior with no shared code.** Planner costs, error text, and edge cases in data types (numeric, dates and times, collation) all have to match exactly. Differential fuzzing against stock Postgres is how we catch the gaps.
