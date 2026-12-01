@@ -88,19 +88,13 @@ impl<'a> Dfa<'a> {
             nstates: cnfa.nstates,
             ncolors: cnfa.ncolors,
             wordsper,
-            ssets: vec![
-                Sset {
-                    hash: 0,
-                    flags: 0,
-                    ins: NOARC,
-                    lastseen: None,
-                };
-                alloc
-            ],
-            states: vec![0; alloc * wordsper],
+            // Grown one sset at a time by pickss, as upstream initializes
+            // them lazily.
+            ssets: Vec::with_capacity(alloc.min(16)),
+            states: Vec::with_capacity(alloc.min(16) * wordsper),
             work: vec![0; wordsper],
-            outs: vec![NIL; alloc * cnfa.ncolors],
-            inchain: vec![NOARC; alloc * cnfa.ncolors],
+            outs: Vec::with_capacity(alloc.min(16) * cnfa.ncolors),
+            inchain: Vec::with_capacity(alloc.min(16) * cnfa.ncolors),
             cnfa,
             lastpost: None,
             lastnopr: None,
@@ -517,12 +511,12 @@ fn miss(
             while cnfa.arcs[k].co != COLORLESS {
                 let ca = cnfa.arcs[k];
                 if ca.co == co || (ca.co == RAINBOW && !ispseudocolor) {
-                    bset(&mut d.work, ca.to);
+                    bset(&mut d.work, ca.to());
                     gotstate = true;
-                    if ca.to == cnfa.post {
+                    if ca.to() == cnfa.post {
                         ispost = true;
                     }
-                    if cnfa.stflags[ca.to] & CNFA_NOPROGRESS == 0 {
+                    if cnfa.stflags[ca.to()] & CNFA_NOPROGRESS == 0 {
                         noprogress = false;
                     }
                 }
@@ -543,19 +537,19 @@ fn miss(
                 while cnfa.arcs[k].co != COLORLESS {
                     let ca = cnfa.arcs[k];
                     k += 1;
-                    if (ca.co as i32) < cnfa.ncolors as i32 || isbset(&d.work, ca.to) {
+                    if (ca.co as i32) < cnfa.ncolors as i32 || isbset(&d.work, ca.to()) {
                         continue;
                     }
                     sawlacons = true;
                     if !crate::exec::lacon(v, cnfa, cp, ca.co)? {
                         continue;
                     }
-                    bset(&mut d.work, ca.to);
+                    bset(&mut d.work, ca.to());
                     dolacons = true;
-                    if ca.to == cnfa.post {
+                    if ca.to() == cnfa.post {
                         ispost = true;
                     }
-                    if cnfa.stflags[ca.to] & CNFA_NOPROGRESS == 0 {
+                    if cnfa.stflags[ca.to()] & CNFA_NOPROGRESS == 0 {
                         noprogress = false;
                     }
                 }
@@ -648,17 +642,16 @@ fn pickss(d: &mut Dfa, cp: usize, start: usize) -> R<usize> {
     if d.nssused < d.nssets {
         let i = d.nssused;
         d.nssused += 1;
-        d.ssets[i] = Sset {
+        d.ssets.push(Sset {
             hash: 0,
             flags: 0,
             ins: NOARC,
             lastseen: None,
-        };
-        let nc = d.ncolors;
-        d.outs[i * nc..(i + 1) * nc].fill(NIL);
-        for a in &mut d.inchain[i * nc..(i + 1) * nc] {
-            a.ss = NIL;
-        }
+        });
+        let (nc, w) = (d.ncolors, d.wordsper);
+        d.states.resize((i + 1) * w, 0);
+        d.outs.resize((i + 1) * nc, NIL);
+        d.inchain.resize((i + 1) * nc, NOARC);
         return Ok(i);
     }
     let k = d.nssets * 2 / 3;

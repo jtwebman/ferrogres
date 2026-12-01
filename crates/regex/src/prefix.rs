@@ -37,10 +37,10 @@ pub(crate) fn prefix(re: &Regex) -> Prefix {
     // The pre state must have only BOS/BOL arcs, to one state.
     let mut nextst = None;
     for ca in arcs(cnfa.pre) {
-        if !isbos(ca.co) || nextst.is_some_and(|n| n != ca.to) {
+        if !isbos(ca.co) || nextst.is_some_and(|n| n != ca.to()) {
             return Prefix::None;
         }
-        nextst = Some(ca.to);
+        nextst = Some(ca.to());
     }
     let Some(mut next) = nextst else {
         return Prefix::None;
@@ -61,7 +61,7 @@ pub(crate) fn prefix(re: &Regex) -> Prefix {
             }
             if thiscolor == COLORLESS {
                 thiscolor = ca.co;
-                nextst = Some(ca.to);
+                nextst = Some(ca.to());
             } else if thiscolor == ca.co {
                 nextst = None;
             } else {
@@ -90,11 +90,11 @@ pub(crate) fn prefix(re: &Regex) -> Prefix {
     // Only EOS/EOL arcs to the post state: an exact match.
     let mut nextst = None;
     for ca in arcs(st) {
-        if !iseos(ca.co) || nextst.is_some_and(|n| n != ca.to) {
+        if !iseos(ca.co) || nextst.is_some_and(|n| n != ca.to()) {
             nextst = None;
             break;
         }
-        nextst = Some(ca.to);
+        nextst = Some(ca.to());
     }
     if nextst == Some(cnfa.post) {
         Prefix::Exact(string)

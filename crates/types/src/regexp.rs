@@ -45,7 +45,7 @@ impl RegexCache {
             }
             return Ok(&self.res[0].re);
         }
-        let re = Regex::new(&mb2wchar(pat).0, cflags).map_err(|e| {
+        let re = Regex::new(&wchars(pat), cflags).map_err(|e| {
             error!(
                 sqlstate::INVALID_REGULAR_EXPRESSION,
                 "invalid regular expression: %s",
@@ -95,6 +95,14 @@ pub fn mb2wchar(s: &[u8]) -> (Vec<Chr>, Vec<usize>) {
     (chrs, offs)
 }
 
+/// Just the code points of [`mb2wchar`].
+fn wchars(s: &[u8]) -> Vec<Chr> {
+    if s.is_ascii() && !s.contains(&0) {
+        return s.iter().map(|&b| b as Chr).collect();
+    }
+    mb2wchar(s).0
+}
+
 fn exec_failed(e: regex::Error) -> PgError {
     error!(
         sqlstate::INVALID_REGULAR_EXPRESSION,
@@ -121,7 +129,7 @@ pub fn re_compile_and_execute(
     cflags: i32,
 ) -> Result<bool> {
     let re = cache.compile(pat, cflags | REG_NOSUB)?;
-    Ok(wexec(re, &mb2wchar(dat).0, 0, 0)?.is_some())
+    Ok(wexec(re, &wchars(dat), 0, 0)?.is_some())
 }
 
 /// `parse_re_flags`: (compile flags, global).

@@ -2,7 +2,8 @@
 //! stock 19.0 for the deep-recursion shapes, measured on the reference
 //! build (`select 'a' ~ <pattern>` with N the largest size that compiles).
 //! Upstream's limit is the C stack (`max_stack_depth` 2MB); ours is the
-//! NFA traversal depth `nfa::MAX_DEPTH`, which binds first in all these.
+//! NFA traversal depth (`nfa::MAX_DEPTH`; `findconstraintloop` has its
+//! own), which binds first in all these.
 
 use regex::*;
 
@@ -32,19 +33,67 @@ fn compiles(p: &str) -> bool {
     }
 }
 
+fn check(i: usize) {
+    let ok = STOCK_OK[i];
+    assert!(compiles(&shape(i, ok)), "shape {i} should compile at {ok}");
+    assert!(
+        !compiles(&shape(i, ok + 1)),
+        "shape {i} should be too complex at {}",
+        ok + 1
+    );
+}
+
+#[test]
+fn same_limits_as_stock() {
+    for i in [0, 2, 5, 7] {
+        check(i);
+    }
+}
+
+/// Deep capture trees (one NFA copy per node) and `(a)?`/`a*` chains
+/// (O(N^2) arcs) take minutes in debug builds; run with `--release
+/// --ignored`.
 #[test]
 #[ignore]
-fn probe() {
-    for (i, &ok) in STOCK_OK.iter().enumerate() {
-        let (mut lo, mut hi) = (1, ok * 2);
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            if compiles(&shape(i, mid)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        eprintln!("shape {i}: ours ok at {lo} (stock {ok})");
+fn same_limits_as_stock_slow() {
+    for i in [1, 3, 4, 6] {
+        check(i);
     }
+}
+
+/// Deep recursion in matching (dissecting a long capture chain, nested
+/// lookarounds) must not overflow a 2MB thread stack.
+#[test]
+fn deep_matches_fit_small_stacks() {
+    let run = || {
+        let chrs = |s: &str| -> Vec<Chr> { s.chars().map(|c| c as Chr).collect() };
+        let n = 400;
+        let re = Regex::new(&chrs(&"(a)".repeat(n)), REG_ADVANCED).unwrap();
+        let mut pm = vec![RegMatch::UNSET; n + 1];
+        assert!(re.exec(&chrs(&"a".repeat(n)), 0, &mut pm, 0, None).unwrap());
+        assert_eq!(
+            pm[n],
+            RegMatch {
+                so: n as i64 - 1,
+                eo: n as i64
+            }
+        );
+        let nested = format!("{}a{}", "(?=".repeat(300), ")".repeat(300));
+        let re = Regex::new(&chrs(&format!("x{nested}a")), REG_ADVANCED).unwrap();
+        assert!(re.is_match(&chrs("xa")).unwrap());
+        let re = Regex::new(
+            &chrs(&format!("{}a{}", "(".repeat(300), ")".repeat(300))),
+            REG_ADVANCED,
+        )
+        .unwrap();
+        let mut pm = vec![RegMatch::UNSET; 301];
+        assert!(re.exec(&chrs("ba"), 0, &mut pm, 0, None).unwrap());
+        assert_eq!(pm[300], RegMatch { so: 1, eo: 2 });
+    };
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
 }

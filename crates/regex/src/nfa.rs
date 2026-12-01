@@ -42,7 +42,9 @@ const FREESTATE: i32 = -1;
 /// with "regular expression is too complex".
 // ponytail: a fixed depth, not a stack measurement; stock's limit depends
 // on max_stack_depth (2MB) and C frame sizes. Tune if a test disagrees.
-pub(crate) const MAX_DEPTH: usize = 20_000;
+pub(crate) const MAX_DEPTH: usize = 26_124;
+/// The same for `findconstraintloop`, whose C frame is bigger.
+const MAX_CONSTRAINT_DEPTH: usize = 18_655;
 
 // Compile-space accounting (REG_MAX_COMPILE_SPACE): sizes of upstream's
 // structs on a 64-bit build, so ETOOBIG triggers at the same NFA size.
@@ -109,7 +111,14 @@ const BLANK_ARC: Arc = Arc {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Carc {
     pub co: Color,
-    pub to: usize,
+    to: u32,
+}
+
+impl Carc {
+    #[inline]
+    pub fn to(&self) -> usize {
+        self.to as usize
+    }
 }
 
 /// Compacted NFA (`struct cnfa`). Each state's out-arcs are
@@ -1495,7 +1504,7 @@ impl Nfa {
             stack.last_mut().unwrap().1 = self.a[a].outchain;
             let sto = self.a[a].to;
             self.s[s].tmp = sto;
-            if stack.len() >= MAX_DEPTH {
+            if stack.len() >= MAX_CONSTRAINT_DEPTH {
                 return Err(Error::ETooBig);
             }
             let t = self.s[sto].tmp;
@@ -1991,15 +2000,15 @@ impl Nfa {
                 match x.typ {
                     PLAIN => c.arcs.push(Carc {
                         co: x.co,
-                        to: self.s[x.to].no as usize,
+                        to: self.s[x.to].no as u32,
                     }),
                     LACON => {
-                        if x.co as usize > MAX_COLOR as usize - ncolors {
+                        if x.co as i32 > MAX_COLOR as i32 - ncolors as i32 {
                             return Err(Error::EColors);
                         }
                         c.arcs.push(Carc {
                             co: (ncolors + x.co as usize) as Color,
-                            to: self.s[x.to].no as usize,
+                            to: self.s[x.to].no as u32,
                         });
                         c.flags |= HASLACONS;
                     }
