@@ -128,7 +128,9 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
             let v = def_string(opt)?;
             let r = guc::parse_int(&v, guc::GUC_UNIT_KB);
             let bad = match &r {
-                Ok(n) => *n != 0 && !(MIN_BAS_VAC_RING_SIZE_KB..=MAX_BAS_VAC_RING_SIZE_KB).contains(n),
+                Ok(n) => {
+                    *n != 0 && !(MIN_BAS_VAC_RING_SIZE_KB..=MAX_BAS_VAC_RING_SIZE_KB).contains(n)
+                }
                 Err(_) => true,
             };
             if bad {
@@ -260,7 +262,9 @@ fn vacopt_bool(d: &DefElem) -> Result<bool> {
 fn permitted(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid, vacuum: bool) -> Option<PgError> {
     let r = cat.rel(relid)?;
     // ponytail: no ACL_MAINTAIN grants or pg_maintain.
-    let db_owner = cat.database(cat.db.oid).is_some_and(|d| d.datdba == ctx.role);
+    let db_owner = cat
+        .database(cat.db.oid)
+        .is_some_and(|d| d.datdba == ctx.role);
     if ctx.superuser || r.relowner == ctx.role || (db_owner && !r.relisshared) {
         return None;
     }
@@ -351,10 +355,10 @@ fn exec_vacuum(
 
     let mut cur: Option<CatalogSnapshot> = None;
     let set_stats = |cur: &mut Option<CatalogSnapshot>,
-                         relid: Oid,
-                         pages: i32,
-                         tuples: f32,
-                         visible: Option<(i32, i32)>|
+                     relid: Oid,
+                     pages: i32,
+                     tuples: f32,
+                     visible: Option<(i32, i32)>|
      -> Result<()> {
         let base = cur.as_ref().unwrap_or(cat);
         if let Some(n) = base.set_rel_stats(ctx.xact, relid, pages, tuples, visible)? {
@@ -436,7 +440,12 @@ fn exec_vacuum(
 }
 
 /// `validate_va_cols_list`.
-fn validate_va_cols(cat: &CatalogSnapshot, relid: Oid, relname: &str, cols: &[String]) -> Result<()> {
+fn validate_va_cols(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    relname: &str,
+    cols: &[String],
+) -> Result<()> {
     let mut seen: Vec<i16> = Vec::new();
     for c in cols {
         let Some(a) = cat
@@ -540,7 +549,8 @@ fn create_tablespace(
     if location.len() + 1 + 15 + 1 + 10 + 1 + 10 + 1 + 4 + 1 + 10 > 1024 {
         return Err(error!(
             sqlstate::INVALID_OBJECT_DEFINITION,
-            "tablespace location \"%s\" is too long", location.as_str()
+            "tablespace location \"%s\" is too long",
+            location.as_str()
         ));
     }
     if !location.is_empty() && is_inside_data_dir(ctx, &location) {
@@ -555,7 +565,10 @@ fn create_tablespace(
             sqlstate::RESERVED_NAME,
             "unacceptable tablespace name \"%s\"", name
         )
-        .detail("The prefix \"pg_\" is reserved for system tablespaces.", args![]));
+        .detail(
+            "The prefix \"pg_\" is reserved for system tablespaces.",
+            args![],
+        ));
     }
     let options = || {
         let mut v = Vec::new();

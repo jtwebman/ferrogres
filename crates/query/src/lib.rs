@@ -86,8 +86,8 @@ pub mod nodes;
 pub mod plan;
 pub mod spi;
 mod tablecmds;
-mod vacuum;
 pub mod utility;
+mod vacuum;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};
