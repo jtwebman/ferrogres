@@ -13,6 +13,12 @@ trait Float: FromStr + Copy {
     fn is_inf(self) -> bool;
     fn is_zero(self) -> bool;
     const NAN: Self;
+    /// Significand bits (with the implicit one) and the least normal
+    /// binary exponent, for hex-float rounding.
+    const MANT: i64;
+    const EMIN: i64;
+    /// From an f64 that is exactly representable (or too big: inf).
+    fn from_f64(v: f64) -> Self;
 }
 impl Float for f32 {
     fn is_inf(self) -> bool {
@@ -22,6 +28,11 @@ impl Float for f32 {
         self == 0.0
     }
     const NAN: f32 = f32::NAN;
+    const MANT: i64 = 24;
+    const EMIN: i64 = -126;
+    fn from_f64(v: f64) -> f32 {
+        v as f32
+    }
 }
 impl Float for f64 {
     fn is_inf(self) -> bool {
@@ -31,15 +42,143 @@ impl Float for f64 {
         self == 0.0
     }
     const NAN: f64 = f64::NAN;
+    const MANT: i64 = 53;
+    const EMIN: i64 = -1022;
+    fn from_f64(v: f64) -> f64 {
+        v
+    }
 }
 
-/// Length of the longest prefix glibc `strtod` accepts (0 if none): sign,
-/// then `inf`/`infinity`/`nan`/`nan(chars)` or decimal digits with optional
-/// point and exponent.
-// ponytail: no hex floats ("0x1p3"); glibc takes them, upstream calls them unportable.
+/// Length of a C99 hex float (`0x`, hex digits with an optional point, an
+/// optional `p` exponent) at the start of `b`, or 0.
+fn hex_prefix(b: &[u8]) -> usize {
+    if !(b.len() > 2 && b[0] == b'0' && matches!(b[1], b'x' | b'X')) {
+        return 0;
+    }
+    let hexdigits = |i: &mut usize| {
+        let st = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_hexdigit) {
+            *i += 1;
+        }
+        *i - st
+    };
+    let mut i = 2;
+    let mut n = hexdigits(&mut i);
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        n += hexdigits(&mut i);
+    }
+    if n == 0 {
+        return 0;
+    }
+    if matches!(b.get(i), Some(b'p' | b'P')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let st = j;
+        while b.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if j > st {
+            i = j;
+        }
+    }
+    i
+}
+
+/// The value of an unsigned hex float token (as `hex_prefix` took it),
+/// rounded to nearest-even at `T`'s precision like strtod/strtof, as an
+/// f64 that `T::from_f64` converts exactly (inf on overflow).
+fn hex_value<T: Float>(tok: &[u8]) -> f64 {
+    let b = &tok[2..];
+    let pend = b
+        .iter()
+        .position(|c| matches!(c, b'p' | b'P'))
+        .unwrap_or(b.len());
+    let mut exp: i64 = 0;
+    if pend < b.len() {
+        let e = &b[pend + 1..];
+        let (neg, digits) = match e.first() {
+            Some(b'-') => (true, &e[1..]),
+            Some(b'+') => (false, &e[1..]),
+            _ => (false, e),
+        };
+        for &d in digits {
+            exp = (exp * 10 + (d - b'0') as i64).min(1 << 40);
+        }
+        if neg {
+            exp = -exp;
+        }
+    }
+    // The first 16 significant digits in a u64, the rest as a sticky bit.
+    let (mut m, mut kept, mut sticky, mut point) = (0u64, 0, false, false);
+    for &c in &b[..pend] {
+        if c == b'.' {
+            point = true;
+            continue;
+        }
+        let d = (c as char).to_digit(16).unwrap() as u64;
+        if point {
+            exp -= 4;
+        }
+        if kept == 0 && d == 0 {
+            continue;
+        }
+        if kept < 16 {
+            m = m << 4 | d;
+            kept += 1;
+        } else {
+            sticky |= d != 0;
+            exp += 4;
+        }
+    }
+    if m == 0 {
+        return 0.0;
+    }
+    let lz = m.leading_zeros() as i64;
+    m <<= lz;
+    exp -= lz;
+    // value = m * 2^exp with m's top bit at 2^(63 + exp); keep p bits
+    let top = 63 + exp;
+    let p = T::MANT - (T::EMIN - top).max(0);
+    if p < -1 {
+        return 0.0;
+    }
+    let s = (64 - p) as u32;
+    let (q, rem, half) = (
+        (m as u128) >> s,
+        (m as u128) & ((1u128 << s) - 1),
+        1u128 << (s - 1),
+    );
+    let up = rem > half || (rem == half && (sticky || q & 1 == 1));
+    ldexp((q + up as u128) as f64, exp + s as i64)
+}
+
+/// `v * 2^k`, exact when the result is representable (inf on overflow).
+fn ldexp(mut v: f64, mut k: i64) -> f64 {
+    let pow = |e: i64| f64::from_bits(((e + 1023) as u64) << 52);
+    while k > 1000 && v.is_finite() {
+        v *= pow(1000);
+        k -= 1000;
+    }
+    while k < -1000 {
+        v *= pow(-1000);
+        k += 1000;
+    }
+    if k > 1000 { v } else { v * pow(k) }
+}
+
+/// Length of the longest prefix macOS `strtod` accepts (0 if none): sign,
+/// then `inf`/`infinity`/`nan`/`nan(chars)`, a hex float (`0x1.8p3`), or
+/// decimal digits with optional point and exponent.
 pub fn strtod_prefix(b: &[u8]) -> usize {
     let mut i = matches!(b.first(), Some(b'+' | b'-')) as usize;
     let rest = &b[i..];
+    let hex = hex_prefix(rest);
+    if hex > 0 {
+        return i + hex;
+    }
     let starts =
         |w: &str| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w.as_bytes());
     if starts("infinity") {
@@ -134,6 +273,16 @@ fn float_in_prefix<T: Float>(
     let unsigned = tok.trim_start_matches(['+', '-']);
     let val = if unsigned.starts_with(['n', 'N']) {
         T::NAN
+    } else if hex_prefix(unsigned.as_bytes()) > 0 {
+        let v = hex_value::<T>(unsigned.as_bytes());
+        let v = T::from_f64(if tok.starts_with('-') { -v } else { v });
+        // strtod's ERANGE as below
+        let digits = unsigned[2..].split(['p', 'P']).next().unwrap();
+        if v.is_inf() || (v.is_zero() && digits.bytes().any(|c| c.is_ascii_hexdigit() && c != b'0'))
+        {
+            return Err(out_of_range(tok));
+        }
+        v
     } else {
         let v: T = tok.parse().map_err(|_| invalid())?;
         let special = unsigned.starts_with(['i', 'I']);

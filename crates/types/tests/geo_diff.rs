@@ -411,10 +411,6 @@ fn random_against_stock() {
             if r.below(2) == 0 {
                 l = mangle(&mut r, &l);
             }
-            // ponytail: hex floats ("0x1p3") are a float8in gap (strtod_prefix)
-            if l.to_ascii_lowercase().contains("0x") {
-                continue;
-            }
             let theirs = query(&mut c, &format!("select {}::{t}", lit(&l)));
             let mine = match (type_io(oid(t)).unwrap().input)(&l, -1) {
                 Ok(d) => output(t, &d, &cfg),
