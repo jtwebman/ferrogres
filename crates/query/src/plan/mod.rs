@@ -59,7 +59,7 @@ pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 pub(crate) mod inherit;
-mod partprune;
+pub(crate) mod partprune;
 mod joinpath;
 
 use inherit::expand_inherited_tables;
@@ -1980,6 +1980,29 @@ impl Planner<'_, '_> {
                 let scan = self.inherited_scan(rti, qual)?;
                 return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
             }
+            // make_partition_pruneinfo: quals the executor can prune with.
+            let parts: Vec<Oid> = kids.iter().map(|c| c.relid).collect();
+            let rt = partprune::prune(
+                self.cat,
+                relid,
+                rti,
+                &qual,
+                partprune::Target::Check,
+                &mut |_| unreachable!("checking evaluates nothing"),
+            )?;
+            if rt.mutable || rt.exec_param {
+                let mut scan = self.inherited_scan(rti, qual.clone())?;
+                if let Plan::Append { prune, .. } = &mut scan {
+                    *prune = Some(Box::new(AppendPrune {
+                        relid,
+                        quals: qual,
+                        parts,
+                        initial: rt.mutable,
+                        removed: 0,
+                    }));
+                }
+                return Ok((scan, Vec::new()));
+            }
         }
         Ok((
             match &self.q.rte(rti).kind {
@@ -2183,6 +2206,7 @@ impl Planner<'_, '_> {
                 children,
                 apprelid: 0,
                 cols: Vec::new(),
+                prune: None,
             };
             if op.all {
                 return Ok(plan);

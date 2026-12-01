@@ -34,6 +34,9 @@ const INVALID: i16 = 0;
 pub(crate) enum Target {
     Planner,
     Initial,
+    /// Steps as for `Initial`, only to see what they'd use: every
+    /// partition is kept.
+    Check,
 }
 
 /// `PartClauseInfo`.
@@ -85,6 +88,7 @@ struct Gen<'a> {
     steps: Vec<Step>,
     contradictory: bool,
     mutable: bool,
+    exec_param: bool,
 }
 
 /// What the scan's quals leave of a partition tree.
@@ -94,6 +98,8 @@ pub(crate) struct Pruned {
     /// Some step used a stable function or an external Param: pruning
     /// again at executor startup can do better.
     pub mutable: bool,
+    /// Some qual compares the key with a `PARAM_EXEC` (exec-time pruning).
+    pub exec_param: bool,
 }
 
 /// The leaf partitions of `root` (scanned as range table entry `rti`)
@@ -111,9 +117,25 @@ pub(crate) fn prune(
     let mut out = Pruned {
         leaves: Vec::new(),
         mutable: false,
+        exec_param: false,
     };
     level(cat, root, root, rti, quals, target, eval, &mut out)?;
     Ok(out)
+}
+
+/// Initial pruning (`ExecDoInitialPruning`): which of the Append's
+/// children (scanning `p.parts`, the parent being `rti`) survive with
+/// the quals' stable functions and external Params evaluated now.
+pub(crate) fn initial_mask(
+    cx: &crate::exec::ExecCx,
+    p: &AppendPrune,
+    rti: usize,
+) -> Result<Vec<bool>> {
+    use crate::exec::expr::{Layout, compile};
+    let cat = cx.io.cat;
+    let mut eval = |e: &Expr| compile(cat, e, &Layout::new())?.eval(&[], cx, None);
+    let pr = prune(cat, p.relid, rti, &p.quals, Target::Initial, &mut eval)?;
+    Ok(p.parts.iter().map(|o| pr.leaves.contains(o)).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -162,6 +184,7 @@ fn level(
         steps: Vec::new(),
         contradictory: false,
         mutable: false,
+        exec_param: false,
     };
     let nparts = desc.oids.len();
     let parts: Vec<usize> = if quals.is_empty() {
@@ -172,7 +195,10 @@ fn level(
         clauses.extend(g.partition_qual.iter().cloned());
         g.steps_for(&clauses);
         out.mutable |= g.mutable;
-        if g.contradictory {
+        out.exec_param |= g.exec_param;
+        if target == Target::Check {
+            (0..nparts).collect()
+        } else if g.contradictory {
             Vec::new()
         } else if g.steps.is_empty() {
             (0..nparts).collect()
@@ -516,20 +542,29 @@ impl Gen<'_> {
         if self.target == Target::Planner {
             return false;
         }
-        let mut bad = false;
+        let (mut vars, mut volatile, mut exec, mut subplan) = (false, false, false, false);
         walk(e, &mut |x| match x {
-            Expr::Var(_) | Expr::SubPlan(_) | Expr::SubLink(_) | Expr::NextValue(_) => {
-                bad = true
-            }
-            Expr::Param(p) if p.paramkind != ParamKind::Extern => bad = true,
-            Expr::Func(f) if self.volatility(f.funcid) == b'v' => bad = true,
-            Expr::Op(o) if self.volatility(o.opfuncid) == b'v' => bad = true,
+            Expr::Var(_) => vars = true,
+            Expr::NextValue(_) => volatile = true,
+            Expr::Func(f) if self.volatility(f.funcid) == b'v' => volatile = true,
+            Expr::Op(o) if self.volatility(o.opfuncid) == b'v' => volatile = true,
+            Expr::Param(p) if p.paramkind != ParamKind::Extern => exec = true,
+            Expr::SubPlan(_) | Expr::SubLink(_) => subplan = true,
             _ => {}
         });
-        if !bad {
-            self.mutable = true;
+        if vars || volatile {
+            return false;
         }
-        !bad
+        if exec {
+            // Usable only by exec-time pruning, which isn't done.
+            self.exec_param = true;
+            return false;
+        }
+        if subplan {
+            return false;
+        }
+        self.mutable = true;
+        true
     }
 
     fn volatility(&self, f: Oid) -> u8 {

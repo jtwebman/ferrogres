@@ -332,7 +332,10 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
             }
             // setrefs.c removes an Append of one partition.
             Plan::Append {
-                apprelid, children, ..
+                apprelid,
+                children,
+                prune: None,
+                ..
             } if *apprelid > 0 && children.len() == 1 => p = &children[0],
             _ => break,
         }
@@ -389,6 +392,8 @@ pub struct Estimator<'a> {
     worktables: RefCell<HashMap<usize, f64>>,
     /// The root plan of each query level (where InitPlans are charged).
     pub(crate) roots: HashSet<*const Plan>,
+    /// Per Append with initial pruning: the children that survive it.
+    pruned: HashMap<*const Plan, Vec<bool>>,
 }
 
 impl<'a> Estimator<'a> {
@@ -403,6 +408,7 @@ impl<'a> Estimator<'a> {
             rels: RefCell::default(),
             worktables: RefCell::default(),
             roots: HashSet::new(),
+            pruned: HashMap::new(),
         }
     }
 }
@@ -425,6 +431,7 @@ pub(crate) struct Ex<'a> {
     params: RefCell<HashMap<usize, String>>,
     printed: HashSet<usize>,
     windows: HashMap<u32, String>,
+    ctx: &'a QueryCtx<'a>,
 }
 
 impl<'a> std::ops::Deref for Ex<'a> {
@@ -469,6 +476,7 @@ impl<'a> Ex<'a> {
             params: RefCell::default(),
             printed: HashSet::new(),
             windows: HashMap::new(),
+            ctx,
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
@@ -552,9 +560,19 @@ impl<'a> Ex<'a> {
             // A one-partition Append is removed (setrefs.c), the parent
             // with it.
             Plan::Append {
-                apprelid, children, ..
-            } if *apprelid > 0 && children.len() > 1 => {
+                apprelid,
+                children,
+                prune,
+                ..
+            } if *apprelid > 0 && (children.len() > 1 || prune.is_some()) => {
                 used.insert((lvl, *apprelid));
+                // ExecDoInitialPruning, as ExecutorStart does it
+                if let Some(pr) = prune.as_ref().filter(|pr| pr.initial) {
+                    let cx = crate::copy::bare_cx(self.ctx);
+                    let mask = crate::plan::partprune::initial_mask(&cx, pr, *apprelid)
+                        .unwrap_or_else(|_| vec![true; children.len()]);
+                    self.pruned.insert(p as *const Plan, mask);
+                }
             }
             Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),
             Plan::WindowAgg { clause, .. } => {
@@ -1295,9 +1313,15 @@ impl<'a> Ex<'a> {
                 self.out.text("Window", &w);
                 self.show_qual("Filter", &merged, upper);
             }
-            // ExplainMissingMembers (nothing is pruned).
-            Plan::Append { .. } if self.out.format != Format::Text => {
-                self.out.integer("Subplans Removed", None, 0);
+            // ExplainMissingMembers
+            Plan::Append { .. } => {
+                let removed = self
+                    .pruned
+                    .get(&(p as *const Plan))
+                    .map_or(0, |k| k.iter().filter(|k| !**k).count());
+                if removed > 0 || self.out.format != Format::Text {
+                    self.out.integer("Subplans Removed", None, removed as i64);
+                }
             }
             // show_modifytable_info: the target tables of an inherited
             // UPDATE/DELETE.
@@ -1504,9 +1528,14 @@ impl<'a> Estimator<'a> {
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
             }
-            Plan::Append { children, .. }
-            | Plan::BitmapAnd { children, .. }
-            | Plan::BitmapOr { children, .. } => {
+            Plan::Append { children, .. } => {
+                let keep = self.pruned.get(&(p as *const Plan));
+                (children.iter().enumerate())
+                    .filter(|(i, _)| keep.is_none_or(|k| k[*i]))
+                    .map(|(_, c)| (c, lvl, "Member"))
+                    .collect()
+            }
+            Plan::BitmapAnd { children, .. } | Plan::BitmapOr { children, .. } => {
                 children.iter().map(|c| (c, lvl, "Member")).collect()
             }
             Plan::SubqueryScan { child, level, .. } => {

@@ -277,7 +277,10 @@ impl Planner<'_, '_> {
                 };
             }
         };
-        let Plan::Append { children, .. } = *c else {
+        let Plan::Append {
+            children, prune, ..
+        } = *c
+        else {
             unreachable!()
         };
         let children = children
@@ -306,6 +309,7 @@ impl Planner<'_, '_> {
             children,
             apprelid: rti,
             cols: Vec::new(),
+            prune,
         }
     }
 
@@ -370,6 +374,7 @@ impl Planner<'_, '_> {
             children,
             apprelid: rti,
             cols,
+            prune: None,
         })
     }
 }
