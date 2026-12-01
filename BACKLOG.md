@@ -682,7 +682,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `foreign_key.sql` non-partition hunks left are other features.
 
 ### P1-90 declarative partitioning, slice 1
-- status: doing (slice 1 done; slice 2: partition pruning, agent p1-pruning)
+- status: todo (slices 1+2 done; left: exec-time pruning (initplan/nestloop params, rescans), MergeAppend pruning, tz-dependent cross-type pruning, COLLATE/array/enum/record/range keys, custom hash opclasses, partitionwise join/agg, FKs/row triggers on partitioned tables, NOT NULL recursion for ADD PK, ON CONFLICT DO UPDATE with differing column order, DETACH CONCURRENTLY, index scans on partitions, TOASTed relpartbound)
 - deps: P1-61, P2-4a, P1-30
 - owns: crates/catalog (pg_partitioned_table, relpartbound, pg_inherits), crates/query (partition DDL, tuple routing, partition expansion in the planner)
 - do: CREATE TABLE … PARTITION BY RANGE/LIST/HASH (keys incl. expressions, opclass), CREATE TABLE … PARTITION OF … FOR VALUES … / DEFAULT, ATTACH/DETACH PARTITION, partition bound validation and overlap errors (`partbounds.c`), relpartbound stored like stock, tuple routing on INSERT/COPY (`execPartition.c`) with stock's errors (`no partition of relation "%s" found for row`), UPDATE moving rows across partitions, scans of the parent expand to partitions (Append like inheritance), indexes on partitioned tables cascading to partitions, psql `\d` for partitioned tables. Pruning (plan-time/runtime) is slice 2. ~1,560 regress errors are "partitioned tables is not supported yet".
@@ -704,7 +704,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_aggregate.sql`/`create_cast.sql` core cases match stock.
 
 ### P1-93 SQL PREPARE / EXECUTE / DEALLOCATE
-- status: todo
+- status: doing (agent p1-prepare)
 - deps: P1-19
 - owns: crates/query (prepare.c equivalent), crates/server (session prepared-statement map)
 - do: PREPARE name [(types)] AS stmt, EXECUTE name(args), DEALLOCATE [ALL], `pg_prepared_statements`, sharing the session's prepared-statement map with the extended protocol's named statements like stock (`commands/prepare.c`), plan invalidation after DDL, EXPLAIN EXECUTE.
@@ -828,6 +828,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-90 slice 2 partition pruning (`plan/partprune.rs`, port of partprune.c): plan-time pruning for list/range/hash keys incl. cross-type, <>, NOT IN, IN/ANY, IS [NOT] NULL, boolean keys, AND/OR, multi-column range, NULL/DEFAULT rules, multi-level, UPDATE/DELETE targets; fully pruned → stock's Result + Replaces; executor-startup pruning for stable fns/external params with `Subplans Removed`; constraint exclusion of inheritance children (`constraint_exclusion`). `tests/sql/partition_prune.sql` ~400 upstream stmts 0 diffs; `partition` test now runs with pruning on.
 - P1-86 pg_trgm (`contrib/src/pg_trgm.rs`): CREATE EXTENSION pg_trgm runs; trigram extraction like stock, similarity/word_similarity/strict_word_similarity/show_trgm, all `%`/`<->` operators, show_limit/set_limit + threshold GUCs (placeholders, no range check yet); gist/gin support fns are stubs. Also: CREATE FUNCTION RETURNS undefined type creates a shell type; CREATE OPERATOR CLASS accepts gist/gin AM properties. `tests/sql/pg_trgm.sql` (seq-scan parts of the 3 upstream files) 0 diffs.
 - P1-91 CREATE/ALTER/DROP DOMAIN (`catalog/domain.rs`, `query/domaincmds.rs`): NOT NULL/CHECK (VALUE)/DEFAULT/COLLATE, over base/array/range/composite/domain types, ALTER DOMAIN incl. NOT VALID/VALIDATE and existing-data checks; constraints enforced on casts, INSERT/UPDATE, defaults, COPY, type input, SQL/PL fn args+results, PL vars; RowDescription reports base type; pg_basetype(). `CatalogSnapshot::type_io` now looks through domains. `tests/sql/domain.sql` ~980 lines 0 diffs. P1-87: uuidv4/uuidv7()/uuidv7(interval) via per-session `UuidV7Clock`; `tests/sql/uuid.sql` 0 diffs. Leftovers → P1-94; SQL PREPARE missing → P1-93.
 - P1-90 slice 1 partitioning: PARTITION BY RANGE/LIST/HASH (expr keys, opclass, collate), PARTITION OF … FOR VALUES / DEFAULT, multi-level, stock bound/overlap errors; pg_partitioned_table + relpartbound (node text identical) + pg_inherits/pg_depend; routing for INSERT/COPY with stock errors, partition constraint checks, cross-partition UPDATE, ON CONFLICT; parent scans → Append in bound order; ATTACH/DETACH with validation; ALTER TABLE on partitioned tables; partitioned indexes (relkind I, cascade/attach/ON ONLY); pg_get_partkeydef/partition_constraintdef, pg_partition_tree & co; psql \d/\d+. `tests/sql/partition.sql` (incl. upstream partition_info.sql) 0 diffs. Pruning → slice 2.
