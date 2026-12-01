@@ -654,14 +654,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `contrib/citext` regression tests pass against ferrogres.
 
 ### P1-86 pg_trgm (contrib), functions first
-- status: todo
+- status: doing (agent p1-trgm)
 - deps: P1-85
 - owns: crates/contrib (pg_trgm)
 - do: similarity/word_similarity/strict_word_similarity, show_trgm, `%`/`<%`/`<<%`/`<->` operators, the GUC thresholds; GIN/GiST opclasses once GIN/GiST exist (Phase 4).
 - done when: the non-index parts of `contrib/pg_trgm` regression tests pass.
 
 ### P1-87 uuidv7 / uuidv4 wired in
-- status: doing (agent p1-domains, with P1-91)
+- status: done
 - deps: P1-44
 - owns: crates/query (session fns), crates/types (uuid)
 - do: `uuidv7()`, `uuidv7(interval)`, `uuidv4()`/`gen_random_uuid()` through the session (session-owned `UuidV7Clock` from P1-44 for stock's monotonic sub-ms counter, `uuid.c`), `uuid_extract_timestamp`, `uuid_extract_version`. The owner wants v7 UUIDs — quick win.
@@ -690,7 +690,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - slice 2 (pruning): plan-time pruning (`partprune.c` gen_partprune_steps / get_matching_partitions for RANGE/LIST/HASH, default partitions, multi-level, IS NULL, ScalarArrayOp), run-time pruning for params/initplans (`Subplans Removed`), `enable_partition_pruning`, EXPLAIN like stock; then partitionwise join/agg, FKs/row triggers on partitioned tables (trigger cloning), NOT NULL recursing for ADD PRIMARY KEY, ON CONFLICT DO UPDATE with differing column order, DETACH CONCURRENTLY, index scans on partitions, TOASTed relpartbound.
 
 ### P1-91 CREATE DOMAIN
-- status: doing (agent p1-domains, with P1-87)
+- status: done (leftovers → P1-94)
 - deps: P1-62, P1-31
 - owns: crates/catalog (pg_type typtype d, pg_constraint domain constraints), crates/query (typecmds domain DDL, coercion)
 - do: CREATE DOMAIN (NOT NULL, CHECK, DEFAULT, COLLATE, over base/array/range/composite types), ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT incl. checking existing data), DROP DOMAIN [CASCADE]; pg_type/pg_constraint/pg_depend rows identical to stock (`typecmds.c` DefineDomain/AlterDomain*); domain constraints enforced on INSERT/UPDATE/COPY/casts/function args with stock's errors (`value for domain %s violates check constraint "%s"`). Split out of P1-77. ~280 regress errors.
@@ -702,6 +702,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (extension.rs, castagg.rs, basetype.rs), crates/catalog
 - do: ALTER EXTENSION … SET SCHEMA, `extension_control_path`, initial ACLs on members (pg_init_privs), membership recorded per statement (config_dump member check); DROP CAST / DROP AGGREGATE; ordered-set/hypothetical/moving-aggregate params in CREATE AGGREGATE, SORTOP check; real per-AM `amvalidate` (opr_sanity); `convert_from`/`convert_to` for all encodings; citext_utf8 under a UTF-8 locale.
 - done when: `create_aggregate.sql`/`create_cast.sql` core cases match stock.
+
+### P1-93 SQL PREPARE / EXECUTE / DEALLOCATE
+- status: todo
+- deps: P1-19
+- owns: crates/query (prepare.c equivalent), crates/server (session prepared-statement map)
+- do: PREPARE name [(types)] AS stmt, EXECUTE name(args), DEALLOCATE [ALL], `pg_prepared_statements`, sharing the session's prepared-statement map with the extended protocol's named statements like stock (`commands/prepare.c`), plan invalidation after DDL, EXPLAIN EXECUTE.
+- done when: `prepare.sql` core cases match stock.
+
+### P1-94 domain leftovers
+- status: todo
+- deps: P1-91
+- owns: crates/query (analyze coercion, typecmds), crates/catalog
+- do: literals coerced at parse time to containers of constrained domains (`'{0}'::posint[]`) need session/Env in the analyzer (today "input of type X is not supported yet"); subscript/field assignment into domain arrays/composites; record_ops btree for UNIQUE on composite domains; SQL fn returning a domain over composite; ALTER TYPE ALTER/DROP ATTRIBUTE vs domain constraints; ALTER DOMAIN OWNER/SET SCHEMA; the 12-OID drift vs stock early in domain.sql (find which objects stock allocates OIDs for that we don't).
+- done when: domain.sql runs unmodified (no `::text::` workarounds) with 0 diffs.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -814,6 +828,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-91 CREATE/ALTER/DROP DOMAIN (`catalog/domain.rs`, `query/domaincmds.rs`): NOT NULL/CHECK (VALUE)/DEFAULT/COLLATE, over base/array/range/composite/domain types, ALTER DOMAIN incl. NOT VALID/VALIDATE and existing-data checks; constraints enforced on casts, INSERT/UPDATE, defaults, COPY, type input, SQL/PL fn args+results, PL vars; RowDescription reports base type; pg_basetype(). `CatalogSnapshot::type_io` now looks through domains. `tests/sql/domain.sql` ~980 lines 0 diffs. P1-87: uuidv4/uuidv7()/uuidv7(interval) via per-session `UuidV7Clock`; `tests/sql/uuid.sql` 0 diffs. Leftovers → P1-94; SQL PREPARE missing → P1-93.
 - P1-90 slice 1 partitioning: PARTITION BY RANGE/LIST/HASH (expr keys, opclass, collate), PARTITION OF … FOR VALUES / DEFAULT, multi-level, stock bound/overlap errors; pg_partitioned_table + relpartbound (node text identical) + pg_inherits/pg_depend; routing for INSERT/COPY with stock errors, partition constraint checks, cross-partition UPDATE, ON CONFLICT; parent scans → Append in bound order; ATTACH/DETACH with validation; ALTER TABLE on partitioned tables; partitioned indexes (relkind I, cascade/attach/ON ONLY); pg_get_partkeydef/partition_constraintdef, pg_partition_tree & co; psql \d/\d+. `tests/sql/partition.sql` (incl. upstream partition_info.sql) 0 diffs. Pruning → slice 2.
 - P1-85 CREATE/ALTER/DROP EXTENSION (stock share/extension control files + scripts, update paths, `@extschema@`, `MODULE_PATHNAME`, CASCADE, trusted rules, pg_extension + 'e' deps, availability fns), new `crates/contrib` (C symbols → Rust; citext done), plus CREATE TYPE base types, CREATE CAST, CREATE AGGREGATE (plain), bit(n) typmods, convert_from (UTF8/ASCII/LATIN1), amvalidate stub. `contrib/citext/sql/citext.sql` matches stock (`extension_citext` stock test). Server stock tests now initdb with `-E UTF8 --locale=C`. Leftovers → P1-92; pg_trgm (P1-86) can reuse `contrib::lookup`.
 - **pg_regress 39/243** (full `check.sh --regress` after 10 merges).
