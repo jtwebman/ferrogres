@@ -714,6 +714,9 @@ fn strerror(e: &std::io::Error) -> String {
 /// `errcode_for_file_access`.
 fn file_code(e: &std::io::Error) -> errors::SqlState {
     use std::io::ErrorKind as K;
+    if matches!(e.raw_os_error(), Some(20 | 21)) {
+        return sqlstate::WRONG_OBJECT_TYPE;
+    }
     match e.kind() {
         K::NotFound => sqlstate::UNDEFINED_FILE,
         K::PermissionDenied => sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -1771,8 +1774,10 @@ fn soft_error(
         *num_errors += 1;
     }
     if o.log_verbosity >= 2 {
+        // relname_only: the context is just the relation.
+        let rel = wh.rel.clone();
         let (name, lineno) = (wh.attname.clone().unwrap_or_default(), wh.lineno);
-        notices.push(match (&wh.attval, o.on_error) {
+        let mut n = match (&wh.attval, o.on_error) {
             (Some(v), OnError::Ignore) => report!(
                 Notice,
                 sqlstate::SUCCESSFUL_COMPLETION,
@@ -1796,7 +1801,12 @@ fn soft_error(
                 lineno,
                 name
             ),
+        };
+        n.context = Some(Msg {
+            id: "COPY %s",
+            args: errors::args![rel],
         });
+        notices.push(n);
     }
 }
 
