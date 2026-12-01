@@ -3,7 +3,7 @@
 //! sessions; the output must match byte for byte.
 //!
 //! What can't match yet is left out of `sql/session.sql`: statements that
-//! need an executor we don't have (CREATE VIEW, ...) give "query execution
+//! need an executor we don't have (CREATE MATERIALIZED VIEW, ...) give "query execution
 //! is not implemented yet" here; [`executor_statements`] checks that they
 //! still go through the transaction machinery. Writes: [`writes`] (one
 //! session, `sql/writes.sql`), [`two_sessions`] (visibility across
@@ -551,11 +551,14 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(q("DROP VIEW v"), (Some("0A000".into()), Failed));
+    assert_eq!(
+        q("DROP MATERIALIZED VIEW v"),
+        (Some("0A000".into()), Failed)
+    );
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
-        q("SET work_mem = '1MB'; DROP VIEW v"),
+        q("SET work_mem = '1MB'; DROP MATERIALIZED VIEW v"),
         (Some("0A000".into()), Idle)
     );
     // The failed implicit block took the SET with it.
