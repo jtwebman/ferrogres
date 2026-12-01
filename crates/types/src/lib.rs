@@ -379,6 +379,7 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             |d| datetime::date::timetz_send(datetime::TimeTz::from_bytes(d.as_bytes()))
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
+        JSON | JSONB | JSONPATH => return json_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
         XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID | MACADDR
         | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
@@ -428,6 +429,31 @@ fn datetime_io(typ: Oid) -> Option<TypeIo> {
             output_cx: Some(|d, c| interval_out(&datetime::Interval::from_bytes(d.as_bytes()), c)),
         },
         _ => return None,
+    })
+}
+
+/// json, jsonb and jsonpath I/O; input reads `max_stack_depth`.
+fn json_io(typ: Oid) -> Option<TypeIo> {
+    use typoid::*;
+    let text_out = |d: &Datum, _: &OutputConfig| textout(d.as_bytes());
+    Some(match typ {
+        JSON => TypeIo {
+            input: |s, _| json::json_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes),
+            output: text_out,
+            recv: |b, _| json::json_recv(b).map(Datum::from_bytes),
+            send: |d| textsend(d.as_bytes()),
+            input_cx: Some(|s, _, c| json::json_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)),
+            output_cx: None,
+        },
+        JSONB => TypeIo {
+            input: |s, _| jsonb::jsonb_in(s, json::lex::DEFAULT_MAX_STACK_KB).map(Datum::from_bytes),
+            output: |d, _| jsonb::jsonb_out(d.as_bytes()),
+            recv: |b, _| jsonb::jsonb_recv(b).map(Datum::from_bytes),
+            send: |d| jsonb::jsonb_send(d.as_bytes()),
+            input_cx: Some(|s, _, c| jsonb::jsonb_in(s, c.max_stack_depth_kb).map(Datum::from_bytes)),
+            output_cx: None,
+        },
+        _ => return jsonpath::type_io(),
     })
 }
 
