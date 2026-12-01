@@ -33,6 +33,7 @@ mod aclcheck;
 mod database;
 mod ddl;
 mod namespace;
+mod opcmds;
 mod proc_ddl;
 mod roles;
 mod rows;
@@ -46,6 +47,9 @@ pub use aclcheck::*;
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
+pub use opcmds::{
+    FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
+};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
