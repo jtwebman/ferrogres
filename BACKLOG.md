@@ -718,7 +718,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: domain.sql runs unmodified (no `::text::` workarounds) with 0 diffs.
 
 ### P1-95 CREATE TABLE LIKE, column COLLATE, CREATE COLLATION
-- status: doing (agent p1-like-collate)
+- status: done (left: implicit-collation conflict at runtime, real libc/ICU ordering, LIKE INCLUDING GENERATED/STATISTICS/STORAGE, COMMENT ON COLLATION)
 - deps: P1-53, P1-73
 - owns: crates/query (tablecmds/utility CREATE TABLE, collation DDL, analyze collation), crates/catalog (pg_collation rows)
 - do: CREATE TABLE … (LIKE src [INCLUDING|EXCLUDING DEFAULTS|CONSTRAINTS|IDENTITY|GENERATED|INDEXES|STATISTICS|STORAGE|COMMENTS|COMPRESSION|ALL]) (`parse_utilcmd.c` transformTableLikeClause); column `COLLATE` in CREATE/ALTER TABLE (attcollation, collation checks `collations are not supported by type %s`); CREATE/ALTER/DROP COLLATION (FROM, provider libc/icu/builtin, LOCALE/LC_COLLATE/LC_CTYPE, DETERMINISTIC) with pg_collation rows identical; behaviour only needs C/POSIX/ucs_basic/builtin semantics now — ICU/libc locale comparison is later (note it). ~290 regress errors (LIKE 121, COLLATE in column definitions 86, collation does not exist 86).
@@ -842,6 +842,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-95 column COLLATE (CREATE/ALTER TABLE, `\d`), explicit-collation mismatch error, pg_collation_for; CREATE TABLE LIKE (`query/likeclause.rs`: defaults, identity, constraints, indexes, comments; named NOT NULL kept); CREATE/ALTER/DROP COLLATION + regcollation, pg_collation_actual_version; ALTER OWNER resolves the role first like stock. `tests/sql/like_collate.sql` 0 diffs. Non-C locales still compare as C.
 - P1-93 SQL PREPARE/EXECUTE/DEALLOCATE (`query/preparecmds.rs`): declared/inferred param types, coercion + count errors, one per-session map shared with protocol named statements (`query::Session.prepared`), `pg_prepared_statements` (all cols, generic/custom counts), re-analysis on EXECUTE after DDL (`cached plan must not change result type`), EXPLAIN EXECUTE with generic-plan `$1` + `Subplans Removed`, CTAS EXECUTE; extended protocol Parse infers `$n` types, Bind decodes text params with stock's error context. `tests/sql/prepare.sql` 0 diffs.
 - P1-68 EXPLAIN ANALYZE: per-node instrumentation (actual rows/loops, never executed, timing), Rows Removed by Filter/Join Filter/Index Recheck, Index Searches, Heap Fetches/Blocks, Sort/Hash/HashAggregate detail lines (memory figures estimated), Storage lines, trigger lines, DML executes, SERIALIZE/MEMORY, all formats; NestLoop inner read lazily. SPI returns utility rows (PL `FOR … IN EXECUTE 'explain …'`). `tests/sql/explainanalyze.sql` 0 diffs. No BUFFERS lines yet.
 - P1-90 slice 2 partition pruning (`plan/partprune.rs`, port of partprune.c): plan-time pruning for list/range/hash keys incl. cross-type, <>, NOT IN, IN/ANY, IS [NOT] NULL, boolean keys, AND/OR, multi-column range, NULL/DEFAULT rules, multi-level, UPDATE/DELETE targets; fully pruned → stock's Result + Replaces; executor-startup pruning for stable fns/external params with `Subplans Removed`; constraint exclusion of inheritance children (`constraint_exclusion`). `tests/sql/partition_prune.sql` ~400 upstream stmts 0 diffs; `partition` test now runs with pruning on.
