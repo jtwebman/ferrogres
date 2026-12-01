@@ -62,6 +62,7 @@ pub mod page;
 pub mod relmap;
 pub mod sequence;
 pub mod smgr;
+pub mod subtrans;
 pub mod toast;
 pub mod xact;
 pub mod xlog;
@@ -104,6 +105,7 @@ pub struct Cluster {
     pub control: ControlFile,
     pub(crate) buffers: bufmgr::Buffers,
     pub(crate) clog: clog::Clog,
+    pub(crate) subtrans: subtrans::Subtrans,
     pub(crate) transam: xact::Transam,
 }
 
@@ -118,6 +120,7 @@ impl Cluster {
             control,
             buffers: Default::default(),
             clog: Default::default(),
+            subtrans: Default::default(),
             transam,
         })
     }

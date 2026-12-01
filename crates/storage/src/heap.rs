@@ -439,10 +439,10 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
             }
             return Ok(t.cmax(x) >= snap.curcid); // deleted after scan started?
         }
-        if snap.xid_in_snapshot(t.xmin) || !c.xid_did_commit(t.xmin)? {
+        if snap.xid_in_snapshot(c, t.xmin) || !c.xid_did_commit(t.xmin)? {
             return Ok(false);
         }
-    } else if m & HEAP_XMIN_FROZEN != HEAP_XMIN_FROZEN && snap.xid_in_snapshot(t.xmin) {
+    } else if m & HEAP_XMIN_FROZEN != HEAP_XMIN_FROZEN && snap.xid_in_snapshot(c, t.xmin) {
         return Ok(false);
     }
     // xmin is committed and visible to us.
@@ -456,12 +456,12 @@ pub fn satisfies_mvcc(t: &HeapTuple, snap: &Snapshot, x: &Transaction) -> Result
         if x.is_current(t.xmax) {
             return Ok(t.cmax(x) >= snap.curcid);
         }
-        if snap.xid_in_snapshot(t.xmax) {
+        if snap.xid_in_snapshot(c, t.xmax) {
             return Ok(true);
         }
         return Ok(!c.xid_did_commit(t.xmax)?); // aborted or crashed deleter
     }
-    Ok(snap.xid_in_snapshot(t.xmax))
+    Ok(snap.xid_in_snapshot(c, t.xmax))
 }
 
 /// Why an update or delete could not go ahead (upstream `TM_Result`
