@@ -228,3 +228,77 @@ with w as (select i, sum(i) over (order by i) cs from t) select * from w where c
 select i, row_number() over (order by i) from t where i < 3 union all select i, rank() over (order by i desc) from t where i > 8 order by 1, 2;
 select (select max(i) over () from e), (select row_number() over () from (values (1)) v);
 select i, (select sum(x) over () from (values (1), (2)) v(x) limit 1) from t where i = 1;
+-- in_range over numeric types (window.sql's numerics)
+create table numerics (id int, f_float4 float4, f_float8 float8, f_numeric numeric);
+insert into numerics values (0, '-infinity', '-infinity', '-infinity'), (1, -3, -3, -3),
+  (2, -1, -1, -1), (3, 0, 0, 0), (4, 1.1, 1.1, 1.1), (5, 1.12, 1.12, 1.12), (6, 2, 2, 2),
+  (7, 100, 100, 100), (8, 'infinity', 'infinity', 'infinity'), (9, 'NaN', 'NaN', 'NaN');
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 1 preceding and 1 following) order by id;
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 1 preceding and 1.1::float4 following) order by id;
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 'inf' preceding and 'inf' following) order by id;
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 'inf' preceding and 'inf' preceding) order by id;
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 'inf' following and 'inf' following) order by id;
+select id, f_float4, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float4 range between 1.1 preceding and 'NaN' following) order by id;
+select id, f_float8, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float8 range between 1 preceding and 1 following) order by id;
+select id, f_float8, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float8 desc range between 1 preceding and 1.1::float8 following) order by id;
+select id, f_float8, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float8 range between 'inf' preceding and 'inf' following) order by id;
+select id, f_float8, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float8 nulls first range between 'inf' following and 'inf' following) order by id;
+select id, f_float8, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_float8 range between 1.1 preceding and 'NaN' following) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric range between 1 preceding and 1 following) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric range between 1 preceding and 1.1::numeric following) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric range between 1 preceding and 1.1::float8 following) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric desc range between 'inf' preceding and 'inf' following) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric range between 'inf' preceding and 'inf' preceding) order by id;
+select id, f_numeric, first_value(id) over w, last_value(id) over w from numerics window w as (order by f_numeric range between 1.1 preceding and 'NaN' following) order by id;
+select id, f_numeric, sum(f_numeric) over (order by f_numeric rows between 1 preceding and 1 following), avg(f_float8) over (order by id rows between 1 preceding and 1 following) from numerics order by id;
+-- in_range over time, interval, timestamp
+create table datetimes (id int, f_time time, f_interval interval, f_timestamp timestamp);
+insert into datetimes values (0, '10:00', '-infinity', '-infinity'), (1, '11:00', '1 year', '2000-10-19 10:23:54'),
+  (2, '12:00', '2 years', '2001-10-19 10:23:54'), (3, '13:00', '3 years', '2001-10-19 10:23:54'),
+  (4, '14:00', '4 years', '2002-10-19 10:23:54'), (5, '15:00', '5 years', '2003-10-19 10:23:54'),
+  (6, '15:00', '5 years', '2004-10-19 10:23:54'), (7, '17:00', '7 years', '2005-10-19 10:23:54'),
+  (8, '18:00', '8 years', '2006-10-19 10:23:54'), (9, '19:00', '9 years', '2007-10-19 10:23:54'),
+  (10, '20:00', '10 years', '2008-10-19 10:23:54'), (11, '21:00', 'infinity', 'infinity');
+select id, f_time, first_value(id) over w, last_value(id) over w from datetimes window w as (order by f_time, id rows between 1 preceding and 1 following) order by id;
+select id, f_time, first_value(id) over w, last_value(id) over w from datetimes window w as (order by f_time range between '70 min'::interval preceding and '2 hours'::interval following) order by id;
+select id, f_time, count(*) over w from datetimes window w as (order by f_time desc range between '70 min' preceding and '2 hours' following) order by id;
+select id, f_time, count(*) over w from datetimes window w as (order by f_time desc range between '-70 min' preceding and '2 hours' following) order by id;
+select id, f_time, count(*) over w from datetimes window w as (order by f_time range between 'infinity'::interval preceding and 'infinity'::interval following) order by id;
+select id, f_interval, count(*) over w from datetimes window w as (order by f_interval range between '1 year' preceding and '1 year' following) order by id;
+select id, f_interval, count(*) over w from datetimes window w as (order by f_interval desc range between '-1 year' preceding and '1 year' following) order by id;
+select id, f_timestamp, count(*) over w from datetimes window w as (order by f_timestamp range between '1 year' preceding and '1 year' following) order by id;
+select id, f_timestamp, count(*) over w from datetimes window w as (order by f_timestamp desc range between 'infinity'::interval preceding and '1 year' following) order by id;
+select id, f_timestamp, count(*) over w from datetimes window w as (order by f_timestamp range between 1 preceding and 2 following) order by id;
+select id, count(*) over w from datetimes window w as (order by id range between '1 year'::interval preceding and '2 years'::interval following) order by id;
+-- more placement errors and corner cases
+select rank() over (order by 1), count(*) from empsalary group by 1;
+select rank() over (order by rank() over (order by empno)) from empsalary;
+delete from empsalary where (rank() over (order by empno)) > 10;
+delete from empsalary returning rank() over (order by empno);
+select generate_series(1, 3) over () from empsalary;
+select * from rank() over (order by empno);
+select rank() over (partition by depname, order by empno) from empsalary;
+select sum(salary) over (rows between unbounded.x preceding and unbounded.x following) from empsalary, (values (1)) as unbounded(x);
+select empno, sum(salary) over (order by empno rows between 1 preceding and 1 following exclude ties), sum(salary) over (order by salary range between 300 preceding and 300 following exclude group) from empsalary order by empno;
+select depname, sum(sum(salary)) over (order by depname), count(*) over (), rank() over (order by count(*), depname) from empsalary group by depname order by depname;
+select depname, empno, sum(salary) over (partition by depname order by empno rows between 1 preceding and 1 following), sum(salary) over (order by empno) from empsalary order by depname, empno;
+select empno, row_number() over w, rank() over w, dense_rank() over w from empsalary window w as (order by empno range between 1 preceding and 1 following) order by empno;
+select empno, row_number() over w, count(*) over w from empsalary window w as (order by empno range between 1 preceding and 1 following) order by empno;
+select depname, max(empno) over (partition by depname), empno from empsalary where empno > (select min(empno) from empsalary) order by depname, empno;
+select empno, sum(salary) over (order by empno) from empsalary where false;
+select i, row_number() over (order by i), row_number() over (order by i desc) from t where i < 4 order by i;
+select distinct on (depname) depname, empno, rank() over (partition by depname order by salary desc, empno) from empsalary order by depname, salary desc, empno;
+select i, s, last_value(s) over (order by s rows between unbounded preceding and unbounded following), min(s) over (), max(s) over () from t order by i;
+select i, lag(i, 1, 'x') over (order by i) from t;
+select i, lag(i, 1, 1.5) over (order by i) from t order by i;
+select i, lead(s, 1, 0) over (order by i) from t;
+select x, count(*) over (order by x range between unbounded preceding and 1 preceding) from (values (1), (1), (2), (null), (null), (4)) v(x) order by x;
+select x, count(*) over (order by x nulls first range between 1 following and unbounded following) from (values (1), (1), (2), (null), (null), (4)) v(x) order by x;
+select x, count(*) over (order by x desc range between 1 preceding and 1 following exclude current row) from (values (1), (1), (2), (null), (null), (4)) v(x) order by x;
+select depname, rank() over (order by empno) from empsalary group by depname;
+select sum(salary), sum(sum(salary)) over (), count(*) over () from empsalary;
+select sum(salary) over (), max(salary) from empsalary;
+select i, (select max(i + x) over () from (values (1), (2)) v(x) limit 1) from t order by i;
+select i, sum((select 10)) over (order by i), rank() over (partition by (select t.g) order by i) from t order by i;
+select g, i, sum(i) over (partition by g order by i range between unbounded preceding and current row exclude current row) from t order by g, i;
+select i, count(*) over (order by i rows between current row and current row), first_value(i) over (order by i rows between current row and current row exclude current row) from t order by i;

@@ -504,6 +504,18 @@ impl ParseState<'_> {
                 a.location.0,
             ));
         }
+        if kind == "GROUP BY"
+            && self.has_window_funcs
+            && let Some(l) = super::agg::locate_windowfunc(&te.expr)
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WINDOWING_ERROR,
+                    "window functions are not allowed in %s", kind
+                ),
+                l,
+            ));
+        }
         Ok(())
     }
 
