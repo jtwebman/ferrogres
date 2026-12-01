@@ -1,0 +1,406 @@
+//! contrib/pg_trgm/trgm_op.c: trigram extraction, similarity and the
+//! operators. Assumes the C locale (a word is an ASCII alphanumeric run,
+//! lower-casing is ASCII), which is what the server runs with, and signed
+//! `char` (the reference platform; `GetDefaultCharSignedness()`).
+//! The GiST/GIN support functions are stubs: those AMs don't exist yet.
+
+use errors::{error, sqlstate};
+use types::{Builtin, Datum, Result};
+
+/// `trgm`: three bytes, compared as signed chars.
+type Trgm = [i8; 3];
+
+const LPADDING: usize = 2;
+const BOUND_LEFT: u8 = 1;
+const BOUND_RIGHT: u8 = 2;
+const CHECK_ONLY: u8 = 1;
+const STRICT: u8 = 2;
+
+// The GUC boot values are float literals widened to double.
+const DEFAULT_SIMILARITY: f64 = 0.3f32 as f64;
+const DEFAULT_WORD_SIMILARITY: f64 = 0.6f32 as f64;
+const DEFAULT_STRICT_WORD_SIMILARITY: f64 = 0.5f32 as f64;
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// Byte length of the (UTF-8) character starting at `s[0]`, clipped.
+fn mblen(s: &[u8]) -> usize {
+    let n = match s[0] {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    n.min(s.len())
+}
+
+/// `INIT/COMP/FIN_LEGACY_CRC32` (pg_crc.c): the reflected CRC-32 table
+/// driven MSB-first.
+fn legacy_crc32(data: &[u8]) -> u32 {
+    let table = |n: u32| {
+        (0..8).fold(n, |c, _| {
+            if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            }
+        })
+    };
+    let mut crc = !0u32;
+    for &b in data {
+        crc = table((crc >> 24) ^ b as u32) ^ (crc << 8);
+    }
+    !crc
+}
+
+/// `compact_trigram`: three single bytes as-is, else the low three bytes of
+/// the CRC (what `CPTRGM` copies on a little-endian machine).
+fn compact(s: &[u8]) -> Trgm {
+    if s.len() == 3 {
+        [s[0] as i8, s[1] as i8, s[2] as i8]
+    } else {
+        let c = legacy_crc32(s).to_le_bytes();
+        [c[0] as i8, c[1] as i8, c[2] as i8]
+    }
+}
+
+/// `make_trigrams`: trigrams of the padded word.
+fn make_trigrams(dst: &mut Vec<Trgm>, s: &[u8]) {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        starts.push(i);
+        i += mblen(&s[i..]);
+    }
+    starts.push(s.len());
+    for w in starts.windows(4) {
+        dst.push(compact(&s[w[0]..w[3]]));
+    }
+}
+
+/// `generate_trgm_only`: trigrams in order, with duplicates, and their
+/// word bounds.
+fn generate_only(s: &[u8]) -> (Vec<Trgm>, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut bounds = Vec::new();
+    let mut pos = 0;
+    while pos < s.len() {
+        // find_word
+        let Some(b) = s[pos..].iter().position(|&c| is_word(c)) else {
+            break;
+        };
+        let begin = pos + b;
+        let end = s[begin..]
+            .iter()
+            .position(|&c| !is_word(c))
+            .map_or(s.len(), |e| begin + e);
+        pos = end;
+        let mut buf = vec![b' '; LPADDING];
+        buf.extend(s[begin..end].to_ascii_lowercase());
+        buf.push(b' '); // RPADDING 1
+        let old = out.len();
+        make_trigrams(&mut out, &buf);
+        bounds.resize(out.len(), 0);
+        bounds[old] |= BOUND_LEFT;
+        bounds[out.len() - 1] |= BOUND_RIGHT;
+    }
+    (out, bounds)
+}
+
+/// `generate_trgm`: sorted, unique.
+fn sorted_unique(s: &[u8]) -> Vec<Trgm> {
+    let mut v = generate_only(s).0;
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn calcsml(count: usize, len1: usize, len2: usize) -> f32 {
+    count as f32 / (len1 + len2 - count) as f32
+}
+
+/// `cnt_sml`.
+fn cnt_sml(a: &[Trgm], b: &[Trgm]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            _ => {
+                i += 1;
+                j += 1;
+                count += 1;
+            }
+        }
+    }
+    calcsml(count, a.len(), b.len())
+}
+
+/// `iterate_word_similarity`.
+fn iterate_word_similarity(
+    trg2indexes: &[usize],
+    found: &[bool],
+    ulen1: usize,
+    len: usize,
+    flags: u8,
+    bounds: &[u8],
+    threshold: f64,
+) -> f32 {
+    let strict = flags & STRICT != 0;
+    let check = flags & CHECK_ONLY != 0;
+    let (mut ulen2, mut count) = (0usize, 0usize);
+    let mut lower: i64 = if strict { 0 } else { -1 };
+    let mut smlr_max = 0.0f32;
+    let mut lastpos = vec![-1i64; len];
+    for (i, &ti) in trg2indexes.iter().enumerate() {
+        if lower >= 0 || found[ti] {
+            if lastpos[ti] < 0 {
+                ulen2 += 1;
+                if found[ti] {
+                    count += 1;
+                }
+            }
+            lastpos[ti] = i as i64;
+        }
+        let at_upper = if strict {
+            bounds[i] & BOUND_RIGHT != 0
+        } else {
+            found[ti]
+        };
+        if !at_upper {
+            continue;
+        }
+        let upper = i as i64;
+        if lower == -1 {
+            lower = upper;
+            ulen2 = 1;
+        }
+        let mut smlr_cur = calcsml(count, ulen1, ulen2);
+        let (mut tmp_count, mut tmp_ulen2) = (count, ulen2);
+        let prev_lower = lower;
+        let mut tl = lower;
+        while tl <= upper {
+            if !strict || bounds[tl as usize] & BOUND_LEFT != 0 {
+                let tmp = calcsml(tmp_count, ulen1, tmp_ulen2);
+                if tmp > smlr_cur {
+                    smlr_cur = tmp;
+                    ulen2 = tmp_ulen2;
+                    lower = tl;
+                    count = tmp_count;
+                }
+                if check && smlr_cur as f64 >= threshold {
+                    break;
+                }
+            }
+            let tti = trg2indexes[tl as usize];
+            if lastpos[tti] == tl {
+                tmp_ulen2 -= 1;
+                if found[tti] {
+                    tmp_count -= 1;
+                }
+            }
+            tl += 1;
+        }
+        smlr_max = smlr_max.max(smlr_cur);
+        if check && smlr_max as f64 >= threshold {
+            break;
+        }
+        for tl in prev_lower..lower {
+            let tti = trg2indexes[tl as usize];
+            if lastpos[tti] == tl {
+                lastpos[tti] = -1;
+            }
+        }
+    }
+    smlr_max
+}
+
+/// `calc_word_similarity`.
+fn calc_word_similarity(s1: &[u8], s2: &[u8], flags: u8, threshold: f64) -> f32 {
+    let (trg1, _) = generate_only(s1);
+    let (trg2, bounds) = generate_only(s2);
+    let (len1, len2) = (trg1.len(), trg2.len());
+    // (trigram, index); the pattern's index is -1
+    let mut ptrg: Vec<(Trgm, i64)> = trg1.iter().map(|&t| (t, -1)).collect();
+    ptrg.extend(trg2.iter().enumerate().map(|(i, &t)| (t, i as i64)));
+    ptrg.sort_unstable();
+    let len = len1 + len2;
+    let mut trg2indexes = vec![0usize; len2];
+    let mut found = vec![false; len.max(1)];
+    let (mut ulen1, mut j) = (0, 0);
+    for i in 0..len {
+        if i > 0 && ptrg[i - 1].0 != ptrg[i].0 {
+            if found[j] {
+                ulen1 += 1;
+            }
+            j += 1;
+        }
+        if ptrg[i].1 >= 0 {
+            trg2indexes[ptrg[i].1 as usize] = j;
+        } else {
+            found[j] = true;
+        }
+    }
+    if found[j] {
+        ulen1 += 1;
+    }
+    iterate_word_similarity(&trg2indexes, &found, ulen1, len, flags, &bounds, threshold)
+}
+
+fn txt(d: &Datum) -> &[u8] {
+    d.as_bytes()
+}
+fn f4(v: f32) -> Result<Datum> {
+    Ok(Datum::from_f32(v))
+}
+fn boolean(b: bool) -> Result<Datum> {
+    Ok(Datum::from_bool(b))
+}
+
+fn similarity(a: &[Datum]) -> f32 {
+    cnt_sml(&sorted_unique(txt(&a[0])), &sorted_unique(txt(&a[1])))
+}
+
+/// word similarity of pattern `a[0]` in text `a[1]` (`swap`: the
+/// commutator operators).
+fn word_sim(a: &[Datum], flags: u8, swap: bool, threshold: f64) -> f32 {
+    let (p, t) = if swap { (&a[1], &a[0]) } else { (&a[0], &a[1]) };
+    calc_word_similarity(txt(p), txt(t), flags, threshold)
+}
+
+fn show_trgm(a: &[Datum]) -> Result<Datum> {
+    let items = sorted_unique(txt(&a[0]))
+        .into_iter()
+        .map(|t| {
+            let t = t.map(|c| c as u8);
+            // multibyte database: unprintable trigrams show as hex
+            let printable = t.iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ');
+            Some(if printable {
+                t.to_vec()
+            } else {
+                let v = (t[0] as u32) << 16 | (t[1] as u32) << 8 | t[2] as u32;
+                format!("0x{v:06x}").into_bytes()
+            })
+        })
+        .collect();
+    types::regexp::text_array(items)
+}
+
+fn unsupported(_: &[Datum]) -> Result<Datum> {
+    Err(error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "pg_trgm index support is not supported yet"
+    ))
+}
+
+macro_rules! dist {
+    ($name:ident, $flags:expr, $swap:expr) => {
+        fn $name(a: &[Datum]) -> Result<Datum> {
+            f4((1.0 - word_sim(a, $flags, $swap, 0.0) as f64) as f32)
+        }
+    };
+}
+dist!(word_dist, 0, false);
+dist!(word_dist_comm, 0, true);
+dist!(strict_dist, STRICT, false);
+dist!(strict_dist_comm, STRICT, true);
+
+pub fn lookup(symbol: &str) -> Option<Builtin> {
+    Some(match symbol {
+        "show_trgm" => show_trgm,
+        "similarity" => |a| f4(similarity(a)),
+        "word_similarity" => |a| f4(word_sim(a, 0, false, 0.0)),
+        "strict_word_similarity" => |a| f4(word_sim(a, STRICT, false, 0.0)),
+        "similarity_dist" => |a| f4((1.0 - similarity(a) as f64) as f32),
+        "word_similarity_dist_op" => word_dist,
+        "word_similarity_dist_commutator_op" => word_dist_comm,
+        "strict_word_similarity_dist_op" => strict_dist,
+        "strict_word_similarity_dist_commutator_op" => strict_dist_comm,
+        // the gtrgm type and GiST/GIN support (the AMs don't exist yet)
+        "gtrgm_in"
+        | "gtrgm_out"
+        | "gtrgm_consistent"
+        | "gtrgm_distance"
+        | "gtrgm_compress"
+        | "gtrgm_decompress"
+        | "gtrgm_penalty"
+        | "gtrgm_picksplit"
+        | "gtrgm_union"
+        | "gtrgm_same"
+        | "gin_extract_value_trgm"
+        | "gin_extract_query_trgm"
+        | "gin_trgm_consistent"
+        | "gin_trgm_triconsistent" => unsupported,
+        _ => return None,
+    })
+}
+
+/// A function of its arguments and a threshold GUC's value.
+pub type ThresholdFn = fn(&[Datum], f64) -> Result<Datum>;
+
+/// The functions that read a threshold GUC (the caller has the session):
+/// `(GUC name, boot value, function)`. `show_limit` returns the threshold.
+pub fn guc_fn(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
+    const S: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
+    const W: (&str, f64) = ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY);
+    const X: (&str, f64) = (
+        "pg_trgm.strict_word_similarity_threshold",
+        DEFAULT_STRICT_WORD_SIMILARITY,
+    );
+    const CS: u8 = CHECK_ONLY | STRICT;
+    let ((n, d), f): ((&str, f64), ThresholdFn) = match symbol {
+        "show_limit" => (S, |_, t| f4(t as f32)),
+        "similarity_op" => (S, |a, t| boolean(similarity(a) as f64 >= t)),
+        "word_similarity_op" => (W, |a, t| {
+            boolean(word_sim(a, CHECK_ONLY, false, t) as f64 >= t)
+        }),
+        "word_similarity_commutator_op" => (W, |a, t| {
+            boolean(word_sim(a, CHECK_ONLY, true, t) as f64 >= t)
+        }),
+        "strict_word_similarity_op" => (X, |a, t| boolean(word_sim(a, CS, false, t) as f64 >= t)),
+        "strict_word_similarity_commutator_op" => {
+            (X, |a, t| boolean(word_sim(a, CS, true, t) as f64 >= t))
+        }
+        _ => return None,
+    };
+    Some((n, d, f))
+}
+
+/// `set_limit`'s GUC and boot value.
+pub const SET_LIMIT_GUC: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> Datum {
+        Datum::from_bytes(s.as_bytes())
+    }
+    fn show(s: &str) -> Vec<String> {
+        sorted_unique(s.as_bytes())
+            .iter()
+            .map(|t| String::from_utf8_lossy(&t.map(|c| c as u8)).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn trigrams() {
+        assert_eq!(show("a b"), ["  a", "  b", " a ", " b "]);
+        assert!(show("").is_empty());
+        assert!(show("(*&^$@%@").is_empty());
+        assert_eq!(show("Cat"), ["  c", " ca", "at ", "cat"]);
+    }
+
+    #[test]
+    fn similarities() {
+        assert_eq!(similarity(&[t("word"), t("word")]), 1.0);
+        assert_eq!(word_sim(&[t("word"), t("two words")], 0, false, 0.0), 0.8);
+        assert!(word_sim(&[t("word"), t("two words")], STRICT, false, 0.0) < 0.8);
+        assert_eq!(legacy_crc32(b""), 0);
+    }
+}
