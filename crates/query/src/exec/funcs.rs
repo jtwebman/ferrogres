@@ -26,6 +26,9 @@ pub struct FnCx<'a, 'b> {
     pub variadic: bool,
     /// The call's input collation (`PG_GET_COLLATION`).
     pub collation: Oid,
+    /// The FROM item's column definition list (name, type, typmod) when
+    /// the function returns `record`.
+    pub coldefs: &'a [(String, Oid, i32)],
 }
 
 impl<'b> FnCx<'_, 'b> {
@@ -40,7 +43,7 @@ impl<'b> FnCx<'_, 'b> {
 
     /// A variadic "any" call's arguments from `first` on: with `VARIADIC`
     /// the array's elements and their type, `None` if the array is NULL.
-    fn variadic_args(&self, a: &[Option<Datum>], first: usize) -> Result<Option<(Row, Vec<Oid>)>> {
+    pub(super) fn variadic_args(&self, a: &[Option<Datum>], first: usize) -> Result<Option<(Row, Vec<Oid>)>> {
         if !self.variadic {
             return Ok(Some((a[first..].to_vec(), self.argtypes[first..].to_vec())));
         }
@@ -412,6 +415,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))
                 .or_else(|| super::tsfuncs::native(prosrc))
+                .or_else(|| super::jsonfuncs::native(prosrc))
                 .or_else(|| crate::ruleutils::native(prosrc));
         }
     })

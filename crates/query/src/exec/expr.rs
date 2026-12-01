@@ -180,6 +180,8 @@ pub struct SetCall {
     pub rettype: Oid,
     pub variadic: bool,
     pub collation: Oid,
+    /// The FROM item's column definition list (functions returning `record`).
+    pub coldefs: Vec<(String, Oid, i32)>,
 }
 
 impl SetCall {
@@ -208,6 +210,7 @@ impl SetCall {
             rettype: self.rettype,
             variadic: self.variadic,
             collation: self.collation,
+            coldefs: &self.coldefs,
         };
         f(&cx, &vals)
     }
@@ -429,6 +432,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
                 rettype: f.funcresulttype,
                 variadic: f.funcvariadic,
                 collation: f.inputcollid,
+                coldefs: Vec::new(),
             });
         }
         _ => {
@@ -447,6 +451,7 @@ pub fn compile_set_call(cat: &CatalogSnapshot, f: &FuncExpr, layout: &Layout) ->
         rettype: f.funcresulttype,
         variadic: f.funcvariadic,
         collation: f.inputcollid,
+        coldefs: Vec::new(),
     })
 }
 
@@ -1003,6 +1008,7 @@ impl ExprState {
                     rettype: n.rettype,
                     variadic: n.variadic,
                     collation: n.collation,
+                    coldefs: &[],
                 };
                 (n.f)(&cx, &vals)?
             }

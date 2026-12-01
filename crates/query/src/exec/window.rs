@@ -561,7 +561,7 @@ impl Part<'_, '_, '_> {
                 .iter()
                 .map(|e| e.eval(row, self.cx, None))
                 .collect::<Result<_>>()?;
-            a.advance(&mut c.state, &vals)?;
+            a.advance(&self.cx.io, &mut c.state, &vals)?;
         }
         c.upto = c.upto.max(tail);
         a.finish(c.state.clone())

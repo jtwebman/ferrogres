@@ -686,6 +686,7 @@ pub fn json_object_text(pairs: &[(String, Option<String>)]) -> String {
 }
 
 /// `json_agg` / `json_agg_strict` (`JSON_ARRAYAGG`) state.
+#[derive(Clone)]
 pub struct JsonAgg {
     pub buf: String,
     pub typ: crate::Oid,
@@ -725,6 +726,7 @@ impl JsonAgg {
 }
 
 /// `json_object_agg` and variants (`JSON_OBJECTAGG`) state.
+#[derive(Clone)]
 pub struct JsonObjectAgg {
     pub buf: String,
     pub key_typ: crate::Oid,
@@ -971,6 +973,7 @@ pub fn jsonb_object_from(pairs: Vec<(String, Option<String>)>) -> Result<Jv> {
 }
 
 /// `jsonb_agg` / `jsonb_agg_strict` state.
+#[derive(Clone)]
 pub struct JsonbAgg {
     pub b: Builder,
     pub typ: crate::Oid,
@@ -1000,6 +1003,7 @@ impl JsonbAgg {
 }
 
 /// `jsonb_object_agg` and variants state.
+#[derive(Clone)]
 pub struct JsonbObjectAgg {
     pub b: Builder,
     pub key_typ: crate::Oid,

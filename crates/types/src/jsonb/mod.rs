@@ -201,7 +201,7 @@ enum Frame {
 }
 
 /// `JsonbInState`: builds a value from begin/key/value/end calls.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Builder {
     stack: Vec<Frame>,
     pub result: Option<Jv>,

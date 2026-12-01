@@ -6,6 +6,7 @@ pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;
 pub mod funcs;
+pub mod jsonfuncs;
 pub(crate) mod hashjoin;
 mod indexscan;
 pub mod instr;
@@ -636,7 +637,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                     crate::nodes::Expr::Func(fe)
                         if fe.funcretset || expr::returns_rows(cat, fe)? =>
                     {
-                        FromCall::Set(expr::compile_set_call(cat, fe, &l)?)
+                        let mut c = expr::compile_set_call(cat, fe, &l)?;
+                        c.coldefs = f.coldefs.clone();
+                        FromCall::Set(c)
                     }
                     e => FromCall::Value(compile(cat, e, &l)?),
                 };
