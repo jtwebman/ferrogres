@@ -1,0 +1,342 @@
+//! One typed struct per catalog row, holding the columns we use. Field names
+//! are the upstream column names (src/include/catalog/pg_*.h); the loader
+//! finds each by name in the catalog's tuple descriptor, so order here
+//! doesn't matter. Columns that may be TOASTed (ACLs, options, node trees
+//! other than `adbin`, `prosqlbody`) are left out: deforming stops at the
+//! last column a struct names.
+
+use storage::Oid;
+use types::Datum;
+
+/// A catalog row type: its `pg_class.oid` and the columns it reads.
+pub trait Row: Sized {
+    const RELID: Oid;
+    const COLUMNS: &'static [&'static str];
+    /// Build from values in `COLUMNS` order. `Err` names the column that
+    /// was NULL (or malformed) but shouldn't be.
+    fn from_values(v: &[Option<Datum>]) -> Result<Self, &'static str>;
+}
+
+/// A column value as a Rust type. `None` = NULL or malformed.
+pub trait FromDatum: Sized {
+    fn from_datum(d: Option<&Datum>) -> Option<Self>;
+}
+
+impl<T: FromDatum> FromDatum for Option<T> {
+    fn from_datum(d: Option<&Datum>) -> Option<Self> {
+        match d {
+            None => Some(None),
+            Some(_) => T::from_datum(d).map(Some),
+        }
+    }
+}
+
+macro_rules! scalar {
+    ($($t:ty => $as:ident),*) => {$(
+        impl FromDatum for $t {
+            fn from_datum(d: Option<&Datum>) -> Option<$t> {
+                match d? { Datum::ByVal(_) => Some(d?.$as()), Datum::ByRef(_) => None }
+            }
+        }
+    )*};
+}
+// u32 covers oid, regproc, xid; u8 is "char".
+scalar!(bool => as_bool, u8 => as_char, i16 => as_i16, i32 => as_i32, u32 => as_oid, f32 => as_f32);
+
+/// `name` (NUL-padded to 64 bytes) or `text`.
+impl FromDatum for String {
+    fn from_datum(d: Option<&Datum>) -> Option<String> {
+        let Datum::ByRef(b) = d? else { return None };
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Some(String::from_utf8_lossy(&b[..end]).into_owned())
+    }
+}
+
+impl FromDatum for Datum {
+    fn from_datum(d: Option<&Datum>) -> Option<Datum> {
+        d.cloned()
+    }
+}
+
+/// Array element types: `typlen` and `typalign`.
+pub trait Elem: FromDatum {
+    const LEN: i16;
+    const ALIGN: u8;
+}
+impl Elem for u32 {
+    const LEN: i16 = 4;
+    const ALIGN: u8 = b'i';
+}
+impl Elem for i16 {
+    const LEN: i16 = 2;
+    const ALIGN: u8 = b's';
+}
+impl Elem for u8 {
+    const LEN: i16 = 1;
+    const ALIGN: u8 = b'c';
+}
+
+/// 1-D arrays without NULLs (`oidvector`, `int2vector`, `oid[]`, `int2[]`,
+/// `"char"[]`).
+impl<T: Elem> FromDatum for Vec<T> {
+    fn from_datum(d: Option<&Datum>) -> Option<Vec<T>> {
+        let Datum::ByRef(b) = d? else { return None };
+        array_elems(b, T::LEN, T::ALIGN)?
+            .iter()
+            .map(|e| T::from_datum(e.as_ref()))
+            .collect()
+    }
+}
+
+/// The elements of an array value (`Datum::ByRef` bytes, i.e. without the
+/// varlena header), flattened. `None` if malformed. Matches the layout in
+/// src/include/utils/array.h: `ndim`, `dataoffset` (0 = no null bitmap),
+/// `elemtype`, `dims[ndim]`, `lbounds[ndim]`, null bitmap, then the data at
+/// `ARR_DATA_OFFSET`, each element aligned to `align`. Offsets in the header
+/// count from the 4-byte varlena header we no longer have.
+pub fn array_elems(b: &[u8], len: i16, align: u8) -> Option<Vec<Option<Datum>>> {
+    const HDR: usize = 4; // the varlena header the offsets include
+    let word = |off: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(
+            b.get(off - HDR..off - HDR + 4)?.try_into().ok()?,
+        ))
+    };
+    let ndim = usize::try_from(word(4)?).ok()?;
+    let dataoffset = usize::try_from(word(8)?).ok()?;
+    if ndim > 6 {
+        return None; // MAXDIM
+    }
+    let mut n: usize = if ndim == 0 { 0 } else { 1 };
+    for i in 0..ndim {
+        n = n.checked_mul(usize::try_from(word(16 + 4 * i)?).ok()?)?;
+    }
+    let bitmap = 16 + 8 * ndim;
+    let mut off = if dataoffset != 0 {
+        dataoffset
+    } else {
+        bitmap.next_multiple_of(8)
+    };
+    let a = match align {
+        b's' => 2,
+        b'i' => 4,
+        b'd' => 8,
+        _ => 1,
+    };
+    let mut out = Vec::with_capacity(n.min(b.len()));
+    for i in 0..n {
+        if dataoffset != 0 && b.get(bitmap - HDR + i / 8)? & (1 << (i % 8)) == 0 {
+            out.push(None);
+            continue;
+        }
+        off = off.next_multiple_of(a);
+        let rest = b.get(off - HDR..)?;
+        let (d, size) = match len {
+            1 | 2 | 4 | 8 => {
+                let mut w = [0u8; 8];
+                w[..len as usize].copy_from_slice(rest.get(..len as usize)?);
+                (Datum::ByVal(u64::from_le_bytes(w)), len as usize)
+            }
+            -1 => {
+                let (p, size) = types::varlena::decode(rest).ok()?;
+                (Datum::from_bytes(p), size)
+            }
+            _ if len > 0 => (Datum::from_bytes(rest.get(..len as usize)?), len as usize),
+            _ => return None,
+        };
+        off += size;
+        out.push(Some(d));
+    }
+    Some(out)
+}
+
+macro_rules! catalog_row {
+    ($(#[$m:meta])* $name:ident = $relid:expr; { $($f:ident: $t:ty),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name { $(pub $f: $t),* }
+        impl Row for $name {
+            const RELID: Oid = $relid;
+            const COLUMNS: &'static [&'static str] = &[$(stringify!($f)),*];
+            fn from_values(v: &[Option<Datum>]) -> Result<Self, &'static str> {
+                let mut it = v.iter();
+                Ok($name {$(
+                    $f: FromDatum::from_datum(it.next().and_then(|d| d.as_ref()))
+                        .ok_or(stringify!($f))?
+                ),*})
+            }
+        }
+    };
+}
+
+catalog_row!(/// `pg_database` (shared).
+PgDatabase = 1262; {
+    oid: Oid, datname: String, datdba: Oid, encoding: i32, datlocprovider: u8,
+    datistemplate: bool, datallowconn: bool, datconnlimit: i32, dattablespace: Oid,
+    datcollate: String, datctype: String,
+});
+
+catalog_row!(/// `pg_authid` (shared). `rolpassword` is left out on purpose.
+PgAuthid = 1260; {
+    oid: Oid, rolname: String, rolsuper: bool, rolinherit: bool, rolcreaterole: bool,
+    rolcreatedb: bool, rolcanlogin: bool, rolreplication: bool, rolbypassrls: bool,
+    rolconnlimit: i32,
+});
+
+catalog_row!(/// `pg_namespace`.
+PgNamespace = 2615; { oid: Oid, nspname: String, nspowner: Oid });
+
+catalog_row!(/// `pg_class`.
+PgClass = 1259; {
+    oid: Oid, relname: String, relnamespace: Oid, reltype: Oid, reloftype: Oid,
+    relowner: Oid, relam: Oid, relfilenode: Oid, reltablespace: Oid, relpages: i32,
+    reltuples: f32, relallvisible: i32, relallfrozen: i32, reltoastrelid: Oid,
+    relhasindex: bool, relisshared: bool, relpersistence: u8, relkind: u8,
+    relnatts: i16, relchecks: i16, relhasrules: bool, relhastriggers: bool,
+    relhassubclass: bool, relrowsecurity: bool, relforcerowsecurity: bool,
+    relispopulated: bool, relreplident: u8, relispartition: bool, relrewrite: Oid,
+    relfrozenxid: u32, relminmxid: u32,
+});
+
+catalog_row!(/// `pg_attribute`. `attmissingval` is the raw one-element array; see
+/// [`PgAttribute::missing_value`].
+PgAttribute = 1249; {
+    attrelid: Oid, attname: String, atttypid: Oid, attlen: i16, attnum: i16,
+    atttypmod: i32, attndims: i16, attbyval: bool, attalign: u8, attstorage: u8,
+    attcompression: u8, attnotnull: bool, atthasdef: bool, atthasmissing: bool,
+    attidentity: u8, attgenerated: u8, attisdropped: bool, attislocal: bool,
+    attinhcount: i16, attcollation: Oid, attmissingval: Option<Datum>,
+});
+
+impl PgAttribute {
+    /// The value to use when a tuple is shorter than this column
+    /// (`atthasmissing`), else `None` (NULL). Matches heaptuple.c
+    /// `getmissingattr`.
+    pub fn missing_value(&self) -> Option<Datum> {
+        if !self.atthasmissing {
+            return None;
+        }
+        let Some(Datum::ByRef(b)) = &self.attmissingval else {
+            return None;
+        };
+        array_elems(b, self.attlen, self.attalign)?
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// The storage descriptor entry for deforming.
+    pub fn attr(&self) -> storage::Attr {
+        storage::Attr {
+            name: self.attname.clone(),
+            typid: self.atttypid,
+            len: self.attlen,
+            byval: self.attbyval,
+            align: self.attalign,
+            storage: self.attstorage,
+        }
+    }
+}
+
+catalog_row!(/// `pg_type`. Domain defaults (`typdefaultbin`) are left out.
+PgType = 1247; {
+    oid: Oid, typname: String, typnamespace: Oid, typowner: Oid, typlen: i16,
+    typbyval: bool, typtype: u8, typcategory: u8, typispreferred: bool,
+    typisdefined: bool, typdelim: u8, typrelid: Oid, typsubscript: Oid, typelem: Oid,
+    typarray: Oid, typinput: Oid, typoutput: Oid, typreceive: Oid, typsend: Oid,
+    typmodin: Oid, typmodout: Oid, typanalyze: Oid, typalign: u8, typstorage: u8,
+    typnotnull: bool, typbasetype: Oid, typtypmod: i32, typndims: i32, typcollation: Oid,
+});
+
+catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `proargnames`, `proargdefaults`
+/// (named and defaulted calls need them) and `prosqlbody` are not kept.
+PgProc = 1255; {
+    oid: Oid, proname: String, pronamespace: Oid, proowner: Oid, prolang: Oid,
+    procost: f32, prorows: f32, provariadic: Oid, prosupport: Oid, prokind: u8,
+    prosecdef: bool, proleakproof: bool, proisstrict: bool, proretset: bool,
+    provolatile: u8, proparallel: u8, pronargs: i16, pronargdefaults: i16,
+    prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
+    proargmodes: Option<Vec<u8>>, prosrc: String,
+});
+
+catalog_row!(/// `pg_operator`.
+PgOperator = 2617; {
+    oid: Oid, oprname: String, oprnamespace: Oid, oprowner: Oid, oprkind: u8,
+    oprcanmerge: bool, oprcanhash: bool, oprleft: Oid, oprright: Oid, oprresult: Oid,
+    oprcom: Oid, oprnegate: Oid, oprcode: Oid, oprrest: Oid, oprjoin: Oid,
+});
+
+catalog_row!(/// `pg_cast`.
+PgCast = 2605; {
+    oid: Oid, castsource: Oid, casttarget: Oid, castfunc: Oid, castcontext: u8,
+    castmethod: u8,
+});
+
+catalog_row!(/// `pg_attrdef`. `adbin` is the `nodeToString` text of the default
+/// expression; parsing it (readfuncs.c) is the analyzer's job.
+PgAttrdef = 2604; { oid: Oid, adrelid: Oid, adnum: i16, adbin: String });
+
+catalog_row!(/// `pg_constraint`, without the expression (`conbin`) and FK details.
+PgConstraint = 2606; {
+    oid: Oid, conname: String, connamespace: Oid, contype: u8, condeferrable: bool,
+    condeferred: bool, conenforced: bool, convalidated: bool, conrelid: Oid,
+    contypid: Oid, conindid: Oid, conparentid: Oid, confrelid: Oid, conislocal: bool,
+    coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>,
+});
+
+catalog_row!(/// `pg_collation`.
+PgCollation = 3456; {
+    oid: Oid, collname: String, collnamespace: Oid, collowner: Oid, collprovider: u8,
+    collisdeterministic: bool, collencoding: i32, collcollate: Option<String>,
+    collctype: Option<String>, colllocale: Option<String>,
+});
+
+catalog_row!(/// `pg_am`.
+PgAm = 2601; { oid: Oid, amname: String, amhandler: Oid, amtype: u8 });
+
+catalog_row!(/// `pg_opclass`.
+PgOpclass = 2616; {
+    oid: Oid, opcmethod: Oid, opcname: String, opcnamespace: Oid, opcowner: Oid,
+    opcfamily: Oid, opcintype: Oid, opcdefault: bool, opckeytype: Oid,
+});
+
+catalog_row!(/// `pg_opfamily`.
+PgOpfamily = 2753; {
+    oid: Oid, opfmethod: Oid, opfname: String, opfnamespace: Oid, opfowner: Oid,
+});
+
+catalog_row!(/// `pg_amop`.
+PgAmop = 2602; {
+    oid: Oid, amopfamily: Oid, amoplefttype: Oid, amoprighttype: Oid, amopstrategy: i16,
+    amoppurpose: u8, amopopr: Oid, amopmethod: Oid, amopsortfamily: Oid,
+});
+
+catalog_row!(/// `pg_amproc`.
+PgAmproc = 2603; {
+    oid: Oid, amprocfamily: Oid, amproclefttype: Oid, amprocrighttype: Oid,
+    amprocnum: i16, amproc: Oid,
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An `int2[]` with a NULL, as `'{1,NULL,3}'::int2[]` is laid out.
+    #[test]
+    fn array_with_nulls() {
+        let mut b = Vec::new();
+        for w in [1i32, 32, 21] {
+            b.extend(w.to_le_bytes()); // ndim, dataoffset, elemtype
+        }
+        b.extend(3i32.to_le_bytes()); // dims
+        b.extend(1i32.to_le_bytes()); // lbound
+        b.push(0b101); // null bitmap
+        b.extend([0; 7]); // pad to dataoffset 32 (28 without the header)
+        b.extend(1i16.to_le_bytes());
+        b.extend(3i16.to_le_bytes());
+        let e = array_elems(&b, 2, b's').unwrap();
+        let v: Vec<_> = e.iter().map(|d| d.as_ref().map(|d| d.as_i16())).collect();
+        assert_eq!(v, [Some(1), None, Some(3)]);
+        assert_eq!(Vec::<i16>::from_datum(Some(&Datum::from_bytes(b))), None);
+        assert_eq!(array_elems(&[1, 2], 2, b's'), None);
+    }
+}

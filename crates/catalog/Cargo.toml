@@ -1,0 +1,15 @@
+[package]
+name = "catalog"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+errors = { path = "../errors" }
+guc = { path = "../guc" }
+storage = { path = "../storage" }
+types = { path = "../types" }
+
+[lints]
+workspace = true

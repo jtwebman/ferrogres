@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "catalog"
+version = "0.1.0"
+dependencies = [
+ "errors",
+ "guc",
+ "storage",
+ "types",
+]
+
+[[package]]
 name = "errors"
 version = "0.1.0"
 

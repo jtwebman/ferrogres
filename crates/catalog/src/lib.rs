@@ -1,0 +1,660 @@
+//! System catalogs, loaded from a data folder into an immutable snapshot
+//! with the lookups upstream's syscaches (src/include/utils/syscache.h) and
+//! namespace.c give.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! let cluster = storage::Cluster::open("/path/to/data")?;
+//! let cat = Arc::new(catalog::CatalogSnapshot::load(&cluster, "postgres")?);
+//! let role = cat.authid_by_name("postgres").unwrap().oid;
+//! let path = cat.search_path("\"$user\", public", role, None)?;
+//! let relid = cat.range_var_get_relid(&path, None, None, "pg_class", false)?;
+//! let cols = cat.columns(relid.unwrap()); // pg_attribute rows, attnum > 0
+//! # Ok::<(), errors::PgError>(())
+//! ```
+//!
+//! # Snapshots
+//!
+//! [`CatalogSnapshot`] is plain data: the rows ([`Rows`]) plus indexes over
+//! them. There is no global state and nothing is invalidated in place. After
+//! DDL, build a new snapshot, either by reloading from disk or with
+//! `CatalogSnapshot::new(db, rows)` from edited rows, and swap the `Arc`.
+//! A [`SearchPath`] holds OIDs, so recompute it against the new snapshot.
+//!
+//! # Not here yet
+//!
+//! No ACL checks (every lookup acts as superuser), no temp namespace of our
+//! own (callers pass the session's, if any), no TOAST (a TOASTed column we
+//! read is an error, so we read only short columns).
+
+mod namespace;
+mod rows;
+
+pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
+pub use rows::*;
+
+use errors::{Result, error, sqlstate};
+use std::collections::HashMap;
+use std::hash::Hash;
+use storage::{Attr, Cluster, Db, Oid, RelFileLocator, bootstrap};
+use types::{Builtin, Datum, TypeIo};
+
+/// `pg_language.oid` of `internal`.
+pub const INTERNAL_LANGUAGE_ID: Oid = 12;
+/// `pg_namespace.oid` of `pg_catalog`.
+pub const PG_CATALOG_NAMESPACE: Oid = 11;
+
+/// All the catalog rows a snapshot is built from.
+#[derive(Clone, Debug, Default)]
+pub struct Rows {
+    pub database: Vec<PgDatabase>,
+    pub authid: Vec<PgAuthid>,
+    pub namespace: Vec<PgNamespace>,
+    pub class: Vec<PgClass>,
+    pub attribute: Vec<PgAttribute>,
+    pub typ: Vec<PgType>,
+    pub proc: Vec<PgProc>,
+    pub operator: Vec<PgOperator>,
+    pub cast: Vec<PgCast>,
+    pub attrdef: Vec<PgAttrdef>,
+    pub constraint: Vec<PgConstraint>,
+    pub collation: Vec<PgCollation>,
+    pub am: Vec<PgAm>,
+    pub opclass: Vec<PgOpclass>,
+    pub opfamily: Vec<PgOpfamily>,
+    pub amop: Vec<PgAmop>,
+    pub amproc: Vec<PgAmproc>,
+}
+
+type Ix<K> = HashMap<K, usize>;
+type Multi<K> = HashMap<K, Vec<usize>>;
+
+/// The catalogs of one database (plus the shared ones), indexed.
+/// Every index maps a syscache key to positions in [`Rows`].
+pub struct CatalogSnapshot {
+    /// The database this snapshot is for.
+    pub db: Db,
+    pub rows: Rows,
+    database_oid: Ix<Oid>,
+    database_name: Ix<String>,
+    auth_oid: Ix<Oid>,
+    auth_name: Ix<String>,
+    nsp_oid: Ix<Oid>,
+    nsp_name: Ix<String>,
+    rel_oid: Ix<Oid>,
+    rel_name_nsp: Ix<(String, Oid)>,
+    /// `attrelid` → attributes sorted by `attnum` (system columns first).
+    att_rel: Multi<Oid>,
+    type_oid: Ix<Oid>,
+    type_name_nsp: Ix<(String, Oid)>,
+    proc_oid: Ix<Oid>,
+    /// `proname` → procs in PROCNAMEARGSNSP order (args, then namespace).
+    proc_name: Multi<String>,
+    oper_oid: Ix<Oid>,
+    /// `oprname` → operators in OPERNAMENSP order (left, right, namespace).
+    oper_name: Multi<String>,
+    oper_key: Ix<(String, Oid, Oid, Oid)>,
+    cast_key: Ix<(Oid, Oid)>,
+    attrdef_key: Ix<(Oid, i16)>,
+    con_oid: Ix<Oid>,
+    con_rel: Multi<Oid>,
+    coll_oid: Ix<Oid>,
+    coll_key: Ix<(String, i32, Oid)>,
+    am_oid: Ix<Oid>,
+    am_name: Ix<String>,
+    opc_oid: Ix<Oid>,
+    opc_key: Ix<(Oid, String, Oid)>,
+    opf_oid: Ix<Oid>,
+    opf_key: Ix<(Oid, String, Oid)>,
+    amop_strategy: Ix<(Oid, Oid, Oid, i16)>,
+    amop_opr: Multi<Oid>,
+    amproc_num: Ix<(Oid, Oid, Oid, i16)>,
+    builtins: HashMap<Oid, Builtin>,
+    type_io: HashMap<Oid, TypeIo>,
+    io_procs: HashMap<Oid, Oid>,
+}
+
+fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
+    rows.iter().enumerate().map(|(i, r)| (key(r), i)).collect()
+}
+
+fn multi<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Multi<K> {
+    let mut m: Multi<K> = HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        m.entry(key(r)).or_default().push(i);
+    }
+    m
+}
+
+/// Read every visible row of a catalog. `desc` is its full descriptor;
+/// tuples are deformed only up to the last column `R` uses.
+fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) -> Result<Vec<R>> {
+    let idx = R::COLUMNS
+        .iter()
+        .map(|&col| {
+            desc.iter().position(|a| a.name == col).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_COLUMN,
+                    "column \"%s\" of relation \"%s\" does not exist", col, relname
+                )
+            })
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let prefix = &desc[..=idx.iter().copied().max().unwrap_or(0)];
+    let mut out = Vec::new();
+    for t in c.scan(loc)? {
+        let vals = t?.deform(prefix)?;
+        let picked: Vec<Option<Datum>> = idx.iter().map(|&i| vals[i].clone()).collect();
+        out.push(R::from_values(&picked).map_err(|col| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "unexpected null value in cached tuple for catalog %s column %s", relname, col
+            )
+        })?);
+    }
+    Ok(out)
+}
+
+impl CatalogSnapshot {
+    /// Load the catalogs of database `dbname` from a data folder.
+    pub fn load(c: &Cluster, dbname: &str) -> Result<CatalogSnapshot> {
+        let boot = |relid| bootstrap::desc(relid).expect("bootstrap catalog");
+        let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
+        let database: Vec<PgDatabase> = read(c, loc, &boot(bootstrap::PG_DATABASE), "pg_database")?;
+        let me = database
+            .iter()
+            .find(|d| d.datname == dbname)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_DATABASE,
+                    "database \"%s\" does not exist", dbname
+                )
+            })?;
+        let db = Db {
+            oid: me.oid,
+            tablespace: me.dattablespace,
+        };
+        // pg_class and pg_attribute are mapped and have bootstrap
+        // descriptors; every other catalog is found and described by them.
+        let loc = |relid, name| c.locator(Some(db), relid, name, 0, 0);
+        let class = read(
+            c,
+            loc(bootstrap::PG_CLASS, "pg_class")?,
+            &boot(bootstrap::PG_CLASS),
+            "pg_class",
+        )?;
+        let attribute = read(
+            c,
+            loc(bootstrap::PG_ATTRIBUTE, "pg_attribute")?,
+            &boot(bootstrap::PG_ATTRIBUTE),
+            "pg_attribute",
+        )?;
+        let mut rows = Rows {
+            database,
+            class,
+            attribute,
+            ..Rows::default()
+        };
+        let s = CatalogSnapshot::new(db, rows.clone());
+        fn get<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
+            let name = &s
+                .rel(R::RELID)
+                .ok_or_else(|| lookup_failed(R::RELID))?
+                .relname;
+            read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
+        }
+        rows.authid = get(c, &s)?;
+        rows.namespace = get(c, &s)?;
+        rows.typ = get(c, &s)?;
+        rows.proc = get(c, &s)?;
+        rows.operator = get(c, &s)?;
+        rows.cast = get(c, &s)?;
+        rows.attrdef = get(c, &s)?;
+        rows.constraint = get(c, &s)?;
+        rows.collation = get(c, &s)?;
+        rows.am = get(c, &s)?;
+        rows.opclass = get(c, &s)?;
+        rows.opfamily = get(c, &s)?;
+        rows.amop = get(c, &s)?;
+        rows.amproc = get(c, &s)?;
+        Ok(CatalogSnapshot::new(db, rows))
+    }
+
+    /// Index `rows`. Cheap enough (a few ms) to redo after each DDL.
+    pub fn new(db: Db, mut rows: Rows) -> CatalogSnapshot {
+        // The orders syscache lists come in (their index order).
+        rows.attribute.sort_by_key(|a| (a.attrelid, a.attnum));
+        // oidvector sorts by length first (btoidvectorcmp).
+        rows.proc.sort_by(|a, b| {
+            (a.proname.cmp(&b.proname))
+                .then(a.proargtypes.len().cmp(&b.proargtypes.len()))
+                .then_with(|| a.proargtypes.cmp(&b.proargtypes))
+                .then(a.pronamespace.cmp(&b.pronamespace))
+        });
+        rows.operator.sort_by(|a, b| {
+            let key = |o: &PgOperator| (o.oprleft, o.oprright, o.oprnamespace);
+            a.oprname.cmp(&b.oprname).then(key(a).cmp(&key(b)))
+        });
+        let r = &rows;
+
+        // Built-in function registry.
+        let builtins = r
+            .proc
+            .iter()
+            .filter(|p| p.prolang == INTERNAL_LANGUAGE_ID)
+            .filter_map(|p| Some((p.oid, types::builtin(&p.prosrc)?)))
+            .collect();
+        let io_key = |t: &PgType| (t.typinput, t.typoutput, t.typreceive, t.typsend);
+        let by_funcs: HashMap<_, TypeIo> = r
+            .typ
+            .iter()
+            .filter_map(|t| Some((io_key(t), types::type_io(t.oid)?)))
+            .collect();
+        let type_io: HashMap<Oid, TypeIo> = r
+            .typ
+            .iter()
+            .filter_map(|t| Some((t.oid, *by_funcs.get(&io_key(t))?)))
+            .collect();
+        let mut io_procs = HashMap::new();
+        for t in r.typ.iter().filter(|t| type_io.contains_key(&t.oid)) {
+            for f in [t.typinput, t.typoutput, t.typreceive, t.typsend] {
+                io_procs.insert(f, t.oid);
+            }
+        }
+
+        CatalogSnapshot {
+            db,
+            database_oid: ix(&r.database, |d| d.oid),
+            database_name: ix(&r.database, |d| d.datname.clone()),
+            auth_oid: ix(&r.authid, |a| a.oid),
+            auth_name: ix(&r.authid, |a| a.rolname.clone()),
+            nsp_oid: ix(&r.namespace, |n| n.oid),
+            nsp_name: ix(&r.namespace, |n| n.nspname.clone()),
+            rel_oid: ix(&r.class, |c| c.oid),
+            rel_name_nsp: ix(&r.class, |c| (c.relname.clone(), c.relnamespace)),
+            att_rel: multi(&r.attribute, |a| a.attrelid),
+            type_oid: ix(&r.typ, |t| t.oid),
+            type_name_nsp: ix(&r.typ, |t| (t.typname.clone(), t.typnamespace)),
+            proc_oid: ix(&r.proc, |p| p.oid),
+            proc_name: multi(&r.proc, |p| p.proname.clone()),
+            oper_oid: ix(&r.operator, |o| o.oid),
+            oper_name: multi(&r.operator, |o| o.oprname.clone()),
+            oper_key: ix(&r.operator, |o| {
+                (o.oprname.clone(), o.oprleft, o.oprright, o.oprnamespace)
+            }),
+            cast_key: ix(&r.cast, |c| (c.castsource, c.casttarget)),
+            attrdef_key: ix(&r.attrdef, |d| (d.adrelid, d.adnum)),
+            con_oid: ix(&r.constraint, |c| c.oid),
+            con_rel: multi(&r.constraint, |c| c.conrelid),
+            coll_oid: ix(&r.collation, |c| c.oid),
+            coll_key: ix(&r.collation, |c| {
+                (c.collname.clone(), c.collencoding, c.collnamespace)
+            }),
+            am_oid: ix(&r.am, |a| a.oid),
+            am_name: ix(&r.am, |a| a.amname.clone()),
+            opc_oid: ix(&r.opclass, |o| o.oid),
+            opc_key: ix(&r.opclass, |o| {
+                (o.opcmethod, o.opcname.clone(), o.opcnamespace)
+            }),
+            opf_oid: ix(&r.opfamily, |o| o.oid),
+            opf_key: ix(&r.opfamily, |o| {
+                (o.opfmethod, o.opfname.clone(), o.opfnamespace)
+            }),
+            amop_strategy: ix(&r.amop, |a| {
+                (
+                    a.amopfamily,
+                    a.amoplefttype,
+                    a.amoprighttype,
+                    a.amopstrategy,
+                )
+            }),
+            amop_opr: multi(&r.amop, |a| a.amopopr),
+            amproc_num: ix(&r.amproc, |a| {
+                (
+                    a.amprocfamily,
+                    a.amproclefttype,
+                    a.amprocrighttype,
+                    a.amprocnum,
+                )
+            }),
+            builtins,
+            type_io,
+            io_procs,
+            rows,
+        }
+    }
+
+    /// Where a relation's files are (`RelationInitPhysicalAddr`).
+    pub fn locator(&self, c: &Cluster, relid: Oid) -> Result<RelFileLocator> {
+        let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
+        let db = (!r.relisshared).then_some(self.db);
+        c.locator(db, r.oid, &r.relname, r.relfilenode, r.reltablespace)
+    }
+
+    /// The storage tuple descriptor: one entry per `attnum` 1..=relnatts,
+    /// dropped columns included (old tuples still hold them).
+    pub fn tuple_desc(&self, relid: Oid) -> Vec<Attr> {
+        self.columns(relid).iter().map(|a| a.attr()).collect()
+    }
+
+    // --- syscache lookups ---
+
+    pub fn database(&self, oid: Oid) -> Option<&PgDatabase> {
+        get(&self.rows.database, &self.database_oid, &oid)
+    }
+    pub fn database_by_name(&self, name: &str) -> Option<&PgDatabase> {
+        get(&self.rows.database, &self.database_name, name)
+    }
+    /// AUTHOID
+    pub fn authid(&self, oid: Oid) -> Option<&PgAuthid> {
+        get(&self.rows.authid, &self.auth_oid, &oid)
+    }
+    /// AUTHNAME
+    pub fn authid_by_name(&self, name: &str) -> Option<&PgAuthid> {
+        get(&self.rows.authid, &self.auth_name, name)
+    }
+    /// NAMESPACEOID
+    pub fn namespace(&self, oid: Oid) -> Option<&PgNamespace> {
+        get(&self.rows.namespace, &self.nsp_oid, &oid)
+    }
+    /// NAMESPACENAME (`get_namespace_oid` with `missing_ok`).
+    pub fn namespace_by_name(&self, name: &str) -> Option<&PgNamespace> {
+        get(&self.rows.namespace, &self.nsp_name, name)
+    }
+    /// RELOID
+    pub fn rel(&self, oid: Oid) -> Option<&PgClass> {
+        get(&self.rows.class, &self.rel_oid, &oid)
+    }
+    /// RELNAMENSP (`get_relname_relid`).
+    pub fn rel_by_name(&self, name: &str, nsp: Oid) -> Option<&PgClass> {
+        get(
+            &self.rows.class,
+            &self.rel_name_nsp,
+            &(name.to_owned(), nsp),
+        )
+    }
+    /// All `pg_attribute` rows of a relation by `attnum`, system columns
+    /// (negative `attnum`) first.
+    pub fn attributes(&self, relid: Oid) -> &[PgAttribute] {
+        match self.att_rel.get(&relid) {
+            Some(v) => &self.rows.attribute[v[0]..v[0] + v.len()],
+            None => &[],
+        }
+    }
+    /// The user columns (`attnum > 0`), dropped ones included.
+    pub fn columns(&self, relid: Oid) -> &[PgAttribute] {
+        let all = self.attributes(relid);
+        &all[all.partition_point(|a| a.attnum <= 0)..]
+    }
+    /// ATTNUM
+    pub fn attribute(&self, relid: Oid, attnum: i16) -> Option<&PgAttribute> {
+        self.attributes(relid).iter().find(|a| a.attnum == attnum)
+    }
+    /// ATTNAME
+    pub fn attribute_by_name(&self, relid: Oid, name: &str) -> Option<&PgAttribute> {
+        self.attributes(relid).iter().find(|a| a.attname == name)
+    }
+    /// A column's default (`pg_attrdef` by `adrelid, adnum`).
+    pub fn attrdef(&self, relid: Oid, attnum: i16) -> Option<&PgAttrdef> {
+        get(&self.rows.attrdef, &self.attrdef_key, &(relid, attnum))
+    }
+    /// TYPEOID
+    pub fn typ(&self, oid: Oid) -> Option<&PgType> {
+        get(&self.rows.typ, &self.type_oid, &oid)
+    }
+    /// TYPENAMENSP
+    pub fn typ_by_name(&self, name: &str, nsp: Oid) -> Option<&PgType> {
+        get(&self.rows.typ, &self.type_name_nsp, &(name.to_owned(), nsp))
+    }
+    /// PROCOID
+    pub fn proc(&self, oid: Oid) -> Option<&PgProc> {
+        get(&self.rows.proc, &self.proc_oid, &oid)
+    }
+    /// PROCNAMEARGSNSP list by name only, in index order.
+    pub fn procs_named(&self, name: &str) -> impl Iterator<Item = &PgProc> {
+        list(&self.rows.proc, &self.proc_name, name)
+    }
+    /// OPEROID
+    pub fn oper(&self, oid: Oid) -> Option<&PgOperator> {
+        get(&self.rows.operator, &self.oper_oid, &oid)
+    }
+    /// OPERNAMENSP
+    pub fn oper_by_key(&self, name: &str, left: Oid, right: Oid, nsp: Oid) -> Option<&PgOperator> {
+        let key = (name.to_owned(), left, right, nsp);
+        get(&self.rows.operator, &self.oper_key, &key)
+    }
+    /// OPERNAMENSP list by name only, in index order.
+    pub fn opers_named(&self, name: &str) -> impl Iterator<Item = &PgOperator> {
+        list(&self.rows.operator, &self.oper_name, name)
+    }
+    /// CASTSOURCETARGET
+    pub fn cast(&self, source: Oid, target: Oid) -> Option<&PgCast> {
+        get(&self.rows.cast, &self.cast_key, &(source, target))
+    }
+    /// CONSTROID
+    pub fn constraint(&self, oid: Oid) -> Option<&PgConstraint> {
+        get(&self.rows.constraint, &self.con_oid, &oid)
+    }
+    /// The constraints on a relation (by `conrelid`).
+    pub fn constraints_of(&self, relid: Oid) -> impl Iterator<Item = &PgConstraint> {
+        list(&self.rows.constraint, &self.con_rel, &relid)
+    }
+    /// COLLOID
+    pub fn collation(&self, oid: Oid) -> Option<&PgCollation> {
+        get(&self.rows.collation, &self.coll_oid, &oid)
+    }
+    /// COLLNAMEENCNSP (`encoding` -1 = usable with any encoding).
+    pub fn collation_by_name(&self, name: &str, encoding: i32, nsp: Oid) -> Option<&PgCollation> {
+        let key = (name.to_owned(), encoding, nsp);
+        get(&self.rows.collation, &self.coll_key, &key)
+    }
+    /// AMOID
+    pub fn am(&self, oid: Oid) -> Option<&PgAm> {
+        get(&self.rows.am, &self.am_oid, &oid)
+    }
+    /// AMNAME
+    pub fn am_by_name(&self, name: &str) -> Option<&PgAm> {
+        get(&self.rows.am, &self.am_name, name)
+    }
+    /// CLAOID
+    pub fn opclass(&self, oid: Oid) -> Option<&PgOpclass> {
+        get(&self.rows.opclass, &self.opc_oid, &oid)
+    }
+    /// CLAAMNAMENSP
+    pub fn opclass_by_name(&self, am: Oid, name: &str, nsp: Oid) -> Option<&PgOpclass> {
+        get(
+            &self.rows.opclass,
+            &self.opc_key,
+            &(am, name.to_owned(), nsp),
+        )
+    }
+    /// OPFAMILYOID
+    pub fn opfamily(&self, oid: Oid) -> Option<&PgOpfamily> {
+        get(&self.rows.opfamily, &self.opf_oid, &oid)
+    }
+    /// OPFAMILYAMNAMENSP
+    pub fn opfamily_by_name(&self, am: Oid, name: &str, nsp: Oid) -> Option<&PgOpfamily> {
+        get(
+            &self.rows.opfamily,
+            &self.opf_key,
+            &(am, name.to_owned(), nsp),
+        )
+    }
+    /// AMOPSTRATEGY
+    pub fn amop(&self, family: Oid, left: Oid, right: Oid, strategy: i16) -> Option<&PgAmop> {
+        let key = (family, left, right, strategy);
+        get(&self.rows.amop, &self.amop_strategy, &key)
+    }
+    /// AMOPOPID list by operator: every opfamily membership of `opr`.
+    pub fn amops_of(&self, opr: Oid) -> impl Iterator<Item = &PgAmop> {
+        list(&self.rows.amop, &self.amop_opr, &opr)
+    }
+    /// AMPROCNUM
+    pub fn amproc(&self, family: Oid, left: Oid, right: Oid, num: i16) -> Option<&PgAmproc> {
+        let key = (family, left, right, num);
+        get(&self.rows.amproc, &self.amproc_num, &key)
+    }
+
+    // --- built-in function registry ---
+
+    /// The Rust implementation of an internal-language function.
+    pub fn builtin(&self, proc: Oid) -> Option<Builtin> {
+        self.builtins.get(&proc).copied()
+    }
+
+    /// A type's I/O functions, if `types::type_io` implements the
+    /// `typinput`/`typoutput`/`typreceive`/`typsend` it uses.
+    pub fn type_io(&self, typ: Oid) -> Option<TypeIo> {
+        self.type_io.get(&typ).copied()
+    }
+
+    /// Internal-language functions with no Rust implementation yet (neither
+    /// a [`builtin`](Self::builtin) nor part of a [`type_io`](Self::type_io)).
+    pub fn unimplemented_builtins(&self) -> impl Iterator<Item = &PgProc> {
+        self.rows.proc.iter().filter(|p| {
+            p.prolang == INTERNAL_LANGUAGE_ID
+                && !self.builtins.contains_key(&p.oid)
+                && !self.io_procs.contains_key(&p.oid)
+        })
+    }
+
+    // --- type helpers (lsyscache.c, parse_coerce.c, indexcmds.c) ---
+
+    /// `getBaseType`: follow domains down to their base type.
+    pub fn base_type(&self, mut typ: Oid) -> Oid {
+        while let Some(t) = self.typ(typ).filter(|t| t.typtype == b'd') {
+            typ = t.typbasetype;
+        }
+        typ
+    }
+
+    /// `get_element_type`: the element type of a true array type, else 0.
+    pub fn element_type(&self, typ: Oid) -> Oid {
+        const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
+        match self.typ(typ) {
+            Some(t) if t.typelem != 0 && t.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER => t.typelem,
+            _ => 0,
+        }
+    }
+
+    /// `IsBinaryCoercible` (parse_coerce.c `IsBinaryCoercibleWithCast`).
+    pub fn is_binary_coercible(&self, src: Oid, target: Oid) -> bool {
+        use pseudo::*;
+        if src == target || matches!(target, ANY | ANYELEMENT | ANYCOMPATIBLE) {
+            return true;
+        }
+        let src = if src != 0 { self.base_type(src) } else { src };
+        if src == target {
+            return true;
+        }
+        let typtype = self.typ(src).map_or(0, |t| t.typtype);
+        let is_array = self.element_type(src) != 0;
+        let complex = |t: Oid| {
+            self.typ(self.base_type(t))
+                .is_some_and(|t| t.typtype == b'c')
+        };
+        let ok = match target {
+            ANYARRAY | ANYCOMPATIBLEARRAY => is_array,
+            ANYNONARRAY | ANYCOMPATIBLENONARRAY => !is_array,
+            ANYENUM => typtype == b'e',
+            ANYRANGE | ANYCOMPATIBLERANGE => typtype == b'r',
+            ANYMULTIRANGE | ANYCOMPATIBLEMULTIRANGE => typtype == b'm',
+            RECORD => complex(src),
+            RECORDARRAY => is_array && complex(self.element_type(src)),
+            _ => false,
+        };
+        ok || self
+            .cast(src, target)
+            .is_some_and(|c| c.castmethod == b'b' && c.castcontext == b'i')
+    }
+
+    /// `GetDefaultOpClass` (indexcmds.c): the default operator class of
+    /// access method `am` for `typ`: an exact match, else the one
+    /// binary-coercible match (a preferred type breaks ties, for varchar).
+    pub fn default_opclass(&self, typ: Oid, am: Oid) -> Result<Option<Oid>> {
+        let typ = self.base_type(typ);
+        let category = self.typ(typ).map_or(0, |t| t.typcategory);
+        let preferred = |t: Oid| {
+            self.typ(t)
+                .is_some_and(|t| t.typcategory == category && t.typispreferred)
+        };
+        let mut result = None;
+        let (mut nexact, mut ncompatible, mut ncompatiblepreferred) = (0, 0, 0);
+        for o in self
+            .rows
+            .opclass
+            .iter()
+            .filter(|o| o.opcmethod == am && o.opcdefault)
+        {
+            if o.opcintype == typ {
+                nexact += 1;
+                result = Some(o.oid);
+            } else if nexact == 0 && self.is_binary_coercible(typ, o.opcintype) {
+                if preferred(o.opcintype) {
+                    ncompatiblepreferred += 1;
+                    result = Some(o.oid);
+                } else if ncompatiblepreferred == 0 {
+                    ncompatible += 1;
+                    result = Some(o.oid);
+                }
+            }
+        }
+        if nexact > 1 {
+            let name = self.typ(typ).map_or(String::new(), |t| t.typname.clone());
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "there are multiple default operator classes for data type %s", name
+            ));
+        }
+        let unique = nexact == 1
+            || ncompatiblepreferred == 1
+            || (ncompatiblepreferred == 0 && ncompatible == 1);
+        Ok(result.filter(|_| unique))
+    }
+}
+
+/// Pseudo-type OIDs (pg_type.dat).
+pub mod pseudo {
+    use storage::Oid;
+    pub const RECORD: Oid = 2249;
+    pub const RECORDARRAY: Oid = 2287;
+    pub const ANY: Oid = 2276;
+    pub const ANYARRAY: Oid = 2277;
+    pub const ANYELEMENT: Oid = 2283;
+    pub const ANYNONARRAY: Oid = 2776;
+    pub const ANYENUM: Oid = 3500;
+    pub const ANYRANGE: Oid = 3831;
+    pub const ANYMULTIRANGE: Oid = 4537;
+    pub const ANYCOMPATIBLEMULTIRANGE: Oid = 4538;
+    pub const ANYCOMPATIBLE: Oid = 5077;
+    pub const ANYCOMPATIBLEARRAY: Oid = 5078;
+    pub const ANYCOMPATIBLENONARRAY: Oid = 5079;
+    pub const ANYCOMPATIBLERANGE: Oid = 5080;
+}
+
+fn get<'a, R, K, Q>(rows: &'a [R], ix: &Ix<K>, key: &Q) -> Option<&'a R>
+where
+    K: Hash + Eq + std::borrow::Borrow<Q>,
+    Q: Hash + Eq + ?Sized,
+{
+    ix.get(key).map(|&i| &rows[i])
+}
+
+fn list<'a, R, K, Q>(
+    rows: &'a [R],
+    ix: &'a Multi<K>,
+    key: &Q,
+) -> impl Iterator<Item = &'a R> + use<'a, R, K, Q>
+where
+    K: Hash + Eq + std::borrow::Borrow<Q>,
+    Q: Hash + Eq + ?Sized,
+{
+    ix.get(key).into_iter().flatten().map(|&i| &rows[i])
+}
+
+fn lookup_failed(relid: Oid) -> errors::PgError {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "cache lookup failed for relation %u", relid
+    )
+}
