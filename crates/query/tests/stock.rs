@@ -524,13 +524,38 @@ const QUERIES: &[&str] = &[
     "with recursive t(n) as (select 'a' union all select n || 'b' from t where length(n) < 3) select * from t",
     "with t as (select 1 as a) select (select a from t), (select count(*) from t t2)",
     "select (with t as (select x) select * from t) from (values (1), (2)) u(x) order by 1",
+    // window functions
+    "select count(*) over () from pg_am",
+    "select amname, row_number() over (order by amname), rank() over (order by amtype), dense_rank() over (order by amtype) from pg_am order by amname",
+    "select amtype, amname, count(*) over (partition by amtype), first_value(amname) over (partition by amtype order by amname) from pg_am order by 1, 2",
+    "select oid, lag(oid) over w, lead(oid, 2, 0::oid) over w, sum(oid::int8) over w from pg_am window w as (order by oid) order by oid",
+    "select x, sum(x) over (order by x rows between 1 preceding and 1 following), avg(x) over (order by x range between 2 preceding and current row) from generate_series(1, 6) x order by x",
+    "select x, count(*) over (order by x / 3 groups between 1 preceding and current row exclude group) from generate_series(1, 9) x order by x",
+    "select x, ntile(3) over (order by x), percent_rank() over (order by x / 2), cume_dist() over (order by x / 2) from generate_series(1, 7) x order by x",
+    "select x, nth_value(x, 2) over (order by x rows between unbounded preceding and unbounded following), last_value(x) over (order by x) from generate_series(1, 4) x order by x",
+    "select x, lag(nullif(x, 2)) ignore nulls over (order by x), first_value(nullif(x, 1)) ignore nulls over (order by x) from generate_series(1, 4) x order by x",
+    "select relkind, count(*), rank() over (order by count(*) desc, relkind) from pg_class group by relkind order by relkind",
+    "select row_number() over (), rank() over ()",
+    "select row_number() from pg_am",
+    "select amname from pg_am where row_number() over () > 1",
+    "select sum(row_number() over ()) from pg_am",
+    "select row_number() over (order by rank() over ()) from pg_am",
+    "select count(*) over w from pg_am window w as (order by oid), w as (order by oid)",
+    "select count(*) over (w order by oid) from pg_am window w as (order by amname)",
+    "select count(*) over (w) from pg_am window w as (rows unbounded preceding)",
+    "select count(*) over (order by oid range between 1 preceding and current row) from pg_am",
+    "select x, count(*) over (order by x range between 1 preceding and current row) from generate_series(1, 3) x order by x",
+    "select count(*) over (order by amname, oid range between 1 preceding and current row) from pg_am",
+    "select count(*) over (rows between -1 preceding and current row) from pg_am",
+    "select ntile(0) over () from pg_am",
+    "select rank() ignore nulls over () from pg_am",
+    "select sum(oid::int) ignore nulls over () from pg_am",
 ];
 
 /// Known differences, each a gap with a backlog item. They must still
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
     "select percentile_cont(0.5) within group (order by relnatts) from pg_class", // ordered-set aggregates
-    "select count(*) over () from pg_am", // window functions
     "select count(*) from pg_class group by rollup(relkind)", // grouping sets
     "select 'x' || 1",                    // textanycat is a SQL function
 ];
