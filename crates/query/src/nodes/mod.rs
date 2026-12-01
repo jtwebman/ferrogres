@@ -383,6 +383,9 @@ pub struct WindowClause {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamKind {
+    /// A value supplied from outside the plan (`PARAM_EXTERN`): argument
+    /// `paramid` (1-based) of the SQL function whose body this is.
+    Extern,
     /// A value set while the plan runs (`PARAM_EXEC`): an outer reference
     /// or a subplan's output column; `paramid` indexes `ExecCx.params`.
     Exec,

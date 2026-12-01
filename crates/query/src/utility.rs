@@ -52,6 +52,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         cat: ctx.catalog,
         sp: ctx.search_path,
         sql,
+        params: None,
     };
     let mut r = UtilityResult {
         tag: tag.into(),

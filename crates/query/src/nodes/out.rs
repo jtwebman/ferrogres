@@ -382,13 +382,284 @@ fn node(s: &mut String, e: &Expr) {
         Expr::NextValue(n) => {
             w!("{{NEXTVALUEEXPR :seqid {} :typeId {}}}", n.seqid, n.type_id);
         }
+        Expr::Param(p) => param(s, p),
         // Rejected wherever an expression is stored (DEFAULT, CHECK).
         Expr::Aggref(_)
         | Expr::WindowFunc(_)
-        | Expr::Param(_)
         | Expr::SubLink(_)
         | Expr::SubPlan(_) => {
             unreachable!("aggregates and subqueries are not stored yet")
         }
     }
+}
+
+/// `{PARAM ...}`.
+fn param(s: &mut String, p: &Param) {
+    let kind = match p.paramkind {
+        ParamKind::Extern => 0,
+        ParamKind::Exec => 1,
+        ParamKind::Sublink => 2,
+    };
+    let _ = write!(
+        s,
+        "{{PARAM :paramkind {kind} :paramid {} :paramtype {} :paramtypmod {} :paramcollid {} \
+         :location -1}}",
+        p.paramid, p.paramtype, p.paramtypmod, p.paramcollid
+    );
+}
+
+fn target_entry(s: &mut String, t: &TargetEntry) {
+    s.push_str("{TARGETENTRY :expr ");
+    node(s, &t.expr);
+    let _ = write!(s, " :resno {} :resname ", t.resno);
+    match &t.resname {
+        Some(n) => token(s, n),
+        None => s.push_str("<>"),
+    }
+    let _ = write!(
+        s,
+        " :ressortgroupref {} :resorigtbl {} :resorigcol {} :resjunk {}}}",
+        t.ressortgroupref,
+        t.resorigtbl,
+        t.resorigcol,
+        b(t.resjunk)
+    );
+}
+
+/// `outBitmapset` of attribute numbers offset by
+/// `FirstLowInvalidHeapAttributeNumber` (-7).
+fn cols(s: &mut String, attnos: &[i16]) {
+    s.push_str("(b");
+    for a in attnos {
+        let _ = write!(s, " {}", *a as i32 + 7);
+    }
+    s.push(')');
+}
+
+fn alias(s: &mut String, a: &Alias) {
+    s.push_str("{ALIAS :aliasname ");
+    token(s, &a.aliasname);
+    s.push_str(" :colnames ");
+    if a.colnames.is_empty() {
+        s.push_str("<>");
+    } else {
+        s.push('(');
+        for (i, c) in a.colnames.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            // String nodes print quoted (`outNode` of a String).
+            s.push('"');
+            for ch in c.chars() {
+                if ch == '"' || ch == '\\' {
+                    s.push('\\');
+                }
+                s.push(ch);
+            }
+            s.push('"');
+        }
+        s.push(')');
+    }
+    s.push('}');
+}
+
+/// Why a query can't be stored in `pg_proc.prosqlbody` yet.
+fn unstorable(what: &'static str) -> errors::PgError {
+    // Our own msgid: stock stores any query.
+    errors::error!(
+        errors::sqlstate::FEATURE_NOT_SUPPORTED,
+        "SQL function bodies with %s are not supported yet",
+        what
+    )
+}
+
+/// `nodeToString` of a Query of a SQL-standard function body (`RETURN`
+/// if `is_return`). Only SELECTs over plain tables (no joins, grouping,
+/// set operations, WITH, sublinks or aggregates) can be written yet.
+pub fn query_to_string(
+    cat: &catalog::CatalogSnapshot,
+    q: &Query,
+    is_return: bool,
+) -> errors::Result<String> {
+    macro_rules! w {
+        ($s:expr, $($arg:tt)*) => { let _ = write!($s, $($arg)*); };
+    }
+    if q.command_type != CmdType::Select {
+        return Err(unstorable("INSERT, UPDATE or DELETE"));
+    }
+    if !q.group_clause.is_empty() || q.having_qual.is_some() || q.has_aggs {
+        return Err(unstorable("aggregates or GROUP BY"));
+    }
+    if !q.distinct_clause.is_empty() || q.set_operations.is_some() || !q.cte_list.is_empty() {
+        return Err(unstorable("DISTINCT, set operations or WITH"));
+    }
+    if q.has_window_funcs {
+        return Err(unstorable("window functions"));
+    }
+    let mut sublinks = false;
+    walk_query(q, 0, &mut |e, _| {
+        sublinks |= matches!(e, Expr::SubLink(_) | Expr::SubPlan(_) | Expr::Aggref(_));
+        true
+    });
+    if sublinks {
+        return Err(unstorable("subqueries"));
+    }
+    if q
+        .jointree
+        .fromlist
+        .iter()
+        .any(|j| !matches!(j, JoinNode::Rel(_)))
+    {
+        return Err(unstorable("joins"));
+    }
+    let tsrfs = q.target_list.iter().any(|t| {
+        let mut f = false;
+        walk_expr(&t.expr, 0, &mut |e, _| {
+            f |= matches!(e, Expr::Func(fe) if fe.funcretset);
+            true
+        });
+        f
+    });
+    // The columns each relation reads (markVarForSelectPriv).
+    let mut selected: Vec<Vec<i16>> = vec![Vec::new(); q.rtable.len()];
+    for e in q.exprs() {
+        walk_expr(e, 0, &mut |e, depth| {
+            if let Expr::Var(v) = e
+                && v.varlevelsup == depth
+                && let Some(c) = selected.get_mut(v.varno - 1)
+            {
+                c.push(v.varattno);
+            }
+            true
+        });
+    }
+    let mut s = String::new();
+    w!(
+        s,
+        "{{QUERY :commandType 1 :querySource 0 :canSetTag true :utilityStmt <> \
+         :resultRelation 0 :hasAggs false :hasWindowFuncs false :hasTargetSRFs {} \
+         :hasSubLinks false :hasDistinctOn false :hasRecursive false :hasModifyingCTE false \
+         :hasForUpdate false :hasRowSecurity false :hasGroupRTE false :isReturn {} \
+         :cteList <> :rtable ",
+        b(tsrfs),
+        b(is_return)
+    );
+    let mut perms = String::new();
+    if q.rtable.is_empty() {
+        s.push_str("<>");
+        perms.push_str("<>");
+    } else {
+        s.push('(');
+        perms.push('(');
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let RteKind::Relation { relid, relkind } = &rte.kind else {
+                return Err(unstorable("FROM items other than tables"));
+            };
+            if i > 0 {
+                s.push(' ');
+                perms.push(' ');
+            }
+            s.push_str("{RANGETBLENTRY :alias ");
+            match &rte.alias {
+                Some(a) => alias(&mut s, a),
+                None => s.push_str("<>"),
+            }
+            s.push_str(" :eref ");
+            alias(&mut s, &rte.eref);
+            w!(
+                s,
+                " :rtekind 0 :relid {relid} :inh true :relkind {} :rellockmode 1 \
+                 :perminfoindex {} :tablesample <> :lateral false :inFromCl true \
+                 :securityQuals <>}}",
+                *relkind as char,
+                i + 1
+            );
+            let c = &mut selected[i];
+            c.sort_unstable();
+            c.dedup();
+            w!(
+                perms,
+                "{{RTEPERMISSIONINFO :relid {relid} :inh true :requiredPerms 2 :checkAsUser 0 \
+                 :selectedCols "
+            );
+            cols(&mut perms, c);
+            perms.push_str(" :insertedCols (b) :updatedCols (b)}");
+        }
+        s.push(')');
+        perms.push(')');
+    }
+    w!(s, " :rteperminfos {perms} :jointree {{FROMEXPR :fromlist ");
+    if q.jointree.fromlist.is_empty() {
+        s.push_str("<>");
+    } else {
+        s.push('(');
+        for (i, j) in q.jointree.fromlist.iter().enumerate() {
+            if let JoinNode::Rel(r) = j {
+                if i > 0 {
+                    s.push(' ');
+                }
+                w!(s, "{{RANGETBLREF :rtindex {r}}}");
+            }
+        }
+        s.push(')');
+    }
+    s.push_str(" :quals ");
+    opt(&mut s, q.jointree.quals.as_ref());
+    s.push_str(
+        "} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ",
+    );
+    list(&mut s, &q.target_list, target_entry);
+    s.push_str(
+        " :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> \
+         :returningList <> :groupClause <> :groupDistinct false :groupingSets <> \
+         :havingQual <> :windowClause <> :distinctClause <> :sortClause ",
+    );
+    if q.sort_clause.is_empty() {
+        s.push_str("<>");
+    } else {
+        s.push('(');
+        for (i, c) in q.sort_clause.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            // A `>` operator sorts in reverse (btree strategy 5).
+            let reverse = cat
+                .amops_of(c.sortop)
+                .any(|a| a.amopmethod == 403 && a.amopstrategy == 5);
+            let hashable = cat.oper(c.eqop).is_some_and(|o| o.oprcanhash);
+            w!(
+                s,
+                "{{SORTGROUPCLAUSE :tleSortGroupRef {} :eqop {} :sortop {} :reverse_sort {} \
+                 :nulls_first {} :hashable {}}}",
+                c.tle_sort_group_ref,
+                c.eqop,
+                c.sortop,
+                b(reverse),
+                b(c.nulls_first),
+                b(hashable)
+            );
+        }
+        s.push(')');
+    }
+    s.push_str(" :limitOffset ");
+    opt(&mut s, q.limit_offset.as_ref());
+    s.push_str(" :limitCount ");
+    opt(&mut s, q.limit_count.as_ref());
+    s.push_str(
+        " :limitOption 0 :rowMarks <> :setOperations <> :constraintDeps <> \
+         :withCheckOptions <> :stmt_location -1 :stmt_len -1}",
+    );
+    Ok(s)
+}
+
+/// `nodeToString(list_make1(queries))`: a BEGIN ATOMIC body.
+pub fn body_to_string(cat: &catalog::CatalogSnapshot, qs: &[Query]) -> errors::Result<String> {
+    if qs.is_empty() {
+        return Ok("(<>)".into());
+    }
+    let mut parts = Vec::new();
+    for q in qs {
+        parts.push(query_to_string(cat, q, false)?);
+    }
+    Ok(format!("(({}))", parts.join(" ")))
 }

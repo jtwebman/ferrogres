@@ -51,6 +51,72 @@ pub struct Cx<'a> {
     pub cat: &'a CatalogSnapshot,
     pub sp: &'a SearchPath,
     pub sql: &'a str,
+    /// Analyzing a SQL function body: its parameters (`$n` and names).
+    pub params: Option<&'a FnParams>,
+}
+
+/// A SQL function's parameters as its body sees them (functions.c
+/// `SQLFunctionParseInfo`, `sql_fn_parser_setup`).
+#[derive(Clone, Debug, Default)]
+pub struct FnParams {
+    /// The function's name, which may qualify a parameter name.
+    pub fname: String,
+    /// Input argument types, polymorphic ones resolved.
+    pub argtypes: Vec<Oid>,
+    /// Input argument names (`None` for unnamed ones).
+    pub argnames: Vec<Option<String>>,
+    /// The call's input collation (0 = none).
+    pub collation: Oid,
+}
+
+impl FnParams {
+    /// `sql_fn_make_param`.
+    pub fn param(&self, cat: &CatalogSnapshot, n: usize, location: i32) -> Expr {
+        let t = self.argtypes[n - 1];
+        let mut coll = cat.typ(t).map_or(0, |t| t.typcollation);
+        if self.collation != 0 && coll != 0 {
+            coll = self.collation;
+        }
+        Expr::Param(Param {
+            paramkind: ParamKind::Extern,
+            paramid: n,
+            paramtype: t,
+            paramtypmod: -1,
+            paramcollid: coll,
+            location: Loc(location),
+        })
+    }
+
+    /// `sql_fn_resolve_param_name`.
+    fn by_name(&self, cat: &CatalogSnapshot, name: &str, location: i32) -> Option<Expr> {
+        let i = self
+            .argnames
+            .iter()
+            .position(|n| n.as_deref() == Some(name))?;
+        Some(self.param(cat, i + 1, location))
+    }
+
+    /// `sql_fn_post_column_ref` for a column reference nothing else
+    /// matched. Field selection from a composite parameter isn't here.
+    pub(crate) fn column_ref(&self, cat: &CatalogSnapshot, cref: &ast::ColumnRef) -> Option<Expr> {
+        let names: Vec<&str> = cref
+            .fields
+            .iter()
+            .filter_map(|f| match f {
+                ast::ColumnField::String(s) => Some(s.as_str()),
+                ast::ColumnField::AStar => None,
+            })
+            .collect();
+        if names.len() != cref.fields.len() {
+            return None; // whole-row references
+        }
+        let loc = cref.location;
+        match names.as_slice() {
+            [a] => self.by_name(cat, a, loc),
+            [f, b] if *f == self.fname => self.by_name(cat, b, loc),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Cx<'a> {
@@ -431,8 +497,41 @@ pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
         Stmt::Insert(i) => transform_insert_stmt(cx, i),
         Stmt::Update(u) => modify::transform_update_stmt(cx, u),
         Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
+        Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
         _ => Err(not_supported("this statement")),
     }
+}
+
+/// `transformReturnStmt`: `RETURN expr` of a SQL-standard function body,
+/// a SELECT of one unnamed column.
+fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Query> {
+    let cx = ps.cx;
+    let mut q = empty_query(CmdType::Select);
+    let expr = ps.with_kind(ExprKind::SelectTarget, |ps| ps.transform_expr(&r.returnval))?;
+    q.target_list = vec![TargetEntry {
+        expr,
+        resno: 1,
+        resname: None,
+        ressortgroupref: 0,
+        resorigtbl: 0,
+        resorigcol: 0,
+        resjunk: false,
+    }];
+    if ps.resolve_unknowns {
+        ps.resolve_target_list_unknowns(&mut q.target_list)?;
+    }
+    q.has_aggs = ps.has_aggs.get();
+    q.has_window_funcs = ps.has_window_funcs;
+    q.rtable = ps.rtable;
+    q.jointree = FromExpr {
+        fromlist: ps.joinlist,
+        quals: None,
+    };
+    collate::assign_query_collations(cx.cat, &mut q);
+    if q.has_aggs {
+        agg::parse_check_aggregates(cx, &q)?;
+    }
+    Ok(q)
 }
 
 pub(crate) fn empty_query(command_type: CmdType) -> Query {

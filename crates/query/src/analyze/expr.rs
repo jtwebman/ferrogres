@@ -20,7 +20,23 @@ impl ParseState<'_> {
     pub fn transform_expr(&mut self, n: &Node) -> Result<Expr> {
         match n {
             Node::AConst(c) => self.make_const(c),
-            Node::ColumnRef(c) => self.transform_column_ref(c),
+            Node::ColumnRef(c) => match self.transform_column_ref(c) {
+                Err(e)
+                    if matches!(e.code, sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE)
+                        && let Some(p) =
+                            self.cx.params.and_then(|fp| fp.column_ref(self.cx.cat, c)) =>
+                {
+                    Ok(p)
+                }
+                r => r,
+            },
+            Node::ParamRef(p)
+                if let Some(fp) = self.cx.params
+                    && p.number >= 1
+                    && (p.number as usize) <= fp.argtypes.len() =>
+            {
+                Ok(fp.param(self.cx.cat, p.number as usize, p.location))
+            }
             Node::ParamRef(p) => Err(self.pos(
                 error!(
                     sqlstate::UNDEFINED_PARAMETER,
@@ -956,7 +972,12 @@ pub(crate) fn parse_type_string(
         _ => None,
     };
     let tn = tn.filter(|t| !t.setof).ok_or_else(invalid)?;
-    let cx = super::Cx { cat, sp, sql: s };
+    let cx = super::Cx {
+        cat,
+        sp,
+        sql: s,
+        params: None,
+    };
     let ps = ParseState::new(&cx);
     let (t, typmod) = ps.typename_type_id_and_mod(tn).map_err(unpos)?;
     if !cat.typ(t).is_some_and(|t| t.typisdefined) {

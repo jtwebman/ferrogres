@@ -504,6 +504,22 @@ impl<'a> Reader<'a> {
                 typmod: self.int("typmod")?,
                 location: self.location()?,
             }),
+            "PARAM" => {
+                let paramkind = match self.int("paramkind")? {
+                    0 => ParamKind::Extern,
+                    1 => ParamKind::Exec,
+                    2 => ParamKind::Sublink,
+                    _ => return Err(self.bad()),
+                };
+                Expr::Param(Param {
+                    paramkind,
+                    paramid: self.num("paramid")?,
+                    paramtype: self.oid("paramtype")?,
+                    paramtypmod: self.int("paramtypmod")?,
+                    paramcollid: self.oid("paramcollid")?,
+                    location: self.location()?,
+                })
+            }
             "NEXTVALUEEXPR" => Expr::NextValue(NextValueExpr {
                 seqid: self.oid("seqid")?,
                 type_id: self.oid("typeId")?,
@@ -566,6 +582,249 @@ impl<'a> Reader<'a> {
             n if n > 0 && n as usize == len => Ok(Datum::from_bytes(bytes)),
             _ => Err(self.bad()),
         }
+    }
+}
+
+/// `stringToNode` of a SQL function's `prosqlbody`: a Query (`RETURN`),
+/// or a List holding a List of Queries (BEGIN ATOMIC). Reads what
+/// [`super::out::query_to_string`] writes.
+pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
+    let mut r = Reader { s, pos: 0 };
+    let out = if r.peek() == Some("(") {
+        r.expect("(")?;
+        let l = r.list(Reader::query)?;
+        r.expect(")")?;
+        l
+    } else {
+        vec![r.query()?]
+    };
+    r.end()?;
+    Ok(out)
+}
+
+impl Reader<'_> {
+    /// Skip a value: a token, or a balanced `(...)` / `{...}`.
+    fn skip_value(&mut self) -> Result<()> {
+        let mut depth = 0;
+        loop {
+            match self.token().ok_or_else(|| self.bad())? {
+                "(" | "{" => depth += 1,
+                ")" | "}" => depth -= 1,
+                _ => {}
+            }
+            if depth <= 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn skip_field(&mut self, name: &str) -> Result<()> {
+        match self.token() {
+            Some(t) if t.strip_prefix(':') == Some(name) => self.skip_value(),
+            _ => Err(self.bad()),
+        }
+    }
+
+    fn opt_string(&mut self, name: &str) -> Result<Option<String>> {
+        if self.peek_field_value(name)? == Some("<>") {
+            self.field(name)?;
+            return Ok(None);
+        }
+        self.string(name).map(Some)
+    }
+
+    /// The value token of field `name`, without consuming anything.
+    fn peek_field_value(&mut self, name: &str) -> Result<Option<&str>> {
+        let save = self.pos;
+        let t = self.field(name);
+        self.pos = save;
+        t.map(Some)
+    }
+
+    fn alias(&mut self) -> Result<Option<Alias>> {
+        match self.token() {
+            Some("<>") => return Ok(None),
+            Some("{") => {}
+            _ => return Err(self.bad()),
+        }
+        self.expect("ALIAS")?;
+        let aliasname = self.string("aliasname")?;
+        self.expect(":colnames")?;
+        let mut colnames = Vec::new();
+        match self.token() {
+            Some("<>") => {}
+            Some("(") => loop {
+                match self.token().ok_or_else(|| self.bad())? {
+                    ")" => break,
+                    t => {
+                        let t = t
+                            .strip_prefix('"')
+                            .and_then(|t| t.strip_suffix('"'))
+                            .ok_or_else(|| self.bad())?;
+                        let mut s = String::new();
+                        let mut esc = false;
+                        for c in t.chars() {
+                            if c == '\\' && !esc {
+                                esc = true;
+                            } else {
+                                s.push(c);
+                                esc = false;
+                            }
+                        }
+                        colnames.push(s);
+                    }
+                }
+            },
+            _ => return Err(self.bad()),
+        }
+        self.expect("}")?;
+        Ok(Some(Alias {
+            aliasname,
+            colnames,
+        }))
+    }
+
+    fn rte(&mut self) -> Result<RangeTblEntry> {
+        self.expect("{")?;
+        self.expect("RANGETBLENTRY")?;
+        self.expect(":alias")?;
+        let alias = self.alias()?;
+        self.expect(":eref")?;
+        let eref = self.alias()?.ok_or_else(|| self.bad())?;
+        self.fixed("rtekind", "0")?;
+        let relid = self.oid("relid")?;
+        self.boolean("inh")?;
+        let relkind = *self.field("relkind")?.as_bytes().first().unwrap_or(&0);
+        self.int("rellockmode")?;
+        self.int("perminfoindex")?;
+        self.fixed("tablesample", "<>")?;
+        self.fixed("lateral", "false")?;
+        self.boolean("inFromCl")?;
+        self.fixed("securityQuals", "<>")?;
+        self.expect("}")?;
+        Ok(RangeTblEntry {
+            kind: RteKind::Relation { relid, relkind },
+            alias,
+            eref,
+        })
+    }
+
+    fn rtref(&mut self) -> Result<JoinNode> {
+        self.expect("{")?;
+        self.expect("RANGETBLREF")?;
+        let r = self.num("rtindex")?;
+        self.expect("}")?;
+        Ok(JoinNode::Rel(r))
+    }
+
+    fn target_entry(&mut self) -> Result<TargetEntry> {
+        self.expect("{")?;
+        self.expect("TARGETENTRY")?;
+        let t = TargetEntry {
+            expr: *self.expr_field("expr")?,
+            resno: self.num("resno")?,
+            resname: self.opt_string("resname")?,
+            ressortgroupref: self.num("ressortgroupref")?,
+            resorigtbl: self.oid("resorigtbl")?,
+            resorigcol: self.num("resorigcol")?,
+            resjunk: self.boolean("resjunk")?,
+        };
+        self.expect("}")?;
+        Ok(t)
+    }
+
+    fn sort_clause(&mut self) -> Result<SortGroupClause> {
+        self.expect("{")?;
+        self.expect("SORTGROUPCLAUSE")?;
+        let tle_sort_group_ref = self.num("tleSortGroupRef")?;
+        let eqop = self.oid("eqop")?;
+        let sortop = self.oid("sortop")?;
+        self.boolean("reverse_sort")?;
+        let nulls_first = self.boolean("nulls_first")?;
+        self.boolean("hashable")?;
+        self.expect("}")?;
+        Ok(SortGroupClause {
+            tle_sort_group_ref,
+            eqop,
+            sortop,
+            nulls_first,
+        })
+    }
+
+    /// `{QUERY ...}`, the subset `query_to_string` writes.
+    fn query(&mut self) -> Result<Query> {
+        self.expect("{")?;
+        self.expect("QUERY")?;
+        self.fixed("commandType", "1")?;
+        self.fixed("querySource", "0")?;
+        self.fixed("canSetTag", "true")?;
+        self.fixed("utilityStmt", "<>")?;
+        self.fixed("resultRelation", "0")?;
+        for f in ["hasAggs", "hasWindowFuncs"] {
+            self.fixed(f, "false")?;
+        }
+        self.boolean("hasTargetSRFs")?;
+        for f in [
+            "hasSubLinks",
+            "hasDistinctOn",
+            "hasRecursive",
+            "hasModifyingCTE",
+            "hasForUpdate",
+            "hasRowSecurity",
+            "hasGroupRTE",
+        ] {
+            self.fixed(f, "false")?;
+        }
+        self.boolean("isReturn")?;
+        self.fixed("cteList", "<>")?;
+        let mut q = crate::analyze::empty_query(CmdType::Select);
+        q.rtable = self.list_field("rtable", Reader::rte)?;
+        self.skip_field("rteperminfos")?;
+        self.expect(":jointree")?;
+        self.expect("{")?;
+        self.expect("FROMEXPR")?;
+        q.jointree.fromlist = self.list_field("fromlist", Reader::rtref)?;
+        q.jointree.quals = self.node_field("quals")?;
+        self.expect("}")?;
+        self.fixed("mergeActionList", "<>")?;
+        self.fixed("mergeTargetRelation", "0")?;
+        self.fixed("mergeJoinCondition", "<>")?;
+        q.target_list = self.list_field("targetList", Reader::target_entry)?;
+        self.fixed("override", "0")?;
+        for f in [
+            "onConflict",
+            "returningOldAlias",
+            "returningNewAlias",
+            "returningList",
+            "groupClause",
+        ] {
+            self.fixed(f, "<>")?;
+        }
+        self.fixed("groupDistinct", "false")?;
+        for f in [
+            "groupingSets",
+            "havingQual",
+            "windowClause",
+            "distinctClause",
+        ] {
+            self.fixed(f, "<>")?;
+        }
+        q.sort_clause = self.list_field("sortClause", Reader::sort_clause)?;
+        q.limit_offset = self.node_field("limitOffset")?;
+        q.limit_count = self.node_field("limitCount")?;
+        self.fixed("limitOption", "0")?;
+        for f in [
+            "rowMarks",
+            "setOperations",
+            "constraintDeps",
+            "withCheckOptions",
+        ] {
+            self.fixed(f, "<>")?;
+        }
+        self.int("stmt_location")?;
+        self.int("stmt_len")?;
+        self.expect("}")?;
+        Ok(q)
     }
 }
 

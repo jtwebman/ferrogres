@@ -218,6 +218,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         cat: ctx.catalog,
         sp: ctx.search_path,
         sql,
+        params: None,
     };
     let query = analyze::analyze(&cx, &stmt.stmt)?;
     let plan = plan::plan(ctx.catalog, &query)?;
