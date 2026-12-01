@@ -318,7 +318,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `groupingsets.sql` core cases match stock (with ORDER BY).
 
 ### P1-38 query — wire date/time into the session
-- status: todo
+- status: doing (agent p1-datetime-wire)
 - deps: P1-28, P1-33
 - owns: crates/query, crates/server, crates/guc (check hooks), crates/storage (xact start time)
 - do: the 7 steps from P1-28's note: shared `Arc<TzDb>` + cached `AbbrevTable`s; per-statement `DateTimeConfig` (DateStyle/IntervalStyle/TimeZone, `xact_start` recorded by storage `Transaction`, `stmt_start`) in `QueryCtx`; I/O via `input_with`/`output_with` (also server binary `to_binary`); function lookup order `builtin_full` → `builtin` → `builtin_cx` (catalog builtin map indexes all three); SQLValueFunction via `sql_value_function`; guc check hooks `check_datestyle`/`check_timezone`/`timezone_abbreviations` + `SET TIME ZONE INTERVAL`; interval avg/sum via `IntervalAggState`; timestamp generate_series via the SRF hook.
@@ -332,7 +332,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: named-argument cases in `polymorphism.sql`/`create_function_sql.sql` that don't need other features match stock.
 
 ### P1-40 COPY
-- status: doing (agent p1-copy)
+- status: done (text/csv; rest → P1-64)
 - deps: P1-24
 - owns: crates/query (copy module), crates/server (CopyIn/CopyOut protocol)
 - do: `COPY t [(cols)] FROM/TO file|STDIN|STDOUT|PROGRAM` with text/csv/binary formats and all options (`copyfrom.c`, `copyto.c`, `copyfromparse.c`), exact errors with CONTEXT lines (`COPY %s, line %d, column %s: "%s"`), psql `\copy` compatibility (STDIN). Used by `test_setup.sql` to load onek/tenk1/etc.
@@ -416,7 +416,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `create_role.sql`/`privileges.sql` core cases match stock.
 
 ### P1-52 EXPLAIN and the cost model (start of Phase 3 planner)
-- status: doing (agent p1-explain)
+- status: done (EXPLAIN + costs for our plan shapes; plan choice → P1-26, P1-37, P1-25, P1-67, P1-68)
 - deps: P1-17, P1-18, P1-48
 - owns: crates/query (plan, explain)
 - do: port `costsize.c` + path generation choices for the plan shapes we have (SeqScan, Sort, Agg/HashAgg, NestLoop/HashJoin/MergeJoin, Limit, SubPlan…) using real stats (needs ANALYZE → P2-9; until then relpages/reltuples and default selectivities like stock with no stats), and EXPLAIN output (text/JSON/XML/YAML formats, `explain.c`) with COSTS OFF first — many tests use `explain (costs off)`. The planner then picks HashAgg/HashJoin like stock, fixing row-order differences.
@@ -437,7 +437,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: json.sql/jsonb.sql/sqljson*.sql pass through pg_regress (or their remaining diffs are other features).
 
 ### P1-55 PL/pgSQL (pulled forward from Phase 4)
-- status: doing (agent p1-plpgsql)
+- status: done (core; triggers → P1-65, rest → P1-66)
 - deps: P1-50
 - owns: crates/plpgsql (new), crates/query (SPI-like interface), crates/parser (PL/pgSQL expression/assign parse modes)
 - do: port `src/pl/plpgsql` (pl_gram.y, pl_scanner.c, pl_comp.c, pl_exec.c, pl_funcs.c): validator at CREATE (stock checks body syntax at CREATE FUNCTION), DO blocks, all statements (assign, IF/CASE/LOOP/WHILE/FOR (int, query, cursor, FOREACH), EXIT/CONTINUE, RETURN [NEXT|QUERY], RAISE with all options, PERFORM, EXECUTE [USING], GET DIAGNOSTICS, cursors, exception blocks with subtransactions → needs P2-7 or a lighter rollback), triggers later (with CREATE TRIGGER), exact error CONTEXT lines (`PL/pgSQL function %s line %d at %s`). Needs the parser's PL/pgSQL parse modes (P1-4b left them out).
@@ -470,6 +470,76 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/storage (toast module)
 - do: fetch chunks via the `(chunk_id, chunk_seq)` btree instead of a seq scan of the TOAST table; a relcache so opening the TOAST rel doesn't scan pg_class per value; compressed slices in `fetch_datum_slice` (pglz/lz4 partial decompression) for substr.
 - done when: reading a table with many external values is O(values), not O(values × toast size).
+
+### P1-60 VACUUM, ANALYZE, CREATE TABLESPACE (test_setup leftovers)
+- status: doing (agent p1-vacuum)
+- deps: P1-24
+- owns: crates/query (utility: vacuum, tablespace), crates/catalog (pg_class stats update, pg_tablespace), crates/storage (tablespace dirs, `pg_tblspc`)
+- do: VACUUM [FULL|FREEZE|VERBOSE|ANALYZE] [tables] parsing/option errors (`vacuum.c` ExecVacuum) and the pg_class update stock does (relpages, reltuples, relallvisible as stock leaves them on a fresh table); no dead-tuple removal yet (P2-9, note it). ANALYZE: accept, update reltuples/relpages; pg_statistic rows are P2-9. CREATE/DROP TABLESPACE incl. `allow_in_place_tablespaces` (`tablespace.c`), pg_tablespace rows identical to stock, smgr paths for non-default tablespaces.
+- done when: test_setup's VACUUM/ANALYZE/TABLESPACE lines match stock and pg_class relpages/reltuples after VACUUM ANALYZE equal stock's for onek/tenk1.
+
+### P1-61 table inheritance (INHERITS)
+- status: doing (agent p1-inherits)
+- deps: P1-24, P1-53
+- owns: crates/catalog (pg_inherits, column merge), crates/query (inheritance expansion in the planner, Append)
+- do: CREATE TABLE … INHERITS (column merging + the MergeAttributes notices/errors, pg_inherits, attinhcount/attislocal, CHECK inheritance), scans of a parent include children (`ONLY`, `tableoid`), UPDATE/DELETE through parents, ALTER TABLE INHERIT/NO INHERIT, DROP with children errors, EXPLAIN shows Append like stock. Partitioning is separate.
+- done when: test_setup's INHERITS lines match and `inherit.sql` core cases (non-partitioned) match stock.
+
+### P1-62 CREATE TYPE (enum, composite, shell, range) and ranges
+- status: todo
+- deps: P1-46
+- owns: crates/catalog (pg_type/pg_enum/pg_range writes), crates/query (typecmds)
+- do: CREATE TYPE AS ENUM (+ ALTER TYPE ADD/RENAME VALUE, enum I/O and ordering), AS (composite), shell types, AS RANGE (with multirange, subtype_diff); DROP TYPE. Catalog rows identical to stock. Do P1-46 first or together.
+- done when: test_setup's CREATE TYPE lines and `enum.sql` core cases match stock.
+
+### P1-63 CREATE OPERATOR / OPERATOR CLASS / FAMILY
+- status: todo
+- deps: P1-50
+- owns: crates/catalog, crates/query
+- do: CREATE/ALTER/DROP OPERATOR, OPERATOR CLASS, OPERATOR FAMILY (pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc rows identical to stock, `opclasscmds.c` checks).
+- done when: test_setup's operator classes and `create_operator.sql` core cases match stock.
+
+### P1-64 COPY leftovers
+- status: todo
+- deps: P1-40
+- owns: crates/query (copy), crates/server
+- do: COPY BINARY (via typsend/typreceive), FREEZE checks (rel created/truncated in this subxact), ENCODING transcoding, COPY in the extended protocol, streaming COPY TO, partitioned targets, json output for arrays/composites/timestamptz.
+- done when: `copy.sql`/`copy2.sql` COPY statements (not blocked by other features) match stock.
+
+### P1-65 triggers (CREATE TRIGGER + PL/pgSQL trigger functions)
+- status: todo
+- deps: P1-55
+- owns: crates/catalog (pg_trigger), crates/query (trigger firing in ModifyTable, `trigger.c`), crates/plpgsql (trigger entry, NEW/OLD/TG_*)
+- do: CREATE/DROP/ALTER TRIGGER, BEFORE/AFTER/INSTEAD OF, ROW/STATEMENT, WHEN, transition tables, constraint triggers later with FKs; PL/pgSQL trigger functions; event triggers separate. (CREATE TRIGGER ~251 errors across the suite.)
+- done when: `triggers.sql` core cases and the trigger sections of `plpgsql.sql` match stock.
+
+### P1-66 PL/pgSQL leftovers
+- status: todo
+- deps: P1-55
+- owns: crates/plpgsql, crates/query (SPI), crates/server
+- do: COMMIT/ROLLBACK in procedures and DO (non-atomic SPI), SET/SET LOCAL and other server-side utility (COMMENT…) via SPI, SQL-level FETCH/MOVE on PL/pgSQL cursors, WHERE CURRENT OF, composite values once P1-42 lands, exception blocks with real subtransactions once P2-7 lands.
+- done when: `plpgsql.sql`/`plpgsql_transaction.sql` remaining non-trigger hunks match.
+
+### P1-67 planner — subquery pull-up, qual pushdown, semi/anti joins
+- status: todo
+- deps: P1-52
+- owns: crates/query (plan)
+- do: `prepjointree.c` pull_up_subqueries / pull_up_sublinks (IN/EXISTS → semi/anti join), qual pushdown into subqueries (`set_subquery_pathlist`), so EXPLAIN shapes and row order match stock.
+- done when: those `explain (costs off)` blocks in subselect.sql/join.sql match.
+
+### P1-68 EXPLAIN ANALYZE
+- status: todo
+- deps: P1-52
+- owns: crates/query (exec instrumentation, explain)
+- do: per-node instrumentation (rows, loops, startup/total time), `ANALYZE`, `TIMING OFF`, `SUMMARY OFF`, `BUFFERS OFF`, Sort/Hash/Memoize detail lines as far as we have them.
+- done when: `explain (analyze, costs off, timing off, summary off, buffers off)` blocks in the suite match for plan shapes we produce.
+
+### P1-69 flaky `types::json_diff::random_against_stock`
+- status: todo
+- deps: —
+- owns: crates/types (tests)
+- do: fails occasionally when several agents share the stock server (seen twice); find why (timeouts? connection limits? nondeterministic generator?) and fix.
+- done when: 10 runs in a row pass while another check.sh runs in parallel.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -526,6 +596,10 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- **MAIN METRIC: pg_regress 22/243.** test_setup blockers left: VACUUM/ANALYZE (→ P1-60), INHERITS (→ P1-61), GRANT ON SCHEMA (P1-51), CREATE TABLESPACE (P1-60), CREATE TYPE enum/range (P1-62), CREATE OPERATOR CLASS (P1-63).
+- P1-52 EXPLAIN (text/JSON/XML/YAML, all options + errors, ruleutils-style deparse incl. stock 19 SubPlan names) and `plan/cost.rs` (costsize.c: seqscan/sort/top-N/limit/agg/group/nestloop/unique/append/setop/SRF costs match stock exactly on unanalyzed tables; size from file length like stock). Planner: HAVING→WHERE, GROUP BY reordered to ORDER BY, explicit Sorts under SetOp. Exact-match blocks: select 0/12, join 3/365, aggregates 2/75 — the rest need hash/merge joins, HashAgg, index scans, stats, constant folding, pull-up (→ P1-26, P1-37, P2-4, P2-9, P1-25, P1-67). No EXPLAIN ANALYZE (→ P1-68). `storage::Cluster::nblocks` added.
+- P1-55 PL/pgSQL (`crates/plpgsql`: scanner, grammar, compiler, executor; SPI in `query/spi.rs`; parser RAW_PARSE_TYPE_NAME + PLpgSQL expr/assign modes): DO, functions, procedures, all control statements, RAISE, cursors, GET DIAGNOSTICS (PG_CONTEXT), FOREACH SLICE, CALL with OUT/INOUT write-back, extra_warnings/errors, print_strict_params, exact CONTEXT lines. Connection threads get 64 MB stacks; recursion limit ~950 deep. Exception blocks can't undo writes (own error until P2-7). plpgsql.sql diff 1678→1360 lines; left: triggers (→ P1-65), composites, COMMIT in procedures, SET via SPI (→ P1-66). `crates/server/tests/sql/plpgsql.sql` 0 diffs.
+- P1-40 COPY text/csv FROM/TO file|PROGRAM|STDIN|STDOUT, `COPY (query) TO`, JSON output, all options incl. ON_ERROR/REJECT_LIMIT/WHERE/HEADER MATCH, exact CONTEXT lines, CopyIn/CopyOut (`simple_query` now gets the connection). test_setup's onek/tenk1/person/road load. `crates/server/tests/sql/copy.sql` 0 diffs. No BINARY/FREEZE/ENCODING/extended-protocol COPY (→ P1-64). Tables with indexes/triggers refused like INSERT.
 - P1-56 TOAST reads: `HeapTuple::deform(&Cluster, &desc)` returns plain values (inline pglz/lz4 decompression, external fetch from the TOAST table; `deform_with` takes a callback when there's no cluster); scans record tuple provenance. pglz/lz4 ports match liblz4 + libpgcommon on 900k oracle cases; stock-written inline/external pglz/lz4 values read back byte-exact. TOASTed built-in prosqlbody now loads (`_pg_numeric_precision` runs); many others then hit `hasSubLinks` → P1-58. Chunk fetch = seq scan of the TOAST table (`ponytail:`) → P1-59. pg_regress still 21/243.
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
 - P1-11 `difftest --a /sockdir:port --b host:port [--extended] [--ignore-*] FILE...` diffs two servers statement by statement (rows, types, tags, errors, notices, ParameterStatus); exit 1 on diff. Stock vs stock over all 243 regress files: 54,441 stmts, 35 differ (timestamps/stats/OIDs — expected noise, 29 in stats.sql). Trust auth only; psql `:vars` not interpolated.
