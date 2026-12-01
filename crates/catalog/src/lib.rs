@@ -349,7 +349,11 @@ impl CatalogSnapshot {
             enum_type: {
                 let mut m = multi(&r.enums, |e| e.enumtypid);
                 for v in m.values_mut() {
-                    v.sort_by(|&a, &b| r.enums[a].enumsortorder.total_cmp(&r.enums[b].enumsortorder));
+                    v.sort_by(|&a, &b| {
+                        r.enums[a]
+                            .enumsortorder
+                            .total_cmp(&r.enums[b].enumsortorder)
+                    });
                 }
                 m
             },

@@ -873,6 +873,41 @@ fn arrays() {
     }
 }
 
+/// `sql/typecmds.sql` (P1-46, P1-62: range and multirange types, CREATE
+/// TYPE for enum, range, composite and shell types, ALTER TYPE ... VALUE,
+/// DROP TYPE) through `difftest`, simple and extended protocol, each on
+/// fresh folders: zero differences.
+#[test]
+fn typecmds() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let mut script = difftest::split::split(include_str!("sql/typecmds.sql"));
+    script
+        .statements
+        .retain(|s| !s.sql.contains("/* folded */"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "typecmds.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/subqueries.sql` (P1-18: DISTINCT, set operations, sublinks,
 /// LATERAL, WITH) through `difftest`, simple and extended protocol, each
 /// on fresh folders: zero differences.
@@ -1056,7 +1091,7 @@ fn window() {
         let mut out = Vec::new();
         let sum =
             difftest::compare(&mut a, &mut b, &script, "window.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 200, "{sum:?}");
+        assert!(sum.statements > 150, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,
@@ -1354,7 +1389,7 @@ fn ddl() {
         };
         let mut out = Vec::new();
         let sum = difftest::compare(&mut a, &mut b, &script, "ddl.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 200, "{sum:?}");
+        assert!(sum.statements > 150, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

@@ -67,9 +67,7 @@ pub fn enum_cmp(cat: &CatalogSnapshot, a: Oid, b: Oid) -> Result<i32> {
 fn subtype_cmp<'a>(cat: &'a CatalogSnapshot, subtype: Oid, subopc: Oid) -> Result<Cmp<'a>> {
     let t = cat.base_type(subtype);
     if cat.typ(t).is_some_and(|t| t.typtype == b'e') {
-        return Ok(Box::new(move |a, b| {
-            enum_cmp(cat, a.as_oid(), b.as_oid())
-        }));
+        return Ok(Box::new(move |a, b| enum_cmp(cat, a.as_oid(), b.as_oid())));
     }
     let opc = if subopc != 0 {
         cat.opclass(subopc)
@@ -86,7 +84,8 @@ fn subtype_cmp<'a>(cat: &'a CatalogSnapshot, subtype: Oid, subopc: Oid) -> Resul
     Err(error!(
         sqlstate::UNDEFINED_FUNCTION,
         "could not identify a comparison function for type %s",
-        cat.typ(subtype).map_or(String::new(), |t| t.typname.clone())
+        cat.typ(subtype)
+            .map_or(String::new(), |t| t.typname.clone())
     ))
 }
 
@@ -110,7 +109,9 @@ pub fn range_cx(cat: &CatalogSnapshot, rngtypid: Oid) -> Result<RangeCx<'_>> {
         .unwrap_or(Canonical::None);
     let hash = types::array::elem_ops(r.rngsubtype)
         .and_then(|o| o.hash)
-        .map(|h| -> Hash<'_> { Box::new(move |d| h(std::slice::from_ref(d)).map(|d| d.as_i32() as u32)) });
+        .map(|h| -> Hash<'_> {
+            Box::new(move |d| h(std::slice::from_ref(d)).map(|d| d.as_i32() as u32))
+        });
     Ok(RangeCx {
         typid: rngtypid,
         multi: r.rngmultitypid,
@@ -212,7 +213,6 @@ fn call_range_type(cx: &FnCx) -> Result<Oid> {
             )
         })
 }
-
 
 macro_rules! ops {
     ($prosrc:expr; $($n:literal),* $(,)?) => {
@@ -354,11 +354,20 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
             } else {
                 "[)".to_string()
             };
-            renc(&rg::range_constructor(&i, a[0].clone(), a[1].clone(), &flags)?)
+            renc(&rg::range_constructor(
+                &i,
+                a[0].clone(),
+                a[1].clone(),
+                &flags,
+            )?)
         }
         "range_lower" | "range_upper" => {
             let x = r(&a[0], &i)?;
-            let b = if name == "range_lower" { &x.lower } else { &x.upper };
+            let b = if name == "range_lower" {
+                &x.lower
+            } else {
+                &x.upper
+            };
             Ok((!(x.empty || b.infinite)).then(|| b.val.clone()))
         }
         "range_empty" => boolean(r(&a[0], &i)?.empty),
@@ -435,7 +444,8 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
         }
         "multirange_eq" => boolean(mr::multirange_eq(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?),
         "multirange_ne" => boolean(!mr::multirange_eq(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?),
-        "multirange_cmp" | "multirange_lt" | "multirange_le" | "multirange_ge" | "multirange_gt" => {
+        "multirange_cmp" | "multirange_lt" | "multirange_le" | "multirange_ge"
+        | "multirange_gt" => {
             let c = mr::multirange_cmp(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?;
             match name {
                 "multirange_cmp" => int(c),
@@ -464,7 +474,9 @@ fn call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>> {
             }
             mrenc(mr::mr_minus(&i, &x, &y)?)
         }
-        "multirange_intersect" | "multirange_intersect_agg_transfn" => mrenc(mr::mr_intersect(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?),
+        "multirange_intersect" | "multirange_intersect_agg_transfn" => {
+            mrenc(mr::mr_intersect(&i, &m(&a[0], &i)?, &m(&a[1], &i)?)?)
+        }
         // range/multirange operands in any mix
         _ => {
             let x = members(cx, a, 0, &i)?;

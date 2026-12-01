@@ -11,7 +11,7 @@
 //! alignment counts the header, as for arrays.
 
 use crate::array::Elem;
-use crate::{Datum, Oid, Result, getarray, getbytes, getbyte, hashfn, is_space, varlena};
+use crate::{Datum, Oid, Result, getarray, getbyte, getbytes, hashfn, is_space, varlena};
 use errors::{args, error, sqlstate};
 
 pub const RANGE_EMPTY: u8 = 0x01;
@@ -32,6 +32,9 @@ pub fn has_ubound(flags: u8) -> bool {
 
 /// The subtype's comparison (the btree support function, `rng_cmp_proc`).
 pub type Cmp<'a> = &'a dyn Fn(&Datum, &Datum) -> Result<i32>;
+
+/// The subtype's hash function.
+pub type HashFn<'a> = &'a dyn Fn(&Datum) -> Result<u32>;
 
 /// Which built-in canonical function a range type has (`rngcanonical`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +68,7 @@ pub struct RangeInfo<'a> {
     pub cmp: Cmp<'a>,
     pub canonical: Canonical,
     /// The subtype's hash function, if it has one.
-    pub hash: Option<&'a dyn Fn(&Datum) -> Result<u32>>,
+    pub hash: Option<HashFn<'a>>,
 }
 
 /// `RangeBound`.
@@ -220,7 +223,7 @@ fn write_bound(v: &mut Vec<u8>, d: &Datum, info: &RangeInfo) {
     let e = &info.elem;
     let a = alignby(e.align);
     let pad = |v: &mut Vec<u8>| {
-        while (v.len() + 4) % a != 0 {
+        while !(v.len() + 4).is_multiple_of(a) {
             v.push(0);
         }
     };
@@ -256,7 +259,7 @@ fn read_bound(body: &[u8], p: &mut usize, info: &RangeInfo) -> Result<Datum> {
     let a = alignby(e.align);
     let align = e.len != -2 && (e.len != -1 || body.get(*p).ok_or_else(corrupt)? == &0);
     if align {
-        while (*p + 8) % a != 0 {
+        while !(*p + 8).is_multiple_of(a) {
             *p += 1;
         }
     }
@@ -454,8 +457,10 @@ pub fn range_constructor(
 /// `range_parse_flags`.
 pub fn parse_flags(s: &str) -> Result<u8> {
     let bad = || {
-        error!(sqlstate::SYNTAX_ERROR, "invalid range bound flags")
-            .hint("Valid values are \"[]\", \"[)\", \"(]\", and \"()\".", args![])
+        error!(sqlstate::SYNTAX_ERROR, "invalid range bound flags").hint(
+            "Valid values are \"[]\", \"[)\", \"(]\", and \"()\".",
+            args![],
+        )
     };
     let b = s.as_bytes();
     if b.len() != 2 {
@@ -671,8 +676,8 @@ pub fn range_recv(
     info: &RangeInfo,
     recv: &mut dyn FnMut(&mut &[u8]) -> Result<Datum>,
 ) -> Result<Datum> {
-    let flags = getbyte(buf)?
-        & (RANGE_EMPTY | RANGE_LB_INC | RANGE_LB_INF | RANGE_UB_INC | RANGE_UB_INF);
+    let flags =
+        getbyte(buf)? & (RANGE_EMPTY | RANGE_LB_INC | RANGE_LB_INF | RANGE_UB_INC | RANGE_UB_INF);
     let mut bound = |buf: &mut &[u8]| -> Result<Datum> {
         let n = u32::from_be_bytes(getarray(buf)?) as usize;
         let mut data = getbytes(buf, n)?;
@@ -735,7 +740,10 @@ pub fn range_eq(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<bool> {
     if r1.empty != r2.empty {
         return Ok(false);
     }
-    Ok(cmp_bounds(info, &r1.lower, &r2.lower)? == 0 && cmp_bounds(info, &r1.upper, &r2.upper)? == 0)
+    Ok(
+        cmp_bounds(info, &r1.lower, &r2.lower)? == 0
+            && cmp_bounds(info, &r1.upper, &r2.upper)? == 0,
+    )
 }
 
 /// `range_contains_internal`.
@@ -745,7 +753,10 @@ pub fn range_contains(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<bool> 
     } else if r1.empty {
         return Ok(false);
     }
-    Ok(cmp_bounds(info, &r1.lower, &r2.lower)? <= 0 && cmp_bounds(info, &r1.upper, &r2.upper)? >= 0)
+    Ok(
+        cmp_bounds(info, &r1.lower, &r2.lower)? <= 0
+            && cmp_bounds(info, &r1.upper, &r2.upper)? >= 0,
+    )
 }
 
 /// `range_contains_elem_internal`.
@@ -810,13 +821,27 @@ pub fn range_adjacent(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<bool> 
 }
 
 /// `range_bounds_overlaps` (multirangetypes.c).
-pub fn bounds_overlap(info: &RangeInfo, l1: &Bound, u1: &Bound, l2: &Bound, u2: &Bound) -> Result<bool> {
-    Ok((cmp_bounds(info, l1, l2)? >= 0 && cmp_bounds(info, l1, u2)? <= 0)
-        || (cmp_bounds(info, l2, l1)? >= 0 && cmp_bounds(info, l2, u1)? <= 0))
+pub fn bounds_overlap(
+    info: &RangeInfo,
+    l1: &Bound,
+    u1: &Bound,
+    l2: &Bound,
+    u2: &Bound,
+) -> Result<bool> {
+    Ok(
+        (cmp_bounds(info, l1, l2)? >= 0 && cmp_bounds(info, l1, u2)? <= 0)
+            || (cmp_bounds(info, l2, l1)? >= 0 && cmp_bounds(info, l2, u1)? <= 0),
+    )
 }
 
 /// `range_bounds_contains` (multirangetypes.c).
-pub fn bounds_contain(info: &RangeInfo, l1: &Bound, u1: &Bound, l2: &Bound, u2: &Bound) -> Result<bool> {
+pub fn bounds_contain(
+    info: &RangeInfo,
+    l1: &Bound,
+    u1: &Bound,
+    l2: &Bound,
+    u2: &Bound,
+) -> Result<bool> {
     Ok(cmp_bounds(info, l1, l2)? <= 0 && cmp_bounds(info, u1, u2)? >= 0)
 }
 
@@ -866,7 +891,12 @@ pub fn range_minus(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<Range> {
         return Ok(r1.clone());
     }
     if cmp_l1l2 >= 0 && cmp_u1u2 <= 0 {
-        return make_range(info, Bound::new(None, false, true), Bound::new(None, false, false), true);
+        return make_range(
+            info,
+            Bound::new(None, false, true),
+            Bound::new(None, false, false),
+            true,
+        );
     }
     if cmp_l1l2 <= 0 && cmp_u1l2 >= 0 && cmp_u1u2 <= 0 {
         return make_range(info, r1.lower.clone(), flip(r2.lower.clone(), false), false);
@@ -910,7 +940,12 @@ pub fn range_union(info: &RangeInfo, r1: &Range, r2: &Range, strict: bool) -> Re
 /// `range_intersect_internal`.
 pub fn range_intersect(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<Range> {
     if r1.empty || r2.empty || !range_overlaps(info, r1, r2)? {
-        return make_range(info, Bound::new(None, false, true), Bound::new(None, false, false), true);
+        return make_range(
+            info,
+            Bound::new(None, false, true),
+            Bound::new(None, false, false),
+            true,
+        );
     }
     let lo = if cmp_bounds(info, &r1.lower, &r2.lower)? >= 0 {
         &r1.lower
@@ -955,9 +990,19 @@ pub fn range_minus_multi(info: &RangeInfo, r1: &Range, r2: &Range) -> Result<Vec
     } else if cmp_l1l2 >= 0 && cmp_u1u2 <= 0 {
         Ok(vec![])
     } else if cmp_l1l2 <= 0 && cmp_u1l2 >= 0 && cmp_u1u2 <= 0 {
-        Ok(vec![make_range(info, r1.lower.clone(), flip(r2.lower.clone(), false), false)?])
+        Ok(vec![make_range(
+            info,
+            r1.lower.clone(),
+            flip(r2.lower.clone(), false),
+            false,
+        )?])
     } else if cmp_l1l2 >= 0 && cmp_u1u2 >= 0 && cmp_l1u2 <= 0 {
-        Ok(vec![make_range(info, flip(r2.upper.clone(), true), r1.upper.clone(), false)?])
+        Ok(vec![make_range(
+            info,
+            flip(r2.upper.clone(), true),
+            r1.upper.clone(),
+            false,
+        )?])
     } else {
         Err(error!(
             sqlstate::INTERNAL_ERROR,
@@ -991,8 +1036,16 @@ pub fn hash_range(info: &RangeInfo, r: &Range) -> Result<u32> {
         ));
     };
     let flags = r.flags();
-    let lh = if has_lbound(flags) { h(&r.lower.val)? } else { 0 };
-    let uh = if has_ubound(flags) { h(&r.upper.val)? } else { 0 };
+    let lh = if has_lbound(flags) {
+        h(&r.lower.val)?
+    } else {
+        0
+    };
+    let uh = if has_ubound(flags) {
+        h(&r.upper.val)?
+    } else {
+        0
+    };
     let mut result = hashfn::hash_bytes(&(flags as u32).to_le_bytes());
     result ^= lh;
     result = result.rotate_left(1);
@@ -1100,7 +1153,11 @@ pub fn sort_builtin(prosrc: &str) -> Option<crate::Builtin> {
     }
     fn rng(a: &[Datum], f: impl Fn(&RangeInfo, &Range, &Range) -> Result<Datum>) -> Result<Datum> {
         with_builtin(range_typid(a[0].as_bytes()), |i, _| {
-            f(i, &Range::decode(a[0].as_bytes(), i)?, &Range::decode(a[1].as_bytes(), i)?)
+            f(
+                i,
+                &Range::decode(a[0].as_bytes(), i)?,
+                &Range::decode(a[1].as_bytes(), i)?,
+            )
         })
     }
     fn mrg(
@@ -1108,7 +1165,11 @@ pub fn sort_builtin(prosrc: &str) -> Option<crate::Builtin> {
         f: impl Fn(&RangeInfo, &[Range], &[Range]) -> Result<Datum>,
     ) -> Result<Datum> {
         with_builtin(mr::multirange_typid(a[0].as_bytes()), |i, _| {
-            f(i, &mr::decode(a[0].as_bytes(), i)?, &mr::decode(a[1].as_bytes(), i)?)
+            f(
+                i,
+                &mr::decode(a[0].as_bytes(), i)?,
+                &mr::decode(a[1].as_bytes(), i)?,
+            )
         })
     }
     b! {

@@ -90,7 +90,7 @@ pub fn encode(typid: Oid, info: &RangeInfo, ranges: &[Range]) -> Datum {
     let items_at = v.len();
     v.resize(v.len() + 4 * n.saturating_sub(1) + n, 0);
     // boundaries start at an aligned offset (the header counts 4 bytes)
-    while (v.len() + 4) % a != 0 {
+    while !(v.len() + 4).is_multiple_of(a) {
         v.push(0);
     }
     let begin = v.len();
@@ -111,7 +111,7 @@ pub fn encode(typid: Oid, info: &RangeInfo, ranges: &[Range]) -> Datum {
         v[items_at + 4 * n.saturating_sub(1) + i] = range_flags(b);
         let body = &b[4..b.len() - 1];
         v.extend_from_slice(body);
-        while (v.len() - begin) % a != 0 {
+        while !(v.len() - begin).is_multiple_of(a) {
             v.push(0);
         }
     }
@@ -129,7 +129,13 @@ pub fn decode(b: &[u8], info: &RangeInfo) -> Result<Vec<Range>> {
     let a = alignby(info.elem.align);
     let mut begin = flags_at + n + 4;
     begin = begin.next_multiple_of(a) - 4;
-    let item = |i: usize| u32::from_le_bytes(b[items_at + 4 * i..items_at + 4 * i + 4].try_into().unwrap());
+    let item = |i: usize| {
+        u32::from_le_bytes(
+            b[items_at + 4 * i..items_at + 4 * i + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let mut off = 0usize;
@@ -333,7 +339,12 @@ fn up(m: &[Range]) -> &Bound {
 /// `multirange_get_union_range` / `range_merge_from_multirange`.
 pub fn union_range(info: &RangeInfo, m: &[Range]) -> Result<Range> {
     match m.len() {
-        0 => make_range(info, Bound::new(None, false, true), Bound::new(None, false, false), true),
+        0 => make_range(
+            info,
+            Bound::new(None, false, true),
+            Bound::new(None, false, false),
+            true,
+        ),
         1 => Ok(m[0].clone()),
         _ => make_range(info, lo(m).clone(), up(m).clone(), false),
     }
@@ -344,7 +355,8 @@ pub fn multirange_eq(info: &RangeInfo, a: &[Range], b: &[Range]) -> Result<bool>
         return Ok(false);
     }
     for (x, y) in a.iter().zip(b) {
-        if cmp_bounds(info, &x.lower, &y.lower)? != 0 || cmp_bounds(info, &x.upper, &y.upper)? != 0 {
+        if cmp_bounds(info, &x.lower, &y.lower)? != 0 || cmp_bounds(info, &x.upper, &y.upper)? != 0
+        {
             return Ok(false);
         }
     }
@@ -504,7 +516,7 @@ pub fn mr_adjacent(info: &RangeInfo, x: &[Range], y: &[Range]) -> Result<bool> {
     if bounds_adjacent(info, up(x).clone(), lo(y).clone())? {
         return Ok(true);
     }
-    Ok(bounds_adjacent(info, up(y).clone(), lo(x).clone())?)
+    bounds_adjacent(info, up(y).clone(), lo(x).clone())
 }
 
 /// `multirange_minus_internal`.

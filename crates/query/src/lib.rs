@@ -82,13 +82,13 @@ pub mod copy;
 pub mod exec;
 pub mod explain;
 pub mod funccmds;
-pub mod typecmds;
 mod inherit;
 mod inline;
 pub mod nodes;
 pub mod plan;
 pub mod spi;
 mod tablecmds;
+pub mod typecmds;
 pub mod utility;
 mod vacuum;
 

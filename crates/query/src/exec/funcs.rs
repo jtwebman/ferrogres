@@ -172,7 +172,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
             })?;
             Ok(Some(Datum::from_bytes(r?)))
         }),
-        _ => return super::arrayfuncs::native(prosrc).or_else(|| super::rangefuncs::native(prosrc)),
+        _ => {
+            return super::arrayfuncs::native(prosrc).or_else(|| super::rangefuncs::native(prosrc));
+        }
     })
 }
 

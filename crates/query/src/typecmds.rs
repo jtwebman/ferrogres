@@ -28,9 +28,10 @@ const BTREE_AM: Oid = 403;
 /// Whether [`run`] handles `stmt`.
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::CreateEnum(_) | Stmt::CreateRange(_) | Stmt::CompositeType(_) | Stmt::AlterEnum(_) => {
-            true
-        }
+        Stmt::CreateEnum(_)
+        | Stmt::CreateRange(_)
+        | Stmt::CompositeType(_)
+        | Stmt::AlterEnum(_) => true,
         Stmt::Define(d) => d.kind == ObjectType::Type,
         Stmt::Drop(d) => d.remove_type == ObjectType::Type,
         _ => false,
@@ -106,28 +107,30 @@ pub(crate) fn make_room(
     ns: Oid,
 ) -> Result<Option<CatalogSnapshot>> {
     match cat.typ_by_name(name, ns) {
-        Some(t) if t.typisdefined => {
-            match cat.move_array_type_name(ctx.xact, t.oid, name, ns)? {
-                Some(s) => {
-                    ctx.xact.command_counter_increment()?;
-                    Ok(Some(s))
-                }
-                None => Err(already_exists(name)),
+        Some(t) if t.typisdefined => match cat.move_array_type_name(ctx.xact, t.oid, name, ns)? {
+            Some(s) => {
+                ctx.xact.command_counter_increment()?;
+                Ok(Some(s))
             }
-        }
+            None => Err(already_exists(name)),
+        },
         _ => Ok(None),
     }
 }
 
 fn already_exists(name: &str) -> PgError {
-    error!(sqlstate::DUPLICATE_OBJECT, "type \"%s\" already exists", name)
+    error!(
+        sqlstate::DUPLICATE_OBJECT,
+        "type \"%s\" already exists", name
+    )
 }
 
 fn create_enum(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateEnumStmt) -> Result<CatalogSnapshot> {
     let (ns, name) = creation_namespace(cx, &s.type_name)?;
     let moved = make_room(cx.cat, ctx, &name, ns)?;
     let cat = moved.as_ref().unwrap_or(cx.cat);
-    if cat.typ_by_name(&name, ns).is_some() {
+    // an existing shell type is filled in
+    if cat.typ_by_name(&name, ns).is_some_and(|t| t.typisdefined) {
         return Err(already_exists(&name));
     }
     Ok(cat.create_enum(ctx.xact, &name, ns, ctx.role, &s.vals)?.1)
@@ -166,9 +169,11 @@ fn qualified_name(d: &ast::DefElem) -> Result<Vec<String>> {
     }
 }
 
-fn conflicting(d: &ast::DefElem) -> PgError {
-    error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
-        .detail("%s", args![&d.defname])
+fn conflicting(cx: &Cx, d: &ast::DefElem) -> PgError {
+    cx.pos(
+        error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+        d.location,
+    )
 }
 
 /// The proc named by `names` taking `argtypes`, as `LookupFuncName`.
@@ -178,7 +183,9 @@ fn lookup_func(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Option<Oid> {
         [s, n] => (Some(s), n),
         _ => return None,
     };
-    let nsp = schema.and_then(|s| cx.cat.namespace_by_name(s)).map(|n| n.oid);
+    let nsp = schema
+        .and_then(|s| cx.cat.namespace_by_name(s))
+        .map(|n| n.oid);
     cx.cat
         .procs_named(n)
         .find(|p| p.proargtypes == argtypes && (schema.is_none() || Some(p.pronamespace) == nsp))
@@ -219,7 +226,7 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
     for d in &s.params {
         let dup = |present: bool| {
             if present {
-                Err(conflicting(d))
+                Err(conflicting(cx, d))
             } else {
                 Ok(())
             }
@@ -364,7 +371,8 @@ fn create_range(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateRangeStmt) -> Result<Cat
                     args![],
                 ));
             };
-            let f = lookup_func(cx, names, &[shell]).ok_or_else(|| no_function(cx, names, &[shell]))?;
+            let f =
+                lookup_func(cx, names, &[shell]).ok_or_else(|| no_function(cx, names, &[shell]))?;
             let p = cat.proc(f).unwrap();
             if p.prorettype != shell {
                 return Err(error!(
@@ -460,8 +468,7 @@ fn alter_enum(
     }
     match &a.old_val {
         Some(old) => Ok(Some(
-            cx.cat
-                .rename_enum_label(ctx.xact, typ, old, &a.new_val)?,
+            cx.cat.rename_enum_label(ctx.xact, typ, old, &a.new_val)?,
         )),
         None => {
             let r = cx.cat.add_enum_label(
@@ -497,7 +504,9 @@ fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         if cat.relation_is_visible(cx.sp, relid) {
             r.relname.clone()
         } else {
-            let nsp = cat.namespace(r.relnamespace).map_or("", |n| n.nspname.as_str());
+            let nsp = cat
+                .namespace(r.relnamespace)
+                .map_or("", |n| n.nspname.as_str());
             format!("{nsp}.{}", r.relname)
         }
     };
@@ -536,10 +545,7 @@ fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 .map_or(String::new(), |a| a.attname.clone());
             Msg {
                 id: "column %s of %s",
-                args: vec![
-                    Arg::from(col),
-                    Arg::Msg(describe(cx, (PG_CLASS, obj, 0))),
-                ],
+                args: vec![Arg::from(col), Arg::Msg(describe(cx, (PG_CLASS, obj, 0)))],
             }
         }
         PG_CLASS => {
@@ -644,10 +650,7 @@ fn drop_types(
                 Arg::Msg(describe(cx, *f)),
                 Arg::Msg(describe(cx, *o))
             )
-            .hint(
-                "You can drop %s instead.",
-                vec![Arg::Msg(describe(cx, *o))],
-            ));
+            .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, *o))]));
         }
     }
     if !blocked.is_empty() {
@@ -656,10 +659,7 @@ fn drop_types(
         for (dep, refd) in &blocked {
             let line = Arg::Msg(Msg {
                 id: "%s depends on %s",
-                args: vec![
-                    Arg::Msg(describe(cx, *dep)),
-                    Arg::Msg(describe(cx, *refd)),
-                ],
+                args: vec![Arg::Msg(describe(cx, *dep)), Arg::Msg(describe(cx, *refd))],
             });
             detail = Some(match detail {
                 None => line,

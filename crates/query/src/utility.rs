@@ -553,11 +553,15 @@ pub(crate) fn create_composite(
 fn composite_stmt(c: &ast::CompositeTypeStmt) -> ast::CreateStmt {
     ast::CreateStmt {
         relation: c.typevar.clone(),
+        // stock reports errors in a composite type's columns without a position
         table_elts: c
             .coldeflist
             .iter()
             .cloned()
-            .map(TableElt::ColumnDef)
+            .map(|mut col| {
+                col.type_name.location = -1;
+                TableElt::ColumnDef(col)
+            })
             .collect(),
         inh_relations: Vec::new(),
         if_not_exists: false,

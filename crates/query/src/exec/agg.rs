@@ -37,7 +37,11 @@ enum Trans {
     ArrayAgg { elem: Elem, arrays: bool },
     /// `range_agg_transfn` / `multirange_agg_transfn` (`typ`: the input type,
     /// a built-in range or multirange type): collect the inputs.
-    RangeAgg { typ: Oid, elem: Elem, from_multi: bool },
+    RangeAgg {
+        typ: Oid,
+        elem: Elem,
+        from_multi: bool,
+    },
 }
 
 enum Final {
@@ -534,7 +538,10 @@ impl AggRun {
                 b.finish(elem)?
             }
             (Final::RangeAgg, State::Arr(b)) => {
-                let Trans::RangeAgg { typ, from_multi, .. } = &self.trans else {
+                let Trans::RangeAgg {
+                    typ, from_multi, ..
+                } = &self.trans
+                else {
                     unreachable!()
                 };
                 let items: Vec<Datum> = b.into_items().into_iter().flatten().collect();

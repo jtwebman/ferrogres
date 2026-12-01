@@ -90,12 +90,8 @@ impl CatalogSnapshot {
         }
         let newname = self.make_array_type_name(typname, ns);
         let _ = t;
-        let row = self.update_catalog_row::<PgType>(
-            x,
-            PG_TYPE,
-            typ,
-            &vec![("typname", name(&newname))],
-        )?;
+        let row =
+            self.update_catalog_row::<PgType>(x, PG_TYPE, typ, &vec![("typname", name(&newname))])?;
         let mut rows = self.rows.clone();
         if let Some(r) = rows.typ.iter_mut().find(|r| r.oid == typ) {
             *r = row;
@@ -267,13 +263,25 @@ impl CatalogSnapshot {
             }
         }
         if row.typelem != 0 {
-            w.depend(me, (PG_TYPE, row.typelem, 0), if implicit_array { b'i' } else { b'n' })?;
+            w.depend(
+                me,
+                (PG_TYPE, row.typelem, 0),
+                if implicit_array { b'i' } else { b'n' },
+            )?;
         }
         Ok(id)
     }
 
     /// The array type of `elem` (`DefineEnum`, `DefineRange`).
-    fn array_spec(&self, name: String, ns: Oid, owner: Oid, elem: Oid, array_oid: Oid, align: u8) -> TypeSpec {
+    fn array_spec(
+        &self,
+        name: String,
+        ns: Oid,
+        owner: Oid,
+        elem: Oid,
+        array_oid: Oid,
+        align: u8,
+    ) -> TypeSpec {
         TypeSpec {
             oid: array_oid,
             name,
@@ -314,7 +322,10 @@ impl CatalogSnapshot {
                 continue;
             }
             for (n, v) in vals {
-                let i = desc.iter().position(|a| a.name == *n).expect("catalog column");
+                let i = desc
+                    .iter()
+                    .position(|a| a.name == *n)
+                    .expect("catalog column");
                 values[i] = v.clone();
             }
             if heapam::update(x, loc, t.tid, &desc, &values)?.is_err() {
@@ -399,15 +410,16 @@ impl CatalogSnapshot {
             storage: b'p',
         };
         let mut s = spec;
-        s.oid = self.new_type_oid(x, &[array_oid])?;
+        s.oid = match self.typ_by_name(typname, ns).filter(|t| !t.typisdefined) {
+            Some(shell) => shell.oid,
+            None => self.new_type_oid(x, &[array_oid])?,
+        };
         let id = self.type_create(&w, &mut rows, &s, false, false)?;
         // EnumValuesCreate: even OIDs, in increasing order
         let mut oids = Vec::new();
         for lab in labels {
             let o = loop {
-                let o = self.new_oid(x, |o| {
-                    self.enum_by_oid(o).is_some() || oids.contains(&o)
-                })?;
+                let o = self.new_oid(x, |o| self.enum_by_oid(o).is_some() || oids.contains(&o))?;
                 if o & 1 == 0 {
                     break o;
                 }
@@ -418,11 +430,12 @@ impl CatalogSnapshot {
         oids.sort_unstable();
         for (i, lab) in labels.iter().enumerate() {
             if lab.len() > NAMEDATALEN - 1 {
-                return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", lab)
-                    .detail(
+                return Err(
+                    error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", lab).detail(
                         "Labels must be %d bytes or less.",
                         args![NAMEDATALEN as i32 - 1],
-                    ));
+                    ),
+                );
             }
             if labels[..i].contains(lab) {
                 return Err(error!(
@@ -460,11 +473,12 @@ impl CatalogSnapshot {
         skip_if_exists: bool,
     ) -> Result<Option<CatalogSnapshot>> {
         if newval.len() > NAMEDATALEN - 1 {
-            return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval)
-                .detail(
+            return Err(
+                error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval).detail(
                     "Labels must be %d bytes or less.",
                     args![NAMEDATALEN as i32 - 1],
-                ));
+                ),
+            );
         }
         if self.enums_of(typ).any(|e| e.enumlabel == newval) {
             if skip_if_exists {
@@ -492,7 +506,11 @@ impl CatalogSnapshot {
                             )
                         })?;
                     let this = existing[i].enumsortorder;
-                    let other = if after { i as isize + 1 } else { i as isize - 1 };
+                    let other = if after {
+                        i as isize + 1
+                    } else {
+                        i as isize - 1
+                    };
                     if other < 0 {
                         Some(this - 1.0)
                     } else if other as usize >= existing.len() {
@@ -563,11 +581,12 @@ impl CatalogSnapshot {
         newval: &str,
     ) -> Result<CatalogSnapshot> {
         if newval.len() > NAMEDATALEN - 1 {
-            return Err(error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval)
-                .detail(
+            return Err(
+                error!(sqlstate::INVALID_NAME, "invalid enum label \"%s\"", newval).detail(
                     "Labels must be %d bytes or less.",
                     args![NAMEDATALEN as i32 - 1],
-                ));
+                ),
+            );
         }
         let old = self
             .enums_of(typ)
@@ -585,12 +604,8 @@ impl CatalogSnapshot {
                 "enum label \"%s\" already exists", newval
             ));
         }
-        let row = self.update_catalog_row::<PgEnum>(
-            x,
-            PG_ENUM,
-            old,
-            &vec![("enumlabel", name(newval))],
-        )?;
+        let row =
+            self.update_catalog_row::<PgEnum>(x, PG_ENUM, old, &vec![("enumlabel", name(newval))])?;
         let mut rows = self.rows.clone();
         if let Some(r) = rows.enums.iter_mut().find(|r| r.oid == old) {
             *r = row;
@@ -611,8 +626,27 @@ impl CatalogSnapshot {
         let alignment = if st.typalign == b'd' { b'd' } else { b'i' };
         let (mr_name, mr_ns) = match &d.multirange_name {
             Some((n, ns)) => (n.clone(), *ns),
-            None => (self.multirange_type_name(&d.name, d.namespace)?, d.namespace),
+            None => (
+                self.multirange_type_name(&d.name, d.namespace)?,
+                d.namespace,
+            ),
         };
+        if mr_name == d.name && mr_ns == d.namespace {
+            // stock gets this far and trips over pg_type's unique index
+            let mut e = error!(
+                sqlstate::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"%s\"",
+                "pg_type_typname_nsp_index"
+            )
+            .detail(
+                "Key (typname, typnamespace)=(%s, %u) already exists.",
+                args![&d.name, d.namespace],
+            );
+            e.schema = Some("pg_catalog".into());
+            e.table = Some("pg_type".into());
+            e.constraint = Some("pg_type_typname_nsp_index".into());
+            return Err(e);
+        }
         let shell = self
             .typ_by_name(&d.name, d.namespace)
             .filter(|t| !t.typisdefined)
@@ -737,7 +771,14 @@ impl CatalogSnapshot {
         };
         let c2 = make(
             &mut snap,
-            cons(&d.name, rng, "range_constructor2", vec![d.subtype, d.subtype], false, None),
+            cons(
+                &d.name,
+                rng,
+                "range_constructor2",
+                vec![d.subtype, d.subtype],
+                false,
+                None,
+            ),
             rng,
         )?;
         let c3 = make(
@@ -754,12 +795,26 @@ impl CatalogSnapshot {
         )?;
         let m0 = make(
             &mut snap,
-            cons(&mr_name, multi, "multirange_constructor0", vec![], true, None),
+            cons(
+                &mr_name,
+                multi,
+                "multirange_constructor0",
+                vec![],
+                true,
+                None,
+            ),
             multi,
         )?;
         let m1 = make(
             &mut snap,
-            cons(&mr_name, multi, "multirange_constructor1", vec![rng], true, None),
+            cons(
+                &mr_name,
+                multi,
+                "multirange_constructor1",
+                vec![rng],
+                true,
+                None,
+            ),
             multi,
         )?;
         let m2 = make(
@@ -975,7 +1030,11 @@ impl CatalogSnapshot {
                 .collect()
         };
         // columns first (dependents go before what they depend on)
-        for p in plan.objects.iter().filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0) {
+        for p in plan
+            .objects
+            .iter()
+            .filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0)
+        {
             if ids(PG_CLASS).contains(&p.0.1) {
                 continue; // the whole table goes anyway
             }
@@ -983,8 +1042,10 @@ impl CatalogSnapshot {
             x.command_counter_increment()?;
         }
         for p in &plan.objects {
-            if !matches!(p.0.0, PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF)
-            {
+            if !matches!(
+                p.0.0,
+                PG_TYPE | PG_CLASS | PG_PROC | PG_CAST | PG_CONSTRAINT | PG_ATTRDEF
+            ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "dropping dependent objects in catalog %u is not supported yet", p.0.0
