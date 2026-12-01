@@ -66,6 +66,14 @@ pub enum ExprState {
         to: Elem,
     },
     Subscript(Box<SubscriptState>),
+    /// `CoerceToDomain`: the value, checked against domain `typ`'s
+    /// constraints (`CoerceToDomainValue` inside them is the value).
+    Domain {
+        arg: Box<ExprState>,
+        typ: Oid,
+        notnull: bool,
+        checks: Vec<(String, ExprState)>,
+    },
     And(Vec<ExprState>),
     Or(Vec<ExprState>),
     Not(Box<ExprState>),
@@ -449,6 +457,28 @@ pub fn expand_function_arguments(cat: &CatalogSnapshot, f: &FuncExpr) -> Result<
 }
 
 /// `ExecInitExpr`.
+/// A domain's NOT NULL and CHECK constraints, its base domains' first
+/// (typcache.c `load_domaintype_info`), each level's by name.
+fn domain_constraints(cat: &CatalogSnapshot, typ: Oid) -> Result<(bool, Vec<(String, Expr)>)> {
+    let mut notnull = false;
+    let mut out = Vec::new();
+    let mut t = typ;
+    while let Some(ty) = cat.typ(t).filter(|ty| ty.typtype == b'd') {
+        notnull |= ty.typnotnull;
+        let mut cs: Vec<_> = (cat.rows.constraint.iter())
+            .filter(|c| c.contypid == t && c.contype == b'c')
+            .collect();
+        cs.sort_by(|a, b| b.conname.cmp(&a.conname));
+        for c in cs {
+            let bin = c.conbin.as_deref().unwrap_or_default();
+            out.push((c.conname.clone(), crate::nodes::read::string_to_node(bin)?));
+        }
+        t = ty.typbasetype;
+    }
+    out.reverse();
+    Ok((notnull, out))
+}
+
 pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprState> {
     let c = |e: &Expr| compile(cat, e, layout);
     let all = |l: &[Expr]| l.iter().map(c).collect::<Result<Vec<_>>>();
@@ -638,9 +668,19 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 elem: elem_info(cat, r.refelemtype)?,
             }))
         }
-        Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
-            return Err(crate::analyze::not_supported("domains"));
+        Expr::CoerceToDomain(d) => {
+            let (notnull, cons) = domain_constraints(cat, d.resulttype)?;
+            ExprState::Domain {
+                arg: Box::new(c(&d.arg)?),
+                typ: d.resulttype,
+                notnull,
+                checks: cons
+                    .into_iter()
+                    .map(|(n, e)| Ok((n, compile(cat, &e, layout)?)))
+                    .collect::<Result<_>>()?,
+            }
         }
+        Expr::CoerceToDomainValue(_) => ExprState::CaseTest,
         Expr::SqlValueFunction(f)
             if types::datetime::sql_value_function(f.op, -1, typeio::default_dt()).is_some() =>
         {
@@ -891,6 +931,34 @@ impl ExprState {
                 ev(def)?
             }
             ExprState::CaseTest => case.cloned().flatten(),
+            // ExecEvalConstraintNotNull, ExecEvalConstraintCheck
+            ExprState::Domain {
+                arg,
+                typ,
+                notnull,
+                checks,
+            } => {
+                let v = ev(arg)?;
+                let name = || crate::analyze::format_type_be(io.cat, io.sp, *typ);
+                if *notnull && v.is_none() {
+                    return Err(error!(
+                        sqlstate::NOT_NULL_VIOLATION,
+                        "domain %s does not allow null values",
+                        name()
+                    ));
+                }
+                for (con, chk) in checks {
+                    if chk.eval(row, cx, Some(&v))?.is_some_and(|b| !b.as_bool()) {
+                        return Err(error!(
+                            sqlstate::CHECK_VIOLATION,
+                            "value for domain %s violates check constraint \"%s\"",
+                            name(),
+                            con
+                        ));
+                    }
+                }
+                v
+            }
             ExprState::Coalesce(args) => {
                 for a in args {
                     if let Some(v) = ev(a)? {

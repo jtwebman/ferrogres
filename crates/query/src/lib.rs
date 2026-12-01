@@ -88,12 +88,14 @@ mod inherit;
 mod inline;
 pub mod nodes;
 pub mod plan;
+pub(crate) mod rewrite;
 mod rolecmds;
 pub mod spi;
 mod tablecmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
+mod view;
 
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{PgError, Result};
@@ -339,6 +341,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     };
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
+    rewrite::rewrite(ctx.catalog, ctx.search_path, &mut query)?;
     inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
     let plan = plan::plan(ctx.catalog, &query)?;

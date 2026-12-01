@@ -170,6 +170,9 @@ pub struct Def {
     pub context: Context,
     pub flags: u32,
     pub short_desc: &'static str,
+    pub long_desc: Option<&'static str>,
+    /// The `config_group_names` entry (`pg_settings.category`).
+    pub group: &'static str,
     pub kind: Kind,
 }
 
@@ -181,6 +184,8 @@ static PLACEHOLDER: Def = Def {
     context: Context::Userset,
     flags: GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER,
     short_desc: "GUC placeholder variable",
+    long_desc: None,
+    group: "Customized Options",
     kind: Kind::Str { boot: None },
 };
 
@@ -1182,6 +1187,78 @@ impl Guc {
             Val::Real(r) => value::show_real(*r, def.flags, use_units),
             v => raw_string(def, v),
         }
+    }
+
+    /// `show_all_settings` (the `pg_settings` view): per parameter, sorted
+    /// by name and without GUC_NO_SHOW_ALL ones, the 17 columns of
+    /// `GetConfigOptionValues` as text (`None` = NULL). `file_location`:
+    /// whether the caller may see `sourcefile`/`sourceline`.
+    pub fn settings(&self, file_location: bool) -> Vec<Vec<Option<String>>> {
+        let mut ids: Vec<usize> = (0..self.vars.len() + self.custom.len())
+            .filter(|&i| self.def(i).flags & GUC_NO_SHOW_ALL == 0)
+            .collect();
+        ids.sort_by(|&a, &b| name_cmp(self.name(a), self.name(b)));
+        let g = |r: f64| errors::fmt_g(r, 6);
+        ids.into_iter()
+            .map(|i| {
+                let def = self.def(i);
+                let var = self.var(i);
+                let s = |v: &str| Some(v.to_string());
+                let (min, max, enumvals) = match &def.kind {
+                    Kind::Int { min, max, .. } => (s(&min.to_string()), s(&max.to_string()), None),
+                    Kind::Real { min, max, .. } => (s(&g(*min)), s(&g(*max)), None),
+                    Kind::Enum { options, .. } => {
+                        let names: Vec<&str> = (options.iter())
+                            .filter(|o| !o.hidden)
+                            .map(|o| o.name)
+                            .collect();
+                        (None, None, Some(format!("{{\"{}\"}}", names.join("\",\""))))
+                    }
+                    _ => (None, None, None),
+                };
+                let boot = match &def.kind {
+                    Kind::Bool { boot } => Val::Bool(*boot),
+                    Kind::Int { boot, .. } => Val::Int(*boot),
+                    Kind::Real { boot, .. } => Val::Real(*boot),
+                    Kind::Str { boot } => Val::Str(boot.map(str::to_string)),
+                    Kind::Enum { boot, .. } => Val::Enum(*boot),
+                };
+                let raw = |v: &Val| match v {
+                    Val::Str(None) => None,
+                    v => Some(raw_string(def, v)),
+                };
+                let (file, line) = match (&var.sourcefile, var.source) {
+                    (Some((f, l)), Source::File) if file_location => (s(f), s(&l.to_string())),
+                    _ => (None, None),
+                };
+                let vartype = match def.kind {
+                    Kind::Bool { .. } => "bool",
+                    Kind::Int { .. } => "integer",
+                    Kind::Real { .. } => "real",
+                    Kind::Str { .. } => "string",
+                    Kind::Enum { .. } => "enum",
+                };
+                vec![
+                    s(self.name(i)),
+                    s(&self.show_option(i, false)),
+                    value::unit_name(def.flags).map(str::to_string),
+                    s(def.group),
+                    s(def.short_desc),
+                    def.long_desc.map(str::to_string),
+                    s(def.context.name()),
+                    s(vartype),
+                    s(var.source.name()),
+                    min,
+                    max,
+                    enumvals,
+                    raw(&boot),
+                    raw(&var.reset),
+                    file,
+                    line,
+                    s(if var.pending_restart { "t" } else { "f" }),
+                ]
+            })
+            .collect()
     }
 
     /// `GetConfigOptionByName`: SHOW's value and the canonical spelling of

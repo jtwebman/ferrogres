@@ -46,6 +46,7 @@ pub(crate) const PG_DESCRIPTION: Oid = 2609;
 pub(crate) const PG_INDEX: Oid = 2610;
 pub(crate) const PG_INHERITS: Oid = 2611;
 pub(crate) const PG_STATISTIC: Oid = 2619;
+pub(crate) const PG_REWRITE: Oid = 2618;
 pub(crate) const PG_COLLATION: Oid = 3456;
 pub(crate) const PG_TOAST_NAMESPACE: Oid = 99;
 pub(crate) const BTREE_AM: Oid = 403;
@@ -472,7 +473,14 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("reloftype", oid(0)),
         ("relowner", oid(c.owner)),
         ("relam", oid(c.am)),
-        ("relfilenode", oid(if c.kind == b'c' { 0 } else { c.oid })),
+        (
+            "relfilenode",
+            oid(if matches!(c.kind, b'c' | b'v') {
+                0
+            } else {
+                c.oid
+            }),
+        ),
         ("reltablespace", oid(c.tablespace)),
         ("relpages", int4(c.pages)),
         ("reltuples", Some(Datum::from_f32(c.tuples))),
@@ -485,7 +493,7 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("relkind", ch(c.kind)),
         ("relnatts", int2(c.natts)),
         ("relchecks", int2(0)),
-        ("relhasrules", boolean(false)),
+        ("relhasrules", boolean(c.kind == b'v')),
         ("relhastriggers", boolean(false)),
         ("relhassubclass", boolean(false)),
         ("relrowsecurity", boolean(false)),
@@ -759,6 +767,18 @@ impl CatalogSnapshot {
         x: &Transaction,
         def: &CreateTable,
     ) -> Result<(Oid, CatalogSnapshot)> {
+        let (relid, rows) = self.create_relation(x, def, def.kind)?;
+        Ok((relid, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `heap_create_with_catalog` for a table (`r`) or a view (`v`: no
+    /// storage, no system columns): the new OID and rows.
+    pub(crate) fn create_relation(
+        &self,
+        x: &Transaction,
+        def: &CreateTable,
+        kind: u8,
+    ) -> Result<(Oid, crate::Rows)> {
         let relname = def.name.as_str();
         if self.rel_by_name(relname, def.namespace).is_some() {
             return Err(error!(
@@ -835,8 +855,8 @@ impl CatalogSnapshot {
         let backend = (persistence == b't')
             .then(|| self.temp_backend(def.namespace))
             .flatten();
-        let composite = def.kind == b'c';
-        let relid = if composite {
+        let composite = kind == b'c';
+        let relid = if kind != b'r' {
             self.new_oid(x, |o| self.rel(o).is_some())?
         } else {
             self.new_relfilenode(x, backend)?
@@ -855,10 +875,10 @@ impl CatalogSnapshot {
             rel,
             backend,
         };
-        if !composite {
+        if kind == b'r' {
             self.create_rel_storage(x, loc(relid), persistence)?;
         }
-        let toast = !composite && needs_toast_table(&atts, &typmods, encoding);
+        let toast = kind == b'r' && needs_toast_table(&atts, &typmods, encoding);
 
         // Defaults and constraints get their OIDs before the toast table.
         let mut attrdefs = Vec::new();
@@ -991,16 +1011,16 @@ impl CatalogSnapshot {
             namespace: def.namespace,
             reltype: type_oid,
             owner: def.owner,
-            am: if composite { 0 } else { HEAP_AM },
+            am: if kind == b'r' { HEAP_AM } else { 0 },
             pages: 0,
             tuples: -1.0,
             toastrelid: toast_oid,
             hasindex: false,
-            kind: def.kind,
+            kind,
             natts: atts.len() as i16,
-            replident: if composite { b'n' } else { b'd' },
-            frozenxid: if composite { 0 } else { recent_xmin },
-            minmxid: if composite { 0 } else { minmxid },
+            replident: if kind == b'r' { b'd' } else { b'n' },
+            frozenxid: if kind == b'r' { recent_xmin } else { 0 },
+            minmxid: if kind == b'r' { minmxid } else { 0 },
             persistence,
             options: text_array(&def.options),
             tablespace: def.tablespace,
@@ -1041,7 +1061,7 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        if !composite {
+        if kind == b'r' {
             system_columns(&w, &mut rows, relid)?;
         }
 
@@ -1136,7 +1156,7 @@ impl CatalogSnapshot {
             };
             self.create_toast(&w, &mut rows, relid, &t, backend)?;
         }
-        Ok((relid, CatalogSnapshot::new(self.db, rows)))
+        Ok((relid, rows))
     }
 
     /// Delete the visible rows of a catalog matching `pred` (which sees the
@@ -1202,6 +1222,15 @@ impl CatalogSnapshot {
             {
                 deps.entry(g(4)).or_default().push(g(1));
             }
+            // A view's rule on what its query reads: the view depends on it.
+            if g(0) == PG_REWRITE
+                && g(3) == PG_CLASS
+                && deptype == b'n'
+                && let Some(r) = self.rows.rewrite.iter().find(|r| r.oid == g(1))
+                && r.ev_class != g(4)
+            {
+                deps.entry(g(4)).or_default().push(r.ev_class);
+            }
         }
         fn visit(
             deps: &std::collections::HashMap<Oid, Vec<Oid>>,
@@ -1255,7 +1284,7 @@ impl CatalogSnapshot {
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        if rel.relkind != b'r' {
+        if !matches!(rel.relkind, b'r' | b'v') {
             // ponytail: no "Use DROP ... to remove" hint (DropErrorMsgWrongType's table).
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1299,7 +1328,11 @@ impl CatalogSnapshot {
                 sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
                 "cannot drop %s because other objects depend on it",
                 Arg::Msg(Msg {
-                    id: "table %s",
+                    id: if rel.relkind == b'v' {
+                        "view %s"
+                    } else {
+                        "table %s"
+                    },
                     args: vec![Arg::from(&relname)],
                 })
             )
@@ -1310,7 +1343,7 @@ impl CatalogSnapshot {
         }
         if let Some(&(c, _)) = doomed
             .iter()
-            .find(|d| ![PG_CLASS, PG_TYPE, PG_CONSTRAINT, PG_ATTRDEF].contains(&d.0))
+            .find(|d| ![PG_CLASS, PG_TYPE, PG_CONSTRAINT, PG_ATTRDEF, PG_REWRITE].contains(&d.0))
         {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1325,6 +1358,7 @@ impl CatalogSnapshot {
                 .map(|d| d.1)
                 .collect()
         };
+        let rules = ids(PG_REWRITE);
         let (rels, types, cons, defs) = (
             ids(PG_CLASS),
             ids(PG_TYPE),
@@ -1333,7 +1367,9 @@ impl CatalogSnapshot {
         );
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         for r in &rels {
-            x.drop_storage(self.locator(x.cluster(), *r)?);
+            if self.rel(*r).is_some_and(|c| c.relkind != b'v') {
+                x.drop_storage(self.locator(x.cluster(), *r)?);
+            }
         }
         self.delete_where(x, PG_CLASS, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRIBUTE, 1, |v| rels.contains(&o(v, 0)))?;
@@ -1343,6 +1379,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
         self.delete_where(x, PG_CONSTRAINT, 1, |v| cons.contains(&o(v, 0)))?;
         self.delete_where(x, PG_ATTRDEF, 1, |v| defs.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_REWRITE, 1, |v| rules.contains(&o(v, 0)))?;
         self.delete_where(x, PG_DEPEND, 5, |v| {
             doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
         })?;
@@ -1362,6 +1399,7 @@ impl CatalogSnapshot {
         rows.inherits.retain(|i| !rels.contains(&i.inhrelid));
         rows.constraint.retain(|c| !cons.contains(&c.oid));
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
+        rows.rewrite.retain(|r| !rules.contains(&r.oid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }

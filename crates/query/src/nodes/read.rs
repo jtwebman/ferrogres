@@ -1,8 +1,9 @@
 //! `stringToNode` for expressions: src/backend/nodes/read.c (`pg_strtok`,
 //! `nodeRead`) and readfuncs.c / the generated `readfuncs.funcs.c` (field
-//! order). Stricter than upstream: field names are checked, and fields we
-//! don't keep must have the value [`super::out`] writes for them, so that
-//! reading then writing gives back the same text.
+//! order). Stricter than upstream: field names are checked, and fields
+//! whose meaning we don't keep must have their default value. Fields that
+//! don't change what a tree means (`varnullingrels`, `varnosyn`,
+//! permission info) are skipped.
 
 use super::*;
 use errors::{PgError, Result, error, sqlstate};
@@ -266,26 +267,19 @@ impl<'a> Reader<'a> {
                 let vartype = self.oid("vartype")?;
                 let vartypmod = self.int("vartypmod")?;
                 let varcollid = self.oid("varcollid")?;
-                self.expect(":varnullingrels")?;
-                self.expect("(")?;
-                self.expect("b")?;
-                if self.token() != Some(")") {
-                    return Err(error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "node field %s other than %s is not supported yet", "varnullingrels", "(b)"
-                    ));
-                }
-                self.fixed("varlevelsup", "0")?;
+                // Nulling relids and the syntactic referent: not kept.
+                self.skip_field("varnullingrels")?;
+                let varlevelsup = self.num("varlevelsup")?;
                 self.fixed("varreturningtype", "0")?;
-                self.fixed("varnosyn", &varno.to_string())?;
-                self.fixed("varattnosyn", &varattno.to_string())?;
+                self.int("varnosyn")?;
+                self.int("varattnosyn")?;
                 Expr::Var(Var {
                     varno,
                     varattno,
                     vartype,
                     vartypmod,
                     varcollid,
-                    varlevelsup: 0,
+                    varlevelsup,
                     location: self.location()?,
                 })
             }
@@ -524,6 +518,99 @@ impl<'a> Reader<'a> {
                 seqid: self.oid("seqid")?,
                 type_id: self.oid("typeId")?,
             }),
+            "SUBLINK" => {
+                let sub_link_type = match self.int("subLinkType")? {
+                    0 => SubLinkType::Exists,
+                    1 => SubLinkType::All,
+                    2 => SubLinkType::Any,
+                    3 => SubLinkType::RowCompare,
+                    4 => SubLinkType::Expr,
+                    6 => SubLinkType::Array,
+                    _ => return Err(unsupported("subLinkType", "0 to 4 or 6")),
+                };
+                self.int("subLinkId")?;
+                let testexpr = self.node_field("testexpr")?;
+                self.skip_field("operName")?;
+                self.expect(":subselect")?;
+                let subselect = self.query()?;
+                // exprType & co.; `rewrite::complete` makes ARRAY's the
+                // array type.
+                let (mut typ, mut typmod, mut collid) = (types::typoid::BOOL, -1, 0);
+                if matches!(sub_link_type, SubLinkType::Expr | SubLinkType::Array)
+                    && let Some(t) = subselect.target_list.iter().find(|t| !t.resjunk)
+                {
+                    typ = t.expr.typ();
+                    typmod = t.expr.typmod();
+                    collid = t.expr.collation();
+                }
+                Expr::SubLink(Box::new(SubLink {
+                    sub_link_type,
+                    testexpr,
+                    subselect: Box::new(subselect),
+                    typ,
+                    typmod,
+                    collid,
+                    location: self.location()?,
+                }))
+            }
+            "AGGREF" => {
+                let aggfnoid = self.oid("aggfnoid")?;
+                let aggtype = self.oid("aggtype")?;
+                let aggcollid = self.oid("aggcollid")?;
+                let inputcollid = self.oid("inputcollid")?;
+                self.oid("aggtranstype")?;
+                let aggargtypes = self.num_list("aggargtypes")?;
+                self.fixed("aggdirectargs", "<>")?;
+                let args = self.list_field("args", Reader::target_entry)?;
+                let aggorder = self.list_field("aggorder", Reader::sort_clause)?;
+                let aggdistinct = self.list_field("aggdistinct", Reader::sort_clause)?;
+                let aggfilter = self.node_field("aggfilter")?;
+                let aggstar = self.boolean("aggstar")?;
+                self.boolean("aggvariadic")?;
+                let aggkind = self.char_field("aggkind")?;
+                self.boolean("aggpresorted")?;
+                let agglevelsup = self.num("agglevelsup")?;
+                self.fixed("aggsplit", "0")?;
+                self.int("aggno")?;
+                self.int("aggtransno")?;
+                Expr::Aggref(Box::new(Aggref {
+                    aggfnoid,
+                    aggtype,
+                    aggcollid,
+                    inputcollid,
+                    aggargtypes,
+                    args,
+                    aggorder,
+                    aggdistinct,
+                    aggfilter,
+                    aggstar,
+                    aggkind,
+                    agglevelsup,
+                    location: self.location()?,
+                }))
+            }
+            "WINDOWFUNC" => {
+                let winfnoid = self.oid("winfnoid")?;
+                let wintype = self.oid("wintype")?;
+                let wincollid = self.oid("wincollid")?;
+                let inputcollid = self.oid("inputcollid")?;
+                let args = self.list_field("args", Reader::expr)?;
+                let aggfilter = self.node_field("aggfilter")?;
+                self.fixed("runCondition", "<>")?;
+                Expr::WindowFunc(Box::new(WindowFunc {
+                    winfnoid,
+                    wintype,
+                    wincollid,
+                    inputcollid,
+                    args,
+                    aggfilter,
+                    winref: self.num("winref")?,
+                    winstar: self.boolean("winstar")?,
+                    winagg: self.boolean("winagg")?,
+                    ignore_nulls: self.int("ignore_nulls")?,
+                    location: self.location()?,
+                }))
+            }
             _ => {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -586,8 +673,7 @@ impl<'a> Reader<'a> {
 }
 
 /// `stringToNode` of a SQL function's `prosqlbody`: a Query (`RETURN`),
-/// or a List holding a List of Queries (BEGIN ATOMIC). Reads what
-/// [`super::out::query_to_string`] writes.
+/// or a List holding a List of Queries (BEGIN ATOMIC).
 pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
     let mut r = Reader { s, pos: 0 };
     let out = if r.peek() == Some("(") {
@@ -600,6 +686,40 @@ pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
     };
     r.end()?;
     Ok(out)
+}
+
+/// `stringToNode` of `pg_rewrite.ev_action`: a List of Queries.
+pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
+    let mut r = Reader { s, pos: 0 };
+    let l = r.list(Reader::query)?;
+    r.end()?;
+    Ok(l)
+}
+
+/// A range table entry as read: `RTE_GROUP` ones are replaced by their
+/// expressions before `query` returns.
+enum ReadRte {
+    Rte(RangeTblEntry),
+    Group(Vec<Expr>),
+}
+
+fn unsupported(field: &str, want: &str) -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "node field %s other than %s is not supported yet", field, want
+    )
+}
+
+/// A NULL `int4`, for list entries we have no node for.
+fn null_int4() -> Expr {
+    Expr::Const(Const {
+        consttype: types::typoid::INT4,
+        consttypmod: -1,
+        constcollid: 0,
+        constlen: 4,
+        value: None,
+        location: Loc(-1),
+    })
 }
 
 impl Reader<'_> {
@@ -641,16 +761,42 @@ impl Reader<'_> {
         t.map(Some)
     }
 
-    fn alias(&mut self) -> Result<Option<Alias>> {
+    /// A `char` field: `<>` is `'\0'`.
+    fn char_field(&mut self, name: &str) -> Result<u8> {
+        let t = self.field(name)?;
+        Ok(if t == "<>" {
+            0
+        } else {
+            *t.as_bytes().last().unwrap_or(&0)
+        })
+    }
+
+    /// An integer or OID list: `<>` or `(i 1 2)` / `(o 25 16)`.
+    fn num_list<T: std::str::FromStr>(&mut self, name: &str) -> Result<Vec<T>> {
         match self.token() {
-            Some("<>") => return Ok(None),
-            Some("{") => {}
+            Some(t) if t.strip_prefix(':') == Some(name) => {}
             _ => return Err(self.bad()),
         }
-        self.expect("ALIAS")?;
-        let aliasname = self.string("aliasname")?;
-        self.expect(":colnames")?;
-        let mut colnames = Vec::new();
+        match self.token() {
+            Some("<>") => return Ok(Vec::new()),
+            Some("(") => {}
+            _ => return Err(self.bad()),
+        }
+        if !matches!(self.token(), Some("i" | "o")) {
+            return Err(self.bad());
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.token().ok_or_else(|| self.bad())? {
+                ")" => return Ok(out),
+                t => out.push(t.parse().map_err(|_| self.bad())?),
+            }
+        }
+    }
+
+    /// A list of String nodes: `<>` or `("a" "b")`.
+    fn strings(&mut self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
         match self.token() {
             Some("<>") => {}
             Some("(") => loop {
@@ -671,12 +817,25 @@ impl Reader<'_> {
                                 esc = false;
                             }
                         }
-                        colnames.push(s);
+                        out.push(s);
                     }
                 }
             },
             _ => return Err(self.bad()),
         }
+        Ok(out)
+    }
+
+    fn alias(&mut self) -> Result<Option<Alias>> {
+        match self.token() {
+            Some("<>") => return Ok(None),
+            Some("{") => {}
+            _ => return Err(self.bad()),
+        }
+        self.expect("ALIAS")?;
+        let aliasname = self.string("aliasname")?;
+        self.expect(":colnames")?;
+        let colnames = self.strings()?;
         self.expect("}")?;
         Ok(Some(Alias {
             aliasname,
@@ -684,41 +843,163 @@ impl Reader<'_> {
         }))
     }
 
-    fn rte(&mut self) -> Result<RangeTblEntry> {
+    /// `_readRangeTblEntry`.
+    fn rte(&mut self) -> Result<ReadRte> {
         self.expect("{")?;
         self.expect("RANGETBLENTRY")?;
         self.expect(":alias")?;
         let alias = self.alias()?;
         self.expect(":eref")?;
         let eref = self.alias()?.ok_or_else(|| self.bad())?;
-        self.fixed("rtekind", "0")?;
-        let relid = self.oid("relid")?;
-        let inh = self.boolean("inh")?;
-        let relkind = *self.field("relkind")?.as_bytes().first().unwrap_or(&0);
-        self.int("rellockmode")?;
-        self.int("perminfoindex")?;
-        self.fixed("tablesample", "<>")?;
-        self.fixed("lateral", "false")?;
+        let mut group = None;
+        let kind = match self.int("rtekind")? {
+            0 => {
+                let relid = self.oid("relid")?;
+                let inh = self.boolean("inh")?;
+                let relkind = self.char_field("relkind")?;
+                self.int("rellockmode")?;
+                self.int("perminfoindex")?;
+                self.fixed("tablesample", "<>")?;
+                RteKind::Relation {
+                    relid,
+                    relkind,
+                    inh,
+                }
+            }
+            1 => {
+                self.expect(":subquery")?;
+                let q = self.query()?;
+                self.boolean("security_barrier")?;
+                for f in ["relid", "inh", "relkind", "rellockmode", "perminfoindex"] {
+                    self.skip_field(f)?;
+                }
+                RteKind::Subquery(Box::new(q))
+            }
+            2 => {
+                let jointype = self.join_type()?;
+                self.int("joinmergedcols")?;
+                let aliasvars = self.list_field("joinaliasvars", Reader::node)?;
+                for f in ["joinleftcols", "joinrightcols", "join_using_alias"] {
+                    self.skip_field(f)?;
+                }
+                RteKind::Join {
+                    jointype,
+                    // Dropped columns are NULL entries.
+                    aliasvars: aliasvars
+                        .into_iter()
+                        .map(|e| e.unwrap_or_else(null_int4))
+                        .collect(),
+                }
+            }
+            3 => {
+                let functions = self.list_field("functions", Reader::range_function)?;
+                RteKind::Function {
+                    functions,
+                    ordinality: self.boolean("funcordinality")?,
+                }
+            }
+            5 => {
+                self.expect(":values_lists")?;
+                let lists = self.list(|r| r.list(Reader::expr))?;
+                let coltypes = self.num_list("coltypes")?;
+                let coltypmods = self.num_list("coltypmods")?;
+                self.skip_field("colcollations")?;
+                RteKind::Values {
+                    lists,
+                    coltypes,
+                    coltypmods,
+                }
+            }
+            6 => {
+                let ctename = self.string("ctename")?;
+                let levelsup = self.num("ctelevelsup")?;
+                let self_reference = self.boolean("self_reference")?;
+                for f in ["coltypes", "coltypmods", "colcollations"] {
+                    self.skip_field(f)?;
+                }
+                RteKind::Cte {
+                    ctename,
+                    levelsup,
+                    self_reference,
+                }
+            }
+            9 => {
+                group = Some(self.list_field("groupexprs", Reader::expr)?);
+                RteKind::Values {
+                    lists: Vec::new(),
+                    coltypes: Vec::new(),
+                    coltypmods: Vec::new(),
+                }
+            }
+            _ => return Err(unsupported("rtekind", "0, 1, 2, 3, 5, 6 or 9")),
+        };
+        self.boolean("lateral")?;
         self.boolean("inFromCl")?;
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
-        Ok(RangeTblEntry {
-            kind: RteKind::Relation {
-                relid,
-                relkind,
-                inh,
-            },
-            alias,
-            eref,
+        Ok(match group {
+            Some(g) => ReadRte::Group(g),
+            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }),
         })
     }
 
-    fn rtref(&mut self) -> Result<JoinNode> {
+    fn join_type(&mut self) -> Result<parser::ast::JoinType> {
+        use parser::ast::JoinType::*;
+        Ok(match self.int("jointype")? {
+            0 => Inner,
+            1 => Left,
+            2 => Full,
+            3 => Right,
+            _ => return Err(unsupported("jointype", "0 to 3")),
+        })
+    }
+
+    fn range_function(&mut self) -> Result<RangeTblFunction> {
         self.expect("{")?;
-        self.expect("RANGETBLREF")?;
-        let r = self.num("rtindex")?;
+        self.expect("RANGETBLFUNCTION")?;
+        let funcexpr = *self.expr_field("funcexpr")?;
+        let colcount = self.num("funccolcount")?;
+        for f in [
+            "funccolnames",
+            "funccoltypes",
+            "funccoltypmods",
+            "funccolcollations",
+            "funcparams",
+        ] {
+            self.skip_field(f)?;
+        }
         self.expect("}")?;
-        Ok(JoinNode::Rel(r))
+        Ok(RangeTblFunction { funcexpr, colcount })
+    }
+
+    /// A join tree node: `RANGETBLREF` or `JOINEXPR`.
+    fn join_node(&mut self) -> Result<JoinNode> {
+        self.expect("{")?;
+        let n = match self.token() {
+            Some("RANGETBLREF") => JoinNode::Rel(self.num("rtindex")?),
+            Some("JOINEXPR") => {
+                let jointype = self.join_type()?;
+                self.boolean("isNatural")?;
+                self.expect(":larg")?;
+                let larg = self.join_node()?;
+                self.expect(":rarg")?;
+                let rarg = self.join_node()?;
+                self.skip_field("usingClause")?;
+                self.skip_field("join_using_alias")?;
+                let quals = self.node_field("quals")?;
+                self.skip_field("alias")?;
+                JoinNode::Join(Box::new(JoinTree {
+                    jointype,
+                    larg,
+                    rarg,
+                    quals,
+                    rtindex: self.num("rtindex")?,
+                }))
+            }
+            _ => return Err(self.bad()),
+        };
+        self.expect("}")?;
+        Ok(n)
     }
 
     fn target_entry(&mut self) -> Result<TargetEntry> {
@@ -755,49 +1036,139 @@ impl Reader<'_> {
         })
     }
 
-    /// `{QUERY ...}`, the subset `query_to_string` writes.
+    fn window_clause(&mut self) -> Result<WindowClause> {
+        self.expect("{")?;
+        self.expect("WINDOWCLAUSE")?;
+        let w = WindowClause {
+            name: self.opt_string("name")?,
+            refname: self.opt_string("refname")?,
+            partition_clause: self.list_field("partitionClause", Reader::sort_clause)?,
+            order_clause: self.list_field("orderClause", Reader::sort_clause)?,
+            frame_options: self.int("frameOptions")?,
+            start_offset: self.node_field("startOffset")?,
+            end_offset: self.node_field("endOffset")?,
+            start_in_range_func: self.oid("startInRangeFunc")?,
+            end_in_range_func: self.oid("endInRangeFunc")?,
+            in_range_coll: self.oid("inRangeColl")?,
+            in_range_asc: self.boolean("inRangeAsc")?,
+            in_range_nulls_first: self.boolean("inRangeNullsFirst")?,
+            winref: self.num("winref")?,
+            copied_order: self.boolean("copiedOrder")?,
+        };
+        self.expect("}")?;
+        Ok(w)
+    }
+
+    fn cte(&mut self) -> Result<CommonTableExpr> {
+        self.expect("{")?;
+        self.expect("COMMONTABLEEXPR")?;
+        let ctename = self.string("ctename")?;
+        self.skip_field("aliascolnames")?;
+        let materialized = match self.int("ctematerialized")? {
+            0 => CteMaterialize::Default,
+            1 => CteMaterialize::Always,
+            _ => CteMaterialize::Never,
+        };
+        self.expect(":ctequery")?;
+        let query = self.query()?;
+        self.fixed("search_clause", "<>")?;
+        self.fixed("cycle_clause", "<>")?;
+        self.location()?;
+        let recursive = self.boolean("cterecursive")?;
+        let refcount = self.num("cterefcount")?;
+        self.expect(":ctecolnames")?;
+        let colnames = self.strings()?;
+        let c = CommonTableExpr {
+            ctename,
+            materialized,
+            recursive,
+            refcount,
+            query,
+            colnames,
+            coltypes: self.num_list("ctecoltypes")?,
+            coltypmods: self.num_list("ctecoltypmods")?,
+            colcollations: self.num_list("ctecolcollations")?,
+        };
+        self.expect("}")?;
+        Ok(c)
+    }
+
+    /// A set operation tree node: `RANGETBLREF` or `SETOPERATIONSTMT`.
+    /// The children's coercions (`larg_tlist`/`rarg_tlist`) are left
+    /// empty for `rewrite::complete`.
+    fn set_op(&mut self) -> Result<SetOpChild> {
+        self.expect("{")?;
+        let n = match self.token() {
+            Some("RANGETBLREF") => SetOpChild::Leaf(self.num("rtindex")?),
+            Some("SETOPERATIONSTMT") => {
+                let op = match self.int("op")? {
+                    1 => SetOpKind::Union,
+                    2 => SetOpKind::Intersect,
+                    3 => SetOpKind::Except,
+                    _ => return Err(self.bad()),
+                };
+                let all = self.boolean("all")?;
+                self.expect(":larg")?;
+                let larg = self.set_op()?;
+                self.expect(":rarg")?;
+                let rarg = self.set_op()?;
+                SetOpChild::Op(Box::new(SetOperationStmt {
+                    op,
+                    all,
+                    larg,
+                    rarg,
+                    col_types: self.num_list("colTypes")?,
+                    col_typmods: self.num_list("colTypmods")?,
+                    col_collations: self.num_list("colCollations")?,
+                    group_clauses: self.list_field("groupClauses", Reader::sort_clause)?,
+                    larg_tlist: Vec::new(),
+                    rarg_tlist: Vec::new(),
+                }))
+            }
+            _ => return Err(self.bad()),
+        };
+        self.expect("}")?;
+        Ok(n)
+    }
+
+    /// `_readQuery`. Fields we have no use for are skipped; ones whose
+    /// meaning we don't support must have their default value. Vars of
+    /// join and GROUP range table entries are replaced by what they stand
+    /// for, as our analysis leaves them (`flatten_join_alias_vars`,
+    /// `flatten_group_exprs`).
     fn query(&mut self) -> Result<Query> {
         self.expect("{")?;
         self.expect("QUERY")?;
         let cmd = match self.int("commandType")? {
             1 => CmdType::Select,
+            2 => CmdType::Update,
             3 => CmdType::Insert,
-            _ => {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "node field %s other than %s is not supported yet", "commandType", "1 or 3"
-                ));
-            }
+            4 => CmdType::Delete,
+            _ => return Err(unsupported("commandType", "1 to 4")),
         };
-        self.fixed("querySource", "0")?;
-        self.fixed("canSetTag", "true")?;
-        self.fixed("utilityStmt", "<>")?;
-        let result_relation: usize = self.num("resultRelation")?;
-        for f in ["hasAggs", "hasWindowFuncs"] {
-            self.fixed(f, "false")?;
-        }
-        self.boolean("hasTargetSRFs")?;
-        for f in [
-            "hasSubLinks",
-            "hasDistinctOn",
-            "hasRecursive",
-            "hasModifyingCTE",
-            "hasForUpdate",
-            "hasRowSecurity",
-            "hasGroupRTE",
-        ] {
-            self.fixed(f, "false")?;
-        }
-        self.boolean("isReturn")?;
-        self.fixed("cteList", "<>")?;
         let mut q = crate::analyze::empty_query(cmd);
-        q.result_relation = result_relation;
-        q.rtable = self.list_field("rtable", Reader::rte)?;
+        self.fixed("querySource", "0")?;
+        self.boolean("canSetTag")?;
+        self.fixed("utilityStmt", "<>")?;
+        q.result_relation = self.num("resultRelation")?;
+        q.has_aggs = self.boolean("hasAggs")?;
+        q.has_window_funcs = self.boolean("hasWindowFuncs")?;
+        self.boolean("hasTargetSRFs")?;
+        self.boolean("hasSubLinks")?;
+        q.has_distinct_on = self.boolean("hasDistinctOn")?;
+        self.boolean("hasRecursive")?;
+        for f in ["hasModifyingCTE", "hasForUpdate", "hasRowSecurity"] {
+            self.fixed(f, "false")?;
+        }
+        self.boolean("hasGroupRTE")?;
+        self.boolean("isReturn")?;
+        q.cte_list = self.list_field("cteList", Reader::cte)?;
+        let rtable = self.list_field("rtable", Reader::rte)?;
         self.skip_field("rteperminfos")?;
         self.expect(":jointree")?;
         self.expect("{")?;
         self.expect("FROMEXPR")?;
-        q.jointree.fromlist = self.list_field("fromlist", Reader::rtref)?;
+        q.jointree.fromlist = self.list_field("fromlist", Reader::join_node)?;
         q.jointree.quals = self.node_field("quals")?;
         self.expect("}")?;
         self.fixed("mergeActionList", "<>")?;
@@ -809,32 +1180,139 @@ impl Reader<'_> {
         self.skip_field("returningOldAlias")?;
         self.skip_field("returningNewAlias")?;
         q.returning_list = self.list_field("returningList", Reader::target_entry)?;
-        self.fixed("groupClause", "<>")?;
+        q.group_clause = self.list_field("groupClause", Reader::sort_clause)?;
         self.fixed("groupDistinct", "false")?;
-        for f in [
-            "groupingSets",
-            "havingQual",
-            "windowClause",
-            "distinctClause",
-        ] {
-            self.fixed(f, "<>")?;
-        }
+        self.fixed("groupingSets", "<>")?;
+        q.having_qual = self.node_field("havingQual")?;
+        q.window_clause = self.list_field("windowClause", Reader::window_clause)?;
+        q.distinct_clause = self.list_field("distinctClause", Reader::sort_clause)?;
         q.sort_clause = self.list_field("sortClause", Reader::sort_clause)?;
         q.limit_offset = self.node_field("limitOffset")?;
         q.limit_count = self.node_field("limitCount")?;
         self.fixed("limitOption", "0")?;
-        for f in [
-            "rowMarks",
-            "setOperations",
-            "constraintDeps",
-            "withCheckOptions",
-        ] {
-            self.fixed(f, "<>")?;
+        self.fixed("rowMarks", "<>")?;
+        self.expect(":setOperations")?;
+        if self.peek() == Some("<>") {
+            self.token();
+        } else {
+            match self.set_op()? {
+                SetOpChild::Op(op) => q.set_operations = Some(op),
+                SetOpChild::Leaf(_) => return Err(self.bad()),
+            }
         }
+        self.skip_field("constraintDeps")?;
+        self.fixed("withCheckOptions", "<>")?;
         self.int("stmt_location")?;
         self.int("stmt_len")?;
         self.expect("}")?;
+
+        let mut group = None;
+        for (i, r) in rtable.into_iter().enumerate() {
+            match r {
+                ReadRte::Rte(rte) => q.rtable.push(rte),
+                ReadRte::Group(exprs) => {
+                    group = Some((i + 1, exprs));
+                    q.rtable.push(RangeTblEntry {
+                        kind: RteKind::Values {
+                            lists: Vec::new(),
+                            coltypes: Vec::new(),
+                            coltypmods: Vec::new(),
+                        },
+                        alias: None,
+                        eref: Alias::default(),
+                    });
+                }
+            }
+        }
+        flatten_join_vars(&mut q);
+        if let Some((rti, exprs)) = group {
+            // parseCheckAggregates adds it last.
+            if rti != q.rtable.len() {
+                return Err(unsupported("hasGroupRTE", "false"));
+            }
+            map_query_vars(&mut q, 0, &mut |v, d| {
+                (v.varno == rti && v.varlevelsup == d && v.varattno > 0)
+                    .then(|| exprs.get(v.varattno as usize - 1).map(|e| level_copy(e, d)))
+                    .flatten()
+            });
+            q.rtable.pop();
+        }
         Ok(q)
+    }
+}
+
+/// `e`, moved `d` query levels down.
+pub(crate) fn level_copy(e: &Expr, d: u32) -> Expr {
+    let mut e = e.clone();
+    if d > 0 {
+        adjust_levels(&mut e, d as i32, 0);
+    }
+    e
+}
+
+/// Replace Vars of `q`'s join range table entries by the join's alias
+/// expressions (lower joins come first in the range table).
+fn flatten_join_vars(q: &mut Query) {
+    let mut joins: Vec<Option<Vec<Expr>>> = vec![None; q.rtable.len() + 1];
+    let subst = |joins: &[Option<Vec<Expr>>], v: &Var, d: u32| -> Option<Expr> {
+        if v.varlevelsup != d || v.varattno <= 0 {
+            return None;
+        }
+        let j = joins.get(v.varno)?.as_ref()?;
+        Some(level_copy(j.get(v.varattno as usize - 1)?, d))
+    };
+    for i in 0..q.rtable.len() {
+        if let RteKind::Join { aliasvars, .. } = &mut q.rtable[i].kind {
+            for e in aliasvars.iter_mut() {
+                map_vars(e, 0, &mut |v, d| subst(&joins, v, d));
+            }
+            joins[i + 1] = Some(aliasvars.clone());
+        }
+    }
+    if joins.iter().any(Option::is_some) {
+        map_query_vars(q, 0, &mut |v, d| subst(&joins, v, d));
+    }
+}
+
+/// Replace the Vars in `e` (at query depth `depth`) that `f` gives a
+/// replacement for, in sublink subqueries too.
+pub(crate) fn map_vars(e: &mut Expr, depth: u32, f: &mut dyn FnMut(&Var, u32) -> Option<Expr>) {
+    if let Expr::Var(v) = e
+        && let Some(n) = f(v, depth)
+    {
+        *e = n;
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        map_query_vars(&mut s.subselect, depth + 1, f);
+    }
+    for c in e.children_mut() {
+        map_vars(c, depth, f);
+    }
+}
+
+/// [`map_vars`] over every expression of `q` and the queries in it.
+pub(crate) fn map_query_vars(
+    q: &mut Query,
+    depth: u32,
+    f: &mut dyn FnMut(&Var, u32) -> Option<Expr>,
+) {
+    for e in q.exprs_mut() {
+        map_vars(e, depth, f);
+    }
+    for rte in &mut q.rtable {
+        match &mut rte.kind {
+            RteKind::Subquery(sq) => map_query_vars(sq, depth + 1, f),
+            RteKind::Join { aliasvars, .. } => {
+                for e in aliasvars {
+                    map_vars(e, depth, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    for c in &mut q.cte_list {
+        map_query_vars(&mut c.query, depth + 1, f);
     }
 }
 
@@ -891,8 +1369,11 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{AGGREF :aggfnoid 1}").unwrap_err();
-        assert_eq!(e.message.render(), "node type AGGREF is not supported yet");
+        let e = string_to_node("{FIELDSELECT :arg <>}").unwrap_err();
+        assert_eq!(
+            e.message.render(),
+            "node type FIELDSELECT is not supported yet"
+        );
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
             e.message

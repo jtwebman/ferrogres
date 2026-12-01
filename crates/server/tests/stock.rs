@@ -3,7 +3,7 @@
 //! sessions; the output must match byte for byte.
 //!
 //! What can't match yet is left out of `sql/session.sql`: statements that
-//! need an executor we don't have (CREATE VIEW, ...) give "query execution
+//! need an executor we don't have (CREATE MATERIALIZED VIEW, ...) give "query execution
 //! is not implemented yet" here; [`executor_statements`] checks that they
 //! still go through the transaction machinery. Writes: [`writes`] (one
 //! session, `sql/writes.sql`), [`two_sessions`] (visibility across
@@ -551,11 +551,14 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(q("DROP VIEW v"), (Some("0A000".into()), Failed));
+    assert_eq!(
+        q("DROP MATERIALIZED VIEW v"),
+        (Some("0A000".into()), Failed)
+    );
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
-        q("SET work_mem = '1MB'; DROP VIEW v"),
+        q("SET work_mem = '1MB'; DROP MATERIALIZED VIEW v"),
         (Some("0A000".into()), Idle)
     );
     // The failed implicit block took the SET with it.
@@ -652,6 +655,36 @@ fn writes() {
         let sum =
             difftest::compare(&mut a, &mut b, &script, "writes.sql", &opts, &mut out).unwrap();
         assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/views.sql` (P1-31: system views, CREATE/DROP/ALTER VIEW, writes
+/// through simple views) through `difftest`, simple and extended
+/// protocol, each on fresh folders: zero differences.
+#[test]
+fn views() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/views.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "views.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 80, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

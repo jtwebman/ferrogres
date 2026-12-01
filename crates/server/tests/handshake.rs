@@ -204,11 +204,11 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: Parse and Bind work, Execute fails (no DROP VIEW).
+    // Extended protocol: Parse and Bind work, Execute fails (no DROP MATERIALIZED VIEW).
     for m in [
         F::Parse {
             name: vec![],
-            query: b("drop view v"),
+            query: b("drop materialized view v"),
             param_types: vec![],
         },
         F::Bind {

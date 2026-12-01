@@ -57,13 +57,14 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
 /// The table statements of [`handles_utility`].
 fn handles_table_utility(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Create(_) | Stmt::Truncate(_) => true,
+        Stmt::Create(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
         Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
-        Stmt::Drop(d) => d.remove_type == ObjectType::Table,
+        Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Table | ObjectType::View),
         Stmt::AlterTable(a) => a.objtype == ObjectType::Table,
         Stmt::Rename(r) => {
-            r.rename_type == ObjectType::Table
-                || (r.rename_type == ObjectType::Column && r.relation_type == ObjectType::Table)
+            matches!(r.rename_type, ObjectType::Table | ObjectType::View)
+                || (r.rename_type == ObjectType::Column
+                    && matches!(r.relation_type, ObjectType::Table | ObjectType::View))
         }
         Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Table,
         Stmt::Select(_) => tablecmds::select_into(stmt).is_some(),
@@ -113,7 +114,15 @@ fn command_name(stmt: &Stmt) -> &'static str {
             crate::vacuum::tag(stmt)
         }
         Stmt::Create(_) => "CREATE TABLE",
+        Stmt::View(_) => "CREATE VIEW",
+        Stmt::Drop(d) if d.remove_type == ObjectType::View => "DROP VIEW",
         Stmt::Drop(_) => "DROP TABLE",
+        Stmt::Rename(r)
+            if r.rename_type == ObjectType::View
+                || (r.rename_type == ObjectType::Column && r.relation_type == ObjectType::View) =>
+        {
+            "ALTER VIEW"
+        }
         Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
         Stmt::CreateTableAs(_) => "CREATE TABLE AS",
         Stmt::Select(_) => "SELECT INTO",
@@ -157,6 +166,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     let n = &mut notices;
     let (tag, catalog) = match stmt {
         Stmt::Create(c) => (tag.to_string(), create_table(&cx, c, ctx, n)?),
+        Stmt::View(v) => (tag.to_string(), crate::view::create_view(&cx, v, ctx, n)?),
         Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
         Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
@@ -323,7 +333,7 @@ pub(crate) fn register_on_commit(ctx: &QueryCtx, relid: Oid, oc: OnCommitAction)
 
 /// `defGetString` of a reloption's value (`transformRelOptions`: no value
 /// is `true`).
-fn option_value(d: &ast::DefElem) -> String {
+pub(crate) fn option_value(d: &ast::DefElem) -> String {
     match &d.arg {
         None => "true".into(),
         Some(Node::Integer(i)) => i.to_string(),
@@ -459,7 +469,7 @@ pub(crate) fn reloptions(
 }
 
 /// `parse_bool`.
-fn guc_bool(v: &str) -> Option<bool> {
+pub(crate) fn guc_bool(v: &str) -> Option<bool> {
     let v = v.to_ascii_lowercase();
     match v.as_str() {
         "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
@@ -863,6 +873,7 @@ fn wrong_kind_hint(relkind: u8) -> Option<&'static str> {
         b'i' | b'I' => "Use DROP INDEX to remove an index.",
         b'c' => "Use DROP TYPE to remove a type.",
         b'f' => "Use DROP FOREIGN TABLE to remove a foreign table.",
+        b'r' | b'p' => "Use DROP TABLE to remove a table.",
         _ => return None,
     })
 }
@@ -875,6 +886,7 @@ fn drop_table(
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
+    let view = stmt.remove_type == ObjectType::View;
     let mut relids = Vec::new();
     for obj in &stmt.objects {
         // DROP TABLE objects are name lists (List of String).
@@ -913,12 +925,24 @@ fn drop_table(
                         "schema \"%s\" does not exist", s
                     ));
                 }
+                _ if stmt.missing_ok && view => notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "view \"%s\" does not exist, skipping",
+                    relname
+                )),
                 _ if stmt.missing_ok => notices.push(report!(
                     Notice,
                     sqlstate::SUCCESSFUL_COMPLETION,
                     "table \"%s\" does not exist, skipping",
                     relname
                 )),
+                _ if view => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "view \"%s\" does not exist", relname
+                    ));
+                }
                 _ => {
                     return Err(error!(
                         sqlstate::UNDEFINED_TABLE,
@@ -930,7 +954,14 @@ fn drop_table(
         };
         let rel = cat.rel(relid).unwrap();
         // RangeVarCallbackForDropRelation
-        if rel.relkind != b'r' && rel.relkind != b'p' {
+        if view && rel.relkind != b'v' {
+            let mut e = error!(sqlstate::WRONG_OBJECT_TYPE, "\"%s\" is not a view", relname);
+            if let Some(h) = wrong_kind_hint(rel.relkind) {
+                e = e.hint(h, vec![]);
+            }
+            return Err(e);
+        }
+        if !view && rel.relkind != b'r' && rel.relkind != b'p' {
             let mut e = error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"%s\" is not a table", relname
@@ -941,10 +972,17 @@ fn drop_table(
             return Err(e);
         }
         if !crate::aclchk::owns(ctx, rel.relowner) {
-            return Err(error!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "must be owner of table %s", relname
-            ));
+            return Err(if view {
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "must be owner of view %s", relname
+                )
+            } else {
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "must be owner of table %s", relname
+                )
+            });
         }
         relids.push(relid);
     }
@@ -953,7 +991,10 @@ fn drop_table(
     let targets = cat.find_dependent_tables(ctx.xact, &relids)?;
     let table = |r: Oid| {
         Arg::Msg(Msg {
-            id: "table %s",
+            id: match cat.rel(r).map(|c| c.relkind) {
+                Some(b'v') => "view %s",
+                _ => "table %s",
+            },
             args: vec![Arg::from(cat.rel(r).map_or("", |c| c.relname.as_str()))],
         })
     };

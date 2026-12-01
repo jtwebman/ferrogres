@@ -39,6 +39,7 @@ mod rows;
 mod tablecmds;
 mod tablespace;
 mod typecmds;
+mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
@@ -91,6 +92,7 @@ pub struct Rows {
     pub inherits: Vec<PgInherits>,
     pub range: Vec<PgRange>,
     pub enums: Vec<PgEnum>,
+    pub rewrite: Vec<PgRewrite>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
     /// if it is stored compressed or out of line (no TOAST reads yet).
     pub sqlbody: HashMap<Oid, Option<String>>,
@@ -136,6 +138,7 @@ pub struct CatalogSnapshot {
     enum_oid: Ix<Oid>,
     /// `enumtypid` → pg_enum positions in `enumsortorder` order.
     enum_type: Multi<Oid>,
+    rule_rel: Multi<Oid>,
     coll_oid: Ix<Oid>,
     coll_key: Ix<(String, i32, Oid)>,
     am_oid: Ix<Oid>,
@@ -281,6 +284,7 @@ impl CatalogSnapshot {
         rows.inherits = get(c, &s)?;
         rows.range = get(c, &s)?;
         rows.enums = get(c, &s)?;
+        rows.rewrite = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
@@ -368,6 +372,7 @@ impl CatalogSnapshot {
                 }
                 m
             },
+            rule_rel: multi(&r.rewrite, |w| w.ev_class),
             coll_oid: ix(&r.collation, |c| c.oid),
             coll_key: ix(&r.collation, |c| {
                 (c.collname.clone(), c.collencoding, c.collnamespace)
@@ -577,6 +582,12 @@ impl CatalogSnapshot {
             .map(|i| i.inhrelid)
             .collect();
         v.sort_unstable();
+        v
+    }
+    /// The rules of relation `relid` (`RelationBuildRuleLock`), by name.
+    pub fn rules(&self, relid: Oid) -> Vec<&PgRewrite> {
+        let mut v: Vec<&PgRewrite> = list(&self.rows.rewrite, &self.rule_rel, &relid).collect();
+        v.sort_by(|a, b| a.rulename.cmp(&b.rulename));
         v
     }
     /// The direct parents of `child`, by `inhseqno`.

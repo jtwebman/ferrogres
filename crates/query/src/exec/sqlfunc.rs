@@ -286,7 +286,11 @@ impl Body {
                     e
                 })?
             }
-            Source::Stored(qs) => qs[i].clone(),
+            Source::Stored(qs) => {
+                let mut q = qs[i].clone();
+                crate::rewrite::complete(cat, io.sp, &mut q)?;
+                q
+            }
         };
         if self.readonly && query.command_type != CmdType::Select {
             let what = match query.command_type {
@@ -337,7 +341,7 @@ impl Body {
             }
         }
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::inline::inline_query(cat, io.sp, &mut query)?;
+        crate::rewrite::rewrite(cat, io.sp, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let p = Rc::new(Prepared {
             planned,

@@ -1362,7 +1362,7 @@ impl ParseState<'_> {
                 start_in_range_func: 0,
                 end_in_range_func: 0,
                 in_range_coll: 0,
-                in_range_asc: true,
+                in_range_asc: false,
                 in_range_nulls_first: false,
                 winref: i as u32 + 1,
                 copied_order,
