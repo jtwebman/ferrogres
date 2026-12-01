@@ -778,11 +778,64 @@ impl ParseState<'_> {
         &mut self,
         rf: &ast::RangeFunction,
     ) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
-        let nfuncs = rf.functions.len();
+        // `unnest(a, b, ...)` is `ROWS FROM (unnest(a), unnest(b), ...)`.
+        let mut items: Vec<(ast::Node, &[ast::ColumnDef])> = Vec::new();
+        for (i, f) in rf.functions.iter().enumerate() {
+            let cdl = rf.function_coldeflists.get(i).map_or(&[][..], |l| &l[..]);
+            match f {
+                ast::Node::FuncCall(fc)
+                    if fc.funcname.len() == 1
+                        && fc.funcname[0] == "unnest"
+                        && fc.args.len() > 1
+                        && fc.agg_order.is_empty()
+                        && fc.agg_filter.is_none()
+                        && fc.over.is_none()
+                        && !fc.agg_star
+                        && !fc.agg_distinct
+                        && !fc.func_variadic
+                        && cdl.is_empty() =>
+                {
+                    for a in &fc.args {
+                        items.push((
+                            ast::Node::FuncCall(Box::new(ast::FuncCall {
+                                funcname: vec!["pg_catalog".into(), "unnest".into()],
+                                args: vec![a.clone()],
+                                agg_order: Vec::new(),
+                                agg_filter: None,
+                                over: None,
+                                ignore_nulls: 0,
+                                agg_within_group: false,
+                                agg_star: false,
+                                agg_distinct: false,
+                                func_variadic: false,
+                                funcformat: ast::CoercionForm::ExplicitCall,
+                                location: fc.location,
+                            })),
+                            &[],
+                        ));
+                    }
+                }
+                _ => items.push((f.clone(), cdl)),
+            }
+        }
+        if !rf.coldeflist.is_empty() && items.len() != 1 && !rf.is_rowsfrom {
+            return Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "UNNEST() with multiple arguments cannot have a column definition list"
+                )
+                .hint(
+                    "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
+                    vec![],
+                ),
+                rf.coldeflist[0].location,
+            ));
+        }
+        let nfuncs = items.len();
         let mut functions = Vec::new();
         let mut cols: Vec<(String, Oid, i32, Oid)> = Vec::new();
         let mut first_name = None;
-        for (i, f) in rf.functions.iter().enumerate() {
+        for (f, item_cdl) in &items {
             let before = self.srf_count;
             let mut e = self.with_kind(ExprKind::FromFunction, |ps| ps.transform_expr(f))?;
             if self.srf_count != before
@@ -798,8 +851,8 @@ impl ParseState<'_> {
             }
             super::collate::assign_expr_collations(self.cx.cat, &mut e);
             let funcname = super::target::figure_colname(f);
-            let coldeflist = match rf.function_coldeflists.get(i) {
-                Some(l) if !l.is_empty() => {
+            let coldeflist = match *item_cdl {
+                l if !l.is_empty() => {
                     if !rf.coldeflist.is_empty() {
                         return Err(self.pos(
                             error!(
@@ -809,7 +862,7 @@ impl ParseState<'_> {
                             rf.coldeflist[0].location,
                         ));
                     }
-                    l.as_slice()
+                    l
                 }
                 _ => rf.coldeflist.as_slice(),
             };

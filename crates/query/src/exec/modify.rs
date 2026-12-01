@@ -306,7 +306,12 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         };
         if *operation != CmdType::Delete {
             for ((a, v), &new) in attrs.iter().zip(&row).zip(&assigned) {
-                if new && v.is_some() && !a.attbyval && cat.type_io(a.atttypid).is_none() {
+                if new
+                    && v.is_some()
+                    && !a.attbyval
+                    && cat.type_io(a.atttypid).is_none()
+                    && cat.element_type(a.atttypid) == 0
+                {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "writing values of type %s is not supported yet",

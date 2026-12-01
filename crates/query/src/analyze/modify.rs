@@ -108,6 +108,107 @@ impl ParseState<'_> {
         }
     }
 
+    /// `transformAssignedExpr` with indirection: `e` assigned to the
+    /// element or slice of column `a` (old value `base`: the column's Var
+    /// for UPDATE, a NULL for INSERT) named by `ind`
+    /// (`transformAssignmentIndirection`, subscripts only).
+    pub(crate) fn transform_assigned_target(
+        &mut self,
+        e: Expr,
+        name: &str,
+        a: &PgAttribute,
+        ind: &[ast::IndirectionEl],
+        base: Expr,
+        location: i32,
+    ) -> Result<Expr> {
+        if ind.is_empty() {
+            return self.transform_assigned_expr(e, name, a);
+        }
+        let mut subs = Vec::new();
+        for el in ind {
+            match el {
+                ast::IndirectionEl::AIndices(i) => subs.push(&**i),
+                ast::IndirectionEl::AStar => {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "row expansion via \"*\" is not supported here"
+                        ),
+                        location,
+                    ));
+                }
+                ast::IndirectionEl::String(_) => {
+                    return Err(self.pos(
+                        not_supported("assignment to a subfield"),
+                        location,
+                    ));
+                }
+            }
+        }
+        // transformAssignmentSubscripts
+        let target = a.atttypid;
+        let container = match self.cx.cat.base_type(target) {
+            crate::exec::typeio::oid::INT2VECTOR => 1005,
+            crate::exec::typeio::oid::OIDVECTOR => 1028,
+            t => t,
+        };
+        let mut sbs =
+            self.transform_container_subscripts(base, container, a.atttypmod, &subs, true)?;
+        let (need, need_mod) = (sbs.refrestype, sbs.reftypmod);
+        let t = e.typ();
+        let rhs = match self.cx.coerce_to_target_type(
+            e,
+            t,
+            need,
+            need_mod,
+            CoercionContext::Assignment,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(r) => r,
+            None => {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "subscripted assignment to \"%s\" requires type %s but expression is of type %s",
+                        name,
+                        self.cx.format_type(need),
+                        self.cx.format_type(t)
+                    )
+                    .hint("You will need to rewrite or cast the expression.", vec![]),
+                    location,
+                ));
+            }
+        };
+        sbs.refassgnexpr = Some(rhs);
+        sbs.refrestype = container;
+        sbs.reftypmod = a.atttypmod;
+        let r = Expr::SubscriptingRef(Box::new(sbs));
+        if container == target {
+            return Ok(r);
+        }
+        match self.cx.coerce_to_target_type(
+            r,
+            container,
+            target,
+            a.atttypmod,
+            CoercionContext::Assignment,
+            CoercionForm::ImplicitCast,
+            -1,
+        )? {
+            Some(r) => Ok(r),
+            None => Err(self.pos(
+                error!(
+                    sqlstate::CANNOT_COERCE,
+                    "cannot cast type %s to %s",
+                    self.cx.format_type(container),
+                    self.cx.format_type(target)
+                ),
+                location,
+            )),
+        }
+    }
+
     /// `transformReturningClause`: RETURNING over `ns` (the namespace
     /// items visible to it), reading the target `rti`.
     pub(crate) fn transform_returning(
@@ -199,6 +300,43 @@ impl ParseState<'_> {
     }
 }
 
+/// `get_assignment_input` (rewriteHandler.c).
+fn assignment_input(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::SubscriptingRef(r) if r.refassgnexpr.is_some() => Some(&r.refexpr),
+        _ => None,
+    }
+}
+
+/// `process_matched_tle`: a later assignment to the same column (`SET
+/// a[1] = x, a[2] = y`) applies on top of the earlier one.
+pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Expr> {
+    let dup = || {
+        error!(
+            sqlstate::SYNTAX_ERROR,
+            "multiple assignments to same column \"%s\"", name
+        )
+    };
+    let (Some(src_in), Some(mut bottom)) = (assignment_input(&src), assignment_input(&prior))
+    else {
+        return Err(dup());
+    };
+    if src.typ() != prior.typ() {
+        return Err(dup());
+    }
+    while let Some(b) = assignment_input(bottom) {
+        bottom = b;
+    }
+    if bottom != src_in {
+        return Err(dup());
+    }
+    let Expr::SubscriptingRef(mut r) = src else {
+        return Err(dup());
+    };
+    r.refexpr = prior;
+    Ok(Expr::SubscriptingRef(r))
+}
+
 /// `transformUpdateStmt`.
 pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> Result<Query> {
     let mut ps = ParseState::new(cx);
@@ -249,27 +387,38 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
             }
             return Err(ps.pos(e, t.location));
         };
-        if !t.indirection.is_empty() {
-            return Err(ps.pos(
-                not_supported("assignment to a subfield or array element"),
-                t.location,
-            ));
-        }
         let e = match e {
             Some(e) => e,
+            None if !t.indirection.is_empty() => {
+                let msg = if matches!(t.indirection[0], ast::IndirectionEl::AIndices(_)) {
+                    "cannot set an array element to DEFAULT"
+                } else {
+                    "cannot set a subfield to DEFAULT"
+                };
+                return Err(ps.pos(
+                    errors::PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        msg,
+                        vec![],
+                    ),
+                    t.location,
+                ));
+            }
             None => cx.column_default(a)?.unwrap_or_else(|| null_const(UNKNOWN)),
         };
-        let e = ps.transform_assigned_expr(e, name, a)?;
-        set.push((a.attnum, e));
-    }
-    // process_matched_tle
-    for (i, (n, _)) in set.iter().enumerate() {
-        if set[..i].iter().any(|s| s.0 == *n) {
-            let name = &attrs[*n as usize - 1].attname;
-            return Err(error!(
-                sqlstate::SYNTAX_ERROR,
-                "multiple assignments to same column \"%s\"", name
-            ));
+        let mut base = var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
+        if let Expr::Var(v) = &mut base {
+            v.location = Loc(t.location);
+        }
+        let e = ps.transform_assigned_target(e, name, a, &t.indirection, base, t.location)?;
+        // process_matched_tle
+        match set.iter().position(|s| s.0 == a.attnum) {
+            Some(i) => {
+                let prior = std::mem::replace(&mut set[i].1, null_const(UNKNOWN));
+                set[i].1 = merge_assignment(prior, e, name)?;
+            }
+            None => set.push((a.attnum, e)),
         }
     }
     if let Some(a) = attrs.iter().find(|a| a.attgenerated != 0) {

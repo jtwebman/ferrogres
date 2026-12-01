@@ -11,6 +11,7 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
 use storage::Oid;
+use types::array::{Array, Elem};
 use types::{Builtin, Datum, NumericAggState, typoid};
 
 /// How a transition function runs.
@@ -28,6 +29,9 @@ enum Trans {
     Float,
     /// `string_agg_transfn` / `bytea_string_agg_transfn`.
     StringAgg,
+    /// `array_agg_transfn` (`elem`: the input type) or, with `arrays`,
+    /// `array_agg_array_transfn` (`elem`: the inputs' element type).
+    ArrayAgg { elem: Elem, arrays: bool },
 }
 
 enum Final {
@@ -50,6 +54,7 @@ enum Final {
         sqrt: bool,
     },
     StringAgg,
+    ArrayAgg,
 }
 
 enum State {
@@ -66,6 +71,14 @@ enum State {
     Numeric(NumericAggState),
     Float([f64; 3]),
     Str(Option<Vec<u8>>),
+    /// `ArrayBuildState` / `ArrayBuildStateArr`: the inputs so far (`None`
+    /// before the first), and for array inputs their shape.
+    Arr {
+        items: Option<Vec<Option<Datum>>>,
+        n: i32,
+        dims: Vec<i32>,
+        lbs: Vec<i32>,
+    },
 }
 
 /// One aggregate call (`AggStatePerTrans` + `AggStatePerAgg`).
@@ -117,6 +130,21 @@ impl AggRun {
             }
             "float4_accum" | "float8_accum" => Trans::Float,
             "string_agg_transfn" | "bytea_string_agg_transfn" => Trans::StringAgg,
+            src @ ("array_agg_transfn" | "array_agg_array_transfn") => {
+                let t = a.aggargtypes.first().copied().unwrap_or(0);
+                let arrays = src == "array_agg_array_transfn";
+                let et = if arrays { cat.element_type(cat.base_type(t)) } else { t };
+                if et == 0 {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "could not determine input data type"
+                    ));
+                }
+                Trans::ArrayAgg {
+                    elem: super::typeio::elem_info(cat, et)?,
+                    arrays,
+                }
+            }
             _ => {
                 let (f, strict) = function(cat, agg.aggtransfn)?;
                 if agg.aggtranstype == INTERNAL {
@@ -133,6 +161,7 @@ impl AggRun {
             (_, "int8_avg") => Final::Int8Avg,
             (_, "float8_avg") => Final::FloatAvg,
             (_, "string_agg_finalfn" | "bytea_string_agg_finalfn") => Final::StringAgg,
+            (_, "array_agg_finalfn" | "array_agg_array_finalfn") => Final::ArrayAgg,
             (_, "numeric_var_pop" | "numeric_poly_var_pop") => Final::NumVar {
                 samp: false,
                 sqrt: false,
@@ -181,6 +210,7 @@ impl AggRun {
             }
             Trans::Float => matches!(fin, Final::FloatAvg | Final::FloatVar { .. }),
             Trans::StringAgg => matches!(fin, Final::StringAgg),
+            Trans::ArrayAgg { .. } => matches!(fin, Final::ArrayAgg),
         };
         if !ok {
             return Err(not_implemented(cat, agg.aggfinalfn));
@@ -236,6 +266,12 @@ impl AggRun {
             Trans::Numeric { x2 } => State::Numeric(NumericAggState::new(x2)),
             Trans::Float => State::Float([0.0; 3]),
             Trans::StringAgg => State::Str(None),
+            Trans::ArrayAgg { .. } => State::Arr {
+                items: None,
+                n: 0,
+                dims: Vec::new(),
+                lbs: Vec::new(),
+            },
         }
     }
 
@@ -338,6 +374,65 @@ impl AggRun {
                     }
                 }
             }
+            (
+                Trans::ArrayAgg { elem, arrays },
+                State::Arr {
+                    items,
+                    n,
+                    dims,
+                    lbs,
+                },
+            ) => {
+                let items = items.get_or_insert_with(Vec::new);
+                if !arrays {
+                    if items.len() >= types::array::MAX_ARRAY_SIZE {
+                        return Err(error!(
+                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                            "array size exceeds the maximum allowed (%zu)",
+                            types::array::MAX_ARRAY_SIZE
+                        ));
+                    }
+                    items.push(a[0].clone());
+                    *n += 1;
+                    return Ok(());
+                }
+                // accumArrayResultArr
+                let Some(v) = &a[0] else {
+                    return Err(error!(
+                        sqlstate::NULL_VALUE_NOT_ALLOWED,
+                        "cannot accumulate null arrays"
+                    ));
+                };
+                let x = Array::decode(v.as_bytes(), elem)?;
+                let mismatch = || {
+                    error!(
+                        sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                        "cannot accumulate arrays of different dimensionality"
+                    )
+                };
+                if *n == 0 {
+                    if x.ndim() == 0 {
+                        return Err(error!(
+                            sqlstate::ARRAY_SUBSCRIPT_ERROR,
+                            "cannot accumulate empty arrays"
+                        ));
+                    }
+                    if x.ndim() + 1 > types::array::MAXDIM {
+                        return Err(error!(
+                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                            "number of array dimensions (%d) exceeds the maximum allowed (%d)",
+                            x.ndim() as i32 + 1,
+                            types::array::MAXDIM as i32
+                        ));
+                    }
+                    *dims = x.dims.clone();
+                    *lbs = x.lbounds.clone();
+                } else if *dims != x.dims || *lbs != x.lbounds {
+                    return Err(mismatch());
+                }
+                items.extend(x.items);
+                *n += 1;
+            }
             _ => unreachable!("state of another transition"),
         }
         Ok(())
@@ -372,6 +467,36 @@ impl AggRun {
                 })
             }
             (Final::StringAgg, State::Str(s)) => bytes(s),
+            (
+                Final::ArrayAgg,
+                State::Arr {
+                    items,
+                    n,
+                    dims,
+                    lbs,
+                },
+            ) => {
+                let Trans::ArrayAgg { elem, .. } = &self.trans else {
+                    unreachable!()
+                };
+                match items {
+                    None => None,
+                    Some(items) => {
+                        let (mut d, mut l) = (vec![n], vec![1]);
+                        d.extend(dims);
+                        l.extend(lbs);
+                        Some(
+                            Array {
+                                elemtype: elem.typ,
+                                dims: d,
+                                lbounds: l,
+                                items,
+                            }
+                            .build(elem)?,
+                        )
+                    }
+                }
+            }
             _ => unreachable!("final function of another transition"),
         })
     }

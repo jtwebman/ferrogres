@@ -514,9 +514,6 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     } else {
         for col in &stmt.cols {
             let name = col.name.clone().unwrap_or_default();
-            if !col.indirection.is_empty() {
-                return Err(not_supported("INSERT into a subfield or array element"));
-            }
             let Some(a) = attrs.iter().find(|a| !a.attisdropped && a.attname == name) else {
                 return Err(ps.pos(
                     error!(
@@ -526,7 +523,13 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                     col.location,
                 ));
             };
-            if icolumns.iter().any(|c| c.1 == a.attnum) {
+            // Partial assignments (`a[1], a[2]`) may repeat a column.
+            let partial = !col.indirection.is_empty();
+            if icolumns
+                .iter()
+                .zip(&stmt.cols)
+                .any(|(c, sc)| c.1 == a.attnum && !(partial && !sc.indirection.is_empty()))
+            {
                 return Err(ps.pos(
                     error!(
                         sqlstate::DUPLICATE_COLUMN,
@@ -549,7 +552,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         {
             if sel.values_lists.len() == 1 {
                 let l = ps.insert_values(&sel.values_lists[0], true, &icolumns, &attrs)?;
-                ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?
+                ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, false)?
             } else {
                 // Multi-row VALUES: each row is coerced to the target
                 // columns, then read through a VALUES RTE.
@@ -567,7 +570,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                             parser::ast::Node::List(sub.clone()).location(),
                         ));
                     }
-                    lists.push(ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?);
+                    lists.push(ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs, true)?);
                 }
                 let coltypes: Vec<Oid> = lists[0].iter().map(Expr::typ).collect();
                 let coltypmods: Vec<i32> = lists[0].iter().map(Expr::typmod).collect();
@@ -589,7 +592,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 let vars = (0..n)
                     .map(|i| var(rti, i as i16 + 1, coltypes[i], coltypmods[i], colcolls[i]))
                     .collect();
-                ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
+                ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs, false)?
             }
         }
         Some(sel) => {
@@ -626,7 +629,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 }
             }
             ps.joinlist.push(JoinNode::Rel(rti));
-            ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
+            ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs, false)?
         }
     };
     // The target is visible only to RETURNING.
@@ -635,6 +638,12 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     ps.namespace = vec![target];
     q.result_relation = target_rti;
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
+        // process_matched_tle
+        if let Some(t) = q.target_list.iter_mut().find(|t| t.resno == *attnum) {
+            let prior = std::mem::replace(&mut t.expr, null_const(UNKNOWN));
+            t.expr = modify::merge_assignment(prior, e, name)?;
+            continue;
+        }
         q.target_list.push(TargetEntry {
             expr: e,
             resno: *attnum,
@@ -709,13 +718,15 @@ impl ParseState<'_> {
         Ok(out)
     }
 
-    /// `transformInsertRow` + `transformAssignedExpr`.
+    /// `transformInsertRow` + `transformAssignedExpr`. `strip`: keep just
+    /// the value assigned through any subscripts (multi-row VALUES).
     fn transform_insert_row(
-        &self,
+        &mut self,
         exprs: Vec<Expr>,
         stmtcols: &[ast::ResTarget],
         icolumns: &[(String, i16, i32)],
         attrs: &[catalog::PgAttribute],
+        strip: bool,
     ) -> Result<Vec<Expr>> {
         if exprs.len() > icolumns.len() {
             return Err(self.pos(
@@ -736,9 +747,30 @@ impl ParseState<'_> {
             ));
         }
         let mut out = Vec::new();
-        for (e, (name, attnum, _)) in exprs.into_iter().zip(icolumns) {
+        for (i, (e, (name, attnum, loc))) in exprs.into_iter().zip(icolumns).enumerate() {
             let a = attrs.iter().find(|a| a.attnum == *attnum).unwrap();
-            out.push(self.transform_assigned_expr(e, name, a)?);
+            let ind = stmtcols.get(i).map_or(&[][..], |c| &c.indirection[..]);
+            let base = Expr::Const(Const {
+                consttype: a.atttypid,
+                consttypmod: a.atttypmod,
+                constcollid: a.attcollation,
+                constlen: a.attlen,
+                value: None,
+                location: Loc(-1),
+            });
+            let mut e = self.transform_assigned_target(e, name, a, ind, base, *loc)?;
+            if strip {
+                while let Expr::SubscriptingRef(r) = e {
+                    match r.refassgnexpr {
+                        Some(v) => e = v,
+                        None => {
+                            e = Expr::SubscriptingRef(r);
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push(e);
         }
         Ok(out)
     }

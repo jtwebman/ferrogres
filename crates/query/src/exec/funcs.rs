@@ -34,18 +34,22 @@ impl<'b> FnCx<'_, 'b> {
         })
     }
 
-    /// The output function's text of argument `i`.
-    fn text_of(&self, i: usize, d: &Datum) -> Result<String> {
-        typeio::output(self.io, self.argtypes[i], d)
-    }
-
-    /// Variadic "any" called with an explicit array: arrays aren't
-    /// executable yet (P1-20).
-    fn no_variadic_array(&self) -> Result<()> {
-        if self.variadic {
-            return Err(crate::analyze::not_supported("VARIADIC arrays"));
+    /// A variadic "any" call's arguments from `first` on: with `VARIADIC`
+    /// the array's elements and their type, `None` if the array is NULL.
+    fn variadic_args(
+        &self,
+        a: &[Option<Datum>],
+        first: usize,
+    ) -> Result<Option<(Vec<Option<Datum>>, Vec<Oid>)>> {
+        if !self.variadic {
+            return Ok(Some((a[first..].to_vec(), self.argtypes[first..].to_vec())));
         }
-        Ok(())
+        let Some(d) = &a[first] else { return Ok(None) };
+        let et = types::array::elemtype(d.as_bytes());
+        let e = typeio::elem_info(self.io.cat, et)?;
+        let items = types::array::Array::decode(d.as_bytes(), &e)?.items;
+        let n = items.len();
+        Ok(Some((items, vec![et; n])))
     }
 }
 
@@ -161,7 +165,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
             })?;
             Ok(Some(Datum::from_bytes(r?)))
         }),
-        _ => return None,
+        _ => return super::arrayfuncs::native(prosrc),
     })
 }
 
@@ -205,11 +209,13 @@ fn str_arg(d: &Option<Datum>) -> String {
 
 /// `concat(VARIADIC "any")`: NULLs are skipped.
 fn concat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    cx.no_variadic_array()?;
+    let Some((a, types)) = cx.variadic_args(a, 0)? else {
+        return Ok(None);
+    };
     let mut out = String::new();
-    for (i, v) in a.iter().enumerate() {
+    for (v, t) in a.iter().zip(&types) {
         if let Some(v) = v {
-            out.push_str(&cx.text_of(i, v)?);
+            out.push_str(&typeio::output(cx.io, *t, v)?);
         }
     }
     Ok(Some(text(out.into_bytes())))
@@ -217,12 +223,14 @@ fn concat(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 /// `concat_ws(sep, VARIADIC "any")`: NULL if `sep` is.
 fn concat_ws(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    cx.no_variadic_array()?;
     let Some(sep) = &a[0] else { return Ok(None) };
+    let Some((a, types)) = cx.variadic_args(a, 1)? else {
+        return Ok(None);
+    };
     let mut parts = Vec::new();
-    for (i, v) in a.iter().enumerate().skip(1) {
+    for (v, t) in a.iter().zip(&types) {
         if let Some(v) = v {
-            parts.push(cx.text_of(i, v)?);
+            parts.push(typeio::output(cx.io, *t, v)?);
         }
     }
     let sep = String::from_utf8_lossy(sep.as_bytes());
@@ -231,18 +239,19 @@ fn concat_ws(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 
 /// `format(fmt, VARIADIC "any")`: NULL if `fmt` is.
 fn format(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
-    cx.no_variadic_array()?;
     let Some(fmt) = &a[0] else { return Ok(None) };
-    let mut args = Vec::with_capacity(a.len() - 1);
-    for (i, v) in a.iter().enumerate().skip(1) {
+    // format(f, VARIADIC NULL): no arguments.
+    let (a, types) = cx.variadic_args(a, 1)?.unwrap_or_default();
+    let mut args = Vec::with_capacity(a.len());
+    for (v, &t) in a.iter().zip(&types) {
         args.push(match v {
             None => FormatArg {
                 text: None,
                 int: None,
             },
             Some(v) => FormatArg {
-                text: Some(cx.text_of(i, v)?.into_bytes()),
-                int: match cx.argtypes[i] {
+                text: Some(typeio::output(cx.io, t, v)?.into_bytes()),
+                int: match t {
                     INT2 => Some(v.as_i16() as i32),
                     INT4 => Some(v.as_i32()),
                     _ => None,
@@ -254,7 +263,9 @@ fn format(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
 }
 
 fn num_nulls(cx: &FnCx, a: &[Option<Datum>], nulls: bool) -> Result<Option<Datum>> {
-    cx.no_variadic_array()?;
+    let Some((a, _)) = cx.variadic_args(a, 0)? else {
+        return Ok(None);
+    };
     let n = a.iter().filter(|v| v.is_none() == nulls).count();
     Ok(Some(Datum::from_i32(n as i32)))
 }
@@ -529,7 +540,7 @@ impl Prng {
     }
 
     /// `pg_prng_uint64_range`.
-    fn uint64_range(&mut self, lo: u64, hi: u64) -> u64 {
+    pub(crate) fn uint64_range(&mut self, lo: u64, hi: u64) -> u64 {
         if hi <= lo {
             return lo;
         }
@@ -554,7 +565,7 @@ impl Prng {
 
 /// Run `f` on the session's PRNG, seeding it from OS randomness first if
 /// `setseed` hasn't (`initialize_prng`).
-fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
+pub(crate) fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
     let cell = &cx.env()?.session.prng;
     let mut p = match cell.get() {
         Some(s) => Prng(s),
