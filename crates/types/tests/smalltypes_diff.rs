@@ -430,6 +430,14 @@ fn literal(r: &mut Rng, t: &str, prev: Option<&str>) -> String {
     }
 }
 
+/// A short string of characters the input parsers care about.
+fn soup(r: &mut Rng) -> String {
+    const C: &[u8] = b"0123456789abcdefABCDEFxXbB:./-,{}()$+ \t";
+    (0..r.below(24))
+        .map(|_| C[r.below(C.len() as u64) as usize] as char)
+        .collect()
+}
+
 /// A literal mangled for the input-syntax checks.
 fn mangle(r: &mut Rng, s: &str) -> String {
     let mut b: Vec<char> = s.chars().collect();
@@ -670,6 +678,80 @@ fn random_against_stock() {
     let mut checked = 0usize;
     let mut per_fn: HashMap<String, usize> = HashMap::new();
     let show = std::env::var("SHOW_CASES").is_ok();
+    // edge cases the generators rarely hit
+    const FIXED: &[(&str, &str)] = &[
+        ("macaddr", "-1:0:0:0:0:0"),
+        ("macaddr", "100000000:0:0:0:0:0"),
+        ("macaddr", "0x1:2:3:4:5:6"),
+        ("macaddr", "+0x1:2:3:4:5:6"),
+        ("macaddr", "0x:1:2:3:4:5"),
+        ("macaddr", " 1: 2:3:4:5:6 "),
+        ("macaddr", "fffffffffffffffffffff:0:0:0:0:0"),
+        ("macaddr", "-ffffffffffffffff:0:0:0:0:0"),
+        ("macaddr", "0x0x:1:2:3:4:5"),
+        ("macaddr", "08002b:010203x"),
+        ("macaddr", "+8002b:010203"),
+        ("macaddr", "0x02b:010203"),
+        ("macaddr", "-08002b010203"),
+        ("macaddr8", "08:00:2b:01:02:03:04:05x"),
+        ("macaddr8", "08:00:2b:01:02:03 x"),
+        ("macaddr8", "08-00-2b-01-02-03-04-05-06"),
+        ("macaddr8", "0800.2b01.0203"),
+        ("inet", "1.2.3.4."),
+        ("inet", "1.2.3.4.5"),
+        ("inet", "1.2.3/24"),
+        ("inet", "1.2.3/25"),
+        ("inet", "::ffff:1.2.3.4/100"),
+        ("inet", "1::2::3"),
+        ("inet", ":1::2"),
+        ("inet", "1:2:3:4:5:6:7:8:9"),
+        ("inet", "1:2:3:4:5:6:1.2.3.4"),
+        ("inet", "1:2:3:4:5:6:7:1.2.3.4"),
+        ("inet", "::1.2.3.04"),
+        ("inet", "::/0128"),
+        ("inet", "::/129"),
+        ("cidr", "0x0a/8"),
+        ("cidr", "0x0a0b0c0d0e"),
+        ("cidr", "224"),
+        ("cidr", "224.1"),
+        ("cidr", "240.0.0.0"),
+        ("cidr", "10/33"),
+        ("cidr", "1.2.3.4/24"),
+        ("uuid", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ("uuid", "a0eebc999c0b4ef8bb6d6bb9bd380a11}"),
+        ("uuid", "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11"),
+        ("uuid", "a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11-"),
+        ("money", "$-12.345"),
+        ("money", "92233720368547758.07"),
+        ("money", "-92233720368547758.08"),
+        ("money", "92233720368547758.075"),
+        ("money", "(1,2,3.4)"),
+        ("money", "1..2"),
+        ("pg_lsn", "0/00000000"),
+        ("pg_lsn", "123456789/0"),
+        ("xid", "0x"),
+        ("xid", "-4294967296"),
+        ("xid", "4294967296"),
+        ("xid8", "-18446744073709551616"),
+        ("pg_snapshot", " 1:2:"),
+        ("pg_snapshot", "1: 2:1"),
+        ("pg_snapshot", "4294967296:4294967297:"),
+        ("pg_snapshot", "-1:2:"),
+        ("varbit", "x1é"),
+        ("varbit", "1é"),
+        ("bit", "X"),
+    ];
+    for (t, l) in FIXED {
+        let theirs = query(&mut c, &format!("select {}", typed(l, t)));
+        let mine = match (type_io(oid(t)).unwrap().input)(l, -1) {
+            Ok(d) => output(t, &d),
+            Err(e) => err(e),
+        };
+        checked += 1;
+        if mine != theirs {
+            fails.push(format!("{l:?}::{t}\n  stock: {theirs}\n  ours:  {mine}"));
+        }
+    }
     for _ in 0..n {
         for (name, src, args, ret) in &procs {
             let mut lits: Vec<String> = vec![];
@@ -707,6 +789,8 @@ fn random_against_stock() {
             let mut l = literal(&mut r, t, None);
             if r.chance(2) {
                 l = mangle(&mut r, &l);
+            } else if r.chance(3) {
+                l = soup(&mut r);
             }
             let typmod = if matches!(t, "bit" | "varbit") && r.chance(2) {
                 1 + r.below(40) as i32
