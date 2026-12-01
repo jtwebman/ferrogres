@@ -78,6 +78,7 @@
 
 pub mod analyze;
 pub mod exec;
+pub mod explain;
 pub mod funccmds;
 mod inline;
 pub mod nodes;
