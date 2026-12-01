@@ -10,7 +10,7 @@ use crate::QueryCtx;
 use crate::analyze::{Cx, format_type_with_typemod};
 use crate::nodes::read::string_to_node;
 use crate::utility::expr_references;
-use catalog::ColumnDef;
+use catalog::{CatalogSnapshot, ColumnDef};
 use errors::{Result, error, report, sqlstate};
 use parser::ast;
 use storage::Oid;
@@ -311,4 +311,204 @@ fn coll_name(cx: &Cx, coll: Oid) -> String {
     cx.cat
         .collation(coll)
         .map_or(String::new(), |c| c.collname.clone())
+}
+
+/// The parent named by ALTER TABLE ... [NO] INHERIT (`table_openrv`).
+fn parent_of(cx: &Cx, rv: &ast::RangeVar) -> Result<Oid> {
+    Ok(cx
+        .cat
+        .range_var_get_relid(
+            cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            false,
+        )?
+        .unwrap())
+}
+
+/// `ATPrepChangeInherit`.
+fn prep_change_inherit(cat: &CatalogSnapshot, child: Oid) -> Result<()> {
+    let c = cat.rel(child).unwrap();
+    if c.reloftype != 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot change inheritance of typed table"
+        ));
+    }
+    if c.relispartition {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot change inheritance of a partition"
+        ));
+    }
+    Ok(())
+}
+
+/// ALTER TABLE ... INHERIT (`ATExecAddInherit` + `CreateInheritance`'s
+/// checks, `MergeAttributesIntoExisting`, `MergeConstraintsIntoExisting`).
+pub(crate) fn add_inherit(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    child: Oid,
+    rv: &ast::RangeVar,
+) -> Result<CatalogSnapshot> {
+    prep_change_inherit(cat, child)?;
+    let parent = parent_of(cx, rv)?;
+    let p = cat.rel(parent).unwrap();
+    let c = cat.rel(child).unwrap();
+    // ATSimplePermissions(AT_AddInherit, parent, table | partitioned | foreign)
+    if !matches!(p.relkind, b'r' | b'p' | b'f') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "ALTER action %s cannot be performed on relation \"%s\"", "INHERIT", &p.relname
+        )
+        .detail(crate::tablecmds::relkind_detail(p.relkind), vec![]));
+    }
+    if !ctx.superuser && p.relowner != ctx.role {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be owner of table %s", &p.relname
+        ));
+    }
+    if parent < storage::xact::FIRST_NORMAL_OBJECT_ID
+        || p.relnamespace == catalog::PG_CATALOG_NAMESPACE
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", &p.relname
+        ));
+    }
+    let mine = ctx.session.temp_namespace(ctx.xact);
+    if p.relpersistence == b't' && c.relpersistence != b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot inherit from temporary relation \"%s\"", &p.relname
+        ));
+    }
+    if p.relpersistence == b't' && mine != Some(p.relnamespace) {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot inherit from temporary relation of another session"
+        ));
+    }
+    if c.relpersistence == b't' && mine != Some(c.relnamespace) {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot inherit to temporary relation of another session"
+        ));
+    }
+    if p.relkind == b'p' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot inherit from partitioned table \"%s\"", &rv.relname
+        ));
+    }
+    if p.relispartition {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot inherit from a partition"
+        ));
+    }
+    if cat.find_all_inheritors(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::DUPLICATE_TABLE,
+            "circular inheritance not allowed"
+        )
+        .detail(
+            "\"%s\" is already a child of \"%s\".",
+            errors::args![&rv.relname, &c.relname],
+        ));
+    }
+    if cat.inheritance_parents(child).contains(&parent) {
+        return Err(error!(
+            sqlstate::DUPLICATE_TABLE,
+            "relation \"%s\" would be inherited from more than once", &p.relname
+        ));
+    }
+    // MergeAttributesIntoExisting
+    for pa in cat.columns(parent).iter().filter(|a| !a.attisdropped) {
+        let name = pa.attname.as_str();
+        let Some(ca) = cat.attribute_by_name(child, name).filter(|a| a.attnum > 0) else {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "child table is missing column \"%s\"", name
+            ));
+        };
+        if pa.atttypid != ca.atttypid || pa.atttypmod != ca.atttypmod {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "child table \"%s\" has different type for column \"%s\"", &c.relname, name
+            ));
+        }
+        if pa.attcollation != ca.attcollation {
+            return Err(error!(
+                sqlstate::COLLATION_MISMATCH,
+                "child table \"%s\" has different collation for column \"%s\"", &c.relname, name
+            ));
+        }
+        if pa.attnotnull
+            && !ca.attnotnull
+            && cat
+                .not_null_constraint(parent, pa.attnum)
+                .is_some_and(|k| !k.connoinherit)
+        {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table \"%s\" must be marked NOT NULL", name, &c.relname
+            ));
+        }
+    }
+    // MergeConstraintsIntoExisting (NOT NULL; we have no CHECK DDL)
+    let mut pcons: Vec<_> = cat
+        .constraints_of(parent)
+        .filter(|k| k.contype == b'n' && !k.connoinherit)
+        .collect();
+    pcons.sort_by_key(|k| k.oid);
+    for pc in pcons {
+        let Some(&k) = pc.conkey.as_ref().and_then(|k| k.first()) else {
+            continue;
+        };
+        let name = cat.attribute(parent, k).map_or("", |a| a.attname.as_str());
+        let cc = cat
+            .attribute_by_name(child, name)
+            .and_then(|a| cat.not_null_constraint(child, a.attnum));
+        let Some(cc) = cc else {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table \"%s\" must be marked NOT NULL", name, &c.relname
+            ));
+        };
+        if cc.connoinherit {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "constraint \"%s\" conflicts with non-inherited constraint on child table \"%s\"",
+                &cc.conname,
+                &c.relname
+            ));
+        }
+    }
+    cat.add_inheritance(ctx.xact, child, parent)
+}
+
+/// ALTER TABLE ... NO INHERIT (`ATExecDropInherit` + `RemoveInheritance`).
+pub(crate) fn drop_inherit(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    child: Oid,
+    rv: &ast::RangeVar,
+) -> Result<CatalogSnapshot> {
+    prep_change_inherit(cat, child)?;
+    let parent = parent_of(cx, rv)?;
+    match cat.remove_inheritance(ctx.xact, child, parent)? {
+        Some(s) => Ok(s),
+        None => Err(error!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"%s\" is not a parent of relation \"%s\"",
+            cat.rel(parent).map_or("", |r| r.relname.as_str()),
+            cat.rel(child).map_or("", |r| r.relname.as_str())
+        )),
+    }
 }

@@ -289,6 +289,8 @@ enum Work<'a> {
         transform: Expr,
     },
     Owner(Oid),
+    /// INHERIT (`true`) or NO INHERIT of this parent.
+    Inherit(&'a ast::RangeVar, bool),
     Options {
         defs: Vec<ast::DefElem>,
         reset: bool,
@@ -321,6 +323,8 @@ fn cmd_name(t: T) -> &'static str {
         T::SetRelOptions => "SET",
         T::ResetRelOptions => "RESET",
         T::AddConstraint => "ADD CONSTRAINT",
+        T::AddInherit => "INHERIT",
+        T::DropInherit => "NO INHERIT",
         _ => "ALTER TABLE",
     }
 }
@@ -474,6 +478,10 @@ pub(crate) fn alter_table(
                     },
                 )
             }
+            T::AddInherit | T::DropInherit => match &cmd.def {
+                Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
+                _ => return Err(not_supported("this ALTER TABLE subcommand")),
+            },
             _ => return Err(not_supported("this ALTER TABLE subcommand")),
         };
         passes[pass].push(w);
@@ -922,6 +930,12 @@ fn exec_cmd<'a>(
                 }
             }
             tab.cur = tab.cur.change_owner(x, relid, owner)?;
+        }
+        Work::Inherit(rv, add) => {
+            tab.cur = match add {
+                true => crate::inherit::add_inherit(cx, ctx, &tab.cur, relid, rv)?,
+                false => crate::inherit::drop_inherit(cx, ctx, &tab.cur, relid, rv)?,
+            };
         }
         Work::Options { defs, reset } => {
             let have = tab.cur.reloptions(x, relid)?;
