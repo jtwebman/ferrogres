@@ -142,6 +142,25 @@ fn copy(cat: &CatalogSnapshot) -> CatalogSnapshot {
 
 // --- running internal plans ---
 
+/// Output and execution settings for DDL against catalogs `cat`.
+pub(crate) fn ddl_io<'a>(cat: &'a CatalogSnapshot, ctx: &'a QueryCtx) -> IoCx<'a> {
+    IoCx {
+        cat,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        dt: ctx.dt,
+        env: Some(Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+            superuser: ctx.superuser,
+            xact: ctx.xact,
+            read_only: ctx.read_only,
+            cancel: ctx.cancel,
+        }),
+    }
+}
+
 /// Run `plan` (no parameters, no WITH) against catalogs `cat` with a
 /// fresh snapshot of the transaction: the result rows.
 pub(crate) fn run_plan(
@@ -158,21 +177,7 @@ pub(crate) fn run_plan(
         levels: Vec::new(),
     };
     let snapshot = ctx.xact.snapshot();
-    let io = IoCx {
-        cat,
-        sp: ctx.search_path,
-        cfg: ctx.output,
-        dt: ctx.dt,
-        env: Some(Env {
-            guc: ctx.guc,
-            session: ctx.session,
-            role: ctx.role,
-            superuser: ctx.superuser,
-            xact: ctx.xact,
-            read_only: ctx.read_only,
-            cancel: ctx.cancel,
-        }),
-    };
+    let io = ddl_io(cat, ctx);
     let cx = crate::exec::ExecCx::new(
         ctx.xact.cluster(),
         ctx.xact,
@@ -192,7 +197,7 @@ pub(crate) fn run_plan(
 
 /// `tlist` over every row of table `relid` (as `cat` describes it), the
 /// table's columns as `Var(1, attnum)`.
-fn scan_table(
+pub(crate) fn scan_table(
     cat: &CatalogSnapshot,
     ctx: &QueryCtx,
     relid: Oid,

@@ -731,11 +731,26 @@ pub(crate) fn create_relation(
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
     let mut tcons = crate::constraints::TableConstraints::default();
+    // A partition's `col WITH OPTIONS ...` (MergeAttributes' saved_columns).
+    let mut part_opts: Vec<&ast::ColumnDef> = Vec::new();
+    let kind = if stmt.partspec.is_some() { b'p' } else { kind };
+    if kind == b'p' && rv.relpersistence == b'u' {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "partitioned tables cannot be unlogged"
+        ));
+    }
     for elt in &stmt.table_elts {
         let col = match elt {
+            TableElt::ColumnDef(c) if stmt.partbound.is_some() && c.type_name.names.is_empty() => {
+                let folded = crate::constraints::constraint_attrs(cx, &c.constraints)?;
+                crate::constraints::collect_column(cx, &c.colname, &folded, &mut tcons)?;
+                part_opts.push(c);
+                continue;
+            }
             TableElt::ColumnDef(c) => c,
             TableElt::Constraint(c) => {
-                if kind != b'r' {
+                if !matches!(kind, b'r' | b'p') {
                     return Err(ps.pos(not_supported("table constraints"), c.location));
                 }
                 crate::constraints::collect_table(cx, c, &mut tcons)?;
@@ -757,13 +772,41 @@ pub(crate) fn create_relation(
     }
     // DefineRelation
     check_on_commit(stmt.oncommit, persistence)?;
-    if stmt.partspec.is_some() || stmt.partbound.is_some() {
-        return Err(not_supported("partitioned tables"));
-    }
     let options = reloptions(&[], &stmt.options, false)?;
     let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
-    let mut m =
-        crate::inherit::merge_attributes(cx, ctx, &stmt.inh_relations, columns, persistence)?;
+    let mut m = crate::inherit::merge_attributes(
+        cx,
+        ctx,
+        &stmt.inh_relations,
+        columns,
+        persistence,
+        stmt.partbound.is_some(),
+    )?;
+    // MergeAttributes: a partition's column options.
+    for o in part_opts {
+        let Some(c) = m.columns.iter_mut().find(|c| c.name == o.colname) else {
+            return Err(error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" does not exist", &o.colname
+            ));
+        };
+        for k in &o.constraints {
+            match k.contype {
+                ConstrType::NotNull => c.not_null = true,
+                ConstrType::Default => {
+                    if let Some(raw) = &k.raw_expr {
+                        let d = cook_default(&mut ps, raw, &c.name, c.typid, c.typmod)?;
+                        c.default_deps = match &d {
+                            Some(e) => expr_references(cx.cat, e)?,
+                            None => Vec::new(),
+                        };
+                        c.default = d.as_ref().map(node_to_string);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // transformIndexConstraints: PRIMARY KEY columns are NOT NULL.
     let table_rv = ast::RangeVar {
         catalogname: None,
@@ -794,7 +837,11 @@ pub(crate) fn create_relation(
         kind,
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
-    if kind == b'r' {
+    if stmt.partbound.is_some() || stmt.partspec.is_some() {
+        ctx.xact.command_counter_increment()?;
+        snap = crate::partcmds::define_partitioning(cx, ctx, stmt, snap, relid)?;
+    }
+    if matches!(kind, b'r' | b'p') {
         // DefineRelation: the inherited CHECKs, the table's own, then the
         // indexes of PRIMARY KEY and UNIQUE constraints.
         ctx.xact.command_counter_increment()?;

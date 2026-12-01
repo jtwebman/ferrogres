@@ -239,6 +239,20 @@ impl CatalogSnapshot {
         child: Oid,
         parent: Oid,
     ) -> Result<CatalogSnapshot> {
+        self.add_inheritance_as(x, child, parent, b'n')
+    }
+
+    /// [`CatalogSnapshot::add_inheritance`] with the dependency type
+    /// (`a` for a partition, whose columns and NOT NULL constraints are
+    /// then inherited only, not local).
+    pub(crate) fn add_inheritance_as(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+        deptype: u8,
+    ) -> Result<CatalogSnapshot> {
+        let part = self.rel(parent).is_some_and(|p| p.relkind == b'p');
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
         let names: HashSet<&str> = (self.columns(parent).iter())
@@ -254,13 +268,23 @@ impl CatalogSnapshot {
                     && !a.attisdropped
                     && names.contains(a.attname.as_str())
             },
-            |a, e| e.set("attinhcount", int2(a.attinhcount + 1)),
+            |a, e| {
+                e.set("attinhcount", int2(a.attinhcount + 1));
+                if part {
+                    e.set("attislocal", boolean(false));
+                }
+            },
         )?;
         let cons = self.inherited_not_nulls(child, parent);
         let new = self.update::<PgConstraint>(
             x,
             |c| cons.contains(&c.oid),
-            |c, e| e.set("coninhcount", int2(c.coninhcount + 1)),
+            |c, e| {
+                e.set("coninhcount", int2(c.coninhcount + 1));
+                if part {
+                    e.set("conislocal", boolean(false));
+                }
+            },
         )?;
         swap_in(&mut rows.constraint, new, |r| r.oid);
         let seq = (rows.inherits.iter())
@@ -274,7 +298,7 @@ impl CatalogSnapshot {
             ("inhseqno", int4(seq + 1)),
             ("inhdetachpending", boolean(false)),
         ])?);
-        w.depend((PG_CLASS, child, 0), (PG_CLASS, parent, 0), b'n')?;
+        w.depend((PG_CLASS, child, 0), (PG_CLASS, parent, 0), deptype)?;
         self.set_has_subclass(x, &mut rows, parent)?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
@@ -288,6 +312,18 @@ impl CatalogSnapshot {
         x: &Transaction,
         child: Oid,
         parent: Oid,
+    ) -> Result<Option<CatalogSnapshot>> {
+        self.remove_inheritance_as(x, child, parent, b'n')
+    }
+
+    /// [`CatalogSnapshot::remove_inheritance`] of a dependency of type
+    /// `deptype` (`a` for a partition).
+    pub(crate) fn remove_inheritance_as(
+        &self,
+        x: &Transaction,
+        child: Oid,
+        parent: Oid,
+        deptype: u8,
     ) -> Result<Option<CatalogSnapshot>> {
         if !self.inheritance_parents(child).contains(&parent) {
             return Ok(None);
@@ -337,7 +373,7 @@ impl CatalogSnapshot {
                 && v[2].as_ref().is_some_and(|d| d.as_i32() == 0)
                 && o(v, 3) == PG_CLASS
                 && o(v, 4) == parent
-                && v[6].as_ref().is_some_and(|d| d.as_char() == b'n')
+                && v[6].as_ref().is_some_and(|d| d.as_char() == deptype)
         })?;
         Ok(Some(CatalogSnapshot::new(self.db, rows)))
     }

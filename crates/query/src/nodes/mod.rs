@@ -77,6 +77,34 @@ pub enum Expr {
     SubPlan(Box<SubPlan>),
 }
 
+/// A partition's bound as `pg_class.relpartbound` stores it
+/// (`PartitionBoundSpec` after `transformPartitionBound`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PartitionBoundSpec {
+    /// `h`, `l` or `r` (a default partition gets its parent's).
+    pub strategy: u8,
+    pub is_default: bool,
+    pub modulus: i32,
+    pub remainder: i32,
+    pub listdatums: Vec<Const>,
+    pub lowerdatums: Vec<PartitionRangeDatum>,
+    pub upperdatums: Vec<PartitionRangeDatum>,
+    pub location: Loc,
+}
+
+/// `PartitionRangeDatumKind`.
+pub const RANGE_MINVALUE: i32 = -1;
+pub const RANGE_VALUE: i32 = 0;
+pub const RANGE_MAXVALUE: i32 = 1;
+
+/// One column of a range bound: MINVALUE, a value or MAXVALUE.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartitionRangeDatum {
+    pub kind: i32,
+    pub value: Option<Const>,
+    pub location: Loc,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldSelect {
     pub arg: Expr,

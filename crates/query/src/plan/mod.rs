@@ -58,7 +58,7 @@
 pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
-mod inherit;
+pub(crate) mod inherit;
 mod joinpath;
 
 use inherit::expand_inherited_tables;

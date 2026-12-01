@@ -182,6 +182,11 @@ pub(crate) fn check_not_null(
     Ok(())
 }
 
+/// A value as error details show it: at most 64 bytes, then `...`.
+pub(crate) fn clip64(s: String) -> String {
+    clip(s, 64)
+}
+
 /// At most `max` bytes (on a character boundary), then `...`.
 fn clip(mut s: String, max: usize) -> String {
     if s.len() <= max {

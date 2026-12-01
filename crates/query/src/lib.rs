@@ -88,6 +88,8 @@ mod fkeys;
 pub mod funccmds;
 mod grantcmds;
 mod indexcmds;
+pub(crate) mod partcmds;
+pub(crate) mod partition;
 mod inherit;
 mod inline;
 pub mod nodes;

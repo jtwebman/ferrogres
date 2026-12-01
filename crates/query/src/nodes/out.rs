@@ -45,6 +45,31 @@ pub fn node_to_string(e: &Expr) -> String {
     s.s
 }
 
+/// `nodeToString` of a partition bound (`pg_class.relpartbound`).
+pub fn partbound_to_string(b: &PartitionBoundSpec) -> String {
+    let mut s = Out::default();
+    let _ = write!(
+        s,
+        "{{PARTITIONBOUNDSPEC :strategy {} :is_default {} :modulus {} :remainder {} :listdatums ",
+        b.strategy as char, b.is_default, b.modulus, b.remainder
+    );
+    list(&mut s, &b.listdatums, |s, c| node(s, &Expr::Const(c.clone())));
+    let datum = |s: &mut Out, d: &PartitionRangeDatum| {
+        let _ = write!(s, "{{PARTITIONRANGEDATUM :kind {} :value ", d.kind);
+        match &d.value {
+            Some(c) => node(s, &Expr::Const(c.clone())),
+            None => s.push_str("<>"),
+        }
+        s.push_str(" :location -1}");
+    };
+    s.push_str(" :lowerdatums ");
+    list(&mut s, &b.lowerdatums, datum);
+    s.push_str(" :upperdatums ");
+    list(&mut s, &b.upperdatums, datum);
+    s.push_str(" :location -1}");
+    s.s
+}
+
 /// `nodeToString` of a list of expressions (`pg_proc.proargdefaults`).
 pub fn list_to_string(l: &[Expr]) -> String {
     let mut s = Out::default();

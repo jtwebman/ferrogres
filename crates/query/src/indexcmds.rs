@@ -195,7 +195,7 @@ fn index_column_names(elems: &[&ast::IndexElem]) -> Vec<String> {
 }
 
 /// `contain_mutable_functions`.
-fn is_mutable(cat: &CatalogSnapshot, e: &Expr) -> bool {
+pub(crate) fn is_mutable(cat: &CatalogSnapshot, e: &Expr) -> bool {
     crate::inline::volatility(cat, e) != b'i'
 }
 
@@ -218,14 +218,25 @@ pub(crate) fn collation_oid(cat: &CatalogSnapshot, names: &[String]) -> Result<O
 
 /// `ResolveOpClass`.
 fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
+    resolve_opclass_am(cx, names, typ, BTREE_AM, "btree")
+}
+
+/// `ResolveOpClass` for access method `am` (named `amname`).
+pub(crate) fn resolve_opclass_am(
+    cx: &Cx,
+    names: &[String],
+    typ: Oid,
+    am: Oid,
+    amname: &str,
+) -> Result<Oid> {
     let cat = cx.cat;
     if names.is_empty() {
-        return cat.default_opclass(typ, BTREE_AM)?.ok_or_else(|| {
+        return cat.default_opclass(typ, am)?.ok_or_else(|| {
             error!(
                 sqlstate::UNDEFINED_OBJECT,
                 "data type %s has no default operator class for access method \"%s\"",
                 cx.format_type(typ),
-                "btree"
+                amname
             )
             .hint(
                 "You must specify an operator class for the index or define a default operator class for the data type.",
@@ -238,14 +249,14 @@ fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
     let found = match schema {
         Some(s) => {
             let nsp = cat.lookup_explicit_namespace(cx.sp, s, false)?.unwrap();
-            cat.opclass_by_name(BTREE_AM, name, nsp)
+            cat.opclass_by_name(am, name, nsp)
         }
         None => {
-            let o = (cx.sp.path.iter()).find_map(|&n| cat.opclass_by_name(BTREE_AM, name, n));
+            let o = (cx.sp.path.iter()).find_map(|&n| cat.opclass_by_name(am, name, n));
             if o.is_none() {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "operator class \"%s\" does not exist for access method \"%s\"", name, "btree"
+                    "operator class \"%s\" does not exist for access method \"%s\"", name, amname
                 ));
             }
             o
@@ -256,7 +267,7 @@ fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
             sqlstate::UNDEFINED_OBJECT,
             "operator class \"%s\" does not exist for access method \"%s\"",
             names.join("."),
-            "btree"
+            amname
         ));
     };
     if !cat.is_binary_coercible(typ, o.opcintype) {
