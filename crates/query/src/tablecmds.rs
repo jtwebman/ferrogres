@@ -1180,6 +1180,15 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
+            // Stock rebuilds CHECK, PRIMARY KEY and UNIQUE constraints on the
+            // column (ATPostAlterTypeCleanup); we don't yet.
+            if tab.cur.constraints_of(relid).any(|k| {
+                k.contype != b'n' && k.conkey.as_ref().is_some_and(|ks| ks.contains(&attnum))
+            }) {
+                return Err(not_supported(
+                    "ALTER COLUMN TYPE of a column used by a constraint",
+                ));
+            }
             // RememberAllDependentForRebuilding
             if let Some(c) = tab.cur.not_null_constraint(relid, attnum) {
                 readd.push((attnum, c.conname.clone()));

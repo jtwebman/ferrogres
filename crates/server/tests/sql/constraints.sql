@@ -324,3 +324,31 @@ select * from ocs order by 1, 2;
 begin transaction isolation level repeatable read;
 insert into ocs values (10, 1), (10, 2) on conflict do nothing;
 commit;
+-- unique checks as rows are written
+create table up (a int primary key, b text);
+insert into up select i, 'r' || i from generate_series(1, 5) i;
+update up set a = a + 1;
+update up set a = a - 1 where a > 3;
+select * from up order by a;
+update up set a = 1 where a = 2;
+delete from up where a = 5;
+insert into up values (5, 'again');
+select * from up order by a;
+-- ON CONFLICT with added and dropped columns
+create table oc7 (a int primary key, b int, c int);
+insert into oc7 values (1, 1, 1);
+alter table oc7 add column d int default 7;
+alter table oc7 drop column b;
+insert into oc7 values (1, 2, 3) on conflict (a) do update set d = oc7.d + excluded.d returning *;
+insert into oc7 (a, c) values (1, 4) on conflict (a) do update set c = excluded.c returning *;
+alter table oc7 add column e int check (e > 0) default 1;
+insert into oc7 (a, c) values (1, 4) on conflict (a) do update set e = -1 returning *;
+-- ALTER COLUMN TYPE with constraints
+create table at1 (a int primary key, b int check (b > 0));
+alter table at1 alter column b type bigint;
+alter table at1 alter column a type bigint;
+-- ALTER COLUMN TYPE of a constrained column isn't supported yet (stock rebuilds
+-- the constraint); other columns still work
+create table at2 (a int, b int check (b > 0), c varchar(5));
+alter table at2 alter column c type varchar(10);
+alter table at2 alter column c type text;
