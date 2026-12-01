@@ -1543,7 +1543,8 @@ RESET SESSION AUTHORIZATION;
 --
 -- ferrogres additions
 --
--- EXPLAIN ANALYZE counters (no merge joins here yet)
+-- EXPLAIN ANALYZE counters (nested loops: a Sort's memory figure is
+-- only estimated)
 SET enable_mergejoin = off;
 SET enable_hashjoin = off;
 CREATE TABLE ex_t (a int, b int);
@@ -1564,6 +1565,7 @@ MERGE INTO ex_t t USING ex_s s ON t.a = s.a
 WHEN MATCHED THEN DO NOTHING;
 ROLLBACK;
 RESET enable_hashjoin;
+RESET enable_mergejoin;
 EXPLAIN (COSTS OFF)
 MERGE INTO ex_t t USING ex_s s ON t.a = s.a
 WHEN NOT MATCHED BY SOURCE THEN DELETE
@@ -1622,7 +1624,6 @@ MERGE INTO pt USING (VALUES (1)) v(x) ON pt.a = v.x
 WHEN NOT MATCHED THEN INSERT VALUES (9, 'x');
 SELECT tableoid::regclass, * FROM pt ORDER BY a, b;
 DROP TABLE pt, dt, ex_t, ex_s;
-RESET enable_mergejoin;
 
 DROP TABLE target, target2;
 DROP TABLE source, source2;

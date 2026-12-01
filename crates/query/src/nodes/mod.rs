@@ -1459,14 +1459,31 @@ pub enum Plan {
         joinqual: Vec<Expr>,
         qual: Vec<Expr>,
     },
+    /// A merge join (nodeMergejoin.c): `outer` and `inner` come sorted on
+    /// the keys of `mergeclauses` (each `outer_expr = inner_expr` by a
+    /// btree equality), each clause's key in the order of `strategies`
+    /// (btree opfamily, reverse, nulls first). `joinqual` and `qual` as
+    /// for [`Plan::NestLoop`] (the merge clauses are join quals too).
+    MergeJoin {
+        jointype: JoinType,
+        outer: Box<Plan>,
+        inner: Box<Plan>,
+        mergeclauses: Vec<Expr>,
+        strategies: Vec<(Oid, bool, bool)>,
+        joinqual: Vec<Expr>,
+        qual: Vec<Expr>,
+    },
     /// The inner side of a [`Plan::HashJoin`] (nodeHash.c).
     Hash {
         child: Box<Plan>,
     },
     /// `child`'s rows, kept for rescans (nodeMaterial.c). A nested loop
-    /// reads its inner side once anyway, so this only shows in EXPLAIN.
+    /// reads its inner side once anyway and a merge join keeps the rows
+    /// back to its mark, so this only shows in EXPLAIN. `for_merge`: a
+    /// merge join's inner side (costed as create_mergejoin_plan labels it).
     Material {
         child: Box<Plan>,
+        for_merge: bool,
     },
     /// Rows of `child` (sorted on `keys`) that differ from the previous
     /// one on `keys` (nodeUnique.c).
@@ -1528,8 +1545,12 @@ pub enum Plan {
         rec_ctes: std::ops::Range<usize>,
         distinct: Option<Vec<Oid>>,
     },
+    /// `child`'s rows sorted on `keys`: columns of the rows, then of
+    /// `exprs` (computed per row over them for the sort only, like
+    /// resjunk sort columns).
     Sort {
         keys: Vec<SortKey>,
+        exprs: Vec<Expr>,
         child: Box<Plan>,
     },
     Limit {
@@ -1705,12 +1726,16 @@ impl Plan {
             | Plan::WorkTableScan {
                 scanrelid, ncols, ..
             } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
-            Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
+            Plan::NestLoop { outer, inner, .. }
+            | Plan::HashJoin { outer, inner, .. }
+            | Plan::MergeJoin { outer, inner, .. } => {
                 let mut l = outer.layout();
                 l.extend(inner.layout());
                 l
             }
-            Plan::Hash { child } | Plan::Material { child } => child.layout(),
+            Plan::Hash { child } | Plan::Material { child, .. } | Plan::Sort { child, .. } => {
+                child.layout()
+            }
             Plan::Agg { layout, .. } => layout.clone(),
             Plan::WindowAgg { layout, ids, .. } => {
                 let mut l = layout.clone();

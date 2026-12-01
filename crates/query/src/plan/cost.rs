@@ -183,7 +183,7 @@ pub fn hash_agg_entry_size(ntrans: usize, width: i32, trans_space: usize) -> usi
 }
 
 /// `relation_byte_size`.
-fn relation_byte_size(tuples: f64, width: i32) -> f64 {
+pub(crate) fn relation_byte_size(tuples: f64, width: i32) -> f64 {
     tuples * (((width + 7) & !7) as f64 + 24.0)
 }
 
@@ -298,6 +298,9 @@ impl Params {
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
             Plan::HashJoin { .. } => Rescan::HashJoin { one_batch: true },
+            // ponytail: a merge join over a Material or Sort rescans
+            // cheaply in stock (ExecReScanMergeJoin); costed as plain here,
+            // as cost_rescan does.
             _ => Rescan::Plain,
         };
         self.rescan_of(kind, e)
@@ -524,6 +527,50 @@ impl Params {
             },
             nbatch,
         )
+    }
+
+    /// `initial_cost_mergejoin` + `final_cost_mergejoin` without
+    /// statistics (`mergejoinscansel` then gives the whole inputs: no
+    /// rows skipped at either end), no semi/anti or unique-inner
+    /// shortcuts: `outer` and `inner` as joined (sorted), `merge_qc` the
+    /// merge clauses' cost, `other_qc` the other join quals', `tuples`
+    /// the rows passing the merge clauses, `rows` the join's estimate.
+    /// The estimate reading the inner side directly, the one through a
+    /// Material (`materialize_inner`), and whether the Material is
+    /// cheaper.
+    pub fn mergejoin(
+        &self,
+        outer: Est,
+        inner: Est,
+        merge_qc: QualCost,
+        other_qc: QualCost,
+        tuples: f64,
+        rows: f64,
+    ) -> (Est, Est, bool) {
+        let inner_path_rows = if inner.rows <= 0.0 { 1.0 } else { inner.rows };
+        let outer_rows = clamp_row_est(if outer.rows <= 0.0 { 1.0 } else { outer.rows });
+        let inner_rows = clamp_row_est(inner_path_rows);
+        let mut startup = outer.startup + inner.startup;
+        let run = outer.total - outer.startup;
+        let inner_run = inner.total - inner.startup;
+        let rescanned = (tuples - inner_path_rows).max(0.0);
+        let ratio = 1.0 + rescanned / inner_rows;
+        let bare_inner = inner_run * ratio;
+        let mat_inner = inner_run + self.cpu_operator_cost * inner_rows * ratio;
+        startup += merge_qc.startup;
+        startup += other_qc.startup;
+        let est = |inner_cost: f64| {
+            let mut run = run + inner_cost;
+            run += merge_qc.per_tuple * (outer_rows + inner_rows * ratio);
+            run += (self.cpu_tuple_cost + other_qc.per_tuple) * tuples;
+            Est {
+                startup,
+                total: startup + run,
+                rows,
+                width: outer.width + inner.width,
+            }
+        };
+        (est(bare_inner), est(mat_inner), mat_inner < bare_inner)
     }
 
     /// `initial_cost_nestloop` + `final_cost_nestloop` (no semi/anti or
@@ -1178,5 +1225,30 @@ mod tests {
         assert_eq!(batches, 1.0);
         // 1e6 rows of 100 bytes don't fit in 8MB
         assert!(p.hash_table_size(1.0e6, 100).1 > 1.0);
+    }
+
+    #[test]
+    fn mergejoin_matches_stock() {
+        let p = Params::default();
+        let input = |rows: f64, total: f64, width: i32| Est {
+            startup: 0.0,
+            total,
+            rows,
+            width,
+        };
+        // two sorted seq scans (stock: Sort 88.17..91.35, 158.51..164.16)
+        let outer = p.sort(input(1270.0, 22.70, 36), None);
+        let inner = p.sort(input(2260.0, 32.60, 8), None);
+        let qc = QualCost {
+            startup: 0.0,
+            per_tuple: 0.0025,
+        };
+        let (bare, mat, mat_cheaper) =
+            p.mergejoin(outer, inner, qc, QualCost::default(), 14351.0, 14351.0);
+        assert_eq!(
+            format!("{:.2}..{:.2}", bare.startup, bare.total),
+            "246.68..468.29"
+        );
+        assert!(!mat_cheaper && mat.total > bare.total);
     }
 }

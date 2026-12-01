@@ -613,6 +613,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         want: None,
         presorted: false,
         total_table_pages: 0.0,
+        join_wants: HashMap::new(),
+        scan_paths: HashMap::new(),
     };
     let cat = p.cat;
 
@@ -1013,6 +1015,11 @@ struct Planner<'a, 'g> {
     presorted: bool,
     /// `total_table_pages`.
     total_table_pages: f64,
+    /// Per relation of a join search: the orders its scan paths could
+    /// usefully have (ORDER BY's, a merge join's).
+    join_wants: HashMap<usize, indxpath::Want>,
+    /// The scan paths of such a relation (`indxpath::scan_paths`).
+    scan_paths: HashMap<usize, indxpath::ScanPaths>,
 }
 
 /// A bit of `eval_const_expressions`: immutable built-in functions and
@@ -1629,6 +1636,7 @@ impl Planner<'_, '_> {
             if !group.is_empty() {
                 input = Plan::Sort {
                     keys: group.clone(),
+                    exprs: Vec::new(),
                     child: Box::new(input),
                 };
             }
@@ -1697,6 +1705,7 @@ impl Planner<'_, '_> {
                     keys: dkeys,
                     child: Box::new(Plan::Sort {
                         keys,
+                        exprs: Vec::new(),
                         child: Box::new(plan),
                     }),
                 };
@@ -1720,6 +1729,7 @@ impl Planner<'_, '_> {
                 )?;
                 plan = Plan::Sort {
                     keys,
+                    exprs: Vec::new(),
                     child: Box::new(plan),
                 };
             }
@@ -1898,6 +1908,7 @@ impl Planner<'_, '_> {
             *rti,
             indxpath::Want {
                 pathkeys,
+                merge: Vec::new(),
                 limit,
                 width,
             },
@@ -2086,9 +2097,18 @@ impl Planner<'_, '_> {
                                 is_target: rti == self.q.result_relation,
                             };
                             let w = want.clone().unwrap_or_default();
-                            let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
-                            self.presorted = want.is_some() && sorted;
-                            plan
+                            if let Some(jw) = self.join_wants.get(&rti)
+                                && want.is_none()
+                            {
+                                let paths = indxpath::scan_paths(self.cat, env, jw, &sr)?;
+                                let plan = paths[0].0.clone();
+                                self.scan_paths.insert(rti, paths);
+                                plan
+                            } else {
+                                let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
+                                self.presorted = want.is_some() && sorted;
+                                plan
+                            }
                         }
                         _ => Plan::SeqScan {
                             scanrelid: rti,
@@ -2268,6 +2288,7 @@ impl Planner<'_, '_> {
                         keys: keys.clone(),
                         child: Box::new(Plan::Sort {
                             keys,
+                            exprs: Vec::new(),
                             child: Box::new(plan),
                         }),
                     },
@@ -2353,6 +2374,7 @@ impl Planner<'_, '_> {
             let sorted = |child: Plan| {
                 Box::new(Plan::Sort {
                     keys: keys.clone(),
+                    exprs: Vec::new(),
                     child: Box::new(child),
                 })
             };
@@ -2632,6 +2654,7 @@ impl Planner<'_, '_> {
             if !sort.is_empty() {
                 plan = Plan::Sort {
                     keys: sort,
+                    exprs: Vec::new(),
                     child: Box::new(plan),
                 };
             }

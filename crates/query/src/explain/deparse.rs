@@ -53,10 +53,10 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::Result { child, .. }
         | Plan::ProjectSet { child, .. }
         | Plan::FunctionScan { child, .. } => child.iter().map(|c| &**c).collect(),
-        Plan::NestLoop { outer, inner, .. } | Plan::HashJoin { outer, inner, .. } => {
-            vec![outer, inner]
-        }
-        Plan::Hash { child } | Plan::Material { child } => vec![child],
+        Plan::NestLoop { outer, inner, .. }
+        | Plan::HashJoin { outer, inner, .. }
+        | Plan::MergeJoin { outer, inner, .. } => vec![outer, inner],
+        Plan::Hash { child } | Plan::Material { child, .. } => vec![child],
         Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }
@@ -106,6 +106,14 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
             ctx: child.as_deref().unwrap_or(p),
             lvl,
         }),
+        // a merge join's Sort computing a key: its resjunk column
+        Plan::Sort { exprs, child, .. } if i >= child.layout().len() && !exprs.is_empty() => {
+            Some(Col {
+                expr: Cow::Borrowed(exprs.get(i - child.layout().len())?),
+                ctx: child,
+                lvl,
+            })
+        }
         Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
             out_col(child, i, lvl)
         }

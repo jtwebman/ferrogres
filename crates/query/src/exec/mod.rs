@@ -10,6 +10,7 @@ pub(crate) mod hashjoin;
 mod indexscan;
 pub mod instr;
 pub mod jsonfuncs;
+mod mergejoin;
 pub mod modify;
 pub mod rangefuncs;
 pub mod record;
@@ -172,10 +173,14 @@ pub enum Node<'a> {
     },
     NestLoop(Box<NestLoop<'a>>),
     HashJoin(Box<hashjoin::HashJoin<'a>>),
+    MergeJoin(Box<mergejoin::MergeJoin<'a>>),
     Sort {
         child: Box<Node<'a>>,
         sort: sort::Tuplesort,
         rows: Option<std::vec::IntoIter<Row>>,
+        /// Extra sort columns, computed over the child's rows of `width`.
+        exprs: Vec<ExprState>,
+        width: usize,
     },
     Limit {
         child: Box<Node<'a>>,
@@ -520,12 +525,16 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             }))
         }
         Plan::HashJoin { .. } => Node::HashJoin(Box::new(hashjoin::HashJoin::new(cx, plan)?)),
-        // A nested loop keeps its inner rows anyway.
-        Plan::Hash { child } | Plan::Material { child } => init(cx, child)?,
-        Plan::Sort { keys, child } => Node::Sort {
+        Plan::MergeJoin { .. } => Node::MergeJoin(Box::new(mergejoin::MergeJoin::new(cx, plan)?)),
+        // A nested loop keeps its inner rows anyway, a merge join those
+        // back to its mark.
+        Plan::Hash { child } | Plan::Material { child, .. } => init(cx, child)?,
+        Plan::Sort { keys, exprs, child } => Node::Sort {
             child: Box::new(init(cx, child)?),
             sort: sort::Tuplesort::new(&sort_fns(cat, keys)?),
             rows: None,
+            exprs: quals(exprs, &layout_of(&child.layout()))?,
+            width: child.layout().len(),
         },
         Plan::Limit {
             offset,
@@ -914,6 +923,7 @@ impl<'a> Node<'a> {
             Node::Instr(i) => i.next(cx),
             Node::NestLoop(n) => n.next(cx),
             Node::HashJoin(n) => n.next(cx),
+            Node::MergeJoin(n) => n.next(cx),
             Node::ProjectSet(p) => loop {
                 if p.cur.is_none() {
                     let Some(input) = p.input.next(cx)? else {
@@ -1020,15 +1030,28 @@ impl<'a> Node<'a> {
                 }
             },
             Node::RecursiveUnion(u) => u.next(cx),
-            Node::Sort { child, sort, rows } => {
+            Node::Sort {
+                child,
+                sort,
+                rows,
+                exprs,
+                width,
+            } => {
                 if rows.is_none() {
                     let (mut n, mut cells) = (0u64, 0u64);
-                    while let Some(r) = child.next(cx)? {
+                    while let Some(mut r) = child.next(cx)? {
                         n += 1;
                         cells += r.len() as u64;
+                        for e in exprs.iter() {
+                            let v = e.eval(&r[..*width], cx, None)?;
+                            r.push(v);
+                        }
                         sort.put(r)?;
                     }
-                    let sorted = sort.finish()?;
+                    let mut sorted = sort.finish()?;
+                    if !exprs.is_empty() {
+                        sorted.iter_mut().for_each(|r| r.truncate(*width));
+                    }
                     // stock's tuplesort accounting, roughly
                     cx.instr(|i| {
                         i.extra = instr::Extra::Sort {
