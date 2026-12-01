@@ -1941,3 +1941,30 @@ fn rows() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 80, "{sum:?}");
 }
+
+/// `sql/regex.sql` (P1-41: regexp.c functions, `~` operators, SIMILAR TO,
+/// regexp SRFs through the session regex cache) through `difftest`:
+/// zero differences.
+#[test]
+fn regex_exec() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/regex.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "regex.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 200, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}

@@ -21,7 +21,8 @@ fn quote(s: &str) -> String {
 fn quote_literal(buf: &mut String, s: &str) {
     buf.push('\'');
     for c in s.chars() {
-        if c == '\'' || c == '\\' {
+        // ponytail: assumes standard_conforming_strings (backslash not doubled)
+        if c == '\'' {
             buf.push(c);
         }
         buf.push(c);

@@ -76,7 +76,9 @@ pub mod varlena;
 pub mod xid;
 
 pub use boolean::*;
-pub use builtins::{Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full};
+pub use builtins::{
+    Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full, regexp_call,
+};
 pub use bytea::*;
 pub use datetime::DateTimeConfig;
 pub use dbsize::*;

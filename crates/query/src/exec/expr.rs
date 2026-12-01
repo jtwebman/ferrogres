@@ -333,6 +333,9 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
             "functions in language \"%s\" are not supported yet", lang
         ));
     }
+    if let Some(n) = super::funcs::regex_native(&p.prosrc) {
+        return Ok((Impl::Native(n), p.proisstrict));
+    }
     let f = match (types::builtin_full(&p.prosrc).map(Impl::Full))
         .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
         .or_else(|| local_builtin(&p.prosrc).map(Impl::Builtin))
