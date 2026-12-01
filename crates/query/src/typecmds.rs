@@ -675,7 +675,13 @@ fn drop_types(
     if roots.is_empty() {
         return Ok(None);
     }
-    drop_roots(cx, ctx, &roots, stmt.behavior == DropBehavior::Cascade, notices)
+    drop_roots(
+        cx,
+        ctx,
+        &roots,
+        stmt.behavior == DropBehavior::Cascade,
+        notices,
+    )
 }
 
 /// `performMultipleDeletions` with `reportDependentObjects`: drop `roots`

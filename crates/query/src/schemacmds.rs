@@ -91,9 +91,7 @@ fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
     Err(error!(
         sqlstate::INSUFFICIENT_PRIVILEGE,
         "must be able to SET ROLE \"%s\"",
-        ctx.catalog
-            .authid(role)
-            .map_or("", |a| a.rolname.as_str())
+        ctx.catalog.authid(role).map_or("", |a| a.rolname.as_str())
     ))
 }
 
@@ -189,7 +187,9 @@ fn create_schema(
     };
     let name = match &s.schemaname {
         Some(n) => n.clone(),
-        None => cat.authid(owner).map_or(String::new(), |a| a.rolname.clone()),
+        None => cat
+            .authid(owner)
+            .map_or(String::new(), |a| a.rolname.clone()),
     };
     check_database_create(ctx)?;
     check_can_set_role(ctx, owner)?;
@@ -348,5 +348,11 @@ fn drop_schemas(
     if roots.is_empty() {
         return Ok(None);
     }
-    crate::typecmds::drop_roots(cx, ctx, &roots, d.behavior == DropBehavior::Cascade, notices)
+    crate::typecmds::drop_roots(
+        cx,
+        ctx,
+        &roots,
+        d.behavior == DropBehavior::Cascade,
+        notices,
+    )
 }

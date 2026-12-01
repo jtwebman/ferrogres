@@ -49,8 +49,8 @@ pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
-pub use schema::object_is_pinned;
 pub use rows::*;
+pub use schema::object_is_pinned;
 pub use tablecmds::{ColumnType, NewStorage};
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 

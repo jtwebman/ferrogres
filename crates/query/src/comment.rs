@@ -89,7 +89,10 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     }
     let (class, obj, sub) = resolve(&cx, ctx, c)?;
     let cat = ctx.catalog;
-    if matches!(c.objtype, ObjectType::Database | ObjectType::Tablespace | ObjectType::Role) {
+    if matches!(
+        c.objtype,
+        ObjectType::Database | ObjectType::Tablespace | ObjectType::Role
+    ) {
         cat.set_shared_comment(ctx.xact, class, obj, c.comment.as_deref())?;
     } else {
         cat.set_comment(ctx.xact, class, obj, sub, c.comment.as_deref())?;
@@ -372,9 +375,7 @@ fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<Addr> {
                     format_type_be(cat, cx.sp, tt)
                 )
             })?;
-            let owns_type = |t| {
-                crate::aclchk::owns(ctx, cat.typ(t).map_or(0, |t| t.typowner))
-            };
+            let owns_type = |t| crate::aclchk::owns(ctx, cat.typ(t).map_or(0, |t| t.typowner));
             if !owns_type(st) && !owns_type(tt) {
                 return Err(error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
@@ -449,13 +450,11 @@ fn lookup_operator(cx: &Cx, f: &ObjectWithArgs) -> Result<Oid> {
     };
     let (l, r) = (side(0)?, side(1)?);
     let ns: Vec<&str> = f.objname.iter().map(String::as_str).collect();
-    cx.cat
-        .oper_get_oprid(cx.sp, &ns, l, r)?
-        .ok_or_else(|| {
-            error!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "operator does not exist: %s",
-                op_signature(cx, ns.last().copied().unwrap_or(""), l, r)
-            )
-        })
+    cx.cat.oper_get_oprid(cx.sp, &ns, l, r)?.ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "operator does not exist: %s",
+            op_signature(cx, ns.last().copied().unwrap_or(""), l, r)
+        )
+    })
 }

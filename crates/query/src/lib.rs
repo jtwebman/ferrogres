@@ -78,8 +78,8 @@
 //! knows. Writes: see [`exec::modify`] for what is refused.
 
 pub mod aclchk;
-mod comment;
 pub mod analyze;
+mod comment;
 pub mod copy;
 pub mod exec;
 pub mod explain;
