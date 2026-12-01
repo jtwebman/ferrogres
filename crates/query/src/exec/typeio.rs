@@ -398,7 +398,10 @@ fn regtsout(cx: &IoCx, typ: Oid, o: Oid) -> String {
         return "-".into();
     }
     let (found, visible) = if typ == oid::REGCONFIG {
-        (cx.cat.ts_config_name(o), cx.cat.ts_config_is_visible(cx.sp, o))
+        (
+            cx.cat.ts_config_name(o),
+            cx.cat.ts_config_is_visible(cx.sp, o),
+        )
     } else {
         (cx.cat.ts_dict_name(o), cx.cat.ts_dict_is_visible(cx.sp, o))
     };

@@ -6,13 +6,13 @@ use crate::{CatalogSnapshot, SearchPath};
 use errors::Result;
 use std::path::Path;
 use storage::Oid;
-use types::tsearch::config::{
-    ConfigRow, DictRow, MapRow, TemplateRow, TsCache, TsCatalogData,
-};
+use types::tsearch::config::{ConfigRow, DictRow, MapRow, TemplateRow, TsCache, TsCatalogData};
 
 impl CatalogSnapshot {
     fn ts_nsp_name(&self, nsp: Oid) -> String {
-        self.namespace(nsp).map(|n| n.nspname.clone()).unwrap_or_default()
+        self.namespace(nsp)
+            .map(|n| n.nspname.clone())
+            .unwrap_or_default()
     }
 
     /// The `pg_ts_*` rows as plain data.
@@ -70,9 +70,8 @@ impl CatalogSnapshot {
     /// so a new snapshot (after DDL) starts with empty ones. `tsearch_data`
     /// is only used by the first call.
     pub fn ts_cache(&self, tsearch_data: &Path) -> &TsCache {
-        self.ts.get_or_init(|| {
-            TsCache::new(self.ts_catalog_data(), tsearch_data.to_path_buf())
-        })
+        self.ts
+            .get_or_init(|| TsCache::new(self.ts_catalog_data(), tsearch_data.to_path_buf()))
     }
 
     /// `get_ts_config_oid` / `get_ts_dict_oid` with `missing_ok`: `names`
@@ -126,15 +125,13 @@ impl CatalogSnapshot {
 
     /// `TSConfigIsVisible`.
     pub fn ts_config_is_visible(&self, sp: &SearchPath, oid: Oid) -> bool {
-        self.ts_config_name(oid).is_some_and(|(_, n)| {
-            self.ts_config_oid_by_names(sp, &[n]).ok().flatten() == Some(oid)
-        })
+        self.ts_config_name(oid)
+            .is_some_and(|(_, n)| self.ts_config_oid_by_names(sp, &[n]).ok().flatten() == Some(oid))
     }
 
     /// `TSDictionaryIsVisible`.
     pub fn ts_dict_is_visible(&self, sp: &SearchPath, oid: Oid) -> bool {
-        self.ts_dict_name(oid).is_some_and(|(_, n)| {
-            self.ts_dict_oid_by_names(sp, &[n]).ok().flatten() == Some(oid)
-        })
+        self.ts_dict_name(oid)
+            .is_some_and(|(_, n)| self.ts_dict_oid_by_names(sp, &[n]).ok().flatten() == Some(oid))
     }
 }

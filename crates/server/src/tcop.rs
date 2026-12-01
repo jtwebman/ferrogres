@@ -991,10 +991,15 @@ impl Session {
     /// `set_config_option` from SQL.
     // ponytail: superuser-ness is the login role's; SET ROLE doesn't change it.
     fn set_value(&mut self, name: &str, v: Option<&str>, action: Action) -> Result<(), PgError> {
-        if let Some(v) = v {
-            self.check_transaction_setting(name, v)?;
-            self.check_role_setting(name, v)?;
-        }
+        let canon = match v {
+            Some(v) => {
+                self.check_transaction_setting(name, v)?;
+                self.check_role_setting(name, v)?;
+                self.check_ts_config_setting(name, v)?
+            }
+            None => None,
+        };
+        let v = canon.as_deref().or(v);
         // The assign hooks of role and session_authorization set
         // is_superuser before the variable itself is reported.
         let target = match (name.to_ascii_lowercase().as_str(), v) {
@@ -1019,6 +1024,48 @@ impl Session {
         self.guc
             .set(name, v, ctx, Source::Session, action)
             .map(|_| ())
+    }
+
+    /// `check_default_text_search_config` (ts_cache.c), which needs the
+    /// catalogs: the configuration must exist, and the value is stored
+    /// schema-qualified. `Some` is the value to store.
+    fn check_ts_config_setting(&self, name: &str, v: &str) -> Result<Option<String>, PgError> {
+        if !name.eq_ignore_ascii_case("default_text_search_config") {
+            return Ok(None);
+        }
+        let Ok(tx) = self.xact.tx() else {
+            return Ok(None);
+        };
+        let role = (self.catalog.authid_by_name(self.current_user())).map_or(0, |a| a.oid);
+        let temp = self.query.temp_namespace(tx);
+        let sp = self
+            .catalog
+            .search_path(self.guc.str("search_path"), role, temp)?;
+        let cfg = guc::split_identifier_string(v, b'.')
+            .filter(|n| !n.is_empty())
+            .and_then(|n| {
+                let refs: Vec<&str> = n.iter().map(String::as_str).collect();
+                self.catalog
+                    .ts_config_oid_by_names(&sp, &refs)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|o| self.catalog.ts_config_name(o));
+        let Some((nsp, cfgname)) = cfg else {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid value for parameter \"%s\": \"%s\"", "default_text_search_config", v
+            ));
+        };
+        let nspname = self
+            .catalog
+            .namespace(nsp)
+            .map_or("", |n| n.nspname.as_str());
+        Ok(Some(format!(
+            "{}.{}",
+            guc::quote_identifier(nspname, false),
+            guc::quote_identifier(cfgname, false)
+        )))
     }
 
     /// `check_role` and `check_session_authorization` (commands/variable.c).

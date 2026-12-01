@@ -186,13 +186,7 @@ fn ts_token_type(a: &[Option<Datum>], by_id: bool) -> Result<Rows> {
 
 /// Runs the query text `sql` (SPI_prepare, SPI_cursor_open) and checks
 /// that it returns `want` columns of type `typ`.
-fn run_query(
-    cx: &FnCx,
-    sql: &[u8],
-    want: usize,
-    typ: Oid,
-    msg: &'static str,
-) -> Result<Vec<Row>> {
+fn run_query(cx: &FnCx, sql: &[u8], want: usize, typ: Oid, msg: &'static str) -> Result<Vec<Row>> {
     let spi = Spi::from_io(cx.io).ok_or_else(|| {
         error!(
             sqlstate::INTERNAL_ERROR,
