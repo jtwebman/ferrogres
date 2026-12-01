@@ -23,6 +23,14 @@ const PG_CLASS: Oid = 1259;
 pub fn handles(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::CreateSeq(_) | Stmt::AlterSeq(_) => true,
+        Stmt::Discard(d) => d.target == ast::DiscardMode::Sequences,
+        Stmt::AlterTable(a) => match a.objtype {
+            ObjectType::Sequence => true,
+            ObjectType::Table => a.cmds.iter().any(identity_cmd),
+            _ => false,
+        },
+        Stmt::Rename(r) => r.rename_type == ObjectType::Sequence,
+        Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Sequence,
         Stmt::Drop(d) => d.remove_type == ObjectType::Sequence,
         _ => false,
     }
@@ -32,11 +40,24 @@ fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::CreateSeq(_) => "CREATE SEQUENCE",
         Stmt::AlterSeq(_) => "ALTER SEQUENCE",
+        Stmt::Discard(_) => "DISCARD SEQUENCES",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Table => "ALTER TABLE",
+        Stmt::AlterTable(_) | Stmt::Rename(_) | Stmt::AlterObjectSchema(_) => "ALTER SEQUENCE",
         _ => "DROP SEQUENCE",
     }
 }
 
 pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if let Stmt::Discard(_) = stmt {
+        // ResetSequenceCaches
+        ctx.session.seqs.take();
+        return Ok(UtilityResult {
+            tag: tag(stmt).into(),
+            catalog: None,
+            notices: Vec::new(),
+            rows: None,
+        });
+    }
     if ctx.read_only {
         return Err(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
@@ -56,6 +77,12 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateSeq(s) => create_sequence(&cx, ctx, s, &mut notices)?.1,
         Stmt::AlterSeq(s) => alter_sequence(&cx, ctx, s, &mut notices)?,
         Stmt::Drop(d) => drop_sequences(&cx, ctx, d, &mut notices)?,
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Table => {
+            alter_table_identity(&cx, a, ctx, &mut notices)?
+        }
+        Stmt::AlterTable(a) => alter_sequence_cmds(&cx, a, ctx, &mut notices)?,
+        Stmt::Rename(r) => rename_sequence(&cx, r, ctx, &mut notices)?,
+        Stmt::AlterObjectSchema(a) => set_schema_sequence(&cx, a, ctx, &mut notices)?,
         _ => unreachable!(),
     };
     Ok(UtilityResult {
@@ -481,6 +508,17 @@ pub(crate) fn create_sequence(
     stmt: &ast::CreateSeqStmt,
     notices: &mut Vec<PgError>,
 ) -> Result<(Option<Oid>, Option<CatalogSnapshot>)> {
+    create_sequence_owned(cx, ctx, stmt, None, notices)
+}
+
+/// [`create_sequence`] for a given owner (`CreateSeqStmt.ownerId`).
+fn create_sequence_owned(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &ast::CreateSeqStmt,
+    owner: Option<Oid>,
+    notices: &mut Vec<PgError>,
+) -> Result<(Option<Oid>, Option<CatalogSnapshot>)> {
     let rv = &stmt.sequence;
     let mut made = None;
     let (namespace, persistence) =
@@ -499,7 +537,7 @@ pub(crate) fn create_sequence(
     let def = NewSequence {
         name: rv.relname.clone(),
         namespace,
-        owner: ctx.role,
+        owner: owner.unwrap_or(ctx.role),
         persistence,
         form: p.form,
         data: SeqData {
@@ -737,15 +775,17 @@ fn system_type(name: &str, location: i32) -> ast::TypeName {
     }
 }
 
+fn is_identity_or_serial(c: &ast::ColumnDef) -> bool {
+    serial_type(&c.type_name).is_some()
+        || c.constraints
+            .iter()
+            .any(|k| k.contype == ast::ConstrType::Identity)
+}
+
 /// Whether CREATE TABLE `stmt` has serial or identity columns.
 pub(crate) fn has_serial(stmt: &ast::CreateStmt) -> bool {
     stmt.table_elts.iter().any(|e| match e {
-        ast::TableElt::ColumnDef(c) => {
-            serial_type(&c.type_name).is_some()
-                || c.constraints
-                    .iter()
-                    .any(|k| k.contype == ast::ConstrType::Identity)
-        }
+        ast::TableElt::ColumnDef(c) => is_identity_or_serial(c),
         _ => false,
     })
 }
@@ -758,16 +798,21 @@ struct ColSeq {
     identity: u8,
 }
 
-/// `generateSerialExtraStmts`: the CREATE SEQUENCE for a column of
-/// table `rv` (in namespace `nspname`, persistence `persistence`).
-#[allow(clippy::too_many_arguments)]
+/// The table a column is made for.
+struct TableInfo<'a> {
+    relname: &'a str,
+    nsp: Oid,
+    nspname: &'a str,
+    persistence: u8,
+    /// The owner the sequences get (an existing table's), else the user.
+    owner: Option<Oid>,
+}
+
+/// `generateSerialExtraStmts`: the CREATE SEQUENCE for a column.
 fn generate_serial_stmt(
     cx: &Cx,
     cat: &CatalogSnapshot,
-    rv: &ast::RangeVar,
-    nsp: Oid,
-    nspname: &str,
-    persistence: u8,
+    t: &TableInfo,
     colname: &str,
     seqtypid: Oid,
     options: &[DefElem],
@@ -806,18 +851,18 @@ fn generate_serial_stmt(
             };
             let r = range_var_from_names(&names)?;
             (
-                r.schemaname.unwrap_or_else(|| nspname.to_string()),
+                r.schemaname.unwrap_or_else(|| t.nspname.to_string()),
                 r.relname,
             )
         }
         None => (
-            nspname.to_string(),
-            crate::indexcmds::choose_relation_name(cat, &rv.relname, colname, "seq", nsp),
+            t.nspname.to_string(),
+            crate::indexcmds::choose_relation_name(cat, t.relname, colname, "seq", t.nsp),
         ),
     };
-    let mut seqpersistence = persistence;
+    let mut seqpersistence = t.persistence;
     if let Some(d) = logged_el {
-        if persistence == b't' {
+        if t.persistence == b't' {
             return Err(cx.pos(
                 error!(
                     sqlstate::INVALID_TABLE_DEFINITION,
@@ -912,6 +957,162 @@ fn sub_cx<'a>(cx: &Cx<'a>, cat: &'a CatalogSnapshot) -> Cx<'a> {
     }
 }
 
+/// The serial and identity part of `transformColumnDefinition`: `col`
+/// becomes a plain column (serial: integer type with a `nextval` default
+/// and NOT NULL; identity: NOT NULL), and its sequences are returned.
+/// With `alter`, an identity column also gets the `nextval` default (so
+/// ADD COLUMN fills the existing rows); the caller removes it afterwards.
+fn transform_column(
+    cx: &Cx,
+    cat: &CatalogSnapshot,
+    t: &TableInfo,
+    col: &mut ast::ColumnDef,
+    alter: bool,
+) -> Result<Vec<ColSeq>> {
+    let mut items = Vec::new();
+    let ps = ParseState::new(cx);
+    if let Some(ty) = serial_type(&col.type_name) {
+        if !col.type_name.array_bounds.is_empty() {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "array of serial is not implemented"
+                ),
+                col.type_name.location,
+            ));
+        }
+        col.type_name.names = vec!["pg_catalog".into(), int_type_name(ty).into()];
+        let seq = generate_serial_stmt(cx, cat, t, &col.colname, ty, &[], false)?;
+        let sv = &seq.sequence;
+        col.constraints.push(nextval_default(
+            sv.schemaname.as_deref().unwrap_or_default(),
+            &sv.relname,
+        ));
+        col.constraints.push(not_null_constraint());
+        items.push(ColSeq {
+            column: col.colname.clone(),
+            seq,
+            identity: 0,
+        });
+    }
+    let (mut saw_default, mut saw_identity) = (false, false);
+    for i in 0..col.constraints.len() {
+        let c = col.constraints[i].clone();
+        match c.contype {
+            ast::ConstrType::Default => saw_default = true,
+            ast::ConstrType::Identity => {
+                let (typid, _) = ps.typename_type_id_and_mod(&col.type_name)?;
+                if saw_identity {
+                    return Err(cx.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "multiple identity specifications for column \"%s\" of table \"%s\"",
+                            &col.colname,
+                            t.relname
+                        ),
+                        c.location,
+                    ));
+                }
+                let seq = generate_serial_stmt(cx, cat, t, &col.colname, typid, &c.options, true)?;
+                if alter {
+                    let sv = &seq.sequence;
+                    col.constraints.push(nextval_default(
+                        sv.schemaname.as_deref().unwrap_or_default(),
+                        &sv.relname,
+                    ));
+                }
+                items.push(ColSeq {
+                    column: col.colname.clone(),
+                    seq,
+                    identity: c.generated_when,
+                });
+                saw_identity = true;
+                // always NOT NULL; a NULL contradicts it
+                col.constraints[i] = not_null_constraint();
+            }
+            _ => {}
+        }
+        if saw_default && saw_identity {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "both default and identity specified for column \"%s\" of table \"%s\"",
+                    &col.colname,
+                    t.relname
+                ),
+                c.location,
+            ));
+        }
+    }
+    Ok(items)
+}
+
+/// Make the sequences of `items` (the statements before the table).
+fn create_col_sequences(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cur: &mut Option<CatalogSnapshot>,
+    items: &[ColSeq],
+    owner: Option<Oid>,
+    notices: &mut Vec<PgError>,
+) -> Result<()> {
+    for it in items {
+        let c = cur.as_ref().unwrap_or(cx.cat);
+        let (_, snap) = create_sequence_owned(&sub_cx(cx, c), ctx, &it.seq, owner, notices)?;
+        if let Some(snap) = snap {
+            *cur = Some(snap);
+        }
+    }
+    Ok(())
+}
+
+/// ALTER SEQUENCE ... OWNED BY for each of `items`, once the table has
+/// its columns; then the identity marks. `drop_default`: also forget the
+/// temporary default of identity columns made by ADD COLUMN.
+fn finish_col_sequences(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cur: &mut Option<CatalogSnapshot>,
+    items: &[ColSeq],
+    t: &TableInfo,
+    drop_default: bool,
+) -> Result<()> {
+    for it in items {
+        let c = cur.as_ref().unwrap_or(cx.cat);
+        let sv = &it.seq.sequence;
+        let seq_nsp = c
+            .namespace_by_name(sv.schemaname.as_deref().unwrap_or_default())
+            .map_or(t.nsp, |n| n.oid);
+        let seqid = c.rel_by_name(&sv.relname, seq_nsp).map(|r| r.oid).unwrap();
+        let owned_by = [
+            t.nspname.to_string(),
+            t.relname.to_string(),
+            it.column.clone(),
+        ];
+        let mut snap = process_owned_by(
+            c,
+            &sub_cx(cx, c),
+            ctx,
+            seqid,
+            &owned_by,
+            it.seq.for_identity,
+        )?;
+        ctx.xact.command_counter_increment()?;
+        if it.identity != 0 {
+            let relid = snap.rel_by_name(t.relname, t.nsp).map(|r| r.oid).unwrap();
+            let attnum = snap.attribute_by_name(relid, &it.column).unwrap().attnum;
+            if drop_default {
+                snap = snap.set_default(ctx.xact, relid, attnum, None)?;
+                ctx.xact.command_counter_increment()?;
+            }
+            snap = snap.set_attidentity(ctx.xact, relid, attnum, it.identity)?;
+            ctx.xact.command_counter_increment()?;
+        }
+        *cur = Some(snap);
+    }
+    Ok(())
+}
+
 /// CREATE TABLE with serial or identity columns (`transformCreateStmt`):
 /// the sequences first, then the table, then OWNED BY and the identity
 /// marks.
@@ -933,142 +1134,466 @@ pub(crate) fn create_serial_table(
     let nspname = cat0
         .namespace(nsp)
         .map_or(String::new(), |n| n.nspname.clone());
+    let t = TableInfo {
+        relname: &rv.relname,
+        nsp,
+        nspname: &nspname,
+        persistence,
+        owner: None,
+    };
     let mut stmt2 = stmt.clone();
     let mut items: Vec<ColSeq> = Vec::new();
-    let ps = ParseState::new(&cx0);
-    let relname = &rv.relname;
     for elt in &mut stmt2.table_elts {
-        let ast::TableElt::ColumnDef(col) = elt else {
-            continue;
-        };
-        if let Some(t) = serial_type(&col.type_name) {
-            if !col.type_name.array_bounds.is_empty() {
-                return Err(cx.pos(
-                    error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "array of serial is not implemented"
-                    ),
-                    col.type_name.location,
-                ));
-            }
-            col.type_name.names = vec!["pg_catalog".into(), int_type_name(t).into()];
-            let seq = generate_serial_stmt(
-                cx,
-                cat0,
-                rv,
-                nsp,
-                &nspname,
-                persistence,
-                &col.colname,
-                t,
-                &[],
-                false,
-            )?;
-            let sv = &seq.sequence;
-            col.constraints.push(nextval_default(
-                sv.schemaname.as_deref().unwrap_or_default(),
-                &sv.relname,
-            ));
-            col.constraints.push(not_null_constraint());
-            items.push(ColSeq {
-                column: col.colname.clone(),
-                seq,
-                identity: 0,
-            });
-        }
-        let (mut saw_default, mut saw_identity) = (false, false);
-        for i in 0..col.constraints.len() {
-            let c = col.constraints[i].clone();
-            match c.contype {
-                ast::ConstrType::Default => saw_default = true,
-                ast::ConstrType::Identity => {
-                    let (typid, _) = ps.typename_type_id_and_mod(&col.type_name)?;
-                    if saw_identity {
-                        return Err(cx.pos(
-                            error!(
-                                sqlstate::SYNTAX_ERROR,
-                                "multiple identity specifications for column \"%s\" of table \"%s\"",
-                                &col.colname,
-                                relname
-                            ),
-                            c.location,
-                        ));
-                    }
-                    let seq = generate_serial_stmt(
-                        cx,
-                        cat0,
-                        rv,
-                        nsp,
-                        &nspname,
-                        persistence,
-                        &col.colname,
-                        typid,
-                        &c.options,
-                        true,
-                    )?;
-                    items.push(ColSeq {
-                        column: col.colname.clone(),
-                        seq,
-                        identity: c.generated_when,
-                    });
-                    saw_identity = true;
-                    // always NOT NULL; a NULL contradicts it
-                    col.constraints[i] = not_null_constraint();
-                }
-                _ => {}
-            }
-            if saw_default && saw_identity {
-                return Err(cx.pos(
-                    error!(
-                        sqlstate::SYNTAX_ERROR,
-                        "both default and identity specified for column \"%s\" of table \"%s\"",
-                        &col.colname,
-                        relname
-                    ),
-                    c.location,
-                ));
-            }
+        if let ast::TableElt::ColumnDef(col) = elt {
+            items.extend(transform_column(&cx0, cat0, &t, col, false)?);
         }
     }
-    // the sequences, then the table
     let mut cur: Option<CatalogSnapshot> = made;
-    for it in &items {
-        let c = cur.as_ref().unwrap_or(cx.cat);
-        if let (_, Some(snap)) = create_sequence(&sub_cx(cx, c), ctx, &it.seq, notices)? {
-            cur = Some(snap);
-        }
-    }
+    create_col_sequences(cx, ctx, &mut cur, &items, None, notices)?;
     let c = cur.as_ref().unwrap_or(cx.cat);
     if let Some(snap) = crate::utility::create_relation(&sub_cx(cx, c), &stmt2, ctx, notices, b'r')?
     {
         cur = Some(snap);
     }
     ctx.xact.command_counter_increment()?;
-    // ALTER SEQUENCE ... OWNED BY, and the identity marks
-    for it in &items {
-        let c = cur.as_ref().unwrap();
-        let sv = &it.seq.sequence;
-        let seq_nsp = c
-            .namespace_by_name(sv.schemaname.as_deref().unwrap_or_default())
-            .map_or(nsp, |n| n.oid);
-        let seqid = c.rel_by_name(&sv.relname, seq_nsp).map(|r| r.oid).unwrap();
-        let owned_by = [nspname.clone(), rv.relname.clone(), it.column.clone()];
-        let mut snap = process_owned_by(
-            c,
-            &sub_cx(cx, c),
-            ctx,
-            seqid,
-            &owned_by,
-            it.seq.for_identity,
-        )?;
+    finish_col_sequences(cx, ctx, &mut cur, &items, &t, false)?;
+    Ok(cur)
+}
+
+// --- ALTER TABLE, ALTER SEQUENCE, RENAME, SET SCHEMA -------------------------
+
+/// Whether the ALTER TABLE command is one this module runs (or, for
+/// ALTER COLUMN TYPE, may have to: the column may be an identity one).
+fn identity_cmd(c: &ast::AlterTableCmd) -> bool {
+    use ast::AlterTableType as T;
+    match c.subtype {
+        T::AddIdentity
+        | T::SetIdentity
+        | T::DropIdentity
+        | T::AlterColumnType
+        | T::DropNotNull
+        | T::ColumnDefault => true,
+        T::AddColumn => matches!(&c.def, Some(Node::ColumnDef(d)) if is_identity_or_serial(d)),
+        _ => false,
+    }
+}
+
+/// `RangeVarCallbackForAlterRelation` for a sequence, or (`kind`: None)
+/// for a table the caller checks: ownership and system catalogs.
+fn check_alter_target(cx: &Cx, ctx: &QueryCtx, relid: Oid, sequence: bool) -> Result<()> {
+    let r = cx.cat.rel(relid).unwrap();
+    if !crate::aclchk::owns(ctx, r.relowner) {
+        return Err(crate::aclchk::not_owner_error(
+            crate::aclchk::relkind_objtype(r.relkind),
+            &r.relname,
+        ));
+    }
+    if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", &r.relname
+        ));
+    }
+    if sequence && r.relkind != b'S' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a sequence", &r.relname
+        ));
+    }
+    Ok(())
+}
+
+fn skip_missing(notices: &mut Vec<PgError>, relname: &str) {
+    notices.push(report!(
+        Notice,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "relation \"%s\" does not exist, skipping",
+        relname
+    ));
+}
+
+/// ALTER SEQUENCE ... OWNER TO / SET LOGGED / SET UNLOGGED.
+fn alter_sequence_cmds(
+    cx: &Cx,
+    stmt: &ast::AlterTableStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    use ast::AlterTableType as T;
+    let Some(relid) = lookup_rel(cx, &stmt.relation, stmt.missing_ok)? else {
+        skip_missing(notices, &stmt.relation.relname);
+        return Ok(None);
+    };
+    check_alter_target(cx, ctx, relid, true)?;
+    let mut cur: Option<CatalogSnapshot> = None;
+    for cmd in &stmt.cmds {
+        let c = cur.as_ref().unwrap_or(cx.cat);
+        let cxc = sub_cx(cx, c);
+        let next = match cmd.subtype {
+            T::SetLogged | T::SetUnLogged => {
+                let rel = c.rel(relid).unwrap();
+                let to = if cmd.subtype == T::SetLogged {
+                    b'p'
+                } else {
+                    b'u'
+                };
+                if rel.relpersistence == b't' {
+                    return Err(error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "cannot change logged status of table \"%s\" because it is temporary",
+                        &rel.relname
+                    ));
+                }
+                if rel.relpersistence == to {
+                    None
+                } else {
+                    Some(c.set_sequence_persistence(ctx.xact, relid, to)?)
+                }
+            }
+            // OWNER TO, and the "cannot be performed" errors
+            _ => {
+                let one = ast::AlterTableStmt {
+                    relation: stmt.relation.clone(),
+                    cmds: vec![cmd.clone()],
+                    objtype: ObjectType::Table,
+                    missing_ok: false,
+                };
+                crate::tablecmds::alter_table(&cxc, &one, ctx, notices)?
+            }
+        };
         ctx.xact.command_counter_increment()?;
-        if it.identity != 0 {
-            let relid = snap.rel_by_name(&rv.relname, nsp).map(|r| r.oid).unwrap();
-            let attnum = snap.attribute_by_name(relid, &it.column).unwrap().attnum;
-            snap = snap.set_attidentity(ctx.xact, relid, attnum, it.identity)?;
-            ctx.xact.command_counter_increment()?;
+        if next.is_some() {
+            cur = next;
         }
-        cur = Some(snap);
+    }
+    Ok(cur)
+}
+
+/// ALTER SEQUENCE ... RENAME TO.
+fn rename_sequence(
+    cx: &Cx,
+    stmt: &ast::RenameStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let rv = stmt.relation.as_ref().unwrap();
+    let Some(relid) = lookup_rel(cx, rv, stmt.missing_ok)? else {
+        skip_missing(notices, &rv.relname);
+        return Ok(None);
+    };
+    check_alter_target(cx, ctx, relid, true)?;
+    Ok(Some(cx.cat.rename_relation(
+        ctx.xact,
+        relid,
+        &stmt.newname,
+    )?))
+}
+
+/// ALTER SEQUENCE ... SET SCHEMA.
+fn set_schema_sequence(
+    cx: &Cx,
+    stmt: &ast::AlterObjectSchemaStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let rv = stmt.relation.as_ref().unwrap();
+    let Some(relid) = lookup_rel(cx, rv, stmt.missing_ok)? else {
+        skip_missing(notices, &rv.relname);
+        return Ok(None);
+    };
+    check_alter_target(cx, ctx, relid, true)?;
+    crate::tablecmds::set_schema(cx, stmt, ctx, notices)
+}
+
+fn column_error(col: &str, rel: &str) -> PgError {
+    error!(
+        sqlstate::UNDEFINED_COLUMN,
+        "column \"%s\" of relation \"%s\" does not exist", col, rel
+    )
+}
+
+/// ALTER TABLE with serial or identity columns or identity commands: the
+/// commands run one at a time, each after the sequences it needs.
+// ponytail: stock runs all commands' sequences first and the commands in
+// phases; here each command is its own step.
+fn alter_table_identity(
+    cx: &Cx,
+    stmt: &ast::AlterTableStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    use ast::AlterTableType as T;
+    let Some(relid) = lookup_rel(cx, &stmt.relation, stmt.missing_ok)? else {
+        return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
+    };
+    if cx.cat.rel(relid).unwrap().relkind != b'r' {
+        return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
+    }
+    check_alter_target(cx, ctx, relid, false)?;
+    let mut cur: Option<CatalogSnapshot> = None;
+    for cmd in &stmt.cmds {
+        let c = cur.as_ref().unwrap_or(cx.cat);
+        let cxc = sub_cx(cx, c);
+        let rel = c.rel(relid).unwrap();
+        let nspname = c
+            .namespace(rel.relnamespace)
+            .map_or(String::new(), |n| n.nspname.clone());
+        let t = TableInfo {
+            relname: &rel.relname,
+            nsp: rel.relnamespace,
+            nspname: &nspname,
+            persistence: rel.relpersistence,
+            owner: Some(rel.relowner),
+        };
+        let one = |cmd: ast::AlterTableCmd| ast::AlterTableStmt {
+            relation: stmt.relation.clone(),
+            cmds: vec![cmd],
+            objtype: ObjectType::Table,
+            missing_ok: stmt.missing_ok,
+        };
+        let colname = cmd.name.clone().unwrap_or_default();
+        let att = c
+            .attribute_by_name(relid, &colname)
+            .filter(|a| !a.attisdropped)
+            .cloned();
+        let next = match cmd.subtype {
+            T::AddColumn => {
+                let Some(Node::ColumnDef(def)) = &cmd.def else {
+                    unreachable!()
+                };
+                let exists = c
+                    .attribute_by_name(relid, &def.colname)
+                    .is_some_and(|a| a.attnum > 0);
+                if !is_identity_or_serial(def) || (cmd.missing_ok && exists) {
+                    crate::tablecmds::alter_table(&cxc, &one(cmd.clone()), ctx, notices)?
+                } else {
+                    let mut def2 = (**def).clone();
+                    let items = transform_column(&cxc, c, &t, &mut def2, true)?;
+                    if items.iter().any(|i| i.identity != 0)
+                        && stmt.relation.inh
+                        && !c.inheritance_children(relid).is_empty()
+                    {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot recursively add identity column to table that has child tables"
+                        ));
+                    }
+                    let mut inner: Option<CatalogSnapshot> = None;
+                    create_col_sequences(&cxc, ctx, &mut inner, &items, t.owner, notices)?;
+                    let c2 = inner.as_ref().unwrap_or(c);
+                    let mut cmd2 = cmd.clone();
+                    cmd2.def = Some(Node::ColumnDef(Box::new(def2)));
+                    let r =
+                        crate::tablecmds::alter_table(&sub_cx(cx, c2), &one(cmd2), ctx, notices)?;
+                    if let Some(s) = r {
+                        inner = Some(s);
+                    }
+                    ctx.xact.command_counter_increment()?;
+                    finish_col_sequences(&cxc, ctx, &mut inner, &items, &t, true)?;
+                    inner
+                }
+            }
+            T::AddIdentity => {
+                let Some(Node::Constraint(def)) = &cmd.def else {
+                    unreachable!()
+                };
+                let rn = &rel.relname;
+                let Some(att) = att else {
+                    return Err(column_error(&colname, rn));
+                };
+                let seq =
+                    generate_serial_stmt(&cxc, c, &t, &colname, att.atttypid, &def.options, true)?;
+                let items = [ColSeq {
+                    column: colname.clone(),
+                    seq,
+                    identity: def.generated_when,
+                }];
+                let mut inner: Option<CatalogSnapshot> = None;
+                create_col_sequences(&cxc, ctx, &mut inner, &items, t.owner, notices)?;
+                // ATExecAddIdentity
+                if att.attnum <= 0 {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot alter system column \"%s\"", &colname
+                    ));
+                }
+                let prereq = |m: &'static str| {
+                    PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        m,
+                        errors::args![colname.clone(), rn.clone()],
+                    )
+                };
+                if !att.attnotnull {
+                    return Err(prereq(
+                        "column \"%s\" of relation \"%s\" must be declared NOT NULL before identity can be added",
+                    ));
+                }
+                if att.attidentity != 0 {
+                    return Err(prereq(
+                        "column \"%s\" of relation \"%s\" is already an identity column",
+                    ));
+                }
+                if att.atthasdef {
+                    return Err(prereq(
+                        "column \"%s\" of relation \"%s\" already has a default value",
+                    ));
+                }
+                finish_col_sequences(&cxc, ctx, &mut inner, &items, &t, false)?;
+                inner
+            }
+            T::SetIdentity => {
+                let rn = &rel.relname;
+                let Some(att) = att else {
+                    return Err(column_error(&colname, rn));
+                };
+                let defs: Vec<DefElem> = match &cmd.def {
+                    Some(Node::List(l)) => l
+                        .iter()
+                        .filter_map(|n| match n {
+                            Node::DefElem(d) => Some((**d).clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let (generated, seqopts): (Vec<_>, Vec<_>) =
+                    defs.into_iter().partition(|d| d.defname == "generated");
+                let mut inner: Option<CatalogSnapshot> = None;
+                if let Some(seq) = c.identity_sequence(relid, att.attnum)
+                    && !seqopts.is_empty()
+                {
+                    inner = alter_sequence_rel(&cxc, ctx, seq, &seqopts, true)?;
+                }
+                // ATExecSetIdentity
+                if generated.len() > 1 {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "conflicting or redundant options"
+                    ));
+                }
+                if att.attnum <= 0 {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot alter system column \"%s\"", &colname
+                    ));
+                }
+                if att.attidentity == 0 {
+                    return Err(error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "column \"%s\" of relation \"%s\" is not an identity column", &colname, rn
+                    ));
+                }
+                if let Some(g) = generated.first() {
+                    let Some(Node::Integer(w)) = &g.arg else {
+                        unreachable!()
+                    };
+                    let c2 = inner.as_ref().unwrap_or(c);
+                    inner = Some(c2.set_attidentity(ctx.xact, relid, att.attnum, *w as u8)?);
+                }
+                inner
+            }
+            T::DropIdentity => {
+                let rn = &rel.relname;
+                let Some(att) = att else {
+                    return Err(column_error(&colname, rn));
+                };
+                if att.attnum <= 0 {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot alter system column \"%s\"", &colname
+                    ));
+                }
+                if att.attidentity == 0 {
+                    if !cmd.missing_ok {
+                        return Err(error!(
+                            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            "column \"%s\" of relation \"%s\" is not an identity column",
+                            &colname,
+                            rn
+                        ));
+                    }
+                    notices.push(report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "column \"%s\" of relation \"%s\" is not an identity column, skipping",
+                        &colname,
+                        rn
+                    ));
+                    None
+                } else {
+                    let seq = c.identity_sequence(relid, att.attnum).ok_or_else(|| {
+                        error!(
+                            sqlstate::INTERNAL_ERROR,
+                            "no identity sequence found for column \"%s\" of relation \"%s\"",
+                            &colname,
+                            rn
+                        )
+                    })?;
+                    let s1 = c.set_attidentity(ctx.xact, relid, att.attnum, 0)?;
+                    ctx.xact.command_counter_increment()?;
+                    let s2 = s1.set_sequence_owner(ctx.xact, seq, None, b'i')?;
+                    ctx.xact.command_counter_increment()?;
+                    let mut notes = Vec::new();
+                    Some(crate::typecmds::perform_deletion(
+                        &sub_cx(cx, &s2),
+                        ctx,
+                        &[(PG_CLASS, seq, 0)],
+                        false,
+                        &mut notes,
+                    )?)
+                }
+            }
+            T::DropNotNull | T::ColumnDefault
+                if att.as_ref().is_some_and(|a| a.attidentity != 0) =>
+            {
+                let mut e = error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "column \"%s\" of relation \"%s\" is an identity column",
+                    &colname,
+                    &rel.relname
+                );
+                if cmd.subtype == T::ColumnDefault && cmd.def.is_none() {
+                    e = e.hint(
+                        "Use %s instead.",
+                        errors::args!["ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY"],
+                    );
+                }
+                return Err(e);
+            }
+            T::AlterColumnType if att.as_ref().is_some_and(|a| a.attidentity != 0) => {
+                // the identity sequence follows the column's type
+                let a = att.as_ref().unwrap();
+                let mut inner: Option<CatalogSnapshot> = None;
+                if let (Some(seq), Some(Node::ColumnDef(d))) =
+                    (c.identity_sequence(relid, a.attnum), &cmd.def)
+                {
+                    let opt = DefElem {
+                        defnamespace: None,
+                        defname: "as".into(),
+                        arg: Some(Node::TypeName(Box::new(d.type_name.clone()))),
+                        defaction: ast::DefElemAction::Unspec,
+                        location: -1,
+                    };
+                    inner = alter_sequence_rel(&cxc, ctx, seq, &[opt], true)?;
+                    ctx.xact.command_counter_increment()?;
+                }
+                let c2 = inner.as_ref().unwrap_or(c);
+                let r = crate::tablecmds::alter_table(
+                    &sub_cx(cx, c2),
+                    &one(cmd.clone()),
+                    ctx,
+                    notices,
+                )?;
+                r.or(inner)
+            }
+            _ => crate::tablecmds::alter_table(&cxc, &one(cmd.clone()), ctx, notices)?,
+        };
+        ctx.xact.command_counter_increment()?;
+        if next.is_some() {
+            cur = next;
+        }
     }
     Ok(cur)
 }

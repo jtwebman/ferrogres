@@ -63,7 +63,10 @@ pub(crate) fn apply_insert(
     attrs: &[PgAttribute],
     ov: OverridingKind,
 ) -> Result<()> {
-    for a in attrs.iter().filter(|a| !a.attisdropped && a.attidentity != 0) {
+    for a in attrs
+        .iter()
+        .filter(|a| !a.attisdropped && a.attidentity != 0)
+    {
         let Some(i) = q.target_list.iter().position(|t| t.resno == a.attnum) else {
             continue; // not given: the default fills it in
         };
@@ -110,4 +113,34 @@ pub(crate) fn check_update(a: &PgAttribute, e: &Expr) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// An assignment to a column of an updatable view's base table: the
+/// identity rules of `rewriteTargetListIU` applied to the value `e`.
+pub(crate) fn assigned(
+    cat: &catalog::CatalogSnapshot,
+    a: &PgAttribute,
+    insert: bool,
+    ov: OverridingKind,
+    e: Expr,
+) -> Result<Expr> {
+    if a.attidentity == 0 {
+        return Ok(e);
+    }
+    if !insert {
+        check_update(a, &e)?;
+        return Ok(e);
+    }
+    let mut apply = matches!(e, Expr::NextValue(_));
+    if a.attidentity == b'a' && !apply {
+        match ov {
+            OverridingKind::UserValue => apply = true,
+            OverridingKind::SystemValue => {}
+            OverridingKind::NotSet => return Err(always_error(a)),
+        }
+    }
+    if a.attidentity == b'd' && ov == OverridingKind::UserValue {
+        apply = true;
+    }
+    if apply { next_value(cat, a) } else { Ok(e) }
 }

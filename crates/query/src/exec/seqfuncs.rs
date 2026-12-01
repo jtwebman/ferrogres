@@ -449,9 +449,54 @@ fn get_serial_sequence(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> 
     )))
 }
 
+/// `text_regclass`: a relation named by text (not an OID).
+fn text_regclass(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let s = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();
+    let relid = if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+        cx.io
+            .cat
+            .range_var_get_relid(cx.io.sp, None, None, &s, false)?
+    } else {
+        Some(typeio::input(cx.io, oid::REGCLASS, &s, -1)?.as_oid())
+    };
+    Ok(relid.map(Datum::from_oid))
+}
+
+/// `format_type(oid, typmod)` (format_type.c), which the sequence views use.
+fn format_type(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let Some(t) = &a[0] else { return Ok(None) };
+    let typid = t.as_oid();
+    let acx = crate::analyze::Cx {
+        cat: cx.io.cat,
+        sp: cx.io.sp,
+        sql: "",
+        dt: cx.io.dt,
+        params: None,
+    };
+    let s = if typid == 0 {
+        "-".to_string()
+    } else if cx.io.cat.typ(typid).is_none() {
+        "???".to_string()
+    } else {
+        let typmod = a[1].as_ref().map_or(-1, |d| d.as_i32());
+        crate::analyze::format_type_with_typemod(&acx, typid, typmod)
+    };
+    Ok(Some(Datum::from_bytes(s.as_bytes())))
+}
+
 pub fn native(prosrc: &str) -> Option<Native> {
     use Native::*;
     Some(match prosrc {
+        "format_type" => Scalar(format_type),
+        "pg_is_other_temp_schema" => Scalar(|cx, a| {
+            let e = env(cx.io)?;
+            let nsp = a[0].as_ref().unwrap().as_oid();
+            Ok(Some(Datum::from_bool(
+                cx.io.cat.temp_backend(nsp).is_some()
+                    && e.session.temp_namespace(e.xact) != Some(nsp),
+            )))
+        }),
+        "text_regclass" => Scalar(text_regclass),
         "nextval_oid" => Scalar(|cx, a| int8(nextval_internal(cx.io, regclass_arg(a), true)?)),
         "currval_oid" => Scalar(currval),
         "lastval" => Scalar(lastval),

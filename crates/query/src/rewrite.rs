@@ -397,7 +397,13 @@ fn rewrite_target_view(
             .find(|s| s.0 == a.attnum)
             .map(|s| s.1.clone());
         let e = match (q.command_type, given) {
-            (_, Some(e)) => Some(e),
+            (cmd, Some(e)) => Some(crate::analyze::identity_assigned(
+                cat,
+                a,
+                cmd == CmdType::Insert,
+                q.override_,
+                e,
+            )?),
             (CmdType::Insert, None) if !a.attisdropped => cx.column_default(a)?,
             (CmdType::Insert, None) => None,
             (_, None) if a.attisdropped => Some(crate::analyze::null_const(

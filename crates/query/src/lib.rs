@@ -352,6 +352,9 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
     let plan = plan::plan(ctx.catalog, &query)?;
+    if query.command_type == CmdType::Insert {
+        precheck_consts(ctx, &query)?;
+    }
     let tl = match query.command_type {
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
@@ -379,6 +382,54 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         perms,
         columns,
     })
+}
+
+/// An INSERT's constant expressions that fail (`1/0`, an out-of-range
+/// cast): stock folds them while planning, so the statement fails before
+/// any default's `nextval` draws a value. We have no constant folding;
+/// evaluating them once here has the same effect.
+// ponytail: only INSERT target lists and VALUES; a planner constant folder replaces this.
+fn precheck_consts(ctx: &QueryCtx, q: &Query) -> Result<()> {
+    use nodes::Expr;
+    fn pure(e: &Expr) -> bool {
+        !matches!(
+            e,
+            Expr::Var(_)
+                | Expr::Param(_)
+                | Expr::SubLink(_)
+                | Expr::SubPlan(_)
+                | Expr::NextValue(_)
+                | Expr::Aggref(_)
+                | Expr::WindowFunc(_)
+        ) && e.children().into_iter().all(pure)
+    }
+    let mut exprs: Vec<&Expr> = q
+        .target_list
+        .iter()
+        .filter(|t| !t.resjunk)
+        .map(|t| &t.expr)
+        .collect();
+    for rte in &q.rtable {
+        if let nodes::RteKind::Values { lists, .. } = &rte.kind {
+            exprs.extend(lists.iter().flatten());
+        }
+    }
+    let exprs: Vec<&Expr> = exprs
+        .into_iter()
+        .filter(|e| !matches!(e, Expr::Const(_)) && pure(e))
+        .filter(|e| inline::volatility(ctx.catalog, e) == b'i')
+        .collect();
+    if exprs.is_empty() {
+        return Ok(());
+    }
+    let cx = copy::bare_cx(ctx);
+    let empty = exec::expr::Layout::new();
+    for e in exprs {
+        if let Ok(st) = exec::expr::compile(ctx.catalog, e, &empty) {
+            st.eval(&[], &cx, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// The executor state for running `p` in `ctx`.

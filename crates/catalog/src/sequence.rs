@@ -86,12 +86,7 @@ impl crate::Row for DepRow {
             objid: o(1),
             refobjid: o(4),
             refobjsubid: n(5),
-            classes_and_type: (
-                o(0),
-                o(3),
-                n(2),
-                v[6].as_ref().map_or(0, |d| d.as_char()),
-            ),
+            classes_and_type: (o(0), o(3), n(2), v[6].as_ref().map_or(0, |d| d.as_char())),
         })
     }
 }
@@ -296,6 +291,34 @@ impl CatalogSnapshot {
         )?
         .map_err(|_| error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"))?;
         Ok(snap.unwrap_or_else(|| CatalogSnapshot::new(self.db, self.rows.clone())))
+    }
+
+    /// `SequenceChangePersistence`: the sequence's state in new files of
+    /// the new persistence (`p` or `u`).
+    pub fn set_sequence_persistence(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        persistence: u8,
+    ) -> Result<CatalogSnapshot> {
+        let c = x.cluster();
+        let old = self.locator(c, relid)?;
+        let data = storage::sequence::read(c, old)?;
+        x.xid()?;
+        let mut rows = self.rows.clone();
+        let new_rel = self.new_relfilenode(x, old.backend)?;
+        let new = RelFileLocator {
+            rel: new_rel,
+            ..old
+        };
+        self.create_rel_storage(x, new, persistence)?;
+        storage::sequence::fill(c, new, persistence == b'u', data)?;
+        x.drop_storage(old);
+        self.update_class(x, &mut rows, relid, |_, e| {
+            e.set("relfilenode", oid(new_rel));
+            e.set("relpersistence", ch(persistence));
+        })?;
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// `sequenceIsOwned`: the table and column a sequence is owned by
