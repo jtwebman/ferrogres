@@ -34,8 +34,8 @@ const INVALID: i16 = 0;
 pub(crate) enum Target {
     Planner,
     Initial,
-    /// Steps as for `Initial`, only to see what they'd use: every
-    /// partition is kept.
+    /// Steps as for `Initial`, only to see what they'd use (over the
+    /// levels `Planner` keeps).
     Check,
 }
 
@@ -66,7 +66,7 @@ enum Step {
 
 /// `PartClauseMatchStatus`.
 enum Match {
-    NoMatch,
+    NotThisKey,
     Clause(PartClause),
     Nullness(bool),
     Steps(Vec<usize>),
@@ -101,6 +101,8 @@ pub(crate) struct Pruned {
     pub mutable: bool,
     /// Some qual compares the key with a `PARAM_EXEC` (exec-time pruning).
     pub exec_param: bool,
+    /// Some level's quals contradict each other.
+    pub contradictory: bool,
 }
 
 /// The leaf partitions of `root` (scanned as range table entry `rti`)
@@ -119,6 +121,7 @@ pub(crate) fn prune(
         leaves: Vec::new(),
         mutable: false,
         exec_param: false,
+        contradictory: false,
     };
     level(cat, root, root, rti, quals, target, eval, &mut out)?;
     Ok(out)
@@ -197,9 +200,15 @@ fn level(
         g.steps_for(&clauses);
         out.mutable |= g.mutable;
         out.exec_param |= g.exec_param;
+        out.contradictory |= g.contradictory;
         if target == Target::Check {
-            (0..nparts).collect()
-        } else if g.contradictory {
+            // Only the levels plan-time pruning kept count.
+            g.target = Target::Planner;
+            g.steps.clear();
+            g.contradictory = false;
+            g.steps_for(&clauses);
+        }
+        if g.contradictory {
             Vec::new()
         } else if g.steps.is_empty() {
             (0..nparts).collect()
@@ -263,6 +272,7 @@ impl Gen<'_> {
     }
 
     /// `gen_partprune_steps_internal`.
+    #[allow(clippy::needless_range_loop)]
     fn steps_for(&mut self, clauses: &[Expr]) -> Vec<usize> {
         let nkeys = self.key.cols.len();
         if self.bounds.default_index != -1
@@ -355,15 +365,14 @@ impl Gen<'_> {
                         self.contradictory = true;
                         return Vec::new();
                     }
-                    Match::NoMatch => continue,
+                    Match::NotThisKey => continue,
                     Match::Unsupported => {}
                 }
                 break;
             }
         }
         let strategy = self.key.strategy;
-        if !nullkeys.is_empty()
-            && (strategy == b'l' || strategy == b'r' || nullkeys.len() == nkeys)
+        if !nullkeys.is_empty() && (strategy == b'l' || strategy == b'r' || nullkeys.len() == nkeys)
         {
             let s = self.add(Step::Op {
                 strategy: INVALID,
@@ -373,7 +382,7 @@ impl Gen<'_> {
             });
             result.push(s);
         } else if generate_opsteps {
-            let s = self.from_opexps(&mut keyclauses, &nullkeys);
+            let s = self.opexp_steps(&mut keyclauses, &nullkeys);
             result.extend(s);
         } else if notnullkeys.len() == nkeys {
             let s = self.add(Step::Op {
@@ -399,8 +408,8 @@ impl Gen<'_> {
             .map(|a| (a.amopstrategy, a.amoplefttype, a.amoprighttype))
     }
 
-    /// `gen_prune_steps_from_opexps`.
-    fn from_opexps(
+    /// `gen_prune_steps_opexp_steps`.
+    fn opexp_steps(
         &mut self,
         keyclauses: &mut [Vec<PartClause>],
         nullkeys: &BTreeSet<usize>,
@@ -644,7 +653,7 @@ impl Gen<'_> {
                 });
             }
             Bool::Nullness(n) => return Match::Nullness(n),
-            Bool::NoMatch => Match::NoMatch,
+            Bool::NoMatch => Match::NotThisKey,
             Bool::Unsupported => Match::Unsupported,
         };
         let strategy = self.key.strategy;
@@ -661,10 +670,10 @@ impl Gen<'_> {
                     }
                     l.clone()
                 } else {
-                    return Match::NoMatch;
+                    return Match::NotThisKey;
                 };
                 if !coll_ok(o.inputcollid) {
-                    return Match::NoMatch;
+                    return Match::NotThisKey;
                 }
                 let mut negator = 0;
                 let mut is_opne_listp = false;
@@ -675,13 +684,15 @@ impl Gen<'_> {
                             return Match::Unsupported;
                         }
                         negator = self.negator(opno);
-                        let p = (negator != 0).then(|| self.op_props(negator, fam)).flatten();
+                        let p = (negator != 0)
+                            .then(|| self.op_props(negator, fam))
+                            .flatten();
                         match p {
                             Some((s, _, rt)) if s == BT_EQ => {
                                 is_opne_listp = true;
                                 (s, rt)
                             }
-                            _ => return Match::NoMatch,
+                            _ => return Match::NotThisKey,
                         }
                     }
                 };
@@ -705,7 +716,7 @@ impl Gen<'_> {
                     p.and_then(|p| self.cat.builtin(p.amproc))
                 };
                 let Some(cmpfn) = cmpfn else {
-                    return Match::NoMatch;
+                    return Match::NotThisKey;
                 };
                 Match::Clause(if is_opne_listp {
                     PartClause {
@@ -731,16 +742,16 @@ impl Gen<'_> {
                 let l = strip(&s.args[0]);
                 let r = strip(&s.args[1]);
                 if !same(l, &key) || !coll_ok(s.inputcollid) {
-                    return Match::NoMatch;
+                    return Match::NotThisKey;
                 }
                 if self.op_props(s.opno, fam).is_none() {
                     if strategy != b'l' {
-                        return Match::NoMatch;
+                        return Match::NotThisKey;
                     }
                     let n = self.negator(s.opno);
                     match (n != 0).then(|| self.op_props(n, fam)).flatten() {
                         Some((BT_EQ, _, _)) => {}
-                        _ => return Match::NoMatch,
+                        _ => return Match::NotThisKey,
                     }
                 }
                 if !self.op_strict(s.opno) {
@@ -757,8 +768,7 @@ impl Gen<'_> {
                         if c.value.is_none() {
                             return Match::Contradict;
                         }
-                        let Some(items) = crate::plan::cost::const_array_elems(self.cat, c)
-                        else {
+                        let Some(items) = crate::plan::cost::const_array_elems(self.cat, c) else {
                             return Match::Unsupported;
                         };
                         let et = self.cat.element_type(c.consttype);
@@ -818,7 +828,7 @@ impl Gen<'_> {
             }
             Expr::NullTest(n) => {
                 if !same(&n.arg, &key) {
-                    return Match::NoMatch;
+                    return Match::NotThisKey;
                 }
                 Match::Nullness(n.nulltesttype == NullTestType::IsNotNull)
             }
@@ -906,6 +916,21 @@ fn bool_args(e: &Expr, op: BoolExprType) -> Option<&[Expr]> {
 /// `predicate_refuted_by_recurse`: `c` true makes `p` false.
 fn refutes(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
     use BoolExprType::{And, Or};
+    let (c2, p2);
+    let c = match saop_arms(cat, c) {
+        Some(e) => {
+            c2 = e;
+            &c2
+        }
+        None => c,
+    };
+    let p = match saop_arms(cat, p) {
+        Some(e) => {
+            p2 = e;
+            &p2
+        }
+        None => p,
+    };
     if let Some(cs) = bool_args(c, And) {
         return cs.iter().any(|x| refutes(cat, x, p))
             || bool_args(p, And).is_some_and(|ps| ps.iter().any(|x| refutes(cat, c, x)))
@@ -921,6 +946,64 @@ fn refutes(cat: &CatalogSnapshot, c: &Expr, p: &Expr) -> bool {
         return ps.iter().all(|x| refutes(cat, c, x));
     }
     atom_refutes(cat, c, p)
+}
+
+/// A ScalarArrayOp over a constant array or an ARRAY[] of at most 100
+/// elements as the OR (ANY) or AND (ALL) of its comparisons
+/// (`predicate_classify`).
+fn saop_arms(cat: &CatalogSnapshot, e: &Expr) -> Option<Expr> {
+    let Expr::ScalarArrayOp(s) = e else {
+        return None;
+    };
+    let elems: Vec<Expr> = match strip(&s.args[1]) {
+        Expr::Const(c) => {
+            let items = crate::plan::cost::const_array_elems(cat, c)?;
+            let et = cat.element_type(c.consttype);
+            let len = cat.typ(et).map_or(-1, |t| t.typlen);
+            (items.into_iter())
+                .map(|value| {
+                    Expr::Const(Const {
+                        consttype: et,
+                        consttypmod: -1,
+                        constcollid: c.constcollid,
+                        constlen: len,
+                        value,
+                        location: Loc(-1),
+                    })
+                })
+                .collect()
+        }
+        Expr::Array(a) if !a.multidims => a.elements.clone(),
+        _ => return None,
+    };
+    if elems.len() > 100 {
+        return None;
+    }
+    let args = elems
+        .into_iter()
+        .map(|el| {
+            Expr::Op(OpExpr {
+                kind: OpKind::Op,
+                opno: s.opno,
+                opfuncid: s.opfuncid,
+                opresulttype: types::typoid::BOOL,
+                opretset: false,
+                opcollid: 0,
+                inputcollid: s.inputcollid,
+                args: vec![s.args[0].clone(), el],
+                location: Loc(-1),
+            })
+        })
+        .collect();
+    Some(Expr::Bool(BoolExpr {
+        boolop: if s.use_or {
+            BoolExprType::Or
+        } else {
+            BoolExprType::And
+        },
+        args,
+        location: Loc(-1),
+    }))
 }
 
 /// A comparison `expr op constant` (commuted if the constant is first):
@@ -1060,8 +1143,7 @@ pub(crate) fn excluded_by_constraints(
         if con.contype != b'c' || !con.convalidated {
             continue;
         }
-        let mut e =
-            crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+        let mut e = crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or_default())?;
         map_to_root(&mut e, &tmap, rti);
         if !immutable(&e) {
             continue;
@@ -1136,6 +1218,7 @@ fn matching_partitions(
 }
 
 /// `perform_pruning_base_step`.
+#[allow(clippy::needless_range_loop)]
 fn base_step(
     key: &PartKey,
     b: &Bounds,

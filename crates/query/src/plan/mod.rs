@@ -59,17 +59,17 @@ pub(crate) mod clauses;
 pub mod cost;
 pub mod indxpath;
 pub(crate) mod inherit;
-pub(crate) mod partprune;
 mod joinpath;
+pub(crate) mod partprune;
 
 use inherit::expand_inherited_tables;
 use joinpath::LVL;
 
 use crate::analyze::BTREE_AM_OID;
-use indxpath::ConstraintExclusion;
 use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
+use indxpath::ConstraintExclusion;
 use parser::ast::{BoolExprType, JoinType};
 use std::collections::{BTreeSet, HashMap};
 use storage::Oid;
@@ -2005,7 +2005,7 @@ impl Planner<'_, '_> {
             } else {
                 Default::default()
             };
-            if rt.mutable || rt.exec_param {
+            if (rt.mutable || rt.exec_param) && !rt.contradictory {
                 let parts: Vec<Oid> = self.inh[&rti].iter().map(|c| c.relid).collect();
                 let mut scan = self.inherited_scan(rti, qual.clone())?;
                 if let Plan::Append { prune, .. } = &mut scan {

@@ -280,7 +280,12 @@ fn rbound_cmp(
 }
 
 /// `partition_rbound_datum_cmp`.
-pub(crate) fn rbound_datum_cmp(key: &PartKey, datums: &[Datum], kind: &[i32], vals: &[Datum]) -> Result<i32> {
+pub(crate) fn rbound_datum_cmp(
+    key: &PartKey,
+    datums: &[Datum],
+    kind: &[i32],
+    vals: &[Datum],
+) -> Result<i32> {
     let mut cmpval = -1;
     for i in 0..vals.len() {
         if kind[i] == RANGE_MINVALUE {
