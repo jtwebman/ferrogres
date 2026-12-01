@@ -199,7 +199,8 @@ def rust_parse(s):
 def enum_value(variant, struct, field):
     ty = FIELD_TYPE.get((struct, field))
     if ty in SPECIAL and variant in SPECIAL[ty]:
-        return str(SPECIAL[ty][variant])
+        x = SPECIAL[ty][variant]
+        return str(ord(x) if isinstance(x, str) else x)  # char enums print as ints
     if ty in ENUMS and variant in ENUMS[ty]:
         return str(ENUMS[ty][variant])
     return variant
@@ -241,6 +242,9 @@ def ours_norm(v):
             fs = out.pop("functions") or []
             cs = out.pop("functioncoldeflists") or []
             out["functions"] = [[f, c] for f, c in zip(fs, cs)]
+        if n == "CREATEFOREIGNTABLESTMT":
+            base = out.pop("base")[1]
+            out.update({"base." + k: v for k, v in base.items()})
         if n == "JSONOUTPUT":
             out["returning"] = ("JSONRETURNING", {"format": out.pop("format")})
         if n == "TYPENAME" and out.get("names") is None:
@@ -251,7 +255,7 @@ def ours_norm(v):
     raise ValueError(v)
 
 
-def same_scalar(s, o):
+def same_scalar(s, o, path=""):
     if s == o:
         return True
     # format_node_dump wraps lines at spaces, also escaped ones inside strings.
@@ -259,6 +263,8 @@ def same_scalar(s, o):
         return True
     if s is None and o in ("0", "false", None):
         return True
+    if s is None and o == "" and path.endswith("COLUMNDEF.colname"):
+        return True  # our ColumnDef.colname is "" where upstream has NULL
     if o is None and s in ("0", "false"):
         return True
     if isinstance(s, str) and isinstance(o, str) and len(s) == 1 and o.isdigit() and chr(int(o)) == s:
@@ -293,7 +299,7 @@ def diff(s, o, path):
             if d:
                 return d
         return None
-    if same_scalar(s, o):
+    if same_scalar(s, o, path):
         return None
     return f"{path}: stock {short(s)} ours {short(o)}"
 

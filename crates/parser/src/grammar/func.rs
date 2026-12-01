@@ -257,9 +257,8 @@ impl Parser<'_, '_> {
         self.expect_kw(K::AGGREGATE)?;
         let defnames = self.func_name_list()?;
         // aggr_args definition | old_aggr_definition: '(' IDENT '=' ...
-        let old = self.tok()? == T::Ch('(')
-            && self.tok_n(1)? == T::Ident
-            && self.tok_n(2)? == T::Ch('=');
+        let old =
+            self.tok()? == T::Ch('(') && self.tok_n(1)? == T::Ident && self.tok_n(2)? == T::Ch('=');
         if old {
             self.skip()?;
             let mut definition = Vec::new();

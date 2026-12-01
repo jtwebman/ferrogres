@@ -91,7 +91,10 @@ impl Parser<'_, '_> {
                 sqlstate::SYNTAX_ERROR,
                 "WHERE clause not allowed with COPY TO"
             )
-            .hint("Try the COPY (SELECT ... WHERE ...) TO variant.", errors::args![])
+            .hint(
+                "Try the COPY (SELECT ... WHERE ...) TO variant.",
+                errors::args![],
+            )
             .position(self.pos(wloc)));
         }
         Ok(Stmt::Copy(Box::new(CopyStmt {
@@ -252,7 +255,11 @@ impl Parser<'_, '_> {
             self.utility_option_list()?
         } else {
             let mut v = Vec::new();
-            for (k, name) in [(K::FULL, "full"), (K::FREEZE, "freeze"), (K::VERBOSE, "verbose")] {
+            for (k, name) in [
+                (K::FULL, "full"),
+                (K::FREEZE, "freeze"),
+                (K::VERBOSE, "verbose"),
+            ] {
                 if self.kw(k)? {
                     v.push(defelem(name, None, self.skip()?));
                 }
@@ -883,13 +890,15 @@ impl Parser<'_, '_> {
         self.expect_kw(K::INTO)?;
         let local_schema = self.name()?;
         let options = self.create_generic_options()?;
-        Ok(Stmt::ImportForeignSchema(Box::new(ImportForeignSchemaStmt {
-            server_name,
-            remote_schema,
-            local_schema,
-            list_type,
-            table_list,
-            options,
-        })))
+        Ok(Stmt::ImportForeignSchema(Box::new(
+            ImportForeignSchemaStmt {
+                server_name,
+                remote_schema,
+                local_schema,
+                list_type,
+                table_list,
+                options,
+            },
+        )))
     }
 }

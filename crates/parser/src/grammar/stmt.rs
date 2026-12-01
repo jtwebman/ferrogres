@@ -5,7 +5,6 @@ use super::expr::{a_const, int_const, negate_float, string_const};
 use super::*;
 use errors::sqlstate;
 
-
 fn set_stmt(kind: VariableSetKind, name: &str, args: Vec<Node>, location: Loc) -> VariableSetStmt {
     VariableSetStmt {
         kind,

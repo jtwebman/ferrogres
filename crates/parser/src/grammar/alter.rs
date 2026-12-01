@@ -14,7 +14,12 @@ enum Target {
     Relation(RangeVar, bool),
 }
 
-fn rename(rename_type: ObjectType, target: Target, subname: Option<String>, newname: String) -> Stmt {
+fn rename(
+    rename_type: ObjectType,
+    target: Target,
+    subname: Option<String>,
+    newname: String,
+) -> Stmt {
     let (relation, object, missing_ok) = match target {
         Target::Object(o) => (None, Some(o), false),
         Target::Relation(r, m) => (Some(r), None, m),
@@ -306,13 +311,12 @@ impl Parser<'_, '_> {
                     self.skip()?;
                     self.expect_kw(K::TO)?;
                     let newname = self.name()?;
-                    return Ok(rename(
+                    return Ok(clear_object(rename(
                         O::Schema,
                         Target::Object(Node::Integer(0)),
                         Some(name),
                         newname,
-                    ))
-                    .map(clear_object);
+                    )));
                 }
                 self.alter_tail(O::Schema, Target::Object(Node::String(name)), "O")
             }
@@ -324,17 +328,23 @@ impl Parser<'_, '_> {
                         self.skip()?;
                         self.expect_kw(K::TO)?;
                         let newname = self.name()?;
-                        Ok(rename(O::Tablespace, Target::Object(Node::Integer(0)), Some(name), newname))
-                            .map(clear_object)
+                        Ok(clear_object(rename(
+                            O::Tablespace,
+                            Target::Object(Node::Integer(0)),
+                            Some(name),
+                            newname,
+                        )))
                     }
                     T::Kw(k @ (K::SET | K::RESET)) => {
                         self.skip()?;
                         let options = self.reloptions()?;
-                        Ok(Stmt::AlterTableSpaceOptions(Box::new(AlterTableSpaceOptionsStmt {
-                            tablespacename: name,
-                            options,
-                            is_reset: k == K::RESET,
-                        })))
+                        Ok(Stmt::AlterTableSpaceOptions(Box::new(
+                            AlterTableSpaceOptionsStmt {
+                                tablespacename: name,
+                                options,
+                                is_reset: k == K::RESET,
+                            },
+                        )))
                     }
                     _ => self.alter_tail(O::Tablespace, Target::Object(Node::String(name)), "O"),
                 }
@@ -344,7 +354,11 @@ impl Parser<'_, '_> {
                 self.expect_kw(K::TRIGGER)?;
                 let name = self.name()?;
                 if matches!(self.tok()?, T::Kw(K::RENAME | K::OWNER)) {
-                    return self.alter_tail(O::EventTrigger, Target::Object(Node::String(name)), "RO");
+                    return self.alter_tail(
+                        O::EventTrigger,
+                        Target::Object(Node::String(name)),
+                        "RO",
+                    );
                 }
                 self.alter_event_trig_rest(name)
             }
@@ -368,13 +382,22 @@ impl Parser<'_, '_> {
                 self.expect_kw(K::TO)?;
                 let newname = self.name()?;
                 let o = if k == K::RULE { O::Rule } else { O::Trigger };
-                Ok(rename(o, Target::Relation(relation, false), Some(name), newname))
+                Ok(rename(
+                    o,
+                    Target::Relation(relation, false),
+                    Some(name),
+                    newname,
+                ))
             }
             T::Kw(K::PUBLICATION) => {
                 self.skip()?;
                 let name = self.name()?;
                 if matches!(self.tok()?, T::Kw(K::RENAME | K::OWNER)) {
-                    return self.alter_tail(O::Publication, Target::Object(Node::String(name)), "RO");
+                    return self.alter_tail(
+                        O::Publication,
+                        Target::Object(Node::String(name)),
+                        "RO",
+                    );
                 }
                 self.alter_publication_rest(name)
             }
@@ -382,7 +405,11 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 let name = self.name()?;
                 if matches!(self.tok()?, T::Kw(K::RENAME | K::OWNER)) {
-                    return self.alter_tail(O::Subscription, Target::Object(Node::String(name)), "RO");
+                    return self.alter_tail(
+                        O::Subscription,
+                        Target::Object(Node::String(name)),
+                        "RO",
+                    );
                 }
                 self.alter_subscription_rest(name, alter_loc)
             }
@@ -468,7 +495,12 @@ impl Parser<'_, '_> {
             self.skip()?;
             if self.eat_kw(K::TO)? {
                 let newname = self.name()?;
-                return Ok(rename(objtype, Target::Relation(relation, missing_ok), None, newname));
+                return Ok(rename(
+                    objtype,
+                    Target::Relation(relation, missing_ok),
+                    None,
+                    newname,
+                ));
             }
             if objtype == O::Table && self.kw(K::CONSTRAINT)? {
                 self.skip()?;
@@ -492,7 +524,12 @@ impl Parser<'_, '_> {
             let sub = self.name()?;
             self.expect_kw(K::TO)?;
             let newname = self.name()?;
-            let mut s = rename(O::Column, Target::Relation(relation, missing_ok), Some(sub), newname);
+            let mut s = rename(
+                O::Column,
+                Target::Relation(relation, missing_ok),
+                Some(sub),
+                newname,
+            );
             if let Stmt::Rename(r) = &mut s {
                 r.relation_type = objtype;
             }
@@ -505,7 +542,8 @@ impl Parser<'_, '_> {
             return self.depends_tail(objtype, Some(relation), None);
         }
         // partition_cmd / index_partition_cmd
-        if matches!(objtype, O::Table | O::Index) && matches!(self.tok()?, T::Kw(K::ATTACH | K::DETACH))
+        if matches!(objtype, O::Table | O::Index)
+            && matches!(self.tok()?, T::Kw(K::ATTACH | K::DETACH))
             && !(objtype == O::Index && self.kw(K::DETACH)?)
             && !(objtype == O::Index && missing_ok)
         {
@@ -1074,7 +1112,9 @@ impl Parser<'_, '_> {
             match self.tok()? {
                 T::Kw(K::RESTART) => {
                     self.skip()?;
-                    if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric_loose()? {
+                    if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa)
+                        || self.starts_numeric_loose()?
+                    {
                         self.opt_with()?;
                         let n = self.numeric_only_value()?;
                         v.push(defelem("restart", Some(n), loc));
@@ -1123,7 +1163,12 @@ impl Parser<'_, '_> {
             (T::Kw(K::ADD_P), T::Kw(K::VALUE_P)) => {
                 self.skip()?;
                 self.skip()?;
-                let skip_if = if self.kw_then(K::IF_P, K::NOT)? { self.expect_kw(K::EXISTS)?; true } else { false };
+                let skip_if = if self.kw_then(K::IF_P, K::NOT)? {
+                    self.expect_kw(K::EXISTS)?;
+                    true
+                } else {
+                    false
+                };
                 let new_val = self.sconst()?.0;
                 let (neighbor, after) = if self.eat_kw(K::BEFORE)? {
                     (Some(self.sconst()?.0), false)
@@ -1338,7 +1383,11 @@ impl Parser<'_, '_> {
                 }
                 let mut v = vec![amname];
                 v.extend(name);
-                let o = if k == K::CLASS { O::Opclass } else { O::Opfamily };
+                let o = if k == K::CLASS {
+                    O::Opclass
+                } else {
+                    O::Opfamily
+                };
                 self.alter_tail(o, Target::Object(names_node(v)), "RSO")
             }
             _ => {
@@ -1445,8 +1494,12 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 self.expect_kw(K::TO)?;
                 let newname = self.name()?;
-                Ok(rename(ObjectType::Database, Target::Object(Node::Integer(0)), Some(dbname), newname))
-                    .map(clear_object)
+                Ok(clear_object(rename(
+                    ObjectType::Database,
+                    Target::Object(Node::Integer(0)),
+                    Some(dbname),
+                    newname,
+                )))
             }
             (T::Kw(K::OWNER), T::Kw(K::TO)) => self.alter_tail(
                 ObjectType::Database,
@@ -1457,9 +1510,9 @@ impl Parser<'_, '_> {
                 self.skip()?;
                 self.expect_kw(K::COLLATION)?;
                 self.expect_kw(K::VERSION_P)?;
-                Ok(Stmt::AlterDatabaseRefreshColl(Box::new(AlterDatabaseRefreshCollStmt {
-                    dbname,
-                })))
+                Ok(Stmt::AlterDatabaseRefreshColl(Box::new(
+                    AlterDatabaseRefreshCollStmt { dbname },
+                )))
             }
             (T::Kw(K::SET), T::Kw(K::TABLESPACE)) if is_col_id(self.tok_n(2)?) => {
                 self.skip()?;
@@ -1473,14 +1526,20 @@ impl Parser<'_, '_> {
             }
             (T::Kw(K::SET | K::RESET), _) => {
                 let setstmt = self.set_reset_clause(false)?;
-                Ok(Stmt::AlterDatabaseSet(Box::new(AlterDatabaseSetStmt { dbname, setstmt })))
+                Ok(Stmt::AlterDatabaseSet(Box::new(AlterDatabaseSetStmt {
+                    dbname,
+                    setstmt,
+                })))
             }
             _ => {
                 if self.kw(K::WITH)? {
                     self.skip()?;
                 }
                 let options = self.createdb_opt_list()?;
-                Ok(Stmt::AlterDatabase(Box::new(AlterDatabaseStmt { dbname, options })))
+                Ok(Stmt::AlterDatabase(Box::new(AlterDatabaseStmt {
+                    dbname,
+                    options,
+                })))
             }
         }
     }
@@ -1497,7 +1556,10 @@ impl Parser<'_, '_> {
                     let v = self.non_reserved_word_or_sconst()?.0;
                     options.push(defelem("new_version", Some(Node::String(v)), loc));
                 }
-                Ok(Stmt::AlterExtension(Box::new(AlterExtensionStmt { extname, options })))
+                Ok(Stmt::AlterExtension(Box::new(AlterExtensionStmt {
+                    extname,
+                    options,
+                })))
             }
             T::Kw(K::SET) => self.alter_tail(
                 ObjectType::Extension,
@@ -1507,12 +1569,14 @@ impl Parser<'_, '_> {
             T::Kw(k @ (K::ADD_P | K::DROP)) => {
                 self.skip()?;
                 let (objtype, object) = self.object_ref(obj::RefCtx::Extension)?;
-                Ok(Stmt::AlterExtensionContents(Box::new(AlterExtensionContentsStmt {
-                    extname,
-                    action: if k == K::ADD_P { 1 } else { -1 },
-                    objtype,
-                    object,
-                })))
+                Ok(Stmt::AlterExtensionContents(Box::new(
+                    AlterExtensionContentsStmt {
+                        extname,
+                        action: if k == K::ADD_P { 1 } else { -1 },
+                        objtype,
+                        object,
+                    },
+                )))
             }
             _ => self.syntax_error(),
         }

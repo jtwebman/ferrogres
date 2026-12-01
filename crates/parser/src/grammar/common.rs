@@ -277,7 +277,10 @@ impl Parser<'_, '_> {
 
     /// Can NumericOnly start here (a sign counts, as bison shifts it)?
     pub(crate) fn starts_numeric_loose(&mut self) -> Result<bool> {
-        Ok(matches!(self.tok()?, T::IConst(_) | T::FConst | T::Ch('+' | '-')))
+        Ok(matches!(
+            self.tok()?,
+            T::IConst(_) | T::FConst | T::Ch('+' | '-')
+        ))
     }
 
     /// opt_boolean_or_string: TRUE | FALSE | ON | NonReservedWord_or_Sconst
@@ -290,7 +293,10 @@ impl Parser<'_, '_> {
 
     pub(crate) fn starts_boolean_or_string(&mut self) -> Result<bool> {
         let t = self.tok()?;
-        Ok(matches!(t, T::Kw(K::TRUE_P | K::FALSE_P | K::ON) | T::SConst) || is_non_reserved_word(t))
+        Ok(
+            matches!(t, T::Kw(K::TRUE_P | K::FALSE_P | K::ON) | T::SConst)
+                || is_non_reserved_word(t),
+        )
     }
 
     // ---- roles ----
@@ -639,7 +645,8 @@ impl Parser<'_, '_> {
         let mut name = None;
         if is_type_function_name(t)
             && (starts_typename(n)
-                || (mode.is_none() && matches!(n, T::Kw(K::IN_P | K::OUT_P | K::INOUT | K::VARIADIC))))
+                || (mode.is_none()
+                    && matches!(n, T::Kw(K::IN_P | K::OUT_P | K::INOUT | K::VARIADIC))))
         {
             name = Some(name_text(self.next()?));
             if mode.is_none() {
@@ -675,7 +682,9 @@ impl Parser<'_, '_> {
     /// function_with_argtypes: func_name func_args | type_func_name_keyword | ColId [indirection]
     pub(crate) fn function_with_argtypes(&mut self) -> Result<ObjectWithArgs> {
         let t = self.tok()?;
-        if (is_col_id(t) || is_type_function_name(t)) && !matches!(self.tok_n(1)?, T::Ch('(' | '.' | '[')) {
+        if (is_col_id(t) || is_type_function_name(t))
+            && !matches!(self.tok_n(1)?, T::Ch('(' | '.' | '['))
+        {
             // type_func_name_keyword | ColId
             return Ok(ObjectWithArgs {
                 objname: vec![name_text(self.next()?)],

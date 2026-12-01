@@ -23,11 +23,7 @@ const TRIGGER_DISABLED: u8 = b'D';
 
 impl Parser<'_, '_> {
     /// CreateTrigStmt, at TRIGGER (CONSTRAINT already consumed if `constraint`).
-    pub(crate) fn create_trig_stmt(
-        &mut self,
-        replace: bool,
-        constraint: bool,
-    ) -> Result<Stmt> {
+    pub(crate) fn create_trig_stmt(&mut self, replace: bool, constraint: bool) -> Result<Stmt> {
         let create_loc = self.create_loc;
         self.expect_kw(K::TRIGGER)?;
         let trigname = self.name()?;
@@ -201,12 +197,24 @@ impl Parser<'_, '_> {
                 T::Kw(K::TRUNCATE) => TRIGGER_TYPE_TRUNCATE,
                 _ => return self.syntax_error(),
             };
-            self.skip()?;
-            if e == TRIGGER_TYPE_UPDATE && self.eat_kw(K::OF)? {
-                columns.extend(self.name_list()?);
+            let kw = self.next()?;
+            if e == TRIGGER_TYPE_UPDATE {
+                // UPDATE needs a lookahead (OF?) before it is reduced.
+                if self.eat_kw(K::OF)? {
+                    columns.extend(self.name_list()?);
+                }
+                self.tok()?;
             }
-            self.tok()?;
             if events & e != 0 {
+                // yylloc: the last token bison has read.
+                if e != TRIGGER_TYPE_UPDATE {
+                    return Err(scanner_yyerror(
+                        self.sql(),
+                        "duplicate trigger events specified",
+                        kw.start,
+                        kw.end,
+                    ));
+                }
                 return Err(self.yyerror("duplicate trigger events specified"));
             }
             events |= e;
@@ -668,21 +676,28 @@ impl Parser<'_, '_> {
         self.expect_kw(K::WRAPPER)?;
         let fdwname = self.name()?;
         let options = self.create_generic_options()?;
-        Ok(Stmt::CreateForeignServer(Box::new(CreateForeignServerStmt {
-            servername,
-            servertype,
-            version,
-            fdwname,
-            if_not_exists,
-            options,
-        })))
+        Ok(Stmt::CreateForeignServer(Box::new(
+            CreateForeignServerStmt {
+                servername,
+                servertype,
+                version,
+                fdwname,
+                if_not_exists,
+                options,
+            },
+        )))
     }
 
     /// CreateUserMappingStmt, at USER.
     pub(crate) fn create_user_mapping_stmt(&mut self) -> Result<Stmt> {
         self.expect_kw(K::USER)?;
         self.expect_kw(K::MAPPING)?;
-        let if_not_exists = if self.kw_then(K::IF_P, K::NOT)? { self.expect_kw(K::EXISTS)?; true } else { false };
+        let if_not_exists = if self.kw_then(K::IF_P, K::NOT)? {
+            self.expect_kw(K::EXISTS)?;
+            true
+        } else {
+            false
+        };
         self.expect_kw(K::FOR)?;
         let user = self.auth_ident()?;
         self.expect_kw(K::SERVER)?;
@@ -772,7 +787,9 @@ impl Parser<'_, '_> {
         }
         for o in list {
             let (flag, what) = match o.pubobjtype {
-                PublicationAllObjType::AllTables => (&mut all_tables, "ALL TABLES can be specified only once."),
+                PublicationAllObjType::AllTables => {
+                    (&mut all_tables, "ALL TABLES can be specified only once.")
+                }
                 PublicationAllObjType::AllSequences => {
                     (&mut all_seqs, "ALL SEQUENCES can be specified only once.")
                 }
@@ -916,8 +933,10 @@ impl Parser<'_, '_> {
                     } else if o.pubtable.is_none() {
                         o.pubobjtype = P::TablesInCurSchema;
                     } else {
-                        return Err(errors::error!(sqlstate::SYNTAX_ERROR, "invalid schema name")
-                            .position(self.pos(o.location)));
+                        return Err(
+                            errors::error!(sqlstate::SYNTAX_ERROR, "invalid schema name")
+                                .position(self.pos(o.location)),
+                        );
                     }
                 }
                 _ => {}
@@ -996,7 +1015,11 @@ impl Parser<'_, '_> {
     }
 
     /// AlterSubscriptionStmt, after ALTER SUBSCRIPTION name.
-    pub(crate) fn alter_subscription_rest(&mut self, subname: String, alter_loc: Loc) -> Result<Stmt> {
+    pub(crate) fn alter_subscription_rest(
+        &mut self,
+        subname: String,
+        alter_loc: Loc,
+    ) -> Result<Stmt> {
         use AlterSubscriptionType as A;
         let mut s = AlterSubscriptionStmt {
             kind: A::Options,

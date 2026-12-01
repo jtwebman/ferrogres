@@ -225,7 +225,9 @@ impl Parser<'_, '_> {
 
     /// At '(' after CREATE TABLE name: is it CTAS's opt_column_list?
     fn ctas_column_list(&mut self) -> Result<bool> {
-        Ok(!self.in_schema && is_col_id(self.tok_n(1)?) && matches!(self.tok_n(2)?, T::Ch(',' | ')')))
+        Ok(!self.in_schema
+            && is_col_id(self.tok_n(1)?)
+            && matches!(self.tok_n(2)?, T::Ch(',' | ')')))
     }
 
     /// CreateAsStmt after `CREATE OptTemp TABLE [IF NOT EXISTS] qualified_name`.
@@ -233,7 +235,7 @@ impl Parser<'_, '_> {
         if self.in_schema {
             return self.syntax_error();
         }
-        let mut into = self.into_target(rel, true)?;
+        let mut into = self.create_as_target(rel, true)?;
         self.expect_kw(K::AS)?;
         let query = if self.kw(K::EXECUTE)? {
             Stmt::Execute(Box::new(self.execute_rest()?))
@@ -251,7 +253,7 @@ impl Parser<'_, '_> {
     }
 
     /// create_as_target (`table`) / create_mv_target after the name.
-    fn into_target(&mut self, rel: RangeVar, table: bool) -> Result<IntoClause> {
+    fn create_as_target(&mut self, rel: RangeVar, table: bool) -> Result<IntoClause> {
         let col_names = self.opt_column_list()?;
         let access_method = self.table_access_method_clause()?;
         let (options, on_commit) = if table {
@@ -287,7 +289,7 @@ impl Parser<'_, '_> {
         let if_not_exists = self.opt_if_not_exists()?;
         let mut rel = self.qualified_name()?;
         rel.relpersistence = persistence;
-        let mut into = self.into_target(rel, false)?;
+        let mut into = self.create_as_target(rel, false)?;
         self.expect_kw(K::AS)?;
         let query = self.select_stmt()?;
         into.skip_data = !self.opt_with_data()?;
@@ -432,7 +434,10 @@ impl Parser<'_, '_> {
                     options &= !bit;
                 }
             }
-            return Ok(TableElt::TableLikeClause(TableLikeClause { relation, options }));
+            return Ok(TableElt::TableLikeClause(TableLikeClause {
+                relation,
+                options,
+            }));
         }
         Ok(TableElt::ColumnDef(self.column_def()?))
     }
@@ -822,10 +827,11 @@ impl Parser<'_, '_> {
                 || both(CAS_INITIALLY_IMMEDIATE | CAS_INITIALLY_DEFERRED)
                 || both(CAS_NOT_ENFORCED | CAS_ENFORCED)
             {
-                return Err(
-                    errors::error!(sqlstate::SYNTAX_ERROR, "conflicting constraint properties")
-                        .position(self.pos(loc)),
-                );
+                return Err(errors::error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "conflicting constraint properties"
+                )
+                .position(self.pos(loc)));
             }
             bits = newspec;
         }
@@ -856,8 +862,12 @@ impl Parser<'_, '_> {
         set(&mut not_valid, false);
         set(&mut is_enforced, true);
         let err = |msg: &'static str| -> PgError {
-            errmsg(sqlstate::FEATURE_NOT_SUPPORTED, msg, errors::args![what.to_owned()])
-                .position(self.pos(loc))
+            errmsg(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                msg,
+                errors::args![what.to_owned()],
+            )
+            .position(self.pos(loc))
         };
         if bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0 {
             if deferrable.is_none() {
@@ -1070,7 +1080,12 @@ impl Parser<'_, '_> {
                         ..CasTargets::default()
                     },
                 )?;
-                (c.deferrable, c.initdeferred, c.is_enforced, c.skip_validation) = (d, i, e, sv);
+                (
+                    c.deferrable,
+                    c.initdeferred,
+                    c.is_enforced,
+                    c.skip_validation,
+                ) = (d, i, e, sv);
                 c.initially_valid = !c.skip_validation;
                 Ok(c)
             }
@@ -1270,7 +1285,10 @@ impl Parser<'_, '_> {
                 self.expect(T::Ch(')'))?;
                 for (v, msg) in [
                     (b.modulus, "modulus for hash partition must be specified"),
-                    (b.remainder, "remainder for hash partition must be specified"),
+                    (
+                        b.remainder,
+                        "remainder for hash partition must be specified",
+                    ),
                 ] {
                     if v == -1 {
                         return Err(errmsg(sqlstate::SYNTAX_ERROR, msg, Vec::new())
@@ -1598,7 +1616,9 @@ impl Parser<'_, '_> {
             }
             T::Kw(K::RESTART) => {
                 self.skip()?;
-                if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa) || self.starts_numeric_loose()? {
+                if matches!(self.tok()?, T::Kw(K::WITH) | T::WithLa)
+                    || self.starts_numeric_loose()?
+                {
                     self.opt_with()?;
                     d("restart", Some(self.numeric_only_value()?))
                 } else {
@@ -1766,8 +1786,13 @@ impl Parser<'_, '_> {
     }
 
     /// makeRangeVarFromAnyName
-    pub(crate) fn range_var_from_any_name(&self, mut names: Vec<String>, loc: Loc) -> Result<RangeVar> {
+    pub(crate) fn range_var_from_any_name(
+        &self,
+        mut names: Vec<String>,
+        loc: Loc,
+    ) -> Result<RangeVar> {
         let mut r = range_var(String::new(), loc);
+        r.inh = false; // makeNode, not makeRangeVar
         match names.len() {
             1 => r.relname = names.remove(0),
             2 => {
@@ -1955,7 +1980,8 @@ impl Parser<'_, '_> {
     fn create_stats_stmt(&mut self) -> Result<Stmt> {
         self.expect_kw(K::STATISTICS)?;
         let if_not_exists = self.opt_if_not_exists()?;
-        let defnames = if if_not_exists || self.tok()? != T::Kw(K::ON) && self.tok()? != T::Ch('(') {
+        let defnames = if if_not_exists || self.tok()? != T::Kw(K::ON) && self.tok()? != T::Ch('(')
+        {
             self.any_name()?
         } else {
             Vec::new()
@@ -2018,9 +2044,7 @@ impl Parser<'_, '_> {
                     self.expect_kw(K::LIMIT)?;
                     "connection_limit".into()
                 }
-                T::Kw(
-                    k @ (K::ENCODING | K::LOCATION | K::OWNER | K::TABLESPACE | K::TEMPLATE),
-                ) => {
+                T::Kw(k @ (K::ENCODING | K::LOCATION | K::OWNER | K::TABLESPACE | K::TEMPLATE)) => {
                     self.skip()?;
                     k.text().into()
                 }
@@ -2104,27 +2128,49 @@ impl Parser<'_, '_> {
     fn schema_create_stmt(&mut self) -> Result<Stmt> {
         // Only some CREATE forms are allowed; check before dispatching.
         let n = self.tok_n(1)?;
-        let ok = match n {
+        let ok = matches!(
+            n,
             T::Kw(
                 K::TABLE
-                | K::TEMP
-                | K::TEMPORARY
-                | K::LOCAL
-                | K::GLOBAL
-                | K::UNLOGGED
-                | K::UNIQUE
-                | K::INDEX
-                | K::SEQUENCE
-                | K::TRIGGER
-                | K::VIEW
-                | K::RECURSIVE
-                | K::OR,
-            ) => true,
-            T::Kw(K::CONSTRAINT) => true,
-            _ => false,
-        };
+                    | K::TEMP
+                    | K::TEMPORARY
+                    | K::LOCAL
+                    | K::GLOBAL
+                    | K::UNLOGGED
+                    | K::UNIQUE
+                    | K::INDEX
+                    | K::SEQUENCE
+                    | K::TRIGGER
+                    | K::VIEW
+                    | K::RECURSIVE
+                    | K::OR
+                    | K::CONSTRAINT,
+            )
+        );
         if !ok {
             self.skip()?;
+            return self.syntax_error();
+        }
+        // CREATE OR REPLACE: only triggers and views.
+        if n == T::Kw(K::OR)
+            && !matches!(
+                self.tok_n(3)?,
+                T::Kw(
+                    K::TRIGGER
+                        | K::CONSTRAINT
+                        | K::VIEW
+                        | K::RECURSIVE
+                        | K::TEMP
+                        | K::TEMPORARY
+                        | K::LOCAL
+                        | K::GLOBAL
+                )
+            )
+            && self.tok_n(2)? == T::Kw(K::REPLACE)
+        {
+            for _ in 0..3 {
+                self.skip()?;
+            }
             return self.syntax_error();
         }
         self.in_schema = true;

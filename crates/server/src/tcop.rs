@@ -614,7 +614,11 @@ impl Session {
                 };
                 for a in &s.args {
                     if let Node::DefElem(d) = a {
-                        self.set_var(&format!("{prefix}{}", d.defname), &d.arg.iter().collect::<Vec<_>>(), action)?;
+                        self.set_var(
+                            &format!("{prefix}{}", d.defname),
+                            &d.arg.iter().collect::<Vec<_>>(),
+                            action,
+                        )?;
                     }
                 }
                 Ok(())

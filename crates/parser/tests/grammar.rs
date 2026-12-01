@@ -550,3 +550,128 @@ fn notices() {
     assert_eq!(notices[0].position, Some(8));
     assert_eq!(notices[1].severity, Severity::Notice);
 }
+
+/// gram.y desugaring of the newer constructs (values checked against stock's
+/// debug_print_raw_parse output; tools/tree_check.py does this wholesale).
+#[test]
+fn desugaring_breadth() {
+    // Window frame bits: ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES.
+    let s = select(
+        "select sum(x) over (partition by y order by z rows between 1 preceding and current row exclude ties) from t",
+    );
+    let Some(Node::FuncCall(f)) = &s.target_list[0].val else {
+        panic!()
+    };
+    let w = f.over.as_ref().unwrap();
+    assert_eq!((w.frame_options, w.location), (134165, 19));
+    assert!(w.start_offset.is_some() && w.end_offset.is_none());
+
+    // CREATE RECURSIVE VIEW becomes WITH RECURSIVE ... SELECT cols FROM name.
+    let Stmt::View(v) = one("create recursive view rv (n) as select 1") else {
+        panic!()
+    };
+    let Stmt::Select(q) = &*v.query else { panic!() };
+    let w = q.with_clause.as_ref().unwrap();
+    assert!(w.recursive && w.ctes[0].ctename == "rv" && w.ctes[0].aliascolnames == ["n"]);
+    assert_eq!(q.target_list.len(), 1);
+
+    // UPDATE ... SET (a, b) = row: one MultiAssignRef per column.
+    let Stmt::Update(u) = one("update t set (a, b) = (1, 2)") else {
+        panic!()
+    };
+    let refs: Vec<_> = u
+        .target_list
+        .iter()
+        .map(|t| match &t.val {
+            Some(Node::MultiAssignRef(m)) => (m.colno, m.ncolumns),
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(refs, [(1, 2), (2, 2)]);
+
+    // row OVERLAPS row is pg_catalog.overlaps(...) in SQL syntax.
+    match expr("(1, 2) overlaps (3, 4)") {
+        Node::FuncCall(f) => {
+            assert_eq!(f.funcname, ["pg_catalog", "overlaps"]);
+            assert_eq!(
+                (f.args.len(), f.funcformat, f.location),
+                (4, CoercionForm::SqlSyntax, 14)
+            );
+        }
+        n => panic!("{n:?}"),
+    }
+    // IS NOT JSON: NOT over the predicate, both at the expression start.
+    match expr("x is not json object with unique") {
+        Node::BoolExpr(b) => {
+            assert_eq!((b.boolop, b.location), (BoolExprType::Not, 7));
+            let Node::JsonIsPredicate(p) = &b.args[0] else {
+                panic!()
+            };
+            assert!(p.unique_keys && p.item_type == JsonValueType::Object);
+        }
+        n => panic!("{n:?}"),
+    }
+
+    // RETURNS TABLE: TABLE parameters and SETOF of the single column type.
+    let Stmt::CreateFunction(f) =
+        one("create function f(a int) returns table (b text) language sql as 'x'")
+    else {
+        panic!()
+    };
+    let modes: Vec<_> = f.parameters.iter().map(|p| p.mode).collect();
+    assert_eq!(
+        modes,
+        [FunctionParameterMode::Default, FunctionParameterMode::Table]
+    );
+    let rt = f.return_type.as_ref().unwrap();
+    assert!(rt.setof && rt.names == ["text"]);
+    let names: Vec<_> = f.options.iter().map(|o| o.defname.as_str()).collect();
+    assert_eq!(names, ["language", "as"]);
+
+    // Options without a value have no arg.
+    let Stmt::Vacuum(v) = one("vacuum (verbose, parallel 2) t") else {
+        panic!()
+    };
+    assert_eq!(v.options[0].arg, None);
+    assert_eq!(v.options[1].arg, Some(Node::Integer(2)));
+
+    // CREATE INDEX defaults to btree.
+    let Stmt::Index(i) = one("create index on t (a)") else {
+        panic!()
+    };
+    assert_eq!(
+        (i.idxname.as_deref(), i.access_method.as_deref()),
+        (None, Some("btree"))
+    );
+
+    // DROP FUNCTION takes signatures; COMMENT ON CONSTRAINT appends the name.
+    let Stmt::Drop(d) = one("drop function f(int), g") else {
+        panic!()
+    };
+    let Node::ObjectWithArgs(g) = &d.objects[1] else {
+        panic!()
+    };
+    assert!(g.args_unspecified);
+    let Stmt::Comment(c) = one("comment on constraint c on s.t is null") else {
+        panic!()
+    };
+    let n = |v: &[&str]| Node::List(v.iter().map(|s| Node::String(s.to_string())).collect());
+    assert_eq!(
+        (c.objtype, &c.object, &c.comment),
+        (ObjectType::Tabconstraint, &n(&["s", "t", "c"]), &None)
+    );
+
+    // BEGIN ATOMIC bodies are a one-element list of statement lists.
+    let Stmt::CreateFunction(f) =
+        one("create function f() returns int language sql begin atomic select 1; ; select 2; end")
+    else {
+        panic!()
+    };
+    let Some(Node::List(outer)) = &f.sql_body else {
+        panic!()
+    };
+    let Node::List(stmts) = &outer[0] else {
+        panic!()
+    };
+    assert_eq!((outer.len(), stmts.len()), (1, 2));
+}

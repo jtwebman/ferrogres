@@ -222,7 +222,9 @@ impl Parser<'_, '_> {
 
     /// where_or_current_clause
     fn where_or_current_clause(&mut self) -> Result<Option<Node>> {
-        if self.kw(K::WHERE)? && self.tok_n(1)? == T::Kw(K::CURRENT_P) && self.tok_n(2)? == T::Kw(K::OF)
+        if self.kw(K::WHERE)?
+            && self.tok_n(1)? == T::Kw(K::CURRENT_P)
+            && self.tok_n(2)? == T::Kw(K::OF)
         {
             self.skip()?;
             self.skip()?;

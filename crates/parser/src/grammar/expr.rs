@@ -112,7 +112,10 @@ pub(crate) fn starts_expr(t: T, b: bool) -> bool {
 /// Can `t` start a c_expr (an operand without prefix operators)?
 pub(crate) fn starts_c_expr(t: T) -> bool {
     starts_expr(t, true)
-        && !matches!(t, T::Ch('+' | '-') | T::Op | T::Kw(K::OPERATOR | K::NOT | K::DEFAULT | K::UNIQUE))
+        && !matches!(
+            t,
+            T::Ch('+' | '-') | T::Op | T::Kw(K::OPERATOR | K::NOT | K::DEFAULT | K::UNIQUE)
+        )
 }
 
 fn all_op_text(t: &Token) -> Option<String> {
@@ -619,7 +622,6 @@ impl Parser<'_, '_> {
                     indent: false,
                     location,
                 }));
-                self.nonassoc(P_IS, b)?;
                 Ok(if not { not_expr(x, location) } else { x })
             }
             T::Kw(k @ (K::NORMALIZED | K::NFC | K::NFD | K::NFKC | K::NFKD)) if !b => {
@@ -630,7 +632,6 @@ impl Parser<'_, '_> {
                     args.push(string_const(k.text().to_uppercase(), floc));
                 }
                 let f = sys_func("is_normalized", args, CoercionForm::SqlSyntax, location);
-                self.nonassoc(P_IS, b)?;
                 Ok(if not { not_expr(f, location) } else { f })
             }
             T::Kw(K::JSON) if !b => {
@@ -666,7 +667,6 @@ impl Parser<'_, '_> {
                     unique_keys,
                     location: start,
                 }));
-                self.nonassoc(P_IS, b)?;
                 Ok(if not { not_expr(p, start) } else { p })
             }
             _ => self.syntax_error(),
@@ -1808,7 +1808,9 @@ impl Parser<'_, '_> {
                 self.filter_clause()?;
                 self.null_treatment()?;
                 self.over_clause()?;
-                return Err(errmsg(errors::sqlstate::SYNTAX_ERROR, m, Vec::new()).position(self.pos(wloc)));
+                return Err(
+                    errmsg(errors::sqlstate::SYNTAX_ERROR, m, Vec::new()).position(self.pos(wloc))
+                );
             }
             fc.agg_order = order;
             fc.agg_within_group = true;
@@ -1874,8 +1876,10 @@ impl Parser<'_, '_> {
                 return Ok(true);
             }
         }
-        Ok((is_type_function_name(t) && (n == T::Ch('(') || !is_col_id(t)))
-            || (is_col_id(t) && n == T::Ch('.')))
+        Ok(
+            (is_type_function_name(t) && (n == T::Ch('(') || !is_col_id(t)))
+                || (is_col_id(t) && n == T::Ch('.')),
+        )
     }
 
     /// func_expr_windowless: func_application | func_expr_common_subexpr | json_aggregate_func
@@ -1930,28 +1934,44 @@ impl Parser<'_, '_> {
         }
         let oloc = self.skip()?;
         let rstart = self.loc()?;
-        let r = match self.tok()? {
-            T::Kw(K::ROW) | T::Ch('(') => self.c_expr()?,
-            _ => return self.syntax_error(),
-        };
-        let Node::RowExpr(r) = r else {
-            return self.syntax_error();
-        };
-        if r.location != rstart {
-            return self.syntax_error();
+        // row: ROW '(' [expr_list] ')' | '(' expr_list ',' a_expr ')'
+        let mut r_args = Vec::new();
+        if self.eat_kw(K::ROW)? {
+            self.expect(T::Ch('('))?;
+            if self.tok()? != T::Ch(')') {
+                r_args = self.expr_list()?;
+            }
+        } else {
+            self.expect(T::Ch('('))?;
+            r_args.push(self.a_expr()?);
+            if self.tok()? != T::Ch(',') {
+                return self.syntax_error();
+            }
+            while self.eat(T::Ch(','))? {
+                r_args.push(self.a_expr()?);
+            }
         }
+        self.expect(T::Ch(')'))?;
         let Node::RowExpr(l) = e else { unreachable!() };
         let err = |p: &Self, m: &'static str, loc| {
             Err(errmsg(errors::sqlstate::SYNTAX_ERROR, m, Vec::new()).position(p.pos(loc)))
         };
         if l.args.len() != 2 {
-            return err(self, "wrong number of parameters on left side of OVERLAPS expression", start);
+            return err(
+                self,
+                "wrong number of parameters on left side of OVERLAPS expression",
+                start,
+            );
         }
-        if r.args.len() != 2 {
-            return err(self, "wrong number of parameters on right side of OVERLAPS expression", rstart);
+        if r_args.len() != 2 {
+            return err(
+                self,
+                "wrong number of parameters on right side of OVERLAPS expression",
+                rstart,
+            );
         }
         let mut args = l.args;
-        args.extend(r.args);
+        args.extend(r_args);
         Ok(sys_func("overlaps", args, CoercionForm::SqlSyntax, oloc))
     }
 }

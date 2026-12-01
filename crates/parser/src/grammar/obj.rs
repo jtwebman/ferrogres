@@ -17,7 +17,10 @@ pub(crate) enum RefCtx {
 /// Is `t` a token that ends a plain name in a list (so a keyword before it
 /// was a name, not a keyword)?
 fn ends_name(t: T) -> bool {
-    matches!(t, T::Kw(K::TO | K::FROM) | T::Ch(',' | '.' | '[' | ';') | T::Eof)
+    matches!(
+        t,
+        T::Kw(K::TO | K::FROM) | T::Ch(',' | '.' | '[' | ';') | T::Eof
+    )
 }
 
 impl Parser<'_, '_> {
@@ -125,7 +128,9 @@ impl Parser<'_, '_> {
                 let b = self.opt_drop_behavior()?;
                 return Ok(drop(objects, O::Index, b, missing_ok, true));
             }
-            T::Kw(K::OPERATOR) if matches!(n, T::Kw(K::CLASS | K::FAMILY)) && self.tok_n(2)? != T::Ch('.') => {
+            T::Kw(K::OPERATOR)
+                if matches!(n, T::Kw(K::CLASS | K::FAMILY)) && self.tok_n(2)? != T::Ch('.') =>
+            {
                 self.skip()?;
                 let o = if self.next()?.kind == TokenKind::Keyword(K::CLASS) {
                     O::Opclass
@@ -147,7 +152,9 @@ impl Parser<'_, '_> {
                 let behavior = self.opt_drop_behavior()?;
                 return Ok(Stmt::DropOwned(Box::new(DropOwnedStmt { roles, behavior })));
             }
-            T::Kw(K::USER) if n == T::Kw(K::MAPPING) && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P)) => {
+            T::Kw(K::USER)
+                if n == T::Kw(K::MAPPING) && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P)) =>
+            {
                 self.skip()?;
                 self.skip()?;
                 let missing_ok = self.kw_then(K::IF_P, K::EXISTS)?;
@@ -307,7 +314,10 @@ impl Parser<'_, '_> {
                 self.expect_kw(K::LANGUAGE)?;
                 let lang = self.name()?;
                 (
-                    vec![Node::List(vec![Node::TypeName(Box::new(t)), Node::String(lang)])],
+                    vec![Node::List(vec![
+                        Node::TypeName(Box::new(t)),
+                        Node::String(lang),
+                    ])],
                     O::Transform,
                     missing_ok,
                 )
@@ -380,7 +390,11 @@ impl Parser<'_, '_> {
                 };
                 Ok((o, owa(self.function_with_argtypes()?)))
             }
-            T::Kw(K::OPERATOR) if not_sec && matches!(n, T::Kw(K::CLASS | K::FAMILY)) && self.tok_n(2)? != T::Ch('.') => {
+            T::Kw(K::OPERATOR)
+                if not_sec
+                    && matches!(n, T::Kw(K::CLASS | K::FAMILY))
+                    && self.tok_n(2)? != T::Ch('.') =>
+            {
                 self.skip()?;
                 let o = if self.next()?.kind == TokenKind::Keyword(K::CLASS) {
                     O::Opclass
@@ -857,20 +871,22 @@ impl Parser<'_, '_> {
         } else {
             self.opt_drop_behavior()?
         };
-        Ok(Stmt::AlterDefaultPrivileges(Box::new(AlterDefaultPrivilegesStmt {
-            options,
-            action: GrantStmt {
-                is_grant,
-                targtype: GrantTargetType::Defaults,
-                objtype,
-                objects: Vec::new(),
-                privileges,
-                grantees,
-                grant_option: go,
-                grantor: None,
-                behavior,
+        Ok(Stmt::AlterDefaultPrivileges(Box::new(
+            AlterDefaultPrivilegesStmt {
+                options,
+                action: GrantStmt {
+                    is_grant,
+                    targtype: GrantTargetType::Defaults,
+                    objtype,
+                    objects: Vec::new(),
+                    privileges,
+                    grantees,
+                    grant_option: go,
+                    grantor: None,
+                    behavior,
+                },
             },
-        })))
+        )))
     }
 
     // ---- roles ----
@@ -882,7 +898,10 @@ impl Parser<'_, '_> {
             T::Kw(K::USER) => RoleStmtType::User,
             _ => RoleStmtType::Group,
         };
-        if stmt_type == RoleStmtType::User && self.tok_n(1)? == T::Kw(K::MAPPING) && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P)) {
+        if stmt_type == RoleStmtType::User
+            && self.tok_n(1)? == T::Kw(K::MAPPING)
+            && matches!(self.tok_n(2)?, T::Kw(K::FOR | K::IF_P))
+        {
             return self.create_user_mapping_stmt();
         }
         self.skip()?;

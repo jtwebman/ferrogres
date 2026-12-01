@@ -12,19 +12,30 @@
 //! looked at, so lexer errors win exactly when bison would have read the
 //! offending token.
 //!
-//! Not parsed yet (a syntax error at the first unsupported token, where stock
-//! would accept): WITH/CTEs, SELECT INTO, FOR UPDATE/SHARE, WINDOW and OVER,
-//! FILTER, WITHIN GROUP, IGNORE/RESPECT NULLS, GROUPING SETS/ROLLUP/CUBE/`()`,
-//! GROUPING(), TABLESAMPLE, ROWS FROM, column definition lists, XML/JSON
-//! syntax, OVERLAPS, IS DOCUMENT/NORMALIZED/JSON, UNIQUE (subquery), UPDATE
-//! `(a, b) = ...`, WHERE CURRENT OF, ON CONFLICT, OVERRIDING, RETURNING
-//! WITH (...); CREATE TABLE beyond columns with NULL/NOT NULL/DEFAULT/CHECK/
-//! UNIQUE/PRIMARY KEY/COLLATE, table CHECK/UNIQUE/PRIMARY KEY and INHERITS
-//! (no REFERENCES, LIKE, PARTITION, WITH, ON COMMIT, TABLESPACE, AS, OF,
-//! constraint attributes); every other statement type.
+//! Coverage: every statement and expression form of gram.y's default parse
+//! mode (`parse_toplevel` / `stmtmulti`). Not done: the other raw_parser
+//! modes (RAW_PARSE_TYPE_NAME, RAW_PARSE_PLPGSQL_EXPR / _ASSIGN1-3, used by
+//! PL/pgSQL and regtype input) and PLAssignStmt.
 //!
-//! `tools/stock_check.py` compares this grammar with a stock server over the
-//! regression suite and regenerates the test data.
+//! Files: `select.rs` (SELECT, WITH, FROM, window and locking clauses),
+//! `expr.rs` (a_expr/b_expr/c_expr, function calls, Typename), `xmljson.rs`
+//! (XML and SQL/JSON), `dml.rs` (INSERT/UPDATE/DELETE/MERGE), `ddl.rs`
+//! (CREATE dispatch, tables, constraints, indexes, views, sequences, types,
+//! domains, operator classes), `create.rs` (triggers, rules, policies,
+//! foreign data, publications, ...), `alter.rs` (ALTER, RENAME, OWNER, SET
+//! SCHEMA), `obj.rs` (DROP, COMMENT, SECURITY LABEL, GRANT/REVOKE, roles),
+//! `func.rs` (functions, aggregates, casts, DO, CALL), `misc.rs` (COPY,
+//! VACUUM, EXPLAIN, cursors, LOCK, ...), `stmt.rs` (transactions, SET/SHOW),
+//! `common.rs` (option lists, role specs, function signatures).
+//!
+//! Grammar actions that raise errors do so when bison would reduce the rule,
+//! i.e. after the tokens the rule spans (and the lookahead bison needs) have
+//! been read, so a later syntax error inside the rule wins as in upstream.
+//!
+//! `tools/stock_check.py` compares this grammar's accept/reject decisions and
+//! error positions with a stock server over the regression suite and
+//! regenerates the test data; `tools/tree_check.py` compares the parse trees
+//! themselves (stock's debug_print_raw_parse).
 
 mod alter;
 mod common;
@@ -416,7 +427,9 @@ impl<'a> Parser<'a, '_> {
             T::Kw(K::CREATE) => self.create_stmt()?,
             T::Kw(K::ALTER) => self.alter_stmt()?,
             T::Kw(K::DROP) => self.drop_stmt()?,
-            T::Kw(K::PREPARE) if n != T::Kw(K::TRANSACTION) || self.tok_n(2)? != T::SConst => self.prepare_stmt()?,
+            T::Kw(K::PREPARE) if n != T::Kw(K::TRANSACTION) || self.tok_n(2)? != T::SConst => {
+                self.prepare_stmt()?
+            }
             T::Kw(
                 K::ABORT_P
                 | K::BEGIN_P
@@ -428,7 +441,12 @@ impl<'a> Parser<'a, '_> {
                 | K::RELEASE
                 | K::PREPARE,
             ) => Stmt::Transaction(self.transaction_stmt()?),
-            T::Kw(K::SET) if n == T::Kw(K::CONSTRAINTS) && !matches!(self.tok_n(2)?, T::Kw(K::TO | K::FROM) | T::Ch('=' | '.')) => self.constraints_set_stmt()?,
+            T::Kw(K::SET)
+                if n == T::Kw(K::CONSTRAINTS)
+                    && !matches!(self.tok_n(2)?, T::Kw(K::TO | K::FROM) | T::Ch('=' | '.')) =>
+            {
+                self.constraints_set_stmt()?
+            }
             T::Kw(K::SET) => Stmt::VariableSet(self.variable_set_stmt()?),
             T::Kw(K::RESET) => Stmt::VariableSet(self.variable_reset_stmt()?),
             T::Kw(K::SHOW) => Stmt::VariableShow(self.variable_show_stmt()?),

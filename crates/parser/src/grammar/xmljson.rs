@@ -44,7 +44,13 @@ fn default_format() -> JsonFormat {
     }
 }
 
-fn xml_expr(op: XmlExprOp, name: Option<String>, named_args: Vec<ResTarget>, args: Vec<Node>, location: Loc) -> Node {
+fn xml_expr(
+    op: XmlExprOp,
+    name: Option<String>,
+    named_args: Vec<ResTarget>,
+    args: Vec<Node>,
+    location: Loc,
+) -> Node {
     Node::XmlExpr(Box::new(XmlExpr {
         op,
         name,
@@ -71,7 +77,7 @@ impl Parser<'_, '_> {
                     if k == K::XMLPI {
                         args.push(self.a_expr()?);
                     } else {
-                        if self.kw(K::XMLATTRIBUTES)? {
+                        if self.kw(K::XMLATTRIBUTES)? && self.tok_n(1)? == T::Ch('(') {
                             self.skip()?;
                             self.expect(T::Ch('('))?;
                             attrs = self.labeled_expr_list()?;
@@ -84,7 +90,11 @@ impl Parser<'_, '_> {
                         }
                     }
                 }
-                let op = if k == K::XMLPI { XmlExprOp::Pi } else { XmlExprOp::Element };
+                let op = if k == K::XMLPI {
+                    XmlExprOp::Pi
+                } else {
+                    XmlExprOp::Element
+                };
                 xml_expr(op, name, attrs, args, loc)
             }
             K::XMLEXISTS => {
@@ -168,13 +178,10 @@ impl Parser<'_, '_> {
                 let expr = self.a_expr()?;
                 self.expect_kw(K::AS)?;
                 let type_name = self.simple_typename_pub()?;
-                let indent = if self.eat_kw(K::INDENT)? {
-                    true
-                } else if self.kw_then(K::NO, K::INDENT)? {
-                    false
-                } else {
-                    false
-                };
+                let indent = self.eat_kw(K::INDENT)?;
+                if !indent {
+                    self.kw_then(K::NO, K::INDENT)?;
+                }
                 Node::XmlSerialize(Box::new(XmlSerialize {
                     xmloption,
                     expr,
@@ -286,10 +293,8 @@ impl Parser<'_, '_> {
 
     /// xml_passing_mech: BY REF | BY VALUE
     fn opt_xml_passing_mech(&mut self) -> Result<()> {
-        if self.eat_kw(K::BY)? {
-            if !self.eat_kw(K::REF_P)? {
-                self.expect_kw(K::VALUE_P)?;
-            }
+        if self.eat_kw(K::BY)? && !self.eat_kw(K::REF_P)? {
+            self.expect_kw(K::VALUE_P)?;
         }
         Ok(())
     }

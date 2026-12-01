@@ -7,7 +7,9 @@
 //! [`Parser::paren`] and [`Parser::from_paren`] do the same by parsing a
 //! parenthesized group first and deciding from the token after it.
 
-use super::expr::{P_UMINUS, Top, a_const, a_expr_node, do_negate, int_const, starts_expr, sublink};
+use super::expr::{
+    P_UMINUS, Top, a_const, a_expr_node, do_negate, int_const, starts_expr, sublink,
+};
 use super::*;
 
 /// A parenthesized group in an expression (short-lived, so unboxed).
@@ -234,7 +236,11 @@ impl Parser<'_, '_> {
 
     /// The rest of select_no_parens after its first select_clause: set
     /// operations, then ORDER BY, locking and LIMIT/OFFSET (insertSelectOptions).
-    fn select_rest_with(&mut self, first: SelectStmt, with: Option<WithClause>) -> Result<SelectStmt> {
+    fn select_rest_with(
+        &mut self,
+        first: SelectStmt,
+        with: Option<WithClause>,
+    ) -> Result<SelectStmt> {
         let mut s = self.setop(first, 0)?;
         let sort = if self.tok()? == T::Kw(K::ORDER) {
             self.sort_clause()?
@@ -374,10 +380,11 @@ impl Parser<'_, '_> {
         if let Some(limit) = limit {
             if let Some(off) = limit.offset {
                 if s.limit_offset.is_some() {
-                    return Err(
-                        errors::error!(SYNTAX_ERROR, "multiple OFFSET clauses not allowed")
-                            .position(self.pos(limit.offset_loc)),
-                    );
+                    return Err(errors::error!(
+                        SYNTAX_ERROR,
+                        "multiple OFFSET clauses not allowed"
+                    )
+                    .position(self.pos(limit.offset_loc)));
                 }
                 s.limit_offset = Some(off);
             }
@@ -398,8 +405,7 @@ impl Parser<'_, '_> {
                     )
                     .position(self.pos(limit.option_loc)));
                 }
-                if s
-                    .locking_clause
+                if s.locking_clause
                     .iter()
                     .any(|l| l.wait_policy == LockWaitPolicy::Skip)
                 {
@@ -593,11 +599,12 @@ impl Parser<'_, '_> {
     pub(crate) fn window_specification(&mut self) -> Result<WindowDef> {
         let location = self.expect(T::Ch('('))?;
         let t = self.tok()?;
-        let refname = if is_col_id(t) && !matches!(t, T::Kw(K::PARTITION | K::RANGE | K::ROWS | K::GROUPS)) {
-            Some(self.col_id()?)
-        } else {
-            None
-        };
+        let refname =
+            if is_col_id(t) && !matches!(t, T::Kw(K::PARTITION | K::RANGE | K::ROWS | K::GROUPS)) {
+                Some(self.col_id()?)
+            } else {
+                None
+            };
         let partition_clause = if self.kw(K::PARTITION)? {
             self.skip()?;
             self.expect_kw(K::BY)?;
@@ -634,7 +641,9 @@ impl Parser<'_, '_> {
         };
         self.skip()?;
         let wins = |m: &'static str| errmsg(errors::sqlstate::WINDOWING_ERROR, m, Vec::new());
-        let mut w = if self.kw(K::BETWEEN)? && !matches!(self.tok_n(1)?, T::Typecast | T::Ch('.' | '[')) {
+        let mut w = if self.kw(K::BETWEEN)?
+            && !matches!(self.tok_n(1)?, T::Typecast | T::Ch('.' | '['))
+        {
             self.skip()?;
             let l1 = self.loc()?;
             let mut n1 = self.frame_bound()?;
@@ -650,13 +659,20 @@ impl Parser<'_, '_> {
             if fo & FRAMEOPTION_END_UNBOUNDED_PRECEDING != 0 {
                 return err("frame end cannot be UNBOUNDED PRECEDING", l2);
             }
-            if fo & FRAMEOPTION_START_CURRENT_ROW != 0 && fo & FRAMEOPTION_END_OFFSET_PRECEDING != 0 {
-                return err("frame starting from current row cannot have preceding rows", l2);
+            if fo & FRAMEOPTION_START_CURRENT_ROW != 0 && fo & FRAMEOPTION_END_OFFSET_PRECEDING != 0
+            {
+                return err(
+                    "frame starting from current row cannot have preceding rows",
+                    l2,
+                );
             }
             if fo & FRAMEOPTION_START_OFFSET_FOLLOWING != 0
                 && fo & (FRAMEOPTION_END_OFFSET_PRECEDING | FRAMEOPTION_END_CURRENT_ROW) != 0
             {
-                return err("frame starting from following row cannot have preceding rows", l2);
+                return err(
+                    "frame starting from following row cannot have preceding rows",
+                    l2,
+                );
             }
             n1.frame_options = fo;
             n1.end_offset = n2.start_offset;
@@ -665,7 +681,9 @@ impl Parser<'_, '_> {
             let l1 = self.loc()?;
             let mut n = self.frame_bound()?;
             if n.frame_options & FRAMEOPTION_START_UNBOUNDED_FOLLOWING != 0 {
-                return Err(wins("frame start cannot be UNBOUNDED FOLLOWING").position(self.pos(l1)));
+                return Err(
+                    wins("frame start cannot be UNBOUNDED FOLLOWING").position(self.pos(l1))
+                );
             }
             if n.frame_options & FRAMEOPTION_START_OFFSET_FOLLOWING != 0 {
                 return Err(
