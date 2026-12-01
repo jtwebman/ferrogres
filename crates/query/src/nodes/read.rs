@@ -1,0 +1,588 @@
+//! `stringToNode` for expressions: src/backend/nodes/read.c (`pg_strtok`,
+//! `nodeRead`) and readfuncs.c / the generated `readfuncs.funcs.c` (field
+//! order). Stricter than upstream: field names are checked, and fields we
+//! don't keep must have the value [`super::out`] writes for them, so that
+//! reading then writing gives back the same text.
+
+use super::*;
+use errors::{PgError, Result, error, sqlstate};
+
+/// `stringToNode` of one expression.
+pub fn string_to_node(s: &str) -> Result<Expr> {
+    let mut r = Reader { s, pos: 0 };
+    let e = r.node()?.ok_or_else(|| r.bad())?;
+    r.end()?;
+    Ok(e)
+}
+
+/// `stringToNode` of a list of expressions (`pg_proc.proargdefaults`).
+pub fn string_to_list(s: &str) -> Result<Vec<Expr>> {
+    let mut r = Reader { s, pos: 0 };
+    let l = r.list(Reader::expr)?;
+    r.end()?;
+    Ok(l)
+}
+
+struct Reader<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+fn coercion_form(v: i32) -> Option<CoercionForm> {
+    Some(match v {
+        0 => CoercionForm::ExplicitCall,
+        1 => CoercionForm::ExplicitCast,
+        2 => CoercionForm::ImplicitCast,
+        3 => CoercionForm::SqlSyntax,
+        _ => return None,
+    })
+}
+
+fn sql_value_function_op(v: i32) -> Option<SqlValueFunctionOp> {
+    use SqlValueFunctionOp::*;
+    [
+        CurrentDate,
+        CurrentTime,
+        CurrentTimeN,
+        CurrentTimestamp,
+        CurrentTimestampN,
+        Localtime,
+        LocaltimeN,
+        Localtimestamp,
+        LocaltimestampN,
+        CurrentRole,
+        CurrentUser,
+        User,
+        SessionUser,
+        CurrentCatalog,
+        CurrentSchema,
+    ]
+    .get(usize::try_from(v).ok()?)
+    .copied()
+}
+
+impl<'a> Reader<'a> {
+    /// `badly formatted node string` at the current position.
+    fn bad(&self) -> PgError {
+        let rest = self.s.get(self.pos.saturating_sub(1)..).unwrap_or("");
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "badly formatted node string \"%.32s\"...", rest
+        )
+    }
+
+    /// `pg_strtok`: the next token, `None` at the end. `<>` comes back as is.
+    fn token(&mut self) -> Option<&'a str> {
+        let b = self.s.as_bytes();
+        while self.pos < b.len() && matches!(b[self.pos], b' ' | b'\n' | b'\t') {
+            self.pos += 1;
+        }
+        if self.pos >= b.len() {
+            return None;
+        }
+        let start = self.pos;
+        if matches!(b[self.pos], b'(' | b')' | b'{' | b'}') {
+            self.pos += 1;
+        } else {
+            while self.pos < b.len()
+                && !matches!(
+                    b[self.pos],
+                    b' ' | b'\n' | b'\t' | b'(' | b')' | b'{' | b'}'
+                )
+            {
+                self.pos += if b[self.pos] == b'\\' && self.pos + 1 < b.len() {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+        Some(&self.s[start..self.pos])
+    }
+
+    fn peek(&mut self) -> Option<&'a str> {
+        let save = self.pos;
+        let t = self.token();
+        self.pos = save;
+        t
+    }
+
+    fn expect(&mut self, want: &str) -> Result<()> {
+        match self.token() {
+            Some(t) if t == want => Ok(()),
+            _ => Err(self.bad()),
+        }
+    }
+
+    fn end(&mut self) -> Result<()> {
+        match self.token() {
+            None => Ok(()),
+            Some(_) => Err(self.bad()),
+        }
+    }
+
+    /// `:name value`: the value token.
+    fn field(&mut self, name: &str) -> Result<&'a str> {
+        match self.token() {
+            Some(t) if t.strip_prefix(':') == Some(name) => {}
+            _ => return Err(self.bad()),
+        }
+        self.token().ok_or_else(|| self.bad())
+    }
+
+    fn num<T: std::str::FromStr>(&mut self, name: &str) -> Result<T> {
+        let t = self.field(name)?;
+        t.parse().map_err(|_| self.bad())
+    }
+
+    fn oid(&mut self, name: &str) -> Result<Oid> {
+        self.num(name)
+    }
+
+    fn int(&mut self, name: &str) -> Result<i32> {
+        self.num(name)
+    }
+
+    fn boolean(&mut self, name: &str) -> Result<bool> {
+        match self.field(name)? {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(self.bad()),
+        }
+    }
+
+    /// A field we don't keep: it must hold `want`.
+    fn fixed(&mut self, name: &str, want: &str) -> Result<()> {
+        if self.field(name)? == want {
+            Ok(())
+        } else {
+            Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "node field %s other than %s is not supported yet", name, want
+            ))
+        }
+    }
+
+    fn location(&mut self) -> Result<Loc> {
+        Ok(Loc(self.int("location")?))
+    }
+
+    fn coercion_form(&mut self, name: &str) -> Result<CoercionForm> {
+        let v = self.int(name)?;
+        coercion_form(v).ok_or_else(|| self.bad())
+    }
+
+    /// `:name` followed by a node (or `<>`).
+    fn node_field(&mut self, name: &str) -> Result<Option<Expr>> {
+        match self.token() {
+            Some(t) if t.strip_prefix(':') == Some(name) => self.node(),
+            _ => Err(self.bad()),
+        }
+    }
+
+    fn expr_field(&mut self, name: &str) -> Result<Box<Expr>> {
+        let e = self.node_field(name)?.ok_or_else(|| self.bad())?;
+        Ok(Box::new(e))
+    }
+
+    /// `:name` followed by a list of nodes.
+    fn list_field<T>(&mut self, name: &str, f: fn(&mut Reader<'a>) -> Result<T>) -> Result<Vec<T>> {
+        match self.token() {
+            Some(t) if t.strip_prefix(':') == Some(name) => self.list(f),
+            _ => Err(self.bad()),
+        }
+    }
+
+    /// A list of nodes: `<>` (NIL) or `( {..} {..} )`.
+    fn list<T>(&mut self, f: fn(&mut Reader<'a>) -> Result<T>) -> Result<Vec<T>> {
+        match self.token() {
+            Some("<>") => return Ok(Vec::new()),
+            Some("(") => {}
+            _ => return Err(self.bad()),
+        }
+        let mut out = Vec::new();
+        while self.peek() != Some(")") {
+            out.push(f(self)?);
+        }
+        self.expect(")")?;
+        Ok(out)
+    }
+
+    /// A node that must be there.
+    fn expr(&mut self) -> Result<Expr> {
+        self.node()?.ok_or_else(|| self.bad())
+    }
+
+    /// `nodeRead` of `{NAME ...}` or `<>`.
+    fn node(&mut self) -> Result<Option<Expr>> {
+        match self.token() {
+            Some("<>") => return Ok(None),
+            Some("{") => {}
+            _ => return Err(self.bad()),
+        }
+        let name = self.token().ok_or_else(|| self.bad())?;
+        let e = self.parse_node(name)?;
+        self.expect("}")?;
+        Ok(Some(e))
+    }
+
+    fn case_when(&mut self) -> Result<CaseWhen> {
+        self.expect("{")?;
+        self.expect("CASEWHEN")?;
+        let w = CaseWhen {
+            expr: *self.expr_field("expr")?,
+            result: *self.expr_field("result")?,
+            location: self.location()?,
+        };
+        self.expect("}")?;
+        Ok(w)
+    }
+
+    /// `parseNodeString`: the fields of node `name`, up to its `}`.
+    fn parse_node(&mut self, name: &str) -> Result<Expr> {
+        Ok(match name {
+            "VAR" => {
+                let varno: usize = self.num("varno")?;
+                let varattno: i16 = self.num("varattno")?;
+                let vartype = self.oid("vartype")?;
+                let vartypmod = self.int("vartypmod")?;
+                let varcollid = self.oid("varcollid")?;
+                self.expect(":varnullingrels")?;
+                self.expect("(")?;
+                self.expect("b")?;
+                if self.token() != Some(")") {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "node field %s other than %s is not supported yet", "varnullingrels", "(b)"
+                    ));
+                }
+                self.fixed("varlevelsup", "0")?;
+                self.fixed("varreturningtype", "0")?;
+                self.fixed("varnosyn", &varno.to_string())?;
+                self.fixed("varattnosyn", &varattno.to_string())?;
+                Expr::Var(Var {
+                    varno,
+                    varattno,
+                    vartype,
+                    vartypmod,
+                    varcollid,
+                    location: self.location()?,
+                })
+            }
+            "CONST" => {
+                let consttype = self.oid("consttype")?;
+                let consttypmod = self.int("consttypmod")?;
+                let constcollid = self.oid("constcollid")?;
+                let constlen: i16 = self.num("constlen")?;
+                let byval = self.boolean("constbyval")?;
+                let isnull = self.boolean("constisnull")?;
+                let location = self.location()?;
+                self.expect(":constvalue")?;
+                let value = if isnull {
+                    self.expect("<>")?;
+                    if byval != matches!(constlen, 1 | 2 | 4 | 8) {
+                        return Err(self.bad());
+                    }
+                    None
+                } else {
+                    Some(self.datum(constlen, byval)?)
+                };
+                Expr::Const(Const {
+                    consttype,
+                    consttypmod,
+                    constcollid,
+                    constlen,
+                    value,
+                    location,
+                })
+            }
+            "FUNCEXPR" => Expr::Func(FuncExpr {
+                funcid: self.oid("funcid")?,
+                funcresulttype: self.oid("funcresulttype")?,
+                funcretset: self.boolean("funcretset")?,
+                funcvariadic: self.boolean("funcvariadic")?,
+                funcformat: self.coercion_form("funcformat")?,
+                funccollid: self.oid("funccollid")?,
+                inputcollid: self.oid("inputcollid")?,
+                args: self.list_field("args", Reader::expr)?,
+                location: self.location()?,
+            }),
+            "OPEXPR" | "DISTINCTEXPR" | "NULLIFEXPR" => Expr::Op(OpExpr {
+                kind: match name {
+                    "OPEXPR" => OpKind::Op,
+                    "DISTINCTEXPR" => OpKind::Distinct,
+                    _ => OpKind::NullIf,
+                },
+                opno: self.oid("opno")?,
+                opfuncid: self.oid("opfuncid")?,
+                opresulttype: self.oid("opresulttype")?,
+                opretset: self.boolean("opretset")?,
+                opcollid: self.oid("opcollid")?,
+                inputcollid: self.oid("inputcollid")?,
+                args: self.list_field("args", Reader::expr)?,
+                location: self.location()?,
+            }),
+            "SCALARARRAYOPEXPR" => {
+                let opno = self.oid("opno")?;
+                let opfuncid = self.oid("opfuncid")?;
+                self.fixed("hashfuncid", "0")?;
+                self.fixed("negfuncid", "0")?;
+                Expr::ScalarArrayOp(ScalarArrayOpExpr {
+                    opno,
+                    opfuncid,
+                    use_or: self.boolean("useOr")?,
+                    inputcollid: self.oid("inputcollid")?,
+                    args: self.list_field("args", Reader::expr)?,
+                    location: self.location()?,
+                })
+            }
+            "BOOLEXPR" => Expr::Bool(BoolExpr {
+                boolop: match self.field("boolop")? {
+                    "and" => BoolExprType::And,
+                    "or" => BoolExprType::Or,
+                    "not" => BoolExprType::Not,
+                    _ => return Err(self.bad()),
+                },
+                args: self.list_field("args", Reader::expr)?,
+                location: self.location()?,
+            }),
+            "RELABELTYPE" => Expr::Relabel(RelabelType {
+                arg: self.expr_field("arg")?,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+                relabelformat: self.coercion_form("relabelformat")?,
+                location: self.location()?,
+            }),
+            "COERCEVIAIO" => Expr::CoerceViaIO(CoerceViaIO {
+                arg: self.expr_field("arg")?,
+                resulttype: self.oid("resulttype")?,
+                resultcollid: self.oid("resultcollid")?,
+                coerceformat: self.coercion_form("coerceformat")?,
+                location: self.location()?,
+            }),
+            "ARRAYCOERCEEXPR" => Expr::ArrayCoerce(ArrayCoerceExpr {
+                arg: self.expr_field("arg")?,
+                elemexpr: self.expr_field("elemexpr")?,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+                coerceformat: self.coercion_form("coerceformat")?,
+                location: self.location()?,
+            }),
+            "CASEEXPR" => Expr::Case(CaseExpr {
+                casetype: self.oid("casetype")?,
+                casecollid: self.oid("casecollid")?,
+                arg: self.node_field("arg")?.map(Box::new),
+                args: self.list_field("args", Reader::case_when)?,
+                defresult: self.expr_field("defresult")?,
+                location: self.location()?,
+            }),
+            "CASETESTEXPR" => Expr::CaseTest(CaseTestExpr {
+                type_id: self.oid("typeId")?,
+                type_mod: self.int("typeMod")?,
+                collation: self.oid("collation")?,
+            }),
+            "COALESCEEXPR" => Expr::Coalesce(CoalesceExpr {
+                coalescetype: self.oid("coalescetype")?,
+                coalescecollid: self.oid("coalescecollid")?,
+                args: self.list_field("args", Reader::expr)?,
+                location: self.location()?,
+            }),
+            "ARRAYEXPR" => {
+                let a = ArrayExpr {
+                    array_typeid: self.oid("array_typeid")?,
+                    array_collid: self.oid("array_collid")?,
+                    element_typeid: self.oid("element_typeid")?,
+                    elements: self.list_field("elements", Reader::expr)?,
+                    multidims: self.boolean("multidims")?,
+                    location: Loc(-1),
+                };
+                self.int("list_start")?;
+                self.int("list_end")?;
+                Expr::Array(ArrayExpr {
+                    location: self.location()?,
+                    ..a
+                })
+            }
+            "NULLTEST" => Expr::NullTest(NullTest {
+                arg: self.expr_field("arg")?,
+                nulltesttype: match self.int("nulltesttype")? {
+                    0 => NullTestType::IsNull,
+                    1 => NullTestType::IsNotNull,
+                    _ => return Err(self.bad()),
+                },
+                argisrow: self.boolean("argisrow")?,
+                location: self.location()?,
+            }),
+            "BOOLEANTEST" => Expr::BooleanTest(BooleanTest {
+                arg: self.expr_field("arg")?,
+                booltesttype: {
+                    use BoolTestType::*;
+                    let v = self.int("booltesttype")?;
+                    *[
+                        IsTrue,
+                        IsNotTrue,
+                        IsFalse,
+                        IsNotFalse,
+                        IsUnknown,
+                        IsNotUnknown,
+                    ]
+                    .get(usize::try_from(v).map_err(|_| self.bad())?)
+                    .ok_or_else(|| self.bad())?
+                },
+                location: self.location()?,
+            }),
+            "COERCETODOMAIN" => Expr::CoerceToDomain(CoerceToDomain {
+                arg: self.expr_field("arg")?,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+                coercionformat: self.coercion_form("coercionformat")?,
+                location: self.location()?,
+            }),
+            "COERCETODOMAINVALUE" => Expr::CoerceToDomainValue(CoerceToDomainValue {
+                type_id: self.oid("typeId")?,
+                type_mod: self.int("typeMod")?,
+                collation: self.oid("collation")?,
+                location: self.location()?,
+            }),
+            "SQLVALUEFUNCTION" => Expr::SqlValueFunction(SqlValueFunction {
+                op: {
+                    let v = self.int("op")?;
+                    sql_value_function_op(v).ok_or_else(|| self.bad())?
+                },
+                typ: self.oid("type")?,
+                typmod: self.int("typmod")?,
+                location: self.location()?,
+            }),
+            "NEXTVALUEEXPR" => Expr::NextValue(NextValueExpr {
+                seqid: self.oid("seqid")?,
+                type_id: self.oid("typeId")?,
+            }),
+            _ => {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "node type %s is not supported yet", name
+                ));
+            }
+        })
+    }
+
+    /// `readDatum`: `len [ b b ... ]`. By-value: always 8 bytes (a
+    /// `Datum`), of which the low `constlen` are the value.
+    fn datum(&mut self, constlen: i16, byval: bool) -> Result<Datum> {
+        let len: usize = self
+            .token()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| self.bad())?;
+        self.expect("[")?;
+        let n = if byval { 8 } else { len };
+        let mut bytes = Vec::with_capacity(n);
+        for _ in 0..n {
+            // Signed or unsigned, depending on the writer's `char`.
+            let v: i32 = self
+                .token()
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| self.bad())?;
+            bytes.push(v as u8);
+        }
+        self.expect("]")?;
+        if byval {
+            if !matches!(constlen, 1 | 2 | 4 | 8) || len != constlen as usize {
+                return Err(self.bad());
+            }
+            let mut w = [0u8; 8];
+            w[..len].copy_from_slice(&bytes[..len]);
+            return Ok(Datum::ByVal(u64::from_le_bytes(w)));
+        }
+        match constlen {
+            -1 => {
+                // A plain 4-byte varlena header (the only kind in a Const).
+                let hdr = bytes
+                    .get(..4)
+                    .map(|h| u32::from_le_bytes(h.try_into().unwrap()))
+                    .ok_or_else(|| self.bad())?;
+                if hdr & 3 != 0 || (hdr >> 2) as usize != len {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "compressed or short varlena constants are not supported yet"
+                    ));
+                }
+                Ok(Datum::from_bytes(&bytes[4..]))
+            }
+            -2 => match bytes.split_last() {
+                Some((0, s)) => Ok(Datum::from_bytes(s)),
+                _ => Err(self.bad()),
+            },
+            n if n > 0 && n as usize == len => Ok(Datum::from_bytes(bytes)),
+            _ => Err(self.bad()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::out::{list_to_string, node_to_string};
+    use super::*;
+
+    /// Read then write gives back the input.
+    fn round_trip(s: &str) {
+        let e = string_to_node(s).unwrap_or_else(|e| panic!("{s}: {}", e.message.render()));
+        assert_eq!(node_to_string(&e), s);
+    }
+
+    #[test]
+    fn stock_texts_round_trip() {
+        // From a stock 19 cluster (pg_attrdef, pg_constraint).
+        round_trip(
+            "{OPEXPR :opno 551 :opfuncid 177 :opresulttype 23 :opretset false :opcollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ 1 0 0 0 0 0 0 0 ]} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ 2 0 0 0 0 0 0 0 ]}) :location -1}",
+        );
+        round_trip(
+            "{CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1 :constvalue 5 [ 20 0 0 0 120 ]}",
+        );
+        round_trip(
+            "{FUNCEXPR :funcid 1299 :funcresulttype 1184 :funcretset false :funcvariadic false :funcformat 0 :funccollid 0 :inputcollid 0 :args <> :location -1}",
+        );
+        round_trip(
+            "{FUNCEXPR :funcid 314 :funcresulttype 21 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ -3 -1 -1 -1 -1 -1 -1 -1 ]}) :location -1}",
+        );
+        round_trip(
+            "{FUNCEXPR :funcid 406 :funcresulttype 25 :funcretset false :funcvariadic false :funcformat 2 :funccollid 950 :inputcollid 950 :args ({SQLVALUEFUNCTION :op 10 :type 19 :typmod -1 :location -1}) :location -1}",
+        );
+        round_trip(
+            "{SCALARARRAYOPEXPR :opno 98 :opfuncid 67 :hashfuncid 0 :negfuncid 0 :useOr true :inputcollid 100 :args ({RELABELTYPE :arg {COERCETODOMAINVALUE :typeId 1043 :typeMod 7 :collation 100 :location -1} :resulttype 25 :resulttypmod -1 :resultcollid 100 :relabelformat 2 :location -1} {ARRAYCOERCEEXPR :arg {ARRAYEXPR :array_typeid 1015 :array_collid 100 :element_typeid 1043 :elements ({CONST :consttype 1043 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1 :constvalue 7 [ 28 0 0 0 89 69 83 ]} {CONST :consttype 1043 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1 :constvalue 6 [ 24 0 0 0 78 79 ]}) :multidims false :list_start -1 :list_end -1 :location -1} :elemexpr {RELABELTYPE :arg {CASETESTEXPR :typeId 1043 :typeMod -1 :collation 0} :resulttype 25 :resulttypmod -1 :resultcollid 100 :relabelformat 2 :location -1} :resulttype 1009 :resulttypmod -1 :resultcollid 100 :coerceformat 2 :location -1}) :location -1}",
+        );
+        round_trip(
+            "{CASEEXPR :casetype 23 :casecollid 0 :arg <> :args ({CASEWHEN :expr {NULLTEST :arg {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull true :location -1 :constvalue <>} :nulltesttype 0 :argisrow false :location -1} :result {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ 1 0 0 0 0 0 0 0 ]} :location -1}) :defresult {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull true :location -1 :constvalue <>} :location -1}",
+        );
+        round_trip(
+            "{BOOLEXPR :boolop and :args ({VAR :varno 1 :varattno 1 :vartype 16 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 1 :location -1} {BOOLEANTEST :arg {VAR :varno 1 :varattno 2 :vartype 16 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 2 :location -1} :booltesttype 2 :location -1}) :location -1}",
+        );
+        round_trip(
+            "{CONST :consttype 19 :consttypmod -1 :constcollid 950 :constlen 64 :constbyval false :constisnull false :location -1 :constvalue 64 [ 110 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ]}",
+        );
+        let l = "({CONST :consttype 701 :consttypmod -1 :constcollid 0 :constlen 8 :constbyval true :constisnull false :location -1 :constvalue 8 [ 0 0 0 0 0 0 0 0 ]} {CONST :consttype 701 :consttypmod -1 :constcollid 0 :constlen 8 :constbyval true :constisnull false :location -1 :constvalue 8 [ 0 0 0 0 0 0 -16 63 ]})";
+        let v = string_to_list(l).unwrap();
+        assert_eq!(v[1], {
+            let Expr::Const(c) = &v[1] else { panic!() };
+            assert_eq!(c.value.as_ref().unwrap().as_f64(), 1.0);
+            v[1].clone()
+        });
+        assert_eq!(list_to_string(&v), l);
+    }
+
+    #[test]
+    fn errors() {
+        let e = string_to_node("{AGGREF :aggfnoid 1}").unwrap_err();
+        assert_eq!(e.message.render(), "node type AGGREF is not supported yet");
+        let e = string_to_node("{CONST :consttype}").unwrap_err();
+        assert!(
+            e.message
+                .render()
+                .starts_with("badly formatted node string")
+        );
+        assert!(string_to_node("").is_err());
+        assert!(string_to_node("{CASETESTEXPR :typeId 1 :typeMod -1 :collation 0} x").is_err());
+    }
+}

@@ -168,7 +168,16 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         },
         Expr::CaseTest(_) => ExprState::CaseTest,
         Expr::Coalesce(k) => ExprState::Coalesce(all(&k.args)?),
-        Expr::Array(_) => return Err(crate::analyze::not_supported("array values")),
+        Expr::Array(_) | Expr::ArrayCoerce(_) => {
+            return Err(crate::analyze::not_supported("array values"));
+        }
+        Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
+            return Err(crate::analyze::not_supported("domains"));
+        }
+        Expr::SqlValueFunction(_) => {
+            return Err(crate::analyze::not_supported("this SQL function"));
+        }
+        Expr::NextValue(_) => return Err(crate::analyze::not_supported("sequences")),
         Expr::NullTest(n) => {
             ExprState::NullTest(Box::new(c(&n.arg)?), n.nulltesttype == NullTestType::IsNull)
         }

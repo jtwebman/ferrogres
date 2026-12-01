@@ -12,6 +12,7 @@
 
 mod clause;
 mod coerce;
+pub(crate) mod collate;
 mod expr;
 mod func;
 mod modify;
@@ -81,6 +82,11 @@ impl<'a> Cx<'a> {
     /// `ISCOMPLEX`: a composite (row) type.
     pub fn is_complex(&self, t: Oid) -> bool {
         self.cat.typ(t).is_some_and(|t| t.typrelid != 0)
+    }
+
+    /// `type_is_rowtype` (domains over composites aside).
+    pub fn type_is_rowtype(&self, t: Oid) -> bool {
+        t == catalog::pseudo::RECORD || self.is_complex(t)
     }
 
     /// `type_is_array_domain`.
@@ -245,6 +251,7 @@ pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Quer
         fromlist: ps.joinlist,
         quals,
     };
+    collate::assign_query_collations(cx.cat, &mut q);
     Ok(q)
 }
 
@@ -288,6 +295,7 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
         coltypes.push(t);
         coltypmods.push(typmod.unwrap_or(-1));
     }
+    let colcolls = values_collations(cx, &mut lists);
     let colnames: Vec<String> = (1..=ncols).map(|i| format!("column{i}")).collect();
     let rti = ps.add_rte(RangeTblEntry {
         kind: RteKind::Values {
@@ -302,7 +310,15 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
         },
     });
     let columns: Vec<Option<Expr>> = (0..ncols)
-        .map(|i| Some(var(rti, i as i16 + 1, coltypes[i], coltypmods[i])))
+        .map(|i| {
+            Some(var(
+                rti,
+                i as i16 + 1,
+                coltypes[i],
+                coltypmods[i],
+                colcolls[i],
+            ))
+        })
         .collect();
     ps.joinlist.push(JoinNode::Rel(rti));
     ps.namespace.push(NsItem {
@@ -333,6 +349,7 @@ fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
         fromlist: ps.joinlist,
         quals: None,
     };
+    collate::assign_query_collations(cx.cat, &mut q);
     Ok(q)
 }
 
@@ -411,6 +428,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 }
                 let coltypes: Vec<Oid> = lists[0].iter().map(Expr::typ).collect();
                 let coltypmods: Vec<i32> = lists[0].iter().map(Expr::typmod).collect();
+                let colcolls = values_collations(cx, &mut lists);
                 let n = coltypes.len();
                 let rti = ps.add_rte(RangeTblEntry {
                     kind: RteKind::Values {
@@ -426,7 +444,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
                 });
                 ps.joinlist.push(JoinNode::Rel(rti));
                 let vars = (0..n)
-                    .map(|i| var(rti, i as i16 + 1, coltypes[i], coltypmods[i]))
+                    .map(|i| var(rti, i as i16 + 1, coltypes[i], coltypmods[i], colcolls[i]))
                     .collect();
                 ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
             }
@@ -438,7 +456,13 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
             let mut vars = Vec::new();
             for (i, te) in sub.target_list.iter().filter(|t| !t.resjunk).enumerate() {
                 colnames.push(te.resname.clone().unwrap_or_default());
-                let mut v = var(0, i as i16 + 1, te.expr.typ(), te.expr.typmod());
+                let mut v = var(
+                    0,
+                    i as i16 + 1,
+                    te.expr.typ(),
+                    te.expr.typmod(),
+                    te.expr.collation(),
+                );
                 if let Expr::Var(v) = &mut v {
                     v.location = Loc(te.expr.location());
                 }
@@ -490,6 +514,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         fromlist: ps.joinlist,
         quals: None,
     };
+    collate::assign_query_collations(cx.cat, &mut q);
     Ok(q)
 }
 
@@ -571,12 +596,19 @@ impl ParseState<'_> {
     }
 }
 
-pub(crate) fn var(varno: usize, varattno: i16, vartype: Oid, vartypmod: i32) -> Expr {
+pub(crate) fn var(
+    varno: usize,
+    varattno: i16,
+    vartype: Oid,
+    vartypmod: i32,
+    varcollid: Oid,
+) -> Expr {
     Expr::Var(Var {
         varno,
         varattno,
         vartype,
         vartypmod,
+        varcollid,
         location: Loc(-1),
     })
 }
@@ -585,10 +617,23 @@ pub(crate) fn null_const(t: Oid) -> Expr {
     Expr::Const(Const {
         consttype: t,
         consttypmod: -1,
+        constcollid: 0,
         constlen: -2,
         value: None,
         location: Loc(-1),
     })
+}
+
+/// Assign collations in each VALUES row; the columns' common collations.
+fn values_collations(cx: &Cx, lists: &mut [Vec<Expr>]) -> Vec<Oid> {
+    for l in lists.iter_mut() {
+        for e in l.iter_mut() {
+            collate::assign_expr_collations(cx.cat, e);
+        }
+    }
+    (0..lists.first().map_or(0, Vec::len))
+        .map(|i| collate::common_collation(&lists.iter().map(|l| &l[i]).collect::<Vec<_>>()))
+        .collect()
 }
 
 /// Input function call at analysis time (`stringTypeDatum`).

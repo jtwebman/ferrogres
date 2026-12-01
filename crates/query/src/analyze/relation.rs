@@ -114,7 +114,10 @@ impl ParseState<'_> {
         let rtindex = self.rtable.len() + 1;
         let columns = attrs
             .iter()
-            .map(|a| (!a.attisdropped).then(|| var(rtindex, a.attnum, a.atttypid, a.atttypmod)))
+            .map(|a| {
+                (!a.attisdropped)
+                    .then(|| var(rtindex, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            })
             .collect();
         let eref = Alias {
             aliasname,
@@ -197,7 +200,7 @@ impl ParseState<'_> {
                 unreachable!()
             };
             let a = self.cx.cat.attribute(relid, attnum).unwrap();
-            var(ns.rtindex, attnum, a.atttypid, a.atttypmod)
+            var(ns.rtindex, attnum, a.atttypid, a.atttypmod, a.attcollation)
         };
         match &mut e {
             Expr::Var(v) => v.location = Loc(location),

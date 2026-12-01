@@ -383,6 +383,8 @@ impl Cx<'_> {
             opfuncid: o.oprcode,
             opresulttype: rettype,
             opretset: retset,
+            opcollid: 0,
+            inputcollid: 0,
             args,
             location: Loc(location),
         })
@@ -468,6 +470,7 @@ impl Cx<'_> {
             opno: o.oid,
             opfuncid: o.oprcode,
             use_or,
+            inputcollid: 0,
             args,
             location: Loc(location),
         }))
@@ -754,8 +757,10 @@ impl Cx<'_> {
             let loc = elements[0].location();
             fargs.push(Expr::Array(ArrayExpr {
                 array_typeid: a,
+                array_collid: 0,
                 element_typeid: vatype,
                 elements,
+                multidims: false,
                 location: Loc(loc),
             }));
         }
@@ -768,6 +773,8 @@ impl Cx<'_> {
             funcretset: retset,
             funcvariadic: false,
             funcformat: fc.funcformat,
+            funccollid: 0,
+            inputcollid: 0,
             args: fargs,
             location: Loc(location),
         }))

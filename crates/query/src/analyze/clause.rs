@@ -73,6 +73,7 @@ impl ParseState<'_> {
                             i as i16 + 1,
                             te.expr.typ(),
                             te.expr.typmod(),
+                            te.expr.collation(),
                         ))
                     })
                     .collect();
@@ -304,11 +305,16 @@ impl ParseState<'_> {
             JoinType::Inner if !matches!(l, Expr::Var(_)) && matches!(r, Expr::Var(_)) => r,
             JoinType::Inner | JoinType::Left => l,
             JoinType::Right => r,
-            JoinType::Full => Expr::Coalesce(CoalesceExpr {
-                coalescetype: outtype,
-                args: vec![l, r],
-                location: Loc(-1),
-            }),
+            JoinType::Full => {
+                let mut e = Expr::Coalesce(CoalesceExpr {
+                    coalescetype: outtype,
+                    coalescecollid: 0,
+                    args: vec![l, r],
+                    location: Loc(-1),
+                });
+                super::collate::assign_expr_collations(self.cx.cat, &mut e);
+                e
+            }
         })
     }
 

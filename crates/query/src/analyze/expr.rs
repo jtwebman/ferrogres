@@ -69,6 +69,7 @@ impl ParseState<'_> {
                     .collect::<Result<_>>()?;
                 Ok(Expr::Coalesce(CoalesceExpr {
                     coalescetype: t,
+                    coalescecollid: 0,
                     args,
                     location: Loc(c.location),
                 }))
@@ -76,6 +77,7 @@ impl ParseState<'_> {
             Node::NullTest(t) => {
                 let arg = self.transform_expr(&t.arg)?;
                 Ok(Expr::NullTest(NullTest {
+                    argisrow: self.cx.type_is_rowtype(arg.typ()),
                     arg: Box::new(arg),
                     nulltesttype: t.nulltesttype,
                     location: Loc(t.location),
@@ -130,6 +132,7 @@ impl ParseState<'_> {
             Ok(Expr::Const(Const {
                 consttype: t,
                 consttypmod: -1,
+                constcollid: 0,
                 constlen: len,
                 value: Some(v),
                 location: loc,
@@ -139,6 +142,7 @@ impl ParseState<'_> {
             None => Ok(Expr::Const(Const {
                 consttype: UNKNOWN,
                 consttypmod: -1,
+                constcollid: 0,
                 constlen: -2,
                 value: None,
                 location: loc,
@@ -294,6 +298,7 @@ impl ParseState<'_> {
                 let nulltest = |ps: &mut Self, arg: &Node| -> Result<Expr> {
                     let e = ps.transform_expr(arg)?;
                     Ok(Expr::NullTest(NullTest {
+                        argisrow: ps.cx.type_is_rowtype(e.typ()),
                         arg: Box::new(e),
                         nulltesttype: if not {
                             ast::NullTestType::IsNull
@@ -445,8 +450,10 @@ impl ParseState<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 let arr = Expr::Array(ArrayExpr {
                     array_typeid: array,
+                    array_collid: 0,
                     element_typeid: scalar,
                     elements,
+                    multidims: false,
                     location: Loc(-1),
                 });
                 result = Some(self.cx.make_scalar_array_op(
@@ -495,10 +502,15 @@ impl ParseState<'_> {
                     .coerce_to_common_type(arg.take().unwrap(), TEXT, "CASE")?,
             );
         }
+        // Collations of the test expression first, for the placeholder.
+        if let Some(a) = &mut arg {
+            super::collate::assign_expr_collations(self.cx.cat, a);
+        }
         let placeholder = arg.as_ref().map(|a| {
             Expr::CaseTest(CaseTestExpr {
                 type_id: a.typ(),
                 type_mod: a.typmod(),
+                collation: a.collation(),
             })
         });
         let mut whens = Vec::new();
@@ -535,6 +547,7 @@ impl ParseState<'_> {
         }
         Ok(Expr::Case(CaseExpr {
             casetype: t,
+            casecollid: 0,
             arg: arg.map(Box::new),
             args: whens,
             defresult: Box::new(defresult),

@@ -2,10 +2,21 @@
 //! `primnodes.h` (expressions), `parsenodes.h` (`Query`, `RangeTblEntry`,
 //! `TargetEntry`, `SortGroupClause`) and `plannodes.h` (plans). Only the
 //! fields we use are here; add upstream's as features need them.
+//! Expressions read from and write to `nodeToString` text ([`read`],
+//! [`out`]), the format of `pg_attrdef.adbin` and the other
+//! `pg_node_tree` catalog columns.
 
-use parser::ast::{BoolExprType, BoolTestType, CoercionForm, JoinType, NullTestType};
+pub mod out;
+pub mod read;
+
+use parser::ast::{
+    BoolExprType, BoolTestType, CoercionForm, JoinType, NullTestType, SqlValueFunctionOp,
+};
 use storage::Oid;
 use types::Datum;
+
+/// `C_COLLATION_OID`: the collation of `name` values.
+pub const C_COLLATION_OID: Oid = 950;
 
 /// A byte offset into the query text, -1 if unknown. Compares equal to
 /// every other location, like `equal()` ignoring location fields
@@ -20,7 +31,9 @@ impl PartialEq for Loc {
     }
 }
 
-/// An expression after parse analysis (`Expr *`).
+/// An expression after parse analysis (`Expr *`). Collation fields are
+/// filled in by `analyze::collate` (parse_collate.c) at the end of each
+/// statement's analysis; until then they are 0.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Var(Var),
@@ -32,12 +45,17 @@ pub enum Expr {
     Bool(BoolExpr),
     Relabel(RelabelType),
     CoerceViaIO(CoerceViaIO),
+    ArrayCoerce(ArrayCoerceExpr),
     Case(CaseExpr),
     CaseTest(CaseTestExpr),
     Coalesce(CoalesceExpr),
     Array(ArrayExpr),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
+    CoerceToDomain(CoerceToDomain),
+    CoerceToDomainValue(CoerceToDomainValue),
+    SqlValueFunction(SqlValueFunction),
+    NextValue(NextValueExpr),
 }
 
 /// A column of a range table entry. `varattno` < 0 is a system column.
@@ -48,6 +66,7 @@ pub struct Var {
     pub varattno: i16,
     pub vartype: Oid,
     pub vartypmod: i32,
+    pub varcollid: Oid,
     pub location: Loc,
 }
 
@@ -55,6 +74,7 @@ pub struct Var {
 pub struct Const {
     pub consttype: Oid,
     pub consttypmod: i32,
+    pub constcollid: Oid,
     /// `typlen` (-2 for `unknown` literals, which hold the C string bytes).
     pub constlen: i16,
     /// `None` is NULL.
@@ -69,6 +89,10 @@ pub struct FuncExpr {
     pub funcretset: bool,
     pub funcvariadic: bool,
     pub funcformat: CoercionForm,
+    pub funccollid: Oid,
+    pub inputcollid: Oid,
+    /// The arguments given; defaults are added at execution (upstream:
+    /// at plan time, `expand_function_arguments`).
     pub args: Vec<Expr>,
     pub location: Loc,
 }
@@ -89,6 +113,8 @@ pub struct OpExpr {
     pub opfuncid: Oid,
     pub opresulttype: Oid,
     pub opretset: bool,
+    pub opcollid: Oid,
+    pub inputcollid: Oid,
     pub args: Vec<Expr>,
     pub location: Loc,
 }
@@ -99,6 +125,7 @@ pub struct ScalarArrayOpExpr {
     pub opno: Oid,
     pub opfuncid: Oid,
     pub use_or: bool,
+    pub inputcollid: Oid,
     pub args: Vec<Expr>,
     pub location: Loc,
 }
@@ -115,6 +142,7 @@ pub struct RelabelType {
     pub arg: Box<Expr>,
     pub resulttype: Oid,
     pub resulttypmod: i32,
+    pub resultcollid: Oid,
     pub relabelformat: CoercionForm,
     pub location: Loc,
 }
@@ -123,6 +151,19 @@ pub struct RelabelType {
 pub struct CoerceViaIO {
     pub arg: Box<Expr>,
     pub resulttype: Oid,
+    pub resultcollid: Oid,
+    pub coerceformat: CoercionForm,
+    pub location: Loc,
+}
+
+/// Apply `elemexpr` (over a `CaseTestExpr`) to each element of an array.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayCoerceExpr {
+    pub arg: Box<Expr>,
+    pub elemexpr: Box<Expr>,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub resultcollid: Oid,
     pub coerceformat: CoercionForm,
     pub location: Loc,
 }
@@ -137,22 +178,26 @@ pub struct CaseWhen {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaseExpr {
     pub casetype: Oid,
+    pub casecollid: Oid,
     pub arg: Option<Box<Expr>>,
     pub args: Vec<CaseWhen>,
     pub defresult: Box<Expr>,
     pub location: Loc,
 }
 
-/// The value of `CaseExpr.arg` inside its WHEN tests.
+/// The value of `CaseExpr.arg` inside its WHEN tests (or the element in
+/// `ArrayCoerceExpr.elemexpr`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaseTestExpr {
     pub type_id: Oid,
     pub type_mod: i32,
+    pub collation: Oid,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoalesceExpr {
     pub coalescetype: Oid,
+    pub coalescecollid: Oid,
     pub args: Vec<Expr>,
     pub location: Loc,
 }
@@ -160,8 +205,10 @@ pub struct CoalesceExpr {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayExpr {
     pub array_typeid: Oid,
+    pub array_collid: Oid,
     pub element_typeid: Oid,
     pub elements: Vec<Expr>,
+    pub multidims: bool,
     pub location: Loc,
 }
 
@@ -169,6 +216,7 @@ pub struct ArrayExpr {
 pub struct NullTest {
     pub arg: Box<Expr>,
     pub nulltesttype: NullTestType,
+    pub argisrow: bool,
     pub location: Loc,
 }
 
@@ -177,6 +225,41 @@ pub struct BooleanTest {
     pub arg: Box<Expr>,
     pub booltesttype: BoolTestType,
     pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoerceToDomain {
+    pub arg: Box<Expr>,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub resultcollid: Oid,
+    pub coercionformat: CoercionForm,
+    pub location: Loc,
+}
+
+/// `VALUE` in a domain's CHECK constraint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoerceToDomainValue {
+    pub type_id: Oid,
+    pub type_mod: i32,
+    pub collation: Oid,
+    pub location: Loc,
+}
+
+/// `CURRENT_DATE`, `CURRENT_USER`, ...
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlValueFunction {
+    pub op: SqlValueFunctionOp,
+    pub typ: Oid,
+    pub typmod: i32,
+    pub location: Loc,
+}
+
+/// `nextval()` of an identity column's sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextValueExpr {
+    pub seqid: Oid,
+    pub type_id: Oid,
 }
 
 impl Expr {
@@ -192,10 +275,15 @@ impl Expr {
             }
             Expr::Relabel(r) => r.resulttype,
             Expr::CoerceViaIO(c) => c.resulttype,
+            Expr::ArrayCoerce(c) => c.resulttype,
             Expr::Case(c) => c.casetype,
             Expr::CaseTest(c) => c.type_id,
             Expr::Coalesce(c) => c.coalescetype,
             Expr::Array(a) => a.array_typeid,
+            Expr::CoerceToDomain(c) => c.resulttype,
+            Expr::CoerceToDomainValue(c) => c.type_id,
+            Expr::SqlValueFunction(f) => f.typ,
+            Expr::NextValue(n) => n.type_id,
         }
     }
 
@@ -218,6 +306,7 @@ impl Expr {
                 _ => -1,
             },
             Expr::Relabel(r) => r.resulttypmod,
+            Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::CaseTest(c) => c.type_mod,
             Expr::Case(c) => {
                 let t = c.defresult.typmod();
@@ -238,7 +327,37 @@ impl Expr {
                     -1
                 }
             }
+            Expr::CoerceToDomain(c) => c.resulttypmod,
+            Expr::CoerceToDomainValue(c) => c.type_mod,
+            Expr::SqlValueFunction(f) => f.typmod,
             _ => -1,
+        }
+    }
+
+    /// `exprCollation` (nodeFuncs.c).
+    pub fn collation(&self) -> Oid {
+        match self {
+            Expr::Var(v) => v.varcollid,
+            Expr::Const(c) => c.constcollid,
+            Expr::Func(f) => f.funccollid,
+            Expr::Op(o) => o.opcollid,
+            Expr::ScalarArrayOp(_)
+            | Expr::Bool(_)
+            | Expr::NullTest(_)
+            | Expr::BooleanTest(_)
+            | Expr::NextValue(_) => 0,
+            Expr::Relabel(r) => r.resultcollid,
+            Expr::CoerceViaIO(c) => c.resultcollid,
+            Expr::ArrayCoerce(c) => c.resultcollid,
+            Expr::Case(c) => c.casecollid,
+            Expr::CaseTest(c) => c.collation,
+            Expr::Coalesce(c) => c.coalescecollid,
+            Expr::Array(a) => a.array_collid,
+            Expr::CoerceToDomain(c) => c.resultcollid,
+            Expr::CoerceToDomainValue(c) => c.collation,
+            // Only the `name` ones have a collation.
+            Expr::SqlValueFunction(f) if f.typ == types::typoid::NAME => C_COLLATION_OID,
+            Expr::SqlValueFunction(_) => 0,
         }
     }
 
@@ -263,25 +382,35 @@ impl Expr {
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
             Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
             Expr::CoerceViaIO(c) => leftmost(c.location.0, c.arg.location()),
+            Expr::ArrayCoerce(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Case(c) => c.location.0,
-            Expr::CaseTest(_) => -1,
+            Expr::CaseTest(_) | Expr::NextValue(_) => -1,
             Expr::Coalesce(c) => c.location.0,
             Expr::Array(a) => a.location.0,
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
+            Expr::CoerceToDomain(c) => leftmost(c.location.0, c.arg.location()),
+            Expr::CoerceToDomainValue(c) => c.location.0,
+            Expr::SqlValueFunction(f) => f.location.0,
         }
     }
 
     /// The direct sub-expressions.
     pub fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Var(_) | Expr::Const(_) | Expr::CaseTest(_) => vec![],
+            Expr::Var(_)
+            | Expr::Const(_)
+            | Expr::CaseTest(_)
+            | Expr::CoerceToDomainValue(_)
+            | Expr::SqlValueFunction(_)
+            | Expr::NextValue(_) => vec![],
             Expr::Func(f) => f.args.iter().collect(),
             Expr::Op(o) => o.args.iter().collect(),
             Expr::ScalarArrayOp(o) => o.args.iter().collect(),
             Expr::Bool(b) => b.args.iter().collect(),
             Expr::Relabel(r) => vec![&r.arg],
             Expr::CoerceViaIO(c) => vec![&c.arg],
+            Expr::ArrayCoerce(c) => vec![&c.arg, &c.elemexpr],
             Expr::Case(c) => {
                 let mut v: Vec<&Expr> = c.arg.iter().map(|a| &**a).collect();
                 for w in &c.args {
@@ -295,6 +424,7 @@ impl Expr {
             Expr::Array(a) => a.elements.iter().collect(),
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
+            Expr::CoerceToDomain(c) => vec![&c.arg],
         }
     }
 

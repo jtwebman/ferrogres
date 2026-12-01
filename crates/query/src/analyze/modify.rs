@@ -138,7 +138,7 @@ impl ParseState<'_> {
                 } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
                     e.clone()
                 } else {
-                    var(rti, a.attnum, a.atttypid, a.atttypmod)
+                    var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
                 };
                 TargetEntry {
                     expr,
@@ -152,7 +152,7 @@ impl ParseState<'_> {
             })
             .collect();
         tl.push(TargetEntry {
-            expr: var(rti, -1, TID, -1),
+            expr: var(rti, -1, TID, -1, 0),
             resno: tl.len() as i16 + 1,
             resname: Some("ctid".into()),
             ressortgroupref: 0,
@@ -249,6 +249,7 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         fromlist: ps.joinlist,
         quals,
     };
+    super::collate::assign_query_collations(cx.cat, &mut q);
     Ok(q)
 }
 
@@ -271,5 +272,6 @@ pub(crate) fn transform_delete_stmt(cx: &super::Cx, stmt: &ast::DeleteStmt) -> R
         fromlist: ps.joinlist,
         quals,
     };
+    super::collate::assign_query_collations(cx.cat, &mut q);
     Ok(q)
 }

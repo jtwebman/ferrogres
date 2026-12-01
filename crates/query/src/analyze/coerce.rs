@@ -244,6 +244,7 @@ impl Cx<'_> {
             return Ok(Expr::Const(Const {
                 consttype: base,
                 consttypmod: input_typmod,
+                constcollid: self.cat.typ(base).map_or(0, |t| t.typcollation),
                 constlen: self.typlen(base),
                 value,
                 location: con.location,
@@ -298,6 +299,7 @@ impl Cx<'_> {
                     args.push(Expr::Const(Const {
                         consttype: INT4,
                         consttypmod: -1,
+                        constcollid: 0,
                         constlen: 4,
                         value: Some(types::Datum::from_i32(typmod)),
                         location: Loc(-1),
@@ -307,6 +309,7 @@ impl Cx<'_> {
                     args.push(Expr::Const(Const {
                         consttype: BOOL,
                         consttypmod: -1,
+                        constcollid: 0,
                         constlen: 1,
                         value: Some(types::Datum::from_bool(cc == CoercionContext::Explicit)),
                         location: Loc(-1),
@@ -318,6 +321,8 @@ impl Cx<'_> {
                     funcretset: false,
                     funcvariadic: false,
                     funcformat: cformat,
+                    funccollid: 0,
+                    inputcollid: 0,
                     args,
                     location: Loc(location),
                 }))
@@ -325,6 +330,7 @@ impl Cx<'_> {
             Path::ViaIO => Ok(Expr::CoerceViaIO(CoerceViaIO {
                 arg: Box::new(node),
                 resulttype: target,
+                resultcollid: 0,
                 coerceformat: cformat,
                 location: Loc(location),
             })),
@@ -954,6 +960,7 @@ fn relabel(node: Expr, t: Oid, typmod: i32, cformat: CoercionForm, location: i32
         arg: Box::new(node),
         resulttype: t,
         resulttypmod: typmod,
+        resultcollid: 0,
         relabelformat: cformat,
         location: Loc(location),
     })
