@@ -2197,7 +2197,11 @@ pub(crate) fn create_table_as(
     ctx.xact.command_counter_increment()?;
     let Some(plan) = plan else {
         // (ExecuteQuery reports the empty scan of its portal)
-        let tag = if executed.is_some() { "SELECT 0" } else { "CREATE TABLE AS" };
+        let tag = if executed.is_some() {
+            "SELECT 0"
+        } else {
+            "CREATE TABLE AS"
+        };
         return Ok((tag.into(), Some(snap)));
     };
     let p = Prepared {

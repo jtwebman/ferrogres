@@ -145,3 +145,65 @@ ROLLBACK;
 EXECUTE q19;
 DEALLOCATE ALL;
 SELECT name FROM pg_prepared_statements;
+
+-- run-time partition pruning of prepared statements (partition_prune.sql
+-- PREPARE cases, EXPLAIN without ANALYZE)
+set plan_cache_mode = force_generic_plan;
+create table ab (a int not null, b int not null) partition by list (a);
+create table ab_a2 partition of ab for values in(2) partition by list (b);
+create table ab_a2_b1 partition of ab_a2 for values in (1);
+create table ab_a2_b2 partition of ab_a2 for values in (2);
+create table ab_a2_b3 partition of ab_a2 for values in (3);
+create table ab_a1 partition of ab for values in(1) partition by list (b);
+create table ab_a1_b1 partition of ab_a1 for values in (1);
+create table ab_a1_b2 partition of ab_a1 for values in (2);
+create table ab_a1_b3 partition of ab_a1 for values in (3);
+create table ab_a3 partition of ab for values in(3) partition by list (b);
+create table ab_a3_b1 partition of ab_a3 for values in (1);
+create table ab_a3_b2 partition of ab_a3 for values in (2);
+create table ab_a3_b3 partition of ab_a3 for values in (3);
+insert into ab select a, b from generate_series(1, 3) a, generate_series(1, 3) b;
+prepare ab_q1 (int, int, int) as
+select * from ab where a between $1 and $2 and b <= $3;
+explain (costs off) execute ab_q1 (2, 2, 3);
+explain (costs off) execute ab_q1 (1, 2, 3);
+execute ab_q1 (2, 2, 3);
+deallocate ab_q1;
+-- after optimizer pruning
+prepare ab_q1 (int, int) as
+select a from ab where a between $1 and $2 and b < 3;
+explain (costs off) execute ab_q1 (2, 2);
+explain (costs off) execute ab_q1 (2, 4);
+execute ab_q1 (2, 4);
+create table listp (a int, b int) partition by list (a);
+create table listp_1 partition of listp for values in(1) partition by list (b);
+create table listp_1_1 partition of listp_1 for values in(1);
+create table listp_2 partition of listp for values in(2) partition by list (b);
+create table listp_2_1 partition of listp_2 for values in(2);
+prepare q1 (int,int) as select * from listp where b in ($1,$2);
+explain (costs off) execute q1 (1,1);
+explain (costs off) execute q1 (2,2);
+explain (costs off) execute q1 (0,0);
+set plan_cache_mode = force_custom_plan;
+explain (costs off) execute q1 (1,1);
+reset plan_cache_mode;
+
+-- the extended protocol shares the statement map (psql \parse, \bind_named)
+SELECT $1::int + 1 AS r \parse s1
+\bind_named s1 41 \g
+EXECUTE s1(1);
+SELECT name, statement, parameter_types, result_types, from_sql FROM pg_prepared_statements ORDER BY name;
+\parse s1
+SELECT 2 AS two \parse s2
+\bind_named s2 \g
+PREPARE s3(int) AS SELECT $1 * 2 AS dbl;
+\bind_named s3 21 \g
+DEALLOCATE s1;
+\bind_named s1 1 \g
+\bind_named s3 abc \g
+SELECT $1, $2::text \parse s4
+\bind_named s4 7 x \g
+select * from ab where a = $1 and b = $2 \parse s5
+\bind_named s5 2 3 \g
+EXPLAIN (costs off) EXECUTE s5(2, 3);
+DEALLOCATE ALL;

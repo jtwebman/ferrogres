@@ -212,12 +212,14 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             stmt_location: 0,
             stmt_len: 0,
         };
-        (std::rc::Rc::new(crate::prepare(sql, &raw, ctx)?), Vec::new())
+        (
+            std::rc::Rc::new(crate::prepare(sql, &raw, ctx)?),
+            Vec::new(),
+        )
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());
-    let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
-    ex.ext_params = ext;
+    let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.out.begin();
     ex.out.open_group("Query", None, true);
@@ -455,7 +457,19 @@ impl std::ops::DerefMut for Ex<'_> {
 }
 
 impl<'a> Ex<'a> {
+    #[allow(dead_code)]
     fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &'a Opts, cp: Params) -> Ex<'a> {
+        Self::with_params(ctx, p, opts, cp, Vec::new())
+    }
+
+    /// [`new`](Self::new) for a plan whose external Params have values.
+    fn with_params(
+        ctx: &'a QueryCtx,
+        p: &'a Planned,
+        opts: &'a Opts,
+        cp: Params,
+        ext_params: Vec<Option<types::Datum>>,
+    ) -> Ex<'a> {
         let mut e = Estimator::new(ctx.catalog, ctx.xact.cluster(), cp);
         e.ctes = p
             .ctes
@@ -484,7 +498,7 @@ impl<'a> Ex<'a> {
             printed: HashSet::new(),
             windows: HashMap::new(),
             ctx,
-            ext_params: Vec::new(),
+            ext_params,
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));

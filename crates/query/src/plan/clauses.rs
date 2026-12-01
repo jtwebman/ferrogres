@@ -36,11 +36,7 @@ pub(crate) fn fold_query(cx: &ExecCx, q: &mut Query) -> Result<()> {
 
 /// [`fold_query`] with the external Params replaced by the constants
 /// `bound` (a custom plan of a prepared statement: `PARAM_FLAG_CONST`).
-pub(crate) fn fold_query_bound(
-    cx: &ExecCx,
-    q: &mut Query,
-    bound: &[Option<Datum>],
-) -> Result<()> {
+pub(crate) fn fold_query_bound(cx: &ExecCx, q: &mut Query, bound: &[Option<Datum>]) -> Result<()> {
     Ece {
         cx,
         case_val: None,
@@ -403,9 +399,13 @@ impl Ece<'_, '_> {
             | Expr::SubPlan(_) => e,
             // eval_const_expressions_mutator T_Param with PARAM_FLAG_CONST
             Expr::Param(p) => match self.bound.and_then(|b| b.get(p.paramid.wrapping_sub(1))) {
-                Some(v) if p.paramkind == ParamKind::Extern => {
-                    make_const(self.cat(), p.paramtype, p.paramtypmod, p.paramcollid, v.clone())
-                }
+                Some(v) if p.paramkind == ParamKind::Extern => make_const(
+                    self.cat(),
+                    p.paramtype,
+                    p.paramtypmod,
+                    p.paramcollid,
+                    v.clone(),
+                ),
                 _ => Expr::Param(p),
             },
             Expr::CaseTest(_) => self.case_val.clone().unwrap_or(e),

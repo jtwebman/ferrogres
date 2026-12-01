@@ -392,6 +392,35 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     prepare_with(sql, stmt, ctx, false)
 }
 
+/// [`prepare_for_bind`] for a statement with `$n` parameters: `given` are
+/// the types the client declared (0 = unspecified); the types they ended
+/// up with come back (`exec_parse_message`, `parse_analyze_varparams`).
+pub fn prepare_for_bind_params(
+    sql: &str,
+    stmt: &RawStmt,
+    ctx: &QueryCtx,
+    given: &[Oid],
+) -> Result<(Prepared, Vec<Oid>)> {
+    let unknown = exec::typeio::oid::UNKNOWN;
+    let pp = analyze::ParseParams {
+        types: RefCell::new(
+            given
+                .iter()
+                .map(|&t| if t == 0 { unknown } else { t })
+                .collect(),
+        ),
+        variable: true,
+    };
+    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None)?;
+    Ok((p, pp.types.into_inner()))
+}
+
+/// The input of a Bind parameter in text format.
+pub fn bind_param(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<types::Datum> {
+    let cx = copy::bare_cx(ctx);
+    typeio::input(&cx.io, typ, text, -1)
+}
+
 /// [`prepare`] for the extended protocol's Parse: analysis errors are
 /// raised, planning's are kept for Bind ([`Prepared::check_planned`]).
 pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
@@ -538,9 +567,18 @@ pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    execute_ext(p, ctx, &[])
+}
+
+/// [`execute`] of a plan with external Params, whose values are `ext`.
+pub fn execute_ext(
+    p: &Prepared,
+    ctx: &QueryCtx,
+    ext: &[Option<types::Datum>],
+) -> Result<QueryResult> {
     let mut rows = Vec::new();
     let mut notices = Vec::new();
-    let tag = execute_with(p, ctx, &mut |r, n| {
+    let tag = execute_params(p, ctx, ext, &mut |r, n| {
         rows.push(r);
         notices.extend(n);
         Ok(())

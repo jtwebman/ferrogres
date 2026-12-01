@@ -134,24 +134,28 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
     // planning errors (constant folding) wait for EXECUTE
     let p = crate::prepare_full(sql, &raw, ctx, true, Some(&pp), None)?;
     let types = pp.types.into_inner();
-    if let Some(i) = types.iter().position(|&t| t == 0 || t == crate::exec::typeio::oid::UNKNOWN) {
+    if let Some(i) = types
+        .iter()
+        .position(|&t| t == 0 || t == crate::exec::typeio::oid::UNKNOWN)
+    {
         return Err(error!(
             sqlstate::INDETERMINATE_DATATYPE,
             "could not determine data type of parameter $%d",
             i + 1
         ));
     }
+    let p = Rc::new(p);
     let mut e = PreparedStmt::new(
         sql.into(),
         Some(Rc::new(raw)),
         types,
         p.columns().map(<[Column]>::to_vec),
-        None,
+        Some(p.clone()),
     );
     e.from_sql = true;
     e.prepare_time = ctx.dt.stmt_start;
     if let Some(cat) = catalog_arc(ctx) {
-        *e.cache.generic.borrow_mut() = Some((cat, Rc::new(p)));
+        *e.cache.generic.borrow_mut() = Some((cat, p));
     }
     let mut map = ctx.session.prepared.borrow_mut();
     if map.contains_key(&s.name) {
@@ -215,10 +219,7 @@ fn evaluate_params(
                 )
             })?;
         assign_expr_collations(ctx.catalog, &mut e);
-        let st = match compile(ctx.catalog, &e, &Layout::new()) {
-            Ok(st) => st,
-            Err(err) => return Err(err),
-        };
+        let st = compile(ctx.catalog, &e, &Layout::new())?;
         vals.push(st.eval(&[], &bare, None)?);
     }
     Ok(vals)

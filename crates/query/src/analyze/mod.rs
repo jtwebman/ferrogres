@@ -172,7 +172,12 @@ impl ParseParams {
 }
 
 impl ParamHooks for ParseParams {
-    fn post_column_ref(&self, _: &Cx, _: &ast::ColumnRef, _: Option<&Expr>) -> Result<Option<Expr>> {
+    fn post_column_ref(
+        &self,
+        _: &Cx,
+        _: &ast::ColumnRef,
+        _: Option<&Expr>,
+    ) -> Result<Option<Expr>> {
         Ok(None)
     }
 
@@ -205,7 +210,10 @@ impl ParamHooks for ParseParams {
         let mut types = self.types.borrow_mut();
         let Some(pt) = types.get_mut(n - 1) else {
             return Err(cx.pos(
-                error!(sqlstate::UNDEFINED_PARAMETER, "there is no parameter $%d", n),
+                error!(
+                    sqlstate::UNDEFINED_PARAMETER,
+                    "there is no parameter $%d", n
+                ),
                 param.location.0,
             ));
         };

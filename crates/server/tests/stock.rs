@@ -2416,9 +2416,5 @@ fn prepare() {
             && a.contains("wrong number of parameters for prepared statement"),
         "stock:\n{a}"
     );
-    if let Ok(d) = std::env::var("DUMP") {
-        std::fs::write(format!("{d}/stock.out"), &a).unwrap();
-        std::fs::write(format!("{d}/ours.out"), &b).unwrap();
-    }
     assert!(a == b, "prepare.sql: {}", first_diff(&a, &b));
 }

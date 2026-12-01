@@ -46,6 +46,8 @@ fn unknown(p: &Prepared) -> bool {
 pub struct Portal {
     stmt: Prepared,
     formats: Vec<i16>,
+    /// The values of the statement's `$n`.
+    params: Vec<Option<types::Datum>>,
     /// Command tag and rows not sent yet, once it ran (Execute with a row limit).
     ran: Option<(String, VecDeque<Row>)>,
     done: bool,
@@ -391,6 +393,7 @@ impl Session {
     fn stream_plan(
         &mut self,
         p: &query::Prepared,
+        ext: &[Option<types::Datum>],
         formats: &[i16],
         desc: bool,
         out: &mut Vec<u8>,
@@ -404,7 +407,7 @@ impl Session {
         let mut desc = desc;
         let mut count = 0;
         let (tag, rest) = self.with_query_ctx(|ctx| {
-            query::execute_with(p, ctx, &mut |row, notices| {
+            query::execute_params(p, ctx, ext, &mut |row, notices| {
                 // RAISE in PL code queues on the session.
                 for n in notices.into_iter().chain(ctx.session.notices.take()) {
                     if n.severity >= min || n.severity == Severity::Info {
@@ -605,7 +608,7 @@ impl Session {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }
-                self.stream_plan(&p, &[], !described, out, io)?.0
+                self.stream_plan(&p, &[], &[], !described, out, io)?.0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
@@ -815,8 +818,12 @@ impl Session {
     }
 
     /// `PortalRun` of a planned statement.
-    fn run_plan(&mut self, p: &query::Prepared) -> Result<Done, PgError> {
-        let r = self.with_query_ctx(|ctx| query::execute(p, ctx))?;
+    fn run_plan(
+        &mut self,
+        p: &query::Prepared,
+        ext: &[Option<types::Datum>],
+    ) -> Result<Done, PgError> {
+        let r = self.with_query_ctx(|ctx| query::execute_ext(p, ctx, ext))?;
         self.notices.extend(r.notices);
         let rows = r
             .rows
@@ -1282,7 +1289,7 @@ impl Session {
         out: &mut Vec<u8>,
         name: Vec<u8>,
         query: &[u8],
-        param_types: Vec<u32>,
+        mut param_types: Vec<u32>,
     ) -> Result<(), PgError> {
         self.start_xact_command();
         if name.is_empty() {
@@ -1309,7 +1316,10 @@ impl Session {
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, planning's from Bind.
-                let p = self.with_query_ctx(|ctx| query::prepare_for_bind(sql, raw, ctx))?;
+                let (p, types) = self.with_query_ctx(|ctx| {
+                    query::prepare_for_bind_params(sql, raw, ctx, &param_types)
+                })?;
+                param_types = types;
                 self.notices.extend(p.take_notices());
                 result = p.columns().map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
@@ -1327,8 +1337,7 @@ impl Session {
             if map.contains_key(&key) {
                 return Err(error!(
                     sqlstate::DUPLICATE_PSTATEMENT,
-                    "prepared statement \"%s\" already exists",
-                    key
+                    "prepared statement \"%s\" already exists", key
                 ));
             }
             entry.prepare_time = self.xact.stmt_start;
@@ -1348,9 +1357,10 @@ impl Session {
         portal: Vec<u8>,
         statement: &[u8],
         param_formats: &[i16],
-        nparams: usize,
+        values: &[Option<Vec<u8>>],
         result_formats: Vec<i16>,
     ) -> Result<(), PgError> {
+        let nparams = values.len();
         let p = self.prepared(statement)?;
         self.start_xact_command();
         if param_formats.len() > 1 && param_formats.len() != nparams {
@@ -1406,12 +1416,51 @@ impl Session {
         {
             self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
         }
+        // ponytail: text-format parameters only; a Bind always uses the
+        // generic plan (stock plans custom for the first five).
+        let mut params = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            if format(param_formats, i) != 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "binary parameters are not supported yet"
+                ));
+            }
+            params.push(match v {
+                None => None,
+                Some(b) => {
+                    let t = p.param_types.get(i).copied().unwrap_or(0);
+                    // BindParamCbData: the value stays hidden by default
+                    // (log_parameter_max_length_on_error = 0)
+                    let at = |mut e: PgError| {
+                        e.context = Some(if portal.is_empty() {
+                            errors::Msg {
+                                id: "unnamed portal parameter $%d = %s",
+                                args: errors::args![(i + 1) as i32, "'...'"],
+                            }
+                        } else {
+                            errors::Msg {
+                                id: "portal \"%s\" parameter $%d = %s",
+                                args: errors::args![lossy(&portal), (i + 1) as i32, "'...'"],
+                            }
+                        });
+                        e
+                    };
+                    let s = utf8(b).map_err(at)?;
+                    Some(
+                        self.with_query_ctx(|ctx| query::bind_param(ctx, t, s))
+                            .map_err(at)?,
+                    )
+                }
+            });
+        }
         let generation = self.xact.generation;
         self.portals.insert(
             portal,
             Portal {
                 stmt: p,
                 formats: result_formats,
+                params,
                 ran: None,
                 done: false,
                 generation,
@@ -1479,6 +1528,7 @@ impl Session {
         };
         let (done, started) = (portal.done, portal.ran.is_some());
         let (plan, formats) = (portal.stmt.plan.clone(), portal.formats.clone());
+        let ext = portal.params.clone();
         let sql = portal.stmt.sql.clone();
         self.start_xact_command();
         if self.xact.is_aborted() && !is_exit(&raw.stmt) {
@@ -1499,11 +1549,11 @@ impl Session {
                 // buffers the rest in the portal (resuming a live executor
                 // needs a self-referential Node), memory O(result).
                 Some(p) if max_rows <= 0 => {
-                    let (d, n) = self.stream_plan(p, &formats, false, out, io)?;
+                    let (d, n) = self.stream_plan(p, &ext, &formats, false, out, io)?;
                     streamed = Some(n);
                     d
                 }
-                Some(p) => self.run_plan(p)?,
+                Some(p) => self.run_plan(p, &ext)?,
                 None => self.execute(&sql, &raw.stmt)?,
             };
             self.send_notices(out);
