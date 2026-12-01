@@ -2,7 +2,7 @@
 -- composite, shell), ALTER TYPE ... ADD/RENAME VALUE, DROP TYPE. Compared
 -- with stock statement by statement (catalog rows through regtype/regproc
 -- casts, so OIDs don't show). `/* folded */`: stock raises the error while
--- folding constants, before RowDescription (P1-25); the test leaves these out.
+-- folding constants, before RowDescription (P1-25).
 
 -- ranges: literals, constructors, canonicalization
 select '[1,5)'::int4range, '(1,5]'::int4range, '[1,5]'::int4range, '(1,5)'::int4range;

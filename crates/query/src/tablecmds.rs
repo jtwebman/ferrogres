@@ -1820,6 +1820,7 @@ pub(crate) fn create_table_as(
         plan,
         columns: None,
         notices: Default::default(),
+        plan_error: None,
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);

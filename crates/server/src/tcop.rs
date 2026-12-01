@@ -1187,8 +1187,8 @@ impl Session {
                 result = self
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
             } else if query::handles(&raw.stmt) {
-                // Analysis errors come from Parse, as in stock.
-                let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                // Analysis errors come from Parse, planning's from Bind.
+                let p = self.with_query_ctx(|ctx| query::prepare_for_bind(sql, raw, ctx))?;
                 self.notices.extend(p.take_notices());
                 result = p.columns().map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
@@ -1273,6 +1273,9 @@ impl Session {
                 result_formats.len(),
                 cols.len()
             ));
+        }
+        if let Some(plan) = &p.plan {
+            plan.check_planned()?;
         }
         // PortalStart runs ExecutorStart (which checks permissions) for
         // plain SELECTs; other statements start at Execute.

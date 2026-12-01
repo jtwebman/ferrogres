@@ -323,12 +323,21 @@ pub struct Prepared {
     columns: Option<Vec<Column>>,
     /// WARNINGs from analysis, reported by the first execution.
     notices: RefCell<Vec<PgError>>,
+    /// The error constant folding raised, for [`prepare_for_bind`]'s
+    /// caller to report at Bind (`plan` is then of the unfolded query).
+    plan_error: Option<PgError>,
 }
 
 impl Prepared {
     /// The analysis WARNINGs not yet reported (stock raises them in Parse).
     pub fn take_notices(&self) -> Vec<PgError> {
         self.notices.take()
+    }
+
+    /// Planning's error, which stock raises at Bind (planning happens
+    /// there in the extended protocol).
+    pub fn check_planned(&self) -> Result<()> {
+        self.plan_error.clone().map_or(Ok(()), Err)
     }
 
     /// The RowDescription fields, `None` if it returns no rows.
@@ -355,6 +364,16 @@ pub fn handles(stmt: &Stmt) -> bool {
 
 /// Analyze and plan `stmt`, which came from the query string `sql`.
 pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
+    prepare_with(sql, stmt, ctx, false)
+}
+
+/// [`prepare`] for the extended protocol's Parse: analysis errors are
+/// raised, planning's are kept for Bind ([`Prepared::check_planned`]).
+pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
+    prepare_with(sql, stmt, ctx, true)
+}
+
+fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
@@ -369,7 +388,13 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
     inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
-    plan::clauses::fold_query(&copy::bare_cx(ctx), &mut query)?;
+    let mut folded = query.clone();
+    let mut plan_error = None;
+    match plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded) {
+        Ok(()) => query = folded,
+        Err(e) if defer => plan_error = Some(e),
+        Err(e) => return Err(e),
+    }
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
     let tl = match query.command_type {
@@ -400,6 +425,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         perms,
         columns,
         notices: RefCell::new(warnings),
+        plan_error,
     })
 }
 
