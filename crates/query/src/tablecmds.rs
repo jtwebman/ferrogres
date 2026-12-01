@@ -308,6 +308,10 @@ struct Altered<'a> {
     verify_not_null: bool,
     /// New column values for phase 3: (attnum, expression on the old row).
     newvals: Vec<(i16, Expr)>,
+    /// Commands go on to inheritance children (no ONLY).
+    recurse: bool,
+    /// This table is a child the parent's command recursed to.
+    recursing: bool,
 }
 
 /// `alter_table_type_to_string`.
@@ -353,6 +357,52 @@ pub(crate) fn alter_table(
     ctx: &QueryCtx,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    alter_table_rec(cx, stmt, ctx, notices, false)
+}
+
+/// `cmd` on inheritance child `child` of the table being altered
+/// (ATExecAddColumn's and ATExecDropColumn's recursion): the catalogs
+/// after it. It goes on to the child's own children.
+fn recurse_child(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    child: Oid,
+    cmd: ast::AlterTableCmd,
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let r = cat.rel(child).unwrap();
+    let stmt = ast::AlterTableStmt {
+        relation: ast::RangeVar {
+            catalogname: None,
+            schemaname: cat.namespace(r.relnamespace).map(|n| n.nspname.clone()),
+            relname: r.relname.clone(),
+            inh: true,
+            relpersistence: r.relpersistence,
+            alias: None,
+            location: -1,
+        },
+        cmds: vec![cmd],
+        objtype: ObjectType::Table,
+        missing_ok: false,
+    };
+    let ccx = Cx {
+        cat,
+        sp: cx.sp,
+        sql: cx.sql,
+        params: None,
+    };
+    Ok(alter_table_rec(&ccx, &stmt, ctx, notices, true)?.unwrap_or_else(|| copy(cat)))
+}
+
+/// [`alter_table`]; `recursing`: on an inheritance child, for its parent.
+fn alter_table_rec(
+    cx: &Cx,
+    stmt: &ast::AlterTableStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+    recursing: bool,
+) -> Result<Option<CatalogSnapshot>> {
     let Some(relid) = alter_target(cx, ctx, &stmt.relation, stmt.missing_ok)? else {
         skip_notice(notices, &stmt.relation.relname);
         return Ok(None);
@@ -386,6 +436,17 @@ pub(crate) fn alter_table(
             .detail(relkind_detail(rel.relkind), vec![]));
         }
         let col = cmd.name.as_deref().unwrap_or_default();
+        // ponytail: these don't recurse to inheritance children yet.
+        let is_nn = matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull);
+        if (matches!(cmd.subtype, T::AlterColumnType | T::SetNotNull | T::DropNotNull)
+            || (cmd.subtype == T::AddConstraint && is_nn))
+            && !cat.inheritance_children(relid).is_empty()
+        {
+            return Err(not_supported(match cmd.subtype {
+                T::AlterColumnType => "ALTER COLUMN TYPE of a table with inheritance children",
+                _ => "NOT NULL changes on a table with inheritance children",
+            }));
+        }
         let (pass, w) = match cmd.subtype {
             T::AddColumn => {
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
@@ -446,6 +507,13 @@ pub(crate) fn alter_table(
                     return Err(not_supported("this ALTER COLUMN TYPE"));
                 };
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                if !recursing && cat.attribute(relid, attnum).is_some_and(|a| a.attinhcount > 0) {
+                    let e = error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "cannot alter inherited column \"%s\"", col
+                    );
+                    return Err(ps.pos(e, def.location));
+                }
                 (
                     ALTER_TYPE,
                     Work::AlterType {
@@ -495,6 +563,8 @@ pub(crate) fn alter_table(
         rewrite: false,
         verify_not_null: false,
         newvals: Vec::new(),
+        recurse: stmt.relation.inh,
+        recursing,
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -684,6 +754,44 @@ fn exec_cmd<'a>(
     };
     match w {
         Work::AddColumn { def, if_not_exists } => {
+            // A child that has the column already: one more parent.
+            if tab.recursing
+                && let Some(a) = (tab.cur.attribute_by_name(relid, &def.colname))
+                    .filter(|a| a.attnum > 0)
+                    .cloned()
+            {
+                let pcx = Cx {
+                    cat: &tab.cur,
+                    sp: cx.sp,
+                    sql: cx.sql,
+                    params: None,
+                };
+                let (c, _) =
+                    crate::utility::column_def(&mut ParseState::new(&pcx), def, &relname, true)?;
+                if c.typid != a.atttypid || c.typmod != a.atttypmod {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "child table \"%s\" has different type for column \"%s\"",
+                        &relname,
+                        &def.colname
+                    ));
+                }
+                tab.cur = (tab.cur).set_column_inheritance(
+                    x,
+                    relid,
+                    a.attnum,
+                    a.attinhcount + 1,
+                    a.attislocal,
+                )?;
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "merging definition of column \"%s\" for child \"%s\"",
+                    &def.colname,
+                    &relname
+                ));
+                return Ok(());
+            }
             // check_for_column_name_collision
             if let Some(a) = tab.cur.attribute_by_name(relid, &def.colname) {
                 if a.attnum <= 0 {
@@ -743,9 +851,28 @@ fn exec_cmd<'a>(
                         .and_then(|r| r.into_iter().next().flatten());
                 }
             }
+            let children = tab.cur.inheritance_children(relid);
+            if !children.is_empty() && !tab.recurse {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "column must be added to child tables too"
+                ));
+            }
+            if tab.recursing {
+                (col.inhcount, col.is_local) = (1, false);
+            }
             let not_null = col.not_null;
             let (attnum, next) = tab.cur.add_column(x, relid, &col, missing.clone())?;
             tab.cur = next;
+            for child in children {
+                let cmd = ast::AlterTableCmd {
+                    subtype: T::AddColumn,
+                    def: Some(Node::ColumnDef(Box::new(def.clone()))),
+                    ..Default::default()
+                };
+                ctx.xact.command_counter_increment()?;
+                tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+            }
             if let Some(e) = default_expr {
                 tab.newvals.push((attnum, e));
             }
@@ -809,6 +936,19 @@ fn exec_cmd<'a>(
             tab.cur =
                 tab.cur
                     .set_default(x, relid, attnum, adbin.as_deref().map(|b| (b, &deps[..])))?;
+            // ATSimpleRecursion
+            if tab.recurse {
+                for child in tab.cur.inheritance_children(relid) {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::ColumnDefault,
+                        name: Some(col.to_string()),
+                        def: raw.cloned(),
+                        ..Default::default()
+                    };
+                    ctx.xact.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
+            }
         }
         Work::DropNotNull(col) => {
             let a = (tab.cur.attributes(relid).iter())
@@ -816,6 +956,16 @@ fn exec_cmd<'a>(
                 .ok_or_else(|| no_column(col))?;
             if !a.attnotnull {
                 return Ok(());
+            }
+            if let Some(k) = tab.cur.not_null_constraint(relid, a.attnum)
+                && k.coninhcount > 0
+            {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop inherited constraint \"%s\" of relation \"%s\"",
+                    &k.conname,
+                    &relname
+                ));
             }
             let attnum = find(&tab.cur, col)?;
             tab.cur = tab.cur.drop_not_null(x, relid, attnum, false)?;
@@ -843,6 +993,31 @@ fn exec_cmd<'a>(
                     "cannot drop system column \"%s\"", col
                 ));
             }
+            if a.attinhcount > 0 && !tab.recursing {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "cannot drop inherited column \"%s\"", col
+                ));
+            }
+            // The children's column goes too if this was its only source.
+            for child in tab.cur.inheritance_children(relid) {
+                let Some(ca) = tab.cur.attribute_by_name(child, col).cloned() else {
+                    continue;
+                };
+                ctx.xact.command_counter_increment()?;
+                tab.cur = if tab.recurse && ca.attinhcount == 1 && !ca.attislocal {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::DropColumn,
+                        name: Some(col.to_string()),
+                        ..Default::default()
+                    };
+                    recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?
+                } else {
+                    let local = ca.attislocal || !tab.recurse;
+                    (tab.cur).set_column_inheritance(x, child, ca.attnum, ca.attinhcount - 1, local)?
+                };
+            }
+            ctx.xact.command_counter_increment()?;
             tab.cur = tab.cur.drop_column(x, relid, a.attnum)?;
         }
         Work::AlterType {
@@ -1110,6 +1285,48 @@ pub(crate) fn rename(
         ));
     }
     let old = stmt.subname.as_deref().unwrap_or_default();
+    // renameatt_internal's recursion: the inheritors first, each
+    // expecting the column from as many parents as it has in the set.
+    let mut cur: Option<CatalogSnapshot> = None;
+    if rv.inh {
+        let members = cat.find_all_inheritors(relid);
+        for &child in &members[1..] {
+            let parents = cat.inheritance_parents(child);
+            let n = parents.iter().filter(|p| members.contains(p)).count() as i16;
+            let c = cur.as_ref().unwrap_or(cat);
+            let next = rename_att(c, ctx, child, old, &stmt.newname, n)?;
+            ctx.xact.command_counter_increment()?;
+            cur = Some(next);
+        }
+    } else if !cat.inheritance_children(relid).is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "inherited column \"%s\" must be renamed in child tables too", old
+        ));
+    }
+    Ok(Some(rename_att(
+        cur.as_ref().unwrap_or(cat),
+        ctx,
+        relid,
+        old,
+        &stmt.newname,
+        0,
+    )?))
+}
+
+/// One table's part of `renameatt_internal`.
+fn rename_att(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    old: &str,
+    new: &str,
+    expected_parents: i16,
+) -> Result<CatalogSnapshot> {
+    let rel = cat.rel(relid).unwrap();
+    if !ctx.superuser && rel.relowner != ctx.role {
+        return Err(not_owner(rel.relkind, &rel.relname));
+    }
     let Some(a) = (cat.attributes(relid).iter()).find(|a| a.attname == old && !a.attisdropped)
     else {
         return Err(error!(
@@ -1123,25 +1340,26 @@ pub(crate) fn rename(
             "cannot rename system column \"%s\"", old
         ));
     }
-    if let Some(b) = cat.attribute_by_name(relid, &stmt.newname) {
+    if a.attinhcount > expected_parents {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "cannot rename inherited column \"%s\"", old
+        ));
+    }
+    if let Some(b) = cat.attribute_by_name(relid, new) {
         return Err(if b.attnum <= 0 {
             error!(
                 sqlstate::DUPLICATE_COLUMN,
-                "column name \"%s\" conflicts with a system column name", &stmt.newname
+                "column name \"%s\" conflicts with a system column name", new
             )
         } else {
             error!(
                 sqlstate::DUPLICATE_COLUMN,
-                "column \"%s\" of relation \"%s\" already exists", &stmt.newname, &rel.relname
+                "column \"%s\" of relation \"%s\" already exists", new, &rel.relname
             )
         });
     }
-    Ok(Some(cat.rename_column(
-        ctx.xact,
-        relid,
-        a.attnum,
-        &stmt.newname,
-    )?))
+    cat.rename_column(ctx.xact, relid, a.attnum, new)
 }
 
 pub(crate) fn set_schema(

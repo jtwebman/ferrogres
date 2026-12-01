@@ -109,6 +109,46 @@ create table ic5 (b text, a int not null) inherits (ip);
 select attname, attnum, attislocal, attinhcount from pg_attribute where attrelid = 'ic5'::regclass and attnum > 0 order by attnum;
 drop table ip;
 drop table ip, ic5, ic;
+-- ALTER TABLE on inheritance trees: ADD/DROP COLUMN, RENAME, DEFAULT recurse
+CREATE TABLE inht1 (a int, b int);
+CREATE TABLE inhs1 (b int, c int);
+CREATE TABLE inhts (d int) INHERITS (inht1, inhs1);
+ALTER TABLE inht1 RENAME a TO aa;
+ALTER TABLE inht1 RENAME b TO bb;
+ALTER TABLE inhts RENAME aa TO aaa;
+ALTER TABLE inhts RENAME d TO dd;
+ALTER TABLE ONLY inht1 RENAME aa TO x;
+select attrelid::regclass, attname, attnum from pg_attribute where attrelid in ('inht1'::regclass, 'inhts'::regclass) and attnum > 0 order by 1, 3;
+DROP TABLE inhts;
+CREATE TABLE inhta ();
+CREATE TABLE inhtb () INHERITS (inhta);
+CREATE TABLE inhtc () INHERITS (inhtb);
+CREATE TABLE inhtd () INHERITS (inhta, inhtb, inhtc);
+ALTER TABLE inhta ADD COLUMN i int, ADD COLUMN j bigint DEFAULT 1;
+select attrelid::regclass, attname, attnum, attislocal, attinhcount from pg_attribute
+  where attrelid in ('inhta'::regclass, 'inhtb'::regclass, 'inhtc'::regclass, 'inhtd'::regclass) and attnum > 0 order by 1, 3;
+insert into inhtd (i) values (5);
+select * from inhta;
+ALTER TABLE ONLY inhta ADD COLUMN k int;
+ALTER TABLE inhtd DROP COLUMN j;
+ALTER TABLE inhta ALTER COLUMN i SET DEFAULT 7;
+insert into inhtc default values;
+select tableoid::regclass, * from inhta order by 1;
+ALTER TABLE inhta DROP COLUMN j;
+select attrelid::regclass, attname, attnum, attisdropped, attinhcount from pg_attribute
+  where attrelid in ('inhta'::regclass, 'inhtd'::regclass) and attnum > 0 order by 1, 3;
+create table inhtl (q int);
+alter table inhtl inherit inhtb;
+alter table inhtl add column i int, add column x int;
+alter table inhtl inherit inhtb;
+alter table inhtl drop column x;
+alter table only inhta drop column i;
+select attrelid::regclass, attname, attislocal, attinhcount from pg_attribute
+  where attrelid in ('inhtb'::regclass, 'inhtl'::regclass) and attname = 'i' order by 1;
+alter table inhtl drop column i;
+alter table inhtl no inherit inhtb;
+alter table inhtl drop column i;
+DROP TABLE inhta, inhtb, inhtc, inhtd, inhtl;
 -- EXPLAIN: an Append over the member tables, named after the parent
 explain select * from person;
 explain (costs off) select * from only person;

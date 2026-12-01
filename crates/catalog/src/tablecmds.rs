@@ -319,6 +319,28 @@ impl CatalogSnapshot {
         Ok(Some(CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// A column's `attinhcount` and `attislocal`.
+    pub fn set_column_inheritance(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        inhcount: i16,
+        islocal: bool,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum == attnum,
+            |_, e| {
+                e.set("attinhcount", int2(inhcount));
+                e.set("attislocal", boolean(islocal));
+            },
+        )?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     // --- temp namespaces ---
 
     /// `InitTempTableNamespace` for proc number `proc`: `pg_temp_N` and
