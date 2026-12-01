@@ -980,6 +980,52 @@ impl Db {
             }
             // raw_array_subscript_handler: point[0], box[1], ... (0-based,
             // out of range is NULL)
+            Node::AIndirection(ind) if !ind.indirection.is_empty() && ind.indirection.iter().all(|e| matches!(e, IndirectionEl::AIndices(_))) && {
+                // jsonb subscripting (jsonbsubs.c)
+                matches!(self.eval(&ind.arg, row, params), Ok(V { typ: 3802, .. }))
+            } => {
+                let v = self.eval(&ind.arg, row, params)?;
+                let mut path = vec![];
+                let mut null = v.d.is_none();
+                for el in &ind.indirection {
+                    let IndirectionEl::AIndices(ix) = el else { unreachable!() };
+                    if ix.is_slice {
+                        return Err(errors::error!(
+                            errors::sqlstate::DATATYPE_MISMATCH,
+                            "jsonb subscript does not support slices"
+                        )
+                        .into());
+                    }
+                    let Some(u) = &ix.uidx else {
+                        return skip("jsonb subscript");
+                    };
+                    let sv = self.eval(u, row, params)?;
+                    let t = if sv.typ == UNKNOWN || sv.typ == TEXT {
+                        TEXT
+                    } else if self.cat.can_coerce(sv.typ, 23) && !self.cat.can_coerce(sv.typ, TEXT) {
+                        23
+                    } else {
+                        return skip("jsonb subscript type");
+                    };
+                    let sv = self.coerce(sv, t, -1, Ctx::Implicit)?;
+                    match sv.d {
+                        None => null = true,
+                        Some(d) if t == 23 => path.push(d.as_i32().to_string()),
+                        Some(d) => path.push(String::from_utf8_lossy(d.as_bytes()).into_owned()),
+                    }
+                }
+                if null {
+                    return Ok(V::null(3802));
+                }
+                let jv = types::jsonb::from_datum(v.d.as_ref().unwrap())?;
+                Ok(V {
+                    typ: 3802,
+                    typmod: -1,
+                    d: types::jsonb::funcs::get_path(&jv, &path)
+                        .map(|x| types::jsonb::to_datum(&x))
+                        .transpose()?,
+                })
+            }
             Node::AIndirection(ind) => {
                 let [IndirectionEl::AIndices(ix)] = &ind.indirection[..] else {
                     return skip("indirection");
@@ -1285,6 +1331,10 @@ impl Db {
                 cands.push((i, a, 0, Some(na - 1)));
             }
         }
+        // FuncnameGetCandidates: a variadic expansion loses to a plain
+        // function with the same argument types
+        let plain: Vec<Vec<u32>> = cands.iter().filter(|c| c.3.is_none()).map(|c| c.1.clone()).collect();
+        cands.retain(|c| c.3.is_none() || !plain.contains(&c.1));
         let pick = cands.iter().position(|c| c.1 == input).or_else(|| {
             let list: Vec<(usize, Vec<u32>)> = cands
                 .iter()
