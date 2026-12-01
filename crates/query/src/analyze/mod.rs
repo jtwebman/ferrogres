@@ -3,14 +3,17 @@
 //! module each: `clause` (parse_clause.c), `coerce` (parse_coerce.c),
 //! `expr` (parse_expr.c), `func` (parse_func.c, parse_oper.c), `relation`
 //! (parse_relation.c), `target` (parse_target.c), `collate`
-//! (parse_collate.c), `agg` (parse_agg.c: aggregates, GROUP BY, HAVING).
+//! (parse_collate.c), `agg` (parse_agg.c: aggregates, GROUP BY, HAVING),
+//! `sublink` (transformSubLink), `setop` (set operations), `cte`
+//! (parse_cte.c). Nested queries see their outer levels through
+//! `ParseState::parent` (varlevelsup, outer-level aggregates).
 //! Column defaults are filled in here (the rewriter's job upstream,
 //! rewriteHandler.c).
 //!
-//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): DISTINCT, set
-//! operations, sublinks, window functions, CTEs, parameters, named
-//! arguments, whole-row references, LATERAL subqueries (functions in FROM
-//! may read earlier FROM-list items), column definition lists, COLLATE
+//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): window
+//! functions, parameters, named arguments, whole-row references, row
+//! constructors (except `(a, b) IN/= (subquery)`), data-modifying WITH,
+//! SEARCH/CYCLE, column definition lists, COLLATE
 //! (collations are derived, but execution compares in C order), domains,
 //! field selection and assignment (`(x).f`, `SET c.f = ...`), subscripts
 //! of fixed-length types (`point`, `name`).

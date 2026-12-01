@@ -659,7 +659,6 @@ fn project(tlist: &[ExprState], row: &[Option<Datum>], cx: &ExecCx) -> Result<Ro
 impl<'a> Node<'a> {
     /// `ExecProcNode`: the next row, or `None` at the end.
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let io = cx;
         match self {
             Node::Result {
                 tlist,
@@ -678,8 +677,8 @@ impl<'a> Node<'a> {
                         Vec::new()
                     }
                 };
-                if qual(q, &input, io)? {
-                    return project(tlist, &input, io).map(Some);
+                if qual(q, &input, cx)? {
+                    return project(tlist, &input, cx).map(Some);
                 }
             },
             Node::SeqScan {
@@ -716,7 +715,7 @@ impl<'a> Node<'a> {
                         _ => Some(Datum::from_oid(*relid)),
                     })
                     .collect();
-                if qual(q, &row, io)? {
+                if qual(q, &row, cx)? {
                     return Ok(Some(row));
                 }
             },
@@ -729,8 +728,8 @@ impl<'a> Node<'a> {
                     return Ok(None);
                 };
                 *next += 1;
-                let row = project(r, &[], io)?;
-                if qual(q, &row, io)? {
+                let row = project(r, &[], cx)?;
+                if qual(q, &row, cx)? {
                     return Ok(Some(row));
                 }
             },
@@ -743,7 +742,7 @@ impl<'a> Node<'a> {
                     return Ok(None);
                 };
                 r.truncate(*ncols);
-                if qual(q, &r, io)? {
+                if qual(q, &r, cx)? {
                     return Ok(Some(r));
                 }
             },
@@ -753,13 +752,13 @@ impl<'a> Node<'a> {
                     let Some(input) = p.input.next(cx)? else {
                         return Ok(None);
                     };
-                    if !qual(&p.qual, &input, io)? {
+                    if !qual(&p.qual, &input, cx)? {
                         continue;
                     }
                     let rows = p
                         .srfs
                         .iter()
-                        .map(|s| Ok(s.start(&input, io)?.fuse()))
+                        .map(|s| Ok(s.start(&input, cx)?.fuse()))
                         .collect::<Result<_>>()?;
                     p.cur = Some(SetRun {
                         widths: vec![1; p.srfs.len()],
@@ -781,7 +780,7 @@ impl<'a> Node<'a> {
                     let mut rows = Vec::with_capacity(f.calls.len());
                     for (c, _) in &f.calls {
                         let it: funcs::Rows = match c {
-                            FromCall::Set(s) => s.start(&input, io)?,
+                            FromCall::Set(s) => s.start(&input, cx)?,
                             FromCall::Value(e) => {
                                 Box::new(std::iter::once(Ok(vec![e.eval(&input, cx, None)?])))
                             }
@@ -804,7 +803,7 @@ impl<'a> Node<'a> {
                             *o += 1;
                             r.push(Some(Datum::from_i64(*o)));
                         }
-                        if qual(&f.qual, &r, io)? {
+                        if qual(&f.qual, &r, cx)? {
                             return Ok(Some(r));
                         }
                     }
@@ -998,7 +997,6 @@ impl<'a> RecursiveUnion<'a> {
 
 impl<'a> NestLoop<'a> {
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let io = cx;
         let right_side = matches!(self.jointype, JoinType::Right | JoinType::Full);
         let left_side = matches!(self.jointype, JoinType::Left | JoinType::Full);
         loop {
@@ -1009,7 +1007,7 @@ impl<'a> NestLoop<'a> {
                     if !self.inner_matched[j] {
                         let mut row = vec![None; self.outer_width];
                         row.extend(self.inner[j].iter().cloned());
-                        if qual(&self.qual, &row, io)? {
+                        if qual(&self.qual, &row, cx)? {
                             return Ok(Some(row));
                         }
                     }
@@ -1021,6 +1019,9 @@ impl<'a> NestLoop<'a> {
                     Some(r) => {
                         if let Some(p) = &self.inner_plan {
                             // nestloop params: run the LATERAL side for this row.
+                            // ponytail: materialized WITH queries inside it are
+                            // not reset per row (SubPlan does that); add a CTE
+                            // range to NestLoop if one reads the parameters.
                             for (id, e) in &self.params {
                                 let v = e.eval(&r, cx, None)?;
                                 cx.params.borrow_mut()[*id] = v;
@@ -1049,10 +1050,10 @@ impl<'a> NestLoop<'a> {
                 self.pos += 1;
                 let mut row = outer.clone();
                 row.extend(self.inner[j].iter().cloned());
-                if qual(&self.joinqual, &row, io)? {
+                if qual(&self.joinqual, &row, cx)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;
-                    if qual(&self.qual, &row, io)? {
+                    if qual(&self.qual, &row, cx)? {
                         return Ok(Some(row));
                     }
                 }
@@ -1061,7 +1062,7 @@ impl<'a> NestLoop<'a> {
             if left_side && !self.cur_matched {
                 let mut row = outer;
                 row.extend(std::iter::repeat_n(None, self.inner_width));
-                if qual(&self.qual, &row, io)? {
+                if qual(&self.qual, &row, cx)? {
                     return Ok(Some(row));
                 }
             }
