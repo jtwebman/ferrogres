@@ -42,8 +42,10 @@
 //! order when the table is the whole FROM list.
 //!
 //! ponytail: costs drive only that scan choice; no join order search, no
-//! hash/merge joins, no parameterized index scans, constant folding only
-//! of scan quals. EXPLAIN computes the other nodes' costs.
+//! hash/merge joins, no parameterized index scans. EXPLAIN computes the
+//! other nodes' costs. Constant folding (`clauses`) runs before planning
+//! in [`crate::prepare`]; plans made by [`plan`] alone (SQL functions, SPI,
+//! CREATE TABLE AS) only get [`fold_consts`] on scan quals.
 
 pub(crate) mod clauses;
 pub mod cost;
