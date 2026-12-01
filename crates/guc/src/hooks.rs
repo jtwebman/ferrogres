@@ -362,7 +362,10 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result
                 types::datetime::check_timezone(s, db).map_err(|(m, d)| HookErr {
                     code: sqlstate::INVALID_PARAMETER_VALUE,
                     msg: m.map(|_| {
-                        msg("time zone \"%s\" appears to use leap seconds", args![s.as_str()])
+                        msg(
+                            "time zone \"%s\" appears to use leap seconds",
+                            args![s.as_str()],
+                        )
                     }),
                     detail: d.map(|d| tz_detail(&d)),
                     hint: None,

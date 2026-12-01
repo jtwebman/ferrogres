@@ -286,7 +286,11 @@ fn to_binary(
             "no binary output function available for type %s", name
         ));
     };
-    Ok((io.send)(&io.input_with(&String::from_utf8_lossy(text), -1, dt)?))
+    Ok((io.send)(&io.input_with(
+        &String::from_utf8_lossy(text),
+        -1,
+        dt,
+    )?))
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -361,7 +365,11 @@ pub(crate) fn set_arg(n: &Node) -> Result<SetArg, PgError> {
                     _ => Err(not_implemented()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let typmod = types::datetime::timestamp::intervaltypmodin(&mods)?;
+            let typmod = if mods.is_empty() {
+                -1
+            } else {
+                types::datetime::timestamp::intervaltypmodin(&mods)?
+            };
             let cfg = types::DateTimeConfig::default();
             let iv = types::datetime::timestamp::interval_in(s, typmod, &cfg)?;
             SetArg::Interval(types::datetime::timestamp::interval_out(&iv, &cfg))
@@ -605,12 +613,15 @@ impl Session {
             tzdb,
             abbrevs,
             self.guc.str("DateStyle"),
-            self.guc.str("IntervalStyle"),
+            self.guc.enum_str("IntervalStyle"),
             self.guc.str("TimeZone"),
         );
         dt.max_stack_depth_kb = self.guc.int("max_stack_depth");
         dt.stmt_start = self.xact.stmt_start;
-        dt.xact_start = self.xact.tx().map_or(dt.stmt_start, |t| t.start_timestamp());
+        dt.xact_start = self
+            .xact
+            .tx()
+            .map_or(dt.stmt_start, |t| t.start_timestamp());
         dt
     }
 

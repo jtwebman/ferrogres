@@ -623,7 +623,9 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         Expr::CoerceToDomain(_) | Expr::CoerceToDomainValue(_) => {
             return Err(crate::analyze::not_supported("domains"));
         }
-        Expr::SqlValueFunction(f) if types::datetime::sql_value_function(f.op, -1, typeio::default_dt()).is_some() => {
+        Expr::SqlValueFunction(f)
+            if types::datetime::sql_value_function(f.op, -1, typeio::default_dt()).is_some() =>
+        {
             ExprState::DateTimeValue(f.op, f.typmod)
         }
         Expr::SqlValueFunction(f) => match super::funcs::sql_value_function(f.op) {

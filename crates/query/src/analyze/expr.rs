@@ -321,6 +321,30 @@ impl ParseState<'_> {
                 }
             }
         }
+        // timetypmodin, timestamptypmodin, intervaltypmodin (the precision
+        // WARNING for TIME/TIMESTAMP over 6 is not raised here).
+        {
+            use types::datetime::{date::anytime_typmod_check, timestamp as ts};
+            let name = ty.typname.trim_start_matches('_');
+            let r = match name {
+                "timestamp" | "timestamptz" => {
+                    Some(ts::anytimestamp_typmodin(name == "timestamptz", &mods))
+                }
+                "time" | "timetz" => Some(if mods.len() != 1 {
+                    Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid type modifier"
+                    ))
+                } else {
+                    anytime_typmod_check(name == "timetz", mods[0]).map(|r| r.0)
+                }),
+                "interval" => Some(ts::intervaltypmodin(&mods)),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return r.map(|m| (t, m)).map_err(pos);
+            }
+        }
         // ponytail: only the char/varchar typmodin (anychar_typmodin).
         let tname = match ty.typname.as_str() {
             "varchar" | "_varchar" => "varchar",
