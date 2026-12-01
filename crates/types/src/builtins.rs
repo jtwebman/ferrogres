@@ -344,6 +344,11 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             width_bucket_float8(a[0].as_f64(), a[1].as_f64(), a[2].as_f64(), a[3].as_i32()).map(Datum::from_i32)
         }) as Builtin,
         "int4inc" => f1!(int4inc), "int8inc" => f1!(int8inc), "int8dec" => f1!(int8dec),
+        "int4range_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
+        "int8range_subdiff" => f2!(|x: i64, y: i64| x as f64 - y as f64),
+        "booland_statefunc" => f2!(|x: bool, y: bool| x && y),
+        "boolor_statefunc" => f2!(|x: bool, y: bool| x || y),
+        "btequalimage" => f1!(|_: u32| true),
     }
     macro_rules! in_range {
         ($($name:literal => $as_v:ident, $as_o:ident, $f:ident);* $(;)?) => {$(

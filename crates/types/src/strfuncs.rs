@@ -448,6 +448,186 @@ pub fn quote_literal(s: &[u8]) -> Vec<u8> {
     r
 }
 
+// format() (varlena.c text_format)
+
+/// One `format()` argument after the format string: its output-function
+/// text (`None` for NULL), and its value when it is int2/int4 (a `*` width
+/// uses that directly; other types go through their text).
+pub struct FormatArg {
+    pub text: Option<Vec<u8>>,
+    pub int: Option<i32>,
+}
+
+/// `format(fmt, args...)`: `%s`, `%I`, `%L`, `%%`, argument positions
+/// `n$`, `-` flag, widths and `*` widths. The executor evaluates the
+/// variadic "any" arguments to [`FormatArg`]s.
+pub fn text_format(fmt: &[u8], args: &[FormatArg]) -> Result<Vec<u8>> {
+    let unterminated = || {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "unterminated format() type specifier"
+        )
+        .hint("For a single \"%%\" use \"%%%%\".", vec![])
+    };
+    let out_of_range = || error!(sqlstate::NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range");
+    let arg0 = || {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "format specifies argument 0, but arguments are numbered from 1"
+        )
+    };
+    let too_few = || {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "too few arguments for format()"
+        )
+    };
+    let mut out = Vec::with_capacity(fmt.len());
+    let mut i = 0;
+    let mut next_arg = 1usize;
+    // Advance past the current char; error if that runs off the end.
+    let adv = |i: &mut usize| {
+        *i += 1;
+        if *i >= fmt.len() {
+            Err(unterminated())
+        } else {
+            Ok(())
+        }
+    };
+    let digits = |i: &mut usize| -> Result<Option<i32>> {
+        let mut found = None;
+        while fmt[*i].is_ascii_digit() {
+            let v = found
+                .unwrap_or(0i32)
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((fmt[*i] - b'0') as i32))
+                .ok_or_else(out_of_range)?;
+            found = Some(v);
+            adv(i)?;
+        }
+        Ok(found)
+    };
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        adv(&mut i)?;
+        if fmt[i] == b'%' {
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+        // text_format_parse_format
+        let (mut argpos, mut widthpos, mut minus, mut width) = (None, None, false, 0i32);
+        let mut direct = false;
+        if let Some(n) = digits(&mut i)? {
+            if fmt[i] != b'$' {
+                width = n;
+                direct = true;
+            } else {
+                if n == 0 {
+                    return Err(arg0());
+                }
+                argpos = Some(n as usize);
+                adv(&mut i)?;
+            }
+        }
+        if !direct {
+            while fmt[i] == b'-' {
+                minus = true;
+                adv(&mut i)?;
+            }
+            if fmt[i] == b'*' {
+                adv(&mut i)?;
+                match digits(&mut i)? {
+                    Some(n) => {
+                        if fmt[i] != b'$' {
+                            return Err(error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "width argument position must be ended by \"$\""
+                            ));
+                        }
+                        if n == 0 {
+                            return Err(arg0());
+                        }
+                        widthpos = Some(n as usize);
+                        adv(&mut i)?;
+                    }
+                    None => widthpos = Some(0),
+                }
+            } else if let Some(n) = digits(&mut i)? {
+                width = n;
+            }
+        }
+        let conv = fmt[i];
+        if !matches!(conv, b's' | b'I' | b'L') {
+            let c = String::from_utf8_lossy(&fmt[i..i + next_char_len(&fmt[i..])]).into_owned();
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "unrecognized format() type specifier \"%.*s\"",
+                c.len() as i32,
+                c
+            )
+            .hint("For a single \"%%\" use \"%%%%\".", vec![]));
+        }
+        if let Some(wp) = widthpos {
+            if wp > 0 {
+                next_arg = wp;
+            }
+            let a = args.get(next_arg - 1).ok_or_else(too_few)?;
+            next_arg += 1;
+            width = match (&a.text, a.int) {
+                (None, _) => 0,
+                (_, Some(v)) => v,
+                (Some(t), None) => crate::int4in(&String::from_utf8_lossy(t))?,
+            };
+        }
+        if let Some(p) = argpos {
+            next_arg = p;
+        }
+        let a = args.get(next_arg - 1).ok_or_else(too_few)?;
+        next_arg += 1;
+        let s: Vec<u8> = match (&a.text, conv) {
+            (None, b's') => Vec::new(),
+            (None, b'L') => b"NULL".to_vec(),
+            (None, _) => {
+                return Err(error!(
+                    sqlstate::NULL_VALUE_NOT_ALLOWED,
+                    "null values cannot be formatted as an SQL identifier"
+                ));
+            }
+            (Some(t), b'I') => quote_identifier(t),
+            (Some(t), b'L') => quote_literal(t),
+            (Some(t), _) => t.clone(),
+        };
+        // text_format_append_string
+        let mut left = minus;
+        if width < 0 {
+            if width == i32::MIN {
+                return Err(out_of_range());
+            }
+            left = true;
+            width = -width;
+        }
+        let pad = (width as usize).saturating_sub(mbstrlen(&s));
+        if left {
+            out.extend_from_slice(&s);
+            out.resize(out.len() + pad, b' ');
+        } else {
+            out.resize(out.len() + pad, b' ');
+            out.extend_from_slice(&s);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn next_char_len(s: &[u8]) -> usize {
+    1 + s[1..].iter().take_while(|&&c| c & 0xC0 == 0x80).count()
+}
+
 // pattern (C-collation) comparisons: plain byte order, bpchar without
 // trailing blanks.
 

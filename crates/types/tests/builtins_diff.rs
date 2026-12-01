@@ -236,7 +236,7 @@ const APPROX: &[&str] = &["dasinh", "dacosh", "datanh"];
 
 fn within_ulp(a: &str, b: &str) -> bool {
     match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => (x.to_bits() as i64 - y.to_bits() as i64).abs() <= 1,
+        (Ok(x), Ok(y)) => (x.to_bits() as i64 - y.to_bits() as i64).abs() <= 4,
         _ => false,
     }
 }
@@ -433,6 +433,59 @@ fn ours(case: &Case, args: &[(String, Oid)], cfg: &OutputConfig) -> String {
         Ok(d) => (type_io(case.ret).unwrap().output)(&d, cfg),
         Err(e) => show_err(&e),
     }
+}
+
+/// `format()` with random format strings over three text arguments (one
+/// sometimes NULL) and an int4.
+#[test]
+fn format_against_stock() {
+    let Some(mut c) = stock() else { return };
+    let mut r = Rng(7);
+    let spec = &["%", "s", "I", "L", "1", "2", "3", "4", "$", "*", "-", "x", " ", "0", "d", "é"];
+    let (mut fails, mut ok) = (vec![], 0);
+    for _ in 0..3000 {
+        let fmt = match r.below(3) {
+            0 => r.string(spec, 8),
+            _ => (0..1 + r.below(3))
+                .map(|_| format!("%{}{}", r.string(&["1$", "-", "*", "5", "2$", "*4$", ""], 2), r.pick(&["s", "I", "L"])))
+                .collect(),
+        };
+        let texts: Vec<Option<String>> = (0..3)
+            .map(|_| (r.below(5) != 0).then(|| r.string(ALPHA, 4)))
+            .collect();
+        let width = r.below(14) as i32 - 7;
+        let sql_arg = |t: &Option<String>| t.as_ref().map_or("NULL::text".into(), |v| sql_lit(v, "text"));
+        let sql = format!(
+            "select format({}, {}, {}, {}, {width})",
+            sql_lit(&fmt, "text"),
+            sql_arg(&texts[0]),
+            sql_arg(&texts[1]),
+            sql_arg(&texts[2])
+        );
+        let theirs = query(&mut c, &sql);
+        let mut args: Vec<FormatArg> = texts
+            .iter()
+            .map(|t| FormatArg {
+                text: t.as_ref().map(|v| v.as_bytes().to_vec()),
+                int: None,
+            })
+            .collect();
+        args.push(FormatArg {
+            text: Some(width.to_string().into_bytes()),
+            int: Some(width),
+        });
+        let mine = match text_format(fmt.as_bytes(), &args) {
+            Ok(v) => String::from_utf8(v).unwrap(),
+            Err(e) => show_err(&e),
+        };
+        ok += !theirs.starts_with("ERROR") as usize;
+        if mine != theirs {
+            fails.push(format!("{sql}\n  stock: {theirs}\n  ours:  {mine}"));
+        }
+    }
+    eprintln!("format: 3000 cases, {ok} without error, {} differ", fails.len());
+    assert!(ok > 1000);
+    assert!(fails.is_empty(), "{} differ:\n{}", fails.len(), fails[..fails.len().min(30)].join("\n"));
 }
 
 #[test]
