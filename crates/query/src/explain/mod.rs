@@ -359,15 +359,48 @@ fn ncols(p: &Plan) -> usize {
 /// A costed table scan's (tuples, rows, relid).
 type RelStat = (f64, f64, storage::Oid);
 
+/// The cost estimates of plan nodes, as costsize.c computes them for the
+/// paths the nodes come from. EXPLAIN shows them; the planner's join
+/// search compares them (`plan::joinpath`).
+pub(crate) struct Estimator<'a> {
+    pub(crate) cat: &'a CatalogSnapshot,
+    pub(crate) cluster: &'a storage::Cluster,
+    pub(crate) cp: Params,
+    /// The materialized WITH queries by id (planned so far): plan, level.
+    pub(crate) ctes: Vec<Option<(&'a Plan, usize)>>,
+    /// Per query level: the WITH queries it materializes.
+    pub(crate) level_ctes: Vec<&'a [usize]>,
+    memo: RefCell<HashMap<*const Plan, Est>>,
+    /// (level, rti) → (tuples, rows, relid) of costed table scans.
+    rels: RefCell<HashMap<(usize, usize), RelStat>>,
+    worktables: RefCell<HashMap<usize, f64>>,
+    /// The root plan of each query level (where InitPlans are charged).
+    pub(crate) roots: HashSet<*const Plan>,
+}
+
+impl<'a> Estimator<'a> {
+    pub(crate) fn new(cat: &'a CatalogSnapshot, cluster: &'a storage::Cluster, cp: Params) -> Self {
+        Estimator {
+            cat,
+            cluster,
+            cp,
+            ctes: Vec::new(),
+            level_ctes: Vec::new(),
+            memo: RefCell::default(),
+            rels: RefCell::default(),
+            worktables: RefCell::default(),
+            roots: HashSet::new(),
+        }
+    }
+}
+
 /// `ExplainState` plus the deparse context.
 pub(crate) struct Ex<'a> {
-    cat: &'a CatalogSnapshot,
+    e: Estimator<'a>,
     sp: &'a SearchPath,
     io: IoCx<'a>,
-    cluster: &'a storage::Cluster,
     p: &'a Planned,
     opts: &'a Opts,
-    cp: Params,
     /// The enable_* settings planning used.
     enable: crate::plan::indxpath::Enable,
     out: Out,
@@ -379,18 +412,33 @@ pub(crate) struct Ex<'a> {
     params: RefCell<HashMap<usize, String>>,
     printed: HashSet<usize>,
     windows: HashMap<u32, String>,
-    memo: RefCell<HashMap<*const Plan, Est>>,
-    /// (level, rti) → (tuples, rows, relid) of costed table scans.
-    rels: RefCell<HashMap<(usize, usize), RelStat>>,
-    worktables: RefCell<HashMap<usize, f64>>,
-    /// The root plan of each query level (where InitPlans are charged).
-    roots: HashSet<*const Plan>,
+}
+
+impl<'a> std::ops::Deref for Ex<'a> {
+    type Target = Estimator<'a>;
+    fn deref(&self) -> &Estimator<'a> {
+        &self.e
+    }
+}
+
+impl std::ops::DerefMut for Ex<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.e
+    }
 }
 
 impl<'a> Ex<'a> {
     fn new(ctx: &'a QueryCtx, p: &'a Planned, opts: &'a Opts, cp: Params) -> Ex<'a> {
+        let mut e = Estimator::new(ctx.catalog, ctx.xact.cluster(), cp);
+        e.ctes = p
+            .ctes
+            .iter()
+            .zip(&p.cte_info)
+            .map(|(c, i)| Some((c, i.1)))
+            .collect();
+        e.level_ctes = p.levels.iter().map(|l| &l.ctes[..]).collect();
         let mut ex = Ex {
-            cat: ctx.catalog,
+            e,
             sp: ctx.search_path,
             io: IoCx {
                 cat: ctx.catalog,
@@ -399,10 +447,8 @@ impl<'a> Ex<'a> {
                 dt: ctx.dt,
                 env: None,
             },
-            cluster: ctx.xact.cluster(),
             p,
             opts,
-            cp,
             enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
@@ -410,10 +456,6 @@ impl<'a> Ex<'a> {
             params: RefCell::default(),
             printed: HashSet::new(),
             windows: HashMap::new(),
-            memo: RefCell::default(),
-            rels: RefCell::default(),
-            worktables: RefCell::default(),
-            roots: HashSet::new(),
         };
         ex.roots.insert(&p.plan as *const Plan);
         ex.roots.extend(p.ctes.iter().map(|c| c as *const Plan));
@@ -535,115 +577,6 @@ impl<'a> Ex<'a> {
             .get(&winref)
             .cloned()
             .unwrap_or_else(|| format!("w{winref}"))
-    }
-
-    /// Every expression the shown node evaluates (tlist first).
-    fn node_exprs(&self, sh: &Shown<'a>) -> Vec<At<'a>> {
-        let (p, lvl) = (sh.p, sh.lvl);
-        let mut v: Vec<At<'a>> = Vec::new();
-        if let Some((tl, ctx, l)) = sh.proj {
-            v.extend(tl.iter().map(|e| (e, ctx, l)));
-        }
-        let own = |es: &'a [Expr], v: &mut Vec<At<'a>>| v.extend(es.iter().map(|e| (e, p, lvl)));
-        match p {
-            Plan::Result { tlist, qual, .. } => {
-                own(tlist, &mut v);
-                own(qual, &mut v);
-            }
-            Plan::SeqScan { qual, .. }
-            | Plan::SubqueryScan { qual, .. }
-            | Plan::CteScan { qual, .. }
-            | Plan::WorkTableScan { qual, .. } => own(qual, &mut v),
-            Plan::IndexScan { qual, index, .. } => {
-                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
-                own(qual, &mut v);
-            }
-            Plan::BitmapIndexScan { index, .. } => {
-                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
-            }
-            Plan::BitmapHeapScan { qual, recheck, .. } => {
-                own(recheck, &mut v);
-                own(qual, &mut v);
-            }
-            Plan::ValuesScan { lists, qual, .. } => {
-                for l in lists {
-                    own(l, &mut v);
-                }
-                own(qual, &mut v);
-            }
-            Plan::FunctionScan {
-                functions, qual, ..
-            } => {
-                v.extend(functions.iter().map(|f| (&f.funcexpr, p, lvl)));
-                own(qual, &mut v);
-            }
-            Plan::ProjectSet { srfs, qual, .. } => {
-                own(srfs, &mut v);
-                own(qual, &mut v);
-            }
-            Plan::NestLoop {
-                joinqual,
-                qual,
-                params,
-                outer,
-                ..
-            } => {
-                v.extend(params.iter().map(|(_, e)| (e, &**outer, lvl)));
-                own(joinqual, &mut v);
-                own(qual, &mut v);
-            }
-            Plan::Limit { offset, count, .. } => {
-                v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
-            }
-            Plan::ModifyTable { returning, .. } => own(returning, &mut v),
-            _ => {}
-        }
-        v.extend(sh.quals.iter().copied());
-        v
-    }
-
-    /// The children EXPLAIN shows under the node, with relationship.
-    fn children(&self, sh: &Shown<'a>) -> Vec<(&'a Plan, usize, &'static str)> {
-        let (p, lvl) = (sh.p, sh.lvl);
-        match p {
-            Plan::NestLoop { outer, inner, .. } => {
-                vec![(outer, lvl, "Outer"), (inner, lvl, "Inner")]
-            }
-            Plan::SetOp { left, right, .. } => vec![(left, lvl, "Outer"), (right, lvl, "Inner")],
-            Plan::RecursiveUnion { nonrec, rec, .. } => {
-                vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
-            }
-            Plan::Append { children, .. }
-            | Plan::BitmapAnd { children, .. }
-            | Plan::BitmapOr { children, .. } => {
-                children.iter().map(|c| (c, lvl, "Member")).collect()
-            }
-            Plan::SubqueryScan { child, level, .. } => {
-                vec![(child, level.unwrap_or(lvl), "Subquery")]
-            }
-            _ => same_level_children(p)
-                .into_iter()
-                .map(|c| (c, lvl, "Outer"))
-                .collect(),
-        }
-    }
-
-    /// The InitPlans of the level whose top node is `p`, in creation order.
-    fn init_plans(&self, p: &'a Plan, lvl: usize, out: &mut Vec<&'a SubPlan>) {
-        let sh = shown(p, lvl);
-        if sh.lvl != lvl {
-            return;
-        }
-        let mut sps = Vec::new();
-        for e in self.node_exprs(&sh) {
-            subplans(e.0, &mut sps);
-        }
-        out.extend(sps.into_iter().filter(|s| is_init_plan(s)));
-        for (c, l, _) in self.children(&sh) {
-            if l == lvl {
-                self.init_plans(c, lvl, out);
-            }
-        }
     }
 
     /// `show_qual`: `quals` as one AND, labeled.
@@ -1407,6 +1340,118 @@ impl<'a> Ex<'a> {
         b
     }
 
+}
+
+impl<'a> Estimator<'a> {
+    /// Every expression the shown node evaluates (tlist first).
+    fn node_exprs(&self, sh: &Shown<'a>) -> Vec<At<'a>> {
+        let (p, lvl) = (sh.p, sh.lvl);
+        let mut v: Vec<At<'a>> = Vec::new();
+        if let Some((tl, ctx, l)) = sh.proj {
+            v.extend(tl.iter().map(|e| (e, ctx, l)));
+        }
+        let own = |es: &'a [Expr], v: &mut Vec<At<'a>>| v.extend(es.iter().map(|e| (e, p, lvl)));
+        match p {
+            Plan::Result { tlist, qual, .. } => {
+                own(tlist, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::SeqScan { qual, .. }
+            | Plan::SubqueryScan { qual, .. }
+            | Plan::CteScan { qual, .. }
+            | Plan::WorkTableScan { qual, .. } => own(qual, &mut v),
+            Plan::IndexScan { qual, index, .. } => {
+                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
+                own(qual, &mut v);
+            }
+            Plan::BitmapIndexScan { index, .. } => {
+                v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
+            }
+            Plan::BitmapHeapScan { qual, recheck, .. } => {
+                own(recheck, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::ValuesScan { lists, qual, .. } => {
+                for l in lists {
+                    own(l, &mut v);
+                }
+                own(qual, &mut v);
+            }
+            Plan::FunctionScan {
+                functions, qual, ..
+            } => {
+                v.extend(functions.iter().map(|f| (&f.funcexpr, p, lvl)));
+                own(qual, &mut v);
+            }
+            Plan::ProjectSet { srfs, qual, .. } => {
+                own(srfs, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::NestLoop {
+                joinqual,
+                qual,
+                params,
+                outer,
+                ..
+            } => {
+                v.extend(params.iter().map(|(_, e)| (e, &**outer, lvl)));
+                own(joinqual, &mut v);
+                own(qual, &mut v);
+            }
+            Plan::Limit { offset, count, .. } => {
+                v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
+            }
+            Plan::ModifyTable { returning, .. } => own(returning, &mut v),
+            _ => {}
+        }
+        v.extend(sh.quals.iter().copied());
+        v
+    }
+
+    /// The children EXPLAIN shows under the node, with relationship.
+    fn children(&self, sh: &Shown<'a>) -> Vec<(&'a Plan, usize, &'static str)> {
+        let (p, lvl) = (sh.p, sh.lvl);
+        match p {
+            Plan::NestLoop { outer, inner, .. } => {
+                vec![(outer, lvl, "Outer"), (inner, lvl, "Inner")]
+            }
+            Plan::SetOp { left, right, .. } => vec![(left, lvl, "Outer"), (right, lvl, "Inner")],
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                vec![(nonrec, lvl, "Outer"), (rec, lvl, "Inner")]
+            }
+            Plan::Append { children, .. }
+            | Plan::BitmapAnd { children, .. }
+            | Plan::BitmapOr { children, .. } => {
+                children.iter().map(|c| (c, lvl, "Member")).collect()
+            }
+            Plan::SubqueryScan { child, level, .. } => {
+                vec![(child, level.unwrap_or(lvl), "Subquery")]
+            }
+            _ => same_level_children(p)
+                .into_iter()
+                .map(|c| (c, lvl, "Outer"))
+                .collect(),
+        }
+    }
+
+    /// The InitPlans of the level whose top node is `p`, in creation order.
+    fn init_plans(&self, p: &'a Plan, lvl: usize, out: &mut Vec<&'a SubPlan>) {
+        let sh = shown(p, lvl);
+        if sh.lvl != lvl {
+            return;
+        }
+        let mut sps = Vec::new();
+        for e in self.node_exprs(&sh) {
+            subplans(e.0, &mut sps);
+        }
+        out.extend(sps.into_iter().filter(|s| is_init_plan(s)));
+        for (c, l, _) in self.children(&sh) {
+            if l == lvl {
+                self.init_plans(c, lvl, out);
+            }
+        }
+    }
+
     /// The subplan's cost as an expression (`cost_subplan`).
     fn subplan_cost(&self, sp: &'a SubPlan) -> QualCost {
         let e = self.est(&sp.plan, sp.level);
@@ -1596,8 +1641,10 @@ impl<'a> Ex<'a> {
                 e
             }
             Plan::CteScan { cte, qual, .. } => {
-                let (_, l) = self.p.cte_info[*cte];
-                let c = self.est(&self.p.ctes[*cte], l);
+                let Some((plan, l)) = self.ctes.get(*cte).copied().flatten() else {
+                    return Est::default();
+                };
+                let c = self.est(plan, l);
                 let mut e = scan(qual, c.rows, cp.cpu_tuple_cost, 0.0);
                 e.width = c.width;
                 e
@@ -1911,8 +1958,10 @@ impl<'a> Ex<'a> {
     /// `SS_charge_for_initplans`: the cost of the level's InitPlans.
     fn initplan_charge(&self, root: &'a Plan, lvl: usize) -> f64 {
         let mut c = 0.0;
-        for &id in &self.p.levels[lvl].ctes {
-            c += self.est(&self.p.ctes[id], self.p.cte_info[id].1).total;
+        for &id in self.level_ctes.get(lvl).copied().unwrap_or_default() {
+            if let Some((p, l)) = self.ctes.get(id).copied().flatten() {
+                c += self.est(p, l).total;
+            }
         }
         let mut inits = Vec::new();
         self.init_plans(root, lvl, &mut inits);
