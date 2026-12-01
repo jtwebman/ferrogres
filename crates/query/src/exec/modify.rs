@@ -519,13 +519,26 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             .collect(),
         _ => vec![false; attrs.len()],
     };
+    // The columns UPDATE's SET names (for UPDATE OF triggers): those the
+    // analyzer filled in as plain copies have no location.
+    let updated: Vec<bool> = match (operation, &**child) {
+        (CmdType::Update, Plan::Result { tlist, .. }) => attrs
+            .iter()
+            .zip(tlist)
+            .map(|(a, e)| {
+                !matches!(e, Expr::Var(v)
+                    if v.varno == *rti && v.varattno == a.attnum && v.location.0 < 0)
+            })
+            .collect(),
+        _ => assigned.clone(),
+    };
     let conflict = match on_conflict {
         Some(oc) if *operation == CmdType::Insert => Some(conflict_target(cx, oc, &main, *rti)?),
         _ => None,
     };
     // fireBSTriggers
     let event = crate::trigger::event_of(*operation);
-    let upd = Some(&assigned[..]);
+    let upd = Some(&updated[..]);
     let conflict_update = conflict
         .as_ref()
         .filter(|c| c.plan.action == OnConflictKind::Update);
@@ -665,6 +678,22 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                 }
                 continue;
             }
+        }
+        // A BEFORE trigger changed the row itself (ExecUpdate/ExecDelete
+        // seeing TM_SelfModified with another command id).
+        if let (Some(_), Some(tid)) = (trig, old)
+            && !mine.contains(&(t.rel.oid, tid))
+            && let Some(raw) = heapam::read_tuple(cx.cluster, t.loc, tid)?
+            && raw.infomask & (storage::heap::HEAP_XMAX_INVALID | storage::heap::HEAP_XMAX_LOCK_ONLY) == 0
+            && raw.xmax != 0
+            && cx.xact.is_current(raw.xmax)
+        {
+            let cmax = raw.cmax(cx.xact);
+            return Err(concurrent(
+                cx.xact_snapshot,
+                *operation == CmdType::Update,
+                TmFailure::SelfModified { cmax },
+            ));
         }
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),

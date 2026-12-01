@@ -1060,6 +1060,18 @@ impl CatalogSnapshot {
                 .map(|p| p.0.1)
                 .collect()
         };
+        // triggers (and constraint triggers' constraints) before their
+        // tables, columns and functions
+        let trigs: Vec<Oid> = ids(crate::PG_TRIGGER)
+            .into_iter()
+            .filter(|t| snap.trigger(*t).is_some())
+            .collect();
+        if !trigs.is_empty() {
+            let mut rows = snap.rows.clone();
+            snap.delete_triggers(x, &mut rows, &trigs, &ids(PG_CONSTRAINT))?;
+            snap = CatalogSnapshot::new(snap.db, rows);
+            x.command_counter_increment()?;
+        }
         // columns first (dependents go before what they depend on)
         for p in plan
             .objects
@@ -1101,18 +1113,6 @@ impl CatalogSnapshot {
         let casts = ids(PG_CAST);
         let rels = ids(PG_CLASS);
         let mut cur = snap;
-        // triggers (and constraint triggers' constraints) before their
-        // tables and functions
-        let trigs: Vec<Oid> = ids(crate::PG_TRIGGER)
-            .into_iter()
-            .filter(|t| cur.trigger(*t).is_some())
-            .collect();
-        if !trigs.is_empty() {
-            let mut rows = cur.rows.clone();
-            cur.delete_triggers(x, &mut rows, &trigs, &ids(PG_CONSTRAINT))?;
-            cur = CatalogSnapshot::new(cur.db, rows);
-            x.command_counter_increment()?;
-        }
         // dependents first: a table or view that something else still
         // needs is retried after the rest
         // defaults that used a dropped object go (RemoveAttrDefaultById)

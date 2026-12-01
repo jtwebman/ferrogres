@@ -173,6 +173,11 @@ impl CatalogSnapshot {
             self.delete_where(x, PG_CONSTRAINT, 1, |v| tcons.contains(&o(v, 0)))?;
             rows.constraint.retain(|c| !tcons.contains(&c.oid));
         }
+        // their own dependencies (on columns, which may go next)
+        self.delete_where(x, PG_DEPEND, 2, |v| {
+            (o(v, 0) == PG_TRIGGER && trigs.contains(&o(v, 1)))
+                || (o(v, 0) == PG_CONSTRAINT && tcons.contains(&o(v, 1)))
+        })?;
         Ok(())
     }
 }

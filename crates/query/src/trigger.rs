@@ -569,7 +569,7 @@ fn drop_triggers(
         };
         if !crate::aclchk::owns(ctx, rel.relowner) {
             return Err(crate::aclchk::not_owner_error(
-                crate::aclchk::relkind_objtype(rel.relkind),
+                ObjectType::Trigger,
                 &rel.relname,
             ));
         }

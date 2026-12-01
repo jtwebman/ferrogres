@@ -195,3 +195,116 @@ update tt set a = a where false;
 select pg_trigger_depth();
 drop table tt;
 select count(*) from pg_trigger where tgrelid not in (select oid from pg_class);
+-- pg_get_triggerdef
+create table td (a int, "B c" text);
+create trigger "td T" before update of a, "B c" on td for each row when (old.a is distinct from new.a and new."B c" <> 'x') execute function trig_note('it''s', 'two');
+create trigger td_s after insert or delete or truncate on td for each statement execute function trig_note();
+create trigger td_o after update on td for each row when (new.tableoid <> 0) execute function trig_note();
+create constraint trigger td_c after delete on td deferrable initially immediate for each row execute function trig_note();
+select tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true) from pg_trigger where tgrelid = 'td'::regclass order by tgname;
+select tgqual from pg_trigger where tgname = 'td T';
+select trigger_name, event_manipulation, action_order, action_condition, action_orientation, action_timing from information_schema.triggers where event_object_table = 'td' order by 1, 2;
+-- triggers block dropping their columns
+alter table td drop column "B c";
+alter table td drop column "B c" cascade;
+alter table td drop column a;
+select tgname from pg_trigger where tgrelid = 'td'::regclass order by 1;
+-- suppress_redundant_updates_trigger
+create table tsr (a int, b text);
+insert into tsr values (1, 'x'), (2, null);
+create trigger tsr_z before update on tsr for each row execute function suppress_redundant_updates_trigger();
+update tsr set a = a;
+update tsr set b = 'x';
+update tsr set a = a + 1 where a = 2;
+create trigger tsr_bad after update on tsr for each row execute function suppress_redundant_updates_trigger();
+update tsr set a = 5;
+drop trigger tsr_bad on tsr;
+-- a BEFORE trigger changing its own row
+create table tself (id int, n int);
+insert into tself values (1, 0), (2, 0);
+create function trig_self() returns trigger language plpgsql as $$
+begin
+  if pg_trigger_depth() = 1 then update tself set n = n + 1 where id = old.id; end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger tself_b before update or delete on tself for each row execute function trig_self();
+update tself set n = 10 where id = 1;
+delete from tself where id = 2;
+select * from tself order by id;
+drop trigger tself_b on tself;
+-- AFTER triggers changing other rows; nested statements fire their own
+create function trig_cascade() returns trigger language plpgsql as $$
+begin
+  update tself set n = n + 100 where id <> new.id;
+  return null;
+end $$;
+create trigger tself_a after update of id on tself for each row execute function trig_cascade();
+update tself set id = id where id = 1;
+select * from tself order by id;
+-- ON CONFLICT fires INSERT and UPDATE triggers
+create table toc (k int primary key, v text);
+create trigger toc_bs before insert or update on toc for each statement execute function trig_note();
+create trigger toc_br before insert or update on toc for each row execute function trig_note();
+create trigger toc_ar after insert or update on toc for each row execute function trig_note();
+create trigger toc_as after insert or update on toc for each statement execute function trig_note();
+insert into toc values (1, 'a');
+insert into toc values (1, 'b'), (2, 'c') on conflict (k) do update set v = excluded.v || '!';
+insert into toc values (1, 'z') on conflict do nothing;
+select * from toc order by k;
+-- inheritance: row triggers of the child, statement triggers of the named table
+create table tpar (a int, b text);
+create table tchild (c int) inherits (tpar);
+create trigger tpar_s before update or delete on tpar for each statement execute function trig_note();
+create trigger tpar_r before update or delete on tpar for each row execute function trig_note();
+create trigger tchild_s before update on tchild for each statement execute function trig_note();
+create trigger tchild_r before update or delete on tchild for each row execute function trig_mod();
+insert into tpar values (1, 'p');
+insert into tchild values (2, 'c', 3);
+update tpar set b = b || '+' returning *;
+select * from tchild;
+delete from tpar where a = 1;
+-- INSTEAD OF: NULL skips the row; statement triggers on the view
+create view bv2 as select id, v from base;
+create function bv2_ins() returns trigger language plpgsql as $$
+begin
+  if new.id < 0 then return null; end if;
+  insert into base values (new.id, new.v);
+  return new;
+end $$;
+create trigger bv2_i instead of insert on bv2 for each row execute function bv2_ins();
+create trigger bv2_s before insert on bv2 for each statement execute function trig_note('view stmt');
+create trigger bv2_a after insert on bv2 for each statement execute function trig_note('view stmt');
+insert into bv2 values (-1, 'no'), (20, 'yes') returning *;
+update bv2 set v = 'u';
+delete from bv2;
+copy bv2 from stdin;
+-5	skipped
+\.
+create trigger e16 instead of update on bv2 for each row when (new.id > 0) execute function bv2_ins();
+create trigger e17 instead of update of v on bv2 for each row execute function bv2_ins();
+create trigger e18 after insert on bv2 for each row execute function bv2_ins();
+-- transition tables are made, but don't fire yet
+create table ttt (a int);
+create trigger ttt_a after insert on ttt referencing new table as newtab for each statement execute function trig_note();
+select tgname, tgoldtable, tgnewtable from pg_trigger where tgrelid = 'ttt'::regclass;
+create trigger e19 before insert on ttt referencing new table as n for each row execute function trig_note();
+create trigger e20 after delete on ttt referencing new table as n for each row execute function trig_note();
+create trigger e21 after update on ttt referencing old table as x new table as x for each row execute function trig_note();
+create trigger e22 after insert or delete on ttt referencing new table as n for each row execute function trig_note();
+-- permissions
+create role trig_user;
+create table tperm (a int);
+grant select, insert on tperm to trig_user;
+set role trig_user;
+create trigger e23 before insert on tperm for each row execute function trig_note();
+drop trigger tpar_s on tpar;
+reset role;
+grant trigger on tperm to trig_user;
+set role trig_user;
+create trigger tperm_t before insert on tperm for each row execute function trig_note();
+insert into tperm values (1);
+alter trigger tperm_t on tperm rename to x;
+reset role;
+drop table tperm;
+drop role trig_user;
