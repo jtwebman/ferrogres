@@ -122,7 +122,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a psql session script of BEGIN/SET/SHOW/SAVEPOINT/syntax-error/ROLLBACK cases produces output identical to stock (use `difftest` once P1-11 lands, or psql `-a` output diff).
 
 ### P1-8 query — analyze, plan, execute (thin)
-- status: doing (agent p1-query)
+- status: done
 - deps: P1-4, P1-7, P1-2
 - owns: crates/query (server glue is P1-8c, after P1-8a lands)
 - do: parse analysis (name resolution, operator/function resolution with implicit casts per `parse_func.c`/`parse_oper.c`), a simple planner (Result, SeqScan, Filter, Projection, Values, Sort, Limit), volcano executor, RowDescription/DataRow output, `SET`/`SHOW`.
@@ -130,7 +130,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: through stock psql: `select 1+1`, `select relname from pg_class where relkind = 'r' order by 1`, `show server_version` match stock output.
 
 ### P1-8c server — run queries through `crates/query`
-- status: todo
+- status: doing (agent p1-glue)
 - deps: P1-8, P1-8a
 - owns: crates/server
 - do: call the query crate from the session loop (simple + extended protocol), send RowDescription/DataRow/CommandComplete, per-session catalog snapshot + search path.
@@ -191,6 +191,55 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `CREATE DATABASE ... TEMPLATE template0` (file-copy strategy is fine; stock 19 defaults to WAL_LOG — document), `DROP DATABASE [IF EXISTS]`, `ALTER DATABASE ... SET` stored in pg_db_role_setting and applied at connection start (guc `Source::Database`). Connecting to a missing database → `database "%s" does not exist` FATAL.
 - done when: pg_regress gets past its setup (`DROP DATABASE IF EXISTS regression`, `CREATE DATABASE`, the `ALTER DATABASE ... SET` lines) and starts running test files.
 
+### P1-17 query — aggregates, GROUP BY, HAVING
+- status: todo
+- deps: P1-8
+- owns: crates/query, crates/catalog (pg_aggregate)
+- do: load pg_aggregate; Agg node (plain + sorted grouping; hashed later with the cost model); transition/final functions via builtins; `count(*)`, sum/avg/min/max for implemented types; the parse_agg.c errors (`column "%s" must appear in the GROUP BY clause…`, `aggregate functions are not allowed in WHERE`).
+- done when: stock-comparison tests for typical aggregate queries over catalog tables match.
+
+### P1-18 query — DISTINCT, set operations, sublinks
+- status: todo
+- deps: P1-8
+- owns: crates/query
+- do: DISTINCT / DISTINCT ON, UNION/INTERSECT/EXCEPT [ALL] (parse_clause/prepunion type resolution), EXISTS, IN (subquery), ANY/ALL, scalar and correlated subqueries (parent levels in the analyzer, `more than one row returned by a subquery used as an expression`).
+- done when: stock-comparison tests match.
+
+### P1-19 query — `$n` parameters and extended-protocol typing
+- status: todo
+- deps: P1-8c
+- owns: crates/query, crates/server
+- do: parse_param.c (fixed and variable param types, `could not determine data type of parameter $%d`), Bind parameter conversion (text and binary via typinput/typreceive), parameter-count checks, ParameterDescription.
+- done when: difftest `--extended` runs with parameters match stock.
+
+### P1-20 types — arrays
+- status: todo
+- deps: P1-6
+- owns: crates/types (array module), crates/query (ArrayExpr, `= ANY(array)`, subscripts)
+- do: array_in/out/send/recv (`arrayfuncs.c`, exact errors), ArrayExpr, subscripting, `= ANY/ALL(array)`, array_agg later; move the catalog-free output functions from `query::exec::typeio` into types.
+- done when: cases from `arrays.sql` for int/text arrays match stock.
+
+### P1-21 types — LIKE/pattern and most-used missing builtins
+- status: todo
+- deps: P1-7
+- owns: crates/types
+- do: textlike/textnlike/like_escape, ILIKE, `~` regex (needs a Postgres-compatible regex engine — Spencer's, `src/backend/regex`; decide: port it or find a compatible approach; ask under Questions before adding a dependency), then the most-used missing builtins ranked by how often regression files call them (use the catalog's unimplemented list + a grep of `upstream/src/test/regress/sql`).
+- done when: a ranked list is in the task notes and the top ~100 are implemented with stock-matching tests.
+
+### P1-22 query — SQL-language functions
+- status: todo
+- deps: P1-15, P1-8
+- owns: crates/query
+- do: execute/inline `LANGUAGE sql` functions (`functions.c`, `inline_function`), incl. the catalog's built-in SQL functions (e.g. the one behind `'x' || 1`).
+- done when: stock-comparison tests for built-in SQL functions match.
+
+### P1-23 types — numeric
+- status: todo
+- deps: P1-6
+- owns: crates/types (numeric module)
+- do: `numeric.c` in full fidelity: arbitrary precision, typmod (precision/scale), NaN/±Infinity, in/out/send/recv, arithmetic incl. division/sqrt/exp/ln/power with upstream's exact rounding and scale rules, casts to/from ints/floats, the error texts. Used by a huge share of regression files (`select 1.5`).
+- done when: `numeric.sql` cases (values and errors) match stock.
+
 ### P1-13 first regression files pass
 - status: todo
 - deps: P1-8, P1-9, P1-10
@@ -217,6 +266,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-8 `crates/query`: `query::run(sql, &RawStmt, &QueryCtx)`, `prepare`/`execute`/`Prepared::columns()`, `handles(stmt)`; results are collected (not streamed). 150 stock-comparison queries match (rows, RowDescription, tags, errors with position/hints). Planner: Result/SeqScan/Values/SubqueryScan/NestLoop/Sort/Limit/ModifyTable, no costs. Gaps → P1-17..P1-23 (aggregates, DISTINCT/setops/sublinks, params, arrays, LIKE+builtins, SQL functions, numeric). Functions without Rust impl fail at executor start.
 - P1-8a server on `crates/guc`; `src/xact.rs` = full TBlockState machine (HOOK fns at bottom for P1-9: start/commit/abort/cleanup + subxact); `src/tcop.rs` = postgres.c flow, SET/SHOW/RESET, extended protocol with real statements/portals. psql session script output byte-identical to stock. Executor hook: `Session::execute` `_ => Err(not_implemented())` arm and `describe_message`. Server now requires `postgresql.conf` in the data dir (ferro-regress.sh runs stock initdb). pg_regress now stops at `DROP DATABASE IF EXISTS` (syntax error) → P1-4b + P1-16.
 - P0-5 `scripts/bench-tpch.sh`: SF1 load 62s, 22 queries 66s total (Q15 34s) on stock, default config, busy machine. `baseline/tpch.md`. Needs FK-column indexes or Q17 runs for hours.
 - P0-2 Stock 19.0 check-world: 364 OK, 35 SKIP (need PG_TEST_EXTRA etc.), 0 FAIL; 27 min under load. See `baseline/check-world.md`.
