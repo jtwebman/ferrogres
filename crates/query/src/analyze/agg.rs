@@ -163,8 +163,7 @@ impl ParseState<'_> {
             | ExprKind::SelectTarget
             | ExprKind::Having
             | ExprKind::OrderBy
-            | ExprKind::DistinctOn
-            | ExprKind::ValuesSingle => {
+            | ExprKind::DistinctOn => {
                 return Ok(());
             }
             ExprKind::JoinOn => error!(
