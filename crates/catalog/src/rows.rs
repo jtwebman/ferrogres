@@ -289,7 +289,8 @@ PgType = 1247; {
     typnotnull: bool, typbasetype: Oid, typtypmod: i32, typndims: i32, typcollation: Oid,
 });
 
-catalog_row!(/// `pg_proc`. Reads up to `prosrc`; `prosqlbody` is not kept.
+catalog_row!(/// `pg_proc`. Reads up to `probin`; `prosqlbody` (often compressed)
+/// is kept apart, see `CatalogSnapshot::proc_sqlbody`.
 /// `proargdefaults` is `nodeToString` text, read by the query crate.
 PgProc = 1255; {
     oid: Oid, proname: String, pronamespace: Oid, proowner: Oid, prolang: Oid,
@@ -298,7 +299,13 @@ PgProc = 1255; {
     provolatile: u8, proparallel: u8, pronargs: i16, pronargdefaults: i16,
     prorettype: Oid, proargtypes: Vec<Oid>, proallargtypes: Option<Vec<Oid>>,
     proargmodes: Option<Vec<u8>>, proargnames: Option<Vec<String>>,
-    proargdefaults: Option<String>, prosrc: String,
+    proargdefaults: Option<String>, prosrc: String, probin: Option<String>,
+});
+
+catalog_row!(/// `pg_language`.
+PgLanguage = 2612; {
+    oid: Oid, lanname: String, lanowner: Oid, lanispl: bool, lanpltrusted: bool,
+    lanplcallfoid: Oid, laninline: Oid, lanvalidator: Oid,
 });
 
 catalog_row!(/// `pg_operator`.

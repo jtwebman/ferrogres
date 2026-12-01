@@ -30,11 +30,13 @@
 mod database;
 mod ddl;
 mod namespace;
+mod proc_ddl;
 mod rows;
 
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
+pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use rows::*;
 
 use errors::{Result, error, sqlstate};
@@ -70,6 +72,10 @@ pub struct Rows {
     pub amop: Vec<PgAmop>,
     pub amproc: Vec<PgAmproc>,
     pub db_role_setting: Vec<PgDbRoleSetting>,
+    pub language: Vec<PgLanguage>,
+    /// `pg_proc.prosqlbody` by function, for those that have one; `None`
+    /// if it is stored compressed or out of line (no TOAST reads yet).
+    pub sqlbody: HashMap<Oid, Option<String>>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -243,6 +249,8 @@ impl CatalogSnapshot {
         rows.amop = get(c, &s)?;
         rows.amproc = get(c, &s)?;
         rows.db_role_setting = get(c, &s)?;
+        rows.language = get(c, &s)?;
+        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
         Ok(CatalogSnapshot::new(db, rows))
     }
 
