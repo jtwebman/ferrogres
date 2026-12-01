@@ -82,6 +82,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::MinMax(m) => m.minmaxcollid = c,
         Expr::Array(a) => a.array_collid = c,
         Expr::SubscriptingRef(r) => r.refcollid = c,
+        Expr::FieldSelect(f) => f.resultcollid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
         Expr::Aggref(a) => a.aggcollid = c,
         Expr::WindowFunc(w) => w.wincollid = c,

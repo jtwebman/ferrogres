@@ -649,6 +649,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 to: elem_info(cat, to)?,
             }
         }
+        Expr::FieldSelect(_) => {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "expression type FieldSelect is not supported yet"
+            ));
+        }
         Expr::SubscriptingRef(r) => {
             let opt = |l: &[Option<Expr>]| {
                 l.iter()

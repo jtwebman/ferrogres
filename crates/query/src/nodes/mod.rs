@@ -56,6 +56,8 @@ pub enum Expr {
     MinMax(MinMaxExpr),
     Array(ArrayExpr),
     SubscriptingRef(Box<SubscriptingRef>),
+    /// `(composite).field`; read from stored trees (deparse only so far).
+    FieldSelect(Box<FieldSelect>),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
     CoerceToDomain(CoerceToDomain),
@@ -69,6 +71,15 @@ pub enum Expr {
     SubLink(Box<SubLink>),
     /// A [`SubLink`] after planning.
     SubPlan(Box<SubPlan>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldSelect {
+    pub arg: Expr,
+    pub fieldnum: i16,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub resultcollid: Oid,
 }
 
 /// A column of a range table entry. `varattno` < 0 is a system column.
@@ -488,6 +499,7 @@ impl Expr {
             Expr::MinMax(m) => m.minmaxtype,
             Expr::Array(a) => a.array_typeid,
             Expr::SubscriptingRef(r) => r.refrestype,
+            Expr::FieldSelect(f) => f.resulttype,
             Expr::CoerceToDomain(c) => c.resulttype,
             Expr::CoerceToDomainValue(c) => c.type_id,
             Expr::SqlValueFunction(f) => f.typ,
@@ -523,6 +535,7 @@ impl Expr {
             Expr::Collate(c) => c.arg.typmod(),
             Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::SubscriptingRef(r) => r.reftypmod,
+            Expr::FieldSelect(f) => f.resulttypmod,
             Expr::CaseTest(c) => c.type_mod,
             Expr::Case(c) => {
                 let t = c.defresult.typmod();
@@ -576,6 +589,7 @@ impl Expr {
             Expr::MinMax(m) => m.minmaxcollid,
             Expr::Array(a) => a.array_collid,
             Expr::SubscriptingRef(r) => r.refcollid,
+            Expr::FieldSelect(f) => f.resultcollid,
             Expr::CoerceToDomain(c) => c.resultcollid,
             Expr::CoerceToDomainValue(c) => c.collation,
             // Only the `name` ones have a collation.
@@ -619,6 +633,7 @@ impl Expr {
             Expr::MinMax(m) => m.location.0,
             Expr::Array(a) => a.location.0,
             Expr::SubscriptingRef(r) => r.refexpr.location(),
+            Expr::FieldSelect(f) => f.arg.location(),
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::CoerceToDomain(c) => leftmost(c.location.0, c.arg.location()),
@@ -668,6 +683,7 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter().collect(),
             Expr::MinMax(m) => m.args.iter().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
+            Expr::FieldSelect(f) => vec![&f.arg],
             Expr::SubscriptingRef(r) => r
                 .refupperindexpr
                 .iter()
@@ -720,6 +736,7 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter_mut().collect(),
             Expr::MinMax(m) => m.args.iter_mut().collect(),
             Expr::Array(a) => a.elements.iter_mut().collect(),
+            Expr::FieldSelect(f) => vec![&mut f.arg],
             Expr::SubscriptingRef(r) => {
                 let r = &mut **r;
                 r.refupperindexpr
@@ -844,6 +861,8 @@ pub struct CommonTableExpr {
     pub coltypes: Vec<Oid>,
     pub coltypmods: Vec<i32>,
     pub colcollations: Vec<Oid>,
+    /// The WITH item's column alias list.
+    pub aliascolnames: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -986,6 +1005,9 @@ pub struct Query {
     pub window_clause: Vec<WindowClause>,
     /// INSERT ... ON CONFLICT.
     pub on_conflict: Option<Box<OnConflictExpr>>,
+    /// 1-based indexes of the LATERAL range table entries (read from a
+    /// stored tree, for the deparser; analysis doesn't track it yet).
+    pub lateral: Vec<usize>,
 }
 
 /// `OnConflictAction` (DO SELECT isn't supported).

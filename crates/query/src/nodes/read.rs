@@ -441,6 +441,13 @@ impl<'a> Reader<'a> {
                     ..a
                 })
             }
+            "FIELDSELECT" => Expr::FieldSelect(Box::new(FieldSelect {
+                arg: *self.expr_field("arg")?,
+                fieldnum: self.num("fieldnum")?,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+            })),
             "SUBSCRIPTINGREF" => Expr::SubscriptingRef(Box::new(SubscriptingRef {
                 refcontainertype: self.oid("refcontainertype")?,
                 refelemtype: self.oid("refelemtype")?,
@@ -704,7 +711,7 @@ pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
 /// A range table entry as read: `RTE_GROUP` ones are replaced by their
 /// expressions before `query` returns.
 enum ReadRte {
-    Rte(RangeTblEntry),
+    Rte(RangeTblEntry, bool),
     Group(Vec<Expr>),
 }
 
@@ -938,13 +945,13 @@ impl Reader<'_> {
             }
             _ => return Err(unsupported("rtekind", "0, 1, 2, 3, 5, 6 or 9")),
         };
-        self.boolean("lateral")?;
+        let lateral = self.boolean("lateral")?;
         self.boolean("inFromCl")?;
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
         Ok(match group {
             Some(g) => ReadRte::Group(g),
-            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }),
+            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }, lateral),
         })
     }
 
@@ -1068,7 +1075,8 @@ impl Reader<'_> {
         self.expect("{")?;
         self.expect("COMMONTABLEEXPR")?;
         let ctename = self.string("ctename")?;
-        self.skip_field("aliascolnames")?;
+        self.expect(":aliascolnames")?;
+        let aliascolnames = self.strings()?;
         let materialized = match self.int("ctematerialized")? {
             0 => CteMaterialize::Default,
             1 => CteMaterialize::Always,
@@ -1090,6 +1098,7 @@ impl Reader<'_> {
             refcount,
             query,
             colnames,
+            aliascolnames,
             coltypes: self.num_list("ctecoltypes")?,
             coltypmods: self.num_list("ctecoltypmods")?,
             colcollations: self.num_list("ctecolcollations")?,
@@ -1214,7 +1223,12 @@ impl Reader<'_> {
         let mut group = None;
         for (i, r) in rtable.into_iter().enumerate() {
             match r {
-                ReadRte::Rte(rte) => q.rtable.push(rte),
+                ReadRte::Rte(rte, lateral) => {
+                    q.rtable.push(rte);
+                    if lateral {
+                        q.lateral.push(i + 1);
+                    }
+                }
                 ReadRte::Group(exprs) => {
                     group = Some((i + 1, exprs));
                     q.rtable.push(RangeTblEntry {
@@ -1374,11 +1388,8 @@ mod tests {
 
     #[test]
     fn errors() {
-        let e = string_to_node("{FIELDSELECT :arg <>}").unwrap_err();
-        assert_eq!(
-            e.message.render(),
-            "node type FIELDSELECT is not supported yet"
-        );
+        let e = string_to_node("{ROWEXPR :args <>}").unwrap_err();
+        assert_eq!(e.message.render(), "node type ROWEXPR is not supported yet");
         let e = string_to_node("{CONST :consttype}").unwrap_err();
         assert!(
             e.message

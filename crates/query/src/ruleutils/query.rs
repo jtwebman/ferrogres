@@ -1,0 +1,1287 @@
+//! The query-level half of ruleutils.c: `get_query_def` and what it calls
+//! (SELECT only), `pg_get_viewdef` and `pg_get_ruledef` for view rules.
+//!
+//! Not here: INSERT/UPDATE/DELETE/MERGE (rule actions), USING/NATURAL
+//! joins and join aliases, grouping sets, FOR UPDATE, TABLESAMPLE, table
+//! functions, function column definition lists, CTE column alias lists
+//! and SEARCH/CYCLE, ordered-set aggregate direct arguments — the node
+//! reader doesn't keep these.
+
+use super::*;
+use errors::{error, sqlstate};
+use std::collections::HashMap;
+
+const PRETTYINDENT_JOIN: i32 = 4;
+
+impl<'a, 'b> Dp<'a, 'b> {
+    fn rel_name(&self, relid: Oid) -> String {
+        self.cat()
+            .rel(relid)
+            .map_or_else(|| "???".into(), |r| r.relname.clone())
+    }
+
+    /// `generate_relation_name`.
+    fn relation_name(&self, relid: Oid) -> String {
+        let Some(r) = self.cat().rel(relid) else {
+            return "???".into();
+        };
+        let need_qual = self.ns.iter().any(|n| n.ctes.contains(&r.relname))
+            || !self.cat().relation_is_visible(self.io.sp, relid);
+        let nsp = need_qual.then(|| self.temp_nsp_name(r.relnamespace));
+        quote_qualified(nsp.as_deref(), &r.relname)
+    }
+
+    /// `get_namespace_name_or_temp`.
+    fn temp_nsp_name(&self, nsp: Oid) -> String {
+        let n = self.nsp_name(nsp);
+        if n.starts_with("pg_temp_") {
+            "pg_temp".into()
+        } else {
+            n.into()
+        }
+    }
+
+    fn indent(&self) -> bool {
+        self.pretty.indent
+    }
+
+    /// `set_rtable_names` and `set_relation_column_names` for `q`.
+    pub(super) fn query_ns(&self, q: &Query) -> Ns {
+        let cat = self.cat();
+        let mut used: HashMap<String, u32> = HashMap::new();
+        for p in &self.ns {
+            for n in p.names.iter().flatten() {
+                used.insert(n.clone(), 0);
+            }
+        }
+        let mut names = Vec::new();
+        for rte in &q.rtable {
+            let refname = match (&rte.alias, &rte.kind) {
+                (Some(a), _) => Some(a.aliasname.clone()),
+                (None, RteKind::Relation { relid, .. }) => Some(self.rel_name(*relid)),
+                (None, RteKind::Join { .. }) => None,
+                _ => Some(rte.eref.aliasname.clone()),
+            };
+            names.push(refname.map(|r| match used.get(&r).copied() {
+                None => {
+                    used.insert(r.clone(), 0);
+                    r
+                }
+                Some(mut cnt) => {
+                    let m = loop {
+                        cnt += 1;
+                        let m = format!("{r}_{cnt}");
+                        if !used.contains_key(&m) {
+                            break m;
+                        }
+                    };
+                    used.insert(r, cnt);
+                    used.insert(m.clone(), 0);
+                    m
+                }
+            }));
+        }
+        let mut cols = Vec::new();
+        for rte in &q.rtable {
+            if matches!(rte.kind, RteKind::Join { .. }) {
+                cols.push(Cols::default());
+                continue;
+            }
+            let real: Vec<Option<String>> = match &rte.kind {
+                RteKind::Relation { relid, .. } => cat
+                    .columns(*relid)
+                    .iter()
+                    .map(|a| (!a.attisdropped).then(|| a.attname.clone()))
+                    .collect(),
+                _ => rte
+                    .eref
+                    .colnames
+                    .iter()
+                    .map(|c| (!c.is_empty()).then(|| c.clone()))
+                    .collect(),
+            };
+            let mut c = Cols {
+                colnames: vec![None; real.len()],
+                ..Default::default()
+            };
+            let mut changed = false;
+            for (i, r) in real.iter().enumerate() {
+                let Some(r) = r else { continue };
+                let mut name = match &rte.alias {
+                    Some(a) if i < a.colnames.len() => a.colnames[i].clone(),
+                    _ => r.clone(),
+                };
+                // make_colname_unique
+                if c.colnames.iter().flatten().any(|n| *n == name) {
+                    let base = name.clone();
+                    let mut n = 0;
+                    while c.colnames.iter().flatten().any(|x| *x == name) {
+                        n += 1;
+                        name = format!("{base}_{n}");
+                    }
+                }
+                changed |= name != *r;
+                c.colnames[i] = Some(name.clone());
+                c.new_colnames.push(name);
+            }
+            c.printaliases = match &rte.kind {
+                RteKind::Relation { .. } => changed,
+                RteKind::Function { .. } => true,
+                _ if rte.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) => true,
+                _ => changed,
+            };
+            cols.push(c);
+        }
+        Ns {
+            names,
+            cols,
+            ctes: q.cte_list.iter().map(|c| c.ctename.clone()).collect(),
+            subq: q
+                .rtable
+                .iter()
+                .map(|r| match &r.kind {
+                    RteKind::Subquery(s) => Some((**s).clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// `get_variable`; returns the column name (`None`: whole-row).
+    pub(super) fn variable(&mut self, v: &Var, istoplevel: bool) -> Option<String> {
+        let n = self.ns.len();
+        let lev = v.varlevelsup as usize;
+        if lev >= n || v.varno < 1 || v.varno > self.ns[n - 1 - lev].names.len() {
+            self.buf.push_str("???");
+            return None;
+        }
+        let ns = &self.ns[n - 1 - lev];
+        let refname = ns.names[v.varno - 1].clone();
+        let attname: Option<String> = match v.varattno {
+            0 => None,
+            a if a > 0 => Some(
+                ns.cols[v.varno - 1]
+                    .colnames
+                    .get(a as usize - 1)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| "?dropped?column?".into()),
+            ),
+            a => Some(
+                ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"]
+                    .get((-a) as usize - 1)
+                    .map_or("???", |s| s)
+                    .to_string(),
+            ),
+        };
+        let mut need_prefix = self.varprefix || attname.is_none();
+        if self.var_in_order_by
+            && !self.in_group_by
+            && !need_prefix
+            && let Some(an) = &attname
+        {
+            let mut colno = 0;
+            for tle in &self.target_list {
+                if tle.resjunk {
+                    continue;
+                }
+                colno += 1;
+                let colname = match &self.result_desc {
+                    Some(d) if colno <= d.len() => Some(&d[colno - 1]),
+                    _ => tle.resname.as_ref(),
+                };
+                if colname == Some(an) && !matches!(&tle.expr, Expr::Var(t) if t == v) {
+                    need_prefix = true;
+                    break;
+                }
+            }
+        }
+        if let Some(r) = refname
+            && need_prefix
+        {
+            self.buf.push_str(&quote(&r));
+            self.buf.push('.');
+        }
+        match &attname {
+            Some(a) => self.buf.push_str(&quote(a)),
+            None => {
+                self.buf.push('*');
+                if istoplevel {
+                    let t = self.type_name(v.vartype, v.vartypmod);
+                    let _ = write!(self.buf, "::{t}");
+                }
+            }
+        }
+        attname
+    }
+
+    /// `get_query_def`: `result_desc` are the view's column names.
+    fn query_def(
+        &mut self,
+        q: &Query,
+        result_desc: Option<Vec<String>>,
+        col_names_visible: bool,
+        start_indent: i32,
+    ) {
+        let saved = (
+            self.varprefix,
+            self.in_group_by,
+            self.var_in_order_by,
+            self.col_names_visible,
+            self.indent_level,
+            std::mem::take(&mut self.target_list),
+            std::mem::take(&mut self.window_clause),
+            std::mem::replace(&mut self.result_desc, result_desc),
+        );
+        let ns = self.query_ns(q);
+        self.varprefix = !self.ns.is_empty() || q.rtable.len() != 1;
+        self.in_group_by = false;
+        self.var_in_order_by = false;
+        self.col_names_visible = col_names_visible;
+        self.indent_level = start_indent;
+        self.ns.push(ns);
+        match q.command_type {
+            CmdType::Select => self.select_query_def(q),
+            // ponytail: rule actions other than SELECT aren't deparsed.
+            _ => self.buf.push_str("???"),
+        }
+        self.ns.pop();
+        (
+            self.varprefix,
+            self.in_group_by,
+            self.var_in_order_by,
+            self.col_names_visible,
+            self.indent_level,
+            self.target_list,
+            self.window_clause,
+            self.result_desc,
+        ) = saved;
+    }
+
+    fn values_def(&mut self, lists: &[Vec<Expr>]) {
+        self.buf.push_str("VALUES ");
+        for (i, l) in lists.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.buf.push('(');
+            for (j, c) in l.iter().enumerate() {
+                if j > 0 {
+                    self.buf.push(',');
+                }
+                self.expr(c, false);
+            }
+            self.buf.push(')');
+        }
+    }
+
+    fn with_clause(&mut self, q: &Query) {
+        if q.cte_list.is_empty() {
+            return;
+        }
+        if self.indent() {
+            self.indent_level += PRETTYINDENT_STD;
+            self.buf.push(' ');
+        }
+        let mut sep = if q.cte_list.iter().any(|c| c.recursive) {
+            "WITH RECURSIVE "
+        } else {
+            "WITH "
+        };
+        for cte in &q.cte_list {
+            self.buf.push_str(sep);
+            self.buf.push_str(&quote(&cte.ctename));
+            if !cte.aliascolnames.is_empty() {
+                let l: Vec<String> = cte.aliascolnames.iter().map(|n| quote(n)).collect();
+                let _ = write!(self.buf, "({})", l.join(", "));
+            }
+            self.buf.push_str(" AS ");
+            match cte.materialized {
+                CteMaterialize::Default => {}
+                CteMaterialize::Always => self.buf.push_str("MATERIALIZED "),
+                CteMaterialize::Never => self.buf.push_str("NOT MATERIALIZED "),
+            }
+            self.buf.push('(');
+            if self.indent() {
+                self.keyword("", 0, 0, 0);
+            }
+            self.query_def(&cte.query, None, true, self.indent_level);
+            if self.indent() {
+                self.keyword("", 0, 0, 0);
+            }
+            self.buf.push(')');
+            sep = ", ";
+        }
+        if self.indent() {
+            self.indent_level -= PRETTYINDENT_STD;
+            self.keyword("", 0, 0, 0);
+        } else {
+            self.buf.push(' ');
+        }
+    }
+
+    /// `get_select_query_def`.
+    fn select_query_def(&mut self, q: &Query) {
+        self.with_clause(q);
+        self.target_list = q.target_list.clone();
+        self.window_clause = q.window_clause.clone();
+        let force_colno = if let Some(op) = &q.set_operations {
+            self.setop_stmt(op, q);
+            true
+        } else {
+            self.basic_select(q);
+            false
+        };
+        if !q.sort_clause.is_empty() {
+            self.keyword(" ORDER BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.orderby(&q.sort_clause, &q.target_list, force_colno);
+        }
+        if let Some(o) = &q.limit_offset {
+            self.keyword(" OFFSET ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.expr(o, false);
+        }
+        if let Some(c) = &q.limit_count {
+            self.keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            if matches!(c, Expr::Const(k) if k.value.is_none()) {
+                self.buf.push_str("ALL");
+            } else {
+                self.expr(c, false);
+            }
+        }
+    }
+
+    /// `get_simple_values_rte`: the VALUES entry of `SELECT * FROM (VALUES ...)`.
+    fn simple_values_rte<'q>(&self, q: &'q Query) -> Option<&'q [Vec<Expr>]> {
+        fn walk(n: &JoinNode, out: &mut Vec<usize>) {
+            match n {
+                JoinNode::Rel(i) => out.push(*i),
+                JoinNode::Join(j) => {
+                    walk(&j.larg, out);
+                    walk(&j.rarg, out);
+                }
+            }
+        }
+        let mut in_from = Vec::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| walk(n, &mut in_from));
+        let mut result = None;
+        let mut result_rte = None;
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let from = in_from.contains(&(i + 1));
+            match &rte.kind {
+                RteKind::Values { lists, .. } if from => {
+                    if result.is_some() {
+                        return None;
+                    }
+                    result = Some(lists.as_slice());
+                    result_rte = Some(rte);
+                }
+                RteKind::Relation { .. } if !from => {}
+                _ => return None,
+            }
+        }
+        let rte = result_rte?;
+        if q.target_list.len() != rte.eref.colnames.len() {
+            return None;
+        }
+        for (i, (tle, cname)) in q.target_list.iter().zip(&rte.eref.colnames).enumerate() {
+            if tle.resjunk {
+                return None;
+            }
+            let colname = match &self.result_desc {
+                Some(d) if i < d.len() => Some(&d[i]),
+                _ => tle.resname.as_ref(),
+            };
+            if colname != Some(cname) {
+                return None;
+            }
+        }
+        result
+    }
+
+    /// `get_basic_select_query`.
+    fn basic_select(&mut self, q: &Query) {
+        if self.indent() {
+            self.indent_level += PRETTYINDENT_STD;
+            self.buf.push(' ');
+        }
+        if let Some(lists) = self.simple_values_rte(q) {
+            self.values_def(lists);
+            return;
+        }
+        self.buf.push_str("SELECT");
+        if !q.distinct_clause.is_empty() {
+            if q.has_distinct_on {
+                self.buf.push_str(" DISTINCT ON (");
+                for (i, s) in q.distinct_clause.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.sortgroupclause(s.tle_sort_group_ref, &q.target_list, false);
+                }
+                self.buf.push(')');
+            } else {
+                self.buf.push_str(" DISTINCT");
+            }
+        }
+        self.target_list_def(&q.target_list);
+        self.clause_from(q, " FROM ");
+        if let Some(w) = &q.jointree.quals {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.expr(w, false);
+        }
+        if !q.group_clause.is_empty() {
+            self.keyword(" GROUP BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            let save = std::mem::replace(&mut self.in_group_by, true);
+            for (i, g) in q.group_clause.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.sortgroupclause(g.tle_sort_group_ref, &q.target_list, false);
+            }
+            self.in_group_by = save;
+        }
+        if let Some(h) = &q.having_qual {
+            self.keyword(" HAVING ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.expr(h, false);
+        }
+        if q.window_clause.iter().any(|w| w.name.is_some()) {
+            let mut sep = None;
+            for wc in &q.window_clause {
+                let Some(name) = &wc.name else { continue };
+                match sep {
+                    None => self.keyword(" WINDOW ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1),
+                    Some(s) => self.buf.push_str(s),
+                }
+                let _ = write!(self.buf, "{} AS ", quote(name));
+                self.windowspec(wc, &q.target_list);
+                sep = Some(", ");
+            }
+        }
+    }
+
+    /// `get_target_list`.
+    fn target_list_def(&mut self, tl: &[TargetEntry]) {
+        let mut last_multiline = false;
+        let mut sep = " ";
+        let mut colno = 0;
+        for tle in tl {
+            if tle.resjunk {
+                continue;
+            }
+            self.buf.push_str(sep);
+            sep = ", ";
+            colno += 1;
+            let outer = std::mem::take(&mut self.buf);
+            let attname = if let Expr::Var(v) = &tle.expr {
+                self.variable(v, true)
+            } else {
+                self.expr(&tle.expr, true);
+                (!self.col_names_visible).then(|| "?column?".to_string())
+            };
+            let colname = match &self.result_desc {
+                Some(d) if colno <= d.len() => Some(d[colno - 1].clone()),
+                _ => tle.resname.clone(),
+            };
+            if let Some(c) = colname
+                && attname.as_deref() != Some(c.as_str())
+            {
+                let _ = write!(self.buf, " AS {}", quote(&c));
+            }
+            let targetbuf = std::mem::replace(&mut self.buf, outer);
+            if self.indent() && self.wrap_column >= 0 {
+                let leading_nl = targetbuf.starts_with('\n');
+                if leading_nl {
+                    while self.buf.ends_with(' ') {
+                        self.buf.pop();
+                    }
+                } else {
+                    let line = self.buf.rfind('\n').map_or(0, |i| i + 1);
+                    if colno > 1
+                        && ((self.buf.len() - line + targetbuf.len()) as i32 > self.wrap_column
+                            || last_multiline)
+                    {
+                        self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                    }
+                }
+                last_multiline = targetbuf[usize::from(leading_nl)..].contains('\n');
+            }
+            self.buf.push_str(&targetbuf);
+        }
+    }
+
+    /// `get_setop_query` for a leaf or an operation.
+    fn setop_child(&mut self, c: &SetOpChild, q: &Query) {
+        match c {
+            SetOpChild::Leaf(i) => {
+                let RteKind::Subquery(sq) = &q.rtable[*i - 1].kind else {
+                    self.buf.push_str("???");
+                    return;
+                };
+                let need_paren = !sq.cte_list.is_empty()
+                    || !sq.sort_clause.is_empty()
+                    || sq.limit_offset.is_some()
+                    || sq.limit_count.is_some()
+                    || sq.set_operations.is_some();
+                if need_paren {
+                    self.buf.push('(');
+                }
+                let rd = self.result_desc.clone();
+                self.query_def(sq, rd, self.col_names_visible, self.indent_level);
+                if need_paren {
+                    self.buf.push(')');
+                }
+            }
+            SetOpChild::Op(op) => self.setop_stmt(op, q),
+        }
+    }
+
+    fn setop_stmt(&mut self, op: &SetOperationStmt, q: &Query) {
+        let (mut need_paren, mut subindent);
+        need_paren = match &op.larg {
+            SetOpChild::Op(l) => !(op.op == l.op && op.all == l.all),
+            _ => false,
+        };
+        if need_paren {
+            self.buf.push('(');
+            subindent = PRETTYINDENT_STD;
+            self.keyword("", subindent, 0, 0);
+        } else {
+            subindent = 0;
+        }
+        self.setop_child(&op.larg, q);
+        if need_paren {
+            self.keyword(") ", -subindent, 0, 0);
+        } else if self.indent() {
+            self.keyword("", -subindent, 0, 0);
+        } else {
+            self.buf.push(' ');
+        }
+        self.buf.push_str(match op.op {
+            SetOpKind::Union => "UNION ",
+            SetOpKind::Intersect => "INTERSECT ",
+            SetOpKind::Except => "EXCEPT ",
+        });
+        if op.all {
+            self.buf.push_str("ALL ");
+        }
+        need_paren = matches!(op.rarg, SetOpChild::Op(_));
+        if need_paren {
+            self.buf.push('(');
+            subindent = PRETTYINDENT_STD;
+        } else {
+            subindent = 0;
+        }
+        self.keyword("", subindent, 0, 0);
+        let save = std::mem::replace(&mut self.col_names_visible, false);
+        self.setop_child(&op.rarg, q);
+        self.col_names_visible = save;
+        if self.indent() {
+            self.indent_level -= subindent;
+        }
+        if need_paren {
+            self.keyword(")", 0, 0, 0);
+        }
+    }
+
+    /// `get_rule_sortgroupclause`; returns the entry's expression.
+    fn sortgroupclause<'t>(
+        &mut self,
+        r: u32,
+        tlist: &'t [TargetEntry],
+        force_colno: bool,
+    ) -> Option<&'t Expr> {
+        let tle = tlist.iter().find(|t| t.ressortgroupref == r)?;
+        let expr = &tle.expr;
+        if force_colno {
+            let _ = write!(self.buf, "{}", tle.resno);
+        } else {
+            match expr {
+                Expr::Const(c) => self.constant(c, 1),
+                Expr::Var(v) => {
+                    let save = std::mem::replace(&mut self.var_in_order_by, true);
+                    self.variable(v, false);
+                    self.var_in_order_by = save;
+                }
+                _ => {
+                    let need = self.pretty.paren
+                        || matches!(expr, Expr::Func(_) | Expr::Aggref(_) | Expr::WindowFunc(_));
+                    if need {
+                        self.buf.push('(');
+                    }
+                    self.expr(expr, true);
+                    if need {
+                        self.buf.push(')');
+                    }
+                }
+            }
+        }
+        Some(expr)
+    }
+
+    /// The type's default btree `<` and `>` (`lookup_type_cache`).
+    fn lt_gt(&self, t: Oid) -> (Oid, Oid) {
+        let cat = self.cat();
+        cat.default_opclass(t, 403)
+            .ok()
+            .flatten()
+            .and_then(|o| cat.opclass(o))
+            .map_or((0, 0), |o| {
+                let get = |s| {
+                    cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
+                        .map_or(0, |a| a.amopopr)
+                };
+                (get(1), get(5))
+            })
+    }
+
+    /// `get_rule_orderby`.
+    fn orderby(&mut self, list: &[SortGroupClause], tlist: &[TargetEntry], force_colno: bool) {
+        for (i, s) in list.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            let Some(e) = self.sortgroupclause(s.tle_sort_group_ref, tlist, force_colno) else {
+                continue;
+            };
+            let t = e.typ();
+            let (lt, gt) = self.lt_gt(t);
+            if s.sortop == lt {
+                if s.nulls_first {
+                    self.buf.push_str(" NULLS FIRST");
+                }
+            } else if s.sortop == gt {
+                self.buf.push_str(" DESC");
+                if !s.nulls_first {
+                    self.buf.push_str(" NULLS LAST");
+                }
+            } else {
+                let _ = write!(self.buf, " USING {}", self.op_name(s.sortop));
+                self.buf.push_str(if s.nulls_first {
+                    " NULLS FIRST"
+                } else {
+                    " NULLS LAST"
+                });
+            }
+        }
+    }
+
+    /// `get_rule_windowspec`.
+    fn windowspec(&mut self, wc: &WindowClause, tlist: &[TargetEntry]) {
+        self.buf.push('(');
+        let mut needspace = false;
+        if let Some(r) = &wc.refname {
+            self.buf.push_str(&quote(r));
+            needspace = true;
+        }
+        if !wc.partition_clause.is_empty() && wc.refname.is_none() {
+            if needspace {
+                self.buf.push(' ');
+            }
+            self.buf.push_str("PARTITION BY ");
+            for (i, g) in wc.partition_clause.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.sortgroupclause(g.tle_sort_group_ref, tlist, false);
+            }
+            needspace = true;
+        }
+        if !wc.order_clause.is_empty() && !wc.copied_order {
+            if needspace {
+                self.buf.push(' ');
+            }
+            self.buf.push_str("ORDER BY ");
+            self.orderby(&wc.order_clause, tlist, false);
+            needspace = true;
+        }
+        if wc.frame_options & 0x1 != 0 {
+            if needspace {
+                self.buf.push(' ');
+            }
+            self.frame_options(wc);
+        }
+        self.buf.push(')');
+    }
+
+    /// `get_window_frame_options`.
+    fn frame_options(&mut self, w: &WindowClause) {
+        let o = w.frame_options;
+        self.buf.push_str(if o & 0x2 != 0 {
+            "RANGE "
+        } else if o & 0x4 != 0 {
+            "ROWS "
+        } else {
+            "GROUPS "
+        });
+        if o & 0x10 != 0 {
+            self.buf.push_str("BETWEEN ");
+        }
+        if o & 0x20 != 0 {
+            self.buf.push_str("UNBOUNDED PRECEDING ");
+        } else if o & 0x200 != 0 {
+            self.buf.push_str("CURRENT ROW ");
+        } else if o & (0x800 | 0x2000) != 0 {
+            if let Some(e) = &w.start_offset {
+                self.expr(e, false);
+            }
+            self.buf.push_str(if o & 0x800 != 0 {
+                " PRECEDING "
+            } else {
+                " FOLLOWING "
+            });
+        }
+        if o & 0x10 != 0 {
+            self.buf.push_str("AND ");
+            if o & 0x100 != 0 {
+                self.buf.push_str("UNBOUNDED FOLLOWING ");
+            } else if o & 0x400 != 0 {
+                self.buf.push_str("CURRENT ROW ");
+            } else if o & (0x1000 | 0x4000) != 0 {
+                if let Some(e) = &w.end_offset {
+                    self.expr(e, false);
+                }
+                self.buf.push_str(if o & 0x1000 != 0 {
+                    " PRECEDING "
+                } else {
+                    " FOLLOWING "
+                });
+            }
+        }
+        if o & 0x8000 != 0 {
+            self.buf.push_str("EXCLUDE CURRENT ROW ");
+        } else if o & 0x10000 != 0 {
+            self.buf.push_str("EXCLUDE GROUP ");
+        } else if o & 0x20000 != 0 {
+            self.buf.push_str("EXCLUDE TIES ");
+        }
+        self.buf.pop();
+    }
+
+    /// `get_from_clause`.
+    fn clause_from(&mut self, q: &Query, prefix: &str) {
+        let mut first = true;
+        for item in &q.jointree.fromlist {
+            if first {
+                self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+                first = false;
+                self.item_def(item, q);
+            } else {
+                self.buf.push_str(", ");
+                let outer = std::mem::take(&mut self.buf);
+                self.item_def(item, q);
+                let itembuf = std::mem::replace(&mut self.buf, outer);
+                if self.indent() && self.wrap_column >= 0 {
+                    if itembuf.starts_with('\n') {
+                        while self.buf.ends_with(' ') {
+                            self.buf.pop();
+                        }
+                    } else {
+                        let line = self.buf.rfind('\n').map_or(0, |i| i + 1);
+                        if (self.buf.len() - line + itembuf.len()) as i32 > self.wrap_column {
+                            self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                        }
+                    }
+                }
+                self.buf.push_str(&itembuf);
+            }
+        }
+    }
+
+    /// `get_rule_expr_funccall`.
+    fn funccall(&mut self, e: &Expr) {
+        if looks_like_function(e) {
+            self.expr(e, true);
+        } else {
+            self.buf.push_str("CAST(");
+            self.expr(e, false);
+            let t = self.type_name(e.typ(), e.typmod());
+            let _ = write!(self.buf, " AS {t})");
+        }
+    }
+
+    /// `get_from_clause_item`.
+    fn item_def(&mut self, n: &JoinNode, q: &Query) {
+        match n {
+            JoinNode::Rel(varno) => {
+                let rte = &q.rtable[*varno - 1];
+                if q.lateral.contains(varno) {
+                    self.buf.push_str("LATERAL ");
+                }
+                match &rte.kind {
+                    RteKind::Relation { relid, inh, .. } => {
+                        let only = if *inh { "" } else { "ONLY " };
+                        let name = self.relation_name(*relid);
+                        let _ = write!(self.buf, "{only}{name}");
+                    }
+                    RteKind::Subquery(sq) => {
+                        self.buf.push('(');
+                        self.query_def(sq, None, true, self.indent_level);
+                        self.buf.push(')');
+                    }
+                    RteKind::Function {
+                        functions,
+                        ordinality,
+                    } => {
+                        if functions.len() == 1 {
+                            self.funccall(&functions[0].funcexpr);
+                        } else {
+                            let all_unnest = functions.iter().all(|f| {
+                                matches!(&f.funcexpr, Expr::Func(fe)
+                                    if self.cat().proc(fe.funcid).is_some_and(|p| p.proname == "unnest" && p.proargtypes.len() == 1 && self.cat().typ(p.proargtypes[0]).is_some_and(|t| t.typname == "anyarray")))
+                            });
+                            if all_unnest {
+                                self.buf.push_str("UNNEST(");
+                                let mut firstarg = true;
+                                for f in functions {
+                                    if let Expr::Func(fe) = &f.funcexpr {
+                                        for a in &fe.args {
+                                            if !firstarg {
+                                                self.buf.push_str(", ");
+                                            }
+                                            firstarg = false;
+                                            self.expr(a, true);
+                                        }
+                                    }
+                                }
+                                self.buf.push(')');
+                            } else {
+                                self.buf.push_str("ROWS FROM(");
+                                for (i, f) in functions.iter().enumerate() {
+                                    if i > 0 {
+                                        self.buf.push_str(", ");
+                                    }
+                                    self.funccall(&f.funcexpr);
+                                }
+                                self.buf.push(')');
+                            }
+                        }
+                        if *ordinality {
+                            self.buf.push_str(" WITH ORDINALITY");
+                        }
+                    }
+                    RteKind::Values { lists, .. } => {
+                        self.buf.push('(');
+                        self.values_def(lists);
+                        self.buf.push(')');
+                    }
+                    RteKind::Cte { ctename, .. } => self.buf.push_str(&quote(ctename)),
+                    RteKind::Join { .. } => self.buf.push_str("???"),
+                }
+                self.rte_alias(rte, *varno);
+                self.column_alias_list(*varno);
+            }
+            JoinNode::Join(j) => {
+                let need_paren_on_right = self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_));
+                if !self.pretty.paren {
+                    self.buf.push('(');
+                }
+                self.item_def(&j.larg, q);
+                let kw = match j.jointype {
+                    parser::ast::JoinType::Inner => {
+                        if j.quals.is_some() {
+                            " JOIN "
+                        } else {
+                            " CROSS JOIN "
+                        }
+                    }
+                    parser::ast::JoinType::Left => " LEFT JOIN ",
+                    parser::ast::JoinType::Full => " FULL JOIN ",
+                    parser::ast::JoinType::Right => " RIGHT JOIN ",
+                };
+                self.keyword(kw, -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_JOIN);
+                if need_paren_on_right {
+                    self.buf.push('(');
+                }
+                self.item_def(&j.rarg, q);
+                if need_paren_on_right {
+                    self.buf.push(')');
+                }
+                if let Some(quals) = &j.quals {
+                    self.buf.push_str(" ON ");
+                    if !self.pretty.paren {
+                        self.buf.push('(');
+                    }
+                    self.expr(quals, false);
+                    if !self.pretty.paren {
+                        self.buf.push(')');
+                    }
+                } else if j.jointype != parser::ast::JoinType::Inner {
+                    self.buf.push_str(" ON TRUE");
+                }
+                if !self.pretty.paren {
+                    self.buf.push(')');
+                }
+            }
+        }
+    }
+
+    /// `get_rte_alias` (without `use_as`).
+    fn rte_alias(&mut self, rte: &RangeTblEntry, varno: usize) {
+        let ns = &self.ns[self.ns.len() - 1];
+        let Some(refname) = ns.names[varno - 1].clone() else {
+            return;
+        };
+        let printalias = if rte.alias.is_some() || ns.cols[varno - 1].printaliases {
+            true
+        } else {
+            match &rte.kind {
+                RteKind::Relation { relid, .. } => refname != self.rel_name(*relid),
+                RteKind::Function { .. } | RteKind::Subquery(_) | RteKind::Values { .. } => true,
+                RteKind::Cte { ctename, .. } => refname != *ctename,
+                RteKind::Join { .. } => false,
+            }
+        };
+        if printalias {
+            let _ = write!(self.buf, " {}", quote(&refname));
+        }
+    }
+
+    /// `get_column_alias_list`.
+    fn column_alias_list(&mut self, varno: usize) {
+        let c = &self.ns[self.ns.len() - 1].cols[varno - 1];
+        if !c.printaliases || c.new_colnames.is_empty() {
+            return;
+        }
+        let l = c
+            .new_colnames
+            .iter()
+            .map(|n| quote(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(self.buf, "({l})");
+    }
+
+    /// `get_agg_expr`.
+    pub(super) fn aggref(&mut self, a: &Aggref) {
+        let _ = write!(
+            self.buf,
+            "{}({}",
+            self.func_name(a.aggfnoid),
+            if a.aggdistinct.is_empty() {
+                ""
+            } else {
+                "DISTINCT "
+            }
+        );
+        if a.aggstar {
+            self.buf.push('*');
+        } else {
+            for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(&tle.expr, true);
+            }
+        }
+        if !a.aggorder.is_empty() {
+            self.buf.push_str(" ORDER BY ");
+            self.orderby(&a.aggorder, &a.args, false);
+        }
+        if let Some(f) = &a.aggfilter {
+            self.buf.push_str(") FILTER (WHERE ");
+            self.expr(f, false);
+        }
+        self.buf.push(')');
+    }
+
+    /// `get_windowfunc_expr`.
+    pub(super) fn window_func(&mut self, w: &WindowFunc) {
+        let _ = write!(self.buf, "{}(", self.func_name(w.winfnoid));
+        if w.winstar {
+            self.buf.push('*');
+        } else {
+            self.list(&w.args);
+        }
+        if let Some(f) = &w.aggfilter {
+            self.buf.push_str(") FILTER (WHERE ");
+            self.expr(f, false);
+        }
+        self.buf.push_str(") ");
+        if w.ignore_nulls == 1 {
+            self.buf.push_str("IGNORE NULLS ");
+        }
+        self.buf.push_str("OVER ");
+        if let Some(wc) = self
+            .window_clause
+            .iter()
+            .find(|c| c.winref == w.winref)
+            .cloned()
+        {
+            match &wc.name {
+                Some(n) => self.buf.push_str(&quote(n)),
+                None => {
+                    let tl = self.target_list.clone();
+                    self.windowspec(&wc, &tl);
+                }
+            }
+        }
+    }
+
+    /// `get_sublink_expr`.
+    pub(super) fn sublink(&mut self, parent: &Expr, s: &SubLink) {
+        self.buf.push_str(if s.sub_link_type == SubLinkType::Array {
+            "ARRAY("
+        } else {
+            "("
+        });
+        let mut opname = None;
+        if let Some(t) = &s.testexpr {
+            match t {
+                Expr::Op(o) => {
+                    self.expr_paren(&o.args[0], true, parent);
+                    opname = Some(self.op_name(o.opno));
+                }
+                Expr::Bool(b) => {
+                    self.buf.push('(');
+                    for (i, a) in b.args.iter().enumerate() {
+                        if let Expr::Op(o) = a {
+                            if i > 0 {
+                                self.buf.push_str(", ");
+                            }
+                            self.expr(&o.args[0], true);
+                            if opname.is_none() {
+                                opname = Some(self.op_name(o.opno));
+                            }
+                        }
+                    }
+                    self.buf.push(')');
+                }
+                _ => self.buf.push_str("???"),
+            }
+        }
+        let opname = opname.unwrap_or_default();
+        let mut need_paren = true;
+        match s.sub_link_type {
+            SubLinkType::Exists => self.buf.push_str("EXISTS "),
+            SubLinkType::Any => {
+                if opname == "=" {
+                    self.buf.push_str(" IN ");
+                } else {
+                    let _ = write!(self.buf, " {opname} ANY ");
+                }
+            }
+            SubLinkType::All => {
+                let _ = write!(self.buf, " {opname} ALL ");
+            }
+            SubLinkType::RowCompare => {
+                let _ = write!(self.buf, " {opname} ");
+            }
+            SubLinkType::Expr | SubLinkType::Array => need_paren = false,
+        }
+        if need_paren {
+            self.buf.push('(');
+        }
+        self.query_def(&s.subselect, None, false, self.indent_level);
+        self.buf.push_str(if need_paren { "))" } else { ")" });
+    }
+
+    /// `get_func_sql_syntax`; false if `f` has no special form.
+    pub(super) fn func_sql_syntax(&mut self, e: &Expr, f: &FuncExpr) -> bool {
+        let Some(p) = self.cat().proc(f.funcid) else {
+            return false;
+        };
+        let n = f.args.len();
+        let a = &f.args;
+        let const_text = |x: &Expr| match x {
+            Expr::Const(Const { value: Some(d), .. }) => {
+                Some(String::from_utf8_lossy(d.as_bytes()).into_owned())
+            }
+            _ => None,
+        };
+        match (p.proname.as_str(), n) {
+            ("timezone", 2) => {
+                self.buf.push('(');
+                self.expr_paren(&a[1], false, e);
+                self.buf.push_str(" AT TIME ZONE ");
+                self.expr_paren(&a[0], false, e);
+                self.buf.push(')');
+            }
+            ("timezone", 1) => {
+                self.buf.push('(');
+                self.expr_paren(&a[0], false, e);
+                self.buf.push_str(" AT LOCAL)");
+            }
+            ("overlaps", 4) => {
+                self.buf.push_str("((");
+                self.expr(&a[0], false);
+                self.buf.push_str(", ");
+                self.expr(&a[1], false);
+                self.buf.push_str(") OVERLAPS (");
+                self.expr(&a[2], false);
+                self.buf.push_str(", ");
+                self.expr(&a[3], false);
+                self.buf.push_str("))");
+            }
+            ("extract", 2) if const_text(&a[0]).is_some() => {
+                let f = const_text(&a[0]).unwrap();
+                let _ = write!(self.buf, "EXTRACT({} FROM ", quote(&f));
+                self.expr(&a[1], false);
+                self.buf.push(')');
+            }
+            ("is_normalized", 1 | 2) => {
+                self.buf.push('(');
+                self.expr_paren(&a[0], false, e);
+                self.buf.push_str(" IS");
+                if n == 2 {
+                    let _ = write!(self.buf, " {}", const_text(&a[1]).unwrap_or_default());
+                }
+                self.buf.push_str(" NORMALIZED)");
+            }
+            ("pg_collation_for", 1) => {
+                self.buf.push_str("COLLATION FOR (");
+                self.expr(&a[0], false);
+                self.buf.push(')');
+            }
+            ("normalize", 1 | 2) => {
+                self.buf.push_str("NORMALIZE(");
+                self.expr(&a[0], false);
+                if n == 2 {
+                    let _ = write!(self.buf, ", {}", const_text(&a[1]).unwrap_or_default());
+                }
+                self.buf.push(')');
+            }
+            ("overlay", 3 | 4) => {
+                self.buf.push_str("OVERLAY(");
+                self.expr(&a[0], false);
+                self.buf.push_str(" PLACING ");
+                self.expr(&a[1], false);
+                self.buf.push_str(" FROM ");
+                self.expr(&a[2], false);
+                if n == 4 {
+                    self.buf.push_str(" FOR ");
+                    self.expr(&a[3], false);
+                }
+                self.buf.push(')');
+            }
+            ("position", 2) => {
+                self.buf.push_str("POSITION((");
+                self.expr(&a[1], false);
+                self.buf.push_str(") IN (");
+                self.expr(&a[0], false);
+                self.buf.push_str("))");
+            }
+            ("substring", 3) if a[1].typ() == types::typoid::TEXT => {
+                self.buf.push_str("SUBSTRING(");
+                self.expr(&a[0], false);
+                self.buf.push_str(" SIMILAR ");
+                self.expr(&a[1], false);
+                self.buf.push_str(" ESCAPE ");
+                self.expr(&a[2], false);
+                self.buf.push(')');
+            }
+            ("substring", 2 | 3) => {
+                self.buf.push_str("SUBSTRING(");
+                self.expr(&a[0], false);
+                self.buf.push_str(" FROM ");
+                self.expr(&a[1], false);
+                if n == 3 {
+                    self.buf.push_str(" FOR ");
+                    self.expr(&a[2], false);
+                }
+                self.buf.push(')');
+            }
+            (k @ ("btrim" | "ltrim" | "rtrim"), 1 | 2) => {
+                self.buf.push_str(match k {
+                    "btrim" => "TRIM(BOTH",
+                    "ltrim" => "TRIM(LEADING",
+                    _ => "TRIM(TRAILING",
+                });
+                if n == 2 {
+                    self.buf.push(' ');
+                    self.expr(&a[1], false);
+                }
+                self.buf.push_str(" FROM ");
+                self.expr(&a[0], false);
+                self.buf.push(')');
+            }
+            ("system_user", 0) => self.buf.push_str("SYSTEM_USER"),
+            ("xmlexists", 2) => {
+                self.buf.push_str("XMLEXISTS((");
+                self.expr(&a[0], false);
+                self.buf.push_str(") PASSING (");
+                self.expr(&a[1], false);
+                self.buf.push_str("))");
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn view_desc(cat: &CatalogSnapshot, relid: Oid) -> Vec<String> {
+    cat.columns(relid)
+        .iter()
+        .filter(|a| !a.attisdropped)
+        .map(|a| a.attname.clone())
+        .collect()
+}
+
+/// `pg_get_viewdef_worker` (`make_viewdef`).
+pub(crate) fn get_viewdef(
+    io: &IoCx,
+    relid: Oid,
+    pretty: Pretty,
+    wrap: i32,
+) -> Result<Option<String>> {
+    let Some(rule) = io
+        .cat
+        .rules(relid)
+        .into_iter()
+        .find(|r| r.rulename == "_RETURN")
+    else {
+        return Ok(None);
+    };
+    let qs = crate::nodes::read::string_to_queries(&rule.ev_action)?;
+    if qs.len() != 1
+        || rule.ev_type != b'1'
+        || !rule.is_instead
+        || &*rule.ev_qual != "<>"
+        || qs[0].command_type != CmdType::Select
+    {
+        return Ok(None);
+    }
+    let mut d = Dp::new(io, pretty);
+    d.wrap_column = wrap;
+    d.query_def(&qs[0], Some(view_desc(io.cat, relid)), true, 0);
+    d.buf.push(';');
+    Ok(Some(d.buf))
+}
+
+/// `pg_get_ruledef_worker` (`make_ruledef`), for SELECT rules without a
+/// qualification.
+pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Option<String>> {
+    let Some(rule) = io.cat.rows.rewrite.iter().find(|r| r.oid == ruleoid) else {
+        return Ok(None);
+    };
+    let qs = crate::nodes::read::string_to_queries(&rule.ev_action)?;
+    if qs.len() != 1 || rule.ev_type != b'1' || &*rule.ev_qual != "<>" {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "rule \"%s\" has unsupported event type %d", &rule.rulename, rule.ev_type as i32
+        ));
+    }
+    let mut d = Dp::new(io, pretty);
+    let mut buf = format!("CREATE RULE {} AS", quote(&rule.rulename));
+    buf.push_str(if pretty.indent { "\n    ON " } else { " ON " });
+    buf.push_str("SELECT TO ");
+    if let Some(r) = io.cat.rel(rule.ev_class) {
+        if pretty.schema {
+            d.buf.clear();
+            buf.push_str(&d.relation_name(rule.ev_class));
+        } else {
+            let nsp = d.nsp_name(r.relnamespace);
+            buf.push_str(&quote_qualified(Some(nsp), &r.relname));
+        }
+    }
+    buf.push_str(" DO ");
+    if rule.is_instead {
+        buf.push_str("INSTEAD ");
+    }
+    d.query_def(&qs[0], Some(view_desc(io.cat, rule.ev_class)), true, 0);
+    buf.push_str(&d.buf);
+    buf.push(';');
+    Ok(Some(buf))
+}

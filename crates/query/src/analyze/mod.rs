@@ -647,6 +647,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         has_window_funcs: false,
         window_clause: Vec::new(),
         on_conflict: None,
+        lateral: Vec::new(),
     }
 }
 
