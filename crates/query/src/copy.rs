@@ -1321,6 +1321,7 @@ fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
             guc: ctx.guc,
             session: ctx.session,
             role: ctx.role,
+            superuser: ctx.superuser,
         }),
     };
     ExecCx {

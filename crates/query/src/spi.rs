@@ -583,6 +583,8 @@ impl<'a> Spi<'a> {
             nparams: 0,
             ctes: Vec::new(),
             nworktables: 0,
+            cte_info: Vec::new(),
+            levels: Vec::new(),
         };
         let snap = self.snapshot.borrow().clone();
         let mut cx = ExecCx::new(
