@@ -2,6 +2,7 @@
 -- features outside MERGE (merge joins, RETURNING old/new, data-modifying
 -- WITH, materialized views, RLS, views as targets, catalogs, row triggers
 -- on partitioned tables), then ferrogres additions.
+GRANT CREATE ON SCHEMA public TO PUBLIC; -- as in a regression database
 --
 -- MERGE
 --
