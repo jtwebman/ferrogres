@@ -210,7 +210,13 @@ impl Cat {
         }
         for e in dat("pg_cast") {
             let func = e.get("castfunc").filter(|f| *f != "0").and_then(|f| {
-                let (n, a) = f.split_once('(')?;
+                let Some((n, a)) = f.split_once('(') else {
+                    // a unique name: the overload taking the source type
+                    let src = cat.oid(&e["castsource"]);
+                    return cat.procs_by_name.get(f.as_str())?.iter().copied().find(|&i| {
+                        cat.procs[i].args.first() == Some(&src)
+                    });
+                };
                 let args: Vec<u32> = a
                     .trim_end_matches(')')
                     .split(',')
@@ -374,6 +380,10 @@ struct Db {
     /// `COPY ... FROM STDIN;` line (lower-cased) -> its data lines from the
     /// .sql file (the .out file doesn't echo them).
     copy_data: HashMap<String, Vec<String>>,
+    /// The session's uuidv7 clock.
+    uuid_clock: std::cell::RefCell<types::uuid::UuidV7Clock>,
+    /// Unique indexes per table: (index name, column).
+    unique: HashMap<String, Vec<(String, String)>>,
 }
 
 type Row<'a> = Vec<(&'a str, &'a [(String, u32, i32)], &'a [V])>;
@@ -398,6 +408,8 @@ impl Db {
             tainted: Default::default(),
             xact: None,
             copy_data: HashMap::new(),
+            uuid_clock: Default::default(),
+            unique: Default::default(),
             out: OutputConfig::default(),
         }
     }
@@ -784,7 +796,8 @@ impl Db {
                 }
                 Some(Value::Boolean(b)) => V::boolean(Some(*b)),
                 Some(Value::String(s)) => V::unknown(s),
-                Some(Value::BitString(_)) => return skip("bit string"),
+                // make_const: bit_in of "b0101" / "x1F"
+                Some(Value::BitString(s)) => self.input(s, 1560, -1)?,
             }),
             Node::ParamRef(p) => Ok(params[p.number as usize - 1].clone()),
             Node::ColumnRef(c) => self.column(c, row),
@@ -1054,6 +1067,26 @@ impl Db {
                 .collect::<R<Vec<_>>>()?;
             return self.call(p, args);
         }
+        if name == "uuidv7" && f.args.len() <= 1 {
+            // session state (the v7 clock): not a strict builtin
+            let mut clock = self.uuid_clock.borrow_mut();
+            let u = match f.args.first() {
+                None => types::uuid::uuidv7(&mut clock)?,
+                Some(a) => {
+                    let v = self.eval(a, row, params)?;
+                    let v = self.coerce(v, 1186, -1, Ctx::Implicit)?;
+                    let Some(d) = v.d else {
+                        return Ok(V::null(2950));
+                    };
+                    types::uuid::uuidv7_interval(&mut clock, &Interval::from_bytes(d.as_bytes()), &self.cfg)?
+                }
+            };
+            return Ok(V {
+                typ: 2950,
+                typmod: -1,
+                d: Some(Datum::from_bytes(u.to_vec())),
+            });
+        }
         if name == "pg_sleep" {
             let v = self.eval(&f.args[0], row, params)?;
             let secs = self.coerce(v, 701, -1, Ctx::Implicit)?;
@@ -1069,6 +1102,17 @@ impl Db {
             .map(|a| self.eval(a, row, params))
             .collect::<R<_>>()?;
         let input: Vec<u32> = args.iter().map(|a| a.typ).collect();
+        // func_get_detail: typename('literal') is a coercion unless a
+        // function matches exactly
+        if input == [UNKNOWN]
+            && self.cat.by_name.contains_key(name)
+            && !self.cat.procs_by_name.get(name).is_some_and(|l| {
+                l.iter().any(|&p| self.cat.procs[p].args == input)
+            })
+        {
+            let t = self.cat.oid(name);
+            return self.coerce(args.into_iter().next().unwrap(), t, -1, Ctx::Explicit);
+        }
         let p = match self.resolve_func(name, &input) {
             Ok(p) => p,
             Err(e) => {
@@ -1133,6 +1177,7 @@ impl Db {
             }
             "varchar" | "bpchar" => mods[0] + 4,
             "numeric" => numerictypmodin(&mods)?,
+            "bit" | "varbit" => types::varbit::anybit_typmodin(&mods, name)?,
             _ => return skip(format!("typmod for {name}")),
         };
         Ok((typ, typmod))
@@ -1240,6 +1285,23 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
             None => skip("truncate"),
         };
     }
+    // CREATE UNIQUE INDEX name ON t [USING m] (col): enforced on INSERT
+    if words.len() > 4 && words[..3] == ["create", "unique", "index"] {
+        let k = words.iter().position(|w| w == "on");
+        let col = sql.split_once('(').and_then(|(_, r)| r.split_once(')'));
+        let (Some(k), Some((col, _))) = (k, col) else {
+            return skip("unique index");
+        };
+        let t = words[k + 1].clone();
+        if col.contains(',') || !db.tables.contains_key(&t) {
+            return skip("unique index");
+        }
+        db.unique
+            .entry(t)
+            .or_default()
+            .push((words[3].clone(), col.trim().to_ascii_lowercase()));
+        return Ok(Res::Nothing);
+    }
     if words.first().map(String::as_str) == Some("copy") {
         return copy(sql, db);
     }
@@ -1295,8 +1357,18 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
                 }
             }
             for o in &d.objects {
-                if let Some(n) = last_name(o) {
-                    db.tables.remove(n);
+                if let Some(n) = last_name(o)
+                    && db.tables.remove(n).is_none()
+                    && d.remove_type == ObjectType::Table
+                    && !d.missing_ok
+                    && !db.tainted.contains(n)
+                {
+                    return Err(errors::error!(
+                        errors::sqlstate::UNDEFINED_TABLE,
+                        "table \"%s\" does not exist",
+                        n
+                    )
+                    .into());
                 }
             }
             Ok(Res::Nothing)
@@ -1335,6 +1407,26 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
                     let col = &t.cols[pos];
                     out[pos] = db.coerce(v, col.1, col.2, Ctx::Assignment)?;
                 }
+                for (idx, cname) in db.unique.get(&tname).into_iter().flatten() {
+                    let Some(c) = t.cols.iter().position(|x| x.0 == *cname) else {
+                        return skip("unique index column");
+                    };
+                    for old in t.rows.iter().chain(&new) {
+                        if db.op("=", Some(old[c].clone()), out[c].clone())?.as_bool() == Some(true)
+                        {
+                            return Err(errors::error!(
+                                errors::sqlstate::UNIQUE_VIOLATION,
+                                "duplicate key value violates unique constraint \"%s\"",
+                                idx
+                            )
+                            .detail(
+                                "Key (%s)=(%s) already exists.",
+                                errors::args![cname, db.output(&out[c])?],
+                            )
+                            .into());
+                        }
+                    }
+                }
                 new.push(out);
             }
             db.tables.get_mut(&tname).unwrap().rows.extend(new);
@@ -1372,7 +1464,7 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
             // psql right-aligns number columns
             let right = rows.first().map_or(vec![], |r| {
                 r.iter()
-                    .map(|v| [20, 21, 23, 26, 700, 701, 790, 1700].contains(&v.typ))
+                    .map(|v| [20, 21, 23, 26, 28, 29, 700, 701, 790, 1700, 5069, 6437].contains(&v.typ))
                     .collect()
             });
             Ok(Res::Rows(out, right, ordered))
@@ -1980,6 +2072,11 @@ fn taint(sql: &str, db: &mut Db) {
     let target = match w.first().map(String::as_str) {
         Some("insert") => w.get(2).cloned(),
         Some("update") | Some("delete") => w.get(1).cloned(),
+        // a skipped CREATE TABLE
+        Some("create") => {
+            let k = w.iter().position(|x| x == "table");
+            k.and_then(|k| w.get(k + 1).cloned())
+        }
         _ => None,
     };
     if let Some(t) = target {
@@ -2226,6 +2323,30 @@ fn geometry_expected() {
         failures.extend(run_file_after(name, false, &files[..1]).failures);
     }
     failures.extend(run_file_after("geometry", false, &files).failures);
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The small scalar types' files (uuid, money, bit, inet, macaddr,
+/// macaddr8, pg_lsn, xid, txid, oid8).
+#[test]
+fn smalltypes_expected() {
+    let mut failures = vec![];
+    for name in [
+        "uuid", "money", "bit", "inet", "macaddr", "macaddr8", "pg_lsn", "xid", "txid", "oid8",
+    ] {
+        failures.extend(run_file_after(name, false, &["test_setup"]).failures);
+    }
     if std::env::var("SHOW_FAILS").is_ok() {
         for f in &failures {
             eprintln!("{f}");
