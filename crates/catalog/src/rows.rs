@@ -460,3 +460,25 @@ PgRewrite = 2618; {
     oid: Oid, rulename: String, ev_class: Oid, ev_type: u8, ev_enabled: u8, is_instead: bool,
     ev_qual: std::sync::Arc<str>, ev_action: std::sync::Arc<str>,
 });
+
+catalog_row!(/// `pg_ts_parser`.
+PgTsParser = 3601; { oid: Oid, prsname: String, prsnamespace: Oid });
+
+catalog_row!(/// `pg_ts_template`; `tmplinit` and `tmpllexize` are `regproc` (0: none).
+PgTsTemplate = 3764; {
+    oid: Oid, tmplname: String, tmplnamespace: Oid, tmplinit: Oid, tmpllexize: Oid,
+});
+
+catalog_row!(/// `pg_ts_dict`.
+PgTsDict = 3600; {
+    oid: Oid, dictname: String, dictnamespace: Oid, dictowner: Oid, dicttemplate: Oid,
+    dictinitoption: Option<String>,
+});
+
+catalog_row!(/// `pg_ts_config`.
+PgTsConfig = 3602; {
+    oid: Oid, cfgname: String, cfgnamespace: Oid, cfgowner: Oid, cfgparser: Oid,
+});
+
+catalog_row!(/// `pg_ts_config_map`.
+PgTsConfigMap = 3603; { mapcfg: Oid, maptokentype: i32, mapseqno: i32, mapdict: Oid });

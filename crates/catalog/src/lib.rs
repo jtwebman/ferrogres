@@ -43,6 +43,7 @@ mod schema;
 mod sequence;
 mod tablecmds;
 mod tablespace;
+mod tsearch;
 mod typecmds;
 mod view;
 
@@ -104,6 +105,11 @@ pub struct Rows {
     pub inherits: Vec<PgInherits>,
     pub range: Vec<PgRange>,
     pub enums: Vec<PgEnum>,
+    pub ts_parser: Vec<PgTsParser>,
+    pub ts_template: Vec<PgTsTemplate>,
+    pub ts_dict: Vec<PgTsDict>,
+    pub ts_config: Vec<PgTsConfig>,
+    pub ts_config_map: Vec<PgTsConfigMap>,
     pub rewrite: Vec<PgRewrite>,
     pub index: Vec<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
@@ -173,6 +179,8 @@ pub struct CatalogSnapshot {
     builtins: HashMap<Oid, Builtin>,
     type_io: HashMap<Oid, TypeIo>,
     io_procs: HashMap<Oid, Oid>,
+    /// Text search dictionaries and configurations, built on first use.
+    ts: std::sync::OnceLock<types::tsearch::config::TsCache>,
 }
 
 fn ix<R, K: Hash + Eq>(rows: &[R], key: impl Fn(&R) -> K) -> Ix<K> {
@@ -304,6 +312,11 @@ impl CatalogSnapshot {
         rows.inherits = get(c, &s)?;
         rows.range = get(c, &s)?;
         rows.enums = get(c, &s)?;
+        rows.ts_parser = get(c, &s)?;
+        rows.ts_template = get(c, &s)?;
+        rows.ts_dict = get(c, &s)?;
+        rows.ts_config = get(c, &s)?;
+        rows.ts_config_map = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
@@ -436,6 +449,7 @@ impl CatalogSnapshot {
             builtins,
             type_io,
             io_procs,
+            ts: Default::default(),
             rows,
         }
     }
