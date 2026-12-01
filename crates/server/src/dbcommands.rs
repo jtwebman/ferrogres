@@ -543,6 +543,9 @@ impl Session {
     }
 
     /// `DropDatabase`.
+    // ponytail: no database lock, so a connection that starts between the
+    // in-use check and our commit gets in (stock blocks it on the lock);
+    // its queries then fail once the directory is gone.
     fn dropdb(&mut self, sql: &str, s: &DropdbStmt) -> Result<()> {
         let mut force = false;
         for o in &s.options {
