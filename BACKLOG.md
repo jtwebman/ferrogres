@@ -563,7 +563,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
 
 ### P1-73 ruleutils — pg_get_viewdef and friends
-- status: doing (slice 2: pg_get_viewdef, agent p1-viewdef; slice 1 \d done)
+- status: todo (slices 1+2 done; left: INSERT/UPDATE/DELETE rule actions for pg_rules, USING/NATURAL/join aliases, grouping sets, FOR UPDATE, TABLESAMPLE, coldef lists, WITH TIES, RowExpr/whole-row deparse, pg_get_functiondef/triggerdef)
 - deps: P1-31
 - owns: crates/query (new ruleutils module)
 - do: psql `\d`/`\d+` on tables/indexes/views/sequences must work (it calls these plus pg_get_statisticsobjdef etc. — check its queries in `upstream/src/bin/psql/describe.c`). query-tree deparser (`ruleutils.c` get_query_def and its expression printer — the EXPLAIN deparser is plan-based and can't be reused as is): pg_get_viewdef (all forms, pretty flags, wrap column), pg_get_ruledef, pg_get_expr, pg_get_constraintdef, pg_get_indexdef, pg_get_functiondef/arguments/result, pg_get_triggerdef later. Unblocks `pg_views`, `pg_indexes`, psql `\d+`.
@@ -703,7 +703,7 @@ Test for the phase: data folders swap both ways with stock.
 - do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
 - P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
-- P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout.
+- P2-6 TOAST writes: pglz/lz4 compression and out-of-line storage matching stock's layout. Needed soon: CREATE VIEW with a 3-way UNION or double join fails with `row is too big` (pg_rewrite ev_action not toasted).
 - P2-7 Subtransactions: subxids, pg_subtrans, snapshot subxip; hook into P1-8a's SAVEPOINT.
 - P2-8 Multixacts.
 - P2-9 FSM/VM maintenance, hint bits, HOT, VACUUM, ANALYZE (statistics feed the cost model).
@@ -724,6 +724,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-73 slice 2: query deparser (`ruleutils/query.rs`: get_query_def, FROM/joins, grouping, windows, CTEs, setops, sublinks, aggs with FILTER/ORDER BY/DISTINCT, VALUES, special SQL forms), pg_get_viewdef (all forms, pretty, wrap) and pg_get_ruledef for `_RETURN`: all 86 pg_catalog + 65 information_schema views match stock; `pg_views` and psql `\d+` on views identical. `Expr::FieldSelect` (read + deparse; execution → P1-42), `Query.lateral`, CTE `aliascolnames`. `tests/sql/viewdef.sql` 0 diffs. pg_rewrite rows over 8160 bytes fail (→ P2-6).
 - **pg_regress 36/243** (after P2-4b, P1-70, P1-73 slice 1). P1-27 numeric columns: `numeric(p[,s])`/`decimal` typmods via numerictypmodin (that was the blocker), rounding/overflow on INSERT/UPDATE/COPY, indexes, ALTER TYPE; dead NUMERIC arms and text-based numeric_float stubs removed. `tests/sql/numeric_cols.sql` 60+ stmts 0 diffs (simple protocol; extended differs until constant folding P1-25). ALTER TYPE on indexed tables still refused (P2-4e).
 - P1-73 slice 1: COLLATE expressions (`Expr::Collate`, strength, coercions pushed under), `query/ruleutils.rs` (get_rule_expr port, pretty/non-pretty), pg_get_expr, pg_get_indexdef, pg_get_constraintdef (CHECK/NOT NULL/PK/UNIQUE), pg_table_is_visible + partition/publication/statistics stubs: stock psql `\d` on tables/indexes/sequences prints identically (`tests/sql/ruleutils.sql` via psql, byte-compared). Next slice: pg_get_viewdef; column COLLATE in CREATE TABLE.
 - P1-70 pg_sleep (cancel/statement_timeout), VOID SQL functions inline (pg_sleep_for/until), session DateTimeConfig through rewrite/inlining/PL validate, precision-reduced WARNINGs at analysis (thread-local, → P1-82). `ferro-direct.sh` uses PGTZ=America/Los_Angeles like pg_regress. timestamp.sql now 0 diff lines; timestamptz/timetz left = pg_get_viewdef; interval = IOS plan + ±infinity tie order.

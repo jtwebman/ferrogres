@@ -49,9 +49,11 @@ At most three agents work at once. An agent working a task must not start sub-ag
 
 - `scripts/build-upstream.sh` — build stock Postgres into `build/pg-install` of the main checkout (shared by worktrees; reference
   server, `initdb`, `psql`, `pg_regress`). Bins: `build/pg-install/bin`.
-- `scripts/check.sh` — fmt, clippy, tests, unsafe-needs-fuzz (~4 min). Run before landing.
-  `scripts/check.sh --regress` adds the pg_regress pass-count check (~15 min): the lead runs
-  it once per batch of merges; agents don't.
+- `scripts/check.sh` — fmt, clippy, tests, unsafe-needs-fuzz (~4 min); `--regress` adds the
+  pg_regress pass-count check (~15 min). Only the lead runs it, about every 10 merges
+  (parallel full runs melt the CPU). Agents run clippy on their crates, their crates' tests
+  and their own stock test instead; nobody else runs the suites (`ferro-regress.sh`,
+  `ferro-direct.sh`).
   There is no GitHub CI on purpose (CPU credits); checks run locally.
 - `scripts/stock-server.sh start [port]` — stock reference server (default port 54320,
   socket dir `build/sock`, user `postgres`, trust auth).
@@ -80,14 +82,15 @@ The lead session coordinates; agents do the tasks in git worktrees.
 - **Task size:** give each agent about an hour of work: the lead slices big backlog tasks
   into hour-sized pieces when writing the brief (no time-box instruction to the agent).
 - **Agent briefs:** read upstream C in targeted ranges (grep first, then `sed -n`), not
-  whole files; run `scripts/check.sh` once at the end, not repeatedly, in the **foreground**
-  (Bash timeout 600000) — never in the background with sleep/Monitor polling loops, which
-  wake the agent and the lead every few seconds; commit after each working piece; reply
-  with a short summary (branch, what landed, metrics, gaps).
-- The lead runs `check.sh --regress` (>10 min) in the background and waits for its single
-  completion notice; no polling.
-- After each merge: `scripts/check.sh` (merges without conflicts still break the build).
-  Once per batch of merges: `scripts/check.sh --regress`, `scripts/ferro-regress.sh --save`
-  when the count rises, update `BACKLOG.md` (status, Done-log line), push.
+  whole files; at the end run only clippy on the changed crates, their tests and the
+  task's own stock test, in the **foreground** — never `check.sh` or the suites, never
+  background runs with sleep/Monitor polling loops (they wake the agent and the lead every
+  few seconds); commit after each working piece; reply with a short summary (branch, what
+  landed, metrics, gaps).
+- After each merge: `cargo fmt --check && cargo clippy -q --all-targets -- -D warnings`
+  (merges without conflicts still break the build) plus the merged task's own stock test;
+  update `BACKLOG.md` (status, Done-log line); push.
+- About every 10 merges: `scripts/check.sh --regress` in the background (wait for its single
+  completion notice, no polling), then `scripts/ferro-regress.sh --save` if the count rose.
 - Restart the lead session when its context gets long: everything it needs is in
   `BACKLOG.md` and this file.
