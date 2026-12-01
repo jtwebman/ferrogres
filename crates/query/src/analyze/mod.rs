@@ -1,0 +1,608 @@
+//! Parse analysis: raw parse tree → [`Query`]. Matches
+//! src/backend/parser/analyze.c (statements) and the parse_*.c files, one
+//! module each: `clause` (parse_clause.c), `coerce` (parse_coerce.c),
+//! `expr` (parse_expr.c), `func` (parse_func.c, parse_oper.c), `relation`
+//! (parse_relation.c), `target` (parse_target.c).
+//!
+//! Not here yet (each is a FEATURE_NOT_SUPPORTED error): aggregates, GROUP
+//! BY/HAVING, DISTINCT, set operations, sublinks, window functions, CTEs,
+//! parameters, named arguments, set-returning functions, whole-row
+//! references, LATERAL, functions in FROM, collations (C order for all),
+//! domains, DEFAULT in INSERT VALUES, UPDATE/DELETE.
+
+mod clause;
+mod coerce;
+mod expr;
+mod func;
+mod relation;
+mod target;
+
+pub(crate) use clause::ordering_op_properties;
+pub use coerce::CoercionContext;
+
+use crate::exec::typeio::{self, IoCx, oid::UNKNOWN};
+use crate::nodes::*;
+use catalog::{CatalogSnapshot, SearchPath};
+use errors::{PgError, Result, error, sqlstate};
+use parser::ast::{self, Stmt};
+use storage::Oid;
+use types::typoid;
+
+pub(crate) const BTREE_AM_OID: Oid = 403;
+pub(crate) const TYPCATEGORY_STRING: u8 = b'S';
+
+/// What analysis reads: the catalogs, the session's search path, and the
+/// query text (for error positions).
+pub struct Cx<'a> {
+    pub cat: &'a CatalogSnapshot,
+    pub sp: &'a SearchPath,
+    pub sql: &'a str,
+}
+
+impl<'a> Cx<'a> {
+    /// `parser_errposition`: point an error at byte offset `loc` (if known
+    /// and the error has no position yet, like the errposition callback).
+    pub fn pos(&self, e: PgError, loc: i32) -> PgError {
+        if loc >= 0 && e.position.is_none() {
+            let p = parser::char_position(self.sql, loc as usize);
+            e.position(p)
+        } else {
+            e
+        }
+    }
+
+    pub fn io(&self) -> IoCx<'a> {
+        IoCx {
+            cat: self.cat,
+            sp: self.sp,
+            cfg: Default::default(),
+        }
+    }
+
+    /// `format_type_be`.
+    pub fn format_type(&self, t: Oid) -> String {
+        format_type_be(self.cat, self.sp, t)
+    }
+
+    /// `get_type_category_preferred`.
+    pub fn category(&self, t: Oid) -> (u8, bool) {
+        self.cat
+            .typ(t)
+            .map_or((0, false), |t| (t.typcategory, t.typispreferred))
+    }
+
+    /// `get_array_type`.
+    pub fn array_type(&self, t: Oid) -> Oid {
+        self.cat.typ(t).map_or(0, |t| t.typarray)
+    }
+
+    /// `ISCOMPLEX`: a composite (row) type.
+    pub fn is_complex(&self, t: Oid) -> bool {
+        self.cat.typ(t).is_some_and(|t| t.typrelid != 0)
+    }
+
+    /// `type_is_array_domain`.
+    pub fn is_array_domain(&self, t: Oid) -> bool {
+        self.cat.element_type(self.cat.base_type(t)) != 0
+    }
+
+    /// `typeLen` / `typeByVal`.
+    pub fn typlen(&self, t: Oid) -> i16 {
+        self.cat.typ(t).map_or(-1, |t| t.typlen)
+    }
+}
+
+/// `format_type_be` (format_type.c): SQL-standard names for the built-in
+/// types, otherwise the name, schema-qualified if not visible.
+pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> String {
+    let Some(mut t) = cat.typ(typ) else {
+        return "???".into();
+    };
+    let mut oid = typ;
+    let mut is_array = false;
+    if cat.element_type(typ) != 0 && t.typstorage != b'p' {
+        oid = t.typelem;
+        match cat.typ(oid) {
+            Some(e) => t = e,
+            None => return "???[]".into(),
+        }
+        is_array = true;
+    }
+    let special = match oid {
+        1560 => Some("bit"),
+        typoid::BOOL => Some("boolean"),
+        typoid::BPCHAR => Some("character"),
+        typoid::FLOAT4 => Some("real"),
+        typoid::FLOAT8 => Some("double precision"),
+        typoid::INT2 => Some("smallint"),
+        typoid::INT4 => Some("integer"),
+        typoid::INT8 => Some("bigint"),
+        1700 => Some("numeric"),
+        1186 => Some("interval"),
+        1083 => Some("time without time zone"),
+        1266 => Some("time with time zone"),
+        1114 => Some("timestamp without time zone"),
+        1184 => Some("timestamp with time zone"),
+        1562 => Some("bit varying"),
+        typoid::VARCHAR => Some("character varying"),
+        114 => Some("json"),
+        _ => None,
+    };
+    let mut buf = match special {
+        Some(s) => s.to_string(),
+        None => {
+            let visible = cat.typename_get_typid(sp, &t.typname) == Some(oid);
+            let q = |s: &str| guc::quote_identifier(s, false);
+            match cat.namespace(t.typnamespace).filter(|_| !visible) {
+                Some(n) => format!("{}.{}", q(&n.nspname), q(&t.typname)),
+                None => q(&t.typname),
+            }
+        }
+    };
+    if is_array {
+        buf.push_str("[]");
+    }
+    buf
+}
+
+/// One FROM item as name lookup sees it (`ParseNamespaceItem`).
+#[derive(Clone, Debug)]
+pub(crate) struct NsItem {
+    pub rtindex: usize,
+    /// Its name and column names (`p_names`).
+    pub names: Alias,
+    /// What each column is (`p_nscolumns`); `None` for a dropped column.
+    pub columns: Vec<Option<Expr>>,
+    pub rel_visible: bool,
+    pub cols_visible: bool,
+}
+
+/// Per-query analysis state (`ParseState`).
+pub(crate) struct ParseState<'a> {
+    pub cx: &'a Cx<'a>,
+    pub rtable: Vec<RangeTblEntry>,
+    pub joinlist: Vec<JoinNode>,
+    pub namespace: Vec<NsItem>,
+}
+
+pub(crate) fn not_supported(what: &'static str) -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "%s is not supported yet", what
+    )
+}
+
+impl<'a> ParseState<'a> {
+    pub fn new(cx: &'a Cx<'a>) -> ParseState<'a> {
+        ParseState {
+            cx,
+            rtable: Vec::new(),
+            joinlist: Vec::new(),
+            namespace: Vec::new(),
+        }
+    }
+
+    pub fn pos(&self, e: PgError, loc: i32) -> PgError {
+        self.cx.pos(e, loc)
+    }
+}
+
+/// `transformStmt`: analyze one statement. Only SELECT, VALUES and INSERT.
+pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
+    match stmt {
+        Stmt::Select(s) => transform_select_stmt(cx, s),
+        Stmt::Insert(i) => transform_insert_stmt(cx, i),
+        Stmt::Update(_) => Err(not_supported("UPDATE")),
+        Stmt::Delete(_) => Err(not_supported("DELETE")),
+        _ => Err(not_supported("this statement")),
+    }
+}
+
+fn empty_query(command_type: CmdType) -> Query {
+    Query {
+        command_type,
+        rtable: Vec::new(),
+        jointree: FromExpr::default(),
+        target_list: Vec::new(),
+        sort_clause: Vec::new(),
+        limit_offset: None,
+        limit_count: None,
+        result_relation: 0,
+    }
+}
+
+/// `transformSelectStmt` / `transformValuesClause`, by statement shape.
+pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
+    if s.op != ast::SetOperation::None {
+        return Err(not_supported("UNION/INTERSECT/EXCEPT"));
+    }
+    if !s.values_lists.is_empty() {
+        return transform_values_clause(cx, s);
+    }
+    let mut ps = ParseState::new(cx);
+    let mut q = empty_query(CmdType::Select);
+    ps.transform_from_clause(&s.from_clause)?;
+    q.target_list = ps.transform_target_list(&s.target_list)?;
+    ps.mark_target_list_origins(&mut q.target_list);
+    let quals = ps.transform_where_clause(s.where_clause.as_ref(), "WHERE")?;
+    if s.having_clause.is_some() {
+        return Err(not_supported("HAVING"));
+    }
+    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list)?;
+    if !s.group_clause.is_empty() {
+        return Err(not_supported("GROUP BY"));
+    }
+    if s.distinct_clause.is_some() {
+        return Err(not_supported("DISTINCT"));
+    }
+    ps.transform_limits(s, &mut q)?;
+    ps.resolve_target_list_unknowns(&mut q.target_list)?;
+    q.rtable = ps.rtable;
+    q.jointree = FromExpr {
+        fromlist: ps.joinlist,
+        quals,
+    };
+    Ok(q)
+}
+
+/// `transformValuesClause`: a bare `VALUES (...), (...)`.
+fn transform_values_clause(cx: &Cx, s: &ast::SelectStmt) -> Result<Query> {
+    let mut ps = ParseState::new(cx);
+    let mut q = empty_query(CmdType::Select);
+    let mut lists: Vec<Vec<Expr>> = Vec::new();
+    for sub in &s.values_lists {
+        let l = ps.transform_expression_list(sub)?;
+        if let Some(first) = lists.first()
+            && first.len() != l.len()
+        {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "VALUES lists must all be the same length"
+                ),
+                parser::ast::Node::List(sub.clone()).location(),
+            ));
+        }
+        lists.push(l);
+    }
+    let ncols = lists[0].len();
+    let (mut coltypes, mut coltypmods) = (Vec::new(), Vec::new());
+    for i in 0..ncols {
+        let col: Vec<&Expr> = lists.iter().map(|l| &l[i]).collect();
+        let t = ps.cx.select_common_type(&col, Some("VALUES"))?;
+        let mut typmod = None;
+        for l in lists.iter_mut() {
+            let e = std::mem::replace(&mut l[i], null_const(UNKNOWN));
+            l[i] = ps.cx.coerce_to_common_type(e, t, "VALUES")?;
+            // The common typmod, if all agree (as in transformValuesClause).
+            let m = l[i].typmod();
+            typmod = match typmod {
+                None => Some(m),
+                Some(p) if p == m => Some(p),
+                _ => Some(-1),
+            };
+        }
+        coltypes.push(t);
+        coltypmods.push(typmod.unwrap_or(-1));
+    }
+    let colnames: Vec<String> = (1..=ncols).map(|i| format!("column{i}")).collect();
+    let rti = ps.add_rte(RangeTblEntry {
+        kind: RteKind::Values {
+            lists,
+            coltypes: coltypes.clone(),
+            coltypmods: coltypmods.clone(),
+        },
+        alias: None,
+        eref: Alias {
+            aliasname: "*VALUES*".into(),
+            colnames: colnames.clone(),
+        },
+    });
+    let columns: Vec<Option<Expr>> = (0..ncols)
+        .map(|i| Some(var(rti, i as i16 + 1, coltypes[i], coltypmods[i])))
+        .collect();
+    ps.joinlist.push(JoinNode::Rel(rti));
+    ps.namespace.push(NsItem {
+        rtindex: rti,
+        names: Alias {
+            aliasname: "*VALUES*".into(),
+            colnames: colnames.clone(),
+        },
+        columns: columns.clone(),
+        rel_visible: false,
+        cols_visible: true,
+    });
+    for (i, c) in columns.into_iter().enumerate() {
+        q.target_list.push(TargetEntry {
+            expr: c.unwrap(),
+            resno: i as i16 + 1,
+            resname: Some(colnames[i].clone()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        });
+    }
+    q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list)?;
+    ps.transform_limits(s, &mut q)?;
+    q.rtable = ps.rtable;
+    q.jointree = FromExpr {
+        fromlist: ps.joinlist,
+        quals: None,
+    };
+    Ok(q)
+}
+
+/// `transformInsertStmt`, minus ON CONFLICT and RETURNING.
+fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
+    if stmt.returning_clause.is_some() {
+        return Err(not_supported("RETURNING"));
+    }
+    let mut ps = ParseState::new(cx);
+    let mut q = empty_query(CmdType::Insert);
+    let rel = &stmt.relation;
+    let relid = ps.range_var_relid(rel)?;
+    let relname = rel.relname.clone();
+    let attrs = cx.cat.columns(relid).to_vec();
+
+    // checkInsertTargets
+    let mut icolumns: Vec<(String, i16, i32)> = Vec::new(); // (name, attnum, location)
+    if stmt.cols.is_empty() {
+        for a in attrs.iter().filter(|a| !a.attisdropped) {
+            icolumns.push((a.attname.clone(), a.attnum, -1));
+        }
+    } else {
+        for col in &stmt.cols {
+            let name = col.name.clone().unwrap_or_default();
+            if !col.indirection.is_empty() {
+                return Err(not_supported("INSERT into a subfield or array element"));
+            }
+            let Some(a) = attrs.iter().find(|a| !a.attisdropped && a.attname == name) else {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column \"%s\" of relation \"%s\" does not exist", &name, &relname
+                    ),
+                    col.location,
+                ));
+            };
+            if icolumns.iter().any(|c| c.1 == a.attnum) {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::DUPLICATE_COLUMN,
+                        "column \"%s\" specified more than once", &name
+                    ),
+                    col.location,
+                ));
+            }
+            icolumns.push((name, a.attnum, col.location));
+        }
+    }
+
+    let exprs: Vec<Expr> = match &stmt.select_stmt {
+        None => Vec::new(),
+        Some(sel)
+            if !sel.values_lists.is_empty()
+                && sel.sort_clause.is_empty()
+                && sel.limit_count.is_none()
+                && sel.limit_offset.is_none() =>
+        {
+            if sel.values_lists.len() == 1 {
+                let l = ps.transform_expression_list(&sel.values_lists[0])?;
+                ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?
+            } else {
+                // Multi-row VALUES: each row is coerced to the target
+                // columns, then read through a VALUES RTE.
+                let mut lists: Vec<Vec<Expr>> = Vec::new();
+                for sub in &sel.values_lists {
+                    let l = ps.transform_expression_list(sub)?;
+                    if let Some(first) = lists.first()
+                        && first.len() != l.len()
+                    {
+                        return Err(ps.pos(
+                            error!(
+                                sqlstate::SYNTAX_ERROR,
+                                "VALUES lists must all be the same length"
+                            ),
+                            parser::ast::Node::List(sub.clone()).location(),
+                        ));
+                    }
+                    lists.push(ps.transform_insert_row(l, &stmt.cols, &icolumns, &attrs)?);
+                }
+                let coltypes: Vec<Oid> = lists[0].iter().map(Expr::typ).collect();
+                let coltypmods: Vec<i32> = lists[0].iter().map(Expr::typmod).collect();
+                let n = coltypes.len();
+                let rti = ps.add_rte(RangeTblEntry {
+                    kind: RteKind::Values {
+                        lists,
+                        coltypes: coltypes.clone(),
+                        coltypmods: coltypmods.clone(),
+                    },
+                    alias: None,
+                    eref: Alias {
+                        aliasname: "*VALUES*".into(),
+                        colnames: (1..=n).map(|i| format!("column{i}")).collect(),
+                    },
+                });
+                ps.joinlist.push(JoinNode::Rel(rti));
+                let vars = (0..n)
+                    .map(|i| var(rti, i as i16 + 1, coltypes[i], coltypmods[i]))
+                    .collect();
+                ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
+            }
+        }
+        Some(sel) => {
+            // A general SELECT becomes a subquery RTE.
+            let sub = transform_select_stmt(cx, sel)?;
+            let mut colnames = Vec::new();
+            let mut vars = Vec::new();
+            for (i, te) in sub.target_list.iter().filter(|t| !t.resjunk).enumerate() {
+                colnames.push(te.resname.clone().unwrap_or_default());
+                let mut v = var(0, i as i16 + 1, te.expr.typ(), te.expr.typmod());
+                if let Expr::Var(v) = &mut v {
+                    v.location = Loc(te.expr.location());
+                }
+                vars.push(v);
+            }
+            let name = "*SELECT*";
+            let rti = ps.add_rte(RangeTblEntry {
+                kind: RteKind::Subquery(Box::new(sub)),
+                alias: None,
+                eref: Alias {
+                    aliasname: name.into(),
+                    colnames,
+                },
+            });
+            for v in &mut vars {
+                if let Expr::Var(v) = v {
+                    v.varno = rti;
+                }
+            }
+            ps.joinlist.push(JoinNode::Rel(rti));
+            ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs)?
+        }
+    };
+    let target_rti = ps.add_rte(RangeTblEntry {
+        kind: RteKind::Relation {
+            relid,
+            relkind: cx.cat.rel(relid).map_or(b'r', |r| r.relkind),
+        },
+        alias: rel.alias.clone().map(|a| Alias {
+            aliasname: a.aliasname,
+            colnames: a.colnames,
+        }),
+        eref: Alias {
+            aliasname: relname,
+            colnames: attrs
+                .iter()
+                .map(|a| {
+                    if a.attisdropped {
+                        String::new()
+                    } else {
+                        a.attname.clone()
+                    }
+                })
+                .collect(),
+        },
+    });
+    q.result_relation = target_rti;
+    for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
+        q.target_list.push(TargetEntry {
+            expr: e,
+            resno: *attnum,
+            resname: Some(name.clone()),
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: false,
+        });
+    }
+    q.rtable = ps.rtable;
+    q.jointree = FromExpr {
+        fromlist: ps.joinlist,
+        quals: None,
+    };
+    Ok(q)
+}
+
+impl ParseState<'_> {
+    /// `transformInsertRow` + `transformAssignedExpr`.
+    fn transform_insert_row(
+        &self,
+        exprs: Vec<Expr>,
+        stmtcols: &[ast::ResTarget],
+        icolumns: &[(String, i16, i32)],
+        attrs: &[catalog::PgAttribute],
+    ) -> Result<Vec<Expr>> {
+        if exprs.len() > icolumns.len() {
+            return Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "INSERT has more expressions than target columns"
+                ),
+                exprs[icolumns.len()].location(),
+            ));
+        }
+        if !stmtcols.is_empty() && exprs.len() < icolumns.len() {
+            return Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "INSERT has more target columns than expressions"
+                ),
+                icolumns[exprs.len()].2,
+            ));
+        }
+        let mut out = Vec::new();
+        for (e, (name, attnum, _)) in exprs.into_iter().zip(icolumns) {
+            let a = attrs.iter().find(|a| a.attnum == *attnum).unwrap();
+            let t = e.typ();
+            let loc = e.location();
+            match self.cx.coerce_to_target_type(
+                e,
+                t,
+                a.atttypid,
+                a.atttypmod,
+                CoercionContext::Assignment,
+                ast::CoercionForm::ImplicitCast,
+                -1,
+            )? {
+                Some(e) => out.push(e),
+                None => {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "column \"%s\" is of type %s but expression is of type %s",
+                            name,
+                            self.cx.format_type(a.atttypid),
+                            self.cx.format_type(t)
+                        )
+                        .hint("You will need to rewrite or cast the expression.", vec![]),
+                        loc,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `transformExpressionList` (no `*` expansion; DEFAULT unsupported).
+    pub fn transform_expression_list(&mut self, l: &[ast::Node]) -> Result<Vec<Expr>> {
+        l.iter()
+            .map(|n| match n {
+                ast::Node::SetToDefault(_) => Err(not_supported("DEFAULT in VALUES")),
+                n => self.transform_expr(n),
+            })
+            .collect()
+    }
+
+    /// Append to the range table, returning the new rtindex.
+    pub fn add_rte(&mut self, rte: RangeTblEntry) -> usize {
+        self.rtable.push(rte);
+        self.rtable.len()
+    }
+}
+
+pub(crate) fn var(varno: usize, varattno: i16, vartype: Oid, vartypmod: i32) -> Expr {
+    Expr::Var(Var {
+        varno,
+        varattno,
+        vartype,
+        vartypmod,
+        location: Loc(-1),
+    })
+}
+
+pub(crate) fn null_const(t: Oid) -> Expr {
+    Expr::Const(Const {
+        consttype: t,
+        consttypmod: -1,
+        constlen: -2,
+        value: None,
+        location: Loc(-1),
+    })
+}
+
+/// Input function call at analysis time (`stringTypeDatum`).
+pub(crate) fn string_type_datum(cx: &Cx, t: Oid, s: &str, typmod: i32) -> Result<types::Datum> {
+    typeio::input(&cx.io(), t, s, typmod)
+}

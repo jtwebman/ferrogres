@@ -1,0 +1,830 @@
+//! Operator and function resolution: src/backend/parser/parse_oper.c and
+//! parse_func.c.
+
+use super::coerce::{CoercionContext, INTERNAL, is_polymorphic};
+use super::{Cx, TYPCATEGORY_STRING, not_supported};
+use crate::exec::typeio::oid::UNKNOWN;
+use crate::nodes::*;
+use catalog::{FuncCandidate, FuncOpts, PgOperator, fgc, pseudo::ANY};
+use errors::{PgError, Result, args, error, sqlstate};
+use parser::ast::{self, CoercionForm};
+use storage::Oid;
+use types::typoid::BOOL;
+
+/// `NameListToString`.
+pub(crate) fn name_list(names: &[String]) -> String {
+    names.join(".")
+}
+
+/// `FuncDetailCode` plus what `func_get_detail` returns with it.
+enum FuncDetail {
+    NotFound,
+    Multiple,
+    Coercion(Oid),
+    Found {
+        kind: u8,
+        funcid: Oid,
+        rettype: Oid,
+        retset: bool,
+        nvargs: usize,
+        ndargs: usize,
+        vatype: Oid,
+        true_typeids: Vec<Oid>,
+    },
+}
+
+impl Cx<'_> {
+    fn names<'n>(&self, names: &'n [String]) -> Vec<&'n str> {
+        names.iter().map(String::as_str).collect()
+    }
+
+    /// `op_signature_string`.
+    fn op_signature(&self, op: &[String], left: Oid, right: Oid) -> String {
+        let mut s = String::new();
+        if left != 0 {
+            s.push_str(&self.format_type(left));
+            s.push(' ');
+        }
+        s.push_str(&name_list(op));
+        s.push(' ');
+        s.push_str(&self.format_type(right));
+        s
+    }
+
+    /// `funcname_signature_string` (no named arguments yet).
+    fn func_signature(&self, name: &[String], argtypes: &[Oid]) -> String {
+        let args: Vec<String> = argtypes.iter().map(|&t| self.format_type(t)).collect();
+        format!("{}({})", name_list(name), args.join(", "))
+    }
+
+    /// `func_match_argtypes`: the candidates the inputs can be coerced
+    /// to, in reverse order (upstream prepends).
+    fn func_match_argtypes(&self, inputs: &[Oid], cands: Vec<FuncCandidate>) -> Vec<FuncCandidate> {
+        let mut out: Vec<FuncCandidate> = cands
+            .into_iter()
+            .filter(|c| self.can_coerce_type(inputs, &c.args, CoercionContext::Implicit))
+            .collect();
+        out.reverse();
+        out
+    }
+
+    /// `func_select_candidate`: pick among several candidates with the
+    /// exact-match, preferred-type and unknown-category heuristics.
+    fn func_select_candidate(
+        &self,
+        inputs: &[Oid],
+        cands: Vec<FuncCandidate>,
+    ) -> Option<FuncCandidate> {
+        let nargs = inputs.len();
+        let mut base: Vec<Oid> = inputs
+            .iter()
+            .map(|&t| {
+                if t == UNKNOWN {
+                    UNKNOWN
+                } else {
+                    self.cat.base_type(t)
+                }
+            })
+            .collect();
+        let nunknowns = base.iter().filter(|&&t| t == UNKNOWN).count();
+
+        // Keep the candidates with the most exact matches.
+        let keep_best = |cands: Vec<FuncCandidate>, score: &dyn Fn(&FuncCandidate) -> usize| {
+            let mut best = 0;
+            let mut out: Vec<FuncCandidate> = Vec::new();
+            for c in cands {
+                let n = score(&c);
+                if n > best || out.is_empty() {
+                    best = n;
+                    out.clear();
+                    out.push(c);
+                } else if n == best {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let cands = keep_best(cands, &|c| {
+            (0..nargs)
+                .filter(|&i| base[i] != UNKNOWN && c.args[i] == base[i])
+                .count()
+        });
+        if cands.len() == 1 {
+            return cands.into_iter().next();
+        }
+        // Exact or preferred-type (same category) matches.
+        let slot_category: Vec<u8> = base.iter().map(|&t| self.type_category(t)).collect();
+        let cands = keep_best(cands, &|c| {
+            (0..nargs)
+                .filter(|&i| {
+                    base[i] != UNKNOWN
+                        && (c.args[i] == base[i] || self.is_preferred(slot_category[i], c.args[i]))
+                })
+                .count()
+        });
+        if cands.len() == 1 {
+            return cands.into_iter().next();
+        }
+        if nunknowns == 0 {
+            return None;
+        }
+        // Resolve the category of each unknown slot (STRING wins).
+        let mut slot_category = slot_category;
+        let mut slot_preferred = vec![false; nargs];
+        let mut resolved = true;
+        for i in 0..nargs {
+            if base[i] != UNKNOWN {
+                continue;
+            }
+            slot_category[i] = 0;
+            let mut conflict = false;
+            for c in &cands {
+                let (cat, pref) = self.category(c.args[i]);
+                if slot_category[i] == 0 {
+                    slot_category[i] = cat;
+                    slot_preferred[i] = pref;
+                } else if cat == slot_category[i] {
+                    slot_preferred[i] |= pref;
+                } else if cat == TYPCATEGORY_STRING {
+                    slot_category[i] = cat;
+                    slot_preferred[i] = pref;
+                } else {
+                    conflict = true;
+                }
+            }
+            if conflict && slot_category[i] != TYPCATEGORY_STRING {
+                resolved = false;
+                break;
+            }
+        }
+        let mut cands = cands;
+        if resolved {
+            let kept: Vec<FuncCandidate> = cands
+                .iter()
+                .filter(|c| {
+                    (0..nargs).all(|i| {
+                        if base[i] != UNKNOWN {
+                            return true;
+                        }
+                        let (cat, pref) = self.category(c.args[i]);
+                        cat == slot_category[i] && (!slot_preferred[i] || pref)
+                    })
+                })
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                cands = kept;
+            }
+            if cands.len() == 1 {
+                return cands.into_iter().next();
+            }
+        }
+        // Last gasp: unknowns take the one known type.
+        if nunknowns < nargs {
+            let mut known = UNKNOWN;
+            for &t in &base {
+                if t == UNKNOWN {
+                    continue;
+                }
+                if known == UNKNOWN {
+                    known = t;
+                } else if known != t {
+                    known = UNKNOWN;
+                    break;
+                }
+            }
+            if known != UNKNOWN {
+                base.iter_mut().for_each(|t| *t = known);
+                let mut found = None;
+                for c in cands {
+                    if self.can_coerce_type(&base, &c.args, CoercionContext::Implicit) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(c);
+                    }
+                }
+                return found;
+            }
+        }
+        None
+    }
+
+    /// `oper_select_candidate`: `Ok(None)` = not found, `Err(())` = ambiguous.
+    fn oper_select_candidate(
+        &self,
+        inputs: &[Oid],
+        cands: Vec<FuncCandidate>,
+    ) -> std::result::Result<Option<Oid>, ()> {
+        let cands = self.func_match_argtypes(inputs, cands);
+        match cands.len() {
+            0 => Ok(None),
+            1 => Ok(Some(cands[0].oid)),
+            _ => self
+                .func_select_candidate(inputs, cands)
+                .map(|c| Some(c.oid))
+                .ok_or(()),
+        }
+    }
+
+    /// `binary_oper_exact`.
+    fn binary_oper_exact(&self, op: &[&str], mut l: Oid, mut r: Oid) -> Result<Option<Oid>> {
+        let mut was_unknown = false;
+        if l == UNKNOWN && r != 0 {
+            l = r;
+            was_unknown = true;
+        } else if r == UNKNOWN && l != 0 {
+            r = l;
+            was_unknown = true;
+        }
+        if let Some(o) = self.cat.oper_get_oprid(self.sp, op, l, r)? {
+            return Ok(Some(o));
+        }
+        if was_unknown {
+            let b = self.cat.base_type(l);
+            if b != l {
+                return self.cat.oper_get_oprid(self.sp, op, b, b);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `oper` (binary) or `left_oper` (prefix, `left == None`).
+    pub fn oper(
+        &self,
+        op: &[String],
+        left: Option<Oid>,
+        right: Oid,
+        location: i32,
+    ) -> Result<&PgOperator> {
+        let names = self.names(op);
+        let pos = |e| self.pos(e, location);
+        let mut flags = 0;
+        let mut ambiguous = false;
+        let found = match left {
+            Some(l) => match self.binary_oper_exact(&names, l, right).map_err(pos)? {
+                Some(o) => Some(o),
+                None => {
+                    let (c, f) = self
+                        .cat
+                        .oper_candidates(self.sp, &names, Some(b'b'), false)
+                        .map_err(pos)?;
+                    flags = f;
+                    if c.is_empty() {
+                        None
+                    } else {
+                        let (mut l, mut r) = (l, right);
+                        if r == 0 {
+                            r = l;
+                        } else if l == 0 {
+                            l = r;
+                        }
+                        match self.oper_select_candidate(&[l, r], c) {
+                            Ok(o) => o,
+                            Err(()) => {
+                                ambiguous = true;
+                                None
+                            }
+                        }
+                    }
+                }
+            },
+            None => match self
+                .cat
+                .oper_get_oprid(self.sp, &names, 0, right)
+                .map_err(pos)?
+            {
+                Some(o) => Some(o),
+                None => {
+                    let (mut c, f) = self
+                        .cat
+                        .oper_candidates(self.sp, &names, Some(b'l'), false)
+                        .map_err(pos)?;
+                    flags = f;
+                    for cand in &mut c {
+                        cand.args = vec![cand.args[1]];
+                    }
+                    if c.is_empty() {
+                        None
+                    } else {
+                        match self.oper_select_candidate(&[right], c) {
+                            Ok(o) => o,
+                            Err(()) => {
+                                ambiguous = true;
+                                None
+                            }
+                        }
+                    }
+                }
+            },
+        };
+        if let Some(o) = found.and_then(|o| self.cat.oper(o)) {
+            return Ok(o);
+        }
+        let sig = self.op_signature(op, left.unwrap_or(0), right);
+        let e = if ambiguous {
+            error!(
+                sqlstate::AMBIGUOUS_FUNCTION,
+                "operator is not unique: %s", sig
+            )
+            .detail("Could not choose a best candidate operator.", vec![])
+            .hint("You might need to add explicit type casts.", vec![])
+        } else {
+            let e = error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "operator does not exist: %s", sig
+            );
+            oper_lookup_failure_details(e, flags, left.is_none() || left == Some(0))
+        };
+        Err(pos(e))
+    }
+
+    /// `make_op`: an operator call, arguments coerced.
+    pub fn make_op(
+        &self,
+        op: &[String],
+        ltree: Option<Expr>,
+        rtree: Expr,
+        location: i32,
+    ) -> Result<OpExpr> {
+        let rtype = rtree.typ();
+        let ltype = ltree.as_ref().map(Expr::typ);
+        let o = self.oper(op, ltype, rtype, location)?;
+        if o.oprcode == 0 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "operator is only a shell: %s",
+                    self.op_signature(op, o.oprleft, o.oprright)
+                ),
+                location,
+            ));
+        }
+        let (mut args, actual, mut declared) = match ltree {
+            None => (vec![rtree], vec![rtype], vec![o.oprright]),
+            Some(l) => (
+                vec![l, rtree],
+                vec![ltype.unwrap(), rtype],
+                vec![o.oprleft, o.oprright],
+            ),
+        };
+        let rettype = self
+            .enforce_generic_type_consistency(&actual, &mut declared, o.oprresult)
+            .map_err(|e| self.pos(e, -1))?;
+        self.check_internal(&declared, rettype, location)?;
+        self.make_fn_arguments(&mut args, &actual, &declared)?;
+        let retset = self.cat.proc(o.oprcode).is_some_and(|p| p.proretset);
+        if retset {
+            return Err(self.pos(not_supported("set-returning functions"), location));
+        }
+        Ok(OpExpr {
+            kind: OpKind::Op,
+            opno: o.oid,
+            opfuncid: o.oprcode,
+            opresulttype: rettype,
+            opretset: retset,
+            args,
+            location: Loc(location),
+        })
+    }
+
+    /// `make_scalar_array_op`: `ltree op ANY/ALL (rtree)`.
+    pub fn make_scalar_array_op(
+        &self,
+        op: &[String],
+        use_or: bool,
+        ltree: Expr,
+        rtree: Expr,
+        location: i32,
+    ) -> Result<Expr> {
+        let ltype = ltree.typ();
+        let atype = rtree.typ();
+        let rtype = if atype == UNKNOWN {
+            UNKNOWN
+        } else {
+            let e = self.cat.element_type(self.cat.base_type(atype));
+            if e == 0 {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "op ANY/ALL (array) requires array on right side"
+                    ),
+                    location,
+                ));
+            }
+            e
+        };
+        let o = self.oper(op, Some(ltype), rtype, location)?;
+        if o.oprcode == 0 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "operator is only a shell: %s",
+                    self.op_signature(op, o.oprleft, o.oprright)
+                ),
+                location,
+            ));
+        }
+        let mut declared = vec![o.oprleft, o.oprright];
+        let rettype =
+            self.enforce_generic_type_consistency(&[ltype, rtype], &mut declared, o.oprresult)?;
+        if rettype != BOOL {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "op ANY/ALL (array) requires operator to yield boolean"
+                ),
+                location,
+            ));
+        }
+        if self.cat.proc(o.oprcode).is_some_and(|p| p.proretset) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "op ANY/ALL (array) requires operator not to return a set"
+                ),
+                location,
+            ));
+        }
+        let res_atype = if is_polymorphic(declared[1]) {
+            atype
+        } else {
+            let a = self.array_type(declared[1]);
+            if a == 0 {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "could not find array type for data type %s",
+                        self.format_type(declared[1])
+                    ),
+                    location,
+                ));
+            }
+            a
+        };
+        let mut args = vec![ltree, rtree];
+        self.make_fn_arguments(&mut args, &[ltype, atype], &[declared[0], res_atype])?;
+        Ok(Expr::ScalarArrayOp(ScalarArrayOpExpr {
+            opno: o.oid,
+            opfuncid: o.oprcode,
+            use_or,
+            args,
+            location: Loc(location),
+        }))
+    }
+
+    fn check_internal(&self, declared: &[Oid], rettype: Oid, location: i32) -> Result<()> {
+        if declared.contains(&INTERNAL) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "functions accepting type \"%s\" cannot be called explicitly", "internal"
+                ),
+                location,
+            ));
+        }
+        if rettype == INTERNAL {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "functions returning type \"%s\" cannot be called explicitly", "internal"
+                ),
+                location,
+            ));
+        }
+        Ok(())
+    }
+
+    /// `make_fn_arguments`: coerce each argument to its declared type.
+    fn make_fn_arguments(&self, args: &mut [Expr], actual: &[Oid], declared: &[Oid]) -> Result<()> {
+        for (i, a) in args.iter_mut().enumerate() {
+            if actual[i] != declared[i] {
+                let e = std::mem::replace(a, super::null_const(UNKNOWN));
+                *a = self.coerce_type(
+                    e,
+                    actual[i],
+                    declared[i],
+                    -1,
+                    CoercionContext::Implicit,
+                    CoercionForm::ImplicitCast,
+                    -1,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `FuncNameAsType`: a type named like the function, for
+    /// `typename(arg)` casts.
+    fn func_name_as_type(&self, names: &[&str]) -> Option<Oid> {
+        let t = self
+            .cat
+            .lookup_type_name(self.sp, names, false, true)
+            .ok()??;
+        let t = self.cat.typ(t)?;
+        (t.typisdefined && t.typrelid == 0).then_some(t.oid)
+    }
+
+    /// `func_get_detail`.
+    fn func_get_detail(
+        &self,
+        funcname: &[String],
+        fargs: &[Expr],
+        argtypes: &[Oid],
+        expand_variadic: bool,
+        flags: &mut u32,
+    ) -> Result<FuncDetail> {
+        let names = self.names(funcname);
+        let opts = FuncOpts {
+            expand_variadic,
+            expand_defaults: true,
+            include_out_arguments: false,
+            missing_ok: false,
+        };
+        let (raw, f) = self
+            .cat
+            .func_candidates(self.sp, &names, Some(argtypes.len()), opts)?;
+        *flags = f;
+        let mut best = raw.iter().find(|c| c.args == argtypes).cloned();
+        if best.is_none() {
+            if argtypes.len() == 1
+                && let Some(target) = self.func_name_as_type(&names)
+            {
+                let source = argtypes[0];
+                let iscoercion = if source == UNKNOWN && matches!(fargs[0], Expr::Const(_)) {
+                    true
+                } else {
+                    use super::coerce::Path;
+                    match self.find_coercion_pathway(target, source, CoercionContext::Explicit) {
+                        Path::Relabel => true,
+                        Path::ViaIO => {
+                            !((source == catalog::pseudo::RECORD || self.is_complex(source))
+                                && self.type_category(target) == TYPCATEGORY_STRING)
+                        }
+                        _ => false,
+                    }
+                };
+                if iscoercion {
+                    return Ok(FuncDetail::Coercion(target));
+                }
+            }
+            if !raw.is_empty() {
+                let cur = self.func_match_argtypes(argtypes, raw);
+                match cur.len() {
+                    0 => {}
+                    1 => best = cur.into_iter().next(),
+                    _ => match self.func_select_candidate(argtypes, cur) {
+                        Some(c) => best = Some(c),
+                        None => return Ok(FuncDetail::Multiple),
+                    },
+                }
+            }
+        }
+        let Some(best) = best else {
+            return Ok(FuncDetail::NotFound);
+        };
+        if best.oid == 0 {
+            return Ok(FuncDetail::Multiple);
+        }
+        let p = self.cat.proc(best.oid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for function %u", best.oid
+            )
+        })?;
+        Ok(FuncDetail::Found {
+            kind: p.prokind,
+            funcid: p.oid,
+            rettype: p.prorettype,
+            retset: p.proretset,
+            nvargs: best.nvargs,
+            ndargs: best.ndargs,
+            vatype: p.provariadic,
+            true_typeids: best.args,
+        })
+    }
+
+    /// `ParseFuncOrColumn` for function-call syntax (`fargs` analyzed).
+    pub fn parse_func(&self, fc: &ast::FuncCall, mut fargs: Vec<Expr>) -> Result<Expr> {
+        let location = fc.location;
+        let funcname = &fc.funcname;
+        let pos = |e: PgError| self.pos(e, location);
+        let actual: Vec<Oid> = fargs.iter().map(Expr::typ).collect();
+        if fc.func_variadic {
+            return Err(pos(not_supported("VARIADIC")));
+        }
+        let mut flags = 0;
+        let detail = self
+            .func_get_detail(funcname, &fargs, &actual, true, &mut flags)
+            .map_err(pos)?;
+        let sig = || self.func_signature(funcname, &actual);
+        let nl = || name_list(funcname);
+        if let FuncDetail::Found { kind: b'p', .. } = detail {
+            return Err(pos(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "%s is a procedure",
+                sig()
+            )
+            .hint("To call a procedure, use CALL.", vec![])));
+        }
+        let plain = matches!(
+            detail,
+            FuncDetail::Found {
+                kind: b'f' | b'p',
+                ..
+            } | FuncDetail::Coercion(_)
+        );
+        if plain {
+            if fc.agg_star {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "%s(*) specified, but %s is not an aggregate function",
+                    nl(),
+                    nl()
+                )));
+            }
+            if fc.agg_distinct {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "DISTINCT specified, but %s is not an aggregate function",
+                    nl()
+                )));
+            }
+            if !fc.agg_order.is_empty() {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "ORDER BY specified, but %s is not an aggregate function",
+                    nl()
+                )));
+            }
+        }
+        let (funcid, rettype, retset, nvargs, ndargs, vatype, mut declared) = match detail {
+            FuncDetail::Coercion(target) => {
+                let a = fargs.pop().unwrap();
+                return self.coerce_type(
+                    a,
+                    actual[0],
+                    target,
+                    -1,
+                    CoercionContext::Explicit,
+                    CoercionForm::ExplicitCall,
+                    location,
+                );
+            }
+            FuncDetail::Multiple => {
+                return Err(pos(error!(
+                    sqlstate::AMBIGUOUS_FUNCTION,
+                    "function %s is not unique",
+                    sig()
+                )
+                .detail("Could not choose a best candidate function.", vec![])
+                .hint("You might need to add explicit type casts.", vec![])));
+            }
+            FuncDetail::NotFound => {
+                if fc.agg_order.len() > 1 {
+                    return Err(pos(error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "function %s does not exist",
+                        sig()
+                    )
+                    .detail(
+                        "No aggregate function matches the given name and argument types.",
+                        vec![],
+                    )
+                    .hint(
+                        "Perhaps you misplaced ORDER BY; ORDER BY must appear after all regular arguments of the aggregate.",
+                        vec![],
+                    )));
+                }
+                let e = error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "function %s does not exist",
+                    sig()
+                );
+                return Err(pos(func_lookup_failure_details(e, flags)));
+            }
+            FuncDetail::Found { kind: b'a', .. } => {
+                return Err(pos(not_supported("aggregate functions")));
+            }
+            FuncDetail::Found { kind: b'w', .. } => {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "window function %s requires an OVER clause",
+                    nl()
+                )));
+            }
+            FuncDetail::Found {
+                funcid,
+                rettype,
+                retset,
+                nvargs,
+                ndargs,
+                vatype,
+                true_typeids,
+                ..
+            } => (
+                funcid,
+                rettype,
+                retset,
+                nvargs,
+                ndargs,
+                vatype,
+                true_typeids,
+            ),
+        };
+        if ndargs > 0 {
+            // ponytail: needs pg_proc.proargdefaults (P1-15).
+            return Err(pos(not_supported("default arguments")));
+        }
+        let rettype = self
+            .enforce_generic_type_consistency(&actual, &mut declared, rettype)
+            .map_err(pos)?;
+        self.check_internal(&declared, rettype, location)?;
+        self.make_fn_arguments(&mut fargs, &actual, &declared)?;
+        if nvargs > 0 && vatype != ANY {
+            let a = self.array_type(vatype);
+            if a == 0 {
+                return Err(pos(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not find array type for data type %s",
+                    self.format_type(vatype)
+                )));
+            }
+            let elements = fargs.split_off(fargs.len() - nvargs);
+            let loc = elements[0].location();
+            fargs.push(Expr::Array(ArrayExpr {
+                array_typeid: a,
+                element_typeid: vatype,
+                elements,
+                location: Loc(loc),
+            }));
+        }
+        if retset {
+            return Err(pos(not_supported("set-returning functions")));
+        }
+        Ok(Expr::Func(FuncExpr {
+            funcid,
+            funcresulttype: rettype,
+            funcretset: retset,
+            funcvariadic: false,
+            funcformat: fc.funcformat,
+            args: fargs,
+            location: Loc(location),
+        }))
+    }
+}
+
+/// `oper_lookup_failure_details`.
+fn oper_lookup_failure_details(e: PgError, flags: u32, unary: bool) -> PgError {
+    if flags & fgc::NAME_VISIBLE == 0 {
+        if flags & fgc::SCHEMA_GIVEN != 0 {
+            e
+        } else if flags & fgc::NAME_EXISTS == 0 {
+            e.detail("There is no operator of that name.", vec![])
+        } else {
+            e.detail(
+                "An operator of that name exists, but it is not in the search_path.",
+                vec![],
+            )
+        }
+    } else if unary {
+        e.detail(
+            "No operator of that name accepts the given argument type.",
+            vec![],
+        )
+        .hint("You might need to add an explicit type cast.", vec![])
+    } else {
+        e.detail(
+            "No operator of that name accepts the given argument types.",
+            vec![],
+        )
+        .hint("You might need to add explicit type casts.", vec![])
+    }
+}
+
+/// `func_lookup_failure_details` (positional calls only).
+fn func_lookup_failure_details(e: PgError, flags: u32) -> PgError {
+    if flags & fgc::NAME_VISIBLE == 0 {
+        if flags & fgc::SCHEMA_GIVEN != 0 {
+            e
+        } else if flags & fgc::NAME_EXISTS == 0 {
+            e.detail("There is no function of that name.", vec![])
+        } else {
+            e.detail(
+                "A function of that name exists, but it is not in the search_path.",
+                vec![],
+            )
+        }
+    } else if flags & fgc::ARGCOUNT_MATCH == 0 {
+        e.detail(
+            "No function of that name accepts the given number of arguments.",
+            vec![],
+        )
+    } else {
+        e.detail(
+            "No function of that name accepts the given argument types.",
+            vec![],
+        )
+        .hint("You might need to add explicit type casts.", args![])
+    }
+}

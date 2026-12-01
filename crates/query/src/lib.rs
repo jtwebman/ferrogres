@@ -1,0 +1,210 @@
+//! Queries: parse analysis ([`analyze`]), planning ([`plan`]) and execution
+//! ([`exec`]) of SELECT, VALUES and INSERT, over a data folder's catalogs
+//! and heap files. Types are named after upstream's `primnodes.h`,
+//! `parsenodes.h` and `plannodes.h` ([`nodes`]).
+//!
+//! # Entry point
+//!
+//! ```no_run
+//! use std::sync::atomic::AtomicBool;
+//! # fn demo(cluster: &storage::Cluster, cat: &catalog::CatalogSnapshot, guc: &guc::Guc) -> errors::Result<()> {
+//! let role = cat.authid_by_name("postgres").unwrap().oid;
+//! let sp = cat.search_path(guc.str("search_path"), role, None)?;
+//! let cancel = AtomicBool::new(false);
+//! let ctx = query::QueryCtx {
+//!     cluster,
+//!     catalog: cat,
+//!     search_path: &sp,
+//!     output: query::output_config(guc),
+//!     cancel: &cancel,
+//! };
+//! let sql = "select relname from pg_class order by 1";
+//! let mut notices = Vec::new();
+//! for stmt in parser::raw_parser(sql, Default::default(), &mut notices)? {
+//!     if !query::handles(&stmt.stmt) {
+//!         continue; // BEGIN, SET, SHOW, ...: the session's job
+//!     }
+//!     let r = query::run(sql, &stmt, &ctx)?;
+//!     // RowDescription from r.columns (None: no rows to describe, e.g.
+//!     // INSERT), one DataRow per r.rows entry (text format), then
+//!     // CommandComplete(r.tag).
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! For the extended protocol, [`prepare`] analyzes and plans once
+//! (Parse; [`Prepared::columns`] answers Describe) and [`execute`] runs it
+//! (Execute). Results are materialized: send `rows[..n]` and
+//! PortalSuspended for an Execute with a row limit.
+//!
+//! Errors carry upstream's message, detail, hint and cursor position
+//! (1-based characters into `sql`, which must be the whole query string the
+//! statement came from). A cancel is the `cancel` flag going true; the
+//! query then fails with `canceling statement due to user request`
+//! (57014). Resetting the flag is the caller's job.
+//!
+//! # Not here yet
+//!
+//! See [`analyze`] for unsupported SQL. Execution: only functions with a
+//! Rust implementation (`types::builtin`, see the catalog's
+//! `unimplemented_builtins`); numeric only as constants cast to float; no
+//! INSERT execution (P1-9); no MVCC snapshot (storage's "committed now").
+
+pub mod analyze;
+pub mod exec;
+pub mod nodes;
+pub mod plan;
+
+use catalog::{CatalogSnapshot, SearchPath};
+use errors::{PgError, Result};
+use exec::typeio::{self, IoCx};
+use nodes::{CmdType, Query};
+use parser::ast::{RawStmt, Stmt};
+use std::sync::atomic::AtomicBool;
+use storage::{Cluster, Oid};
+use types::OutputConfig;
+
+/// What running a query needs from the session.
+pub struct QueryCtx<'a> {
+    pub cluster: &'a Cluster,
+    pub catalog: &'a CatalogSnapshot,
+    pub search_path: &'a SearchPath,
+    /// Output settings (`extra_float_digits`); see [`output_config`].
+    pub output: OutputConfig,
+    /// Set by a cancel request; checked between rows.
+    pub cancel: &'a AtomicBool,
+}
+
+/// The output settings from a session's GUCs.
+pub fn output_config(guc: &guc::Guc) -> OutputConfig {
+    OutputConfig {
+        extra_float_digits: guc.int("extra_float_digits"),
+    }
+}
+
+/// One RowDescription field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    /// The table and column a plain column reference comes from, else 0.
+    pub table_oid: Oid,
+    pub column: i16,
+    pub type_oid: Oid,
+    /// `pg_type.typlen`.
+    pub type_size: i16,
+    pub type_modifier: i32,
+}
+
+/// A finished statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryResult {
+    /// `None` when the statement returns no rows (send NoData on Describe).
+    pub columns: Option<Vec<Column>>,
+    /// Text-format values, `None` = NULL.
+    pub rows: Vec<Vec<Option<String>>>,
+    /// The CommandComplete tag, e.g. `SELECT 2`.
+    pub tag: String,
+    /// WARNINGs raised along the way, to send before the result.
+    pub notices: Vec<PgError>,
+}
+
+/// An analyzed and planned statement.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    pub query: Query,
+    pub plan: nodes::Plan,
+    columns: Option<Vec<Column>>,
+}
+
+impl Prepared {
+    /// The RowDescription fields, `None` if it returns no rows.
+    pub fn columns(&self) -> Option<&[Column]> {
+        self.columns.as_deref()
+    }
+}
+
+/// Whether this crate runs `stmt` (SELECT, VALUES, INSERT, UPDATE, DELETE;
+/// the last two are analysis errors for now).
+pub fn handles(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+    )
+}
+
+/// Analyze and plan `stmt`, which came from the query string `sql`.
+pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
+    let cx = analyze::Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        sql,
+    };
+    let query = analyze::analyze(&cx, &stmt.stmt)?;
+    let plan = plan::plan(ctx.catalog, &query)?;
+    let columns = (query.command_type == CmdType::Select).then(|| {
+        query
+            .target_list
+            .iter()
+            .filter(|t| !t.resjunk)
+            .map(|t| {
+                let typ = t.expr.typ();
+                Column {
+                    name: t.resname.clone().unwrap_or_default(),
+                    table_oid: t.resorigtbl,
+                    column: t.resorigcol,
+                    type_oid: typ,
+                    type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
+                    type_modifier: t.expr.typmod(),
+                }
+            })
+            .collect()
+    });
+    Ok(Prepared {
+        query,
+        plan,
+        columns,
+    })
+}
+
+/// Run a prepared statement.
+pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    let cx = exec::ExecCx {
+        cluster: ctx.cluster,
+        io: IoCx {
+            cat: ctx.catalog,
+            sp: ctx.search_path,
+            cfg: ctx.output,
+        },
+        cancel: ctx.cancel,
+        notices: Default::default(),
+    };
+    let mut node = exec::init(&cx, &p.plan)?;
+    let cols = p.columns.as_deref().unwrap_or_default();
+    let mut rows = Vec::new();
+    while let Some(r) = node.next(&cx)? {
+        cx.check_cancel()?;
+        let mut out = Vec::with_capacity(cols.len());
+        for (c, v) in cols.iter().zip(r) {
+            out.push(match v {
+                None => None,
+                Some(d) => Some(typeio::output(&cx.io, c.type_oid, &d)?),
+            });
+        }
+        rows.push(out);
+    }
+    let tag = match p.query.command_type {
+        CmdType::Select => format!("SELECT {}", rows.len()),
+        CmdType::Insert => format!("INSERT 0 {}", rows.len()),
+    };
+    Ok(QueryResult {
+        columns: p.columns.clone(),
+        rows,
+        tag,
+        notices: cx.notices.take(),
+    })
+}
+
+/// Analyze, plan and run `stmt` (which came from the query string `sql`).
+pub fn run(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<QueryResult> {
+    execute(&prepare(sql, stmt, ctx)?, ctx)
+}

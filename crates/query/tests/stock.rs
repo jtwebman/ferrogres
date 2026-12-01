@@ -1,0 +1,494 @@
+//! Run queries against a folder made by stock 19.0 `initdb` and compare
+//! results and errors (code, message, detail, hint, position) with what a
+//! stock server on the same folder says, over the wire. Skips (passes with
+//! a message) when the stock binaries aren't built: `scripts/build-upstream.sh`,
+//! or set `PG_BIN`.
+
+use catalog::CatalogSnapshot;
+use std::collections::HashMap;
+use std::io::{BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use storage::Cluster;
+use wire::{BackendMessage as B, FrontendMessage as F};
+
+/// Each must give the same answer from us and from stock.
+const QUERIES: &[&str] = &[
+    // constants, operators, output
+    "select 1+1",
+    "select 2.5::float8 * 2",
+    "select 'a' || 'b'",
+    "select 'abc'",
+    "select null",
+    "select null::int4",
+    "select 1 as a, 'x' as b, true, false",
+    "select 10 / 3, 10 % 3, -5, - (2 + 3)",
+    "select 10000000000, -2147483648",
+    "select 1::float8 / 3, 0.1::float8 + 0.2::float8, 3.0::float4",
+    "select '12'::int4 + 1, int4 '7', '1e3'::float8",
+    "select 'x'::char(3), 'abcdef'::varchar(3), 'abc'::name, 'abc'::bpchar",
+    "select 1::bool, true::int4, 'yes'::bool, 'abc'::text = 'abc', 'a' < 'b'",
+    "select -1::int2, (-32768)::int2, 7::int8 * 3::int2",
+    "select int4(12), int8('42'), float8(2), text('x')",
+    "select abs(-3), abs(-2.5::float8)",
+    // CASE, COALESCE, NULLIF, boolean logic, tests
+    "select case when 1 = 1 then 'yes' else 'no' end",
+    "select case 2 when 1 then 'one' when 2 then 'two' end, case when false then 1 end",
+    "select coalesce(null, 2, 3), coalesce(null::text, 'z')",
+    "select nullif(1, 1), nullif(1, 2)",
+    "select 1 is distinct from null, null is not distinct from null, 1 is distinct from 1",
+    "select true and null, false or null, not true, null and false, null or true",
+    "select (1 = 1) is true, null::bool is unknown, false is not false",
+    "select 1 is null, null is not null",
+    "select 3 between 1 and 5, 3 not between 1 and 2, 3 between symmetric 5 and 1",
+    "select 1 in (1, 2, 3), 4 in (1, 2, 3), null::int in (1, 2), 1 not in (2, 3), 1 in (null, 1)",
+    "select 1 where false",
+    "select 1 where 1 = 1",
+    // catalog scans
+    "select relname from pg_class where relkind = 'r' order by 1",
+    "select oid, typname from pg_type where typlen = 4 order by oid limit 5",
+    "select * from pg_namespace order by oid",
+    "select * from pg_am order by oid",
+    "select oid, relname from pg_class where oid < 1260 order by oid desc limit 3 offset 1",
+    "select relname from pg_class order by relname desc limit 3",
+    "select relname, relnatts from pg_class where relname in ('pg_class', 'pg_type') order by 1",
+    "select typname from pg_type where oid in (16, 23, 25) order by 1",
+    "select attname, atttypid, attnum from pg_attribute where attrelid = 'pg_namespace'::regclass order by attnum",
+    "select 'pg_class'::regclass, 'pg_class'::regclass::oid, 'pg_catalog.pg_type'::regclass",
+    "select ctid, xmin, tableoid, cmin from pg_namespace where nspname = 'pg_catalog'",
+    "select proname, proargtypes, prorettype from pg_proc where oid = 177",
+    "select typname, typinput, typoutput from pg_type where typname = 'bool'",
+    "select oprname, oprcode from pg_operator where oid = 551",
+    "select relacl from pg_class where relname = 'pg_class'",
+    "select relname, relnatts * 2 as twice from pg_class where relname = 'pg_proc'",
+    "select relname from pg_class where relnatts > 30 order by relnatts desc, relname",
+    "select nspname, oid from pg_namespace order by 2 desc",
+    "select relname as n from pg_class where relkind = 'v' order by n limit 4",
+    "select relname from pg_class order by relnatts, oid limit 3",
+    "select relname, reltuples from pg_class where relname = 'pg_type' and reltuples > 0",
+    "select amname from pg_am order by amname nulls first",
+    // joins
+    "select t.typname, n.nspname from pg_type t join pg_namespace n on t.typnamespace = n.oid where t.typname = 'int4'",
+    "select relname from pg_class c, pg_type t where c.reltype = t.oid and t.typname = 'pg_class'",
+    "select c.relname, a.attname from pg_class c left join pg_attribute a on a.attrelid = c.oid and a.attnum = 100 where c.relname = 'pg_class'",
+    "select n.nspname, c.relname from pg_class c right join pg_namespace n on n.oid = c.relnamespace and c.relname = 'pg_type' order by 1",
+    "select * from pg_am a join pg_am b using (oid) order by 1",
+    "select * from pg_am natural join pg_am order by 1",
+    "select oid, amname from pg_am full join pg_am x using (oid, amname) order by oid",
+    "select a.amname, b.amname from pg_am a cross join pg_am b where a.oid = 2 and b.oid < 404 order by 2",
+    "select count from (select oid as count from pg_am) s order by 1",
+    // VALUES
+    "values (1, 'a'), (2, 'b') order by 1 desc",
+    "values (1), (null), (3)",
+    "select * from (values (1, 'one'), (2, 'two')) as v(n, s) where n > 1",
+    "select v.column2 from (values (1, 'one')) v",
+    // errors: names
+    "select nosuchcol from pg_class",
+    "select relnamee from pg_class",
+    "select pg_class.relname from pg_class c",
+    "select x.relname from pg_class",
+    "select oid from pg_class c join pg_type t on c.reltype = t.oid",
+    "select 1 from pg_class c join pg_class c on true",
+    "select *",
+    "select * from nosuch",
+    "select * from nosuch.nosuch",
+    "select c.nosuch from pg_class c",
+    "select nspname from pg_namespace n join pg_class c on n.oid = c.relnamespace where c.relname = 'pg_type' and oid > 0",
+    "select a.b.c.d.e from pg_class",
+    // errors: operators, functions, types
+    "select 1 + 'x'::text",
+    "select 'abc'::int4",
+    "select int4pl(1)",
+    "select relname from pg_class where relname = 1",
+    "select 'a' + 'b'",
+    "select abs('x')",
+    "select nosuchfunc(1)",
+    "select length(1)",
+    "select 1::nosuchtype",
+    "select 'x'::int4(3)",
+    "select 'x'::varchar(0)",
+    "select 1 + true",
+    "select - 'a'::text",
+    "select true::text::int4",
+    "select pg_catalog.nosuch(1)",
+    "select nosuchschema.f(1)",
+    "select 1 is true",
+    "select 1 and true",
+    "select case when 1 then 1 end",
+    "select case when true then 1 else 'x' end",
+    "select coalesce(1, 'x'::text)",
+    "select coalesce(1, true)",
+    "select relname from pg_class where relnatts",
+    "values (1), (2, 3)",
+    "values (1), ('x'::text)",
+    // errors: runtime
+    "select 2147483647 + 1",
+    "select 9223372036854775807 + 1",
+    "select 1 / 0",
+    "select 1e300::float8 * 1e300::float8",
+    "select relname from pg_class where 1 / (relnatts - relnatts) = 1",
+    // ORDER BY and LIMIT
+    "select 1 order by 2",
+    "select 'a' order by 'b'",
+    "select relname from pg_class limit -1",
+    "select relname from pg_class offset -1",
+    "select relname from pg_class limit relnatts",
+    "select relname from pg_class limit 'x'",
+    "select relname from pg_class order by 1 desc limit null offset 400",
+    "select relname, relname from pg_class order by relname limit 1",
+    "select relname as x, relnatts as x from pg_class order by x",
+    "select 1 order by 1 using <",
+    "select 1 order by 1 using =",
+    // more resolution and coercion
+    "select relname from pg_class where relname::text = 'pg_am'",
+    "select typname::text || '!' from pg_type where oid = 16",
+    "select 'abc'::varchar = 'abc', 'a'::char = 'a', 'a'::\"char\" = 'a', true = 't'",
+    "select 1::int2 + 1, 1.5::float4 + 1, 10::oid, oid::int8 from pg_am order by 4 limit 1",
+    "select 'pg_class'::regclass = 1259",
+    "select 'abc' = 'abc', null = null",
+    "select '  12  '::int4, float8 '1e-400'",
+    "select 1::float4 / 3",
+    "select x from (select 1 as x) s",
+    "select * from (select relname, oid from pg_class where oid = 1259) s",
+    "select case when relnatts > 30 then relname end from pg_class where relname = 'pg_class'",
+    "select relname from pg_class order by relnatts desc, relname limit 2",
+    "select relname from pg_class order by -relnatts, 1 limit 2",
+    "select relkind in ('r', 'v') from pg_class where oid = 1259",
+    "select x.* from pg_am x where amname = 'heap'",
+    "select pg_am.* from pg_am order by oid limit 1",
+    "select * from pg_am, pg_am",
+    "select * from pg_am a, pg_namespace a",
+    "select xmin from pg_am a, pg_am b",
+    "values (1), (null), (2) order by 1",
+    "values (1), (null), (2) order by 1 desc",
+    "values (1), (null), (2) order by 1 nulls first",
+    "select amname from pg_am where amname = 'heap' or amname = 'btree' order by amname desc",
+    // INSERT errors that stock raises before touching anything
+    "insert into nosuch values (1)",
+    "insert into pg_am (nosuchcol) values (1)",
+    "insert into pg_am (amname) values (1, 2)",
+    "insert into pg_am (amname, amtype) values ('x')",
+    "insert into pg_am (amtype) values (1.5::float8)",
+    "insert into pg_am (amname, amname) values ('a', 'b')",
+    "insert into pg_am (amname, amtype) values ('a', 'i'), ('b')",
+    "insert into pg_am (amtype) values ('a'), (1.5::float8)",
+    "insert into pg_am (amname) select 1, 2",
+];
+
+/// Known differences, each a gap with a backlog item. They must still
+/// differ, so this list gets pruned as gaps close.
+const GAPS: &[&str] = &[
+    "select 1.5",                                               // numeric output (Phase 3)
+    "select count(*) from pg_class",                            // aggregates
+    "select relname from pg_class where relname like 'pg_am%'", // textlike not implemented
+    "select 1 union select 2",                                  // set operations
+    "select distinct relkind from pg_class order by 1",         // DISTINCT
+    "select 'x' || 1",                                          // textanycat is a SQL function
+    "select 1 = any('{1,2}')",                                  // array input
+];
+
+fn bin_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PG_BIN") {
+        return Some(p.into());
+    }
+    let here = env!("CARGO_MANIFEST_DIR");
+    let out = Command::new("git")
+        .args(["-C", here, "rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let bin = Path::new(here)
+        .join(common)
+        .parent()?
+        .join("build/pg-install/bin");
+    bin.join("initdb").exists().then_some(bin)
+}
+
+fn run(cmd: &mut Command) {
+    let out = cmd.output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "{cmd:?} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// An error's comparable fields: code, message, detail, hint, position.
+fn error_text(fields: &[(u8, Vec<u8>)]) -> String {
+    let mut s = String::from("ERROR");
+    for k in *b"CMDHP" {
+        if let Some((_, v)) = fields.iter().find(|(f, _)| *f == k) {
+            s += &format!("\n  {}: {}", k as char, String::from_utf8_lossy(v));
+        }
+    }
+    s
+}
+
+/// A minimal protocol client: simple-query answers rendered as text.
+struct Client {
+    r: BufReader<TcpStream>,
+    w: TcpStream,
+}
+
+impl Client {
+    fn connect(port: u16) -> Client {
+        let w = TcpStream::connect(("127.0.0.1", port)).expect("connect to stock");
+        let r = BufReader::new(w.try_clone().unwrap());
+        let mut c = Client { r, w };
+        let startup = wire::Startup::Message {
+            version: wire::PROTOCOL_3_0,
+            params: vec![
+                (b"user".to_vec(), b"postgres".to_vec()),
+                (b"database".to_vec(), b"postgres".to_vec()),
+            ],
+        };
+        startup.write(&mut c.w).unwrap();
+        loop {
+            match wire::read_backend(&mut c.r).unwrap() {
+                B::ReadyForQuery(_) => break,
+                B::ErrorResponse(f) => panic!("startup failed: {}", error_text(&f)),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    fn query(&mut self, sql: &str) -> String {
+        F::Query(sql.as_bytes().to_vec())
+            .write(&mut self.w)
+            .unwrap();
+        self.w.flush().unwrap();
+        let mut out = String::new();
+        let mut err = None;
+        loop {
+            match wire::read_backend(&mut self.r).unwrap() {
+                B::RowDescription(f) => {
+                    let cols: Vec<Column> = f
+                        .iter()
+                        .map(|f| Column {
+                            name: String::from_utf8_lossy(&f.name).into(),
+                            table_oid: f.table_oid,
+                            column: f.column,
+                            type_oid: f.type_oid,
+                            type_size: f.type_size,
+                            type_modifier: f.type_modifier,
+                        })
+                        .collect();
+                    out += &columns_text(&cols);
+                }
+                B::DataRow(vals) => {
+                    let v: Vec<Option<String>> = vals
+                        .into_iter()
+                        .map(|v| v.map(|b| String::from_utf8(b).unwrap()))
+                        .collect();
+                    out += &row_text(&v);
+                }
+                B::CommandComplete(tag) => out += &format!("{}\n", String::from_utf8_lossy(&tag)),
+                B::ErrorResponse(f) => err = Some(error_text(&f)),
+                B::ReadyForQuery(_) => break,
+                _ => {}
+            }
+        }
+        err.unwrap_or(out)
+    }
+}
+
+use query::Column;
+
+fn columns_text(cols: &[Column]) -> String {
+    let c: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            format!(
+                "{} (type {} mod {} len {} from {}.{})",
+                c.name, c.type_oid, c.type_modifier, c.type_size, c.table_oid, c.column
+            )
+        })
+        .collect();
+    format!("{}\n", c.join(" | "))
+}
+
+fn row_text(v: &[Option<String>]) -> String {
+    let v: Vec<&str> = v.iter().map(|v| v.as_deref().unwrap_or("<NULL>")).collect();
+    format!("  {}\n", v.join(" | "))
+}
+
+struct Stock {
+    dir: PathBuf,
+    answers: HashMap<String, String>,
+}
+
+struct StopServer<'a>(&'a Path, &'a Path);
+impl Drop for StopServer<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new(self.0.join("pg_ctl"))
+            .args(["stop", "-w", "-m", "fast", "-D"])
+            .arg(self.1)
+            .output();
+    }
+}
+
+/// One stock-initdb folder per test process; stock's answers to every
+/// query, then the server is stopped so we can read the folder.
+fn stock() -> Option<&'static Stock> {
+    static S: OnceLock<Option<Stock>> = OnceLock::new();
+    S.get_or_init(|| {
+        let Some(bin) = bin_dir() else {
+            eprintln!(
+                "skipping: stock 19.0 binaries not found (scripts/build-upstream.sh or PG_BIN)"
+            );
+            return None;
+        };
+        let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        for e in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("query-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        let dir = tmp.join(format!("query-stock-{}", std::process::id()));
+        run(Command::new(bin.join("initdb"))
+            .args(["-U", "postgres", "--auth=trust", "--no-sync", "--locale=C"])
+            .args(["-E", "UTF8", "--no-instructions", "-D"])
+            .arg(&dir));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        run(Command::new(bin.join("pg_ctl"))
+            .args(["start", "-w", "-l"])
+            .arg(dir.join("server.log"))
+            .arg("-o")
+            .arg(format!(
+                "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c autovacuum=off"
+            ))
+            .arg("-D")
+            .arg(&dir));
+        let stop = StopServer(&bin, &dir);
+        let mut c = Client::connect(port);
+        let answers = QUERIES
+            .iter()
+            .chain(GAPS)
+            .map(|q| (q.to_string(), c.query(q)))
+            .collect();
+        drop(stop);
+        Some(Stock { dir, answers })
+    })
+    .as_ref()
+}
+
+struct Ours {
+    cluster: Cluster,
+    cat: CatalogSnapshot,
+}
+
+fn ours() -> Option<(&'static Stock, &'static Ours)> {
+    static O: OnceLock<Option<Ours>> = OnceLock::new();
+    let s = stock()?;
+    let o = O.get_or_init(|| {
+        let cluster = Cluster::open(&s.dir).unwrap();
+        let cat = CatalogSnapshot::load(&cluster, "postgres").unwrap();
+        Some(Ours { cluster, cat })
+    });
+    Some((s, o.as_ref()?))
+}
+
+/// Our answer, rendered like [`Client::query`].
+fn answer(o: &Ours, sql: &str, cancel: bool) -> String {
+    let role = o.cat.authid_by_name("postgres").unwrap().oid;
+    let sp = o.cat.search_path("\"$user\", public", role, None).unwrap();
+    let flag = AtomicBool::new(cancel);
+    let ctx = query::QueryCtx {
+        cluster: &o.cluster,
+        catalog: &o.cat,
+        search_path: &sp,
+        output: Default::default(),
+        cancel: &flag,
+    };
+    let mut notices = Vec::new();
+    let stmts = match parser::raw_parser(sql, Default::default(), &mut notices) {
+        Ok(s) => s,
+        Err(e) => return error_text(&wire::error_fields(&e)),
+    };
+    let mut out = String::new();
+    for st in &stmts {
+        match query::run(sql, st, &ctx) {
+            Ok(r) => {
+                if let Some(c) = &r.columns {
+                    out += &columns_text(c);
+                }
+                for row in &r.rows {
+                    out += &row_text(row);
+                }
+                out += &format!("{}\n", r.tag);
+            }
+            Err(e) => return error_text(&wire::error_fields(&e)),
+        }
+    }
+    flag.store(false, Ordering::Relaxed);
+    out
+}
+
+#[test]
+fn matches_stock() {
+    let Some((s, o)) = ours() else { return };
+    let mut diffs = Vec::new();
+    for q in QUERIES {
+        let theirs = &s.answers[*q];
+        let mine = answer(o, q, false);
+        if std::env::var("QUERY_DUMP").is_ok() {
+            eprintln!("--- {q}\n{mine}");
+        }
+        if &mine != theirs {
+            diffs.push(format!("--- {q}\nstock:\n{theirs}\nours:\n{mine}\n"));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "{} of {} queries differ:\n{}",
+        diffs.len(),
+        QUERIES.len(),
+        diffs.join("\n")
+    );
+}
+
+#[test]
+fn known_gaps_still_differ() {
+    let Some((s, o)) = ours() else { return };
+    for q in GAPS {
+        let mine = answer(o, q, false);
+        assert_ne!(&mine, &s.answers[*q], "gap closed, move to QUERIES: {q}");
+        assert!(mine.contains("0A000"), "{q}: {mine}");
+    }
+}
+
+#[test]
+fn cancel_and_insert() {
+    let Some((_, o)) = ours() else { return };
+    let r = answer(o, "select relname from pg_class", true);
+    assert!(
+        r.contains("57014") && r.contains("canceling statement due to user request"),
+        "{r}"
+    );
+    let r = answer(
+        o,
+        "insert into pg_am (amname, amhandler, amtype) values ('x', 0, 'i')",
+        false,
+    );
+    assert!(
+        r.contains("0A000") && r.contains("INSERT is not implemented yet"),
+        "{r}"
+    );
+    let r = answer(
+        o,
+        "insert into pg_am (amname, amtype) values ('a', 'i'), ('b', 't')",
+        false,
+    );
+    assert!(r.contains("INSERT is not implemented yet"), "{r}");
+    let r = answer(o, "insert into pg_am select * from pg_am", false);
+    assert!(r.contains("INSERT is not implemented yet"), "{r}");
+}

@@ -1,0 +1,250 @@
+//! Target lists: src/backend/parser/parse_target.c.
+
+use super::coerce::CoercionContext;
+use super::{NsItem, ParseState};
+use crate::exec::typeio::oid::UNKNOWN;
+use crate::nodes::*;
+use errors::{Result, error, sqlstate};
+use parser::ast::{self, CoercionForm, Node};
+use types::typoid::TEXT;
+
+/// `FigureColnameInternal`: (name, strength).
+fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
+    use ast::SqlValueFunctionOp::*;
+    let s = |x: &str, st| Some((x.to_string(), st));
+    match n {
+        Node::ColumnRef(c) => c.fields.iter().rev().find_map(|f| match f {
+            ast::ColumnField::String(s) => Some((s.clone(), 2)),
+            ast::ColumnField::AStar => None,
+        }),
+        Node::AIndirection(ind) => ind
+            .indirection
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                ast::IndirectionEl::String(s) => Some((s.clone(), 2)),
+                _ => None,
+            })
+            .or_else(|| figure_colname_internal(&ind.arg)),
+        Node::FuncCall(f) => s(f.funcname.last().unwrap(), 2),
+        Node::AExpr(a) if a.kind == ast::AExprKind::Nullif => s("nullif", 2),
+        Node::TypeCast(tc) => match figure_colname_internal(&tc.arg) {
+            Some(r) if r.1 > 1 => Some(r),
+            _ => s(tc.type_name.names.last().unwrap(), 1),
+        },
+        Node::CollateClause(c) => c.arg.as_ref().and_then(figure_colname_internal),
+        Node::SubLink(sl) => match sl.sub_link_type {
+            ast::SubLinkType::Exists => s("exists", 2),
+            ast::SubLinkType::Array => s("array", 2),
+            ast::SubLinkType::Expr => sl
+                .subselect
+                .target_list
+                .first()
+                .and_then(|t| {
+                    t.name.clone().or_else(|| {
+                        t.val
+                            .as_ref()
+                            .and_then(figure_colname_internal)
+                            .map(|x| x.0)
+                    })
+                })
+                .map(|n| (n, 2)),
+            _ => None,
+        },
+        Node::CaseExpr(c) => match c.defresult.as_ref().and_then(figure_colname_internal) {
+            Some(r) if r.1 > 1 => Some(r),
+            _ => s("case", 1),
+        },
+        Node::AArrayExpr(_) => s("array", 2),
+        Node::RowExpr(_) => s("row", 2),
+        Node::CoalesceExpr(_) => s("coalesce", 2),
+        Node::MinMaxExpr(m) => match m.op {
+            ast::MinMaxOp::IsGreatest => s("greatest", 2),
+            ast::MinMaxOp::IsLeast => s("least", 2),
+        },
+        Node::SqlValueFunction(f) => s(
+            match f.op {
+                CurrentDate => "current_date",
+                CurrentTime | CurrentTimeN => "current_time",
+                CurrentTimestamp | CurrentTimestampN => "current_timestamp",
+                Localtime | LocaltimeN => "localtime",
+                Localtimestamp | LocaltimestampN => "localtimestamp",
+                CurrentRole => "current_role",
+                CurrentUser => "current_user",
+                User => "user",
+                SessionUser => "session_user",
+                CurrentCatalog => "current_catalog",
+                CurrentSchema => "current_schema",
+            },
+            2,
+        ),
+        _ => None,
+    }
+}
+
+/// `FigureColname`: the output column name for an unnamed expression.
+pub fn figure_colname(n: &Node) -> String {
+    figure_colname_internal(n).map_or("?column?".into(), |r| r.0)
+}
+
+impl ParseState<'_> {
+    /// `transformTargetList` (SELECT).
+    pub fn transform_target_list(
+        &mut self,
+        targets: &[ast::ResTarget],
+    ) -> Result<Vec<TargetEntry>> {
+        let mut out: Vec<TargetEntry> = Vec::new();
+        for rt in targets {
+            let val = rt.val.as_ref().expect("SELECT target without a value");
+            if let Node::ColumnRef(c) = val
+                && matches!(c.fields.last(), Some(ast::ColumnField::AStar))
+            {
+                for (name, expr) in self.expand_column_ref_star(c)? {
+                    out.push(TargetEntry {
+                        expr,
+                        resno: out.len() as i16 + 1,
+                        resname: Some(name),
+                        ressortgroupref: 0,
+                        resorigtbl: 0,
+                        resorigcol: 0,
+                        resjunk: false,
+                    });
+                }
+                continue;
+            }
+            let expr = self.transform_expr(val)?;
+            out.push(TargetEntry {
+                expr,
+                resno: out.len() as i16 + 1,
+                resname: Some(rt.name.clone().unwrap_or_else(|| figure_colname(val))),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The (name, expr) pairs of an item's live columns.
+    fn expand_nsitem(ns: &NsItem) -> Vec<(String, Expr)> {
+        ns.names
+            .colnames
+            .iter()
+            .zip(&ns.columns)
+            .filter_map(|(n, c)| Some((n.clone(), c.clone()?)))
+            .collect()
+    }
+
+    /// `ExpandColumnRefStar`: `*` or `t.*` in a SELECT list.
+    fn expand_column_ref_star(&self, c: &ast::ColumnRef) -> Result<Vec<(String, Expr)>> {
+        let strs: Vec<&str> = c
+            .fields
+            .iter()
+            .filter_map(|f| match f {
+                ast::ColumnField::String(s) => Some(s.as_str()),
+                ast::ColumnField::AStar => None,
+            })
+            .collect();
+        let with_loc = |mut v: Vec<(String, Expr)>| {
+            for (_, e) in &mut v {
+                if let Expr::Var(var) = e {
+                    var.location = Loc(c.location);
+                }
+            }
+            v
+        };
+        match strs.as_slice() {
+            [] => {
+                let visible: Vec<&NsItem> =
+                    self.namespace.iter().filter(|n| n.cols_visible).collect();
+                if visible.is_empty() {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "SELECT * with no tables specified is not valid"
+                        ),
+                        c.location,
+                    ));
+                }
+                Ok(with_loc(
+                    visible.into_iter().flat_map(Self::expand_nsitem).collect(),
+                ))
+            }
+            [rel] | [_, rel] | [_, _, rel] => {
+                let schema = (strs.len() >= 2).then(|| strs[strs.len() - 2]);
+                if strs.len() == 3 {
+                    let ours = self
+                        .cx
+                        .cat
+                        .database(self.cx.cat.db.oid)
+                        .map(|d| d.datname.as_str());
+                    if Some(strs[0]) != ours {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "cross-database references are not implemented: %s",
+                                format!("{}.*", strs.join("."))
+                            ),
+                            c.location,
+                        ));
+                    }
+                }
+                match self.refname_nsitem(schema, rel, c.location)? {
+                    Some(n) => Ok(with_loc(Self::expand_nsitem(&self.namespace[n]))),
+                    None => Err(self.error_missing_rte(schema, rel, c.location)),
+                }
+            }
+            _ => Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper qualified name (too many dotted names): %s",
+                    format!("{}.*", strs.join("."))
+                ),
+                c.location,
+            )),
+        }
+    }
+
+    /// `markTargetListOrigins`: where plain column references come from.
+    pub fn mark_target_list_origins(&self, tlist: &mut [TargetEntry]) {
+        for te in tlist {
+            if let Expr::Var(v) = &te.expr
+                && let Some((tbl, col)) = var_origin(&self.rtable, v)
+            {
+                te.resorigtbl = tbl;
+                te.resorigcol = col;
+            }
+        }
+    }
+
+    /// `resolveTargetListUnknowns`: unknown-type outputs become text.
+    pub fn resolve_target_list_unknowns(&self, tlist: &mut [TargetEntry]) -> Result<()> {
+        for te in tlist {
+            if te.expr.typ() == UNKNOWN {
+                let e = std::mem::replace(&mut te.expr, super::null_const(UNKNOWN));
+                te.expr = self.cx.coerce_type(
+                    e,
+                    UNKNOWN,
+                    TEXT,
+                    -1,
+                    CoercionContext::Implicit,
+                    CoercionForm::ImplicitCast,
+                    -1,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn var_origin(rtable: &[RangeTblEntry], v: &Var) -> Option<(storage::Oid, i16)> {
+    match &rtable[v.varno - 1].kind {
+        RteKind::Relation { relid, .. } => Some((*relid, v.varattno)),
+        RteKind::Subquery(q) => {
+            let te = q.target_list.iter().find(|t| t.resno == v.varattno)?;
+            (te.resorigtbl != 0).then_some((te.resorigtbl, te.resorigcol))
+        }
+        _ => None,
+    }
+}

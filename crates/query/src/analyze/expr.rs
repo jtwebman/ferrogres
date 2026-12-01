@@ -1,0 +1,542 @@
+//! Expressions: src/backend/parser/parse_expr.c (and make_const from
+//! parse_node.c, typename handling from parse_type.c).
+
+use super::coerce::CoercionContext;
+use super::{ParseState, not_supported};
+use crate::exec::typeio::oid::{NUMERIC, UNKNOWN};
+use crate::nodes::*;
+use errors::{Result, error, sqlstate};
+use parser::ast::{self, AExprKind, BoolExprType, CoercionForm, Node};
+use storage::Oid;
+use types::Datum;
+use types::typoid::{BOOL, INT4, INT8, TEXT};
+
+const MAX_ATTR_SIZE: i32 = 10 * 1024 * 1024;
+
+impl ParseState<'_> {
+    /// `transformExpr`.
+    pub fn transform_expr(&mut self, n: &Node) -> Result<Expr> {
+        match n {
+            Node::AConst(c) => self.make_const(c),
+            Node::ColumnRef(c) => self.transform_column_ref(c),
+            Node::ParamRef(p) => Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_PARAMETER,
+                    "there is no parameter $%d", p.number
+                ),
+                p.location,
+            )),
+            Node::AExpr(a) => self.transform_aexpr(a),
+            Node::BoolExpr(b) => {
+                let name = match b.boolop {
+                    BoolExprType::And => "AND",
+                    BoolExprType::Or => "OR",
+                    BoolExprType::Not => "NOT",
+                };
+                let mut args = Vec::new();
+                for a in &b.args {
+                    let e = self.transform_expr(a)?;
+                    args.push(self.cx.coerce_to_boolean(e, name)?);
+                }
+                Ok(Expr::Bool(BoolExpr {
+                    boolop: b.boolop,
+                    args,
+                    location: Loc(b.location),
+                }))
+            }
+            Node::TypeCast(tc) => self.transform_type_cast(tc),
+            Node::FuncCall(fc) => {
+                let mut args = Vec::new();
+                for a in &fc.args {
+                    if let Node::NamedArgExpr(na) = a {
+                        return Err(self.pos(not_supported("named arguments"), na.location));
+                    }
+                    args.push(self.transform_expr(a)?);
+                }
+                self.cx.parse_func(fc, args)
+            }
+            Node::CaseExpr(c) => self.transform_case(c),
+            Node::CoalesceExpr(c) => {
+                let mut args = Vec::new();
+                for a in &c.args {
+                    args.push(self.transform_expr(a)?);
+                }
+                let refs: Vec<&Expr> = args.iter().collect();
+                let t = self.cx.select_common_type(&refs, Some("COALESCE"))?;
+                let args = args
+                    .into_iter()
+                    .map(|a| self.cx.coerce_to_common_type(a, t, "COALESCE"))
+                    .collect::<Result<_>>()?;
+                Ok(Expr::Coalesce(CoalesceExpr {
+                    coalescetype: t,
+                    args,
+                    location: Loc(c.location),
+                }))
+            }
+            Node::NullTest(t) => {
+                let arg = self.transform_expr(&t.arg)?;
+                Ok(Expr::NullTest(NullTest {
+                    arg: Box::new(arg),
+                    nulltesttype: t.nulltesttype,
+                    location: Loc(t.location),
+                }))
+            }
+            Node::BooleanTest(t) => {
+                use ast::BoolTestType::*;
+                let name = match t.booltesttype {
+                    IsTrue => "IS TRUE",
+                    IsNotTrue => "IS NOT TRUE",
+                    IsFalse => "IS FALSE",
+                    IsNotFalse => "IS NOT FALSE",
+                    IsUnknown => "IS UNKNOWN",
+                    IsNotUnknown => "IS NOT UNKNOWN",
+                };
+                let arg = self.transform_expr(&t.arg)?;
+                let arg = self.cx.coerce_to_boolean(arg, name)?;
+                Ok(Expr::BooleanTest(BooleanTest {
+                    arg: Box::new(arg),
+                    booltesttype: t.booltesttype,
+                    location: Loc(t.location),
+                }))
+            }
+            Node::CollateClause(c) => Err(self.pos(not_supported("COLLATE"), c.location)),
+            Node::SubLink(s) => {
+                Err(self.pos(not_supported("subqueries in expressions"), s.location))
+            }
+            Node::AArrayExpr(a) => Err(self.pos(not_supported("ARRAY constructors"), a.location)),
+            Node::RowExpr(r) => Err(self.pos(not_supported("row constructors"), r.location)),
+            Node::MinMaxExpr(m) => Err(self.pos(not_supported("GREATEST/LEAST"), m.location)),
+            Node::SqlValueFunction(f) => {
+                Err(self.pos(not_supported("this SQL function"), f.location))
+            }
+            Node::AIndirection(_) => Err(not_supported("subscripts and field selection")),
+            Node::SetToDefault(d) => Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "DEFAULT is not allowed in this context"
+                ),
+                d.location,
+            )),
+            Node::NamedArgExpr(_) | Node::DefElem(_) | Node::List(_) => {
+                Err(not_supported("this expression"))
+            }
+        }
+    }
+
+    /// `make_const`.
+    fn make_const(&self, c: &ast::AConst) -> Result<Expr> {
+        let loc = Loc(c.location);
+        let mk = |t: Oid, len: i16, v: Datum| {
+            Ok(Expr::Const(Const {
+                consttype: t,
+                consttypmod: -1,
+                constlen: len,
+                value: Some(v),
+                location: loc,
+            }))
+        };
+        match &c.val {
+            None => Ok(Expr::Const(Const {
+                consttype: UNKNOWN,
+                consttypmod: -1,
+                constlen: -2,
+                value: None,
+                location: loc,
+            })),
+            Some(ast::Value::Integer(i)) => mk(INT4, 4, Datum::from_i32(*i)),
+            Some(ast::Value::Float(f)) => match types::int8in(f) {
+                Ok(v) if v as i32 as i64 == v => mk(INT4, 4, Datum::from_i32(v as i32)),
+                Ok(v) => mk(INT8, 8, Datum::from_i64(v)),
+                // ponytail: numeric constants keep their literal text.
+                Err(_) => mk(NUMERIC, -1, Datum::from_bytes(f.as_bytes())),
+            },
+            Some(ast::Value::Boolean(b)) => mk(BOOL, 1, Datum::from_bool(*b)),
+            Some(ast::Value::String(s)) => mk(UNKNOWN, -2, Datum::from_bytes(s.as_bytes())),
+            Some(ast::Value::BitString(_)) => {
+                Err(self.pos(not_supported("bit string constants"), c.location))
+            }
+        }
+    }
+
+    /// `typenameTypeIdAndMod` (parse_type.c).
+    pub fn typename_type_id_and_mod(&self, tn: &ast::TypeName) -> Result<(Oid, i32)> {
+        let pos = |e| self.pos(e, tn.location);
+        if tn.setof {
+            return Err(pos(not_supported("SETOF")));
+        }
+        let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+        let t = self
+            .cx
+            .cat
+            .typename_type_id(self.cx.sp, &names, !tn.array_bounds.is_empty())
+            .map_err(pos)?;
+        if tn.typmods.is_empty() {
+            return Ok((t, -1));
+        }
+        let ty = self.cx.cat.typ(t).unwrap();
+        if ty.typmodin == 0 {
+            return Err(pos(error!(
+                sqlstate::SYNTAX_ERROR,
+                "type modifier is not allowed for type \"%s\"",
+                tn.names.join(".")
+            )));
+        }
+        let mut mods = Vec::new();
+        for m in &tn.typmods {
+            match m {
+                Node::AConst(ast::AConst {
+                    val: Some(ast::Value::Integer(i)),
+                    ..
+                }) => mods.push(*i),
+                Node::AConst(_) | Node::ColumnRef(_) => {
+                    return Err(pos(not_supported("this type modifier")));
+                }
+                _ => {
+                    return Err(pos(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "type modifiers must be simple constants or identifiers"
+                    )));
+                }
+            }
+        }
+        // ponytail: only the char/varchar typmodin (anychar_typmodin).
+        let tname = match ty.typname.as_str() {
+            "varchar" | "_varchar" => "varchar",
+            "bpchar" | "_bpchar" => "char",
+            _ => return Err(pos(not_supported("type modifiers for this type"))),
+        };
+        if mods.len() != 1 {
+            return Err(pos(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid type modifier"
+            )));
+        }
+        if mods[0] < 1 {
+            return Err(pos(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "length for type %s must be at least 1", tname
+            )));
+        }
+        if mods[0] > MAX_ATTR_SIZE {
+            return Err(pos(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "length for type %s cannot exceed %d", tname, MAX_ATTR_SIZE
+            )));
+        }
+        Ok((t, mods[0] + 4))
+    }
+
+    /// `transformTypeCast`.
+    fn transform_type_cast(&mut self, tc: &ast::TypeCast) -> Result<Expr> {
+        let (target, typmod) = self.typename_type_id_and_mod(&tc.type_name)?;
+        let expr = self.transform_expr(&tc.arg)?;
+        let input = expr.typ();
+        let location = if tc.location < 0 {
+            tc.type_name.location
+        } else {
+            tc.location
+        };
+        let eloc = expr.location();
+        match self.cx.coerce_to_target_type(
+            expr,
+            input,
+            target,
+            typmod,
+            CoercionContext::Explicit,
+            CoercionForm::ExplicitCast,
+            location,
+        )? {
+            Some(e) => Ok(e),
+            None => Err(self.pos(
+                error!(
+                    sqlstate::CANNOT_COERCE,
+                    "cannot cast type %s to %s",
+                    self.cx.format_type(input),
+                    self.cx.format_type(target)
+                ),
+                if location >= 0 { location } else { eloc },
+            )),
+        }
+    }
+
+    fn op(&mut self, name: &[String], l: Option<&Node>, r: &Node, location: i32) -> Result<Expr> {
+        let l = l.map(|l| self.transform_expr(l)).transpose()?;
+        let r = self.transform_expr(r)?;
+        Ok(Expr::Op(self.cx.make_op(name, l, r, location)?))
+    }
+
+    fn transform_aexpr(&mut self, a: &ast::AExpr) -> Result<Expr> {
+        let loc = a.location;
+        let rexpr = || a.rexpr.as_ref().expect("A_Expr with no right operand");
+        match a.kind {
+            AExprKind::Op => {
+                if a.rexpr.is_none() {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "postfix operators are not supported"
+                    ));
+                }
+                self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)
+            }
+            AExprKind::OpAny | AExprKind::OpAll => {
+                let l = self.transform_expr(a.lexpr.as_ref().unwrap())?;
+                let r = self.transform_expr(rexpr())?;
+                self.cx
+                    .make_scalar_array_op(&a.name, a.kind == AExprKind::OpAny, l, r, loc)
+            }
+            AExprKind::Distinct | AExprKind::NotDistinct => {
+                let not = a.kind == AExprKind::NotDistinct;
+                let is_null = |n: &Option<Node>| {
+                    matches!(n, Some(Node::AConst(ast::AConst { val: None, .. })))
+                };
+                let nulltest = |ps: &mut Self, arg: &Node| -> Result<Expr> {
+                    let e = ps.transform_expr(arg)?;
+                    Ok(Expr::NullTest(NullTest {
+                        arg: Box::new(e),
+                        nulltesttype: if not {
+                            ast::NullTestType::IsNull
+                        } else {
+                            ast::NullTestType::IsNotNull
+                        },
+                        location: Loc(loc),
+                    }))
+                };
+                if is_null(&a.rexpr) {
+                    return nulltest(self, a.lexpr.as_ref().unwrap());
+                }
+                if is_null(&a.lexpr) {
+                    return nulltest(self, rexpr());
+                }
+                let mut o = match self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)? {
+                    Expr::Op(o) => o,
+                    _ => unreachable!(),
+                };
+                if o.opresulttype != BOOL {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "%s requires = operator to yield boolean", "IS DISTINCT FROM"
+                        ),
+                        loc,
+                    ));
+                }
+                o.kind = OpKind::Distinct;
+                let e = Expr::Op(o);
+                Ok(if not {
+                    Expr::Bool(BoolExpr {
+                        boolop: BoolExprType::Not,
+                        args: vec![e],
+                        location: Loc(loc),
+                    })
+                } else {
+                    e
+                })
+            }
+            AExprKind::Nullif => {
+                let mut o = match self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc)? {
+                    Expr::Op(o) => o,
+                    _ => unreachable!(),
+                };
+                if o.opresulttype != BOOL {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "%s requires = operator to yield boolean", "NULLIF"
+                        ),
+                        loc,
+                    ));
+                }
+                o.opresulttype = o.args[0].typ();
+                o.kind = OpKind::NullIf;
+                Ok(Expr::Op(o))
+            }
+            AExprKind::In => self.transform_aexpr_in(a),
+            AExprKind::Like | AExprKind::Ilike => self.op(&a.name, a.lexpr.as_ref(), rexpr(), loc),
+            AExprKind::Similar => Err(self.pos(not_supported("SIMILAR TO"), loc)),
+            AExprKind::Between
+            | AExprKind::NotBetween
+            | AExprKind::BetweenSym
+            | AExprKind::NotBetweenSym => {
+                let Node::List(l) = rexpr() else {
+                    unreachable!()
+                };
+                let (av, bv, cv) = (a.lexpr.clone().unwrap(), l[0].clone(), l[1].clone());
+                let op = |name: &str, x: &Node, y: &Node| {
+                    Node::AExpr(Box::new(ast::AExpr {
+                        kind: AExprKind::Op,
+                        name: vec![name.to_string()],
+                        lexpr: Some(x.clone()),
+                        rexpr: Some(y.clone()),
+                        rexpr_list_start: 0,
+                        rexpr_list_end: 0,
+                        location: loc,
+                    }))
+                };
+                let b = |boolop, args| {
+                    Node::BoolExpr(ast::BoolExpr {
+                        boolop,
+                        args,
+                        location: loc,
+                    })
+                };
+                use BoolExprType::{And, Or};
+                let n = match a.kind {
+                    AExprKind::Between => b(And, vec![op(">=", &av, &bv), op("<=", &av, &cv)]),
+                    AExprKind::NotBetween => b(Or, vec![op("<", &av, &bv), op(">", &av, &cv)]),
+                    AExprKind::BetweenSym => b(
+                        Or,
+                        vec![
+                            b(And, vec![op(">=", &av, &bv), op("<=", &av, &cv)]),
+                            b(And, vec![op(">=", &av, &cv), op("<=", &av, &bv)]),
+                        ],
+                    ),
+                    _ => b(
+                        And,
+                        vec![
+                            b(Or, vec![op("<", &av, &bv), op(">", &av, &cv)]),
+                            b(Or, vec![op("<", &av, &cv), op(">", &av, &bv)]),
+                        ],
+                    ),
+                };
+                self.transform_expr(&n)
+            }
+        }
+    }
+
+    /// `transformAExprIn`.
+    fn transform_aexpr_in(&mut self, a: &ast::AExpr) -> Result<Expr> {
+        let use_or = a.name.first().map(String::as_str) != Some("<>");
+        let lexpr = self.transform_expr(a.lexpr.as_ref().unwrap())?;
+        let Some(Node::List(items)) = &a.rexpr else {
+            unreachable!()
+        };
+        let mut rvars = Vec::new();
+        let mut rnonvars = Vec::new();
+        let mut all = Vec::new();
+        for i in items {
+            let e = self.transform_expr(i)?;
+            if e.vars().is_empty() {
+                rnonvars.push(e.clone());
+            } else {
+                rvars.push(e.clone());
+            }
+            all.push(e);
+        }
+        let mut result: Option<Expr> = None;
+        let mut rest = all;
+        if rnonvars.len() > 1 {
+            let mut allexprs: Vec<&Expr> = vec![&lexpr];
+            allexprs.extend(rnonvars.iter());
+            let mut scalar = self.cx.select_common_type(&allexprs, None)?;
+            if scalar != 0 && !self.cx.verify_common_type(scalar, &allexprs) {
+                scalar = 0;
+            }
+            let array = if scalar != 0 && scalar != catalog::pseudo::RECORD {
+                self.cx.array_type(scalar)
+            } else {
+                0
+            };
+            if array != 0 {
+                let elements = rnonvars
+                    .into_iter()
+                    .map(|e| self.cx.coerce_to_common_type(e, scalar, "IN"))
+                    .collect::<Result<Vec<_>>>()?;
+                let arr = Expr::Array(ArrayExpr {
+                    array_typeid: array,
+                    element_typeid: scalar,
+                    elements,
+                    location: Loc(-1),
+                });
+                result = Some(self.cx.make_scalar_array_op(
+                    &a.name,
+                    use_or,
+                    lexpr.clone(),
+                    arr,
+                    a.location,
+                )?);
+                rest = rvars;
+            }
+        }
+        for r in rest {
+            let cmp = Expr::Op(
+                self.cx
+                    .make_op(&a.name, Some(lexpr.clone()), r, a.location)?,
+            );
+            let cmp = self.cx.coerce_to_boolean(cmp, "IN")?;
+            result = Some(match result {
+                None => cmp,
+                Some(prev) => Expr::Bool(BoolExpr {
+                    boolop: if use_or {
+                        BoolExprType::Or
+                    } else {
+                        BoolExprType::And
+                    },
+                    args: vec![prev, cmp],
+                    location: Loc(a.location),
+                }),
+            });
+        }
+        Ok(result.unwrap())
+    }
+
+    /// `transformCaseExpr`.
+    fn transform_case(&mut self, c: &ast::CaseExpr) -> Result<Expr> {
+        let mut arg = match &c.arg {
+            Some(a) => Some(self.transform_expr(a)?),
+            None => None,
+        };
+        if let Some(a) = &arg
+            && a.typ() == UNKNOWN
+        {
+            arg = Some(
+                self.cx
+                    .coerce_to_common_type(arg.take().unwrap(), TEXT, "CASE")?,
+            );
+        }
+        let placeholder = arg.as_ref().map(|a| {
+            Expr::CaseTest(CaseTestExpr {
+                type_id: a.typ(),
+                type_mod: a.typmod(),
+            })
+        });
+        let mut whens = Vec::new();
+        for w in &c.args {
+            let cond = match &placeholder {
+                Some(p) => {
+                    let r = self.transform_expr(&w.expr)?;
+                    Expr::Op(
+                        self.cx
+                            .make_op(&["=".into()], Some(p.clone()), r, w.location)?,
+                    )
+                }
+                None => self.transform_expr(&w.expr)?,
+            };
+            let cond = self.cx.coerce_to_boolean(cond, "CASE/WHEN")?;
+            let result = self.transform_expr(&w.result)?;
+            whens.push(CaseWhen {
+                expr: cond,
+                result,
+                location: Loc(w.location),
+            });
+        }
+        let defresult = match &c.defresult {
+            Some(d) => self.transform_expr(d)?,
+            None => super::null_const(UNKNOWN),
+        };
+        let mut results: Vec<&Expr> = vec![&defresult];
+        results.extend(whens.iter().map(|w| &w.result));
+        let t = self.cx.select_common_type(&results, Some("CASE"))?;
+        let defresult = self.cx.coerce_to_common_type(defresult, t, "CASE/ELSE")?;
+        for w in &mut whens {
+            let r = std::mem::replace(&mut w.result, super::null_const(UNKNOWN));
+            w.result = self.cx.coerce_to_common_type(r, t, "CASE/WHEN")?;
+        }
+        Ok(Expr::Case(CaseExpr {
+            casetype: t,
+            arg: arg.map(Box::new),
+            args: whens,
+            defresult: Box::new(defresult),
+            location: Loc(c.location),
+        }))
+    }
+}

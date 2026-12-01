@@ -41,6 +41,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "query"
+version = "0.1.0"
+dependencies = [
+ "catalog",
+ "errors",
+ "guc",
+ "parser",
+ "storage",
+ "types",
+ "wire",
+]
+
+[[package]]
 name = "server"
 version = "0.1.0"
 dependencies = [

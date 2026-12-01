@@ -1,0 +1,519 @@
+//! Analyzed queries, expressions and plans, named after upstream's
+//! `primnodes.h` (expressions), `parsenodes.h` (`Query`, `RangeTblEntry`,
+//! `TargetEntry`, `SortGroupClause`) and `plannodes.h` (plans). Only the
+//! fields we use are here; add upstream's as features need them.
+
+use parser::ast::{BoolExprType, BoolTestType, CoercionForm, JoinType, NullTestType};
+use storage::Oid;
+use types::Datum;
+
+/// A byte offset into the query text, -1 if unknown. Compares equal to
+/// every other location, like `equal()` ignoring location fields
+/// (equalfuncs.c `COMPARE_LOCATION_FIELD`), so `==` on expressions works
+/// the way upstream's `equal()` does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Loc(pub i32);
+
+impl PartialEq for Loc {
+    fn eq(&self, _: &Loc) -> bool {
+        true
+    }
+}
+
+/// An expression after parse analysis (`Expr *`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Var(Var),
+    Const(Const),
+    Func(FuncExpr),
+    /// `OpExpr`, `DistinctExpr` and `NullIfExpr` (same struct upstream).
+    Op(OpExpr),
+    ScalarArrayOp(ScalarArrayOpExpr),
+    Bool(BoolExpr),
+    Relabel(RelabelType),
+    CoerceViaIO(CoerceViaIO),
+    Case(CaseExpr),
+    CaseTest(CaseTestExpr),
+    Coalesce(CoalesceExpr),
+    Array(ArrayExpr),
+    NullTest(NullTest),
+    BooleanTest(BooleanTest),
+}
+
+/// A column of a range table entry. `varattno` < 0 is a system column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Var {
+    /// 1-based index into `Query.rtable`.
+    pub varno: usize,
+    pub varattno: i16,
+    pub vartype: Oid,
+    pub vartypmod: i32,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Const {
+    pub consttype: Oid,
+    pub consttypmod: i32,
+    /// `typlen` (-2 for `unknown` literals, which hold the C string bytes).
+    pub constlen: i16,
+    /// `None` is NULL.
+    pub value: Option<Datum>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuncExpr {
+    pub funcid: Oid,
+    pub funcresulttype: Oid,
+    pub funcretset: bool,
+    pub funcvariadic: bool,
+    pub funcformat: CoercionForm,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Op,
+    /// `IS DISTINCT FROM` (an `=` operator, result inverted, NULL-aware).
+    Distinct,
+    /// `NULLIF(a, b)`: `opresulttype` is the type of `a`.
+    NullIf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpExpr {
+    pub kind: OpKind,
+    pub opno: Oid,
+    pub opfuncid: Oid,
+    pub opresulttype: Oid,
+    pub opretset: bool,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+/// `scalar op ANY/ALL (array)`; `args` = [scalar, array].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScalarArrayOpExpr {
+    pub opno: Oid,
+    pub opfuncid: Oid,
+    pub use_or: bool,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoolExpr {
+    pub boolop: BoolExprType,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelabelType {
+    pub arg: Box<Expr>,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub relabelformat: CoercionForm,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoerceViaIO {
+    pub arg: Box<Expr>,
+    pub resulttype: Oid,
+    pub coerceformat: CoercionForm,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseWhen {
+    pub expr: Expr,
+    pub result: Expr,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseExpr {
+    pub casetype: Oid,
+    pub arg: Option<Box<Expr>>,
+    pub args: Vec<CaseWhen>,
+    pub defresult: Box<Expr>,
+    pub location: Loc,
+}
+
+/// The value of `CaseExpr.arg` inside its WHEN tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseTestExpr {
+    pub type_id: Oid,
+    pub type_mod: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoalesceExpr {
+    pub coalescetype: Oid,
+    pub args: Vec<Expr>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayExpr {
+    pub array_typeid: Oid,
+    pub element_typeid: Oid,
+    pub elements: Vec<Expr>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NullTest {
+    pub arg: Box<Expr>,
+    pub nulltesttype: NullTestType,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BooleanTest {
+    pub arg: Box<Expr>,
+    pub booltesttype: BoolTestType,
+    pub location: Loc,
+}
+
+impl Expr {
+    /// `exprType` (nodeFuncs.c).
+    pub fn typ(&self) -> Oid {
+        match self {
+            Expr::Var(v) => v.vartype,
+            Expr::Const(c) => c.consttype,
+            Expr::Func(f) => f.funcresulttype,
+            Expr::Op(o) => o.opresulttype,
+            Expr::ScalarArrayOp(_) | Expr::Bool(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => {
+                types::typoid::BOOL
+            }
+            Expr::Relabel(r) => r.resulttype,
+            Expr::CoerceViaIO(c) => c.resulttype,
+            Expr::Case(c) => c.casetype,
+            Expr::CaseTest(c) => c.type_id,
+            Expr::Coalesce(c) => c.coalescetype,
+            Expr::Array(a) => a.array_typeid,
+        }
+    }
+
+    /// `exprTypmod` (nodeFuncs.c), for the node kinds we have.
+    pub fn typmod(&self) -> i32 {
+        match self {
+            Expr::Var(v) => v.vartypmod,
+            Expr::Const(c) => c.consttypmod,
+            // A length coercion function: (arg, int4 typmod [, bool]).
+            Expr::Func(f) => match f.args.get(1) {
+                Some(Expr::Const(c))
+                    if matches!(
+                        f.funcformat,
+                        CoercionForm::ExplicitCast | CoercionForm::ImplicitCast
+                    ) && c.consttype == types::typoid::INT4
+                        && f.args[0].typ() == f.funcresulttype =>
+                {
+                    c.value.as_ref().map_or(-1, |d| d.as_i32())
+                }
+                _ => -1,
+            },
+            Expr::Relabel(r) => r.resulttypmod,
+            Expr::CaseTest(c) => c.type_mod,
+            Expr::Case(c) => {
+                let t = c.defresult.typmod();
+                if c.defresult.typ() == c.casetype
+                    && t >= 0
+                    && c.args.iter().all(|w| w.result.typmod() == t)
+                {
+                    t
+                } else {
+                    -1
+                }
+            }
+            Expr::Coalesce(c) => {
+                let t = c.args[0].typmod();
+                if t >= 0 && c.args.iter().all(|a| a.typmod() == t) {
+                    t
+                } else {
+                    -1
+                }
+            }
+            _ => -1,
+        }
+    }
+
+    /// `exprLocation` (nodeFuncs.c): the leftmost known location.
+    pub fn location(&self) -> i32 {
+        fn leftmost(a: i32, b: i32) -> i32 {
+            if a < 0 {
+                b
+            } else if b < 0 {
+                a
+            } else {
+                a.min(b)
+            }
+        }
+        let list = |l: &[Expr]| l.iter().map(Expr::location).find(|&l| l >= 0).unwrap_or(-1);
+        match self {
+            Expr::Var(v) => v.location.0,
+            Expr::Const(c) => c.location.0,
+            Expr::Func(f) => leftmost(f.location.0, list(&f.args)),
+            Expr::Op(o) => leftmost(o.location.0, list(&o.args)),
+            Expr::ScalarArrayOp(o) => leftmost(o.location.0, list(&o.args)),
+            Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
+            Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
+            Expr::CoerceViaIO(c) => leftmost(c.location.0, c.arg.location()),
+            Expr::Case(c) => c.location.0,
+            Expr::CaseTest(_) => -1,
+            Expr::Coalesce(c) => c.location.0,
+            Expr::Array(a) => a.location.0,
+            Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
+            Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
+        }
+    }
+
+    /// The direct sub-expressions.
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Var(_) | Expr::Const(_) | Expr::CaseTest(_) => vec![],
+            Expr::Func(f) => f.args.iter().collect(),
+            Expr::Op(o) => o.args.iter().collect(),
+            Expr::ScalarArrayOp(o) => o.args.iter().collect(),
+            Expr::Bool(b) => b.args.iter().collect(),
+            Expr::Relabel(r) => vec![&r.arg],
+            Expr::CoerceViaIO(c) => vec![&c.arg],
+            Expr::Case(c) => {
+                let mut v: Vec<&Expr> = c.arg.iter().map(|a| &**a).collect();
+                for w in &c.args {
+                    v.push(&w.expr);
+                    v.push(&w.result);
+                }
+                v.push(&c.defresult);
+                v
+            }
+            Expr::Coalesce(c) => c.args.iter().collect(),
+            Expr::Array(a) => a.elements.iter().collect(),
+            Expr::NullTest(n) => vec![&n.arg],
+            Expr::BooleanTest(n) => vec![&n.arg],
+        }
+    }
+
+    /// Every `Var` in the tree, depth first, left to right.
+    pub fn vars(&self) -> Vec<&Var> {
+        let mut out = Vec::new();
+        fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a Var>) {
+            if let Expr::Var(v) = e {
+                out.push(v);
+            }
+            for c in e.children() {
+                walk(c, out);
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+}
+
+/// `CmdType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmdType {
+    Select,
+    Insert,
+}
+
+/// A table alias with optional column aliases (`Alias`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Alias {
+    pub aliasname: String,
+    pub colnames: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RteKind {
+    Relation {
+        relid: Oid,
+        relkind: u8,
+    },
+    Subquery(Box<Query>),
+    /// `joinaliasvars`: what each join output column is.
+    Join {
+        jointype: JoinType,
+        aliasvars: Vec<Expr>,
+    },
+    Values {
+        lists: Vec<Vec<Expr>>,
+        coltypes: Vec<Oid>,
+        coltypmods: Vec<i32>,
+    },
+}
+
+/// `RangeTblEntry`. `eref.colnames` has one entry per column, `""` for a
+/// dropped one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeTblEntry {
+    pub kind: RteKind,
+    pub alias: Option<Alias>,
+    pub eref: Alias,
+}
+
+/// A node of the join tree (`RangeTblRef` or `JoinExpr`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoinNode {
+    Rel(usize),
+    Join(Box<JoinTree>),
+}
+
+/// An analyzed `JoinExpr`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinTree {
+    pub jointype: JoinType,
+    pub larg: JoinNode,
+    pub rarg: JoinNode,
+    pub quals: Option<Expr>,
+    /// Its own (join) range table entry.
+    pub rtindex: usize,
+}
+
+/// `FromExpr`: the FROM list (implicitly cross-joined) and WHERE.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct FromExpr {
+    pub fromlist: Vec<JoinNode>,
+    pub quals: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetEntry {
+    pub expr: Expr,
+    /// 1-based position (the target column's attnum for INSERT).
+    pub resno: i16,
+    pub resname: Option<String>,
+    /// Nonzero if referenced by a sort clause.
+    pub ressortgroupref: u32,
+    /// The table and column a plain column reference comes from (for
+    /// RowDescription), else 0.
+    pub resorigtbl: Oid,
+    pub resorigcol: i16,
+    /// Not part of the output (e.g. an ORDER BY expression not in the list).
+    pub resjunk: bool,
+}
+
+/// An ORDER BY item (`SortGroupClause`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortGroupClause {
+    pub tle_sort_group_ref: u32,
+    pub eqop: Oid,
+    /// The `<` or `>` operator to sort by.
+    pub sortop: Oid,
+    pub nulls_first: bool,
+}
+
+/// An analyzed statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Query {
+    pub command_type: CmdType,
+    pub rtable: Vec<RangeTblEntry>,
+    pub jointree: FromExpr,
+    pub target_list: Vec<TargetEntry>,
+    pub sort_clause: Vec<SortGroupClause>,
+    pub limit_offset: Option<Expr>,
+    pub limit_count: Option<Expr>,
+    /// rtindex of the INSERT target, else 0.
+    pub result_relation: usize,
+}
+
+impl Query {
+    pub fn rte(&self, rti: usize) -> &RangeTblEntry {
+        &self.rtable[rti - 1]
+    }
+}
+
+/// One ORDER BY key of a [`Plan::Sort`]: a column of the input, compared
+/// with a btree comparison function (`BTORDER_PROC`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortKey {
+    pub col: usize,
+    pub cmp_proc: Oid,
+    pub reverse: bool,
+    pub nulls_first: bool,
+}
+
+/// A plan tree (plannodes.h). Scans and joins output rows laid out as the
+/// concatenation of their range table entries' needed columns
+/// ([`Plan::layout`]); `Result` and everything above it output the target
+/// list in order, junk columns included.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plan {
+    /// Projection (and filter) over `child`, or over one empty row.
+    Result {
+        tlist: Vec<Expr>,
+        qual: Vec<Expr>,
+        child: Option<Box<Plan>>,
+    },
+    SeqScan {
+        scanrelid: usize,
+        relid: Oid,
+        /// The attnums we read, in output order (system columns too).
+        cols: Vec<i16>,
+        qual: Vec<Expr>,
+    },
+    ValuesScan {
+        scanrelid: usize,
+        lists: Vec<Vec<Expr>>,
+        qual: Vec<Expr>,
+    },
+    /// A subquery's non-junk output columns as range table entry `scanrelid`.
+    SubqueryScan {
+        scanrelid: usize,
+        ncols: usize,
+        child: Box<Plan>,
+        qual: Vec<Expr>,
+    },
+    NestLoop {
+        jointype: JoinType,
+        outer: Box<Plan>,
+        inner: Box<Plan>,
+        joinqual: Vec<Expr>,
+        qual: Vec<Expr>,
+    },
+    Sort {
+        keys: Vec<SortKey>,
+        child: Box<Plan>,
+    },
+    Limit {
+        offset: Option<Expr>,
+        count: Option<Expr>,
+        child: Box<Plan>,
+    },
+    /// INSERT into `relid`, one row per child row (target list = the
+    /// table's columns by attnum, `None` = not given).
+    ModifyTable {
+        relid: Oid,
+        attnums: Vec<i16>,
+        child: Box<Plan>,
+    },
+}
+
+impl Plan {
+    /// The `(rtindex, attnum)` of each output column of a scan or join.
+    pub fn layout(&self) -> Vec<(usize, i16)> {
+        match self {
+            Plan::SeqScan {
+                scanrelid, cols, ..
+            } => cols.iter().map(|&a| (*scanrelid, a)).collect(),
+            Plan::ValuesScan {
+                scanrelid, lists, ..
+            } => (1..=lists[0].len() as i16)
+                .map(|a| (*scanrelid, a))
+                .collect(),
+            Plan::SubqueryScan {
+                scanrelid, ncols, ..
+            } => (1..=*ncols as i16).map(|a| (*scanrelid, a)).collect(),
+            Plan::NestLoop { outer, inner, .. } => {
+                let mut l = outer.layout();
+                l.extend(inner.layout());
+                l
+            }
+            _ => Vec::new(),
+        }
+    }
+}

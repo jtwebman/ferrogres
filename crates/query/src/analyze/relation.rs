@@ -1,0 +1,542 @@
+//! Range table and name lookup: src/backend/parser/parse_relation.c.
+
+use super::{NsItem, ParseState, not_supported, var};
+use crate::nodes::*;
+use errors::{Result, error, sqlstate};
+use parser::ast;
+use storage::Oid;
+
+/// `MAX_FUZZY_DISTANCE`.
+const MAX_FUZZY_DISTANCE: usize = 3;
+
+/// `specialAttNum`: a system column's attnum.
+fn special_att_num(name: &str) -> Option<i16> {
+    Some(match name {
+        "ctid" => -1,
+        "xmin" => -2,
+        "cmin" => -3,
+        "xmax" => -4,
+        "cmax" => -5,
+        "tableoid" => -6,
+        _ => return None,
+    })
+}
+
+/// Levenshtein distance over characters (`varstr_levenshtein` with unit
+/// costs; the `_less_equal` bound only saves work, so it isn't needed).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, &cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// `FuzzyAttrMatchState`.
+struct Fuzzy {
+    distance: usize,
+    first: Option<(usize, usize)>,
+    second: Option<(usize, usize)>,
+    exact1: Option<usize>,
+    exact2: Option<usize>,
+}
+
+impl ParseState<'_> {
+    /// `parserOpenTable`: a FROM item or INSERT target, errors pointing at it.
+    pub fn range_var_relid(&self, rv: &ast::RangeVar) -> Result<Oid> {
+        let r = self.cx.cat.range_var_get_relid(
+            self.cx.sp,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            true,
+        );
+        let e = match r {
+            Ok(Some(o)) => return Ok(o),
+            Err(e) => e,
+            Ok(None) => match &rv.schemaname {
+                Some(s) => error!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "relation \"%s.%s\" does not exist", s, &rv.relname
+                ),
+                None => error!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "relation \"%s\" does not exist", &rv.relname
+                ),
+            },
+        };
+        Err(self.pos(e, rv.location))
+    }
+
+    /// `addRangeTableEntry` + `buildNSItemFromTupleDesc`.
+    pub fn add_relation(&mut self, rv: &ast::RangeVar) -> Result<NsItem> {
+        let relid = self.range_var_relid(rv)?;
+        let rel = self.cx.cat.rel(relid).unwrap();
+        let relkind = rel.relkind;
+        let attrs = self.cx.cat.columns(relid);
+        let mut colnames: Vec<String> = attrs
+            .iter()
+            .map(|a| {
+                if a.attisdropped {
+                    String::new()
+                } else {
+                    a.attname.clone()
+                }
+            })
+            .collect();
+        let alias = rv.alias.as_ref().map(|a| Alias {
+            aliasname: a.aliasname.clone(),
+            colnames: a.colnames.clone(),
+        });
+        let aliasname = alias
+            .as_ref()
+            .map_or(rv.relname.clone(), |a| a.aliasname.clone());
+        if let Some(a) = &alias {
+            if a.colnames.len() > colnames.len() {
+                return Err(error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "table \"%s\" has %d columns available but %d columns specified",
+                    &aliasname,
+                    colnames.len(),
+                    a.colnames.len()
+                ));
+            }
+            for (c, n) in colnames.iter_mut().zip(&a.colnames) {
+                *c = n.clone();
+            }
+        }
+        let rtindex = self.rtable.len() + 1;
+        let columns = attrs
+            .iter()
+            .map(|a| (!a.attisdropped).then(|| var(rtindex, a.attnum, a.atttypid, a.atttypmod)))
+            .collect();
+        let eref = Alias {
+            aliasname,
+            colnames,
+        };
+        self.add_rte(RangeTblEntry {
+            kind: RteKind::Relation { relid, relkind },
+            alias,
+            eref: eref.clone(),
+        });
+        Ok(NsItem {
+            rtindex,
+            names: eref,
+            columns,
+            rel_visible: true,
+            cols_visible: true,
+        })
+    }
+
+    /// `scanRTEForColumn` over an item's names; system columns of plain
+    /// relations too. Returns the attnum.
+    fn scan_rte_for_column(
+        &self,
+        ns: &NsItem,
+        colname: &str,
+        location: i32,
+    ) -> Result<Option<i16>> {
+        let mut result = None;
+        for (i, c) in ns.names.colnames.iter().enumerate() {
+            if c == colname {
+                if result.is_some() {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::AMBIGUOUS_COLUMN,
+                            "column reference \"%s\" is ambiguous", colname
+                        ),
+                        location,
+                    ));
+                }
+                result = Some(i as i16 + 1);
+            }
+        }
+        if result.is_some() {
+            return Ok(result);
+        }
+        if let RteKind::Relation { relid, relkind } = &self.rtable[ns.rtindex - 1].kind
+            && *relkind != b'c'
+            && let Some(att) = special_att_num(colname)
+            && self.cx.cat.attribute(*relid, att).is_some()
+        {
+            return Ok(Some(att));
+        }
+        Ok(None)
+    }
+
+    /// `scanNSItemForColumn`.
+    pub fn scan_nsitem_for_column(
+        &self,
+        ns: &NsItem,
+        colname: &str,
+        location: i32,
+    ) -> Result<Option<Expr>> {
+        let Some(attnum) = self.scan_rte_for_column(ns, colname, location)? else {
+            return Ok(None);
+        };
+        let mut e = if attnum > 0 {
+            match &ns.columns[attnum as usize - 1] {
+                Some(e) => e.clone(),
+                None => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column \"%s\" of relation \"%s\" does not exist",
+                        colname,
+                        &ns.names.aliasname
+                    ));
+                }
+            }
+        } else {
+            let RteKind::Relation { relid, .. } = self.rtable[ns.rtindex - 1].kind else {
+                unreachable!()
+            };
+            let a = self.cx.cat.attribute(relid, attnum).unwrap();
+            var(ns.rtindex, attnum, a.atttypid, a.atttypmod)
+        };
+        match &mut e {
+            Expr::Var(v) => v.location = Loc(location),
+            Expr::Coalesce(c) => c.location = Loc(location),
+            _ => {}
+        }
+        Ok(Some(e))
+    }
+
+    /// `colNameToVar`: an unqualified column through the namespace.
+    pub fn col_name_to_var(&self, colname: &str, location: i32) -> Result<Option<Expr>> {
+        let mut result = None;
+        for ns in self.namespace.iter().filter(|n| n.cols_visible) {
+            if let Some(e) = self.scan_nsitem_for_column(ns, colname, location)? {
+                if result.is_some() {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::AMBIGUOUS_COLUMN,
+                            "column reference \"%s\" is ambiguous", colname
+                        ),
+                        location,
+                    ));
+                }
+                result = Some(e);
+            }
+        }
+        Ok(result)
+    }
+
+    /// `refnameNamespaceItem`: the visible FROM item `[schema.]name`.
+    pub fn refname_nsitem(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        location: i32,
+    ) -> Result<Option<usize>> {
+        let mut result = None;
+        match schema {
+            Some(s) => {
+                let relid = self
+                    .cx
+                    .cat
+                    .range_var_get_relid(self.cx.sp, None, Some(s), name, true)
+                    .map_err(|e| self.pos(e, location))?;
+                let Some(relid) = relid else {
+                    return Ok(None);
+                };
+                for (i, ns) in self.namespace.iter().enumerate() {
+                    let rte = &self.rtable[ns.rtindex - 1];
+                    if ns.rel_visible
+                        && rte.alias.is_none()
+                        && matches!(rte.kind, RteKind::Relation { relid: r, .. } if r == relid)
+                    {
+                        if result.is_some() {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::AMBIGUOUS_ALIAS,
+                                    "table reference %u is ambiguous", relid
+                                ),
+                                location,
+                            ));
+                        }
+                        result = Some(i);
+                    }
+                }
+            }
+            None => {
+                for (i, ns) in self.namespace.iter().enumerate() {
+                    if ns.rel_visible && ns.names.aliasname == name {
+                        if result.is_some() {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::AMBIGUOUS_ALIAS,
+                                    "table reference \"%s\" is ambiguous", name
+                                ),
+                                location,
+                            ));
+                        }
+                        result = Some(i);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// `errorMissingRTE`.
+    pub fn error_missing_rte(
+        &self,
+        schema: Option<&str>,
+        relname: &str,
+        location: i32,
+    ) -> errors::PgError {
+        // searchRangeTableForRel
+        let relid = self
+            .cx
+            .cat
+            .range_var_get_relid(self.cx.sp, None, schema, relname, true)
+            .ok()
+            .flatten();
+        let found = self.rtable.iter().position(|rte| {
+            matches!(rte.kind, RteKind::Relation { relid: r, .. } if Some(r) == relid)
+                || rte.eref.aliasname == relname
+        });
+        let e = match found {
+            Some(i) => {
+                let rte = &self.rtable[i];
+                let bad_alias = rte.alias.is_some()
+                    && rte.eref.aliasname != relname
+                    && self
+                        .refname_nsitem(None, &rte.eref.aliasname, location)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| self.namespace[n].rtindex == i + 1);
+                let e = error!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "invalid reference to FROM-clause entry for table \"%s\"", relname
+                );
+                if bad_alias {
+                    e.hint(
+                        "Perhaps you meant to reference the table alias \"%s\".",
+                        errors::args![&rte.eref.aliasname],
+                    )
+                } else {
+                    e.detail(
+                        "There is an entry for table \"%s\", but it cannot be referenced from this part of the query.",
+                        errors::args![&rte.eref.aliasname],
+                    )
+                }
+            }
+            None => error!(
+                sqlstate::UNDEFINED_TABLE,
+                "missing FROM-clause entry for table \"%s\"", relname
+            ),
+        };
+        self.pos(e, location)
+    }
+
+    /// `errorMissingColumn`, with the fuzzy-match hints.
+    pub fn error_missing_column(
+        &self,
+        relname: Option<&str>,
+        colname: &str,
+        location: i32,
+    ) -> errors::PgError {
+        let mut st = Fuzzy {
+            distance: MAX_FUZZY_DISTANCE + 1,
+            first: None,
+            second: None,
+            exact1: None,
+            exact2: None,
+        };
+        // searchRangeTableForCol
+        for (i, rte) in self.rtable.iter().enumerate() {
+            if matches!(rte.kind, RteKind::Join { .. }) {
+                continue;
+            }
+            let penalty = relname.map_or(0, |a| levenshtein(a, &rte.eref.aliasname));
+            let mut exact = false;
+            for (j, actual) in rte.eref.colnames.iter().enumerate() {
+                if actual == colname {
+                    exact = true;
+                }
+                // updateFuzzyAttrMatchState
+                if penalty > st.distance || actual.is_empty() {
+                    continue;
+                }
+                let d = levenshtein(actual, colname);
+                if d > colname.chars().count() / 2 {
+                    continue;
+                }
+                let d = d + penalty;
+                if d < st.distance {
+                    st.distance = d;
+                    st.first = Some((i, j));
+                    st.second = None;
+                } else if d == st.distance {
+                    if st.second.is_some() {
+                        st.first = None;
+                        st.second = None;
+                    } else if st.first.is_some() {
+                        st.second = Some((i, j));
+                    }
+                }
+            }
+            if !exact
+                && let RteKind::Relation { relid, relkind } = rte.kind
+                && relkind != b'c'
+                && special_att_num(colname)
+                    .is_some_and(|a| self.cx.cat.attribute(relid, a).is_some())
+            {
+                exact = true;
+            }
+            if exact && penalty == 0 {
+                if st.exact1.is_none() {
+                    st.exact1 = Some(i);
+                } else {
+                    st.exact2 = Some(i);
+                }
+            }
+        }
+        let msg = || match relname {
+            Some(r) => error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column %s.%s does not exist", r, colname
+            ),
+            None => error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" does not exist", colname
+            ),
+        };
+        let name = |(i, j): (usize, usize)| {
+            let rte = &self.rtable[i];
+            (rte.eref.aliasname.clone(), rte.eref.colnames[j].clone())
+        };
+        let e = if let Some(x1) = st.exact1 {
+            if st.exact2.is_some() {
+                let e = msg().detail(
+                    "There are columns named \"%s\", but they are in tables that cannot be referenced from this part of the query.",
+                    errors::args![colname],
+                );
+                if relname.is_none() {
+                    e.hint("Try using a table-qualified name.", vec![])
+                } else {
+                    e
+                }
+            } else {
+                let e = msg().detail(
+                    "There is a column named \"%s\" in table \"%s\", but it cannot be referenced from this part of the query.",
+                    errors::args![colname, &self.rtable[x1].eref.aliasname],
+                );
+                // rte_visible_if_qualified
+                let visible = self
+                    .namespace
+                    .iter()
+                    .any(|n| n.rtindex == x1 + 1 && n.rel_visible);
+                if relname.is_none() && visible {
+                    e.hint(
+                        "To reference that column, you must use a table-qualified name.",
+                        vec![],
+                    )
+                } else {
+                    e
+                }
+            }
+        } else {
+            match (st.first, st.second) {
+                (None, _) => msg(),
+                (Some(f), None) => {
+                    let (a, c) = name(f);
+                    msg().hint(
+                        "Perhaps you meant to reference the column \"%s.%s\".",
+                        errors::args![a, c],
+                    )
+                }
+                (Some(f), Some(s)) => {
+                    let (a1, c1) = name(f);
+                    let (a2, c2) = name(s);
+                    msg().hint(
+                        "Perhaps you meant to reference the column \"%s.%s\" or the column \"%s.%s\".",
+                        errors::args![a1, c1, a2, c2],
+                    )
+                }
+            }
+        };
+        self.pos(e, location)
+    }
+
+    /// `transformColumnRef`.
+    pub fn transform_column_ref(&self, cref: &ast::ColumnRef) -> Result<Expr> {
+        let loc = cref.location;
+        let strs: Vec<Option<&str>> = cref
+            .fields
+            .iter()
+            .map(|f| match f {
+                ast::ColumnField::String(s) => Some(s.as_str()),
+                ast::ColumnField::AStar => None,
+            })
+            .collect();
+        let whole_row = || Err(self.pos(not_supported("whole-row references"), loc));
+        let qualified = |schema: Option<&str>, rel: &str, col: Option<&str>| -> Result<Expr> {
+            let Some(n) = self.refname_nsitem(schema, rel, loc)? else {
+                return Err(self.error_missing_rte(schema, rel, loc));
+            };
+            let Some(col) = col else {
+                return whole_row();
+            };
+            match self.scan_nsitem_for_column(&self.namespace[n], col, loc)? {
+                Some(e) => Ok(e),
+                None => Err(self.error_missing_column(Some(rel), col, loc)),
+            }
+        };
+        match strs.as_slice() {
+            [Some(col)] => match self.col_name_to_var(col, loc)? {
+                Some(e) => Ok(e),
+                None => {
+                    if self.refname_nsitem(None, col, loc)?.is_some() {
+                        return whole_row();
+                    }
+                    Err(self.error_missing_column(None, col, loc))
+                }
+            },
+            [Some(rel), col] => qualified(None, rel, *col),
+            [Some(schema), Some(rel), col] => qualified(Some(schema), rel, *col),
+            [Some(db), Some(schema), Some(rel), col] => {
+                let ours = self
+                    .cx
+                    .cat
+                    .database(self.cx.cat.db.oid)
+                    .map(|d| d.datname.as_str());
+                if Some(*db) != ours {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cross-database references are not implemented: %s",
+                            name_list(&strs)
+                        ),
+                        loc,
+                    ));
+                }
+                qualified(Some(schema), rel, *col)
+            }
+            _ => Err(self.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper qualified name (too many dotted names): %s",
+                    name_list(&strs)
+                ),
+                loc,
+            )),
+        }
+    }
+}
+
+/// `NameListToString` of a column reference (`*` for `A_Star`).
+fn name_list(fields: &[Option<&str>]) -> String {
+    fields
+        .iter()
+        .map(|f| f.unwrap_or("*"))
+        .collect::<Vec<_>>()
+        .join(".")
+}

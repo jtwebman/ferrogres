@@ -1,0 +1,630 @@
+//! FROM, WHERE, ORDER BY and LIMIT: src/backend/parser/parse_clause.c.
+
+use super::coerce::{CoercionContext, strip_implicit_coercions};
+use super::{BTREE_AM_OID, NsItem, ParseState, not_supported};
+use crate::exec::typeio::oid::UNKNOWN;
+use crate::nodes::*;
+use errors::{Result, error, sqlstate};
+use parser::ast::{self, CoercionForm, JoinType, TableRef};
+use storage::Oid;
+use types::typoid::{INT8, TEXT};
+
+const BT_LESS: i16 = 1;
+const BT_EQUAL: i16 = 3;
+const BT_GREATER: i16 = 5;
+
+impl ParseState<'_> {
+    /// `transformFromClause`.
+    pub fn transform_from_clause(&mut self, from: &[TableRef]) -> Result<()> {
+        for item in from {
+            let (node, _top, ns) = self.transform_from_item(item)?;
+            check_namespace_conflicts(self, &self.namespace, &ns)?;
+            self.joinlist.push(node);
+            self.namespace.extend(ns);
+        }
+        Ok(())
+    }
+
+    /// `transformFromClauseItem`: the join tree node, its own namespace
+    /// item, and the items it adds to the namespace.
+    fn transform_from_item(&mut self, item: &TableRef) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
+        match item {
+            TableRef::RangeVar(rv) => {
+                let ns = self.add_relation(rv)?;
+                Ok((JoinNode::Rel(ns.rtindex), ns.clone(), vec![ns]))
+            }
+            TableRef::RangeSubselect(rs) => {
+                if rs.lateral {
+                    return Err(not_supported("LATERAL"));
+                }
+                // ponytail: analyzed without a parent level, so no outer
+                // references (and no "cannot be referenced" hints) yet.
+                let sub = super::transform_select_stmt(self.cx, &rs.subquery)?;
+                let alias = rs.alias.as_ref().map(|a| Alias {
+                    aliasname: a.aliasname.clone(),
+                    colnames: a.colnames.clone(),
+                });
+                let mut eref = alias.clone().unwrap_or(Alias {
+                    aliasname: "unnamed_subquery".into(),
+                    colnames: Vec::new(),
+                });
+                let naliases = eref.colnames.len();
+                let outputs: Vec<&TargetEntry> =
+                    sub.target_list.iter().filter(|t| !t.resjunk).collect();
+                for te in outputs.iter().skip(naliases) {
+                    eref.colnames.push(te.resname.clone().unwrap_or_default());
+                }
+                if outputs.len() < naliases {
+                    return Err(error!(
+                        sqlstate::INVALID_COLUMN_REFERENCE,
+                        "table \"%s\" has %d columns available but %d columns specified",
+                        &eref.aliasname,
+                        outputs.len(),
+                        naliases
+                    ));
+                }
+                let rtindex = self.rtable.len() + 1;
+                let columns = outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, te)| {
+                        Some(super::var(
+                            rtindex,
+                            i as i16 + 1,
+                            te.expr.typ(),
+                            te.expr.typmod(),
+                        ))
+                    })
+                    .collect();
+                let visible = alias.is_some();
+                self.add_rte(RangeTblEntry {
+                    kind: RteKind::Subquery(Box::new(sub)),
+                    alias,
+                    eref: eref.clone(),
+                });
+                let ns = NsItem {
+                    rtindex,
+                    names: eref,
+                    columns,
+                    rel_visible: visible,
+                    cols_visible: true,
+                };
+                Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
+            }
+            TableRef::RangeFunction(_) => Err(not_supported("functions in FROM")),
+            TableRef::JoinExpr(j) => self.transform_join(j),
+        }
+    }
+
+    fn transform_join(&mut self, j: &ast::JoinExpr) -> Result<(JoinNode, NsItem, Vec<NsItem>)> {
+        let (larg, l_ns, l_namespace) = self.transform_from_item(&j.larg)?;
+        let (rarg, r_ns, r_namespace) = self.transform_from_item(&j.rarg)?;
+        check_namespace_conflicts(self, &l_namespace, &r_namespace)?;
+        let mut my_namespace: Vec<NsItem> = l_namespace.into_iter().chain(r_namespace).collect();
+
+        let mut using: Vec<String> = j.using_clause.clone();
+        if j.is_natural {
+            using = l_ns
+                .names
+                .colnames
+                .iter()
+                .filter(|c| !c.is_empty() && r_ns.names.colnames.contains(c))
+                .cloned()
+                .collect();
+        }
+        let mut res_colnames: Vec<String> = Vec::new();
+        let mut res_columns: Vec<Option<Expr>> = Vec::new();
+        let (mut l_used, mut r_used) = (Vec::new(), Vec::new());
+        let quals = if !using.is_empty() {
+            let mut lvars = Vec::new();
+            let mut rvars = Vec::new();
+            for u in &using {
+                if res_colnames.contains(u) {
+                    return Err(error!(
+                        sqlstate::DUPLICATE_COLUMN,
+                        "column name \"%s\" appears more than once in USING clause", u
+                    ));
+                }
+                let find = |ns: &NsItem, side: &str| -> Result<usize> {
+                    let mut idx = None;
+                    for (i, c) in ns.names.colnames.iter().enumerate() {
+                        if c == u {
+                            if idx.is_some() {
+                                return Err(match side {
+                                    "left" => error!(
+                                        sqlstate::AMBIGUOUS_COLUMN,
+                                        "common column name \"%s\" appears more than once in left table",
+                                        u
+                                    ),
+                                    _ => error!(
+                                        sqlstate::AMBIGUOUS_COLUMN,
+                                        "common column name \"%s\" appears more than once in right table",
+                                        u
+                                    ),
+                                });
+                            }
+                            idx = Some(i);
+                        }
+                    }
+                    idx.ok_or_else(|| match side {
+                        "left" => error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" specified in USING clause does not exist in left table",
+                            u
+                        ),
+                        _ => error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" specified in USING clause does not exist in right table",
+                            u
+                        ),
+                    })
+                };
+                let li = find(&l_ns, "left")?;
+                let ri = find(&r_ns, "right")?;
+                l_used.push(li);
+                r_used.push(ri);
+                lvars.push(l_ns.columns[li].clone().unwrap());
+                rvars.push(r_ns.columns[ri].clone().unwrap());
+                res_colnames.push(u.clone());
+            }
+            // transformJoinUsingClause: l = r for each pair, ANDed.
+            let mut conds = Vec::new();
+            for (l, r) in lvars.iter().zip(&rvars) {
+                let e = self
+                    .cx
+                    .make_op(&["=".to_string()], Some(l.clone()), r.clone(), -1)?;
+                conds.push(self.cx.coerce_to_boolean(Expr::Op(e), "JOIN/USING")?);
+            }
+            for (l, r) in lvars.into_iter().zip(rvars) {
+                res_columns.push(Some(self.build_merged_join_var(j.jointype, l, r)?));
+            }
+            Some(if conds.len() == 1 {
+                conds.pop().unwrap()
+            } else {
+                Expr::Bool(BoolExpr {
+                    boolop: ast::BoolExprType::And,
+                    args: conds,
+                    location: Loc(-1),
+                })
+            })
+        } else if let Some(q) = &j.quals {
+            // transformJoinOnClause: only this join's items are visible.
+            let saved = std::mem::replace(&mut self.namespace, my_namespace.clone());
+            let r = self
+                .transform_expr(q)
+                .and_then(|e| self.cx.coerce_to_boolean(e, "JOIN/ON"));
+            self.namespace = saved;
+            Some(r?)
+        } else {
+            None
+        };
+        // extractRemainingColumns
+        for (ns, used) in [(&l_ns, &l_used), (&r_ns, &r_used)] {
+            for (i, c) in ns.names.colnames.iter().enumerate() {
+                if c.is_empty() || used.contains(&i) {
+                    continue;
+                }
+                res_colnames.push(c.clone());
+                res_columns.push(ns.columns[i].clone());
+            }
+        }
+        let rtindex = self.add_rte(RangeTblEntry {
+            kind: RteKind::Join {
+                jointype: j.jointype,
+                aliasvars: res_columns.iter().flatten().cloned().collect(),
+            },
+            alias: j.alias.as_ref().map(|a| Alias {
+                aliasname: a.aliasname.clone(),
+                colnames: a.colnames.clone(),
+            }),
+            eref: Alias {
+                aliasname: j
+                    .alias
+                    .as_ref()
+                    .map_or("unnamed_join".into(), |a| a.aliasname.clone()),
+                colnames: res_colnames.clone(),
+            },
+        });
+        if j.join_using_alias.is_some() {
+            return Err(not_supported("JOIN USING aliases"));
+        }
+        let mut names = Alias {
+            aliasname: "unnamed_join".into(),
+            colnames: res_colnames,
+        };
+        if let Some(a) = &j.alias {
+            if a.colnames.len() > names.colnames.len() {
+                return Err(error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "join expression \"%s\" has %d columns available but %d columns specified",
+                    &a.aliasname,
+                    names.colnames.len(),
+                    a.colnames.len()
+                ));
+            }
+            names.aliasname = a.aliasname.clone();
+            for (c, n) in names.colnames.iter_mut().zip(&a.colnames) {
+                *c = n.clone();
+            }
+        }
+        let ns = NsItem {
+            rtindex,
+            names,
+            columns: res_columns,
+            rel_visible: j.alias.is_some(),
+            cols_visible: true,
+        };
+        if j.alias.is_some() {
+            my_namespace.clear();
+        } else {
+            for n in &mut my_namespace {
+                n.cols_visible = false;
+            }
+        }
+        my_namespace.push(ns.clone());
+        let node = JoinNode::Join(Box::new(JoinTree {
+            jointype: j.jointype,
+            larg,
+            rarg,
+            quals,
+            rtindex,
+        }));
+        Ok((node, ns, my_namespace))
+    }
+
+    /// `buildMergedJoinVar`: the value of a USING column.
+    fn build_merged_join_var(&self, jointype: JoinType, l: Expr, r: Expr) -> Result<Expr> {
+        let (ltype, rtype) = (l.typ(), r.typ());
+        let outtype = if ltype == rtype {
+            ltype
+        } else {
+            self.cx.select_common_type(&[&l, &r], Some("JOIN/USING"))?
+        };
+        let coerce = |e: Expr, t: Oid| -> Result<Expr> {
+            if e.typ() == outtype {
+                return Ok(e);
+            }
+            Ok(self
+                .cx
+                .coerce_to_target_type(
+                    e,
+                    t,
+                    outtype,
+                    -1,
+                    CoercionContext::Implicit,
+                    CoercionForm::ImplicitCast,
+                    -1,
+                )?
+                .expect("coercion to common type"))
+        };
+        let l = coerce(l, ltype)?;
+        let r = coerce(r, rtype)?;
+        Ok(match jointype {
+            // Prefer an uncoerced Var.
+            JoinType::Inner if !matches!(l, Expr::Var(_)) && matches!(r, Expr::Var(_)) => r,
+            JoinType::Inner | JoinType::Left => l,
+            JoinType::Right => r,
+            JoinType::Full => Expr::Coalesce(CoalesceExpr {
+                coalescetype: outtype,
+                args: vec![l, r],
+                location: Loc(-1),
+            }),
+        })
+    }
+
+    /// `transformWhereClause`.
+    pub fn transform_where_clause(
+        &mut self,
+        clause: Option<&ast::Node>,
+        construct: &str,
+    ) -> Result<Option<Expr>> {
+        let Some(c) = clause else {
+            return Ok(None);
+        };
+        let e = self.transform_expr(c)?;
+        Ok(Some(self.cx.coerce_to_boolean(e, construct)?))
+    }
+
+    /// LIMIT and OFFSET (`transformLimitClause`).
+    pub fn transform_limits(&mut self, s: &ast::SelectStmt, q: &mut Query) -> Result<()> {
+        if s.limit_option == ast::LimitOption::WithTies {
+            return Err(not_supported("WITH TIES"));
+        }
+        for (clause, name, dst) in [
+            (&s.limit_offset, "OFFSET", &mut q.limit_offset),
+            (&s.limit_count, "LIMIT", &mut q.limit_count),
+        ] {
+            let Some(c) = clause else { continue };
+            let e = self.transform_expr(c)?;
+            let e = self.cx.coerce_to_specific_type(e, INT8, name)?;
+            if let Some(v) = e.vars().first() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::INVALID_COLUMN_REFERENCE,
+                        "argument of %s must not contain variables", name
+                    ),
+                    v.location.0,
+                ));
+            }
+            *dst = Some(e);
+        }
+        Ok(())
+    }
+
+    /// `transformSortClause` (SQL92 rules, as for SELECT).
+    pub fn transform_sort_clause(
+        &mut self,
+        order: &[ast::SortBy],
+        tlist: &mut Vec<TargetEntry>,
+    ) -> Result<Vec<SortGroupClause>> {
+        let mut out = Vec::new();
+        for sb in order {
+            let i = self.find_target_list_entry_sql92(&sb.node, tlist, "ORDER BY")?;
+            self.add_target_to_sort_list(i, &mut out, tlist, sb)?;
+        }
+        Ok(out)
+    }
+
+    /// `findTargetlistEntrySQL92`: an output column name, a position, or
+    /// an expression (added as a junk column if not in the list).
+    fn find_target_list_entry_sql92(
+        &mut self,
+        node: &ast::Node,
+        tlist: &mut Vec<TargetEntry>,
+        kind: &str,
+    ) -> Result<usize> {
+        if let ast::Node::ColumnRef(c) = node
+            && let [ast::ColumnField::String(name)] = c.fields.as_slice()
+        {
+            let mut found: Option<usize> = None;
+            for (i, te) in tlist.iter().enumerate() {
+                if !te.resjunk && te.resname.as_deref() == Some(name) {
+                    match found {
+                        Some(f) if tlist[f].expr != te.expr => {
+                            return Err(self.pos(
+                                error!(
+                                    sqlstate::AMBIGUOUS_COLUMN,
+                                    "%s \"%s\" is ambiguous", kind, name
+                                ),
+                                c.location,
+                            ));
+                        }
+                        Some(_) => {}
+                        None => found = Some(i),
+                    }
+                }
+            }
+            if let Some(f) = found {
+                return Ok(f);
+            }
+        }
+        if let ast::Node::AConst(c) = node {
+            let Some(ast::Value::Integer(pos)) = c.val else {
+                return Err(self.pos(
+                    error!(sqlstate::SYNTAX_ERROR, "non-integer constant in %s", kind),
+                    c.location,
+                ));
+            };
+            let mut n = 0;
+            for (i, te) in tlist.iter().enumerate() {
+                if !te.resjunk {
+                    n += 1;
+                    if n == pos {
+                        return Ok(i);
+                    }
+                }
+            }
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "%s position %d is not in select list", kind, pos
+                ),
+                c.location,
+            ));
+        }
+        // findTargetlistEntrySQL99
+        let expr = self.transform_expr(node)?;
+        if let Some(i) = tlist
+            .iter()
+            .position(|te| *strip_implicit_coercions(&te.expr) == expr)
+        {
+            return Ok(i);
+        }
+        tlist.push(TargetEntry {
+            expr,
+            resno: tlist.len() as i16 + 1,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
+        Ok(tlist.len() - 1)
+    }
+
+    /// `addTargetToSortList`.
+    fn add_target_to_sort_list(
+        &self,
+        i: usize,
+        sortlist: &mut Vec<SortGroupClause>,
+        tlist: &mut [TargetEntry],
+        sb: &ast::SortBy,
+    ) -> Result<()> {
+        let mut restype = tlist[i].expr.typ();
+        if restype == UNKNOWN {
+            let e = std::mem::replace(&mut tlist[i].expr, super::null_const(UNKNOWN));
+            tlist[i].expr = self.cx.coerce_type(
+                e,
+                restype,
+                TEXT,
+                -1,
+                CoercionContext::Implicit,
+                CoercionForm::ImplicitCast,
+                -1,
+            )?;
+            restype = TEXT;
+        }
+        let location = if sb.location >= 0 {
+            sb.location
+        } else {
+            tlist[i].expr.location()
+        };
+        let (sortop, eqop, reverse) = match sb.sortby_dir {
+            ast::SortByDir::Default | ast::SortByDir::Asc => {
+                let (lt, eq, _) = self.sort_group_operators(restype, true, false, location)?;
+                (lt, eq, false)
+            }
+            ast::SortByDir::Desc => {
+                let (_, eq, gt) = self.sort_group_operators(restype, false, true, location)?;
+                (gt, eq, true)
+            }
+            ast::SortByDir::Using => {
+                let op = self
+                    .cx
+                    .oper(&sb.use_op, Some(restype), restype, sb.location)?;
+                let props = self.ordering_op_properties(op.oid);
+                let Some((family, intype, strategy)) = props else {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "operator %s is not a valid ordering operator",
+                            sb.use_op.last().unwrap()
+                        )
+                        .hint(
+                            "Ordering operators must be \"<\" or \">\" members of btree operator families.",
+                            vec![],
+                        ),
+                        sb.location,
+                    ));
+                };
+                let eq = self
+                    .cx
+                    .cat
+                    .amop(family, intype, intype, BT_EQUAL)
+                    .map_or(0, |a| a.amopopr);
+                (op.oid, eq, strategy == BT_GREATER)
+            }
+        };
+        let nulls_first = match sb.sortby_nulls {
+            ast::SortByNulls::Default => reverse,
+            ast::SortByNulls::First => true,
+            ast::SortByNulls::Last => false,
+        };
+        // targetIsInSortList
+        let r = tlist[i].ressortgroupref;
+        if r != 0
+            && sortlist
+                .iter()
+                .any(|s| s.tle_sort_group_ref == r && s.sortop == sortop)
+        {
+            return Ok(());
+        }
+        let r = if r != 0 {
+            r
+        } else {
+            let next = tlist.iter().map(|t| t.ressortgroupref).max().unwrap_or(0) + 1;
+            tlist[i].ressortgroupref = next;
+            next
+        };
+        sortlist.push(SortGroupClause {
+            tle_sort_group_ref: r,
+            eqop,
+            sortop,
+            nulls_first,
+        });
+        Ok(())
+    }
+
+    /// `get_sort_group_operators` via the type's default btree opclass:
+    /// `(lt, eq, gt)`.
+    fn sort_group_operators(
+        &self,
+        t: Oid,
+        need_lt: bool,
+        need_gt: bool,
+        location: i32,
+    ) -> Result<(Oid, Oid, Oid)> {
+        let cat = self.cx.cat;
+        let ops = cat
+            .default_opclass(t, BTREE_AM_OID)?
+            .and_then(|o| cat.opclass(o))
+            .map(|o| {
+                let get = |s| {
+                    cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
+                        .map_or(0, |a| a.amopopr)
+                };
+                (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
+            })
+            .unwrap_or((0, 0, 0));
+        if (need_lt && ops.0 == 0) || (need_gt && ops.2 == 0) {
+            return Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify an ordering operator for type %s",
+                    self.cx.format_type(t)
+                )
+                .hint(
+                    "Use an explicit ordering operator or modify the query.",
+                    vec![],
+                ),
+                location,
+            ));
+        }
+        if ops.1 == 0 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "could not identify an equality operator for type %s",
+                    self.cx.format_type(t)
+                ),
+                location,
+            ));
+        }
+        Ok(ops)
+    }
+
+    /// `get_ordering_op_properties`: (opfamily, opcintype, strategy) of a
+    /// btree `<` or `>` operator.
+    pub fn ordering_op_properties(&self, op: Oid) -> Option<(Oid, Oid, i16)> {
+        ordering_op_properties(self.cx.cat, op)
+    }
+}
+
+/// `get_ordering_op_properties` (lsyscache.c).
+pub(crate) fn ordering_op_properties(
+    cat: &catalog::CatalogSnapshot,
+    op: Oid,
+) -> Option<(Oid, Oid, i16)> {
+    cat.amops_of(op)
+        .find(|a| {
+            a.amopmethod == BTREE_AM_OID
+                && (a.amopstrategy == BT_LESS || a.amopstrategy == BT_GREATER)
+                && a.amoplefttype == a.amoprighttype
+        })
+        .map(|a| (a.amopfamily, a.amoplefttype, a.amopstrategy))
+}
+
+/// `checkNameSpaceConflicts`.
+fn check_namespace_conflicts(ps: &ParseState, ns1: &[NsItem], ns2: &[NsItem]) -> Result<()> {
+    for a in ns1.iter().filter(|n| n.rel_visible) {
+        for b in ns2.iter().filter(|n| n.rel_visible) {
+            if a.names.aliasname != b.names.aliasname {
+                continue;
+            }
+            let (r1, r2) = (&ps.rtable[a.rtindex - 1], &ps.rtable[b.rtindex - 1]);
+            if let (RteKind::Relation { relid: x, .. }, RteKind::Relation { relid: y, .. }) =
+                (&r1.kind, &r2.kind)
+                && r1.alias.is_none()
+                && r2.alias.is_none()
+                && x != y
+            {
+                continue;
+            }
+            return Err(error!(
+                sqlstate::DUPLICATE_ALIAS,
+                "table name \"%s\" specified more than once", &a.names.aliasname
+            ));
+        }
+    }
+    Ok(())
+}
