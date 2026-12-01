@@ -716,6 +716,9 @@ impl RelTriggers {
             layout.insert((1, a.attnum), i);
             layout.insert((2, a.attnum), natts + i);
         }
+        // tableoid, the system column a WHEN condition can read
+        layout.insert((1, -6), 2 * natts);
+        layout.insert((2, -6), 2 * natts + 1);
         let mut trigs = Vec::new();
         for t in rows {
             let when = match &t.tgqual {
@@ -788,6 +791,8 @@ impl RelTriggers {
         if let Some(w) = &t.when {
             let mut both = old.cloned().unwrap_or_else(|| vec![None; self.natts]);
             both.extend(new.cloned().unwrap_or_else(|| vec![None; self.natts]));
+            let oid = Some(types::Datum::from_oid(self.rel.oid));
+            both.extend([oid.clone(), oid]);
             if !w.eval(&both, cx, None)?.is_some_and(|v| v.as_bool()) {
                 return Ok(false);
             }
@@ -815,6 +820,11 @@ impl RelTriggers {
                 "cache lookup failed for function %u", t.row.tgfoid
             )
         })?;
+        if p.prolang == catalog::INTERNAL_LANGUAGE_ID
+            && p.prosrc == "suppress_redundant_updates_trigger"
+        {
+            return suppress_redundant_updates(event, old, new);
+        }
         let session = cx.io.env.map(|e| e.session);
         let Some(pl) = crate::spi::language_handler(cat, session, p.prolang) else {
             return Err(error!(
@@ -946,6 +956,26 @@ impl AfterQueue {
         }
         Ok(())
     }
+}
+
+/// `suppress_redundant_updates_trigger` (trigfuncs.c): skip an UPDATE
+/// that changes nothing.
+// ponytail: compares the column values, not the stored tuples (a row
+// stored before an ADD COLUMN compares equal to its rewrite).
+fn suppress_redundant_updates(event: i16, old: Option<&Row>, new: Option<&Row>) -> Result<Option<Row>> {
+    let m = if event & UPDATE == 0 {
+        Some("suppress_redundant_updates_trigger: must be called on update")
+    } else if event & BEFORE == 0 {
+        Some("suppress_redundant_updates_trigger: must be called before update")
+    } else if event & ROW == 0 {
+        Some("suppress_redundant_updates_trigger: must be called for each row")
+    } else {
+        None
+    };
+    if let Some(m) = m {
+        return Err(err(sqlstate::E_R_I_E_TRIGGER_PROTOCOL_VIOLATED, m, vec![]));
+    }
+    Ok(new.filter(|n| Some(*n) != old).cloned())
 }
 
 /// The trigger event bit of a command.

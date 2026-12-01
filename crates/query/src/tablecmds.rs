@@ -290,6 +290,7 @@ enum Work<'a> {
     DropColumn {
         col: &'a str,
         missing_ok: bool,
+        cascade: bool,
     },
     AlterType {
         col: &'a str,
@@ -584,19 +585,14 @@ fn alter_table_rec(
                 },
             ),
             T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
-            T::DropColumn => {
-                if cmd.behavior == ast::DropBehavior::Cascade {
-                    // Nothing but defaults and NOT NULLs can depend on a
-                    // column yet, and those go either way.
-                }
-                (
-                    DROP,
-                    Work::DropColumn {
-                        col,
-                        missing_ok: cmd.missing_ok,
-                    },
-                )
-            }
+            T::DropColumn => (
+                DROP,
+                Work::DropColumn {
+                    col,
+                    missing_ok: cmd.missing_ok,
+                    cascade: cmd.behavior == ast::DropBehavior::Cascade,
+                },
+            ),
             T::AlterColumnType => {
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ALTER COLUMN TYPE"));
@@ -1118,7 +1114,11 @@ fn exec_cmd<'a>(
             let attnum = find(&tab.cur, col)?;
             tab.cur = tab.cur.drop_not_null(x, relid, attnum, false)?;
         }
-        Work::DropColumn { col, missing_ok } => {
+        Work::DropColumn {
+            col,
+            missing_ok,
+            cascade,
+        } => {
             let Some(a) = (tab.cur.attributes(relid).iter())
                 .find(|a| a.attname == col && !a.attisdropped)
                 .cloned()
@@ -1172,7 +1172,18 @@ fn exec_cmd<'a>(
                 };
             }
             ctx.xact.command_counter_increment()?;
-            tab.cur = tab.cur.drop_column(x, relid, a.attnum)?;
+            // Triggers using the column block the drop or go with it
+            // (performDeletion of the column).
+            if (tab.cur.triggers(relid).iter())
+                .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
+            {
+                let cur = copy(&tab.cur);
+                let ccx = Cx { cat: &cur, ..*cx };
+                let root = (1259, relid, a.attnum as i32);
+                tab.cur = crate::typecmds::perform_deletion(&ccx, ctx, &[root], cascade, notices)?;
+            } else {
+                tab.cur = tab.cur.drop_column(x, relid, a.attnum)?;
+            }
         }
         Work::AlterType {
             col,

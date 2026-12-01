@@ -1285,3 +1285,104 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
     buf.push(';');
     Ok(Some(buf))
 }
+
+/// `pg_get_triggerdef_worker`.
+pub(crate) fn get_triggerdef(io: &IoCx, trigid: Oid, pretty: bool) -> Result<Option<String>> {
+    use crate::trigger::{BEFORE, DELETE, INSERT, INSTEAD, ROW, TRUNCATE, UPDATE};
+    let cat = io.cat;
+    let Some(t) = cat.trigger(trigid) else {
+        return Ok(None);
+    };
+    let mut d = Dp::new(io, Pretty::flags(pretty));
+    let mut buf = format!(
+        "CREATE {}TRIGGER {} ",
+        if t.tgconstraint != 0 { "CONSTRAINT " } else { "" },
+        quote(&t.tgname)
+    );
+    let ty = t.tgtype;
+    buf.push_str(if ty & BEFORE != 0 {
+        "BEFORE"
+    } else if ty & INSTEAD != 0 {
+        "INSTEAD OF"
+    } else {
+        "AFTER"
+    });
+    let mut n = 0;
+    for (bit, name) in [
+        (INSERT, "INSERT"),
+        (DELETE, "DELETE"),
+        (UPDATE, "UPDATE"),
+        (TRUNCATE, "TRUNCATE"),
+    ] {
+        if ty & bit == 0 {
+            continue;
+        }
+        buf.push_str(if n > 0 { " OR " } else { " " });
+        buf.push_str(name);
+        n += 1;
+        if bit == UPDATE && !t.tgattr.is_empty() {
+            let cols: Vec<String> = (t.tgattr.iter())
+                .map(|&a| quote(cat.attribute(t.tgrelid, a).map_or("???", |a| a.attname.as_str())))
+                .collect();
+            let _ = write!(buf, " OF {}", cols.join(", "));
+        }
+    }
+    let rel = if pretty {
+        d.relation_name(t.tgrelid)
+    } else {
+        let r = cat.rel(t.tgrelid);
+        quote_qualified(
+            Some(r.map_or("???", |r| d.nsp_name(r.relnamespace))),
+            r.map_or("???", |r| r.relname.as_str()),
+        )
+    };
+    let _ = write!(buf, " ON {rel} ");
+    if t.tgconstraint != 0 {
+        if t.tgconstrrelid != 0 {
+            let _ = write!(buf, "FROM {} ", d.relation_name(t.tgconstrrelid));
+        }
+        if !t.tgdeferrable {
+            buf.push_str("NOT ");
+        }
+        buf.push_str("DEFERRABLE INITIALLY ");
+        buf.push_str(if t.tginitdeferred { "DEFERRED " } else { "IMMEDIATE " });
+    }
+    if t.tgoldtable.is_some() || t.tgnewtable.is_some() {
+        buf.push_str("REFERENCING ");
+        if let Some(o) = &t.tgoldtable {
+            let _ = write!(buf, "OLD TABLE AS {} ", quote(o));
+        }
+        if let Some(o) = &t.tgnewtable {
+            let _ = write!(buf, "NEW TABLE AS {} ", quote(o));
+        }
+    }
+    buf.push_str(if ty & ROW != 0 {
+        "FOR EACH ROW "
+    } else {
+        "FOR EACH STATEMENT "
+    });
+    if let Some(q) = &t.tgqual {
+        let qual = crate::nodes::read::string_to_node(q)?;
+        // Minimal OLD and NEW entries for the table.
+        let mut ns = relation_ns(cat, t.tgrelid);
+        ns.names = vec![Some("old".into()), Some("new".into())];
+        ns.cols.push(ns.cols[0].clone());
+        d.ns = vec![ns];
+        d.varprefix = true;
+        d.indent_level = PRETTYINDENT_STD;
+        d.buf.clear();
+        d.expr(&qual, false);
+        let _ = write!(buf, "WHEN ({}) ", d.buf);
+    }
+    let _ = write!(buf, "EXECUTE FUNCTION {}(", d.func_name(t.tgfoid));
+    for (i, a) in t.args().iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        d.buf.clear();
+        d.constant_text(a);
+        buf.push_str(&d.buf);
+    }
+    buf.push(')');
+    Ok(Some(buf))
+}
