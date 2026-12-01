@@ -254,14 +254,16 @@ impl Cx<'_> {
             // Push the coercion under the COLLATE; drop it if the target
             // isn't collatable.
             let r = self.coerce_type(*coll.arg, input, target, typmod, cc, cformat, location)?;
-            return Ok(if self.cat.typ(target).is_some_and(|t| t.typcollation != 0) {
-                Expr::Collate(CollateExpr {
-                    arg: Box::new(r),
-                    ..coll
-                })
-            } else {
-                r
-            });
+            return Ok(
+                if self.cat.typ(target).is_some_and(|t| t.typcollation != 0) {
+                    Expr::Collate(CollateExpr {
+                        arg: Box::new(r),
+                        ..coll
+                    })
+                } else {
+                    r
+                },
+            );
         }
         match self.find_coercion_pathway(target, input, cc) {
             Path::None => {}
@@ -457,7 +459,8 @@ impl Cx<'_> {
         let orig = expr.clone();
         let result = self.coerce_type(expr, exprtype, target, typmod, cc, cformat, location)?;
         let hide = result != orig && !matches!(result, Expr::Const(_));
-        let result = self.coerce_type_typmod(result, target, typmod, cc, cformat, location, hide)?;
+        let result =
+            self.coerce_type_typmod(result, target, typmod, cc, cformat, location, hide)?;
         Ok(Some(match top {
             Some((coll_oid, location))
                 if self.cat.typ(target).is_some_and(|t| t.typcollation != 0) =>

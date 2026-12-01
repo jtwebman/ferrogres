@@ -163,7 +163,8 @@ impl<'a, 'b> Dp<'a, 'b> {
         let amount = if self.indent_level < PRETTYINDENT_LIMIT {
             self.indent_level.max(0) + plus
         } else {
-            let a = PRETTYINDENT_LIMIT + (self.indent_level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
+            let a = PRETTYINDENT_LIMIT
+                + (self.indent_level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
             a % PRETTYINDENT_LIMIT + plus
         };
         for _ in 0..amount.max(0) {
@@ -199,7 +200,13 @@ impl<'a, 'b> Dp<'a, 'b> {
         let delimiting = |p: &Expr| {
             matches!(
                 p,
-                SubscriptingRef(_) | Array(_) | Coalesce(_) | MinMax(_) | Aggref(_) | WindowFunc(_) | Case(_)
+                SubscriptingRef(_)
+                    | Array(_)
+                    | Coalesce(_)
+                    | MinMax(_)
+                    | Aggref(_)
+                    | WindowFunc(_)
+                    | Case(_)
             ) || matches!(p, Op(o) if o.kind == OpKind::NullIf)
         };
         match node {
@@ -496,7 +503,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                         self.expr_paren(&b.args[0], false, e);
                     }
                     op => {
-                        let sep = if op == BoolExprType::And { " AND " } else { " OR " };
+                        let sep = if op == BoolExprType::And {
+                            " AND "
+                        } else {
+                            " OR "
+                        };
                         for (i, a) in b.args.iter().enumerate() {
                             if i > 0 {
                                 self.buf.push_str(sep);
@@ -732,7 +743,12 @@ fn looks_like_function(e: &Expr) -> bool {
 
 /// `pg_get_expr_worker`: the text is a stored node tree (an expression or
 /// a list of them).
-pub(crate) fn get_expr(io: &IoCx, text: &str, relid: Oid, pretty: Pretty) -> Result<Option<String>> {
+pub(crate) fn get_expr(
+    io: &IoCx,
+    text: &str,
+    relid: Oid,
+    pretty: Pretty,
+) -> Result<Option<String>> {
     if relid != 0 && io.cat.rel(relid).is_none() {
         return Ok(None);
     }
@@ -776,7 +792,9 @@ pub(crate) fn get_indexdef(
     let mut exprs = exprs.iter();
     let mut buf = String::new();
     if !attrs_only {
-        let nsp = cat.namespace(tbl.relnamespace).map_or("", |n| n.nspname.as_str());
+        let nsp = cat
+            .namespace(tbl.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
         let _ = write!(
             buf,
             "CREATE {}INDEX {} ON {}{}.{} USING {} (",
@@ -829,7 +847,11 @@ pub(crate) fn get_indexdef(
             let opt = idx.indoption[keyno];
             let indcoll = idx.indcollation[keyno];
             if indcoll != 0 && indcoll != keycoll {
-                let _ = write!(buf, " COLLATE {}", generate_collation_name(cat, io.sp, indcoll));
+                let _ = write!(
+                    buf,
+                    " COLLATE {}",
+                    generate_collation_name(cat, io.sp, indcoll)
+                );
             }
             // get_opclass_name
             let opc = idx.indclass[keyno];
@@ -839,7 +861,9 @@ pub(crate) fn get_indexdef(
                 if oc.opcnamespace == PG_CATALOG_NSP || io.sp.path.contains(&oc.opcnamespace) {
                     let _ = write!(buf, " {}", quote(&oc.opcname));
                 } else {
-                    let n = cat.namespace(oc.opcnamespace).map_or("", |n| n.nspname.as_str());
+                    let n = cat
+                        .namespace(oc.opcnamespace)
+                        .map_or("", |n| n.nspname.as_str());
                     let _ = write!(buf, " {}.{}", quote(n), quote(&oc.opcname));
                 }
             }
@@ -866,7 +890,11 @@ pub(crate) fn get_indexdef(
         }
         if let Some(p) = &idx.indpred {
             let node = crate::nodes::read::string_to_node(p)?;
-            let _ = write!(buf, " WHERE {}", deparse_expression(io, &node, idx.indrelid, pretty));
+            let _ = write!(
+                buf,
+                " WHERE {}",
+                deparse_expression(io, &node, idx.indrelid, pretty)
+            );
         }
     }
     Ok(Some(buf))
@@ -916,21 +944,36 @@ pub(crate) fn get_constraintdef(
     let relname = |relid: Oid| {
         let r = cat.rel(relid);
         quote_qualified(
-            r.and_then(|r| cat.namespace(r.relnamespace)).map(|n| n.nspname.as_str()),
+            r.and_then(|r| cat.namespace(r.relnamespace))
+                .map(|n| n.nspname.as_str()),
             r.map_or("???", |r| r.relname.as_str()),
         )
     };
     if full {
-        let _ = write!(buf, "ALTER TABLE {} ADD CONSTRAINT {} ", relname(con.conrelid), quote(&con.conname));
+        let _ = write!(
+            buf,
+            "ALTER TABLE {} ADD CONSTRAINT {} ",
+            relname(con.conrelid),
+            quote(&con.conname)
+        );
     }
     let cols = |keys: &[i16]| {
         keys.iter()
-            .map(|&k| quote(cat.attribute(con.conrelid, k).map_or("???", |a| a.attname.as_str())))
+            .map(|&k| {
+                quote(
+                    cat.attribute(con.conrelid, k)
+                        .map_or("???", |a| a.attname.as_str()),
+                )
+            })
             .collect::<Vec<_>>()
     };
     match con.contype {
         b'p' | b'u' => {
-            buf.push_str(if con.contype == b'p' { "PRIMARY KEY " } else { "UNIQUE " });
+            buf.push_str(if con.contype == b'p' {
+                "PRIMARY KEY "
+            } else {
+                "UNIQUE "
+            });
             let idx = cat.index(con.conindid);
             if con.contype == b'u' && idx.is_some_and(|i| i.indnullsnotdistinct) {
                 buf.push_str("NULLS NOT DISTINCT ");
@@ -940,7 +983,11 @@ pub(crate) fn get_constraintdef(
             if let Some(i) = idx
                 && i.indnatts as usize > keys.len()
             {
-                let _ = write!(buf, " INCLUDE ({})", cols(&i.indkey[keys.len()..]).join(", "));
+                let _ = write!(
+                    buf,
+                    " INCLUDE ({})",
+                    cols(&i.indkey[keys.len()..]).join(", ")
+                );
             }
             if full && let Some(r) = cat.rel(con.conindid) {
                 if let Some(o) = &r.reloptions {
@@ -951,7 +998,11 @@ pub(crate) fn get_constraintdef(
         b'c' => {
             let e = crate::nodes::read::string_to_node(con.conbin.as_deref().unwrap_or(""))?;
             let s = deparse_expression(io, &e, con.conrelid, pretty);
-            let _ = write!(buf, "CHECK ({s}){}", if con.connoinherit { " NO INHERIT" } else { "" });
+            let _ = write!(
+                buf,
+                "CHECK ({s}){}",
+                if con.connoinherit { " NO INHERIT" } else { "" }
+            );
         }
         b'n' => {
             let keys = con.conkey.clone().unwrap_or_default();
@@ -1006,7 +1057,13 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         }),
         "pg_get_indexdef" => Scalar(|cx, a| {
             let Some(i) = &a[0] else { return Ok(None) };
-            reply(get_indexdef(cx.io, i.as_oid(), 0, false, Pretty::flags(false)))
+            reply(get_indexdef(
+                cx.io,
+                i.as_oid(),
+                0,
+                false,
+                Pretty::flags(false),
+            ))
         }),
         "pg_get_indexdef_ext" => Scalar(move |cx, a| {
             let Some(i) = &a[0] else { return Ok(None) };
@@ -1016,7 +1073,12 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         }),
         "pg_get_constraintdef" => Scalar(|cx, a| {
             let Some(c) = &a[0] else { return Ok(None) };
-            reply(get_constraintdef(cx.io, c.as_oid(), false, Pretty::flags(false)))
+            reply(get_constraintdef(
+                cx.io,
+                c.as_oid(),
+                false,
+                Pretty::flags(false),
+            ))
         }),
         "pg_get_constraintdef_ext" => Scalar(|cx, a| {
             let Some(c) = &a[0] else { return Ok(None) };
@@ -1037,7 +1099,10 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         "pg_partition_ancestors" => crate::exec::funcs::Native::Set(|cx, a| {
             let id = a[0].as_ref().map(|d| d.as_oid());
             let ok = id.is_some_and(|i| {
-                cx.io.cat.rel(i).is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I'))
+                cx.io
+                    .cat
+                    .rel(i)
+                    .is_some_and(|r| matches!(r.relkind, b'r' | b'p' | b'i' | b'I'))
             });
             let rows: Vec<Result<Vec<Option<Datum>>>> = if ok {
                 vec![Ok(vec![Some(Datum::from_oid(id.unwrap()))])]

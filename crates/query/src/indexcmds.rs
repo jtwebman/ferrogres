@@ -463,6 +463,11 @@ pub(crate) fn define_index(
             let mut e = ps.with_kind(ExprKind::IndexExpression, |ps| ps.transform_expr(raw))?;
             assign_expr_collations(cat, &mut e);
             let (t, c, m) = (e.typ(), e.collation(), e.typmod());
+            // Strip any top-level COLLATE: "x COLLATE y" and "(x COLLATE y)"
+            // are alike, and a bare column stays a plain column.
+            while let Expr::Collate(k) = e {
+                e = *k.arg;
+            }
             match &e {
                 Expr::Var(v) if v.varattno != 0 => {
                     let a = cat.attribute(relid, v.varattno).unwrap().clone();

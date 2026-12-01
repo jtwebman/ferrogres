@@ -182,7 +182,9 @@ impl ParseState<'_> {
                 // matches parse_expr.c transformCollateClause
                 let arg = self.transform_expr(c.arg.as_ref().unwrap())?;
                 let argtype = arg.typ();
-                if argtype != UNKNOWN && self.cx.cat.typ(argtype).is_none_or(|t| t.typcollation == 0) {
+                if argtype != UNKNOWN
+                    && self.cx.cat.typ(argtype).is_none_or(|t| t.typcollation == 0)
+                {
                     return Err(self.pos(
                         error!(
                             sqlstate::DATATYPE_MISMATCH,
