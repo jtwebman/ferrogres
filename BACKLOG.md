@@ -227,7 +227,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a ranked list is in the task notes and the top ~100 are implemented with stock-matching tests.
 
 ### P1-22 query — SQL-language functions
-- status: todo
+- status: doing (folded into P1-50)
 - deps: P1-15, P1-8
 - owns: crates/query
 - do: execute/inline `LANGUAGE sql` functions (`functions.c`, `inline_function`), incl. the catalog's built-in SQL functions (e.g. the one behind `'x' || 1`).
@@ -401,9 +401,9 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `adjust_group_pathkeys_for_groupagg` (PG16+: sort once on (group keys, agg ORDER BY keys) so aggregates don't re-sort — changes tie order of `string_agg(x order by a) … group by g`); add uuid/macaddr/inet to `sort.rs` `lead_of` (their abbreviation exists in stock, types landed in P1-44); loosen the tie-avoidance workarounds in `crates/server/tests/sql/window.sql`. External merge sort past work_mem belongs with the Phase-3 executor work.
 - done when: grouped ordered-aggregate queries match stock row/element order.
 
-### P1-50 CREATE FUNCTION / PROCEDURE, CALL, DO
-- status: todo
-- deps: P1-15, P1-22
+### P1-50 CREATE FUNCTION / PROCEDURE, CALL, DO (+ P1-22 SQL functions)
+- status: doing (agent p1-createfunc)
+- deps: P1-15
 - owns: crates/catalog (pg_proc writes), crates/query
 - do: CREATE [OR REPLACE] FUNCTION/PROCEDURE for LANGUAGE sql (incl. `RETURN`/`BEGIN ATOMIC` bodies stored as prosqlbody), internal, and C (map `regress.so` symbols to Rust built-ins — test_setup needs `binary_coercible` etc.); pg_proc rows identical to stock (proargtypes, proallargtypes, proargmodes, proargnames, proargdefaults, prosrc, probin, provolatile…), pg_depend; DROP FUNCTION; CALL; DO (needs PL/pgSQL → Phase 4; error clearly). All the CREATE FUNCTION errors.
 - done when: `create_function_sql.sql` core cases match stock.
@@ -423,7 +423,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `explain (costs off)` output for simple queries in `select.sql`/`join.sql`/`aggregates.sql` matches stock.
 
 ### P1-53 temp tables, CREATE TABLE AS, SELECT INTO, ALTER TABLE basics
-- status: todo
+- status: doing (agent p1-ddl)
 - deps: P1-24
 - owns: crates/catalog, crates/storage (local buffers for temp rels), crates/query
 - do: TEMP/UNLOGGED tables (pg_temp_N namespaces, local buffers, ON COMMIT), CREATE TABLE AS / SELECT INTO, ALTER TABLE ADD/DROP/RENAME COLUMN, ALTER COLUMN TYPE/SET DEFAULT/SET NOT NULL, RENAME TABLE (catalog rows identical to stock).
