@@ -144,7 +144,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: round-trips every adbin/conbin/proargdefaults value in a stock-initdb cluster, and our output for `create table t (a int default 1+2)` matches stock's adbin.
 
 ### P1-9 storage — heap writes and transactions (no WAL)
-- status: todo
+- status: doing (agent p1-heapwrite)
 - deps: P1-5, P1-7
 - owns: crates/storage (heap write, xact), crates/catalog (catalog writes)
 - do: xid assignment, `pg_xact` writes, heap insert/update/delete on real pages (page init, free space, line pointers, HOT later), CREATE TABLE / DROP TABLE writing pg_class, pg_attribute, pg_type (rowtype), pg_depend rows like stock.
@@ -158,7 +158,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: against stock it reports the full pass count; against `ferrogres` it runs and reports 0 without hanging.
 
 ### P1-11 difftest — differential testing tool
-- status: doing (agent p1-difftest)
+- status: done
 - deps: P1-1
 - owns: crates/difftest
 - do: send the same SQL to stock and to ferrogres over the wire, compare rows, column types, command tags, and error SQLSTATE + message; read SQL from files or stdin; report diffs.
@@ -199,6 +199,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 One line per finished task, newest first.
 
 - Retargeted from 20devel to Postgres 19.0 (`REL_19_0`); stock rebuilt. Same test counts: 245 regress files (243 in schedule), 141 isolation specs, 301 TAP files.
+- P1-11 `difftest --a /sockdir:port --b host:port [--extended] [--ignore-*] FILE...` diffs two servers statement by statement (rows, types, tags, errors, notices, ParameterStatus); exit 1 on diff. Stock vs stock over all 243 regress files: 54,441 stmts, 35 differ (timestamps/stats/OIDs — expected noise, 29 in stats.sql). Trust auth only; psql `:vars` not interpolated.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
