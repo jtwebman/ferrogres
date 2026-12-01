@@ -55,6 +55,26 @@ macro_rules! ret {
     )*};
 }
 ret!(bool => from_bool, u8 => from_char, i16 => from_i16, i32 => from_i32, i64 => from_i64, u32 => from_oid, f32 => from_f32, f64 => from_f64);
+impl Arg<'_> for u64 {
+    fn get(d: &Datum) -> u64 {
+        d.word()
+    }
+}
+impl Ret for u64 {
+    fn ret(self) -> Result<Datum> {
+        Ok(Datum::ByVal(self))
+    }
+}
+impl Ret for String {
+    fn ret(self) -> Result<Datum> {
+        Ok(Datum::from_bytes(self.into_bytes()))
+    }
+}
+impl<const N: usize> Ret for [u8; N] {
+    fn ret(self) -> Result<Datum> {
+        Ok(Datum::from_bytes(self.to_vec()))
+    }
+}
 impl Ret for Vec<u8> {
     fn ret(self) -> Result<Datum> {
         Ok(Datum::from_bytes(self))
@@ -874,6 +894,131 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         }
     }
 
+    // small scalar types: xid.c oid8.c xid8funcs.c pg_lsn.c cash.c uuid.c
+    // mac.c mac8.c network.c varbit.c; `reg!` names are prosrc = Rust name.
+    {
+        use {cash::*, mac::*, network::*, pg_lsn::*, uuid::*, varbit::*, xid::*};
+        macro_rules! reg {
+            ($f:ident; $($n:ident)*) => { $( m.insert(stringify!($n), $f!($n)); )* };
+        }
+        type B<'a> = &'a [u8];
+        fn ord(c: i32) -> Ordering {
+            c.cmp(&0)
+        }
+        // xid, cid (equality only), xid8, oid8
+        add! {
+            "xideq" => f2!(|x: u32, y: u32| x == y), "xidneq" => f2!(|x: u32, y: u32| x != y),
+            "cideq" => f2!(|x: u32, y: u32| x == y),
+            "hashxid" => f1!(h32), "hashxidextended" => f2!(h32x),
+            "hashcid" => f1!(h32), "hashcidextended" => f2!(h32x),
+            "xid8toxid" => f1!(|x: u64| x as u32), "oidtooid8" => f1!(|x: u32| x as u64),
+            "xid8_larger" => f2!(|x: u64, y: u64| x.max(y)), "xid8_smaller" => f2!(|x: u64, y: u64| x.min(y)),
+            "oid8larger" => f2!(|x: u64, y: u64| x.max(y)), "oid8smaller" => f2!(|x: u64, y: u64| x.min(y)),
+            "hashxid8" => f1!(|x: u64| h32(i8fold(x as i64))), "hashxid8extended" => f2!(|x: u64, s| h32x(i8fold(x as i64), s)),
+            "hashoid8" => f1!(|x: u64| h32(i8fold(x as i64))), "hashoid8extended" => f2!(|x: u64, s| h32x(i8fold(x as i64), s)),
+            "xidsend" => f1!(|x: u32| x.to_be_bytes().to_vec()), "cidsend" => f1!(|x: u32| x.to_be_bytes().to_vec()),
+            "xid8send" => f1!(|x: u64| x.to_be_bytes().to_vec()), "oid8send" => f1!(|x: u64| x.to_be_bytes().to_vec()),
+            "pg_snapshot_send" => f1!(pg_snapshot_send),
+        }
+        cmp!(u64, u64, |x: u64, y: u64| x.cmp(&y); "xid8eq" "xid8ne" "xid8lt" "xid8le" "xid8gt" "xid8ge" "xid8cmp");
+        cmp!(u64, u64, |x: u64, y: u64| x.cmp(&y); "oid8eq" "oid8ne" "oid8lt" "oid8le" "oid8gt" "oid8ge" "btoid8cmp");
+        reg!(f1; pg_snapshot_xmin pg_snapshot_xmax);
+        reg!(f2; pg_visible_in_snapshot);
+        // pg_lsn
+        cmp!(u64, u64, |x: u64, y: u64| x.cmp(&y); "pg_lsn_eq" "pg_lsn_ne" "pg_lsn_lt" "pg_lsn_le" "pg_lsn_gt" "pg_lsn_ge" "pg_lsn_cmp");
+        add! {
+            "pg_lsn_larger" => f2!(|x: u64, y: u64| x.max(y)), "pg_lsn_smaller" => f2!(|x: u64, y: u64| x.min(y)),
+            "pg_lsn_hash" => f1!(|x: u64| h32(i8fold(x as i64))), "pg_lsn_hash_extended" => f2!(|x: u64, s| h32x(i8fold(x as i64), s)),
+            "pg_wal_lsn_diff" => f2!(pg_lsn_mi), "numeric_pg_lsn" => f1!(|n: B| numeric_pg_lsn(n)),
+            "pg_lsn_send" => f1!(|x: u64| x.to_be_bytes().to_vec()),
+        }
+        reg!(f2; pg_lsn_mi pg_lsn_pli pg_lsn_mii);
+        // money
+        cmp!(i64, i64, |x: i64, y: i64| x.cmp(&y); "cash_eq" "cash_ne" "cash_lt" "cash_le" "cash_gt" "cash_ge" "cash_cmp");
+        add! {
+            "flt8_mul_cash" => f2!(|f, c| cash_mul_flt8(c, f)),
+            "cash_mul_flt4" => f2!(|c, f: f32| cash_mul_flt8(c, f as f64)),
+            "flt4_mul_cash" => f2!(|f: f32, c| cash_mul_flt8(c, f as f64)),
+            "cash_div_flt4" => f2!(|c, f: f32| cash_div_flt8(c, f as f64)),
+            "int8_mul_cash" => f2!(|i, c| cash_mul_int8(c, i)),
+            "cash_mul_int4" => f2!(|c, i: i32| cash_mul_int8(c, i as i64)),
+            "int4_mul_cash" => f2!(|i: i32, c| cash_mul_int8(c, i as i64)),
+            "cash_div_int4" => f2!(|c, i: i32| cash_div_int8(c, i as i64)),
+            "cash_mul_int2" => f2!(|c, i: i16| cash_mul_int8(c, i as i64)),
+            "int2_mul_cash" => f2!(|i: i16, c| cash_mul_int8(c, i as i64)),
+            "cash_div_int2" => f2!(|c, i: i16| cash_div_int8(c, i as i64)),
+            "cashlarger" => f2!(|x: i64, y: i64| x.max(y)), "cashsmaller" => f2!(|x: i64, y: i64| x.min(y)),
+            "int4_cash" => f1!(|i: i32| int8_cash(i as i64)), "numeric_cash" => f1!(|n: B| numeric_cash(n)),
+            "cash_send" => f1!(int8send),
+        }
+        reg!(f1; cash_words cash_numeric int8_cash);
+        reg!(f2; cash_pl cash_mi cash_mul_flt8 cash_div_flt8 cash_mul_int8 cash_div_int8 cash_div_cash);
+        // uuid
+        cmp!(B, B, |x: &[u8], y: &[u8]| x.cmp(y); "uuid_eq" "uuid_ne" "uuid_lt" "uuid_le" "uuid_gt" "uuid_ge" "uuid_cmp");
+        add! {
+            "uuid_cmp" => f2!(memcmp),
+            "uuid_hash" => f1!(|u: B| hashfn::hash_bytes(u) as i32),
+            "uuid_hash_extended" => f2!(|u: B, s: i64| hashfn::hash_bytes_extended(u, s as u64) as i64),
+            "uuid_send" => f1!(|u: B| u.to_vec()), "uuid_bytea" => f1!(|u: B| u.to_vec()),
+            "gen_random_uuid" => (|_: &[Datum]| gen_random_uuid().ret()) as Builtin,
+        }
+        reg!(f1; bytea_uuid uuid_extract_timestamp uuid_extract_version);
+        // macaddr, macaddr8 (both compare bytewise)
+        for (eq, ne, lt, le, gt, ge, bt) in [
+            ("macaddr_eq", "macaddr_ne", "macaddr_lt", "macaddr_le", "macaddr_gt", "macaddr_ge", "macaddr_cmp"),
+            ("macaddr8_eq", "macaddr8_ne", "macaddr8_lt", "macaddr8_le", "macaddr8_gt", "macaddr8_ge", "macaddr8_cmp"),
+        ] {
+            m.insert(eq, f2!(|x: B, y: B| x == y));
+            m.insert(ne, f2!(|x: B, y: B| x != y));
+            m.insert(lt, f2!(|x: B, y: B| x < y));
+            m.insert(le, f2!(|x: B, y: B| x <= y));
+            m.insert(gt, f2!(|x: B, y: B| x > y));
+            m.insert(ge, f2!(|x: B, y: B| x >= y));
+            m.insert(bt, f2!(|x: B, y: B| x.cmp(y)));
+        }
+        add! {
+            "hashmacaddr" => f1!(|u: B| hashfn::hash_bytes(u) as i32),
+            "hashmacaddrextended" => f2!(|u: B, s: i64| hashfn::hash_bytes_extended(u, s as u64) as i64),
+            "hashmacaddr8" => f1!(|u: B| hashfn::hash_bytes(u) as i32),
+            "hashmacaddr8extended" => f2!(|u: B, s: i64| hashfn::hash_bytes_extended(u, s as u64) as i64),
+            "macaddr_not" => f1!(mac_not), "macaddr8_not" => f1!(mac_not),
+            "macaddr_and" => f2!(mac_and), "macaddr8_and" => f2!(mac_and),
+            "macaddr_or" => f2!(mac_or), "macaddr8_or" => f2!(mac_or),
+            "macaddr_trunc" => f1!(mac_trunc), "macaddr8_trunc" => f1!(mac_trunc),
+            "macaddr_send" => f1!(|u: B| u.to_vec()), "macaddr8_send" => f1!(|u: B| u.to_vec()),
+        }
+        reg!(f1; macaddr8_set7bit macaddrtomacaddr8 macaddr8tomacaddr);
+        // inet, cidr
+        cmp!(B, B, |x, y| ord(network_cmp(x, y)); "network_eq" "network_ne" "network_lt" "network_le" "network_gt" "network_ge" "network_cmp");
+        add! {
+            "network_cmp" => f2!(network_cmp),
+            "network_larger" => f2!(|x: B, y: B| if network_cmp(x, y) > 0 { x.to_vec() } else { y.to_vec() }),
+            "network_smaller" => f2!(|x: B, y: B| if network_cmp(x, y) < 0 { x.to_vec() } else { y.to_vec() }),
+        }
+        reg!(f1; hashinet inet_abbrev cidr_abbrev network_family network_network network_netmask
+            network_masklen network_broadcast network_host network_show network_hostmask inet_to_cidr
+            inetnot inet_send cidr_send);
+        reg!(f2; hashinetextended network_sub network_subeq network_sup network_supeq network_overlap
+            inet_set_masklen cidr_set_masklen inetand inetor inetpl inetmi_int8 inetmi inet_same_family
+            inet_merge);
+        // bit, varbit
+        cmp!(B, B, |x, y| ord(bitcmp(x, y)); "biteq" "bitne" "bitlt" "bitle" "bitgt" "bitge" "bitcmp");
+        add! {
+            "bitcmp" => f2!(bitcmp), "bitlength" => f1!(bitlen),
+            "bit_send" => f1!(varbit_send), "varbit_send" => f1!(varbit_send),
+        }
+        reg!(f1; bit_bit_count bitoctetlength bitnot bittoint4 bittoint8);
+        reg!(f2; bitcat bitsubstr_no_len bit_and bit_or bitxor bitshiftleft bitshiftright bitfromint4
+            bitfromint8 bitposition bitgetbit);
+        reg!(f3; bit varbit bitsubstr bitoverlay_no_len bitsetbit);
+        m.insert(
+            "bitoverlay",
+            (|a: &[Datum]| {
+                bitoverlay(a[0].as_bytes(), a[1].as_bytes(), a[2].as_i32(), a[3].as_i32()).ret()
+            }) as Builtin,
+        );
+    }
+
     // arrays (arrayfuncs.c), over the built-in element types
     {
         use array::*;
@@ -975,6 +1120,15 @@ static TABLE_FULL: LazyLock<HashMap<&'static str, BuiltinFull>> = LazyLock::new(
         }
         geo_full!(line_interpt lseg_interpt path_distance close_pl close_ps close_lseg close_pb close_ls close_sb);
     }
+    // uuid.c: NULL for non-RFC-9562 UUIDs / versions without a timestamp
+    m.insert(
+        "uuid_extract_timestamp",
+        s1!(|u: &[u8], _: C| Ok(uuid::uuid_extract_timestamp(u))),
+    );
+    m.insert(
+        "uuid_extract_version",
+        s1!(|u: &[u8], _: C| Ok(uuid::uuid_extract_version(u))),
+    );
     // regexp.c `similar_escape`: the pre-v13 SIMILAR TO expansion, non-strict
     // (a NULL escape means the default `\`).
     m.insert("similar_escape", |a, _| match &a[0] {

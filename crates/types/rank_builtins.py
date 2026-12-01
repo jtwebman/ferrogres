@@ -42,7 +42,7 @@ def implemented(builtins_rs, lib_rs):
     """Every string literal in builtins.rs, the names in `geo!(fN; ...)`
     lists, plus I/O of types type_io knows."""
     impl = set(re.findall(r'"([a-z_0-9]+)"', builtins_rs))
-    for names in re.findall(r'geo!\(f\d; ([^)]*)\)', builtins_rs):
+    for names in re.findall(r'(?:geo|reg)!\(f\d; ([^)]*)\)', builtins_rs):
         impl.update(names.split())
     typoids = set(re.findall(r'pub const \w+: Oid = (\d+);', lib_rs))
     for oid, _, *fns in types:
