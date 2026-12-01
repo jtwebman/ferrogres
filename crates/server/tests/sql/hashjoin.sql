@@ -69,6 +69,24 @@ select count(*), count(hj1.a) from hj3 left join (hj1 join hj2 on hj1.a = hj2.a)
   on hj2.c = hj3.c;
 explain (costs off) select * from hj1 join hj2 on hj1.a = hj2.a join hj4 on hj4.a = hj1.a;
 select count(*) from hj1 join hj2 on hj1.a = hj2.a join hj4 on hj4.a = hj1.a;
+-- self join, four tables, a correlated subquery in a join clause
+explain (costs off) select * from hj1 x join hj1 y on x.a = y.a + 1;
+select count(*) from hj1 x join hj1 y on x.a = y.a + 1;
+explain (costs off) select * from hj1, hj2, hj3, hj4
+  where hj1.a = hj2.a and hj2.c = hj3.c and hj3.c = hj4.e;
+select count(*) from hj1, hj2, hj3, hj4
+  where hj1.a = hj2.a and hj2.c = hj3.c and hj3.c = hj4.e;
+explain (costs off) select * from hj1 join hj2 on hj1.a = hj2.a
+  and hj2.c > (select min(c) from hj3 where hj3.c > hj1.a);
+select count(*) from hj1 join hj2 on hj1.a = hj2.a
+  and hj2.c > (select min(c) from hj3 where hj3.c > hj1.a);
+-- UPDATE ... FROM, DELETE ... USING
+explain (costs off) update hj4 set e = e + 1 from hj3 where hj3.c = hj4.a;
+update hj4 set e = e + 1 from hj3 where hj3.c = hj4.a;
+select sum(e) from hj4;
+explain (costs off) delete from hj2 using hj4 where hj2.c = hj4.a;
+delete from hj2 using hj4 where hj2.c = hj4.a;
+select count(*) from hj2;
 -- small inputs: nested loops
 explain (costs off) select * from hj1 join (values (1), (2)) v(x) on hj1.a = v.x;
 select * from hj1 join (values (1), (2)) v(x) on hj1.a = v.x order by 1;
