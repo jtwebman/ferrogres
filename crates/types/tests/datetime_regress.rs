@@ -1127,7 +1127,8 @@ fn parse(sql: &str) -> R<Vec<RawStmt>> {
 
 enum Res {
     Nothing,
-    Rows(Vec<Vec<String>>, bool),
+    /// Rows, right-aligned (numeric) columns, ORDER BY given.
+    Rows(Vec<Vec<String>>, Vec<bool>, bool),
 }
 
 fn const_str(n: &Node) -> Option<String> {
@@ -1315,7 +1316,13 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
                 .iter()
                 .map(|r| r.iter().map(|v| db.output(v)).collect::<R<Vec<_>>>())
                 .collect::<R<Vec<_>>>()?;
-            Ok(Res::Rows(out, ordered))
+            // psql right-aligns number columns
+            let right = rows.first().map_or(vec![], |r| {
+                r.iter()
+                    .map(|v| [20, 21, 23, 26, 700, 701, 790, 1700].contains(&v.typ))
+                    .collect()
+            });
+            Ok(Res::Rows(out, right, ordered))
         }
         _ => skip("statement kind"),
     }
@@ -1767,6 +1774,44 @@ fn expected(output: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
     (rows, errs)
 }
 
+/// The data lines of a result exactly as psql printed them, and the column
+/// widths from the `---+---` line.
+fn raw_rows(output: &[String]) -> (Vec<usize>, Vec<String>) {
+    let Some(d) = output
+        .iter()
+        .position(|l| l.starts_with("---") || l.starts_with("-+"))
+    else {
+        return (vec![], vec![]);
+    };
+    let widths = output[d].split('+').map(|s| s.len() - 2).collect();
+    let rows = output[d + 1..]
+        .iter()
+        .take_while(|l| !(l.starts_with('(') && l.ends_with(')') && l.contains(" row")))
+        .cloned()
+        .collect();
+    (widths, rows)
+}
+
+/// A row as psql's aligned format (border 1) prints it.
+fn psql_line(cells: &[String], right: &[bool], widths: &[usize]) -> String {
+    let n = cells.len();
+    let parts: Vec<String> = cells
+        .iter()
+        .enumerate()
+        .map(|(j, c)| {
+            let w = widths.get(j).copied().unwrap_or(0);
+            if right.get(j) == Some(&true) {
+                format!("{c:>w$}")
+            } else if j + 1 == n {
+                c.clone()
+            } else {
+                format!("{c:<w$}")
+            }
+        })
+        .collect();
+    format!(" {}", parts.join(" | "))
+}
+
 fn err_lines(e: &PgError) -> Vec<String> {
     let mut v = vec![format!("ERROR:  {}", e.message.render())];
     if let Some(d) = &e.detail {
@@ -1782,9 +1827,38 @@ struct Stats {
     total: usize,
     run: usize,
     failures: Vec<String>,
+    /// Statements calling formatting.c functions: (total, run, failed).
+    fmt: (usize, usize, usize),
 }
 
-fn run_file(name: &str) -> Stats {
+/// Calls to_char / to_number / to_date / to_timestamp(text, text).
+fn is_formatting(sql: &str) -> bool {
+    let l = sql.to_ascii_lowercase();
+    if ["to_char(", "to_number(", "to_date("]
+        .iter()
+        .any(|f| l.contains(f))
+    {
+        return true;
+    }
+    // to_timestamp with two arguments (one is the float8 form)
+    l.match_indices("to_timestamp(").any(|(i, _)| {
+        let mut depth = 0;
+        for c in l[i + 13..].chars() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return false,
+                ')' => depth -= 1,
+                ',' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+/// Runs one expected file. With `only_fmt`, only statements calling
+/// formatting functions count as failures (the rest is setup).
+fn run_file(name: &str, only_fmt: bool) -> Stats {
     let text = upstream(&format!("src/test/regress/expected/{name}.out"));
     let mut db = Db::new();
     let src = upstream(&format!("src/test/regress/sql/{name}.sql"));
@@ -1803,12 +1877,17 @@ fn run_file(name: &str) -> Stats {
         total: 0,
         run: 0,
         failures: vec![],
+        fmt: (0, 0, 0),
     };
     let mut skipped: HashMap<String, usize> = HashMap::new();
     for (sql, output) in blocks(&text) {
         st.total += 1;
         let (want_rows, want_err) = expected(&output);
         let got = statement(&sql, &mut db);
+        let fmt_stmt = is_formatting(&sql);
+        st.fmt.0 += fmt_stmt as usize;
+        st.fmt.1 += (fmt_stmt && !matches!(got, Err(E::Skip(_)))) as usize;
+        let failed_before = st.failures.len();
         if let Err(E::Skip(_)) = &got {
             let w: Vec<String> = sql
                 .split_whitespace()
@@ -1855,7 +1934,26 @@ fn run_file(name: &str) -> Stats {
                     fail(&mut st, "no output".into());
                 }
             }
-            Ok(Res::Rows(mut rows, ordered)) => {
+            Ok(Res::Rows(rows, right, ordered)) if fmt_stmt => {
+                // exact psql lines: to_char's padding is the point
+                st.run += 1;
+                let (widths, mut want) = raw_rows(&output);
+                let mut got: Vec<String> = rows.iter().map(|r| psql_line(r, &right, &widths)).collect();
+                if !ordered {
+                    got.sort();
+                    want.sort();
+                }
+                if !want_err.is_empty() || got != want {
+                    let diff = got
+                        .iter()
+                        .zip(&want)
+                        .find(|(a, b)| a != b)
+                        .map(|(a, b)| format!("first diff: got {a:?} want {b:?}"))
+                        .unwrap_or_else(|| format!("{} rows vs {}", got.len(), want.len()));
+                    fail(&mut st, diff);
+                }
+            }
+            Ok(Res::Rows(mut rows, _, ordered)) => {
                 st.run += 1;
                 let mut want = want_rows.clone();
                 if !ordered {
@@ -1873,14 +1971,28 @@ fn run_file(name: &str) -> Stats {
                 }
             }
         }
+        if st.failures.len() > failed_before {
+            if fmt_stmt {
+                st.fmt.2 += 1;
+            } else if only_fmt {
+                st.failures.pop();
+            }
+        }
     }
     let mut sk: Vec<_> = skipped.into_iter().collect();
     sk.sort_by_key(|k| std::cmp::Reverse(k.1));
+    if !only_fmt {
+        eprintln!(
+            "{name}: {} statements, {} run, {} pass; skipped: {sk:?}",
+            st.total,
+            st.run,
+            st.run - st.failures.len()
+        );
+    }
+    let (t, r, f) = st.fmt;
     eprintln!(
-        "{name}: {} statements, {} run, {} pass; skipped: {sk:?}",
-        st.total,
-        st.run,
-        st.run - st.failures.len()
+        "{name}: formatting statements: {t}, {r} run, {} pass",
+        r - f
     );
     st
 }
@@ -1901,7 +2013,29 @@ fn datetime_expected() {
         "interval",
         "horology",
     ] {
-        failures.extend(run_file(name).failures);
+        failures.extend(run_file(name, false).failures);
+    }
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// to_char / to_number cases of the numeric and integer files (the
+/// date/time files' are checked by `datetime_expected`).
+#[test]
+fn formatting_expected() {
+    let mut failures = vec![];
+    for name in ["numeric", "int4", "int8", "float4", "float8"] {
+        failures.extend(run_file(name, true).failures);
     }
     if std::env::var("SHOW_FAILS").is_ok() {
         for f in &failures {
