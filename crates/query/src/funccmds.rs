@@ -2179,7 +2179,7 @@ pub fn call_columns(sql: &str, fc: &ast::FuncCall, ctx: &QueryCtx) -> Result<Opt
 }
 
 /// The OUT/INOUT parameters as result columns, if it returns a record.
-fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
+pub(crate) fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
     if p.prorettype != RECORD {
         return None;
     }
@@ -2211,7 +2211,16 @@ fn out_columns(cat: &CatalogSnapshot, p: &PgProc) -> Option<Vec<Column>> {
 }
 
 /// `transformCallStmt`: the procedure call with only its input arguments.
-fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
+pub(crate) fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
+    analyze_call_out(cx, fc).map(|(f, p, _)| (f, p))
+}
+
+/// `transformCallStmt`: the call, the procedure, and the arguments in
+/// OUT and INOUT positions (`CallStmt.outargs`), in argument order.
+pub(crate) fn analyze_call_out(
+    cx: &Cx,
+    fc: &ast::FuncCall,
+) -> Result<(FuncExpr, PgProc, Vec<Expr>)> {
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let mut fargs = Vec::new();
@@ -2234,6 +2243,24 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
         ));
     };
     let p = cat.proc(f.funcid).unwrap().clone();
+    let mut outargs = Vec::new();
+    if let Some(modes) = &p.proargmodes {
+        let mut slots: Vec<Option<Expr>> = vec![None; modes.len()];
+        for (i, a) in f.args.iter().enumerate() {
+            let (at, e) = match a {
+                Expr::NamedArg(n) => (n.argnumber as usize, &n.arg),
+                e => (i, e),
+            };
+            if let Some(s) = slots.get_mut(at) {
+                *s = Some(e.clone());
+            }
+        }
+        for (m, s) in modes.iter().zip(slots) {
+            if matches!(m, b'o' | b'b') {
+                outargs.extend(s);
+            }
+        }
+    }
     // Drop the OUT arguments (they only select the procedure); renumber
     // named ones to input positions.
     if let Some(modes) = &p.proargmodes {
@@ -2266,7 +2293,7 @@ fn analyze_call(cx: &Cx, fc: &ast::FuncCall) -> Result<(FuncExpr, PgProc)> {
         }
         f.args = args;
     }
-    Ok((f, p))
+    Ok((f, p, outargs))
 }
 
 /// CALL (`ExecuteCallStmt`): the OUT parameters' values as one row, if
@@ -2279,7 +2306,7 @@ fn call(
 ) -> Result<Option<crate::utility::ResultRows>> {
     let cat = cx.cat;
     let (f, p) = analyze_call(cx, fc)?;
-    let r = run_call(ctx, &f)?;
+    let r = run_call(ctx, &f, &[])?;
     notices.extend(r.1);
     let Some(cols) = out_columns(cat, &p) else {
         return Ok(None);
@@ -2302,9 +2329,10 @@ fn call(
 }
 
 /// Run procedure call `f`: its result row (OUT values), and notices.
-fn run_call(
+pub(crate) fn run_call(
     ctx: &QueryCtx,
     f: &FuncExpr,
+    params: &[Option<types::Datum>],
 ) -> Result<(Option<crate::exec::expr::Row>, Vec<PgError>)> {
     use crate::exec::{
         ExecCx,
@@ -2358,6 +2386,7 @@ fn run_call(
     );
     ecx.xact_snapshot = ctx.xact_snapshot;
     ecx.read_only = ctx.read_only;
+    ecx.ext_params = params.to_vec();
     let row = if f.funcresulttype == RECORD {
         call.rows(&[], &ecx)?.into_iter().next()
     } else {

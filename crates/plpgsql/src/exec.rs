@@ -720,13 +720,21 @@ impl<'f, 'a> Estate<'f, 'a> {
         let (mode, q) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
         let params = self.param_values(&p)?;
-        let simple = p.simple;
+        // A simple expression already being evaluated up the stack
+        // (recursion) runs through SPI (exec_eval_simple_expr).
+        let simple = p.simple && !e.simple_in_use.get();
         // ponytail: stock folds constant simple expressions at plan time,
         // inside SPI (so its context line); we only run them. A simple
         // expression without variables stands in for "folded".
         let spi_ctx = !simple || p.params.is_empty();
-        let r = self.spi_call(mode, &q, spi_ctx, |s| s.spi.execute(&p.plan, &params, limit))?;
-        Ok((r, simple))
+        if simple {
+            e.simple_in_use.set(true);
+        }
+        let r = self.spi_call(mode, &q, spi_ctx, |s| s.spi.execute(&p.plan, &params, limit));
+        if simple {
+            e.simple_in_use.set(false);
+        }
+        Ok((r?, simple))
     }
 
     /// `exec_eval_expr`: a single value, its type and typmod.
@@ -822,6 +830,13 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             StmtKind::Call { expr, .. } => {
                 let (r, _) = self.run_expr(*expr, 0)?;
+                if let Some(row) = r.rows.first() {
+                    let targets = self.call_targets(*expr)?;
+                    for (i, &d) in targets.iter().enumerate() {
+                        let c = &r.columns[i];
+                        self.assign_value(d, row.get(i).cloned().flatten(), c.typ, c.typmod)?;
+                    }
+                }
                 self.eval_processed = r.processed;
                 Rc_::Ok
             }
@@ -1726,6 +1741,66 @@ impl<'f, 'a> Estate<'f, 'a> {
         Ok(())
     }
 
+    /// `make_callstmt_target`: the variables a CALL's OUT values go to.
+    // matches src/pl/plpgsql/src/pl_exec.c make_callstmt_target
+    fn call_targets(&mut self, expr: ExprId) -> Result<Vec<Dno>> {
+        let p = self.plan(expr)?;
+        let Some(query::spi::SpiStmt::Call { func, outargs, .. }) = p.plan.stmts.last() else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "query for CALL statement is not a CallStmt"
+            ));
+        };
+        let proc = self.cat.proc(func.funcid).cloned();
+        let modes = proc.as_ref().and_then(|p| p.proargmodes.clone()).unwrap_or_default();
+        let names = proc.as_ref().and_then(|p| p.proargnames.clone()).unwrap_or_default();
+        let mut out = Vec::new();
+        for (i, m) in modes.iter().enumerate() {
+            if !matches!(m, b'o' | b'b') {
+                continue;
+            }
+            match outargs.get(out.len()) {
+                Some(qn::Expr::Param(qn::Param {
+                    paramkind: qn::ParamKind::Extern,
+                    paramid,
+                    ..
+                })) => {
+                    let dno = (*paramid - 1) as Dno;
+                    self.check_assignable(dno)?;
+                    out.push(dno);
+                }
+                _ => {
+                    return Err(match names.get(i).filter(|n| !n.is_empty()) {
+                        Some(n) => error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "procedure parameter \"%s\" is an output parameter but corresponding argument is not writable",
+                            n.as_str()
+                        ),
+                        None => error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "procedure parameter %d is an output parameter but corresponding argument is not writable",
+                            i as i32 + 1
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `exec_check_assignable`.
+    fn check_assignable(&self, dno: Dno) -> Result<()> {
+        match &self.func.datums[dno] {
+            nodes::Datum::Var(nodes::Var { isconst: true, refname, .. })
+            | nodes::Datum::Rec(nodes::Rec { isconst: true, refname, .. }) => Err(error!(
+                sqlstate::ERROR_IN_ASSIGNMENT,
+                "variable \"%s\" is declared CONSTANT", refname.as_str()
+            )),
+            nodes::Datum::RecField(f) => self.check_assignable(f.recparentno),
+            _ => Ok(()),
+        }
+    }
+
     /// `exec_stmt_execsql`.
     fn exec_execsql(&mut self, id: ExprId, into: bool, strict: bool, target: Option<Dno>) -> Result<()> {
         let too_many = self.xcheck(crate::comp::XCHECK_TOOMANYROWS);
@@ -2016,17 +2091,12 @@ impl<'f, 'a> Estate<'f, 'a> {
             pos: 0,
             no_scroll: opts & CURSOR_OPT_NO_SCROLL != 0,
         };
-        // matches src/pl/plpgsql/src/pl_exec.c exec_check_assignable
-        if let nodes::Datum::Var(v) = &func.datums[curvar]
-            && v.isconst
-            && self.unnamed_bound.last() == Some(&curvar)
+        if self.unnamed_bound.last() == Some(&curvar)
             && matches!(self.vals[curvar], Val::Scalar { value: None, .. })
+            && let Err(e) = self.check_assignable(curvar)
         {
             self.unnamed_bound.pop();
-            return Err(error!(
-                sqlstate::ERROR_IN_ASSIGNMENT,
-                "variable \"%s\" is declared CONSTANT", &v.refname
-            ));
+            return Err(e);
         }
         with_state(self.spi.session(), |st| st.portals.insert(name.clone(), p));
         if let Val::Scalar { value, .. } = &mut self.vals[curvar] {
@@ -2106,6 +2176,7 @@ fn command_tag(p: &SpiPlan) -> &'static str {
             // name them when CreateCommandTag is shared.
             _ => "SELECT INTO",
         },
+        Some(query::spi::SpiStmt::Call { .. }) => "CALL",
         None => "SELECT INTO",
     }
 }

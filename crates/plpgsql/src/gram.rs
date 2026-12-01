@@ -737,6 +737,7 @@ impl<'a> Compiler<'a> {
             ns: self.ns_top,
             target_param: None,
             plan: RefCell::new(None),
+            simple_in_use: Default::default(),
         });
         self.exprs.len() - 1
     }

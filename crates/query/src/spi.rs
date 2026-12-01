@@ -91,6 +91,14 @@ pub enum SpiStmt {
         columns: Option<Vec<SpiColumn>>,
     },
     Utility(RawStmt),
+    /// CALL, analyzed with the caller's parameters (`CallStmt`).
+    Call {
+        func: Box<FuncExpr>,
+        /// The OUT values' columns, if the procedure has any.
+        columns: Option<Vec<SpiColumn>>,
+        /// The arguments in OUT/INOUT positions (`CallStmt.outargs`).
+        outargs: Vec<Expr>,
+    },
 }
 
 /// A prepared query string.
@@ -107,6 +115,7 @@ impl SpiPlan {
         match self.stmts.last()? {
             SpiStmt::Planned { columns, .. } => columns.as_deref(),
             SpiStmt::Utility(_) => None,
+            SpiStmt::Call { columns, .. } => columns.as_deref(),
         }
     }
 
@@ -271,15 +280,32 @@ impl<'a> Spi<'a> {
         raw: RawStmt,
         hooks: Option<&dyn ParamHooks>,
     ) -> Result<SpiStmt> {
-        if !crate::handles(&raw.stmt) && !matches!(raw.stmt, Stmt::PLAssign(_)) {
-            return Ok(SpiStmt::Utility(raw));
-        }
         let cx = Cx {
             cat,
             sp: self.sp,
             sql,
             params: hooks,
         };
+        if let Stmt::Call(c) = &raw.stmt {
+            let (func, p, outargs) = crate::funccmds::analyze_call_out(&cx, &c.funccall)?;
+            let columns = crate::funccmds::out_columns(cat, &p).map(|cols| {
+                cols.into_iter()
+                    .map(|c| SpiColumn {
+                        name: c.name,
+                        typ: c.type_oid,
+                        typmod: c.type_modifier,
+                    })
+                    .collect()
+            });
+            return Ok(SpiStmt::Call {
+                func: Box::new(func),
+                columns,
+                outargs,
+            });
+        }
+        if !crate::handles(&raw.stmt) && !matches!(raw.stmt, Stmt::PLAssign(_)) {
+            return Ok(SpiStmt::Utility(raw));
+        }
         let mut query = crate::analyze::analyze(&cx, &raw.stmt)?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
         crate::inline::inline_query(cat, self.sp, &mut query)?;
@@ -353,6 +379,23 @@ impl<'a> Spi<'a> {
                 columns,
             } => (query, planned, columns),
             SpiStmt::Utility(raw) => return self.utility(sql, raw),
+            SpiStmt::Call { func, columns, .. } => {
+                let (row, notices) =
+                    self.with_ctx(|ctx| crate::funccmds::run_call(ctx, func, params))?;
+                self.session().notices.borrow_mut().extend(notices);
+                let columns = columns.clone().unwrap_or_default();
+                let rows: Vec<Row> = if columns.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![row.unwrap_or_else(|| vec![None; columns.len()])]
+                };
+                return Ok(SpiResult {
+                    kind: SpiKind::Utility,
+                    processed: rows.len() as u64,
+                    columns,
+                    rows,
+                });
+            }
         };
         if self.readonly_func && query.command_type != CmdType::Select {
             let what = match query.command_type {
@@ -422,20 +465,8 @@ impl<'a> Spi<'a> {
 
     /// A utility statement (`ProcessUtility` for those the query crate
     /// runs).
-    fn utility(&self, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
-        if !crate::utility::handles_utility(&raw.stmt) {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "this statement is not supported in procedural code yet"
-            ));
-        }
-        if self.readonly_func {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "%s is not allowed in a non-volatile function",
-                crate::funccmds::tag(&raw.stmt)
-            ));
-        }
+    /// Run `f` as a top-level statement of the session (next snapshot).
+    fn with_ctx<R>(&self, f: impl FnOnce(&QueryCtx) -> Result<R>) -> Result<R> {
         let snap = self.next_snapshot()?;
         let cat = self.catalog()?;
         let ctx = QueryCtx {
@@ -452,7 +483,24 @@ impl<'a> Spi<'a> {
             guc: self.env.guc,
             session: self.env.session,
         };
-        let r = crate::utility::utility(sql, &raw.stmt, &ctx)?;
+        f(&ctx)
+    }
+
+    fn utility(&self, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
+        if !crate::utility::handles_utility(&raw.stmt) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "this statement is not supported in procedural code yet"
+            ));
+        }
+        if self.readonly_func {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%s is not allowed in a non-volatile function",
+                crate::funccmds::tag(&raw.stmt)
+            ));
+        }
+        let r = self.with_ctx(|ctx| crate::utility::utility(sql, &raw.stmt, ctx))?;
         self.session().notices.borrow_mut().extend(r.notices);
         if let Some(c) = r.catalog {
             self.session().set_catalog(Arc::new(c));

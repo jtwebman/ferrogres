@@ -147,6 +147,9 @@ pub struct Expr {
     /// The variable it is assigned to, if any.
     pub target_param: Option<Dno>,
     pub plan: RefCell<Option<Rc<crate::exec::CachedPlan>>>,
+    /// A frame is evaluating it as a simple expression now
+    /// (`expr_simple_in_use`): a recursive use goes through SPI.
+    pub simple_in_use: std::cell::Cell<bool>,
 }
 
 /// `PLpgSQL_raise_option_type`.
