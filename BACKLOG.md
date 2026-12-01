@@ -374,7 +374,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: json/jsonb/jsonpath .out cases match.
 
 ### P1-46 types — ranges and multiranges
-- status: todo
+- status: doing (agent p1-types-ranges, with P1-62)
 - deps: P1-20, P1-28
 - owns: crates/types, crates/catalog (pg_range)
 - do: range/multirange I/O, operators, functions, canonicalization, for built-in range types (and user range types once CREATE TYPE exists).
@@ -479,14 +479,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: test_setup's VACUUM/ANALYZE/TABLESPACE lines match stock and pg_class relpages/reltuples after VACUUM ANALYZE equal stock's for onek/tenk1.
 
 ### P1-61 table inheritance (INHERITS)
-- status: doing (agent p1-inherits)
+- status: done (leftovers → P1-72)
 - deps: P1-24, P1-53
 - owns: crates/catalog (pg_inherits, column merge), crates/query (inheritance expansion in the planner, Append)
 - do: CREATE TABLE … INHERITS (column merging + the MergeAttributes notices/errors, pg_inherits, attinhcount/attislocal, CHECK inheritance), scans of a parent include children (`ONLY`, `tableoid`), UPDATE/DELETE through parents, ALTER TABLE INHERIT/NO INHERIT, DROP with children errors, EXPLAIN shows Append like stock. Partitioning is separate.
 - done when: test_setup's INHERITS lines match and `inherit.sql` core cases (non-partitioned) match stock.
 
 ### P1-62 CREATE TYPE (enum, composite, shell, range) and ranges
-- status: todo
+- status: doing (agent p1-types-ranges, with P1-46)
 - deps: P1-46
 - owns: crates/catalog (pg_type/pg_enum/pg_range writes), crates/query (typecmds)
 - do: CREATE TYPE AS ENUM (+ ALTER TYPE ADD/RENAME VALUE, enum I/O and ordering), AS (composite), shell types, AS RANGE (with multirange, subtype_diff); DROP TYPE. Catalog rows identical to stock. Do P1-46 first or together.
@@ -555,6 +555,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: VACUUM FULL (rewrite via `catalog::rewrite_table`, reset stats), ALTER TABLE … SET TABLESPACE, ALTER TABLESPACE (rename/owner/options), `temp_tablespaces`, pg_shdepend 't'/'o' rows so DROP TABLESPACE / DROP OWNED see dependents, VACUUM of an inheritance parent includes children, one transaction per table.
 - done when: `tablespace.sql` core cases and `vacuum.sql` non-statistics cases match stock.
 
+### P1-72 inheritance and UPDATE-plan leftovers
+- status: todo
+- deps: P1-61, P1-30
+- owns: crates/query (tablecmds, plan, exec/modify), crates/catalog
+- do: inherited CHECK constraints + NO INHERIT (after P1-30), ALTER COLUMN TYPE and SET/DROP NOT NULL recursing to children, whole-row references to a parent (`p.*` as a value), skip other sessions' temp children, UPDATE plans that compute only changed columns + row id like stock (fixes EXPLAIN VERBOSE UPDATE widths), EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN", today NoData).
+- done when: `inherit.sql` non-partition hunks left are other features; difftest `--extended` of EXPLAIN matches.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -610,6 +617,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-61 INHERITS: MergeAttributes notices/errors, pg_inherits/attinhcount/attislocal/inherited NOT NULL/relhassubclass/pg_depend identical to stock; parent scans/UPDATE/DELETE/TRUNCATE include children (`ONLY`, `tableoid`, `person*`), EXPLAIN Append with stock naming/costs, ALTER TABLE INHERIT/NO INHERIT, ADD/DROP/RENAME COLUMN and SET DEFAULT recurse, DROP parent DETAIL + CASCADE. DELETE now fetches only ctid. `tests/sql/inherit.sql` 166 stmts 0 diffs. **pg_regress 28/243.** Leftovers → P1-72.
 - P1-60 VACUUM/ANALYZE (all options + vacuum_rel/analyze_rel warnings, not-in-xact-block/function checks) writes relpages/reltuples/relallvisible/relallfrozen identical to stock for test_setup's tables (no real pruning/VM/pg_statistic → P2-9); CREATE/DROP TABLESPACE incl. in-place, `CREATE TABLE … TABLESPACE`, `default_tablespace`, smgr tablespace dirs. `tests/sql/vacuum.sql` 0 diffs. **pg_regress 27/243.** Leftovers → P1-71. Note: stock's ANALYZE of wide text columns uses a TOAST OID for pg_statistic, so OIDs drift until P2-9.
 - P1-38 date/time wired in: per-statement `DateTimeConfig` (`QueryCtx.dt`/`IoCx.dt`/`analyze::Cx.dt`/`Spi.dt`), shared `TzDb` from `Guc::set_share_dir`, per-session abbrev cache, xact/stmt start times from storage, I/O via `input_with`/`output_with` (DateStyle bug fixed), lookup order builtin_full → builtin → builtin_cx, TimeZone/timezone_abbreviations check hooks, `SET TIME ZONE INTERVAL`, date/time typmods, interval sum/avg, timestamp generate_series. `crates/server/tests/sql/datetime.sql` 0 diffs (simple+extended). date/time/horology now pass; **pg_regress 26/243**. Leftovers (pg_sleep, dt in inlining/PL/pgSQL, Cx comparisons) → P1-70.
 - **MAIN METRIC: pg_regress 22/243.** test_setup blockers left: VACUUM/ANALYZE (→ P1-60), INHERITS (→ P1-61), GRANT ON SCHEMA (P1-51), CREATE TABLESPACE (P1-60), CREATE TYPE enum/range (P1-62), CREATE OPERATOR CLASS (P1-63).
