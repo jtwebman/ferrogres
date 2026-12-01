@@ -538,7 +538,7 @@ enum Ctx {
 /// Semantic actions (`JsonSemAction`). Each gets the lexer, positioned as
 /// in the C callbacks. Errors abort the parse.
 #[allow(unused_variables)]
-pub trait Sem {
+pub trait Sem: Send {
     fn object_start(&mut self, lex: &Lexer) -> Result<()> {
         Ok(())
     }
@@ -576,8 +576,60 @@ pub trait Sem {
 pub struct NullSem;
 impl Sem for NullSem {}
 
+/// The deepest bracket nesting of JSON text (strings skipped).
+pub fn text_depth(s: &[u8]) -> usize {
+    let (mut d, mut max, mut i) = (0usize, 0usize, 0);
+    while i < s.len() {
+        match s[i] {
+            b'[' | b'{' => {
+                d += 1;
+                max = max.max(d);
+            }
+            b']' | b'}' => d = d.saturating_sub(1),
+            b'"' => {
+                i += 1;
+                while i < s.len() && s[i] != b'"' {
+                    i += if s[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    max
+}
+
+/// Nesting deeper than this runs on a big stack (see [`on_big_stack`]).
+pub(crate) const SHALLOW: usize = 200;
+
+/// Runs `f` on a scoped thread with a 256MB stack (reserved, committed as
+/// used). Recursion over nested values goes as deep as `max_stack_depth`
+/// allows, which in Rust needs more than a connection thread's stack.
+// ponytail: one thread per deep value; iterative walkers would avoid it
+// (and are needed for WASM).
+pub fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, f)
+            .expect("spawn json thread")
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// `f` directly, or on a big stack when `deep`.
+pub(crate) fn maybe_deep<T: Send>(deep: bool, f: impl FnOnce() -> T + Send) -> T {
+    if deep { on_big_stack(f) } else { f() }
+}
+
 /// `pg_parse_json`.
 pub fn parse(lex: &mut Lexer, sem: &mut dyn Sem) -> std::result::Result<(), Fail> {
+    let deep = text_depth(lex.input) > SHALLOW;
+    maybe_deep(deep, || parse_shallow(lex, sem))
+}
+
+fn parse_shallow(lex: &mut Lexer, sem: &mut dyn Sem) -> std::result::Result<(), Fail> {
     lex.lex()?;
     match lex.token_type {
         Tok::ObjectStart => parse_object(lex, sem)?,

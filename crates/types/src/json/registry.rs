@@ -59,13 +59,24 @@ fn path(d: &Datum) -> Result<Option<Vec<String>>> {
     Ok(strings(d)?.0.into_iter().collect())
 }
 
+/// Arguments big enough to nest deeper than the caller's stack allows.
+fn big<'a>(a: impl Iterator<Item = &'a Datum>) -> bool {
+    a.filter_map(|d| match d {
+        Datum::ByRef(b) => Some(b.len()),
+        Datum::ByVal(_) => None,
+    })
+    .any(jsonb::deep_bytes)
+}
+
 // ---- strict functions with non-NULL results --------------------------------
 
 macro_rules! strict_fns {
     ($($name:literal => $f:expr),* $(,)?) => {
         /// Strict json built-ins for [`crate::builtin`].
         pub(crate) fn strict(m: &mut HashMap<&'static str, Builtin>) {
-            $( m.insert($name, $f as Builtin); )*
+            $( m.insert($name, (|a: &[Datum]| {
+                crate::json::lex::maybe_deep(big(a.iter()), || ($f as Builtin)(a))
+            }) as Builtin); )*
         }
         /// The same, NULL-in-NULL-out, for [`crate::builtin_full`].
         pub(crate) fn strict_as_full(m: &mut HashMap<&'static str, BuiltinFull>) {
@@ -73,7 +84,7 @@ macro_rules! strict_fns {
                 let Some(v) = a.iter().cloned().collect::<Option<Vec<Datum>>>() else {
                     return Ok(None);
                 };
-                ($f as Builtin)(&v).map(Some)
+                crate::json::lex::maybe_deep(big(v.iter()), || ($f as Builtin)(&v).map(Some))
             }) as BuiltinFull); )*
         }
     };
@@ -325,6 +336,15 @@ pub(crate) fn full(m: &mut HashMap<&'static str, BuiltinFull>) {
     for (n, f) in FULL {
         m.insert(n, *f);
     }
+    // the FULL functions on a big stack for big arguments
+    macro_rules! deep_full {
+        ($($i:literal),*) => {$(
+            m.insert(FULL[$i].0, (|a: &[Option<Datum>], c: &DateTimeConfig| {
+                crate::json::lex::maybe_deep(big(a.iter().flatten()), || (FULL[$i].1)(a, c))
+            }) as BuiltinFull);
+        )*};
+    }
+    deep_full!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
     crate::jsonpath::registry::full(m);
 }
 

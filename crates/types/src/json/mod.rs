@@ -881,8 +881,8 @@ pub fn datum_to_jsonb(
         }
     };
     if key_scalar {
-        if let Jv::String(s) = v {
-            b.key(s);
+        if let Jv::String(s) = &v {
+            b.key(s.clone());
         }
     } else {
         b.value(v);

@@ -96,6 +96,10 @@ struct Proc {
     sql: Option<String>,
     retset: bool,
     agg: bool,
+    /// `proargdefaults` as literal texts (for the last arguments).
+    defaults: Vec<String>,
+    /// `provariadic` element type (0 if none).
+    variadic: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +121,8 @@ struct Cast {
 
 struct Cat {
     types: Vec<Ty>,
+    /// array type -> element type
+    elem_of: HashMap<u32, u32>,
     by_name: HashMap<String, usize>,
     by_oid: HashMap<u32, usize>,
     procs: Vec<Proc>,
@@ -128,13 +134,26 @@ struct Cat {
 impl Cat {
     fn load() -> Cat {
         let mut types = vec![];
+        let mut elem_of = HashMap::new();
         for e in dat("pg_type") {
+            let oid: u32 = e["oid"].parse().unwrap();
             types.push(Ty {
-                oid: e["oid"].parse().unwrap(),
+                oid,
                 name: e["typname"].clone(),
                 cat: e.get("typcategory").map_or(b'U', |c| c.as_bytes()[0]),
                 pref: e.get("typispreferred").is_some_and(|v| v == "t"),
             });
+            // genbki's auto-generated array types
+            if let Some(a) = e.get("array_type_oid") {
+                let a: u32 = a.parse().unwrap();
+                types.push(Ty {
+                    oid: a,
+                    name: format!("_{}", e["typname"]),
+                    cat: b'A',
+                    pref: false,
+                });
+                elem_of.insert(a, oid);
+            }
         }
         // Pseudo-types and aliases the .dat files use by name.
         let by_name: HashMap<String, usize> = types
@@ -145,6 +164,7 @@ impl Cat {
         let by_oid = types.iter().enumerate().map(|(i, t)| (t.oid, i)).collect();
         let mut cat = Cat {
             types,
+            elem_of,
             by_name,
             by_oid,
             procs: vec![],
@@ -179,6 +199,11 @@ impl Cat {
                 sql,
                 retset: e.get("proretset").is_some_and(|v| v == "t"),
                 agg: e.get("prokind").is_some_and(|v| v == "a"),
+                defaults: e
+                    .get("proargdefaults")
+                    .map(|d| split_defaults(d))
+                    .unwrap_or_default(),
+                variadic: e.get("provariadic").map_or(0, |t| cat.oid(t)),
             };
             cat.procs_by_name
                 .entry(name)
@@ -275,6 +300,23 @@ impl Cat {
             || to == self.oid("any")
             || self.cast(from, to).is_some_and(|c| c.ctx == b'i')
     }
+}
+
+/// `{"{}",false}` -> `["{}", "false"]`.
+fn split_defaults(d: &str) -> Vec<String> {
+    let inner = d.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut q = false;
+    for c in inner.chars() {
+        match c {
+            '"' => q = !q,
+            ',' if !q => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
 }
 
 /// `CREATE FUNCTION name(args) ... RETURN expr;` bodies from
@@ -431,11 +473,46 @@ impl Db {
         if v.typ == BOOL {
             return Ok(if d.as_bool() { "t" } else { "f" }.into());
         }
+        if let Some(&et) = self.cat.elem_of.get(&v.typ) {
+            let Some(e) = types::json::builtin_elem(et) else {
+                return skip("array of this type");
+            };
+            let io = self.io(et)?;
+            return Ok(types::array::array_out(d.as_bytes(), &e, &mut |x| {
+                Ok(io.output_with(x, &self.out, &self.cfg))
+            })?);
+        }
         let io = self.io(v.typ)?;
         Ok(io.output_with(d, &self.out, &self.cfg))
     }
 
+    /// The array type of an element type.
+    fn array_of(&self, elem: u32) -> R<u32> {
+        self.cat
+            .elem_of
+            .iter()
+            .find(|p| *p.1 == elem)
+            .map(|(&a, _)| a)
+            .map_or_else(|| skip("array type"), Ok)
+    }
+
     fn input(&self, s: &str, typ: u32, typmod: i32) -> R<V> {
+        if let Some(&et) = self.cat.elem_of.get(&typ) {
+            let Some(e) = types::json::builtin_elem(et) else {
+                return skip("array of this type");
+            };
+            let d = if et == TEXT {
+                types::array::array_in(s, &e, &mut |x| Ok(Datum::from_bytes(x.as_bytes().to_vec())))?
+            } else {
+                let io = self.io(et)?;
+                types::array::array_in(s, &e, &mut |x| io.input_with(x, -1, &self.cfg))?
+            };
+            return Ok(V {
+                typ,
+                typmod,
+                d: Some(d),
+            });
+        }
         let io = self.io(typ)?;
         let d = io.input_with(s, typmod, &self.cfg)?;
         Ok(V {
@@ -853,6 +930,34 @@ impl Db {
                 )))
             }
             Node::FuncCall(f) => self.func(f, row, params),
+            Node::AArrayExpr(a) => {
+                let vals: Vec<V> = a
+                    .elements
+                    .iter()
+                    .map(|x| self.eval(x, row, params))
+                    .collect::<R<_>>()?;
+                let et = vals
+                    .iter()
+                    .map(|v| v.typ)
+                    .find(|&t| t != UNKNOWN)
+                    .unwrap_or(TEXT);
+                if self.cat.elem_of.contains_key(&et) {
+                    return skip("multidimensional ARRAY[]");
+                }
+                let Some(e) = types::json::builtin_elem(et) else {
+                    return skip("array of this type");
+                };
+                let items = vals
+                    .into_iter()
+                    .map(|v| Ok(self.coerce(v, et, -1, Ctx::Implicit)?.d))
+                    .collect::<R<Vec<_>>>()?;
+                let arr = types::array::Array::from_items(et, items).encode(&e);
+                Ok(V {
+                    typ: self.array_of(et)?,
+                    typmod: -1,
+                    d: Some(arr),
+                })
+            }
             Node::SqlValueFunction(f) => self.sql_value_function(f),
             Node::CoalesceExpr(c) => {
                 for a in &c.args {
@@ -1127,8 +1232,11 @@ impl Db {
             let t = self.cat.oid(name);
             return self.coerce(args.into_iter().next().unwrap(), t, -1, Ctx::Explicit);
         }
-        let p = match self.resolve_func(name, &input) {
-            Ok(p) => p,
+        if let Some(v) = self.json_special(name, &args)? {
+            return Ok(v);
+        }
+        let (p, args) = match self.resolve_and_coerce(name, args.clone(), f.func_variadic) {
+            Ok(x) => x,
             Err(e) => {
                 // func-style cast: typename(x)
                 if args.len() == 1 && self.cat.by_name.contains_key(name) {
@@ -1138,18 +1246,293 @@ impl Db {
                 return Err(e);
             }
         };
-        let at = self.cat.procs[p].args.clone();
-        let args = args
+        self.call(p, args)
+    }
+
+    /// Function resolution with default arguments and VARIADIC (as
+    /// `func_get_detail`), then the arguments coerced, defaults added and
+    /// variadic ones packed into an array.
+    fn resolve_and_coerce(
+        &self,
+        name: &str,
+        args: Vec<V>,
+        func_variadic: bool,
+    ) -> R<(usize, Vec<V>)> {
+        let input: Vec<u32> = args.iter().map(|a| a.typ).collect();
+        let Some(list) = self.cat.procs_by_name.get(name) else {
+            return skip(format!("no function {name}"));
+        };
+        let n = input.len();
+        let any = self.cat.oid("any");
+        // (proc, effective arg types, missing defaults, fixed count if variadic)
+        let mut cands: Vec<(usize, Vec<u32>, usize, Option<usize>)> = vec![];
+        for &i in list {
+            let p = &self.cat.procs[i];
+            let na = p.args.len();
+            if na == n {
+                cands.push((i, p.args.clone(), 0, None));
+            } else if na > n && na - p.defaults.len() <= n {
+                cands.push((i, p.args[..n].to_vec(), na - n, None));
+            }
+            if p.variadic != 0 && p.variadic != any && !func_variadic && na >= 1 && n >= na - 1 {
+                let mut a = p.args[..na - 1].to_vec();
+                a.extend(std::iter::repeat_n(p.variadic, n - (na - 1)));
+                cands.push((i, a, 0, Some(na - 1)));
+            }
+        }
+        let pick = cands.iter().position(|c| c.1 == input).or_else(|| {
+            let list: Vec<(usize, Vec<u32>)> = cands
+                .iter()
+                .enumerate()
+                .map(|(k, c)| (k, c.1.clone()))
+                .collect();
+            self.select_candidate(&input, list)
+        });
+        let Some(k) = pick else {
+            return skip(format!("can't resolve {name}"));
+        };
+        let (p, at, missing, variadic) = cands[k].clone();
+        let mut out = args
             .into_iter()
             .zip(&at)
             .map(|(a, &t)| self.coerce(a, t, -1, Ctx::Implicit))
             .collect::<R<Vec<_>>>()?;
-        self.call(p, args)
+        let pr = &self.cat.procs[p];
+        if missing > 0 {
+            let defs = &pr.defaults[pr.defaults.len() - missing..];
+            for (d, &t) in defs.iter().zip(&pr.args[n..]) {
+                out.push(self.coerce(V::unknown(d), t, -1, Ctx::Implicit)?);
+            }
+        }
+        if let Some(fixed) = variadic {
+            let et = pr.variadic;
+            let rest: Vec<Option<Datum>> = out.split_off(fixed).into_iter().map(|v| v.d).collect();
+            let Some(e) = types::json::builtin_elem(et) else {
+                return skip("variadic of this type");
+            };
+            out.push(V {
+                typ: self.array_of(et)?,
+                typmod: -1,
+                d: Some(types::array::Array::from_items(et, rest).encode(&e)),
+            });
+        }
+        Ok((p, out))
+    }
+
+    /// The json functions taking "any"/anyelement arguments.
+    fn json_special(&self, name: &str, args: &[V]) -> R<Option<V>> {
+        use types::json;
+        let h = json::BuiltinHooks {
+            cfg: &self.cfg,
+            out: self.out,
+        };
+        let anyargs = |args: &[V]| -> R<Vec<json::AnyArg>> {
+            args.iter()
+                .map(|a| {
+                    let a = if a.typ == UNKNOWN {
+                        self.coerce(a.clone(), TEXT, -1, Ctx::Implicit)?
+                    } else {
+                        a.clone()
+                    };
+                    Ok((a.typ, a.d))
+                })
+                .collect()
+        };
+        let text = |s: String| V {
+            typ: 114,
+            typmod: -1,
+            d: Some(Datum::from_bytes(s.into_bytes())),
+        };
+        let jsonb = |v: types::jsonb::Jv| -> R<V> {
+            Ok(V {
+                typ: 3802,
+                typmod: -1,
+                d: Some(types::jsonb::to_datum(&v)?),
+            })
+        };
+        Ok(Some(match name {
+            "to_json" | "to_jsonb" if args.len() == 1 => {
+                let a = &anyargs(args)?[0];
+                let Some(d) = &a.1 else {
+                    return Ok(Some(V::null(if name == "to_json" { 114 } else { 3802 })));
+                };
+                if name == "to_json" {
+                    text(json::to_json(d, a.0, &h)?)
+                } else {
+                    jsonb(json::to_jsonb(d, a.0, &h)?)?
+                }
+            }
+            "json_build_object" if !args.is_empty() => {
+                text(json::json_build_object(&anyargs(args)?, false, false, &h)?)
+            }
+            "json_build_array" if !args.is_empty() => {
+                text(json::json_build_array(&anyargs(args)?, false, &h)?)
+            }
+            "jsonb_build_object" if !args.is_empty() => {
+                jsonb(json::jsonb_build_object(&anyargs(args)?, false, false, &h)?)?
+            }
+            "jsonb_build_array" if !args.is_empty() => {
+                jsonb(json::jsonb_build_array(&anyargs(args)?, false, &h)?)?
+            }
+            "array_to_json" if !args.is_empty() => {
+                let a = &anyargs(args)?;
+                let Some(d) = &a[0].1 else {
+                    return Ok(Some(V::null(114)));
+                };
+                let pretty = a
+                    .get(1)
+                    .and_then(|p| p.1.as_ref())
+                    .is_some_and(|p| p.as_bool());
+                text(json::array_to_json(d, pretty, &h)?)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The json set-returning functions: (column names, types, rows).
+    #[allow(clippy::type_complexity)]
+    fn srf(
+        &self,
+        f: &FuncCall,
+        row: &Row,
+        params: &[V],
+    ) -> R<Option<(Vec<String>, Vec<u32>, Vec<Vec<V>>)>> {
+        use types::json::funcs as tf;
+        use types::jsonb::{self, funcs as jf};
+        let name = f.funcname.last().unwrap().as_str();
+        let srfs = [
+            "json_each",
+            "json_each_text",
+            "jsonb_each",
+            "jsonb_each_text",
+            "json_array_elements",
+            "json_array_elements_text",
+            "jsonb_array_elements",
+            "jsonb_array_elements_text",
+            "json_object_keys",
+            "jsonb_object_keys",
+            "jsonb_path_query",
+            "jsonb_path_query_tz",
+        ];
+        if !srfs.contains(&name) {
+            return Ok(None);
+        }
+        let args: Vec<V> = f
+            .args
+            .iter()
+            .map(|a| self.eval(a, row, params))
+            .collect::<R<_>>()?;
+        let (p, args) = self.resolve_and_coerce(name, args, f.func_variadic)?;
+        let src = self.cat.procs[p].src.clone();
+        let t = |s: String| V {
+            typ: TEXT,
+            typmod: -1,
+            d: Some(Datum::from_bytes(s.into_bytes())),
+        };
+        let jt = |s: Option<String>, typ: u32| V {
+            typ,
+            typmod: -1,
+            d: s.map(|s| Datum::from_bytes(s.into_bytes())),
+        };
+        let jb = |v: &jsonb::Jv| -> R<V> {
+            Ok(V {
+                typ: 3802,
+                typmod: -1,
+                d: Some(jsonb::to_datum(v)?),
+            })
+        };
+        if args.iter().any(|a| a.d.is_none()) {
+            return Ok(Some((vec!["value".into()], vec![TEXT], vec![])));
+        }
+        let d0 = args[0].d.clone().unwrap();
+        let s0 = || String::from_utf8_lossy(d0.as_bytes()).into_owned();
+        let kv = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        Ok(Some(match src.as_str() {
+            "json_each" | "json_each_text" => {
+                let as_text = src.ends_with("text");
+                let vt = if as_text { TEXT } else { 114 };
+                let rows = tf::each(&s0(), as_text)?
+                    .into_iter()
+                    .map(|(k, v)| vec![t(k), jt(v, vt)])
+                    .collect();
+                (kv("key", "value"), vec![TEXT, vt], rows)
+            }
+            "jsonb_each" => {
+                let rows = jf::each(&jsonb::from_datum(&d0)?, "jsonb_each")?
+                    .iter()
+                    .map(|(k, v)| Ok(vec![t(k.clone()), jb(v)?]))
+                    .collect::<R<_>>()?;
+                (kv("key", "value"), vec![TEXT, 3802], rows)
+            }
+            "jsonb_each_text" => {
+                let rows = jf::each_text(&jsonb::from_datum(&d0)?)?
+                    .into_iter()
+                    .map(|(k, v)| vec![t(k), jt(v, TEXT)])
+                    .collect();
+                (kv("key", "value"), vec![TEXT, TEXT], rows)
+            }
+            "json_array_elements" | "json_array_elements_text" => {
+                let as_text = src.ends_with("text");
+                let vt = if as_text { TEXT } else { 114 };
+                let rows = tf::array_elements(&s0(), as_text)?
+                    .into_iter()
+                    .map(|v| vec![jt(v, vt)])
+                    .collect();
+                (vec!["value".into()], vec![vt], rows)
+            }
+            "jsonb_array_elements" => {
+                let rows = jf::array_elements(&jsonb::from_datum(&d0)?)?
+                    .iter()
+                    .map(|v| Ok(vec![jb(v)?]))
+                    .collect::<R<_>>()?;
+                (vec!["value".into()], vec![3802], rows)
+            }
+            "jsonb_array_elements_text" => {
+                let rows = jf::array_elements_text(&jsonb::from_datum(&d0)?)?
+                    .into_iter()
+                    .map(|v| vec![jt(v, TEXT)])
+                    .collect();
+                (vec!["value".into()], vec![TEXT], rows)
+            }
+            "json_object_keys" => {
+                let rows = tf::object_keys(&s0())?
+                    .into_iter()
+                    .map(|k| vec![t(k)])
+                    .collect();
+                (vec![name.into()], vec![TEXT], rows)
+            }
+            "jsonb_object_keys" => {
+                let rows = jf::object_keys(&jsonb::from_datum(&d0)?)?
+                    .into_iter()
+                    .map(|k| vec![t(k)])
+                    .collect();
+                (vec![name.into()], vec![TEXT], rows)
+            }
+            "jsonb_path_query" | "jsonb_path_query_tz" => {
+                let d = |i: usize| args[i].d.clone().unwrap();
+                let rows = types::jsonpath::exec::path_query(
+                    &d(0),
+                    &d(1),
+                    &d(2),
+                    d(3).as_bool(),
+                    src.ends_with("_tz"),
+                    &self.cfg,
+                )?
+                .iter()
+                .map(|v| Ok(vec![jb(v)?]))
+                .collect::<R<_>>()?;
+                (vec![name.into()], vec![3802], rows)
+            }
+            _ => return Ok(None),
+        }))
     }
 
     fn type_name(&self, t: &TypeName) -> R<(u32, i32)> {
         if !t.array_bounds.is_empty() {
-            return skip("array type");
+            let mut t2 = t.clone();
+            t2.array_bounds.clear();
+            let (et, _) = self.type_name(&t2)?;
+            return Ok((self.array_of(et)?, -1));
         }
         let name = t.names.last().unwrap().as_str();
         let typ = self.cat.oid(name);
@@ -1567,6 +1950,7 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
             "intervalstyle" => "postgres_verbose".into(),
             "timezone" => "America/Los_Angeles".into(),
             "extra_float_digits" => "1".into(),
+            "max_stack_depth" => "2048kB".into(),
             _ => return Ok(()),
         },
         _ => return skip("set kind"),
@@ -1609,6 +1993,10 @@ fn set(db: &mut Db, s: &VariableSetStmt) -> R<()> {
         }
         "extra_float_digits" => {
             db.out.extra_float_digits = value.parse().map_err(|_| bad(&value, None))?;
+        }
+        "max_stack_depth" => {
+            let kb = value.trim_end_matches("kB").trim();
+            db.cfg.max_stack_depth_kb = kb.parse().map_err(|_| bad(&value, None))?;
         }
         // planner switches: results are the same
         n if n.starts_with("enable_") => {}
@@ -1710,6 +2098,32 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
                     return skip("from function");
                 };
                 let fname = fc.funcname.last().map(String::as_str);
+                if rf.coldeflist.is_empty()
+                    && !rf.ordinality
+                    && let Some((mut names, types_, rows)) = db.srf(fc, &Row::new(), &[])?
+                {
+                    let alias = rf
+                        .alias
+                        .as_ref()
+                        .map_or(fname.unwrap_or("f").to_string(), |a| a.aliasname.clone());
+                    if let Some(a) = &rf.alias {
+                        if names.len() == 1 && a.colnames.is_empty() {
+                            names[0] = a.aliasname.clone();
+                        }
+                        for (i, c) in a.colnames.iter().enumerate() {
+                            if i < names.len() {
+                                names[i] = c.clone();
+                            }
+                        }
+                    }
+                    let cols = names
+                        .into_iter()
+                        .zip(types_)
+                        .map(|(n, t)| (n, t, -1))
+                        .collect();
+                    sources.push((alias, std::borrow::Cow::Owned(Table { cols, rows })));
+                    continue;
+                }
                 if fname == Some("generate_series") && fc.args.len() == 2 {
                     // integer series: one int4 column named after the alias
                     let mut ends = vec![];
@@ -1811,7 +2225,28 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
             continue;
         }
         let mut vals = vec![];
+        // a set-returning function in the target list: (position, rows)
+        let mut srf_rows: Option<(usize, Vec<V>)> = None;
         for t in &s.target_list {
+            if let Some(Node::FuncCall(fc)) = &t.val
+                && let Some((_, _, rows)) = db.srf(fc, &row, &[])?
+            {
+                if srf_rows.is_some() {
+                    return skip("two SRFs in target list");
+                }
+                let vs = rows
+                    .into_iter()
+                    .map(|r| {
+                        if r.len() == 1 {
+                            return Ok(r.into_iter().next().unwrap());
+                        }
+                        record_out(db, &r)
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                srf_rows = Some((vals.len(), vs));
+                vals.push(V::null(TEXT));
+                continue;
+            }
             match &t.val {
                 Some(Node::ColumnRef(c)) if matches!(c.fields.last(), Some(ColumnField::AStar)) => {
                     let q = match c.fields.first() {
@@ -1833,6 +2268,18 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
                 None => return skip("target"),
             }
         }
+        let expanded: Vec<Vec<V>> = match srf_rows.take() {
+            None => vec![vals],
+            Some((pos, vs)) => vs
+                .into_iter()
+                .map(|v| {
+                    let mut r = vals.clone();
+                    r[pos] = v;
+                    r
+                })
+                .collect(),
+        };
+        for vals in expanded {
         let mut keys = vec![];
         for sb in &s.sort_clause {
             // ORDER BY n / alias / expression
@@ -1859,6 +2306,7 @@ fn select(db: &Db, s: &SelectStmt) -> R<(bool, Vec<Vec<V>>)> {
             keys.push(k);
         }
         out.push((keys, vals));
+        }
     }
     if count_star {
         let f = match &s.target_list[0].val {
@@ -1976,10 +2424,15 @@ fn strip_comment(l: &str) -> &str {
     l
 }
 
-fn expected(output: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
+fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
     let errs: Vec<String> = output
         .iter()
-        .filter(|l| l.starts_with("ERROR:") || l.starts_with("DETAIL:") || l.starts_with("HINT:"))
+        .filter(|l| {
+            l.starts_with("ERROR:")
+                || l.starts_with("DETAIL:")
+                || l.starts_with("HINT:")
+                || (ctx && l.starts_with("CONTEXT:"))
+        })
         .cloned()
         .collect();
     let mut rows = vec![];
@@ -2035,7 +2488,7 @@ fn psql_line(cells: &[String], right: &[bool], widths: &[usize]) -> String {
     format!(" {}", parts.join(" | "))
 }
 
-fn err_lines(e: &PgError) -> Vec<String> {
+fn err_lines(e: &PgError, ctx: bool) -> Vec<String> {
     let mut v = vec![format!("ERROR:  {}", e.message.render())];
     if let Some(d) = &e.detail {
         v.push(format!("DETAIL:  {}", d.render()));
@@ -2043,8 +2496,49 @@ fn err_lines(e: &PgError) -> Vec<String> {
     if let Some(h) = &e.hint {
         v.push(format!("HINT:  {}", h.render()));
     }
+    if ctx && let Some(c) = &e.context {
+        v.push(format!("CONTEXT:  {}", c.render()));
+    }
     v
 }
+
+/// A record value's text (`record_out`).
+fn record_out(db: &Db, r: &[V]) -> R<V> {
+    let mut out = String::from("(");
+    for (i, v) in r.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if v.d.is_none() {
+            continue;
+        }
+        let s = db.output(v)?;
+        let q = s.is_empty()
+            || s.chars()
+                .any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_ascii_whitespace());
+        if q {
+            out.push('"');
+            for c in s.chars() {
+                if c == '"' || c == '\\' {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&s);
+        }
+    }
+    out.push(')');
+    Ok(V {
+        typ: TEXT,
+        typmod: -1,
+        d: Some(Datum::from_bytes(out.into_bytes())),
+    })
+}
+
+/// Files whose errors are compared with their CONTEXT lines.
+const CONTEXT_FILES: [&str; 5] = ["json", "jsonb", "jsonpath", "jsonb_jsonpath", "json_encoding"];
 
 struct Stats {
     total: usize,
@@ -2164,7 +2658,8 @@ fn run_file_after(name: &str, only_fmt: bool, pre: &[&str]) -> Stats {
     let mut skipped: HashMap<String, usize> = HashMap::new();
     for (sql, output) in blocks(&text) {
         st.total += 1;
-        let (want_rows, want_err) = expected(&output);
+        let ctx = CONTEXT_FILES.contains(&name);
+        let (want_rows, want_err) = expected(&output, ctx);
         let got = statement(&sql, &mut db);
         let fmt_stmt = is_formatting(&sql);
         st.fmt.0 += fmt_stmt as usize;
@@ -2191,7 +2686,7 @@ fn run_file_after(name: &str, only_fmt: bool, pre: &[&str]) -> Stats {
             }
             Err(E::Sql(e)) => {
                 st.run += 1;
-                let got = err_lines(&e);
+                let got = err_lines(&e, ctx);
                 if got != want_err {
                     fail(&mut st, format!("{got:?}"));
                 }
@@ -2361,6 +2856,27 @@ fn smalltypes_expected() {
     for name in [
         "uuid", "money", "bit", "inet", "macaddr", "macaddr8", "pg_lsn", "xid", "txid", "oid8",
     ] {
+        failures.extend(run_file_after(name, false, &["test_setup"]).failures);
+    }
+    if std::env::var("SHOW_FAILS").is_ok() {
+        for f in &failures {
+            eprintln!("{f}");
+        }
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The json, jsonb and jsonpath files.
+#[test]
+fn json_expected() {
+    let mut failures = vec![];
+    for name in ["json", "jsonb", "jsonpath", "jsonb_jsonpath", "json_encoding"] {
         failures.extend(run_file_after(name, false, &["test_setup"]).failures);
     }
     if std::env::var("SHOW_FAILS").is_ok() {

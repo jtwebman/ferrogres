@@ -33,12 +33,12 @@ impl JV {
         }
     }
     fn from_scalar(s: Jv) -> JV {
-        match s {
+        match &s {
             Jv::Null => JV::Null,
-            Jv::String(s) => JV::Str(s),
-            Jv::Numeric(n) => JV::Num(n),
-            Jv::Bool(b) => JV::Bool(b),
-            Jv::Datetime(d) => JV::Dt(d),
+            Jv::String(s) => JV::Str(s.clone()),
+            Jv::Numeric(n) => JV::Num(n.clone()),
+            Jv::Bool(b) => JV::Bool(*b),
+            Jv::Datetime(d) => JV::Dt(d.clone()),
             Jv::Array(_) | Jv::Object(_) => JV::Bin(Bin::root(
                 jsonb::encode(&s).unwrap_or_default().into(),
             )),
@@ -1938,14 +1938,22 @@ pub fn execute(
     };
     let jb = cx.root.clone();
     if !cx.lax && result.is_none() {
+        let deep = crate::jsonb::deep_bytes(match &cx.root {
+            JV::Bin(b) => b.buf.len(),
+            _ => 0,
+        });
         let mut vals = vec![];
-        let res = cx.exec(&path.expr, &jb, Some(&mut vals))?;
+        let res = crate::json::lex::maybe_deep(deep, || cx.exec(&path.expr, &jb, Some(&mut vals)))?;
         if res == R::Error {
             return Ok(res);
         }
         return Ok(if vals.is_empty() { R::NotFound } else { R::Ok });
     }
-    cx.exec(&path.expr, &jb, result)
+    let deep = crate::jsonb::deep_bytes(match &cx.root {
+        JV::Bin(b) => b.buf.len(),
+        _ => 0,
+    });
+    crate::json::lex::maybe_deep(deep, || cx.exec(&path.expr, &jb, result))
 }
 
 fn buf(d: &Datum) -> Arc<[u8]> {

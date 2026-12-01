@@ -40,6 +40,27 @@ pub enum Jv {
     Datetime(Datetime),
 }
 
+/// Deep trees drop without recursion (a nested value nests as deep as
+/// `max_stack_depth` allows; recursive drop would overflow the stack).
+impl Drop for Jv {
+    fn drop(&mut self) {
+        let mut stack: Vec<Jv> = match self {
+            Jv::Array(a) if a.iter().any(|x| !x.is_scalar()) => std::mem::take(a),
+            Jv::Object(p) if p.iter().any(|x| !x.1.is_scalar()) => {
+                std::mem::take(p).into_iter().map(|x| x.1).collect()
+            }
+            _ => return,
+        };
+        while let Some(mut x) = stack.pop() {
+            match &mut x {
+                Jv::Array(a) => stack.append(a),
+                Jv::Object(p) => stack.extend(std::mem::take(p).into_iter().map(|x| x.1)),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A `jbvDatetime` value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Datetime {
@@ -464,8 +485,34 @@ fn encode_container<'a>(
     Ok(JENTRY_ISCONTAINER | total as u32)
 }
 
+/// The nesting depth of a value (iterative).
+pub fn depth(v: &Jv) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(v, 1usize)];
+    while let Some((x, d)) = stack.pop() {
+        max = max.max(d);
+        match x {
+            Jv::Array(a) => stack.extend(a.iter().map(|e| (e, d + 1))),
+            Jv::Object(p) => stack.extend(p.iter().map(|e| (&e.1, d + 1))),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// A datum this big may nest deeper than the caller's stack allows
+/// (each level takes at least 8 bytes).
+pub(crate) fn deep_bytes(n: usize) -> bool {
+    n > 8 * crate::json::lex::SHALLOW
+}
+
 /// `JsonbValueToJsonb`: the datum bytes (without varlena header).
 pub fn encode(v: &Jv) -> Result<Vec<u8>> {
+    let deep = depth(v) > crate::json::lex::SHALLOW;
+    crate::json::lex::maybe_deep(deep, || encode_shallow(v))
+}
+
+fn encode_shallow(v: &Jv) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     if v.is_scalar() {
         encode_container(&mut buf, std::iter::once(v), None, true)?;
@@ -543,8 +590,8 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
         let pairs = out
             .into_iter()
             .zip(vals)
-            .map(|(k, v)| match k {
-                Jv::String(s) => Ok((s, v)),
+            .map(|(k, v)| match &k {
+                Jv::String(s) => Ok((s.clone(), v)),
                 _ => Err(error!(
                     sqlstate::INTERNAL_ERROR,
                     "unexpected jsonb type as object key"
@@ -561,7 +608,7 @@ fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
 
 /// Decodes datum bytes; a raw scalar comes back as the scalar.
 pub fn decode(b: &[u8]) -> Result<Jv> {
-    decode_container(b, 0)
+    crate::json::lex::maybe_deep(deep_bytes(b.len()), || decode_container(b, 0))
 }
 
 /// [`decode`] of a datum.
@@ -717,6 +764,11 @@ impl Printer {
 }
 
 fn to_cstring(v: &Jv, indent: bool) -> String {
+    let deep = depth(v) > crate::json::lex::SHALLOW;
+    crate::json::lex::maybe_deep(deep, || to_cstring_shallow(v, indent))
+}
+
+fn to_cstring_shallow(v: &Jv, indent: bool) -> String {
     let mut p = Printer {
         out: String::new(),
         first: true,
@@ -813,6 +865,16 @@ fn wrap_raw(v: &Jv) -> (std::borrow::Cow<'_, Jv>, bool) {
 
 /// `compareJsonbContainers` of two root values (`jsonb_cmp`'s result).
 pub fn compare_int(a: &Jv, b: &Jv) -> i32 {
+    deep2(a, b, || compare_shallow(a, b))
+}
+
+/// `f` on a big stack if either value nests deeply.
+fn deep2<T: Send>(a: &Jv, b: &Jv, f: impl FnOnce() -> T + Send) -> T {
+    let deep = depth(a).max(depth(b)) > crate::json::lex::SHALLOW;
+    crate::json::lex::maybe_deep(deep, f)
+}
+
+fn compare_shallow(a: &Jv, b: &Jv) -> i32 {
     let (a, ar) = wrap_raw(a);
     let (b, br) = wrap_raw(b);
     cmp_value(&a, ar, &b, br)
@@ -921,6 +983,10 @@ fn root_count(v: &Jv) -> usize {
 
 /// `jsonb_hash`.
 pub fn jsonb_hash(v: &Jv) -> i32 {
+    deep2(v, &Jv::Null, || hash_shallow(v))
+}
+
+fn hash_shallow(v: &Jv) -> i32 {
     if root_count(v) == 0 {
         return 0;
     }
@@ -932,6 +998,10 @@ pub fn jsonb_hash(v: &Jv) -> i32 {
 
 /// `jsonb_hash_extended`.
 pub fn jsonb_hash_extended(v: &Jv, seed: i64) -> i64 {
+    deep2(v, &Jv::Null, || hash_ext_shallow(v, seed))
+}
+
+fn hash_ext_shallow(v: &Jv, seed: i64) -> i64 {
     if root_count(v) == 0 {
         return seed;
     }
@@ -1000,6 +1070,10 @@ fn deep_contains(val: &Jv, vraw: bool, cont: &Jv, craw: bool) -> bool {
 
 /// `jsonb_contains`: `a @> b`.
 pub fn contains(a: &Jv, b: &Jv) -> bool {
+    deep2(a, b, || contains_shallow(a, b))
+}
+
+fn contains_shallow(a: &Jv, b: &Jv) -> bool {
     if matches!(a, Jv::Object(_)) != matches!(b, Jv::Object(_)) {
         return false;
     }
@@ -1214,10 +1288,11 @@ impl Bin {
         let n = self.count();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let Child::Scalar(Jv::String(k)) = self.child(d, ents[i])? else {
+            let c = self.child(d, ents[i])?;
+            let Child::Scalar(Jv::String(k)) = &c else {
                 return Err(corrupt());
             };
-            out.push((k, self.child(d, ents[i + n])?));
+            out.push((k.clone(), self.child(d, ents[i + n])?));
         }
         Ok(out)
     }
@@ -1237,7 +1312,9 @@ impl Bin {
     }
     /// The container as a tree (a raw scalar comes back as the scalar).
     pub fn to_jv(&self) -> Result<Jv> {
-        decode_container(&self.buf, self.off)
+        crate::json::lex::maybe_deep(deep_bytes(self.buf.len() - self.off), || {
+            decode_container(&self.buf, self.off)
+        })
     }
 }
 
