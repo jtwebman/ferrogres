@@ -21,6 +21,7 @@ const QUERIES: &[&str] = &[
     "select 1+1",
     "select 2.5::float8 * 2",
     "select 'a' || 'b'",
+    "select relname from pg_class where relname like 'pg_am%'",
     "select 'abc'",
     "select null",
     "select null::int4",
@@ -184,7 +185,6 @@ const QUERIES: &[&str] = &[
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
     "select count(*) from pg_class", // aggregates
-    "select relname from pg_class where relname like 'pg_am%'", // textlike not implemented
     "select 1 union select 2",       // set operations
     "select distinct relkind from pg_class order by 1", // DISTINCT
     "select 'x' || 1",               // textanycat is a SQL function
