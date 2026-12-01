@@ -497,6 +497,7 @@ impl<'a> Ex<'a> {
             Plan::Append { apprelid, .. } if *apprelid > 0 => {
                 used.insert((lvl, *apprelid));
             }
+            Plan::Dummy { relids, .. } => used.extend(relids.iter().map(|&r| (lvl, r))),
             Plan::WindowAgg { clause, .. } => {
                 if let Some(n) = &clause.name {
                     self.windows.insert(clause.winref, n.clone());
@@ -828,7 +829,7 @@ impl<'a> Ex<'a> {
         let text = self.out.format == Format::Text;
         let (pname, sname, strategy, operation): (String, &str, Option<&str>, Option<&str>) =
             match p {
-                Plan::Result { .. } => ("Result".into(), "Result", None, None),
+                Plan::Result { .. } | Plan::Dummy { .. } => ("Result".into(), "Result", None, None),
                 Plan::ProjectSet { .. } => ("ProjectSet".into(), "ProjectSet", None, None),
                 Plan::SeqScan { .. } => ("Seq Scan".into(), "Seq Scan", None, None),
                 Plan::IndexScan {
@@ -1324,6 +1325,17 @@ impl<'a> Ex<'a> {
                 }
                 self.out.close_group("Target Tables", false);
             }
+            Plan::Dummy { relids, .. } => {
+                // show_result_replacement_info
+                let names: Vec<&str> = (relids.iter())
+                    .filter_map(|&r| self.names.get(&(lvl, r)).map(String::as_str))
+                    .collect();
+                let kind = if names.len() > 1 { "Join" } else { "Scan" };
+                self.out
+                    .text("Replaces", &format!("{kind} on {}", names.join(", ")));
+                self.out.text("One-Time Filter", "false");
+                self.show_qual("Filter", &merged, upper);
+            }
             Plan::Result { qual, .. } => {
                 let (one, rest): (Vec<At<'a>>, Vec<At<'a>>) =
                     own(qual).into_iter().partition(|(e, _, _)| !has_vars(e));
@@ -1479,6 +1491,12 @@ impl<'a> Ex<'a> {
             }
         };
         let mut e = match p {
+            Plan::Dummy { .. } => Est {
+                startup: 0.0,
+                total: 0.0,
+                rows: 0.0,
+                width: 0,
+            },
             Plan::SeqScan {
                 scanrelid,
                 relid,
@@ -1873,7 +1891,10 @@ impl<'a> Ex<'a> {
             let tc = self.qual_cost(tl.iter());
             e.startup += tc.startup;
             e.total += tc.startup + tc.per_tuple * e.rows;
-            e.width = self.width(tl);
+            // a dummy scan has an empty reltarget
+            if !matches!(p, Plan::Dummy { relids, .. } if relids.len() == 1) {
+                e.width = self.width(tl);
+            }
         }
         for (r, l) in [(Some(raw), lvl0), (sh.top, lvl)] {
             if let Some(r) = r

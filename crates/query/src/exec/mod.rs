@@ -601,6 +601,10 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             keys: sort_fns(cat, keys)?,
             prev: None,
         },
+        Plan::Dummy { .. } => Node::Append {
+            children: Vec::new(),
+            cur: 0,
+        },
         Plan::Append { children, .. } => Node::Append {
             children: children
                 .iter()
