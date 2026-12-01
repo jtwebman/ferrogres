@@ -1,0 +1,1108 @@
+//! jsonb: the in-memory value tree, the on-disk format, text/binary I/O,
+//! comparison, hashing and containment. Matches
+//! src/backend/utils/adt/jsonb.c, jsonb_util.c and jsonb_op.c.
+//!
+//! # On-disk format (src/include/utils/jsonb.h)
+//!
+//! A jsonb datum (after its varlena header) is one container: a `u32`
+//! header (count | `JB_FARRAY`/`JB_FOBJECT` | `JB_FSCALAR` for a raw
+//! scalar, stored as a one-element array), one `JEntry` per child (objects:
+//! all keys, then all values), then the children's data. A `JEntry` holds
+//! the child's type and either its length or, every `JB_OFFSET_STRIDE`th
+//! child, its end offset (`JENTRY_HAS_OFF`). Numerics (with a 4-byte
+//! varlena header) and nested containers are padded to 4-byte alignment;
+//! the padding counts in the child's length. Object keys are sorted by
+//! (length, bytes) and unique, the last duplicate winning.
+//!
+//! Functions here decode a datum into a [`Jv`] tree, work on the tree and
+//! encode the result; the encoding is byte-identical to stock's.
+
+pub mod funcs;
+
+use std::cmp::Ordering;
+
+use crate::json::lex::{self, Lexer, Sem, Tok};
+use crate::{Datum, Oid, PgError, Result, getbyte, getmsgtext, hashfn, typoid};
+use errors::{args, error, sqlstate};
+
+/// A jsonb value (`JsonbValue`). `Object` keys are sorted by
+/// (length, bytes) and unique once built (see [`Builder`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Jv {
+    Null,
+    String(String),
+    /// Numeric datum bytes (see [`crate::numeric_in`]).
+    Numeric(Vec<u8>),
+    Bool(bool),
+    Array(Vec<Jv>),
+    Object(Vec<(String, Jv)>),
+    /// jsonpath `.datetime()` results (`jbvDatetime`); stored as strings.
+    Datetime(Datetime),
+}
+
+/// A `jbvDatetime` value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Datetime {
+    /// DATE, TIME, TIMETZ, TIMESTAMP or TIMESTAMPTZ.
+    pub typ: Oid,
+    pub typmod: i32,
+    pub value: Datum,
+    /// The zone offset (seconds west) a timestamptz is shown in.
+    pub tz: i32,
+}
+
+const JENTRY_OFFLENMASK: u32 = 0x0FFF_FFFF;
+const JENTRY_TYPEMASK: u32 = 0x7000_0000;
+const JENTRY_HAS_OFF: u32 = 0x8000_0000;
+const JENTRY_ISSTRING: u32 = 0x0000_0000;
+const JENTRY_ISNUMERIC: u32 = 0x1000_0000;
+const JENTRY_ISBOOL_FALSE: u32 = 0x2000_0000;
+const JENTRY_ISBOOL_TRUE: u32 = 0x3000_0000;
+const JENTRY_ISNULL: u32 = 0x4000_0000;
+const JENTRY_ISCONTAINER: u32 = 0x5000_0000;
+const JB_OFFSET_STRIDE: usize = 32;
+const JB_CMASK: u32 = 0x0FFF_FFFF;
+pub const JB_FSCALAR: u32 = 0x1000_0000;
+pub const JB_FOBJECT: u32 = 0x2000_0000;
+pub const JB_FARRAY: u32 = 0x4000_0000;
+
+impl Jv {
+    pub fn is_scalar(&self) -> bool {
+        !matches!(self, Jv::Array(_) | Jv::Object(_))
+    }
+    pub fn string(s: impl Into<String>) -> Jv {
+        Jv::String(s.into())
+    }
+
+    /// `JsonbTypeName`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Jv::Object(_) => "object",
+            Jv::Array(_) => "array",
+            Jv::Numeric(_) => "number",
+            Jv::String(_) => "string",
+            Jv::Bool(_) => "boolean",
+            Jv::Null => "null",
+            Jv::Datetime(d) => match d.typ {
+                typoid::DATE => "date",
+                typoid::TIME => "time without time zone",
+                typoid::TIMETZ => "time with time zone",
+                typoid::TIMESTAMP => "timestamp without time zone",
+                _ => "timestamp with time zone",
+            },
+        }
+    }
+
+    /// The `jbvType` code, which orders values of different types.
+    fn type_code(&self) -> u8 {
+        match self {
+            Jv::Null => 0,
+            Jv::String(_) => 1,
+            Jv::Numeric(_) => 2,
+            Jv::Bool(_) => 3,
+            Jv::Array(_) => 0x10,
+            Jv::Object(_) => 0x11,
+            Jv::Datetime(_) => 0x20,
+        }
+    }
+
+    /// `getKeyJsonValueFromContainer`.
+    pub fn get_key(&self, key: &str) -> Option<&Jv> {
+        let Jv::Object(p) = self else { return None };
+        p.binary_search_by(|(k, _)| key_cmp(k, key))
+            .ok()
+            .map(|i| &p[i].1)
+    }
+}
+
+/// `lengthCompareJsonbString`: the storage order of keys.
+pub fn key_cmp(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+}
+
+/// `uniqueifyJsonbObject`: sort the pairs by key, keep the last of each
+/// duplicate, optionally drop null values.
+pub fn uniqueify(
+    mut pairs: Vec<(String, Jv)>,
+    unique_keys: bool,
+    skip_nulls: bool,
+) -> Result<Vec<(String, Jv)>> {
+    let n = pairs.len();
+    let mut has_non_uniq = false;
+    if n > 1 {
+        let mut idx: Vec<(usize, (String, Jv))> = pairs.into_iter().enumerate().collect();
+        idx.sort_by(|a, b| {
+            let r = key_cmp(&a.1.0, &b.1.0);
+            if r == Ordering::Equal {
+                has_non_uniq = true;
+                b.0.cmp(&a.0)
+            } else {
+                r
+            }
+        });
+        pairs = idx.into_iter().map(|p| p.1).collect();
+    }
+    if has_non_uniq && unique_keys {
+        return Err(error!(
+            sqlstate::DUPLICATE_JSON_OBJECT_KEY_VALUE,
+            "duplicate JSON object key value"
+        ));
+    }
+    if has_non_uniq || skip_nulls {
+        let mut out: Vec<(String, Jv)> = Vec::with_capacity(pairs.len());
+        for p in pairs {
+            if out.last().is_some_and(|l| l.0 == p.0) {
+                continue;
+            }
+            if skip_nulls && p.1 == Jv::Null {
+                continue;
+            }
+            out.push(p);
+        }
+        return Ok(out);
+    }
+    Ok(pairs)
+}
+
+// ---- building (pushJsonbValue) -------------------------------------------
+
+#[derive(Clone)]
+enum Frame {
+    Array(Vec<Jv>),
+    Object {
+        pairs: Vec<(String, Jv)>,
+        key: Option<String>,
+        unique_keys: bool,
+        skip_nulls: bool,
+    },
+}
+
+/// `JsonbInState`: builds a value from begin/key/value/end calls.
+#[derive(Default)]
+pub struct Builder {
+    stack: Vec<Frame>,
+    pub result: Option<Jv>,
+    /// Applies to objects begun from now on.
+    pub unique_keys: bool,
+    pub skip_nulls: bool,
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder::default()
+    }
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+    pub fn begin_array(&mut self) {
+        self.stack.push(Frame::Array(vec![]));
+    }
+    pub fn begin_object(&mut self) {
+        self.stack.push(Frame::Object {
+            pairs: vec![],
+            key: None,
+            unique_keys: self.unique_keys,
+            skip_nulls: self.skip_nulls,
+        });
+    }
+    /// `WJB_BEGIN_OBJECT` with this object's own unique/skip-nulls flags.
+    pub fn begin_object_with(&mut self, unique_keys: bool, skip_nulls: bool) {
+        self.stack.push(Frame::Object {
+            pairs: vec![],
+            key: None,
+            unique_keys,
+            skip_nulls,
+        });
+    }
+    /// The value as if every open container were closed now.
+    pub fn snapshot(&self) -> Result<Jv> {
+        let mut b = Builder {
+            stack: self.stack.clone(),
+            result: self.result.clone(),
+            unique_keys: false,
+            skip_nulls: false,
+        };
+        while !b.stack.is_empty() {
+            b.end()?;
+        }
+        Ok(b.into_result())
+    }
+    pub fn key(&mut self, k: String) {
+        if let Some(Frame::Object { key, .. }) = self.stack.last_mut() {
+            *key = Some(k);
+        }
+    }
+    /// A value (WJB_VALUE / WJB_ELEM, or the whole result at top level).
+    /// A container value is taken as is (objects in it are already
+    /// unique).
+    pub fn value(&mut self, v: Jv) {
+        match self.stack.last_mut() {
+            None => self.result = Some(v),
+            Some(Frame::Array(a)) => a.push(v),
+            Some(Frame::Object { pairs, key, .. }) => {
+                pairs.push((key.take().unwrap_or_default(), v));
+            }
+        }
+    }
+    pub fn end(&mut self) -> Result<()> {
+        let v = match self.stack.pop() {
+            Some(Frame::Array(a)) => Jv::Array(a),
+            Some(Frame::Object {
+                pairs,
+                unique_keys,
+                skip_nulls,
+                ..
+            }) => Jv::Object(uniqueify(pairs, unique_keys, skip_nulls)?),
+            None => return Ok(()),
+        };
+        self.value(v);
+        Ok(())
+    }
+    /// The value being built at the innermost level is an object.
+    pub fn in_object(&self) -> bool {
+        matches!(self.stack.last(), Some(Frame::Object { .. }))
+    }
+    pub fn into_result(self) -> Jv {
+        self.result.unwrap_or(Jv::Null)
+    }
+}
+
+/// `checkStringLen`.
+pub fn check_string_len(len: usize) -> Result<()> {
+    if len > JENTRY_OFFLENMASK as usize {
+        return Err(error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "string too long to represent as jsonb string"
+        )
+        .detail(
+            "Due to an implementation restriction, jsonb strings cannot exceed %d bytes.",
+            args![JENTRY_OFFLENMASK as i32],
+        ));
+    }
+    Ok(())
+}
+
+/// The jsonb_in semantic actions.
+struct InSem {
+    b: Builder,
+}
+
+impl Sem for InSem {
+    fn object_start(&mut self, _: &Lexer) -> Result<()> {
+        self.b.begin_object();
+        Ok(())
+    }
+    fn object_end(&mut self, _: &Lexer) -> Result<()> {
+        self.b.end()
+    }
+    fn array_start(&mut self, _: &Lexer) -> Result<()> {
+        self.b.begin_array();
+        Ok(())
+    }
+    fn array_end(&mut self, _: &Lexer) -> Result<()> {
+        self.b.end()
+    }
+    fn object_field_start(&mut self, _: &Lexer, fname: &str, _: bool) -> Result<()> {
+        check_string_len(fname.len())?;
+        self.b.key(fname.to_string());
+        Ok(())
+    }
+    fn scalar(&mut self, _: &Lexer, token: Option<String>, tt: Tok) -> Result<()> {
+        let token = token.unwrap_or_default();
+        let v = match tt {
+            Tok::String => {
+                check_string_len(token.len())?;
+                Jv::String(token)
+            }
+            Tok::Number => Jv::Numeric(crate::numeric_in(&token, -1)?),
+            Tok::True => Jv::Bool(true),
+            Tok::False => Jv::Bool(false),
+            _ => Jv::Null,
+        };
+        self.b.value(v);
+        Ok(())
+    }
+}
+
+/// Parses JSON text into a jsonb value (`jsonb_from_cstring`).
+pub fn parse(s: &str, unique_keys: bool, max_stack_kb: i32) -> Result<Jv> {
+    let mut lex = Lexer::with_depth(s, true, max_stack_kb);
+    let mut sem = InSem {
+        b: Builder {
+            unique_keys,
+            ..Builder::default()
+        },
+    };
+    lex::parse_or_error(&mut lex, &mut sem)?;
+    Ok(sem.b.into_result())
+}
+
+// ---- encoding (convertToJsonb) -------------------------------------------
+
+fn pad_to_int(buf: &mut Vec<u8>) -> u32 {
+    let pad = (4 - buf.len() % 4) % 4;
+    buf.resize(buf.len() + pad, 0);
+    pad as u32
+}
+
+fn too_big(what: &'static str) -> PgError {
+    if what == "array" {
+        error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "total size of jsonb array elements exceeds the maximum of %d bytes",
+            JENTRY_OFFLENMASK as i32
+        )
+    } else {
+        error!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "total size of jsonb object elements exceeds the maximum of %d bytes",
+            JENTRY_OFFLENMASK as i32
+        )
+    }
+}
+
+/// `convertJsonbScalar`: appends the value's data, returns its JEntry.
+fn encode_scalar(buf: &mut Vec<u8>, v: &Jv) -> u32 {
+    match v {
+        Jv::Null => JENTRY_ISNULL,
+        Jv::String(s) => {
+            buf.extend_from_slice(s.as_bytes());
+            s.len() as u32
+        }
+        Jv::Numeric(n) => {
+            let pad = pad_to_int(buf);
+            let len = n.len() + 4;
+            buf.extend_from_slice(&((len as u32) << 2).to_le_bytes());
+            buf.extend_from_slice(n);
+            JENTRY_ISNUMERIC | (pad + len as u32)
+        }
+        Jv::Bool(b) => {
+            if *b {
+                JENTRY_ISBOOL_TRUE
+            } else {
+                JENTRY_ISBOOL_FALSE
+            }
+        }
+        Jv::Datetime(d) => {
+            // ponytail: encodes with the default session settings; jsonpath
+            // results carry their zone in `tz`.
+            let s = crate::json::encode_datetime(
+                &d.value,
+                d.typ,
+                Some(d.tz),
+                &crate::DateTimeConfig::default(),
+            )
+            .unwrap_or_default();
+            buf.extend_from_slice(s.as_bytes());
+            s.len() as u32
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn encode_value(buf: &mut Vec<u8>, v: &Jv, raw_scalar: bool) -> Result<u32> {
+    match v {
+        Jv::Array(elems) => encode_container(buf, elems.iter(), None, raw_scalar),
+        Jv::Object(pairs) => {
+            let keys: Vec<Jv> = pairs.iter().map(|p| Jv::String(p.0.clone())).collect();
+            encode_container(buf, pairs.iter().map(|p| &p.1), Some(&keys), false)
+        }
+        _ => Ok(encode_scalar(buf, v)),
+    }
+}
+
+/// `convertJsonbArray` / `convertJsonbObject` (`keys` given).
+fn encode_container<'a>(
+    buf: &mut Vec<u8>,
+    vals: impl ExactSizeIterator<Item = &'a Jv>,
+    keys: Option<&[Jv]>,
+    raw_scalar: bool,
+) -> Result<u32> {
+    let is_obj = keys.is_some();
+    let keys = keys.unwrap_or(&[]);
+    let base = buf.len();
+    pad_to_int(buf);
+    let n = vals.len();
+    let what = if is_obj { "object" } else { "array" };
+    let mut header = n as u32 | if is_obj { JB_FOBJECT } else { JB_FARRAY };
+    if raw_scalar {
+        header |= JB_FSCALAR;
+    }
+    buf.extend_from_slice(&header.to_le_bytes());
+    let mut jentry_off = buf.len();
+    buf.resize(buf.len() + 4 * (n + keys.len()), 0);
+    let mut totallen: u32 = 0;
+    let mut put = |buf: &mut Vec<u8>, meta: u32, i: usize, totallen: &mut u32| -> Result<()> {
+        let len = meta & JENTRY_OFFLENMASK;
+        *totallen += len;
+        if *totallen > JENTRY_OFFLENMASK {
+            return Err(too_big(what));
+        }
+        let meta = if i % JB_OFFSET_STRIDE == 0 {
+            (meta & JENTRY_TYPEMASK) | *totallen | JENTRY_HAS_OFF
+        } else {
+            meta
+        };
+        buf[jentry_off..jentry_off + 4].copy_from_slice(&meta.to_le_bytes());
+        jentry_off += 4;
+        Ok(())
+    };
+    for (i, k) in keys.iter().enumerate() {
+        let meta = encode_scalar(buf, k);
+        put(buf, meta, i, &mut totallen)?;
+    }
+    for (i, v) in vals.enumerate() {
+        let meta = encode_value(buf, v, false)?;
+        put(buf, meta, i + keys.len(), &mut totallen)?;
+    }
+    let total = buf.len() - base;
+    if total > JENTRY_OFFLENMASK as usize {
+        return Err(too_big(what));
+    }
+    Ok(JENTRY_ISCONTAINER | total as u32)
+}
+
+/// `JsonbValueToJsonb`: the datum bytes (without varlena header).
+pub fn encode(v: &Jv) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if v.is_scalar() {
+        encode_container(&mut buf, std::iter::once(v), None, true)?;
+    } else {
+        encode_value(&mut buf, v, false)?;
+    }
+    Ok(buf)
+}
+
+/// [`encode`] as a datum.
+pub fn to_datum(v: &Jv) -> Result<Datum> {
+    Ok(Datum::from_bytes(encode(v)?))
+}
+
+// ---- decoding ------------------------------------------------------------
+
+fn corrupt() -> PgError {
+    error!(sqlstate::DATA_CORRUPTED, "invalid jsonb value")
+}
+
+fn rd_u32(b: &[u8], at: usize) -> Result<u32> {
+    b.get(at..at + 4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .ok_or_else(corrupt)
+}
+
+/// The container at `b[0..]` (4-byte aligned relative to the datum).
+fn decode_container(b: &[u8], base: usize) -> Result<Jv> {
+    let header = rd_u32(b, base)?;
+    let n = (header & JB_CMASK) as usize;
+    let is_obj = header & JB_FOBJECT != 0;
+    let nent = if is_obj { 2 * n } else { n };
+    let children = base + 4;
+    let data = children + 4 * nent;
+    let mut ents = Vec::with_capacity(nent);
+    for i in 0..nent {
+        ents.push(rd_u32(b, children + 4 * i)?);
+    }
+    let mut out = Vec::with_capacity(nent);
+    let mut off: usize = 0;
+    for &je in &ents {
+        let end = if je & JENTRY_HAS_OFF != 0 {
+            (je & JENTRY_OFFLENMASK) as usize
+        } else {
+            off + (je & JENTRY_OFFLENMASK) as usize
+        };
+        let start = data + off;
+        let stop = data + end;
+        if stop > b.len() || start > stop {
+            return Err(corrupt());
+        }
+        let v = match je & JENTRY_TYPEMASK {
+            JENTRY_ISNULL => Jv::Null,
+            JENTRY_ISSTRING => Jv::String(
+                String::from_utf8(b[start..stop].to_vec()).map_err(|_| corrupt())?,
+            ),
+            JENTRY_ISNUMERIC => {
+                let a = data + off.next_multiple_of(4);
+                let len = (rd_u32(b, a)? >> 2) as usize;
+                if a + len > b.len() || len < 4 {
+                    return Err(corrupt());
+                }
+                Jv::Numeric(b[a + 4..a + len].to_vec())
+            }
+            JENTRY_ISBOOL_TRUE => Jv::Bool(true),
+            JENTRY_ISBOOL_FALSE => Jv::Bool(false),
+            JENTRY_ISCONTAINER => decode_container(b, data + off.next_multiple_of(4))?,
+            _ => return Err(corrupt()),
+        };
+        out.push(v);
+        off = end;
+    }
+    if is_obj {
+        let vals = out.split_off(n);
+        let pairs = out
+            .into_iter()
+            .zip(vals)
+            .map(|(k, v)| match k {
+                Jv::String(s) => Ok((s, v)),
+                _ => Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unexpected jsonb type as object key"
+                )),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Jv::Object(pairs))
+    } else if header & JB_FSCALAR != 0 && n == 1 {
+        Ok(out.pop().unwrap())
+    } else {
+        Ok(Jv::Array(out))
+    }
+}
+
+/// Decodes datum bytes; a raw scalar comes back as the scalar.
+pub fn decode(b: &[u8]) -> Result<Jv> {
+    decode_container(b, 0)
+}
+
+/// [`decode`] of a datum.
+pub fn from_datum(d: &Datum) -> Result<Jv> {
+    decode(d.as_bytes())
+}
+
+/// The root header flags of datum bytes.
+pub fn root_header(b: &[u8]) -> u32 {
+    b.get(..4)
+        .map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()))
+}
+
+// ---- output (JsonbToCStringWorker) ---------------------------------------
+
+/// `jsonb_put_escaped_value`.
+fn put_scalar(out: &mut String, v: &Jv) {
+    match v {
+        Jv::Null => out.push_str("null"),
+        Jv::String(s) => lex::escape_json(out, s),
+        Jv::Numeric(n) => out.push_str(&crate::numeric_out(n)),
+        Jv::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Jv::Datetime(d) => {
+            let s = crate::json::encode_datetime(
+                &d.value,
+                d.typ,
+                Some(d.tz),
+                &crate::DateTimeConfig::default(),
+            )
+            .unwrap_or_default();
+            lex::escape_json(out, &s)
+        }
+        _ => {}
+    }
+}
+
+struct Printer {
+    out: String,
+    first: bool,
+    level: usize,
+    ispaces: usize,
+    use_indent: bool,
+    indent: bool,
+    raw_scalar: bool,
+    last_was_key: bool,
+}
+
+impl Printer {
+    fn add_indent(&mut self, on: bool, level: usize) {
+        if on {
+            self.out.push('\n');
+            for _ in 0..level * 4 {
+                self.out.push(' ');
+            }
+        }
+    }
+    fn comma(&mut self) {
+        if !self.first {
+            self.out.push_str(&", "[..self.ispaces]);
+        }
+    }
+    /// End of one iteration of the C loop.
+    fn step(&mut self, redo: bool) {
+        self.use_indent = self.indent;
+        self.last_was_key = redo;
+    }
+    fn begin_array(&mut self, raw: bool) {
+        self.comma();
+        if !raw {
+            self.add_indent(self.use_indent && !self.last_was_key, self.level);
+            self.out.push('[');
+        } else {
+            self.raw_scalar = true;
+        }
+        self.first = true;
+        self.level += 1;
+        self.step(false);
+    }
+    fn begin_object(&mut self) {
+        self.comma();
+        self.add_indent(self.use_indent && !self.last_was_key, self.level);
+        self.out.push('{');
+        self.first = true;
+        self.level += 1;
+        self.step(false);
+    }
+    fn end_array(&mut self) {
+        self.level -= 1;
+        if !self.raw_scalar {
+            self.add_indent(self.use_indent, self.level);
+            self.out.push(']');
+        }
+        self.first = false;
+        self.step(false);
+    }
+    fn end_object(&mut self) {
+        self.level -= 1;
+        self.add_indent(self.use_indent, self.level);
+        self.out.push('}');
+        self.first = false;
+        self.step(false);
+    }
+    fn elem(&mut self, v: &Jv) {
+        self.comma();
+        self.first = false;
+        if !self.raw_scalar {
+            self.add_indent(self.use_indent, self.level);
+        }
+        put_scalar(&mut self.out, v);
+        self.step(false);
+    }
+    fn walk(&mut self, v: &Jv, raw: bool) {
+        match v {
+            Jv::Array(a) => {
+                self.begin_array(raw);
+                for e in a {
+                    if e.is_scalar() {
+                        self.elem(e);
+                    } else {
+                        self.walk(e, false);
+                    }
+                }
+                self.end_array();
+            }
+            Jv::Object(p) => {
+                self.begin_object();
+                for (k, val) in p {
+                    // WJB_KEY, with its scalar value in the same step
+                    self.comma();
+                    self.first = true;
+                    self.add_indent(self.use_indent, self.level);
+                    lex::escape_json(&mut self.out, k);
+                    self.out.push_str(": ");
+                    if val.is_scalar() {
+                        self.first = false;
+                        put_scalar(&mut self.out, val);
+                        self.step(false);
+                    } else {
+                        self.step(true);
+                        self.walk(val, false);
+                    }
+                }
+                self.end_object();
+            }
+            s => {
+                // a raw scalar root
+                self.begin_array(true);
+                self.elem(s);
+                self.end_array();
+            }
+        }
+    }
+}
+
+fn to_cstring(v: &Jv, indent: bool) -> String {
+    let mut p = Printer {
+        out: String::new(),
+        first: true,
+        level: 0,
+        ispaces: if indent { 1 } else { 2 },
+        use_indent: false,
+        indent,
+        raw_scalar: false,
+        last_was_key: false,
+    };
+    p.walk(v, false);
+    p.out
+}
+
+/// `JsonbToCString`.
+pub fn to_string(v: &Jv) -> String {
+    to_cstring(v, false)
+}
+
+/// `JsonbToCStringIndent` (`jsonb_pretty`).
+pub fn to_string_indent(v: &Jv) -> String {
+    to_cstring(v, true)
+}
+
+// ---- comparison and hashing ----------------------------------------------
+
+/// `compareJsonbScalarValue` (C collation for strings).
+fn cmp_scalar(a: &Jv, b: &Jv) -> Ordering {
+    match (a, b) {
+        (Jv::String(x), Jv::String(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Jv::Numeric(x), Jv::Numeric(y)) => crate::numeric_cmp(x, y),
+        (Jv::Bool(x), Jv::Bool(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+fn cmp_value(a: &Jv, araw: bool, b: &Jv, braw: bool) -> Ordering {
+    let (ta, tb) = (a.type_code(), b.type_code());
+    if ta != tb {
+        return ta.cmp(&tb);
+    }
+    match (a, b) {
+        (Jv::Array(x), Jv::Array(y)) => {
+            let mut res = Ordering::Equal;
+            if araw != braw {
+                res = if araw {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            if x.len() != y.len() {
+                res = x.len().cmp(&y.len());
+            }
+            if res != Ordering::Equal {
+                return res;
+            }
+            for (e, f) in x.iter().zip(y) {
+                let r = cmp_value(e, false, f, false);
+                if r != Ordering::Equal {
+                    return r;
+                }
+            }
+            Ordering::Equal
+        }
+        (Jv::Object(x), Jv::Object(y)) => {
+            if x.len() != y.len() {
+                return x.len().cmp(&y.len());
+            }
+            for ((k1, v1), (k2, v2)) in x.iter().zip(y) {
+                let r = k1.as_bytes().cmp(k2.as_bytes());
+                if r != Ordering::Equal {
+                    return r;
+                }
+                let r = cmp_value(v1, false, v2, false);
+                if r != Ordering::Equal {
+                    return r;
+                }
+            }
+            Ordering::Equal
+        }
+        _ => cmp_scalar(a, b),
+    }
+}
+
+fn wrap_raw(v: &Jv) -> (std::borrow::Cow<'_, Jv>, bool) {
+    if v.is_scalar() {
+        (std::borrow::Cow::Owned(Jv::Array(vec![v.clone()])), true)
+    } else {
+        (std::borrow::Cow::Borrowed(v), false)
+    }
+}
+
+/// `compareJsonbContainers` of two root values.
+pub fn compare(a: &Jv, b: &Jv) -> Ordering {
+    let (a, ar) = wrap_raw(a);
+    let (b, br) = wrap_raw(b);
+    cmp_value(&a, ar, &b, br)
+}
+
+/// `equalsJsonbScalarValue`.
+pub fn scalar_eq(a: &Jv, b: &Jv) -> bool {
+    match (a, b) {
+        (Jv::Null, Jv::Null) => true,
+        (Jv::String(x), Jv::String(y)) => x == y,
+        (Jv::Numeric(x), Jv::Numeric(y)) => crate::numeric_cmp(x, y) == Ordering::Equal,
+        (Jv::Bool(x), Jv::Bool(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn hash_scalar(v: &Jv, hash: &mut u32) {
+    let tmp = match v {
+        Jv::Null => 0x01,
+        Jv::String(s) => hashfn::hash_bytes(s.as_bytes()),
+        Jv::Numeric(n) => crate::hash_numeric(n) as u32,
+        Jv::Bool(b) => {
+            if *b {
+                0x02
+            } else {
+                0x04
+            }
+        }
+        _ => 0,
+    };
+    *hash = hash.rotate_left(1) ^ tmp;
+}
+
+fn hash_scalar_ext(v: &Jv, hash: &mut u64, seed: u64) {
+    let tmp = match v {
+        Jv::Null => seed.wrapping_add(0x01),
+        Jv::String(s) => hashfn::hash_bytes_extended(s.as_bytes(), seed),
+        Jv::Numeric(n) => crate::hash_numeric_extended(n, seed as i64) as u64,
+        Jv::Bool(b) => {
+            if seed != 0 {
+                hashfn::hash_bytes_extended(&(*b as u32).to_le_bytes(), seed)
+            } else if *b {
+                0x02
+            } else {
+                0x04
+            }
+        }
+        _ => 0,
+    };
+    // ROTATE_HIGH_AND_LOW_32BITS
+    let h = *hash;
+    let rot = ((h << 1) & 0xffff_fffe_ffff_fffe) | ((h >> 31) & 0x0000_0001_0000_0001);
+    *hash = rot ^ tmp;
+}
+
+fn hash_walk(v: &Jv, hash: &mut u32) {
+    match v {
+        Jv::Array(a) => {
+            *hash ^= JB_FARRAY;
+            for e in a {
+                hash_walk(e, hash);
+            }
+        }
+        Jv::Object(p) => {
+            *hash ^= JB_FOBJECT;
+            for (k, val) in p {
+                hash_scalar(&Jv::String(k.clone()), hash);
+                hash_walk(val, hash);
+            }
+        }
+        s => hash_scalar(s, hash),
+    }
+}
+
+fn hash_walk_ext(v: &Jv, hash: &mut u64, seed: u64) {
+    match v {
+        Jv::Array(a) => {
+            *hash ^= ((JB_FARRAY as u64) << 32) | JB_FARRAY as u64;
+            for e in a {
+                hash_walk_ext(e, hash, seed);
+            }
+        }
+        Jv::Object(p) => {
+            *hash ^= ((JB_FOBJECT as u64) << 32) | JB_FOBJECT as u64;
+            for (k, val) in p {
+                hash_scalar_ext(&Jv::String(k.clone()), hash, seed);
+                hash_walk_ext(val, hash, seed);
+            }
+        }
+        s => hash_scalar_ext(s, hash, seed),
+    }
+}
+
+fn root_count(v: &Jv) -> usize {
+    match v {
+        Jv::Array(a) => a.len(),
+        Jv::Object(p) => p.len(),
+        _ => 1,
+    }
+}
+
+/// `jsonb_hash`.
+pub fn jsonb_hash(v: &Jv) -> i32 {
+    if root_count(v) == 0 {
+        return 0;
+    }
+    let mut h = 0u32;
+    let (w, _) = wrap_raw(v);
+    hash_walk(&w, &mut h);
+    h as i32
+}
+
+/// `jsonb_hash_extended`.
+pub fn jsonb_hash_extended(v: &Jv, seed: i64) -> i64 {
+    if root_count(v) == 0 {
+        return seed;
+    }
+    let mut h = 0u64;
+    let (w, _) = wrap_raw(v);
+    hash_walk_ext(&w, &mut h, seed as u64);
+    h as i64
+}
+
+// ---- containment (JsonbDeepContains) -------------------------------------
+
+fn deep_contains(val: &Jv, vraw: bool, cont: &Jv, craw: bool) -> bool {
+    match (val, cont) {
+        (Jv::Object(lhs), Jv::Object(rhs)) => {
+            if lhs.len() < rhs.len() {
+                return false;
+            }
+            for (k, cv) in rhs {
+                let Some(lv) = val.get_key(k) else {
+                    return false;
+                };
+                let _ = lhs;
+                match (lv.is_scalar(), cv.is_scalar()) {
+                    (true, true) => {
+                        if lv.type_code() != cv.type_code() || !scalar_eq(lv, cv) {
+                            return false;
+                        }
+                    }
+                    (false, false) => {
+                        if !deep_contains(lv, false, cv, false) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        (Jv::Array(lhs), Jv::Array(rhs)) => {
+            if vraw && !craw {
+                return false;
+            }
+            let lconts: Vec<&Jv> = lhs.iter().filter(|e| !e.is_scalar()).collect();
+            for c in rhs {
+                if c.is_scalar() {
+                    if !lhs
+                        .iter()
+                        .any(|e| e.type_code() == c.type_code() && scalar_eq(e, c))
+                    {
+                        return false;
+                    }
+                } else {
+                    if lconts.is_empty() {
+                        return false;
+                    }
+                    if !lconts.iter().any(|l| deep_contains(l, false, c, false)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `jsonb_contains`: `a @> b`.
+pub fn contains(a: &Jv, b: &Jv) -> bool {
+    if matches!(a, Jv::Object(_)) != matches!(b, Jv::Object(_)) {
+        return false;
+    }
+    let (a, ar) = wrap_raw(a);
+    let (b, br) = wrap_raw(b);
+    deep_contains(&a, ar, &b, br)
+}
+
+/// `findJsonbValueFromContainer(JB_FOBJECT | JB_FARRAY)` for a string:
+/// a key of an object or a string element of an array (`?`).
+pub fn exists(v: &Jv, key: &str) -> bool {
+    match v {
+        Jv::Object(_) => v.get_key(key).is_some(),
+        Jv::Array(a) => a.iter().any(|e| matches!(e, Jv::String(s) if s == key)),
+        Jv::String(s) => s == key,
+        _ => false,
+    }
+}
+
+// ---- type I/O ------------------------------------------------------------
+
+/// `jsonb_in`.
+pub fn jsonb_in(s: &str, max_stack_kb: i32) -> Result<Vec<u8>> {
+    encode(&parse(s, false, max_stack_kb)?)
+}
+
+/// `jsonb_out`.
+pub fn jsonb_out(b: &[u8]) -> String {
+    decode(b).map_or_else(|e| e.message.render(), |v| to_string(&v))
+}
+
+/// `jsonb_send`: version 1, then the text.
+pub fn jsonb_send(b: &[u8]) -> Vec<u8> {
+    let mut out = vec![1u8];
+    out.extend_from_slice(jsonb_out(b).as_bytes());
+    out
+}
+
+/// `jsonb_recv`.
+pub fn jsonb_recv(buf: &mut &[u8]) -> Result<Vec<u8>> {
+    let version = getbyte(buf)?;
+    if version != 1 {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "unsupported jsonb version number %d", version as i32
+        ));
+    }
+    let s = getmsgtext(buf)?;
+    jsonb_in(s, lex::DEFAULT_MAX_STACK_KB)
+}
+
+/// `jsonb_typeof`.
+pub fn jsonb_typeof(v: &Jv) -> &'static str {
+    v.type_name()
+}
+
+/// `cannotCastJsonbValue`.
+pub fn cannot_cast(v: &Jv, sqltype: &str) -> PgError {
+    let m: &'static str = match v {
+        Jv::Null => "cannot cast jsonb null to type %s",
+        Jv::String(_) => "cannot cast jsonb string to type %s",
+        Jv::Numeric(_) => "cannot cast jsonb numeric to type %s",
+        Jv::Bool(_) => "cannot cast jsonb boolean to type %s",
+        Jv::Array(_) => "cannot cast jsonb array to type %s",
+        Jv::Object(_) => "cannot cast jsonb object to type %s",
+        Jv::Datetime(_) => "cannot cast jsonb array or object to type %s",
+    };
+    PgError::new(
+        errors::Severity::Error,
+        sqlstate::INVALID_PARAMETER_VALUE,
+        m,
+        args![sqltype],
+    )
+}
+
+/// The scalar of a raw-scalar jsonb for a cast to `sqltype`: `Ok(None)` for
+/// null (the cast returns NULL).
+fn cast_scalar<'a>(v: &'a Jv, sqltype: &str) -> Result<Option<&'a Jv>> {
+    match v {
+        Jv::Array(_) | Jv::Object(_) => Err(cannot_cast(v, sqltype)),
+        Jv::Null => Ok(None),
+        s => Ok(Some(s)),
+    }
+}
+
+/// `jsonb_bool`.
+pub fn jsonb_bool(v: &Jv) -> Result<Option<bool>> {
+    match cast_scalar(v, "boolean")? {
+        None => Ok(None),
+        Some(Jv::Bool(b)) => Ok(Some(*b)),
+        Some(s) => Err(cannot_cast(s, "boolean")),
+    }
+}
+
+/// The numeric of a jsonb number for casts (`jsonb_numeric`, `jsonb_int4`,
+/// ...); `sqltype` names the target in errors.
+pub fn jsonb_num<'a>(v: &'a Jv, sqltype: &str) -> Result<Option<&'a [u8]>> {
+    match cast_scalar(v, sqltype)? {
+        None => Ok(None),
+        Some(Jv::Numeric(n)) => Ok(Some(n)),
+        Some(s) => Err(cannot_cast(s, sqltype)),
+    }
+}
+
+/// `JsonbUnquote`.
+pub fn unquote(v: &Jv) -> String {
+    match v {
+        Jv::String(s) => s.clone(),
+        Jv::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Jv::Numeric(n) => crate::numeric_out(n),
+        Jv::Null => "null".to_string(),
+        _ => to_string(v),
+    }
+}

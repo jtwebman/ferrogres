@@ -285,6 +285,10 @@ pub struct DateTimeConfig {
     pub xact_start: TimestampTz,
     /// `GetCurrentStatementStartTimestamp()`.
     pub stmt_start: TimestampTz,
+    /// The `max_stack_depth` GUC in kB: how deep json/jsonpath input may
+    /// nest (not a date/time setting; this is the session struct the
+    /// session-aware built-ins get).
+    pub max_stack_depth_kb: i32,
 }
 
 impl Default for DateTimeConfig {
@@ -302,6 +306,7 @@ impl Default for DateTimeConfig {
             abbrevs: AbbrevTable::default_set(),
             xact_start: 0,
             stmt_start: 0,
+            max_stack_depth_kb: 2048,
         }
     }
 }
@@ -492,6 +497,7 @@ impl DateTimeConfig {
             abbrevs,
             xact_start: 0,
             stmt_start: 0,
+            max_stack_depth_kb: 2048,
         }
     }
 }

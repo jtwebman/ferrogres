@@ -53,6 +53,9 @@ mod floatmath;
 pub mod formatting;
 pub mod geo;
 pub mod hashfn;
+pub mod json;
+pub mod jsonb;
+pub mod jsonpath;
 mod int;
 mod like;
 pub mod mac;
@@ -127,6 +130,9 @@ pub mod typoid {
     pub const TXID_SNAPSHOT: Oid = 2970;
     pub const PG_SNAPSHOT: Oid = 5038;
     pub const OID8: Oid = 6437;
+    pub const JSON: Oid = 114;
+    pub const JSONB: Oid = 3802;
+    pub const JSONPATH: Oid = 4072;
 }
 
 /// A value; see the crate docs.
