@@ -573,7 +573,10 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
     });
     let st = compile(io.cat, &e, &Layout::new())?;
     let Some(env) = io.env else {
-        let name = io.cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
+        let name = io
+            .cat
+            .typ(typ)
+            .map_or(typ.to_string(), |t| t.typname.clone());
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "input of type %s is not supported yet", name

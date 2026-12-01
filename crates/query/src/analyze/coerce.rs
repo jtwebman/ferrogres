@@ -246,9 +246,9 @@ impl Cx<'_> {
                 value,
                 location: con.location,
             });
-            return Ok(self.coerce_to_domain(
-                newcon, base, basemod, target, cc, cformat, location, false,
-            ));
+            return Ok(
+                self.coerce_to_domain(newcon, base, basemod, target, cc, cformat, location, false)
+            );
         }
         if let Expr::Collate(coll) = node {
             // Push the coercion under the COLLATE; drop it if the target
@@ -287,12 +287,10 @@ impl Cx<'_> {
             }
             path => {
                 let (base, basemod) = self.cat.base_type_and_typmod(target, typmod);
-                let result = self.build_coercion_expression(
-                    node, path, base, basemod, cc, cformat, location,
-                )?;
-                return Ok(self.coerce_to_domain(
-                    result, base, basemod, target, cc, cformat, location, true,
-                ));
+                let result = self
+                    .build_coercion_expression(node, path, base, basemod, cc, cformat, location)?;
+                return Ok(self
+                    .coerce_to_domain(result, base, basemod, target, cc, cformat, location, true));
             }
         }
         if input == RECORD && self.is_complex(target) {
@@ -339,7 +337,8 @@ impl Cx<'_> {
         let Expr::Row(row) = node else {
             return Err(cannot(None, location.max(node.location())));
         };
-        let relid = self.cat.typ(target).map_or(0, |t| t.typrelid);
+        let (base, basemod) = self.cat.base_type_and_typmod(target, -1);
+        let relid = self.cat.typ(base).map_or(0, |t| t.typrelid);
         let mut args = row.args.into_iter();
         let mut newargs = Vec::new();
         let mut ucolno = 1;
@@ -388,13 +387,22 @@ impl Cx<'_> {
                 location.max(row.location.0),
             ));
         }
-        Ok(Expr::Row(RowExpr {
+        let mut rowexpr = Expr::Row(RowExpr {
             args: newargs,
-            row_typeid: target,
+            row_typeid: base,
             row_format: cformat,
             colnames: Vec::new(),
             location: Loc(location),
-        }))
+        });
+        // a domain target applies its constraints
+        if base != target {
+            if let Expr::Row(r) = &mut rowexpr {
+                r.row_format = CoercionForm::ImplicitCast;
+            }
+            rowexpr =
+                self.coerce_to_domain(rowexpr, base, basemod, target, cc, cformat, location, false);
+        }
+        Ok(rowexpr)
     }
 
     #[allow(clippy::too_many_arguments)]

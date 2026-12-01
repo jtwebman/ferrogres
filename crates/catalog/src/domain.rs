@@ -36,11 +36,22 @@ fn set(vals: &mut Vals, k: &str, v: Option<Datum>) {
 
 impl CatalogSnapshot {
     /// The dependencies `GenerateTypeDependencies` records for domain `row`.
-    fn domain_deps(&self, w: &Writer, row: &PgType, default_deps: &[(Oid, Oid, i32)]) -> Result<()> {
+    fn domain_deps(
+        &self,
+        w: &Writer,
+        row: &PgType,
+        default_deps: &[(Oid, Oid, i32)],
+    ) -> Result<()> {
         let me = (PG_TYPE, row.oid, 0);
         owner_dep(w, PG_TYPE, row.oid, row.typowner)?;
         let mut refs = vec![(PG_NAMESPACE, row.typnamespace)];
-        for p in [row.typinput, row.typoutput, row.typreceive, row.typsend, row.typanalyze] {
+        for p in [
+            row.typinput,
+            row.typoutput,
+            row.typreceive,
+            row.typsend,
+            row.typanalyze,
+        ] {
             if p != 0 {
                 refs.push((PG_PROC, p));
             }
@@ -187,7 +198,9 @@ impl CatalogSnapshot {
         let row: PgType = self.update_catalog_row(x, PG_TYPE, domain, &vals)?;
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         self.delete_where(x, PG_DEPEND, 7, |v| {
-            o(v, 0) == PG_TYPE && o(v, 1) == domain && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
+            o(v, 0) == PG_TYPE
+                && o(v, 1) == domain
+                && v[6].as_ref().map(|d| d.as_char()) != Some(b'e')
         })?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             o(v, 0) == self.db.oid && o(v, 1) == PG_TYPE && o(v, 2) == domain
@@ -216,9 +229,14 @@ impl CatalogSnapshot {
     /// `RenameTypeInternal`: `typ` (and its array type) renamed, an
     /// automatic array type in the way moved aside.
     pub fn rename_type(&self, x: &Transaction, typ: Oid, newname: &str) -> Result<CatalogSnapshot> {
-        let t = self.typ(typ).ok_or_else(|| crate::lookup_failed(typ))?.clone();
+        let t = self
+            .typ(typ)
+            .ok_or_else(|| crate::lookup_failed(typ))?
+            .clone();
         let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
-        let old = cur.typ_by_name(newname, t.typnamespace).map(|o| (o.oid, o.typisdefined));
+        let old = cur
+            .typ_by_name(newname, t.typnamespace)
+            .map(|o| (o.oid, o.typisdefined));
         if let Some((o, defined)) = old {
             let moved = if defined {
                 cur.move_array_type_name(x, o, newname, t.typnamespace)?

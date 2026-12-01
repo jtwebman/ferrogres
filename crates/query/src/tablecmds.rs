@@ -955,7 +955,8 @@ fn exec_cmd<'a>(
             // as the column's default)
             let type_default = match (&default_expr, tab.cur.typ(col.typid)) {
                 (None, Some(t)) if t.typdefaultbin.is_some() => {
-                    let e = crate::nodes::read::string_to_node(t.typdefaultbin.as_deref().unwrap())?;
+                    let e =
+                        crate::nodes::read::string_to_node(t.typdefaultbin.as_deref().unwrap())?;
                     let et = e.typ();
                     pcx.coerce_to_target_type(
                         e,
@@ -974,20 +975,18 @@ fn exec_cmd<'a>(
             let domain_null = {
                 let base = tab.cur.base_type(col.typid);
                 let (nn, cks) = crate::exec::expr::domain_constraints(&tab.cur, col.typid)?;
-                (eff_default.is_none() && base != col.typid && (nn || !cks.is_empty())).then(
-                    || {
-                        pcx.coerce_to_domain(
-                            crate::analyze::null_const(base),
-                            base,
-                            -1,
-                            col.typid,
-                            crate::analyze::CoercionContext::Implicit,
-                            ast::CoercionForm::ImplicitCast,
-                            -1,
-                            false,
-                        )
-                    },
-                )
+                (eff_default.is_none() && base != col.typid && (nn || !cks.is_empty())).then(|| {
+                    pcx.coerce_to_domain(
+                        crate::analyze::null_const(base),
+                        base,
+                        -1,
+                        col.typid,
+                        crate::analyze::CoercionContext::Implicit,
+                        ast::CoercionForm::ImplicitCast,
+                        -1,
+                        false,
+                    )
+                })
             };
             col.default_deps = match &default_expr {
                 Some(e) => expr_references(&tab.cur, e)?,

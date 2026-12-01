@@ -791,13 +791,19 @@ pub(crate) fn perform_deletion(
                 }),
             });
         }
-        return Err(error!(
-            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-            "cannot drop %s because other objects depend on it",
-            Arg::Msg(describe(cx, first))
-        )
-        .detail("%s", vec![detail.unwrap()])
-        .hint(
+        let e = if roots.len() == 1 {
+            error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because other objects depend on it",
+                Arg::Msg(describe(cx, first))
+            )
+        } else {
+            error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop desired object(s) because other objects depend on them"
+            )
+        };
+        return Err(e.detail("%s", vec![detail.unwrap()]).hint(
             "Use DROP ... CASCADE to drop the dependent objects too.",
             args![],
         ));

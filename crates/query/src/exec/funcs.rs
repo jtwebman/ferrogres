@@ -155,6 +155,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
             }
         }),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
+        // misc.c: NULL for a bogus OID
+        "pg_basetype" => Scalar(|cx, a| {
+            Ok(a[0].as_ref().and_then(|t| {
+                let t = t.as_oid();
+                cx.io
+                    .cat
+                    .typ(t)
+                    .map(|_| Datum::from_oid(cx.io.cat.base_type(t)))
+            }))
+        }),
         // numeric.c: NULL for NaN and infinities
         "numeric_scale" => {
             Scalar(|_, a| Ok(types::numeric_scale(bytes(&a[0])).map(Datum::from_i32)))

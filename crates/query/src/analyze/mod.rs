@@ -234,7 +234,10 @@ impl<'a> Cx<'a> {
 
     /// `ISCOMPLEX`: a composite (row) type.
     pub fn is_complex(&self, t: Oid) -> bool {
-        self.cat.typ(t).is_some_and(|t| t.typrelid != 0)
+        // typeOrDomainTypeRelid
+        self.cat
+            .typ(self.cat.base_type(t))
+            .is_some_and(|t| t.typrelid != 0)
     }
 
     /// `type_is_rowtype` (domains over composites aside).

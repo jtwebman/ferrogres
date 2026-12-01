@@ -962,7 +962,7 @@ impl ParseState<'_> {
                 _ => None,
             }
         } else if self.cx.is_complex(t) {
-            let relid = cat.typ(t).map_or(0, |t| t.typrelid);
+            let relid = cat.typ(cat.base_type(t)).map_or(0, |t| t.typrelid);
             cat.columns(relid)
                 .iter()
                 .position(|a| a.attname == name && !a.attisdropped)
@@ -1003,7 +1003,10 @@ impl ParseState<'_> {
         if let Expr::Row(r) = &base
             && r.args.len() > i
             && (t == catalog::pseudo::RECORD
-                || r.args.len() == cat.columns(cat.typ(t).map_or(0, |t| t.typrelid)).len())
+                || r.args.len()
+                    == cat
+                        .columns(cat.typ(cat.base_type(t)).map_or(0, |t| t.typrelid))
+                        .len())
         {
             return Ok(r.args[i].clone());
         }
@@ -1043,7 +1046,7 @@ impl ParseState<'_> {
                 location,
             ));
         }
-        let relid = cat.typ(t).map_or(0, |t| t.typrelid);
+        let relid = cat.typ(cat.base_type(t)).map_or(0, |t| t.typrelid);
         let cols = cat.columns(relid);
         let whole = matches!(&base, Expr::Row(r) if r.args.len() == cols.len());
         let mut out = Vec::new();
@@ -1071,13 +1074,15 @@ impl ParseState<'_> {
         &mut self,
         base: Expr,
         mut container: Oid,
-        typmod: i32,
+        mut typmod: i32,
         ind: &[&ast::AIndices],
         assignment: bool,
     ) -> Result<SubscriptingRef> {
         if !assignment {
             // transformContainerType
-            container = match self.cx.cat.base_type(container) {
+            let (b, m) = self.cx.cat.base_type_and_typmod(container, typmod);
+            typmod = m;
+            container = match b {
                 INT2VECTOR => INT2ARRAY,
                 OIDVECTOR => OIDARRAY,
                 t => t,

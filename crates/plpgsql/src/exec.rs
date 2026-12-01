@@ -1349,7 +1349,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                             sqlstate::NULL_VALUE_NOT_ALLOWED,
                             "variable \"%s\" declared NOT NULL cannot default to NULL", &v.refname
                         ));
-                    } else if self.cat.typ(v.datatype.typoid).is_some_and(|t| t.typtype == b'd') {
+                    } else if self
+                        .cat
+                        .typ(v.datatype.typoid)
+                        .is_some_and(|t| t.typtype == b'd')
+                    {
                         // the NULL meets the domain's NOT NULL
                         self.assign_value(n, None, 705, -1)?;
                     }

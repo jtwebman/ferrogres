@@ -53,7 +53,6 @@ mod view;
 pub use acl::*;
 pub use aclcheck::*;
 pub use castagg::AggDef;
-pub use typecmds::domain::DomainDef;
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
@@ -72,6 +71,7 @@ pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
 pub use typecmds::basetype::BaseTypeDef;
+pub use typecmds::domain::DomainDef;
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};

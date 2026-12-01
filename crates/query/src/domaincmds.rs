@@ -52,6 +52,12 @@ impl ParamHooks for ValueHook {
     }
 }
 
+/// An error from a `make_parsestate(NULL)` parse state has no position.
+fn no_position(mut e: PgError) -> PgError {
+    e.position = None;
+    e
+}
+
 /// `deparse_expression(expr, NIL, false, false)`.
 fn deparse(ctx: &QueryCtx, cat: &CatalogSnapshot, e: &Expr) -> String {
     let io = crate::exec::typeio::IoCx {
@@ -114,16 +120,20 @@ fn add_check(
         collation: cat.typ(base).map_or(0, |t| t.typcollation),
         location: Loc(-1),
     });
+    // make_parsestate(NULL): errors carry no position
     let cx2 = Cx {
         params: Some(&hook),
+        sql: "",
         ..cx.with_cat(cat)
     };
     let mut ps = ParseState::new(&cx2);
     let raw = c.raw_expr.as_ref().expect("CHECK expression");
-    let e = ps.with_kind(crate::analyze::ExprKind::CheckConstraint, |ps| {
-        ps.transform_expr(raw)
-    })?;
-    let mut e = cx2.coerce_to_boolean(e, "CHECK")?;
+    let e = ps
+        .with_kind(crate::analyze::ExprKind::CheckConstraint, |ps| {
+            ps.transform_expr(raw)
+        })
+        .map_err(no_position)?;
+    let mut e = cx2.coerce_to_boolean(e, "CHECK").map_err(no_position)?;
     assign_expr_collations(cat, &mut e);
     if !e.vars().is_empty() {
         return Err(error!(
@@ -275,7 +285,10 @@ pub(crate) fn create_domain(
             ConstrType::NotNull => {
                 if null_defined {
                     return Err(at(if !not_null {
-                        error!(sqlstate::SYNTAX_ERROR, "conflicting NULL/NOT NULL constraints")
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "conflicting NULL/NOT NULL constraints"
+                        )
                     } else {
                         error!(
                             sqlstate::INVALID_OBJECT_DEFINITION,
@@ -412,7 +425,9 @@ fn check_containers(cat: &CatalogSnapshot, domain: Oid, io: &Cx) -> Result<()> {
     let mut direct = vec![domain];
     loop {
         let more: Vec<Oid> = (cat.rows.typ.iter())
-            .filter(|t| t.typtype == b'd' && direct.contains(&t.typbasetype) && !direct.contains(&t.oid))
+            .filter(|t| {
+                t.typtype == b'd' && direct.contains(&t.typbasetype) && !direct.contains(&t.oid)
+            })
             .map(|t| t.oid)
             .collect();
         if more.is_empty() {
@@ -435,9 +450,11 @@ fn check_containers(cat: &CatalogSnapshot, domain: Oid, io: &Cx) -> Result<()> {
                     .range
                     .iter()
                     .any(|r| r.rngtypid == t.oid && inside.contains(&r.rngsubtype)),
-                b'm' => cat.rows.range.iter().any(|r| {
-                    r.rngmultitypid == t.oid && inside.contains(&r.rngsubtype)
-                }),
+                b'm' => cat
+                    .rows
+                    .range
+                    .iter()
+                    .any(|r| r.rngmultitypid == t.oid && inside.contains(&r.rngsubtype)),
                 b'd' => inside.contains(&t.typbasetype),
                 _ => {
                     let e = cat.element_type(t.oid);
@@ -458,7 +475,10 @@ fn check_containers(cat: &CatalogSnapshot, domain: Oid, io: &Cx) -> Result<()> {
             continue;
         }
         if let Some(a) = (cat.columns(r.oid).iter()).find(|a| {
-            a.attnum > 0 && !a.attisdropped && inside.contains(&a.atttypid) && !direct.contains(&a.atttypid)
+            a.attnum > 0
+                && !a.attisdropped
+                && inside.contains(&a.atttypid)
+                && !direct.contains(&a.atttypid)
         }) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -571,7 +591,10 @@ fn validate_domain(
                 qual: Vec::new(),
             })),
         };
-        let relname = cat.rel(relid).map_or("", |r| r.relname.as_str()).to_string();
+        let relname = cat
+            .rel(relid)
+            .map_or("", |r| r.relname.as_str())
+            .to_string();
         for row in crate::tablecmds::run_plan(cat, ctx, plan)? {
             for (v, &att) in row.iter().zip(&atts) {
                 let colname = || {
@@ -621,9 +644,14 @@ pub(crate) fn alter_domain(
         AlterDomainType::AlterDefault => {
             let mut default = None;
             let mut deps = Vec::new();
+            let cx0 = Cx {
+                sql: "",
+                ..cx.with_cat(cat)
+            };
             if let Some(raw) = &s.def
                 && let Some((d, dp)) =
-                    cook_domain_default(cx, ctx, raw, &t.typname, t.typbasetype, t.typtypmod)?
+                    cook_domain_default(&cx0, ctx, raw, &t.typname, t.typbasetype, t.typtypmod)
+                        .map_err(no_position)?
             {
                 default = Some(d);
                 deps = dp;
@@ -660,13 +688,7 @@ pub(crate) fn alter_domain(
                         )
                     })?
                     .oid;
-                perform_deletion(
-                    cx,
-                    ctx,
-                    &[(PG_CONSTRAINT, con, 0)],
-                    false,
-                    notices,
-                )?
+                perform_deletion(cx, ctx, &[(PG_CONSTRAINT, con, 0)], false, notices)?
             };
             ctx.xact.command_counter_increment()?;
             let snap = snap.set_domain_notnull(ctx.xact, id, notnull)?;
@@ -758,9 +780,7 @@ pub(crate) fn alter_domain(
             if con.contype != b'c' {
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
-                    "constraint \"%s\" of domain \"%s\" is not a check constraint",
-                    cname,
-                    &tname
+                    "constraint \"%s\" of domain \"%s\" is not a check constraint", cname, &tname
                 ));
             }
             if con.convalidated {
