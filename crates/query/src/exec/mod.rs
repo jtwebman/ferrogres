@@ -14,6 +14,7 @@ pub mod record;
 pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
+mod tuplehash;
 pub mod tsfuncs;
 pub mod typeio;
 pub mod window;
@@ -515,18 +516,36 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
         },
         Plan::Agg {
             group,
+            hashed,
             aggs,
             layout,
             child,
         } => {
             let width = layout.len() - aggs.len();
             let input = layout_of(&layout[..width]);
+            let f = |p| Ok(expr::function(cat, p)?.0);
+            let hash = match hashed {
+                Some(h) => Some((
+                    tuplehash::Keys(
+                        (group.iter().zip(&h.procs))
+                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .collect::<Result<_>>()?,
+                    ),
+                    h.nbuckets,
+                )),
+                None => None,
+            };
             Node::Agg(Box::new(agg::AggNode {
                 child: init(cx, child)?,
-                group: group
-                    .iter()
-                    .map(|k| Ok((k.clone(), expr::function(cat, k.cmp_proc)?.0)))
-                    .collect::<Result<_>>()?,
+                group: match hash {
+                    Some(_) => Vec::new(),
+                    None => group
+                        .iter()
+                        .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
+                        .collect::<Result<_>>()?,
+                },
+                hash,
+                out: None,
                 aggs: aggs
                     .iter()
                     .map(|a| agg::AggRun::new(&cx.io, a, &input))

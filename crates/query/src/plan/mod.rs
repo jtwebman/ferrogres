@@ -58,6 +58,7 @@ mod inherit;
 mod joinpath;
 
 use inherit::expand_inherited_tables;
+use joinpath::LVL;
 
 use crate::analyze::BTREE_AM_OID;
 use crate::nodes::*;
@@ -65,6 +66,7 @@ use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::{BoolExprType, JoinType};
 use std::collections::{BTreeSet, HashMap};
+use storage::Oid;
 
 const BTORDER_PROC: i16 = 1;
 /// `FirstNormalObjectId`.
@@ -592,22 +594,25 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     };
     let cat = p.cat;
 
-    let mut plan = if let Some(op) = &q.set_operations {
+    let cands = if let Some(op) = &q.set_operations {
         let body = match recursive {
             Some(wt) => p.recursive_union(op, wt)?,
             None => p.set_op(op)?,
         };
-        Plan::Result {
-            tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-            qual: Vec::new(),
-            child: Some(Box::new(Plan::SubqueryScan {
-                scanrelid: leftmost(op),
-                ncols: op.col_types.len(),
-                child: Box::new(body),
+        vec![(
+            Plan::Result {
+                tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
                 qual: Vec::new(),
-                level: None,
-            })),
-        }
+                child: Some(Box::new(Plan::SubqueryScan {
+                    scanrelid: leftmost(op),
+                    ncols: op.col_types.len(),
+                    child: Box::new(body),
+                    qual: Vec::new(),
+                    level: None,
+                })),
+            },
+            false,
+        )]
     } else {
         p.collect_needed();
         let mut top_quals = Vec::new();
@@ -695,75 +700,36 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             child = Some(dummy(c, relids));
             top_quals.clear();
         }
-        let mut plan = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+        let cands = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
             p.agg(child, top_quals)?
         } else {
-            Plan::Result {
-                tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-                qual: top_quals,
-                child: child.map(Box::new),
+            vec![(
+                Plan::Result {
+                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                    qual: top_quals,
+                    child: child.map(Box::new),
+                },
+                false,
+            )]
+        };
+        let mut out = Vec::new();
+        for (mut plan, hashed) in cands {
+            if q.has_window_funcs {
+                plan = p.windows(plan)?;
             }
-        };
-        if q.has_window_funcs {
-            plan = p.windows(plan)?;
+            out.push((project_set(cat, plan)?, hashed));
         }
-        project_set(cat, plan)?
+        out
     };
-
-    // The order the rows are in so far (sort clauses), for ORDER BY.
-    let mut sorted: Vec<&SortGroupClause> = Vec::new();
-    if q.set_operations.is_none() && !q.has_window_funcs {
-        sorted = q.group_clause.iter().collect();
+    let mut finished = Vec::new();
+    for (plan, hashed) in cands {
+        finished.push(p.finish_upper(plan, hashed)?);
     }
-    if !q.distinct_clause.is_empty() {
-        // create_final_distinct_paths, sorted: DISTINCT ON sorts by the
-        // ORDER BY if that is longer.
-        let by: Vec<&SortGroupClause> =
-            if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
-                q.sort_clause.iter().collect()
-            } else {
-                q.distinct_clause.iter().collect()
-            };
-        let keys = sort_keys(cat, &q.target_list, &by)?;
-        let dkeys = sort_keys(
-            cat,
-            &q.target_list,
-            &q.distinct_clause.iter().collect::<Vec<_>>(),
-        )?;
-        plan = Plan::Unique {
-            keys: dkeys,
-            child: Box::new(Plan::Sort {
-                keys,
-                child: Box::new(plan),
-            }),
-        };
-        sorted = by;
-    }
-    let satisfied = p.presorted
-        || (q.sort_clause.len() <= sorted.len()
-            && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
-                a.tle_sort_group_ref == b.tle_sort_group_ref
-                    && a.sortop == b.sortop
-                    && a.nulls_first == b.nulls_first
-            }));
-    if !satisfied {
-        let keys = sort_keys(
-            cat,
-            &q.target_list,
-            &q.sort_clause.iter().collect::<Vec<_>>(),
-        )?;
-        plan = Plan::Sort {
-            keys,
-            child: Box::new(plan),
-        };
-    }
-    if q.limit_offset.is_some() || q.limit_count.is_some() {
-        plan = Plan::Limit {
-            offset: q.limit_offset.clone(),
-            count: q.limit_count.clone(),
-            child: Box::new(plan),
-        };
-    }
+    let mut plan = if finished.len() == 1 {
+        finished.pop().unwrap()
+    } else {
+        p.cheapest_plan(finished)
+    };
     if q.command_type != CmdType::Select {
         let RteKind::Relation { relid, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
@@ -1328,6 +1294,126 @@ pub(crate) fn sort_key(cat: &CatalogSnapshot, sc: &SortGroupClause, col: usize) 
     })
 }
 
+/// The hash function and equality function of grouping by equality
+/// operator `eqop` (`grouping_is_hashable`), if hashable here.
+fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid) -> Option<(Oid, Oid)> {
+    if joinpath::POLYMORPHIC_EQ.contains(&eqop) {
+        return None;
+    }
+    let (hf, _) = crate::exec::hashjoin::hash_procs(cat, eqop)?;
+    let eq = cat.oper(eqop)?.oprcode;
+    let runs = |f| crate::exec::expr::function(cat, f).is_ok();
+    (runs(hf) && runs(eq)).then_some((hf, eq))
+}
+
+/// A finished plan's costs for choosing among grouping strategies.
+#[derive(Clone, Copy)]
+struct Path {
+    disabled: u32,
+    startup: f64,
+    total: f64,
+    /// Ends in sorted grouping (has its pathkeys).
+    sorted: bool,
+}
+
+/// Whether `p` returns its rows in the order of a sorted grouping: no
+/// Sort or hashed Agg above that Agg.
+fn grouping_order(mut p: &Plan) -> bool {
+    loop {
+        p = match p {
+            Plan::Agg { hashed, .. } => return hashed.is_none(),
+            Plan::Limit { child, .. } | Plan::Unique { child, .. } => child,
+            Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
+            _ => return false,
+        }
+    }
+}
+
+/// The disabled nodes (`disabled_nodes`) the plans of [`Planner::agg`]
+/// differ in: Sorts above and below the grouping and a hashed Agg.
+fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
+    let mut n = 0;
+    loop {
+        p = match p {
+            Plan::Sort { child, .. } => {
+                n += !en.sort as u32;
+                child
+            }
+            Plan::Agg { hashed, child, .. } => {
+                n += (hashed.is_some() && !en.hashagg) as u32;
+                n += (matches!(**child, Plan::Sort { .. }) && !en.sort) as u32;
+                return n;
+            }
+            Plan::Limit { child, .. } | Plan::Unique { child, .. } | Plan::WindowAgg { child, .. } => {
+                child
+            }
+            Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
+            _ => return n,
+        }
+    }
+}
+
+/// `compare_path_costs_fuzzily`: Some(true) if `a` is better, Some(false)
+/// if `b` is, None if they're different (each better on one cost).
+fn fuzzy_better(a: &Path, b: &Path, fuzz: f64, startup: bool) -> Option<Option<bool>> {
+    if a.disabled != b.disabled {
+        return Some(Some(a.disabled < b.disabled));
+    }
+    if a.total > b.total * fuzz {
+        return (!(startup && b.startup > a.startup * fuzz)).then_some(Some(false));
+    }
+    if b.total > a.total * fuzz {
+        return (!(startup && a.startup > b.startup * fuzz)).then_some(Some(true));
+    }
+    if a.startup > b.startup * fuzz {
+        return Some(Some(false));
+    }
+    if b.startup > a.startup * fuzz {
+        return Some(Some(true));
+    }
+    // fuzzily equal
+    Some(None)
+}
+
+/// `add_path` among plans with the same row estimate, whose pathkeys
+/// are the grouping's (`sorted`) or none.
+fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
+    let n = new.1;
+    let mut accept = true;
+    let mut i = 0;
+    while i < list.len() {
+        let old = list[i].1;
+        // compare_pathkeys: Some(true) = new's are better
+        let keys = (n.sorted != old.sorted).then_some(n.sorted);
+        let mut remove = false;
+        match fuzzy_better(&n, &old, 1.01, startup) {
+            None => {}
+            Some(None) => match keys {
+                Some(true) => remove = true,
+                Some(false) => accept = false,
+                None => {
+                    if fuzzy_better(&n, &old, 1.0000000001, startup) == Some(Some(true)) {
+                        remove = true;
+                    } else {
+                        accept = false;
+                    }
+                }
+            },
+            Some(Some(true)) => remove = keys != Some(false),
+            Some(Some(false)) => accept = keys == Some(true),
+        }
+        if remove {
+            list.remove(i);
+        } else {
+            i += 1;
+        }
+        if !accept {
+            return;
+        }
+    }
+    list.push(new);
+}
+
 /// A column of an `Agg`'s output.
 fn agg_var(attno: usize, like: &Expr) -> Expr {
     crate::analyze::var(
@@ -1362,8 +1448,10 @@ fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
 }
 
 impl Planner<'_, '_> {
-    /// The plan of a grouped query up to its projection (see the module docs).
-    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Plan> {
+    /// The plans of a grouped query up to its projection (see the module
+    /// docs): sorted grouping and hashed grouping where each can be done
+    /// (`add_paths_to_grouping_rel`), with whether it's the hashed one.
+    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Vec<(Plan, bool)>> {
         let q = self.q;
         let groups: Vec<&Expr> = q
             .group_clause
@@ -1406,23 +1494,6 @@ impl Planner<'_, '_> {
             qual: top_quals,
             child: child.map(Box::new),
         };
-        let mut group = Vec::new();
-        for (i, g) in q.group_clause.iter().enumerate() {
-            if g.sortop == 0 {
-                // ponytail: such types (equality but no btree ordering)
-                // need hashed grouping.
-                return Err(crate::analyze::not_supported(
-                    "GROUP BY of a type that cannot be sorted",
-                ));
-            }
-            group.push(sort_key(self.cat, g, i)?);
-        }
-        if !group.is_empty() {
-            input = Plan::Sort {
-                keys: group.clone(),
-                child: Box::new(input),
-            };
-        }
         let mut aggs = Vec::new();
         let tlist: Vec<Expr> = q
             .target_list
@@ -1437,16 +1508,205 @@ impl Planner<'_, '_> {
         let mut layout: Vec<(usize, i16)> = (1..=k).map(|i| (AGG_VARNO, i as i16)).collect();
         layout.extend(vars.iter().map(|v| (v.varno, v.varattno)));
         layout.extend((0..aggs.len()).map(|j| (AGG_VARNO, (k + j + 1) as i16)));
-        Ok(Plan::Result {
-            tlist,
-            qual,
-            child: Some(Box::new(Plan::Agg {
-                group,
-                aggs,
-                layout,
-                child: Box::new(input),
-            })),
-        })
+
+        // GROUPING_CAN_USE_SORT / GROUPING_CAN_USE_HASH
+        let can_sort = q.group_clause.iter().all(|g| g.sortop != 0);
+        let ordered = aggs
+            .iter()
+            .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
+        let procs: Option<Vec<(Oid, Oid)>> = if k == 0 || ordered {
+            None
+        } else {
+            q.group_clause
+                .iter()
+                .map(|g| group_hash_procs(self.cat, g.eqop))
+                .collect()
+        };
+        if !can_sort && procs.is_none() {
+            // ponytail: such types (equality but no btree ordering) with
+            // an ordered aggregate.
+            return Err(crate::analyze::not_supported(
+                "GROUP BY of a type that cannot be sorted",
+            ));
+        }
+        let mut group = Vec::new();
+        for (i, g) in q.group_clause.iter().enumerate() {
+            group.push(if can_sort {
+                sort_key(self.cat, g, i)?
+            } else {
+                SortKey {
+                    col: i,
+                    cmp_proc: 0,
+                    reverse: false,
+                    nulls_first: false,
+                }
+            });
+        }
+        let top = |agg: Plan| Plan::Result {
+            tlist: tlist.clone(),
+            qual: qual.clone(),
+            child: Some(Box::new(agg)),
+        };
+        let mut out = Vec::new();
+        if let Some(procs) = procs
+            && (!can_sort || self.g.env.is_some())
+        {
+            let (nbuckets, partitions) = match self.estimator() {
+                Some(est) => {
+                    let e = est.est(&input, LVL);
+                    let ngroups = est.groups(&input, LVL, 0..k, e.rows);
+                    let entry = est.hash_entry_size(&aggs, e.width);
+                    let cp = est.cp;
+                    (
+                        cp.hashagg_buckets(entry, ngroups, aggs.len()),
+                        cp.hash_agg_set_limits(entry, ngroups).2,
+                    )
+                }
+                // ponytail: without costs, the default group estimate.
+                None => (200, 0),
+            };
+            out.push((
+                top(Plan::Agg {
+                    group: group.clone(),
+                    hashed: Some(AggHash {
+                        procs,
+                        nbuckets,
+                        partitions,
+                    }),
+                    aggs: aggs.clone(),
+                    layout: layout.clone(),
+                    child: Box::new(input.clone()),
+                }),
+                true,
+            ));
+        }
+        if can_sort {
+            if !group.is_empty() {
+                input = Plan::Sort {
+                    keys: group.clone(),
+                    child: Box::new(input),
+                };
+            }
+            out.insert(
+                0,
+                (
+                    top(Plan::Agg {
+                        group,
+                        hashed: None,
+                        aggs,
+                        layout,
+                        child: Box::new(input),
+                    }),
+                    false,
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    /// The steps above grouping, windows and the projection: DISTINCT,
+    /// ORDER BY, LIMIT. `hashed`: the grouping returns its rows unsorted.
+    fn finish_upper(&self, mut plan: Plan, hashed: bool) -> Result<Plan> {
+        let (q, cat) = (self.q, self.cat);
+        // The order the rows are in so far (sort clauses), for ORDER BY.
+        let mut sorted: Vec<&SortGroupClause> = Vec::new();
+        if q.set_operations.is_none() && !q.has_window_funcs && !hashed {
+            sorted = q.group_clause.iter().collect();
+        }
+        if !q.distinct_clause.is_empty() {
+            // create_final_distinct_paths, sorted: DISTINCT ON sorts by the
+            // ORDER BY if that is longer.
+            let by: Vec<&SortGroupClause> =
+                if q.has_distinct_on && q.sort_clause.len() > q.distinct_clause.len() {
+                    q.sort_clause.iter().collect()
+                } else {
+                    q.distinct_clause.iter().collect()
+                };
+            let keys = sort_keys(cat, &q.target_list, &by)?;
+            let dkeys = sort_keys(
+                cat,
+                &q.target_list,
+                &q.distinct_clause.iter().collect::<Vec<_>>(),
+            )?;
+            plan = Plan::Unique {
+                keys: dkeys,
+                child: Box::new(Plan::Sort {
+                    keys,
+                    child: Box::new(plan),
+                }),
+            };
+            sorted = by;
+        }
+        let satisfied = self.presorted
+            || (q.sort_clause.len() <= sorted.len()
+                && q.sort_clause.iter().zip(&sorted).all(|(a, b)| {
+                    a.tle_sort_group_ref == b.tle_sort_group_ref
+                        && a.sortop == b.sortop
+                        && a.nulls_first == b.nulls_first
+                }));
+        if !satisfied {
+            let keys = sort_keys(
+                cat,
+                &q.target_list,
+                &q.sort_clause.iter().collect::<Vec<_>>(),
+            )?;
+            plan = Plan::Sort {
+                keys,
+                child: Box::new(plan),
+            };
+        }
+        if q.limit_offset.is_some() || q.limit_count.is_some() {
+            plan = Plan::Limit {
+                offset: q.limit_offset.clone(),
+                count: q.limit_count.clone(),
+                child: Box::new(plan),
+            };
+        }
+    Ok(plan)
+    }
+
+    /// An estimator of this level's plans (with costs only).
+    fn estimator(&self) -> Option<crate::explain::Estimator<'_>> {
+        let env = self.g.env?;
+        let g = &*self.g;
+        let mut est = crate::explain::Estimator::new(self.cat, env.cluster, env.cp);
+        est.ctes = (g.ctes.iter().enumerate())
+            .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
+            .collect();
+        Some(est)
+    }
+
+    /// The cheapest of the finished plans `cands` (the same query with
+    /// sorted or hashed grouping) as stock's `add_path` and `set_cheapest`
+    /// pick them: costs compared fuzzily, startup costs too under a
+    /// LIMIT, the sorted grouping kept on a tie.
+    fn cheapest_plan(&self, mut cands: Vec<Plan>) -> Plan {
+        let Some(est) = self.estimator() else {
+            return cands.swap_remove(0);
+        };
+        let en = self.g.env.unwrap().enable;
+        let consider_startup = self.q.limit_count.is_some();
+        let mut kept: Vec<(usize, Path)> = Vec::new();
+        for (i, c) in cands.iter().enumerate() {
+            let e = est.est(c, LVL);
+            let new = Path {
+                disabled: upper_disabled(c, &en),
+                startup: e.startup,
+                total: e.total,
+                // the grouping order is useful unless the plan sorts after
+                sorted: grouping_order(c),
+            };
+            add_path(&mut kept, (i, new), consider_startup);
+        }
+        let best = kept
+            .iter()
+            .min_by(|a, b| {
+                (a.1.disabled, a.1.total, a.1.startup)
+                    .partial_cmp(&(b.1.disabled, b.1.total, b.1.startup))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map_or(0, |k| k.0);
+        cands.swap_remove(best)
     }
 
     /// Before the scans are planned: the pushed quals in stock's order

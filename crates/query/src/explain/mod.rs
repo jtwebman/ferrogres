@@ -808,7 +808,12 @@ impl<'a> Ex<'a> {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
                 // create_group_path: grouping without aggregates
-                Plan::Agg { aggs, .. } if aggs.is_empty() => ("Group".into(), "Group", None, None),
+                Plan::Agg { aggs, hashed, .. } if aggs.is_empty() && hashed.is_none() => {
+                    ("Group".into(), "Group", None, None)
+                }
+                Plan::Agg {
+                    hashed: Some(_), ..
+                } => ("HashAggregate".into(), "Aggregate", Some("Hashed"), None),
                 Plan::Agg { .. } => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
                 Plan::SetOp { .. } => ("SetOp".into(), "SetOp", Some("Sorted"), None),
                 Plan::ModifyTable { operation, .. } => {
@@ -842,6 +847,9 @@ impl<'a> Ex<'a> {
             self.out.text("Node Type", sname);
             if let Some(s) = strategy {
                 self.out.text("Strategy", s);
+            }
+            if matches!(p, Plan::Agg { .. }) {
+                self.out.text("Partial Mode", "Simple");
             }
             if let Some(o) = operation {
                 self.out.text("Operation", o);
@@ -1209,12 +1217,25 @@ impl<'a> Ex<'a> {
                 let k = self.keys(child, lvl, keys.iter().map(|k| (k.col, Some(k))));
                 self.out.list("Sort Key", &k);
             }
-            Plan::Agg { group, child, .. } => {
+            Plan::Agg {
+                group,
+                hashed,
+                child,
+                ..
+            } => {
                 if !group.is_empty() {
                     let k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
                     self.out.list("Group Key", &k);
                 }
                 self.show_qual("Filter", &merged, upper);
+                // show_hashagg_info
+                if let Some(h) = hashed
+                    && self.opts.costs
+                    && (h.partitions > 0 || self.out.format != Format::Text)
+                {
+                    self.out
+                        .integer("Planned Partitions", None, h.partitions as i64);
+                }
             }
             Plan::WindowAgg {
                 clause,
@@ -1775,7 +1796,11 @@ impl<'a> Estimator<'a> {
                 cp.limit(input, offset_arg, count_arg)
             }
             Plan::Agg {
-                group, aggs, child, ..
+                group,
+                hashed,
+                aggs,
+                child,
+                ..
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -1801,6 +1826,23 @@ impl<'a> Estimator<'a> {
                         startup,
                         total: startup + cp.cpu_tuple_cost,
                         rows: 1.0,
+                        width: 0,
+                    }
+                } else if hashed.is_some() {
+                    // cost_agg, AGG_HASHED
+                    let ng = self.groups(child, lvl, group.iter().map(|k| k.col), input.rows);
+                    let startup = input.total
+                        + trans.startup
+                        + trans.per_tuple * input.rows
+                        + cp.cpu_operator_cost * group.len() as f64 * input.rows
+                        + fin.startup;
+                    let total = startup + fin.per_tuple * ng + cp.cpu_tuple_cost * ng;
+                    let entry = self.hash_entry_size(aggs, input.width);
+                    let (s, t) = cp.hashagg_spill(entry, ng, input.rows, input.width);
+                    Est {
+                        startup: startup + s,
+                        total: total + t,
+                        rows: ng,
                         width: 0,
                     }
                 } else if aggs.is_empty() {
@@ -2146,8 +2188,40 @@ impl<'a> Estimator<'a> {
         c
     }
 
+    /// `hash_agg_entry_size` for aggregates `aggs` over input rows of
+    /// `width`, with `get_agg_clause_costs`' transition space.
+    /// ponytail: one transition state per aggregate (no sharing).
+    pub(crate) fn hash_entry_size(&self, aggs: &[Aggref], width: i32) -> usize {
+        let mut space = 0;
+        for a in aggs {
+            let Some(ag) = self.cat.aggregate(a.aggfnoid) else {
+                continue;
+            };
+            let t = ag.aggtranstype;
+            if t == 2281 {
+                // INTERNAL: the declared size or ALLOCSET_DEFAULT_INITSIZE
+                space += if ag.aggtransspace > 0 {
+                    ag.aggtransspace as usize
+                } else {
+                    8192
+                };
+            } else if !self.cat.typ(t).is_some_and(|ty| ty.typbyval) {
+                let w = if ag.aggtransspace > 0 {
+                    ag.aggtransspace
+                } else if self.cat.proc(ag.aggtransfn).is_some_and(|p| p.proname == "array_append") {
+                    // ALLOCSET_SMALL_INITSIZE
+                    1024
+                } else {
+                    cost::typavgwidth(self.cat, t, -1)
+                };
+                space += ((w as usize + 7) & !7) + 16;
+            }
+        }
+        cost::hash_agg_entry_size(aggs.len(), width, space)
+    }
+
     /// `estimate_num_groups` over output columns `cols` of `child`.
-    fn groups(
+    pub(crate) fn groups(
         &self,
         child: &'a Plan,
         lvl: usize,

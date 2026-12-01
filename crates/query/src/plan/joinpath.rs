@@ -37,9 +37,9 @@ use std::rc::Rc;
 const COLLAPSE_LIMIT: usize = 8;
 /// Equality operators whose hashability depends on the input type
 /// (`op_hashjoinable`'s typcache cases): never hashed here.
-const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
+pub(super) const POLYMORPHIC_EQ: [storage::Oid; 4] = [1070, 2988, 3882, 2860];
 /// The estimator's key for this query level (not a planned level).
-const LVL: usize = usize::MAX;
+pub(super) const LVL: usize = usize::MAX;
 /// `STD_FUZZ_FACTOR`.
 const FUZZ: f64 = 1.01;
 

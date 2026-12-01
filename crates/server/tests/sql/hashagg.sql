@@ -1,0 +1,61 @@
+-- P1-37 slice 1: hashed aggregation. Plans (EXPLAIN with and without
+-- costs) and results of grouping chosen by cost between sorted and
+-- hashed, against a stock server. Results WITHOUT ORDER BY on purpose:
+-- hashed grouping returns its groups in stock's hash table order.
+-- Tables are never analyzed (autovacuum off): both servers estimate
+-- without statistics.
+
+create table ha (a int4, b text, c int8, d int4) with (autovacuum_enabled = off);
+insert into ha select i % 10, 'v' || (i % 7), i % 5, i from generate_series(1, 100) i;
+insert into ha values (null, null, null, 0), (null, 'v1', 3, -1);
+create table hb (k int4, t text) with (autovacuum_enabled = off);
+insert into hb select i, 'k' || (i % 333) from generate_series(1, 3000) i;
+-- one key of each type
+explain select a, count(*) from ha group by a;
+explain (costs off) select a, count(*) from ha group by a;
+select a, count(*) from ha group by a;
+select b, count(*), sum(d) from ha group by b;
+select c, count(*), min(b), max(d) from ha group by c;
+select a, b, count(*) from ha group by a, b;
+select b, a, sum(c) from ha group by b, a;
+select a + 1 as x, avg(d) from ha group by a + 1;
+select k % 100, count(*) from hb group by 1;
+select t, count(*) from hb group by t;
+select k / 2, count(*) from hb where k < 1000 group by 1;
+-- GROUP BY without aggregates, HAVING
+explain (costs off) select a from ha group by a;
+select a from ha group by a;
+select a, count(*) from ha group by a having count(*) > 9;
+explain select b, sum(d) from ha group by b having sum(d) > 700;
+select b, sum(d) from ha group by b having sum(d) > 700;
+-- ORDER BY: sorted grouping or a sort above hashed grouping by cost
+explain (costs off) select a, count(*) from ha group by a order by a;
+select a, count(*) from ha group by a order by a;
+explain (costs off) select a, count(*) from ha group by a order by 2, 1;
+select a, count(*) from ha group by a order by 2, 1;
+explain (costs off) select t, count(*) from hb group by t order by t limit 3;
+select t, count(*) from hb group by t order by t limit 3;
+-- ordered aggregates can't be hashed
+select a, count(distinct b) from ha group by a;
+select a, string_agg(b, ',' order by b) from ha group by a;
+-- enable_hashagg
+set enable_hashagg = off;
+explain (costs off) select a, count(*) from ha group by a;
+select a, count(*) from ha group by a;
+reset enable_hashagg;
+set enable_sort = off;
+explain select a, count(*) from ha group by a order by a;
+reset enable_sort;
+-- other formats
+explain (format json) select a, count(*) from ha group by a;
+explain (format yaml, costs off) select a, count(*) from ha group by a;
+-- a join below (no merge joins or eager aggregation here yet)
+set enable_mergejoin = off;
+set enable_eager_aggregate = off;
+explain (costs off) select ha.a, count(*) from ha join hb on ha.d = hb.k group by ha.a;
+select ha.a, count(*) from ha join hb on ha.d = hb.k group by ha.a;
+-- more groups than the estimate: the table grows
+create table hc (x int4) with (autovacuum_enabled = off);
+insert into hc select i from generate_series(1, 5000) i;
+select x % 1000 as m, count(*) from hc group by 1 limit 20;
+select x, count(*) from hc where x % 50 = 0 group by x;
