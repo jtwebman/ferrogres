@@ -53,6 +53,18 @@ pub struct Enable {
     pub sort: bool,
 }
 
+impl Default for Enable {
+    fn default() -> Enable {
+        Enable {
+            seqscan: true,
+            indexscan: true,
+            indexonlyscan: true,
+            bitmapscan: true,
+            sort: true,
+        }
+    }
+}
+
 /// What cost-based planning needs besides the catalog.
 pub struct Env<'a> {
     pub cluster: &'a storage::Cluster,

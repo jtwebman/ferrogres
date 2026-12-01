@@ -213,6 +213,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());
     let mut ex = Ex::new(ctx, &prepared.plan, &opts, params);
+    ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     ex.out.begin();
     ex.out.open_group("Query", None, true);
     let top = prepared.plan.levels.len().saturating_sub(1);
@@ -367,6 +368,8 @@ pub(crate) struct Ex<'a> {
     p: &'a Planned,
     opts: &'a Opts,
     cp: Params,
+    /// The enable_* settings planning used.
+    enable: crate::plan::indxpath::Enable,
     out: Out,
     /// Unique alias of each scanned range table entry, by (level, rti)
     /// (`select_rtable_names_for_explain`).
@@ -400,6 +403,7 @@ impl<'a> Ex<'a> {
             p,
             opts,
             cp,
+            enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
             rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum(),
@@ -980,10 +984,22 @@ impl<'a> Ex<'a> {
                 self.out.integer("Plan Width", None, est.width as i64);
             }
         }
+        // plan_is_disabled: the node's own enable_* setting is off
+        let en = self.enable;
+        let disabled = match p {
+            Plan::SeqScan { .. } => !en.seqscan,
+            Plan::IndexScan { .. } => !en.indexscan,
+            Plan::BitmapHeapScan { .. } => !en.bitmapscan,
+            Plan::Sort { .. } => !en.sort,
+            _ => false,
+        };
         if text {
             self.out.buf.push('\n');
+            if disabled {
+                self.out.boolean("Disabled", true);
+            }
         } else {
-            self.out.boolean("Disabled", false);
+            self.out.boolean("Disabled", disabled);
         }
         // SubPlans used here: their outer values print as the expressions
         // computing them.
