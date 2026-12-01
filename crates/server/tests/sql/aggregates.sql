@@ -1,6 +1,6 @@
 -- Aggregates (P1-17) over tables filled by our own INSERT: count/sum/avg/
 -- min/max/stddev/variance/string_agg/bool_and with GROUP BY, HAVING,
--- DISTINCT, ORDER BY in the call, NULLs and empty input, and the
+-- DISTINCT, ORDER BY in the call, FILTER, NULLs and empty input, and the
 -- parse_agg.c errors. Must match stock in simple and extended protocol.
 -- Every grouped query has an ORDER BY: stock may hash its groups.
 create table t (g int, i2 int2, i4 int4, i8 int8, f4 float4, f8 float8, n numeric, s text, b bool);
@@ -63,6 +63,8 @@ select g, count(*) from (select g from t where i4 > 0) s group by g order by g;
 select count(*) from (select g from t group by g) s;
 select t1.g, count(*) from t t1 join t t2 on t1.g = t2.g group by t1.g order by 1;
 select g, sum(i4) from t where i4 > 10 group by g order by g limit 2;
+select g, count(*) filter (where b), sum(i4) filter (where i2 > 1), string_agg(s, ',' order by s) filter (where s <> 'b') from t group by g order by g;
+select count(distinct s) filter (where g is not null), avg(n) filter (where n <> 'NaN') from t;
 -- varchar and char
 create table v (c varchar(5), d char(3), k int);
 insert into v values ('bb', 'x', 1), ('a', 'yy', 1), ('ccc', 'z', 2), (null, null, 2);

@@ -655,10 +655,39 @@ impl Cx<'_> {
                     nl()
                 )));
             }
+            if fc.agg_within_group {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "WITHIN GROUP specified, but %s is not an aggregate function",
+                    nl()
+                )));
+            }
             if !fc.agg_order.is_empty() {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "ORDER BY specified, but %s is not an aggregate function",
+                    nl()
+                )));
+            }
+            if fc.agg_filter.is_some() {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "FILTER specified, but %s is not an aggregate function",
+                    nl()
+                )));
+            }
+            if fc.over.is_some() {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "OVER specified, but %s is not a window function nor an aggregate function",
+                    nl()
+                )));
+            }
+            if fc.ignore_nulls != 0 {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "%s specified, but %s is not a window function",
+                    "RESPECT/IGNORE NULLS",
                     nl()
                 )));
             }
@@ -709,11 +738,21 @@ impl Cx<'_> {
                 return Err(pos(func_lookup_failure_details(e, flags)));
             }
             FuncDetail::Found { kind: b'w', .. } => {
-                return Err(pos(error!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "window function %s requires an OVER clause",
-                    nl()
-                )));
+                if fc.over.is_none() {
+                    return Err(pos(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "window function %s requires an OVER clause",
+                        nl()
+                    )));
+                }
+                if fc.agg_within_group {
+                    return Err(pos(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "window function %s cannot have WITHIN GROUP",
+                        nl()
+                    )));
+                }
+                return Err(pos(not_supported("window functions")));
             }
             FuncDetail::Found {
                 kind,
@@ -745,11 +784,33 @@ impl Cx<'_> {
             })?;
             aggkind = a.aggkind;
             if aggkind != b'n' {
-                // ponytail: the parser has no WITHIN GROUP yet.
+                if !fc.agg_within_group {
+                    return Err(pos(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "WITHIN GROUP is required for ordered-set aggregate %s",
+                        nl()
+                    )));
+                }
+                if fc.over.is_some() {
+                    return Err(pos(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "OVER is not supported for ordered-set aggregate %s",
+                        nl()
+                    )));
+                }
+                return Err(pos(not_supported("ordered-set aggregates")));
+            }
+            if fc.agg_within_group {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
-                    "WITHIN GROUP is required for ordered-set aggregate %s",
+                    "%s is not an ordered-set aggregate, so it cannot have WITHIN GROUP",
                     nl()
+                )));
+            }
+            if fc.ignore_nulls != 0 {
+                return Err(pos(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "aggregate functions do not accept RESPECT/IGNORE NULLS"
                 )));
             }
         }
@@ -786,6 +847,9 @@ impl Cx<'_> {
             }));
         }
         if kind == b'a' {
+            if fc.over.is_some() {
+                return Err(pos(not_supported("window functions")));
+            }
             if fargs.is_empty() && !fc.agg_star {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
@@ -821,6 +885,7 @@ impl Cx<'_> {
                 args,
                 aggorder: Vec::new(),
                 aggdistinct: Vec::new(),
+                aggfilter: None,
                 aggstar: fc.agg_star,
                 aggkind,
                 location: Loc(location),

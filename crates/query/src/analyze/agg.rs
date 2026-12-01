@@ -1,6 +1,6 @@
 //! Aggregates: src/backend/parser/parse_agg.c. Only the current query
 //! level (no sublinks yet, so no outer-level aggregates or variables), no
-//! grouping sets, FILTER or window functions (the parser has none).
+//! grouping sets, ordered-set aggregates or window functions.
 
 use super::{Cx, ExprKind, ParseState};
 use crate::nodes::*;
@@ -87,7 +87,13 @@ impl ParseState<'_> {
     /// where the expression kind allows them.
     fn check_agglevels_and_constraints(&mut self, agg: &Aggref) -> Result<()> {
         let loc = agg.location.0;
-        if let Some(inner) = agg.args.iter().find_map(|t| t.expr.first_agg()) {
+        if let Some(inner) = agg
+            .args
+            .iter()
+            .map(|t| &t.expr)
+            .chain(&agg.aggfilter)
+            .find_map(Expr::first_agg)
+        {
             return Err(self.pos(
                 error!(
                     sqlstate::GROUPING_ERROR,

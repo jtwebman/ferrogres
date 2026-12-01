@@ -329,10 +329,10 @@ impl ParseState<'_> {
         let Some(c) = clause else {
             return Ok(None);
         };
-        let kind = if construct == "HAVING" {
-            ExprKind::Having
-        } else {
-            ExprKind::Where
+        let kind = match construct {
+            "HAVING" => ExprKind::Having,
+            "FILTER" => ExprKind::Filter,
+            _ => ExprKind::Where,
         };
         let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;
         Ok(Some(self.cx.coerce_to_boolean(e, construct)?))
@@ -402,6 +402,9 @@ impl ParseState<'_> {
             let mut out: Vec<SortGroupClause> = Vec::new();
             let mut seen = Vec::new();
             for g in items {
+                if let ast::Node::GroupingSet(s) = g {
+                    return Err(ps.pos(not_supported("grouping sets"), s.location));
+                }
                 // transformGroupClauseExpr
                 let i = ps.find_target_list_entry_sql92(g, tlist, "GROUP BY")?;
                 let r = tlist[i].ressortgroupref;

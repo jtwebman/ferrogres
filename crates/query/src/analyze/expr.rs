@@ -53,8 +53,21 @@ impl ParseState<'_> {
                     }
                     args.push(self.transform_expr(a)?);
                 }
+                // transformFuncCall: WITHIN GROUP's ORDER BY expressions
+                // count as arguments for the lookup.
+                if fc.agg_within_group {
+                    for sb in &fc.agg_order {
+                        args.push(self.with_kind(super::ExprKind::OrderBy, |ps| {
+                            ps.transform_expr(&sb.node)
+                        })?);
+                    }
+                }
+                let filter = self.transform_where_clause(fc.agg_filter.as_ref(), "FILTER")?;
                 match self.cx.parse_func(fc, args)? {
-                    Expr::Aggref(a) => self.transform_aggregate_call(*a, fc),
+                    Expr::Aggref(mut a) => {
+                        a.aggfilter = filter;
+                        self.transform_aggregate_call(*a, fc)
+                    }
                     e => Ok(e),
                 }
             }

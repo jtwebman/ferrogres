@@ -225,7 +225,19 @@ const QUERIES: &[&str] = &[
     "select * from pg_am group by oid order by oid",
     "select case when count(*) > 0 then 'y' end, coalesce(max(relname), 'none') from pg_class",
     "select a.amname, count(*) from pg_am a left join pg_opclass o on o.opcmethod = a.oid group by a.oid order by 1",
+    "select count(*) filter (where relkind = 'r'), sum(relnatts) filter (where relnatts > 20) from pg_class",
+    "select relkind, count(*) filter (where relhasindex), max(relname) filter (where false) from pg_class group by relkind order by 1",
+    "select string_agg(amname, ',' order by amname) filter (where amtype = 'i') from pg_am",
     // aggregate errors
+    "select abs(1) filter (where true)",
+    "select count(*) filter (where count(*) > 1) from pg_class",
+    "select count(*) filter (where relname) from pg_class",
+    "select abs(1) over ()",
+    "select abs(1) within group (order by 1)",
+    "select count(*) within group (order by 1) from pg_class",
+    "select rank() from pg_class",
+    "select sum(relnatts) ignore nulls from pg_class",
+    "select abs(1) ignore nulls",
     "select * from pg_am group by amname",
     "select a.amname, count(*) from pg_am a, pg_opclass o group by o.opcmethod",
     "select count(distinct xmin) from pg_class",
@@ -269,10 +281,13 @@ const QUERIES: &[&str] = &[
 /// Known differences, each a gap with a backlog item. They must still
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
-    "select 1 union select 2",                          // set operations
+    "select percentile_cont(0.5) within group (order by relnatts) from pg_class", // ordered-set aggregates
+    "select count(*) over () from pg_am", // window functions
+    "select count(*) from pg_class group by rollup(relkind)", // grouping sets
+    "select 1 union select 2",            // set operations
     "select distinct relkind from pg_class order by 1", // DISTINCT
-    "select 'x' || 1",                                  // textanycat is a SQL function
-    "select 1 = any('{1,2}')",                          // array input
+    "select 'x' || 1",                    // textanycat is a SQL function
+    "select 1 = any('{1,2}')",            // array input
 ];
 
 fn bin_dir() -> Option<PathBuf> {

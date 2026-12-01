@@ -129,6 +129,9 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
                 loc.merge(st);
             }
         }
+        if let Some(f) = &mut a.aggfilter {
+            walk(cat, f);
+        }
     } else {
         for c in e.children_mut() {
             loc.merge(walk(cat, c));

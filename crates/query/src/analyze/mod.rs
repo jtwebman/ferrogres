@@ -176,6 +176,7 @@ pub(crate) enum ExprKind {
     Where,
     JoinOn,
     Having,
+    Filter,
     GroupBy,
     OrderBy,
     Limit,
@@ -195,6 +196,7 @@ impl ExprKind {
             ExprKind::Where => "WHERE",
             ExprKind::JoinOn => "JOIN/ON",
             ExprKind::Having => "HAVING",
+            ExprKind::Filter => "FILTER",
             ExprKind::GroupBy => "GROUP BY",
             ExprKind::OrderBy => "ORDER BY",
             ExprKind::Limit => "LIMIT",
@@ -310,6 +312,9 @@ pub(crate) fn transform_select_stmt(cx: &Cx, s: &ast::SelectStmt) -> Result<Quer
     }
     ps.transform_limits(s, &mut q)?;
     ps.resolve_target_list_unknowns(&mut q.target_list)?;
+    if !s.window_clause.is_empty() {
+        return Err(not_supported("WINDOW"));
+    }
     q.has_aggs = ps.has_aggs;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {

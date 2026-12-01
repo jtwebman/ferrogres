@@ -278,6 +278,8 @@ pub struct Aggref {
     pub args: Vec<TargetEntry>,
     pub aggorder: Vec<SortGroupClause>,
     pub aggdistinct: Vec<SortGroupClause>,
+    /// FILTER (WHERE ...): rows where it isn't true are skipped.
+    pub aggfilter: Option<Expr>,
     pub aggstar: bool,
     pub aggkind: u8,
     pub location: Loc,
@@ -449,7 +451,7 @@ impl Expr {
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
             Expr::CoerceToDomain(c) => vec![&c.arg],
-            Expr::Aggref(a) => a.args.iter().map(|t| &t.expr).collect(),
+            Expr::Aggref(a) => a.args.iter().map(|t| &t.expr).chain(&a.aggfilter).collect(),
         }
     }
 
@@ -483,7 +485,14 @@ impl Expr {
             Expr::NullTest(n) => vec![&mut n.arg],
             Expr::BooleanTest(n) => vec![&mut n.arg],
             Expr::CoerceToDomain(c) => vec![&mut c.arg],
-            Expr::Aggref(a) => a.args.iter_mut().map(|t| &mut t.expr).collect(),
+            Expr::Aggref(a) => {
+                let a = &mut **a;
+                a.args
+                    .iter_mut()
+                    .map(|t| &mut t.expr)
+                    .chain(&mut a.aggfilter)
+                    .collect()
+            }
         }
     }
 

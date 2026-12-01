@@ -74,6 +74,7 @@ pub struct AggRun {
     args: Vec<ExprState>,
     /// The non-junk arguments come first.
     nargs: usize,
+    filter: Option<ExprState>,
     argtype: Oid,
     /// Sort the group's inputs by these (ORDER BY, or DISTINCT's keys).
     order: Vec<(SortKey, Builtin)>,
@@ -211,6 +212,11 @@ impl AggRun {
                 .map(|t| compile(cat, &t.expr, layout))
                 .collect::<Result<_>>()?,
             nargs: a.args.iter().filter(|t| !t.resjunk).count(),
+            filter: a
+                .aggfilter
+                .as_ref()
+                .map(|f| compile(cat, f, layout))
+                .transpose()?,
             argtype: a.aggargtypes.first().copied().unwrap_or(0),
             order,
             distinct: !a.aggdistinct.is_empty(),
@@ -424,6 +430,11 @@ impl<'a> AggNode<'a> {
         while let Some(r) = row {
             cx.check_cancel()?;
             for (a, g) in self.aggs.iter().zip(&mut groups) {
+                if let Some(f) = &a.filter
+                    && !f.eval(&r, &cx.io, None)?.is_some_and(|v| v.as_bool())
+                {
+                    continue;
+                }
                 let vals: Row = a
                     .args
                     .iter()
