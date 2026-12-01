@@ -577,6 +577,18 @@ const QUERIES: &[&str] = &[
     "select * from sort_t where id < 39 order by c",
     "select * from sort_t where id < 41 order by c",
     "select * from sort_t where id < 300 order by b",
+    "select * from sort_t where id <= 7 order by b",
+    "select * from sort_t where id <= 8 order by c",
+    "select * from sort_t where id <= 40 order by e",
+    "select * from sort_t where id <= 41 order by a desc",
+    "select * from sort_t where id <= 100 order by d desc",
+    "select * from sort_t where id <= 777 order by k desc, j",
+    // not yet: grouped aggregates with ORDER BY, which stock presorts
+    // (`adjust_group_pathkeys_for_groupagg`: one Sort on group keys + agg
+    // order, aggpresorted) while we sort per group
+    "select * from sort_t order by b limit 100 offset 50",
+    "select * from sort_t order by f desc, g limit 333",
+    "select * from (select * from sort_t order by e limit 20) s order by d",
     "select * from sort_t order by a limit 5",
     "select * from sort_t order by a limit 1",
     "select * from sort_t order by a limit 10 offset 7",

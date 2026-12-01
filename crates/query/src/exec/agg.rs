@@ -4,8 +4,8 @@
 //! ordinary built-ins called with nodeAgg.c's NULL rules.
 
 use super::expr::{ExprState, Layout, Row, compile, function};
-use super::typeio::IoCx;
 use super::sort::sort_rows;
+use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
 use crate::nodes::{Aggref, SortKey};
 use catalog::CatalogSnapshot;

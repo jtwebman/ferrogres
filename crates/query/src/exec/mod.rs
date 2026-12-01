@@ -687,9 +687,11 @@ impl<'a> Node<'a> {
                 qual,
                 ..
             }
-            | Node::Subquery {
-                child: c, qual, ..
-            } if qual.is_empty() => c.set_bound(n),
+            | Node::Subquery { child: c, qual, .. }
+                if qual.is_empty() =>
+            {
+                c.set_bound(n)
+            }
             Node::Append { children, .. } => children.iter_mut().for_each(|c| c.set_bound(n)),
             _ => {}
         }

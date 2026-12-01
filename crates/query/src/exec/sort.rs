@@ -150,7 +150,10 @@ impl Abbrev {
     fn convert(&mut self, kind: Varlena, data: &[u8]) -> u64 {
         let mut len = data.len();
         if kind == Varlena::Bpchar {
-            len = data[..len].iter().rposition(|&c| c != b' ').map_or(0, |p| p + 1);
+            len = data[..len]
+                .iter()
+                .rposition(|&c| c != b' ')
+                .map_or(0, |p| p + 1);
         }
         let mut res = [0u8; 8];
         let n = len.min(8);
@@ -633,4 +636,86 @@ pub(crate) fn sort_rows(rows: Vec<Row>, keys: &[(SortKey, Builtin)]) -> Result<V
         s.put(r)?;
     }
     s.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::Datum;
+
+    /// Every path (insertion, quicksort, radix, bounded heap, abbreviated
+    /// text) returns the sorted rows; tie order is checked against stock in
+    /// tests/stock.rs.
+    #[test]
+    fn sorts() {
+        let int4 = types::builtin("btint4cmp").unwrap();
+        let text = types::builtin("bttextcmp").unwrap();
+        let mut seed = 12345u64;
+        let mut rnd = |m: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        for n in [0usize, 1, 5, 7, 8, 39, 40, 41, 100, 1000, 3000] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let v = rnd(20);
+                    vec![
+                        (v != 0).then(|| Datum::from_i32(v as i32 - 10)),
+                        Some(Datum::from_bytes(format!("k{}", rnd(30)).into_bytes())),
+                        Some(Datum::from_i32(i as i32)),
+                    ]
+                })
+                .collect();
+            let key = |col, cmp_proc, f, reverse, nulls_first| {
+                let k = SortKey {
+                    col,
+                    cmp_proc,
+                    reverse,
+                    nulls_first,
+                };
+                (k, f)
+            };
+            for (reverse, nulls_first) in [(false, false), (true, true), (true, false)] {
+                for keys in [
+                    vec![key(0, 351, int4, reverse, nulls_first)],
+                    vec![key(1, 360, text, reverse, nulls_first)],
+                    vec![
+                        key(1, 360, text, reverse, nulls_first),
+                        key(0, 351, int4, false, false),
+                    ],
+                    vec![
+                        key(0, 351, int4, reverse, nulls_first),
+                        key(2, 351, int4, true, false),
+                    ],
+                ] {
+                    for bound in [None, Some(1), Some(10), Some(n as i64)] {
+                        let mut s = Tuplesort::new(&keys);
+                        s.set_bound(bound);
+                        for r in &rows {
+                            s.put(r.clone()).unwrap();
+                        }
+                        let got = s.finish().unwrap();
+                        let mut want = rows.clone();
+                        want.sort_by(|a, b| compare(&keys, a, b).unwrap());
+                        want.truncate(bound.map_or(n, |b| (b as usize).max(1)));
+                        let k =
+                            |r: &Row| keys.iter().map(|k| r[k.0.col].clone()).collect::<Vec<_>>();
+                        let ks = |v: &[Row]| v.iter().map(k).collect::<Vec<_>>();
+                        assert_eq!(ks(&got), ks(&want), "n={n} bound={bound:?}");
+                        let ids = |v: &[Row]| {
+                            let mut x: Vec<i32> =
+                                v.iter().map(|r| r[2].as_ref().unwrap().as_i32()).collect();
+                            x.sort();
+                            x
+                        };
+                        if bound.is_none() {
+                            assert_eq!(ids(&got), ids(&want));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
