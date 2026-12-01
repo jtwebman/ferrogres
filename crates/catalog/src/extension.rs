@@ -1,0 +1,217 @@
+//! `pg_extension` rows and extension membership (`pg_depend` type `e`),
+//! the catalog side of commands/extension.c and catalog/pg_depend.c
+//! (`recordDependencyOnCurrentExtension`, `getExtensionOfObject`).
+//!
+//! Membership is recorded in one go at the end of a script
+//! ([`CatalogSnapshot::adopt_extension_members`]) instead of by each
+//! object-creating command: everything the script created has an OID at or
+//! above the counter's value when the script started.
+
+use crate::ddl::{PG_DEPEND, PG_NAMESPACE, Vals, Writer, boolean, name, oid, text};
+use crate::opcmds::{owner_dep, replace};
+use crate::{CatalogSnapshot, ObjAddr, PgExtension};
+use errors::Result;
+use std::collections::HashSet;
+use storage::{Oid, Transaction};
+use types::Datum;
+
+pub const PG_EXTENSION: Oid = 3079;
+
+fn o(v: &[Option<Datum>], i: usize) -> Oid {
+    v[i].as_ref().map_or(0, |d| d.as_oid())
+}
+
+impl CatalogSnapshot {
+    /// EXTENSIONNAME
+    pub fn extension_by_name(&self, name: &str) -> Option<&PgExtension> {
+        self.rows.extension.iter().find(|e| e.extname == name)
+    }
+
+    /// EXTENSIONOID
+    pub fn extension_by_oid(&self, id: Oid) -> Option<&PgExtension> {
+        self.rows.extension.iter().find(|e| e.oid == id)
+    }
+
+    /// `InsertExtensionTuple`: the row and its dependencies on the owner,
+    /// the schema and the extensions it `requires`.
+    pub fn extension_insert(
+        &self,
+        x: &Transaction,
+        e: &PgExtension,
+        requires: &[Oid],
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let w = Writer { snap: self, x };
+        let id = self.new_oid(x, |i| self.extension_by_oid(i).is_some())?;
+        let row: PgExtension = w.insert_row(vec![
+            ("oid", oid(id)),
+            ("extname", name(&e.extname)),
+            ("extowner", oid(e.extowner)),
+            ("extnamespace", oid(e.extnamespace)),
+            ("extrelocatable", boolean(e.extrelocatable)),
+            ("extversion", text(&e.extversion)),
+            ("extconfig", None),
+            ("extcondition", None),
+        ])?;
+        owner_dep(&w, PG_EXTENSION, id, e.extowner)?;
+        w.depend((PG_EXTENSION, id, 0), (PG_NAMESPACE, e.extnamespace, 0), b'n')?;
+        for &r in requires {
+            w.depend((PG_EXTENSION, id, 0), (PG_EXTENSION, r, 0), b'n')?;
+        }
+        let mut rows = self.rows.clone();
+        rows.extension.push(row);
+        Ok((id, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// Overwrite columns of the `pg_extension` row `id`.
+    fn extension_update(&self, x: &Transaction, id: Oid, vals: Vals) -> Result<CatalogSnapshot> {
+        let row: PgExtension = self.update_catalog_row(x, PG_EXTENSION, id, &vals)?;
+        let mut rows = self.rows.clone();
+        replace(&mut rows.extension, |e| e.oid == id, row);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `ApplyExtensionUpdates`' change of `extversion` and `extrelocatable`.
+    pub fn extension_set_version(
+        &self,
+        x: &Transaction,
+        id: Oid,
+        version: &str,
+        relocatable: bool,
+    ) -> Result<CatalogSnapshot> {
+        self.extension_update(
+            x,
+            id,
+            vec![
+                ("extversion", text(version)),
+                ("extrelocatable", boolean(relocatable)),
+            ],
+        )
+    }
+
+    /// Replace the extension's dependencies on the extensions it
+    /// `requires`.
+    pub fn extension_set_requires(&self, x: &Transaction, id: Oid, requires: &[Oid]) -> Result<()> {
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            o(v, 0) == PG_EXTENSION
+                && o(v, 1) == id
+                && o(v, 3) == PG_EXTENSION
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'n')
+        })?;
+        let w = Writer { snap: self, x };
+        for &r in requires {
+            w.depend((PG_EXTENSION, id, 0), (PG_EXTENSION, r, 0), b'n')?;
+        }
+        Ok(())
+    }
+
+    /// `AlterExtensionNamespace`'s change of the extension's schema.
+    pub fn extension_set_schema(
+        &self,
+        x: &Transaction,
+        id: Oid,
+        nsp: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let snap = self.extension_update(x, id, vec![("extnamespace", oid(nsp))])?;
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            o(v, 0) == PG_EXTENSION && o(v, 1) == id && o(v, 3) == PG_NAMESPACE
+        })?;
+        Writer { snap: &snap, x }.depend((PG_EXTENSION, id, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+        Ok(snap)
+    }
+
+    /// The `(dependent, extension)` pairs of all `e` dependencies.
+    fn ext_deps(&self, x: &Transaction) -> Result<Vec<(ObjAddr, Oid)>> {
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        let mut out = Vec::new();
+        for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            if o(&v, 3) == PG_EXTENSION && v[6].as_ref().map(|d| d.as_char()) == Some(b'e') {
+                let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
+                out.push(((o(&v, 0), o(&v, 1), sub), o(&v, 4)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `getExtensionOfObject`.
+    pub fn extension_of_object(&self, x: &Transaction, obj: ObjAddr) -> Result<Option<Oid>> {
+        Ok(self
+            .ext_deps(x)?
+            .into_iter()
+            .find(|d| d.0 == obj)
+            .map(|d| d.1))
+    }
+
+    /// The members of extension `ext`, in `pg_depend` order.
+    pub fn extension_members(&self, x: &Transaction, ext: Oid) -> Result<Vec<ObjAddr>> {
+        Ok(self
+            .ext_deps(x)?
+            .into_iter()
+            .filter(|d| d.1 == ext)
+            .map(|d| d.0)
+            .collect())
+    }
+
+    /// `ALTER EXTENSION ... ADD`: record `obj` as a member.
+    pub fn extension_add_member(&self, x: &Transaction, ext: Oid, obj: ObjAddr) -> Result<()> {
+        Writer { snap: self, x }.depend(obj, (PG_EXTENSION, ext, 0), b'e')
+    }
+
+    /// `ALTER EXTENSION ... DROP`: `obj` is no longer a member.
+    pub fn extension_drop_member(&self, x: &Transaction, ext: Oid, obj: ObjAddr) -> Result<()> {
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            (o(v, 0), o(v, 1), v[2].as_ref().map_or(0, |d| d.as_i32())) == obj
+                && o(v, 3) == PG_EXTENSION
+                && o(v, 4) == ext
+                && v[6].as_ref().map(|d| d.as_char()) == Some(b'e')
+        })?;
+        Ok(())
+    }
+
+    /// `recordDependencyOnCurrentExtension` for everything a script made:
+    /// objects with an OID of `start` or more, of the classes the creating
+    /// commands record membership for (pg_type.c, heap.c, pg_proc.c,
+    /// pg_operator.c, opclasscmds.c, pg_cast.c, tsearchcmds.c, ...).
+    pub fn adopt_extension_members(&self, x: &Transaction, ext: Oid, start: Oid) -> Result<()> {
+        const PG_CONVERSION: Oid = 2607;
+        const PG_AM: Oid = 2601;
+        let eligible = |class: Oid, id: Oid| match class {
+            1259 => self
+                .rel(id)
+                .is_some_and(|r| !matches!(r.relkind, b'c' | b't' | b'i' | b'I')),
+            1247 | 1255 | 2617 | 2616 | 2753 | 2605 | 3456 | PG_CONVERSION | PG_AM | 3600..=3602
+            | 3764 => true,
+            _ => false,
+        };
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        let mut seen: HashSet<ObjAddr> = HashSet::new();
+        let mut found: Vec<ObjAddr> = Vec::new();
+        for t in x.scan(self.locator(x.cluster(), PG_DEPEND)?, &snap)? {
+            let v = t?.deform(x.cluster(), &desc)?;
+            let (class, id) = (o(&v, 0), o(&v, 1));
+            let sub = v[2].as_ref().map_or(0, |d| d.as_i32());
+            if sub == 0 && id >= start && eligible(class, id) && seen.insert((class, id, 0)) {
+                found.push((class, id, 0));
+            }
+        }
+        // schemas record no pg_depend row of their own
+        for n in &self.rows.namespace {
+            if n.oid >= start && seen.insert((PG_NAMESPACE, n.oid, 0)) {
+                found.push((PG_NAMESPACE, n.oid, 0));
+            }
+        }
+        let w = Writer { snap: self, x };
+        for obj in found {
+            w.depend(obj, (PG_EXTENSION, ext, 0), b'e')?;
+        }
+        Ok(())
+    }
+
+    /// Delete the `pg_extension` rows `ids` (DROP EXTENSION's last step).
+    pub(crate) fn delete_extension_rows(&self, x: &Transaction, ids: &[Oid]) -> Result<()> {
+        self.delete_where(x, PG_EXTENSION, 1, |v| ids.contains(&o(v, 0)))?;
+        Ok(())
+    }
+}

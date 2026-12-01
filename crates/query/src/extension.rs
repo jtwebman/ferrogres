@@ -1,0 +1,1246 @@
+//! CREATE, ALTER and DROP EXTENSION (src/backend/commands/extension.c).
+//!
+//! Control files and SQL scripts come from the `extension` directory of
+//! the share directory (stock's, for now). A script runs statement by
+//! statement through [`crate::spi::Spi`] with the extension's schema first
+//! in the search path; the C functions it declares are bound to Rust
+//! implementations by the `contrib` crate (see `exec::expr::implementation`).
+//! Membership (`pg_depend` type `e`) is recorded when the script ends, see
+//! [`catalog::CatalogSnapshot::adopt_extension_members`].
+//!
+//! Not here: `ALTER EXTENSION ... SET SCHEMA`, `pg_extension_config_dump`,
+//! initial privileges of members, the `extension_control_path` setting,
+//! `CREATE EXTENSION ... FROM`.
+
+use crate::QueryCtx;
+use crate::analyze::Cx;
+use crate::typecmds::describe;
+use crate::utility::UtilityResult;
+use catalog::{CatalogSnapshot, PG_EXTENSION, PgExtension, SearchPath};
+use errors::{Arg, PgError, Result, args, error, report, sqlstate};
+use parser::ast::{self, DefElem, Node, ObjectType, Stmt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use storage::Oid;
+
+const PG_NAMESPACE: Oid = 2615;
+const BOOTSTRAP_SUPERUSERID: Oid = 10;
+
+pub fn handles(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::CreateExtension(_) | Stmt::AlterExtension(_) | Stmt::AlterExtensionContents(_) => {
+            true
+        }
+        Stmt::Drop(d) => d.remove_type == ObjectType::Extension,
+        Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Extension,
+        _ => false,
+    }
+}
+
+/// The share directory's `extension` directory.
+fn extension_dir(ctx: &QueryCtx) -> PathBuf {
+    let share = ctx.guc.guc().share_dir().map(Path::to_path_buf);
+    share
+        .or_else(|| {
+            // a build tree's stock install (tests without a configured server)
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+            ["../..", "../../../..", "../../../../.."]
+                .iter()
+                .map(|up| base.join(up).join("build/pg-install/share/postgresql"))
+                .find(|p| p.join("extension").is_dir())
+        })
+        .unwrap_or_default()
+        .join("extension")
+}
+
+/// `ExtensionControlFile`.
+#[derive(Clone, Debug)]
+struct Control {
+    name: String,
+    /// The `extension` directory the primary file is in.
+    control_dir: PathBuf,
+    directory: Option<String>,
+    default_version: Option<String>,
+    module_pathname: Option<String>,
+    comment: Option<String>,
+    schema: Option<String>,
+    relocatable: bool,
+    superuser: bool,
+    trusted: bool,
+    requires: Vec<String>,
+}
+
+/// `check_valid_extension_name` (`ext`) and `check_valid_version_name`.
+fn check_valid_name(ext: bool, s: &str) -> Result<()> {
+    macro_rules! bad {
+        ($detail:literal) => {{
+            let e = if ext {
+                error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid extension name: \"%s\"", s
+                )
+            } else {
+                error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid extension version name: \"%s\"", s
+                )
+            };
+            return Err(e.detail($detail, args![]));
+        }};
+    }
+    if s.is_empty() {
+        if ext {
+            bad!("Extension names must not be empty.")
+        }
+        bad!("Version names must not be empty.")
+    }
+    if s.contains("--") {
+        if ext {
+            bad!("Extension names must not contain \"--\".")
+        }
+        bad!("Version names must not contain \"--\".")
+    }
+    if s.starts_with('-') || s.ends_with('-') {
+        if ext {
+            bad!("Extension names must not begin or end with \"-\".")
+        }
+        bad!("Version names must not begin or end with \"-\".")
+    }
+    if s.contains('/') {
+        if ext {
+            bad!("Extension names must not contain directory separator characters.")
+        }
+        bad!("Version names must not contain directory separator characters.")
+    }
+    Ok(())
+}
+
+fn check_valid_extension_name(s: &str) -> Result<()> {
+    check_valid_name(true, s)
+}
+
+fn check_valid_version_name(s: &str) -> Result<()> {
+    check_valid_name(false, s)
+}
+
+/// `parse_bool` for the control file's flags.
+fn parse_bool(item: &str, v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Ok(true),
+        "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => Ok(false),
+        _ => Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "parameter \"%s\" requires a Boolean value", item
+        )),
+    }
+}
+
+fn name_list(item: &str, v: &str) -> Result<Vec<String>> {
+    guc::split_identifier_string(v, b',').ok_or_else(|| {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "parameter \"%s\" must be a list of extension names", item
+        )
+    })
+}
+
+impl Control {
+    /// `parse_extension_control_file`: the primary file, or (with
+    /// `version`) the optional `name--version.control` overlay.
+    fn parse(&mut self, version: Option<&str>) -> Result<()> {
+        let file = match version {
+            Some(v) => self.control_dir.join(format!("{}--{}.control", self.name, v)),
+            None => self.control_dir.join(format!("{}.control", self.name)),
+        };
+        if !file.is_file() {
+            if version.is_some() {
+                return Ok(());
+            }
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "extension \"%s\" is not available", &self.name
+            )
+            .hint(
+                "The extension must first be installed on the system where PostgreSQL is running.",
+                args![],
+            ));
+        }
+        let path = file.to_string_lossy().into_owned();
+        let (items, msgs, ok) = guc::parse_config_file(&path, true, None);
+        if !ok {
+            return Err(msgs.into_iter().next().unwrap_or_else(|| {
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "syntax error in file \"%s\"", path.as_str()
+                )
+            }));
+        }
+        for it in items {
+            let (n, v) = (it.name.as_str(), it.value.as_str());
+            let aux_err = |n: &str| {
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "parameter \"%s\" cannot be set in a secondary extension control file", n
+                )
+            };
+            match n {
+                "directory" | "default_version" if version.is_some() => return Err(aux_err(n)),
+                "directory" => self.directory = Some(v.into()),
+                "default_version" => self.default_version = Some(v.into()),
+                "module_pathname" => self.module_pathname = Some(v.into()),
+                "comment" => self.comment = Some(v.into()),
+                "schema" => self.schema = Some(v.into()),
+                "relocatable" => self.relocatable = parse_bool(n, v)?,
+                "superuser" => self.superuser = parse_bool(n, v)?,
+                "trusted" => self.trusted = parse_bool(n, v)?,
+                "encoding" => {
+                    if catalog::encoding_by_name(v) < 0 {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "\"%s\" is not a valid encoding name", v
+                        ));
+                    }
+                }
+                "requires" => self.requires = name_list(n, v)?,
+                "no_relocate" => {
+                    name_list(n, v)?;
+                }
+                _ => {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "unrecognized parameter \"%s\" in file \"%s\"",
+                        n,
+                        path.as_str()
+                    ));
+                }
+            }
+        }
+        if self.relocatable && self.schema.is_some() {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "parameter \"schema\" cannot be specified when \"relocatable\" is true"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `read_extension_control_file`.
+    fn read(dir: PathBuf, name: &str) -> Result<Control> {
+        let mut c = Control {
+            name: name.into(),
+            control_dir: dir,
+            directory: None,
+            default_version: None,
+            module_pathname: None,
+            comment: None,
+            schema: None,
+            relocatable: false,
+            superuser: true,
+            trusted: false,
+            requires: Vec::new(),
+        };
+        c.parse(None)?;
+        Ok(c)
+    }
+
+    /// `read_extension_aux_control_file`.
+    fn aux(&self, version: &str) -> Result<Control> {
+        let mut c = self.clone();
+        c.parse(Some(version))?;
+        Ok(c)
+    }
+
+    /// `get_extension_script_directory`.
+    fn script_dir(&self) -> PathBuf {
+        match &self.directory {
+            None => self.control_dir.clone(),
+            Some(d) if Path::new(d).is_absolute() => PathBuf::from(d),
+            Some(d) => self
+                .control_dir
+                .parent()
+                .map(|p| p.join(d))
+                .unwrap_or_else(|| PathBuf::from(d)),
+        }
+    }
+
+    /// `get_extension_script_filename`.
+    fn script(&self, from: Option<&str>, to: &str) -> PathBuf {
+        let n = match from {
+            Some(f) => format!("{}--{}--{}.sql", self.name, f, to),
+            None => format!("{}--{}.sql", self.name, to),
+        };
+        self.script_dir().join(n)
+    }
+}
+
+/// `ExtensionVersionInfo`.
+struct Ver {
+    name: String,
+    installable: bool,
+    reachable: Vec<usize>,
+}
+
+/// `get_ext_ver_list`.
+struct Versions(Vec<Ver>);
+
+impl Versions {
+    fn read(control: &Control) -> Versions {
+        let mut v = Versions(Vec::new());
+        let mut files: Vec<String> = std::fs::read_dir(control.script_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        files.sort();
+        let prefix = format!("{}--", control.name);
+        for f in files {
+            let Some(rest) = f.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".sql")) else {
+                continue;
+            };
+            match rest.split_once("--") {
+                None => {
+                    let i = v.info(rest);
+                    v.0[i].installable = true;
+                }
+                Some((_, second)) if second.contains("--") => {}
+                Some((a, b)) => {
+                    let (i, j) = (v.info(a), v.info(b));
+                    v.0[i].reachable.push(j);
+                }
+            }
+        }
+        v
+    }
+
+    /// `get_ext_ver_info`
+    fn info(&mut self, name: &str) -> usize {
+        if let Some(i) = self.0.iter().position(|v| v.name == name) {
+            return i;
+        }
+        self.0.push(Ver {
+            name: name.into(),
+            installable: false,
+            reachable: Vec::new(),
+        });
+        self.0.len() - 1
+    }
+
+    /// `find_update_path`: Dijkstra with unit weights; the version names
+    /// to go through (the start excluded).
+    fn update_path(&self, start: usize, target: usize, reject_indirect: bool) -> Option<Vec<String>> {
+        let n = self.0.len();
+        let mut dist = vec![usize::MAX; n];
+        let mut known = vec![false; n];
+        let mut prev: Vec<Option<usize>> = vec![None; n];
+        dist[start] = 0;
+        loop {
+            let mut best: Option<usize> = None;
+            for i in 0..n {
+                if !known[i] && best.is_none_or(|b| dist[b] > dist[i]) {
+                    best = Some(i);
+                }
+            }
+            let Some(u) = best else { break };
+            if dist[u] == usize::MAX {
+                break;
+            }
+            known[u] = true;
+            if u == target {
+                break;
+            }
+            for &w in &self.0[u].reachable {
+                if reject_indirect && self.0[w].installable {
+                    continue;
+                }
+                let nd = dist[u] + 1;
+                if nd < dist[w] {
+                    dist[w] = nd;
+                    prev[w] = Some(u);
+                } else if nd == dist[w]
+                    && prev[w].is_some_and(|p| self.0[u].name < self.0[p].name)
+                {
+                    prev[w] = Some(u);
+                }
+            }
+        }
+        if !known[target] {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut v = target;
+        while v != start {
+            path.push(self.0[v].name.clone());
+            v = prev[v]?;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// `find_install_path`: the best installable start and the updates
+    /// from it to `target`.
+    fn install_path(&self, target: usize) -> Option<(usize, Vec<String>)> {
+        if self.0[target].installable {
+            return Some((target, Vec::new()));
+        }
+        let mut best: Option<(usize, Vec<String>)> = None;
+        for (i, v) in self.0.iter().enumerate() {
+            if !v.installable {
+                continue;
+            }
+            let Some(path) = self.update_path(i, target, true) else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((b, bp)) => {
+                    path.len() < bp.len() || (path.len() == bp.len() && self.0[*b].name < v.name)
+                }
+            };
+            if better {
+                best = Some((i, path));
+            }
+        }
+        best
+    }
+}
+
+struct Run<'a, 'b> {
+    ctx: &'a QueryCtx<'b>,
+    sql: &'a str,
+    dir: PathBuf,
+    notices: Vec<PgError>,
+}
+
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let tag = match stmt {
+        Stmt::CreateExtension(_) => "CREATE EXTENSION",
+        Stmt::Drop(_) => "DROP EXTENSION",
+        _ => "ALTER EXTENSION",
+    };
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", tag
+        ));
+    }
+    let mut r = Run {
+        ctx,
+        sql,
+        dir: extension_dir(ctx),
+        notices: Vec::new(),
+    };
+    match stmt {
+        Stmt::CreateExtension(c) => r.create(c)?,
+        Stmt::AlterExtension(a) => r.alter(a)?,
+        Stmt::AlterExtensionContents(a) => r.contents(a)?,
+        Stmt::Drop(d) => r.drop(d)?,
+        Stmt::AlterObjectSchema(a) => r.set_schema(a)?,
+        _ => unreachable!(),
+    }
+    Ok(UtilityResult {
+        tag: tag.into(),
+        // the session's catalogs were changed through `Session::set_catalog`
+        catalog: None,
+        notices: r.notices,
+        rows: None,
+    })
+}
+
+fn string_arg(d: &DefElem) -> Option<&str> {
+    match &d.arg {
+        Some(Node::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+impl Run<'_, '_> {
+    /// The session's current catalogs.
+    fn cat(&self) -> Arc<CatalogSnapshot> {
+        self.ctx
+            .session
+            .catalog
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Arc::new(self.ctx.catalog.clone_snapshot()))
+    }
+
+    fn set_cat(&self, c: CatalogSnapshot) {
+        self.ctx.session.set_catalog(Arc::new(c));
+    }
+
+    fn cci(&self) -> Result<()> {
+        self.ctx.xact.command_counter_increment()
+    }
+
+    fn role_name(&self, r: Oid) -> String {
+        self.cat()
+            .authid(r)
+            .map_or(String::new(), |a| a.rolname.clone())
+    }
+
+    fn cx<'c>(&'c self, cat: &'c CatalogSnapshot) -> Cx<'c> {
+        Cx {
+            cat,
+            sp: self.ctx.search_path,
+            dt: self.ctx.dt,
+            sql: self.sql,
+            params: None,
+            warnings: Default::default(),
+        }
+    }
+
+    fn owner_check(&self, e: &PgExtension) -> Result<()> {
+        if crate::aclchk::owns(self.ctx, e.extowner) {
+            Ok(())
+        } else {
+            Err(crate::aclchk::not_owner_error(
+                ObjectType::Extension,
+                &e.extname,
+            ))
+        }
+    }
+
+    // --- CREATE EXTENSION ---
+
+    fn create(&mut self, stmt: &ast::CreateExtensionStmt) -> Result<()> {
+        check_valid_extension_name(&stmt.extname)?;
+        if self.cat().extension_by_name(&stmt.extname).is_some() {
+            if stmt.if_not_exists {
+                self.notices.push(report!(
+                    Notice,
+                    sqlstate::DUPLICATE_OBJECT,
+                    "extension \"%s\" already exists, skipping",
+                    stmt.extname.as_str()
+                ));
+                return Ok(());
+            }
+            return Err(error!(
+                sqlstate::DUPLICATE_OBJECT,
+                "extension \"%s\" already exists",
+                stmt.extname.as_str()
+            ));
+        }
+        if self.ctx.session.creating_extension.get() != 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "nested CREATE EXTENSION is not supported"
+            ));
+        }
+        let (mut schema, mut version, mut cascade) = (None, None, None);
+        for d in &stmt.options {
+            let slot = match d.defname.as_str() {
+                "schema" => &mut schema,
+                "new_version" => &mut version,
+                "cascade" => &mut cascade,
+                n => {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "unrecognized option: %s", n
+                    ));
+                }
+            };
+            if slot.is_some() {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "conflicting or redundant options"
+                )
+                .position(d.location.max(0) as u32 + 1));
+            }
+            *slot = Some(d);
+        }
+        self.create_internal(
+            &stmt.extname,
+            schema.and_then(string_arg),
+            version.and_then(string_arg),
+            cascade.is_some(),
+            &[],
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// `CreateExtensionInternal`.
+    fn create_internal(
+        &mut self,
+        name: &str,
+        schema_opt: Option<&str>,
+        version_opt: Option<&str>,
+        cascade: bool,
+        parents: &[String],
+        is_create: bool,
+    ) -> Result<Oid> {
+        let pcontrol = Control::read(self.dir.clone(), name)?;
+        let version = match version_opt.or(pcontrol.default_version.as_deref()) {
+            Some(v) => v.to_string(),
+            None => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "version to install must be specified"
+                ));
+            }
+        };
+        check_valid_version_name(&version)?;
+        // the script to start from, and the updates after it
+        let (version, updates) = if pcontrol.script(None, &version).is_file() {
+            (version, Vec::new())
+        } else {
+            let mut vs = Versions::read(&pcontrol);
+            let target = vs.info(&version);
+            match vs.install_path(target) {
+                Some((start, path)) => (vs.0[start].name.clone(), path),
+                None => {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "extension \"%s\" has no installation script nor update path for version \"%s\"",
+                        name,
+                        version.as_str()
+                    ));
+                }
+            }
+        };
+        let control = pcontrol.aux(&version)?;
+
+        // the target schema
+        let cat = self.cat();
+        let mut schema_name = schema_opt.map(str::to_string);
+        let mut schema_oid = 0;
+        if let Some(s) = &schema_name {
+            schema_oid = cat
+                .namespace_by_name(s)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_SCHEMA,
+                        "schema \"%s\" does not exist",
+                        s.as_str()
+                    )
+                })?
+                .oid;
+        }
+        if let Some(cs) = &control.schema {
+            if schema_name.as_ref().is_some_and(|s| s != cs) && !cascade {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "extension \"%s\" must be installed in schema \"%s\"",
+                    control.name.as_str(),
+                    cs.as_str()
+                ));
+            }
+            schema_name = Some(cs.clone());
+            schema_oid = match cat.namespace_by_name(cs) {
+                Some(n) => n.oid,
+                None => {
+                    let (id, snap) = cat.create_schema(self.ctx.xact, cs, self.ctx.role)?;
+                    self.set_cat(snap);
+                    self.cci()?;
+                    id
+                }
+            };
+        } else if schema_oid == 0 {
+            let first = self
+                .ctx
+                .search_path
+                .creation
+                .and_then(|n| cat.namespace(n).map(|n| (n.oid, n.nspname.clone())));
+            let Some((id, n)) = first else {
+                return Err(error!(
+                    sqlstate::UNDEFINED_SCHEMA,
+                    "no schema has been selected to create in"
+                ));
+            };
+            schema_oid = id;
+            schema_name = Some(n);
+        }
+        let schema_name = schema_name.unwrap();
+
+        // prerequisite extensions
+        let mut required = Vec::new();
+        let mut required_schemas = Vec::new();
+        for req in &control.requires {
+            let id =
+                self.required_extension(req, name, schema_opt, cascade, parents, is_create)?;
+            let cat = self.cat();
+            let e = cat.extension_by_oid(id).unwrap();
+            required_schemas.push(cat.namespace(e.extnamespace).map_or(String::new(), |n| n.nspname.clone()));
+            required.push(id);
+        }
+
+        let row = PgExtension {
+            oid: 0,
+            extname: control.name.clone(),
+            extowner: self.ctx.role,
+            extnamespace: schema_oid,
+            extrelocatable: control.relocatable,
+            extversion: version.clone(),
+        };
+        let (ext, snap) = self.cat().extension_insert(self.ctx.xact, &row, &required)?;
+        self.set_cat(snap);
+        if let Some(c) = &control.comment {
+            self.cat()
+                .set_comment(self.ctx.xact, PG_EXTENSION, ext, 0, Some(c))?;
+        }
+        self.cci()?;
+        self.execute_script(
+            ext,
+            &control,
+            None,
+            &version,
+            &required,
+            &required_schemas,
+            &schema_name,
+        )?;
+        self.apply_updates(ext, &pcontrol, &version, &updates, schema_opt, cascade, is_create)?;
+        Ok(ext)
+    }
+
+    /// `get_required_extension`.
+    fn required_extension(
+        &mut self,
+        req: &str,
+        name: &str,
+        orig_schema: Option<&str>,
+        cascade: bool,
+        parents: &[String],
+        is_create: bool,
+    ) -> Result<Oid> {
+        if let Some(e) = self.cat().extension_by_name(req) {
+            return Ok(e.oid);
+        }
+        if !cascade {
+            let mut e = error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "required extension \"%s\" is not installed", req
+            );
+            if is_create {
+                e = e.hint(
+                    "Use CREATE EXTENSION ... CASCADE to install required extensions too.",
+                    args![],
+                );
+            }
+            return Err(e);
+        }
+        check_valid_extension_name(req)?;
+        if parents.iter().any(|p| p == req) {
+            return Err(error!(
+                sqlstate::INVALID_RECURSION,
+                "cyclic dependency detected between extensions \"%s\" and \"%s\"", req, name
+            ));
+        }
+        self.notices.push(report!(
+            Notice,
+            sqlstate::SUCCESSFUL_COMPLETION,
+            "installing required extension \"%s\"",
+            req
+        ));
+        let mut ps = parents.to_vec();
+        ps.push(name.to_string());
+        self.create_internal(req, orig_schema, None, cascade, &ps, is_create)
+    }
+
+    /// `ApplyExtensionUpdates`: each step as an `ALTER EXTENSION UPDATE`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_updates(
+        &mut self,
+        ext: Oid,
+        pcontrol: &Control,
+        initial: &str,
+        updates: &[String],
+        orig_schema: Option<&str>,
+        cascade: bool,
+        is_create: bool,
+    ) -> Result<()> {
+        let mut old = initial.to_string();
+        for v in updates {
+            let control = pcontrol.aux(v)?;
+            let cat = self.cat();
+            let row = cat.extension_by_oid(ext).unwrap().clone();
+            let schema_name = cat
+                .namespace(row.extnamespace)
+                .map_or(String::new(), |n| n.nspname.clone());
+            let snap = cat.extension_set_version(
+                self.ctx.xact,
+                ext,
+                v,
+                control.relocatable,
+            )?;
+            self.set_cat(snap);
+            let mut required = Vec::new();
+            let mut required_schemas = Vec::new();
+            for req in &control.requires {
+                let id = self.required_extension(
+                    req,
+                    &control.name,
+                    orig_schema,
+                    cascade,
+                    &[],
+                    is_create,
+                )?;
+                let cat = self.cat();
+                let e = cat.extension_by_oid(id).unwrap();
+                required_schemas.push(
+                    cat.namespace(e.extnamespace)
+                        .map_or(String::new(), |n| n.nspname.clone()),
+                );
+                required.push(id);
+            }
+            self.cat()
+                .extension_set_requires(self.ctx.xact, ext, &required)?;
+            self.cci()?;
+            self.execute_script(
+                ext,
+                &control,
+                Some(&old),
+                v,
+                &required,
+                &required_schemas,
+                &schema_name,
+            )?;
+            old = v.clone();
+        }
+        Ok(())
+    }
+
+    /// `execute_extension_script`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_script(
+        &mut self,
+        ext: Oid,
+        control: &Control,
+        from: Option<&str>,
+        version: &str,
+        _required: &[Oid],
+        required_schemas: &[String],
+        schema_name: &str,
+    ) -> Result<()> {
+        let ctx = self.ctx;
+        let cat = self.cat();
+        // superuser-ness
+        let mut switch = false;
+        if control.superuser && !ctx.superuser {
+            let trusted = control.trusted
+                && cat.object_aclcheck(1262, cat.db.oid, ctx.role, catalog::ACL_CREATE);
+            if trusted {
+                switch = true;
+            } else if from.is_none() {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to create extension \"%s\"",
+                    control.name.as_str()
+                )
+                .hint(
+                    if control.trusted {
+                        "Must have CREATE privilege on current database to create this extension."
+                    } else {
+                        "Must be superuser to create this extension."
+                    },
+                    args![],
+                ));
+            } else {
+                return Err(error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to update extension \"%s\"",
+                    control.name.as_str()
+                )
+                .hint(
+                    if control.trusted {
+                        "Must have CREATE privilege on current database to update this extension."
+                    } else {
+                        "Must be superuser to update this extension."
+                    },
+                    args![],
+                ));
+            }
+        }
+        let file = control.script(from, version);
+        let bytes = std::fs::read(&file).map_err(|e| {
+            error!(
+                sqlstate::UNDEFINED_FILE,
+                "could not open extension script file \"%s\": %s",
+                file.to_string_lossy().into_owned(),
+                e.to_string()
+            )
+        })?;
+        let mut text = String::from_utf8(bytes).map_err(|_| {
+            error!(
+                sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+                "invalid byte sequence for encoding \"UTF8\""
+            )
+        })?;
+
+        // lines beginning with \echo are reduced to empty
+        text = text
+            .split('\n')
+            .map(|l| if l.starts_with("\\echo") { "" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let q = |s: &str| guc::quote_identifier(s, false);
+        if text.contains("@extowner@") {
+            text = text.replace("@extowner@", &q(&self.role_name(ctx.role)));
+        }
+        if !control.relocatable {
+            text = text.replace("@extschema@", &q(schema_name));
+        }
+        for (req, sch) in control.requires.iter().zip(required_schemas) {
+            text = text.replace(&format!("@extschema:{req}@"), &q(sch));
+        }
+        if let Some(m) = &control.module_pathname {
+            text = text.replace("MODULE_PATHNAME", m);
+        }
+
+        // client_min_messages >= warning, no function body checks, the
+        // extension's schema first in the search path
+        let mut path = q(schema_name);
+        for r in required_schemas {
+            if r != "pg_catalog" {
+                path.push_str(&format!(", {}", q(r)));
+            }
+        }
+        path.push_str(", pg_temp");
+        let level = {
+            let mut g = ctx.guc.guc();
+            let level = g.new_nest_level();
+            let set = |g: &mut guc::Guc, n: &str, v: &str| {
+                g.set(n, Some(v), guc::Context::Userset, guc::Source::Session, guc::Action::Save)
+                    .map(drop)
+            };
+            let cmm = g.get("client_min_messages").unwrap_or_default();
+            if matches!(
+                cmm.as_str(),
+                "debug5" | "debug4" | "debug3" | "debug2" | "debug1" | "log" | "notice"
+            ) {
+                set(&mut g, "client_min_messages", "warning")?;
+            }
+            set(&mut g, "check_function_bodies", "off")?;
+            set(&mut g, "search_path", &path)?;
+            level
+        };
+        let (role, superuser) = if switch {
+            (BOOTSTRAP_SUPERUSERID, true)
+        } else {
+            (ctx.role, ctx.superuser)
+        };
+        let start = ctx.xact.cluster().new_oid()?;
+        let nnotices = ctx.session.notices.borrow().len();
+        ctx.session.creating_extension.set(ext);
+        let r = self.run_statements(&text, &path, role, superuser, &file);
+        ctx.session.creating_extension.set(0);
+        ctx.guc.guc().end_nest_level(r.is_ok(), level);
+        {
+            // client_min_messages = warning for the script's notices
+            let mut n = ctx.session.notices.borrow_mut();
+            let mut i = nnotices;
+            while i < n.len() {
+                if n[i].severity < errors::Severity::Warning {
+                    n.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        r?;
+        self.cat().adopt_extension_members(ctx.xact, ext, start)?;
+        self.cci()?;
+        Ok(())
+    }
+
+    fn run_statements(
+        &self,
+        text: &str,
+        path: &str,
+        role: Oid,
+        superuser: bool,
+        file: &Path,
+    ) -> Result<()> {
+        let ctx = self.ctx;
+        let cat = self.cat();
+        let sp: SearchPath = cat.search_path(path, role, ctx.session.temp_namespace(ctx.xact))?;
+        let nctx = QueryCtx {
+            xact: ctx.xact,
+            snapshot: ctx.snapshot,
+            xact_snapshot: ctx.xact_snapshot,
+            read_only: ctx.read_only,
+            role,
+            superuser,
+            catalog: ctx.catalog,
+            search_path: &sp,
+            output: ctx.output,
+            cancel: ctx.cancel,
+            guc: ctx.guc,
+            session: ctx.session,
+            dt: ctx.dt,
+        };
+        let spi = crate::spi::Spi::from_ctx(&nctx);
+        let mut notices = Vec::new();
+        let raws = parser::raw_parser_mode(
+            text,
+            parser::RawParseMode::Default,
+            Default::default(),
+            &mut notices,
+        )?;
+        for raw in raws {
+            let start = raw.stmt_location.max(0) as usize;
+            let end = if raw.stmt_len > 0 {
+                start + raw.stmt_len as usize
+            } else {
+                text.len()
+            };
+            let stmt_text = &text[start..end.min(text.len())];
+            if matches!(raw.stmt, Stmt::Transaction(_)) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "transaction control statements are not allowed within an extension script"
+                ));
+            }
+            let run = || -> Result<()> {
+                let plan = spi.prepare(stmt_text, parser::RawParseMode::Default, None)?;
+                spi.execute(&plan, &[], 0)?;
+                Ok(())
+            };
+            if let Err(mut e) = run() {
+                // script_error_callback: where in which file
+                let line = 1 + text[..start].matches('\n').count();
+                if e.context.is_none() {
+                    let f = file.file_name().map_or(String::new(), |f| {
+                        f.to_string_lossy().into_owned()
+                    });
+                    e.context = Some(errors::Msg {
+                        id: "extension script file \"%s\", near line %d",
+                        args: args![f, line as i32],
+                    });
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    // --- ALTER EXTENSION ---
+
+    fn alter(&mut self, stmt: &ast::AlterExtensionStmt) -> Result<()> {
+        if self.ctx.session.creating_extension.get() != 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "nested ALTER EXTENSION is not supported"
+            ));
+        }
+        let cat = self.cat();
+        let ext = cat
+            .extension_by_name(&stmt.extname)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    stmt.extname.as_str()
+                )
+            })?
+            .clone();
+        self.owner_check(&ext)?;
+        let control = Control::read(self.dir.clone(), &stmt.extname)?;
+        let mut newv: Option<&DefElem> = None;
+        for d in &stmt.options {
+            if d.defname != "new_version" {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unrecognized option: %s",
+                    d.defname.as_str()
+                ));
+            }
+            if newv.is_some() {
+                return Err(error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options")
+                    .position(d.location.max(0) as u32 + 1));
+            }
+            newv = Some(d);
+        }
+        let version = match newv
+            .and_then(string_arg)
+            .or(control.default_version.as_deref())
+        {
+            Some(v) => v.to_string(),
+            None => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "version to install must be specified"
+                ));
+            }
+        };
+        check_valid_version_name(&version)?;
+        if ext.extversion == version {
+            self.notices.push(report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "version \"%s\" of extension \"%s\" is already installed",
+                version.as_str(),
+                stmt.extname.as_str()
+            ));
+            return Ok(());
+        }
+        let mut vs = Versions::read(&control);
+        let (a, b) = (vs.info(&ext.extversion), vs.info(&version));
+        let path = vs.update_path(a, b, false).ok_or_else(|| {
+            error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "extension \"%s\" has no update path from version \"%s\" to version \"%s\"",
+                control.name.as_str(),
+                ext.extversion.as_str(),
+                version.as_str()
+            )
+        })?;
+        self.apply_updates(ext.oid, &control, &ext.extversion, &path, None, false, false)
+    }
+
+    /// `ALTER EXTENSION ... ADD / DROP object`.
+    fn contents(&mut self, stmt: &ast::AlterExtensionContentsStmt) -> Result<()> {
+        use ObjectType as O;
+        if matches!(
+            stmt.objtype,
+            O::Database
+                | O::Extension
+                | O::Index
+                | O::Publication
+                | O::Role
+                | O::StatisticExt
+                | O::Subscription
+                | O::Tablespace
+        ) {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "cannot add an object of this type to an extension"
+            ));
+        }
+        let cat = self.cat();
+        let ext = cat
+            .extension_by_name(&stmt.extname)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    stmt.extname.as_str()
+                )
+            })?
+            .clone();
+        self.owner_check(&ext)?;
+        let cs = ast::CommentStmt {
+            objtype: stmt.objtype,
+            object: stmt.object.clone(),
+            comment: None,
+        };
+        let addr = {
+            let cx = self.cx(&cat);
+            crate::comment::resolve(&cx, self.ctx, &cs)?
+        };
+        self.contents_recurse(stmt, &ext, addr)
+    }
+
+    fn contents_recurse(
+        &mut self,
+        stmt: &ast::AlterExtensionContentsStmt,
+        ext: &PgExtension,
+        obj: catalog::ObjAddr,
+    ) -> Result<()> {
+        let cat = self.cat();
+        let x = self.ctx.xact;
+        let old = cat.extension_of_object(x, obj)?;
+        if stmt.action > 0 {
+            if let Some(o) = old {
+                let cx = self.cx(&cat);
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "%s is already a member of extension \"%s\"",
+                    Arg::Msg(describe(&cx, obj)),
+                    cat.extension_by_oid(o).map_or("", |e| e.extname.as_str())
+                ));
+            }
+            if obj.0 == PG_NAMESPACE && obj.1 == ext.extnamespace {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot add schema \"%s\" to extension \"%s\" because the schema contains the extension",
+                    cat.namespace(obj.1).map_or("", |n| n.nspname.as_str()),
+                    stmt.extname.as_str()
+                ));
+            }
+            cat.extension_add_member(x, ext.oid, obj)?;
+        } else {
+            if old != Some(ext.oid) {
+                let cx = self.cx(&cat);
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "%s is not a member of extension \"%s\"",
+                    Arg::Msg(describe(&cx, obj)),
+                    stmt.extname.as_str()
+                ));
+            }
+            cat.extension_drop_member(x, ext.oid, obj)?;
+        }
+        // the array type of a base type, the rowtype of a table
+        if obj.0 == 1247
+            && let Some(t) = cat.typ(obj.1)
+            && t.typarray != 0
+        {
+            self.contents_recurse(stmt, ext, (1247, t.typarray, 0))?;
+        }
+        Ok(())
+    }
+
+    /// `ALTER EXTENSION name SET SCHEMA`.
+    fn set_schema(&mut self, stmt: &ast::AlterObjectSchemaStmt) -> Result<()> {
+        let _ = stmt;
+        Err(crate::analyze::not_supported("ALTER EXTENSION SET SCHEMA"))
+    }
+
+    // --- DROP EXTENSION ---
+
+    fn drop(&mut self, stmt: &ast::DropStmt) -> Result<()> {
+        let mut roots = Vec::new();
+        for o in &stmt.objects {
+            let name = match o {
+                Node::String(s) => s.clone(),
+                Node::List(l) if l.len() == 1 => match &l[0] {
+                    Node::String(s) => s.clone(),
+                    _ => return Err(crate::analyze::not_supported("this DROP target")),
+                },
+                _ => return Err(crate::analyze::not_supported("this DROP target")),
+            };
+            let cat = self.cat();
+            let Some(e) = cat.extension_by_name(&name) else {
+                if stmt.missing_ok {
+                    self.notices.push(report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "extension \"%s\" does not exist, skipping",
+                        name.as_str()
+                    ));
+                    continue;
+                }
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "extension \"%s\" does not exist",
+                    name.as_str()
+                ));
+            };
+            self.owner_check(e)?;
+            roots.push((PG_EXTENSION, e.oid, 0));
+        }
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let cat = self.cat();
+        let ctx = self.ctx;
+        let cx = Cx {
+            cat: &cat,
+            sp: ctx.search_path,
+            dt: ctx.dt,
+            sql: self.sql,
+            params: None,
+            warnings: Default::default(),
+        };
+        let snap = crate::typecmds::perform_deletion(
+            &cx,
+            ctx,
+            &roots,
+            stmt.behavior == ast::DropBehavior::Cascade,
+            &mut self.notices,
+        )?;
+        self.set_cat(snap);
+        Ok(())
+    }
+}

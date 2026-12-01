@@ -76,6 +76,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::Drop(d) => drop_types(&cx, ctx, d, &mut notices)?,
         _ => unreachable!(),
     };
+    notices.extend(cx.take_warnings());
     Ok(UtilityResult {
         tag: tag(stmt).into(),
         catalog,
@@ -122,7 +123,7 @@ pub(crate) fn make_room(
     }
 }
 
-fn already_exists(name: &str) -> PgError {
+pub(crate) fn already_exists(name: &str) -> PgError {
     error!(
         sqlstate::DUPLICATE_OBJECT,
         "type \"%s\" already exists", name
@@ -145,17 +146,18 @@ fn define_type(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<CatalogSn
     let (ns, name) = creation_namespace(cx, &d.defnames)?;
     let moved = make_room(cx.cat, ctx, &name, ns)?;
     let cat = moved.as_ref().unwrap_or(cx.cat);
-    if cat.typ_by_name(&name, ns).is_some() {
-        return Err(already_exists(&name));
-    }
+    let existing = cat.typ_by_name(&name, ns).map(|t| t.oid);
     if !d.definition.is_empty() {
-        return Err(not_supported("CREATE TYPE with a base type definition"));
+        return crate::basetype::define(cx, ctx, d, cat, &name, ns, existing);
+    }
+    if existing.is_some() {
+        return Err(already_exists(&name));
     }
     Ok(cat.create_shell_type(ctx.xact, &name, ns, ctx.role)?.1)
 }
 
 /// `defGetQualifiedName`.
-fn qualified_name(d: &ast::DefElem) -> Result<Vec<String>> {
+pub(crate) fn qualified_name(d: &ast::DefElem) -> Result<Vec<String>> {
     match &d.arg {
         Some(Node::TypeName(t)) => Ok(t.names.clone()),
         Some(Node::String(s)) => Ok(vec![s.clone()]),
@@ -173,7 +175,7 @@ fn qualified_name(d: &ast::DefElem) -> Result<Vec<String>> {
     }
 }
 
-fn conflicting(cx: &Cx, d: &ast::DefElem) -> PgError {
+pub(crate) fn conflicting(cx: &Cx, d: &ast::DefElem) -> PgError {
     cx.pos(
         error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
         d.location,
@@ -181,7 +183,7 @@ fn conflicting(cx: &Cx, d: &ast::DefElem) -> PgError {
 }
 
 /// The proc named by `names` taking `argtypes`, as `LookupFuncName`.
-fn lookup_func(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Option<Oid> {
+pub(crate) fn lookup_func(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Option<Oid> {
     let (schema, n) = match names {
         [n] => (None, n),
         [s, n] => (Some(s), n),
@@ -207,7 +209,7 @@ fn func_signature(cx: &Cx, names: &[String], argtypes: &[Oid]) -> Msg {
     }
 }
 
-fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgError {
+pub(crate) fn no_function(cx: &Cx, names: &[String], argtypes: &[Oid]) -> PgError {
     error!(
         sqlstate::UNDEFINED_FUNCTION,
         "function %s does not exist",
@@ -547,6 +549,10 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
             id: "schema %s",
             args: args![cat.namespace(obj).map_or("", |n| n.nspname.as_str())],
         },
+        catalog::PG_EXTENSION => Msg {
+            id: "extension %s",
+            args: args![cat.extension_by_oid(obj).map_or("", |e| e.extname.as_str())],
+        },
         catalog::PG_TRIGGER => {
             let t = cat.trigger(obj);
             Msg {
@@ -709,6 +715,24 @@ pub(crate) fn perform_deletion(
     notices: &mut Vec<PgError>,
 ) -> Result<CatalogSnapshot> {
     let cat = cx.cat;
+    // an extension's member can only go with its extension (an extension
+    // script may drop its own members)
+    if ctx.session.creating_extension.get() == 0 {
+        for &r in roots.iter().filter(|r| r.2 == 0) {
+            if let Some(e) = cat.extension_of_object(ctx.xact, r)?
+                && !roots.contains(&(catalog::PG_EXTENSION, e, 0))
+            {
+                let ext = (catalog::PG_EXTENSION, e, 0);
+                return Err(error!(
+                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop %s because %s requires it",
+                    Arg::Msg(describe(cx, r)),
+                    Arg::Msg(describe(cx, ext))
+                )
+                .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, ext))]));
+            }
+        }
+    }
     let (plan, blocked) = cat.find_dependent_objects(ctx.xact, roots, cascade)?;
     // An object that is internally part of another can't be dropped alone.
     for (o, from, k) in &plan.objects {

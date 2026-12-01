@@ -30,8 +30,10 @@
 
 mod acl;
 mod aclcheck;
+mod castagg;
 mod constraint;
 mod database;
+mod extension;
 mod ddl;
 mod index;
 mod namespace;
@@ -50,9 +52,11 @@ mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
+pub use castagg::AggDef;
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use extension::PG_EXTENSION;
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
@@ -66,7 +70,8 @@ pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
-pub use typecmds::{DropPlan, ObjAddr, RangeDef};
+pub use typecmds::basetype::BaseTypeDef;
+pub use typecmds::{ DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
@@ -113,6 +118,7 @@ pub struct Rows {
     pub ts_dict: Vec<PgTsDict>,
     pub ts_config: Vec<PgTsConfig>,
     pub ts_config_map: Vec<PgTsConfigMap>,
+    pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub trigger: Vec<PgTrigger>,
     pub index: Vec<PgIndex>,
@@ -323,6 +329,7 @@ impl CatalogSnapshot {
         rows.ts_dict = get(c, &s)?;
         rows.ts_config = get(c, &s)?;
         rows.ts_config_map = get(c, &s)?;
+        rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.trigger = get(c, &s)?;
         rows.index = get(c, &s)?;

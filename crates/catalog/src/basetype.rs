@@ -1,0 +1,146 @@
+//! `CREATE TYPE name (INPUT = ..., ...)`: the catalog side of
+//! typecmds.c `DefineType` (pg_type.c `TypeCreate`): the shell type
+//! becomes the base type, and its array type is made. A child module of
+//! `typecmds`, whose pg_type row helpers it uses.
+
+use super::*;
+use crate::opcmds::{owner_dep, replace};
+
+/// A base type's resolved parameters.
+#[derive(Clone, Debug)]
+pub struct BaseTypeDef {
+    pub name: String,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub len: i16,
+    pub byval: bool,
+    pub category: u8,
+    pub preferred: bool,
+    pub delimiter: u8,
+    pub input: Oid,
+    pub output: Oid,
+    pub receive: Oid,
+    pub send: Oid,
+    pub typmodin: Oid,
+    pub typmodout: Oid,
+    pub analyze: Oid,
+    pub subscript: Oid,
+    pub elem: Oid,
+    pub default: Option<String>,
+    pub align: u8,
+    pub storage: u8,
+    pub collation: Oid,
+}
+
+fn set(vals: &mut Vals, k: &str, v: Option<Datum>) {
+    if let Some(e) = vals.iter_mut().find(|e| e.0 == k) {
+        e.1 = v;
+    }
+}
+
+impl CatalogSnapshot {
+    /// Fill in the shell type `shell` as the base type `d`, and make its
+    /// array type. Returns the type's OID.
+    pub fn create_base_type(
+        &self,
+        x: &Transaction,
+        shell: Oid,
+        d: &BaseTypeDef,
+    ) -> Result<(Oid, CatalogSnapshot)> {
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let array_oid = self.new_type_oid(x, &[shell])?;
+        let spec = TypeSpec {
+            oid: shell,
+            name: d.name.clone(),
+            namespace: d.namespace,
+            owner: d.owner,
+            len: d.len,
+            byval: d.byval,
+            typtype: b'b',
+            category: d.category,
+            relid: 0,
+            subscript: d.subscript,
+            elem: d.elem,
+            array: array_oid,
+            io: ["", "", "", ""],
+            analyze: "",
+            align: d.align,
+            storage: d.storage,
+        };
+        let mut vals = self.type_row_vals(&spec, shell, true);
+        set(&mut vals, "typispreferred", boolean(d.preferred));
+        set(&mut vals, "typdelim", ch(d.delimiter));
+        set(&mut vals, "typinput", oid(d.input));
+        set(&mut vals, "typoutput", oid(d.output));
+        set(&mut vals, "typreceive", oid(d.receive));
+        set(&mut vals, "typsend", oid(d.send));
+        set(&mut vals, "typmodin", oid(d.typmodin));
+        set(&mut vals, "typmodout", oid(d.typmodout));
+        set(&mut vals, "typanalyze", oid(d.analyze));
+        set(&mut vals, "typcollation", oid(d.collation));
+        set(
+            &mut vals,
+            "typdefault",
+            d.default.as_deref().map(|s| Datum::from_bytes(s.as_bytes())),
+        );
+        // the shell becomes the type: keep its OID, rebuild its dependencies
+        let new: Vals = vals.into_iter().filter(|(k, _)| *k != "oid").collect();
+        let row: PgType = self.update_catalog_row(x, PG_TYPE, shell, &new)?;
+        self.delete_where(x, PG_DEPEND, 3, |v| {
+            v[0].as_ref().map(|d| d.as_oid()) == Some(PG_TYPE)
+                && v[1].as_ref().map(|d| d.as_oid()) == Some(shell)
+        })?;
+        self.delete_where(x, PG_SHDEPEND, 3, |v| {
+            v[0].as_ref().map(|d| d.as_oid()) == Some(self.db.oid)
+                && v[1].as_ref().map(|d| d.as_oid()) == Some(PG_TYPE)
+                && v[2].as_ref().map(|d| d.as_oid()) == Some(shell)
+        })?;
+        let me = (PG_TYPE, shell, 0);
+        w.depend(me, (PG_NAMESPACE, d.namespace, 0), b'n')?;
+        owner_dep(&w, PG_TYPE, shell, d.owner)?;
+        for p in [
+            d.input,
+            d.output,
+            d.receive,
+            d.send,
+            d.typmodin,
+            d.typmodout,
+            d.analyze,
+            d.subscript,
+        ] {
+            if p != 0 {
+                w.depend(me, (PG_PROC, p, 0), b'n')?;
+            }
+        }
+        if d.elem != 0 {
+            w.depend(me, (PG_TYPE, d.elem, 0), b'n')?;
+        }
+        replace(&mut rows.typ, |t| t.oid == shell, row);
+
+        // the array type: alignment int or double only
+        let align = if d.align == b'd' { b'd' } else { b'i' };
+        let arr = self.array_spec(
+            self.make_array_type_name(&d.name, d.namespace),
+            d.namespace,
+            d.owner,
+            shell,
+            array_oid,
+            align,
+        );
+        self.type_create(&w, &mut rows, &arr, false, true)?;
+        let mut extra: Vals = vec![("typdelim", ch(d.delimiter)), ("typcollation", oid(d.collation))];
+        if d.typmodin != 0 {
+            extra.push(("typmodin", oid(d.typmodin)));
+            w.depend((PG_TYPE, array_oid, 0), (PG_PROC, d.typmodin, 0), b'n')?;
+        }
+        if d.typmodout != 0 {
+            extra.push(("typmodout", oid(d.typmodout)));
+            w.depend((PG_TYPE, array_oid, 0), (PG_PROC, d.typmodout, 0), b'n')?;
+        }
+        x.command_counter_increment()?; // the array row must be visible
+        let arow: PgType = self.update_catalog_row(x, PG_TYPE, array_oid, &extra)?;
+        replace(&mut rows.typ, |t| t.oid == array_oid, arow);
+        Ok((shell, CatalogSnapshot::new(self.db, rows)))
+    }
+}

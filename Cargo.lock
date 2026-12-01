@@ -13,6 +13,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "contrib"
+version = "0.1.0"
+dependencies = [
+ "types",
+]
+
+[[package]]
 name = "difftest"
 version = "0.1.0"
 dependencies = [
@@ -58,6 +65,7 @@ name = "query"
 version = "0.1.0"
 dependencies = [
  "catalog",
+ "contrib",
  "errors",
  "guc",
  "parser",

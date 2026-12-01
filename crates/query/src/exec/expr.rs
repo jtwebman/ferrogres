@@ -318,6 +318,14 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
         return Ok((Impl::Sql, p.proisstrict));
     }
     if p.prolang == catalog::C_LANGUAGE_ID {
+        // a contrib extension's C symbol (crates/contrib)
+        if let Some(f) = p
+            .probin
+            .as_deref()
+            .and_then(|l| contrib::lookup(crate::funccmds::library_stem(l), &p.prosrc))
+        {
+            return Ok((Impl::Builtin(f), p.proisstrict));
+        }
         return match super::funcs::c_function(p) {
             Some(n) => Ok((Impl::Native(n), p.proisstrict)),
             None => Err(error!(
