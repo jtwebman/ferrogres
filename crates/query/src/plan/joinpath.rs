@@ -24,7 +24,7 @@
 //! references) keep the FROM order of nested loops.
 
 use super::cost::{self, Est, Rescan, clamp_row_est, func_volatility};
-use super::indxpath::{Enable, PathKey};
+use super::indxpath::{Enable, ScanPaths};
 use super::{Planner, conjuncts, dummy, is_const_false, rels_of};
 use crate::explain::Estimator;
 use crate::nodes::*;
@@ -356,6 +356,15 @@ fn compare(a: &Path, b: &Path, fuzz: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Pathkeys of the same equivalence class and order (`a` of some
+/// relation, `b` on the whole class).
+fn same_ec(a: &Pk, b: &Pk) -> bool {
+    a.opfamily == b.opfamily
+        && a.reverse == b.reverse
+        && a.nulls_first == b.nulls_first
+        && a.vars.iter().any(|v| b.vars.contains(v))
+}
+
 /// `compare_pathkeys`: `Less` = `a` is better (longer), `None` = different.
 fn compare_pathkeys(a: &[Pk], b: &[Pk]) -> Option<std::cmp::Ordering> {
     let n = a.len().min(b.len());
@@ -480,7 +489,7 @@ struct JoinSides<'p> {
 
 struct Solver<'s, 'a> {
     est: &'s Estimator<'a>,
-    plans: &'a HashMap<usize, Vec<(Plan, Vec<PathKey>, u32)>>,
+    plans: &'a HashMap<usize, ScanPaths>,
     clauses: &'a [Expr],
     /// Per clause: an operator clause a hash join could use.
     hashop: Vec<bool>,
@@ -489,6 +498,8 @@ struct Solver<'s, 'a> {
     members: &'s Members,
     /// The join clauses (of inner joins and outer joins' ON).
     joinclauses: Vec<usize>,
+    /// ORDER BY's pathkeys (`query_pathkeys`), on whole classes.
+    query: Vec<Pk>,
     en: Enable,
 }
 
@@ -630,10 +641,17 @@ impl<'a> Solver<'_, 'a> {
     /// `pathkeys_useful_for_merging` + `truncate_useless_pathkeys` (no
     /// query pathkeys) for a relation of `rels`.
     fn useful(&self, rels: &BTreeSet<usize>, mut keys: Vec<Pk>) -> Vec<Pk> {
+        // pathkeys_useful_for_ordering
+        let order = (keys.iter().zip(&self.query))
+            .take_while(|(k, q)| same_ec(k, q))
+            .count();
+        if order == keys.len() {
+            return keys;
+        }
         let n = keys
             .iter()
             .take_while(|pk| {
-                !pk.reverse
+                self.right_merge_direction(pk)
                     && self.joinclauses.iter().any(|&c| {
                         self.mclause[c].is_some_and(|m| {
                             m.family == pk.opfamily
@@ -644,8 +662,19 @@ impl<'a> Solver<'_, 'a> {
                     })
             })
             .count();
-        keys.truncate(n);
+        keys.truncate(n.max(order));
         keys
+    }
+
+    /// `right_merge_direction`: ORDER BY's direction for its class, else
+    /// ascending.
+    fn right_merge_direction(&self, pk: &Pk) -> bool {
+        match (self.query.iter())
+            .find(|q| q.opfamily == pk.opfamily && pk.vars.iter().any(|v| q.vars.contains(v)))
+        {
+            Some(q) => q.reverse == pk.reverse,
+            None => !pk.reverse,
+        }
     }
 
     /// `build_join_pathkeys`.
@@ -717,6 +746,33 @@ impl<'a> Solver<'_, 'a> {
             ecs.push((pk, score));
         }
         let mut out = Vec::new();
+        if !self.query.is_empty() {
+            // the ORDER BY keys first if they are all merge classes
+            let found: Vec<Option<usize>> = (self.query.iter())
+                .map(|q| {
+                    ecs.iter().position(|(e, _)| {
+                        e.opfamily == q.opfamily && e.vars.iter().any(|v| q.vars.contains(v))
+                    })
+                })
+                .collect();
+            let matches = found.iter().take_while(|f| f.is_some()).count();
+            let as_outer = |ecs: &[(Pk, i64)], q: &Pk, j: usize| Pk {
+                vars: ecs[j].0.vars.clone(),
+                ..q.clone()
+            };
+            if matches == found.len() {
+                for (q, j) in self.query.iter().zip(&found) {
+                    let j = j.expect("matched");
+                    out.push(as_outer(&ecs, q, j));
+                    ecs[j].1 = -1;
+                }
+            } else if matches == mcs.len() {
+                return (self.query.iter().zip(&found))
+                    .take(matches)
+                    .map(|(q, j)| as_outer(&ecs, q, j.expect("matched")))
+                    .collect();
+            }
+        }
         while let Some(best) = (0..ecs.len()).fold(None, |b: Option<usize>, j| match b {
             Some(b) if ecs[j].1 <= ecs[b].1 => Some(b),
             _ if ecs[j].1 >= 0 => Some(j),
@@ -801,6 +857,7 @@ impl<'a> Solver<'_, 'a> {
 
     // --- join paths (joinpath.c) ---
 
+    #[allow(clippy::too_many_arguments)]
     fn join_path(
         &self,
         s: &JoinSides,
@@ -866,15 +923,13 @@ impl<'a> Solver<'_, 'a> {
         // final_cost_mergejoin's choices (PGS_MERGEJOIN_PLAIN/_MATERIALIZE)
         let plain_ok = self.en.mergejoin;
         let mat_ok = self.en.mergejoin && self.en.material;
-        let mat = if mat_ok && (mat_cheaper || !plain_ok) {
-            true
-        } else if inner_sort.is_none() && !self.supports_mark(i) {
-            true
-        } else {
-            mat_ok
+        // (cheaper or needed; a presorted inner side that can't restore;
+        // an inner sort that would spill)
+        let mat = (mat_ok && (mat_cheaper || !plain_ok))
+            || (inner_sort.is_none() && !self.supports_mark(i))
+            || (mat_ok
                 && inner_sort.is_some()
-                && cost::relation_byte_size(i.est.rows, i.est.width) > cp.work_mem * 1024.0
-        };
+                && cost::relation_byte_size(i.est.rows, i.est.width) > cp.work_mem * 1024.0);
         disabled += if mat { !mat_ok } else { !plain_ok } as u32;
         // create_mergejoin_plan: each clause's sort order
         let okeys = outer_sort.as_deref().unwrap_or(&o.pathkeys);
@@ -1234,6 +1289,43 @@ impl<'a> Solver<'_, 'a> {
         Ok((self.solve(p)?, rels))
     }
 
+    /// The cheapest of the final relation's paths in ORDER BY order
+    /// (`create_ordered_paths` + `set_cheapest`), and whether it is
+    /// sorted already; the final width is `width`.
+    fn ordered(&self, paths: &[Path], width: i32) -> (Path, bool) {
+        let ci = cheapest_of(paths, false);
+        if self.query.is_empty() {
+            return (paths[ci].clone(), false);
+        }
+        let mut fl: Vec<Path> = Vec::new();
+        let mut sorted: Vec<(*const Shape, bool)> = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            let is_sorted = self.query.len() <= p.pathkeys.len()
+                && self
+                    .query
+                    .iter()
+                    .zip(&p.pathkeys)
+                    .all(|(q, k)| same_ec(k, q));
+            if !is_sorted && i != ci {
+                continue;
+            }
+            let mut cand = p.clone();
+            if !is_sorted {
+                cand.est = self.est.cp.sort(Est { width, ..p.est }, None);
+                cand.est.width = p.est.width;
+                cand.disabled += !self.en.sort as u32;
+            }
+            cand.pathkeys = self.query.clone();
+            sorted.push((Rc::as_ptr(&p.shape), is_sorted));
+            add_path(&mut fl, cand);
+        }
+        let best = cheapest(&fl);
+        let is_sorted = sorted
+            .iter()
+            .any(|&(s, y)| y && s == Rc::as_ptr(&best.shape));
+        (best, is_sorted)
+    }
+
     /// The paths of a join problem's result (`standard_join_search`).
     fn solve(&self, p: &Problem) -> Result<Vec<Path>> {
         let base: Vec<(Vec<Path>, BTreeSet<usize>)> = p
@@ -1519,15 +1611,45 @@ impl Planner<'_, '_> {
             }
         }
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
+        // query_pathkeys: a plain SELECT's ORDER BY (no LIMIT: no
+        // fractional costs here)
+        let q = self.q;
+        let order = if q.command_type == CmdType::Select
+            && !q.has_aggs
+            && q.group_clause.is_empty()
+            && q.having_qual.is_none()
+            && !q.has_window_funcs
+            && q.distinct_clause.is_empty()
+            && q.limit_count.is_none()
+            && q.limit_offset.is_none()
+            && !q.target_list.iter().any(|t| super::has_srf(&t.expr))
+        {
+            super::indxpath::sort_pathkeys(cat, &q.target_list, &q.sort_clause, &[])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for pk in &order {
+            members.add(&pk.expr, pk.expr.typ());
+        }
+        for &r in &s.rels {
+            self.join_wants.insert(
+                r,
+                super::indxpath::Want {
+                    pathkeys: order.clone(),
+                    ..Default::default()
+                },
+            );
+        }
         for &c in &joinclauses {
             let Some(m) = mclause[c] else { continue };
             for k in [m.l, m.r] {
                 let mb = &members.0[k];
                 if let Some(&r) = mb.relids.first()
                     && mb.relids.len() == 1
+                    && let Some(w) = self.join_wants.get_mut(&r)
                 {
-                    let keys = self.merge_keys.entry(r).or_default();
-                    keys.push((mb.expr.clone(), m.family));
+                    w.merge.push((mb.expr.clone(), m.family));
                 }
             }
         }
@@ -1547,14 +1669,19 @@ impl Planner<'_, '_> {
             plans.insert(r, paths);
         }
         let env = self.g.env.expect("join search needs costs");
-        let best = {
+        let width = q
+            .target_list
+            .iter()
+            .map(|t| cost::expr_width(cat, &t.expr))
+            .sum();
+        let (best, sorted) = {
             let g = &*self.g;
             let mut est = Estimator::new(cat, env.cluster, env.cp);
             est.ctes = (g.ctes.iter().enumerate())
                 .map(|(i, c)| Some((c.as_ref()?, g.cte_info.get(i)?.1)))
                 .collect();
             let hashop = s.clauses.iter().map(|c| hashable_op(cat, c)).collect();
-            let solver = Solver {
+            let mut solver = Solver {
                 est: &est,
                 plans: &plans,
                 clauses: &s.clauses,
@@ -1562,10 +1689,24 @@ impl Planner<'_, '_> {
                 mclause,
                 members: &members,
                 joinclauses,
+                query: Vec::new(),
                 en: env.enable,
             };
-            cheapest(&solver.solve(&s.top)?)
+            solver.query = (order.iter())
+                .filter_map(|pk| {
+                    let k = members.find(&pk.expr)?;
+                    Some(Pk {
+                        vars: solver.closure(&[k], None, pk.opfamily),
+                        opfamily: pk.opfamily,
+                        reverse: pk.reverse,
+                        nulls_first: pk.nulls_first,
+                    })
+                })
+                .collect();
+            let paths = solver.solve(&s.top)?;
+            solver.ordered(&paths, width)
         };
+        self.presorted = sorted;
         let b = Builder {
             cat,
             plans: &plans,
@@ -1668,7 +1809,7 @@ fn commute(cat: &catalog::CatalogSnapshot, c: &Expr) -> Expr {
 /// Plans of join paths (`create_join_plan`).
 struct Builder<'b> {
     cat: &'b catalog::CatalogSnapshot,
-    plans: &'b HashMap<usize, Vec<(Plan, Vec<PathKey>, u32)>>,
+    plans: &'b HashMap<usize, ScanPaths>,
     clauses: &'b [Expr],
     members: &'b Members,
 }

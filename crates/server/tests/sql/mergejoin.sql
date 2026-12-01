@@ -103,6 +103,18 @@ select count(*) from mj5 join mj6 on mj5.k = mj6.k join mj1 on mj1.a = mj6.w;
 explain (costs off) select * from mj5 left join mj6 on mj5.k = mj6.k where mj5.k < 50;
 select mj5.k, mj6.w from mj5 left join mj6 on mj5.k = mj6.k where mj5.k < 6;
 reset enable_hashjoin;
+-- ORDER BY over a join: a merge join's order can satisfy it
+explain select * from mj1 join mj2 on mj1.a = mj2.a order by mj1.a;
+explain (costs off) select * from mj1 join mj2 on mj1.a = mj2.a order by mj2.a;
+explain (costs off) select * from mj1 join mj2 on mj1.a = mj2.a order by mj2.c;
+explain (costs off) select * from mj1 join mj2 on mj1.a = mj2.a order by mj1.a desc;
+explain (costs off) select * from mj1 left join mj2 on mj1.a = mj2.a order by mj1.a;
+explain (costs off) select * from mj1 left join mj2 on mj1.a = mj2.a order by mj2.a;
+explain (costs off) select * from mj5 join mj6 on mj5.k = mj6.k order by mj5.k;
+explain (costs off) select * from mj5 join mj1 on mj5.k = mj1.a order by mj5.v;
+explain (costs off) select mj1.b, mj2.c from mj1 join mj2 on mj1.a = mj2.a order by mj1.a;
+select mj1.a, mj1.b, mj2.c from mj1 join mj2 on mj1.a = mj2.a where mj2.c < 30 order by mj1.a desc;
+select mj5.k, mj6.w from mj5 join mj6 on mj5.k = mj6.k where mj6.w < 20 order by mj5.k;
 -- vacuumed tables: real sizes
 vacuum mj1;
 vacuum mj2;

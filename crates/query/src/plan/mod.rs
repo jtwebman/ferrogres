@@ -613,7 +613,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         want: None,
         presorted: false,
         total_table_pages: 0.0,
-        merge_keys: HashMap::new(),
+        join_wants: HashMap::new(),
         scan_paths: HashMap::new(),
     };
     let cat = p.cat;
@@ -1015,10 +1015,11 @@ struct Planner<'a, 'g> {
     presorted: bool,
     /// `total_table_pages`.
     total_table_pages: f64,
-    /// Per relation of a join search: the orders a merge join could use.
-    merge_keys: HashMap<usize, Vec<(Expr, Oid)>>,
+    /// Per relation of a join search: the orders its scan paths could
+    /// usefully have (ORDER BY's, a merge join's).
+    join_wants: HashMap<usize, indxpath::Want>,
     /// The scan paths of such a relation (`indxpath::scan_paths`).
-    scan_paths: HashMap<usize, Vec<(Plan, Vec<indxpath::PathKey>, u32)>>,
+    scan_paths: HashMap<usize, indxpath::ScanPaths>,
 }
 
 /// A bit of `eval_const_expressions`: immutable built-in functions and
@@ -2102,12 +2103,11 @@ impl Planner<'_, '_> {
                                 total_table_pages: self.total_table_pages,
                                 is_target: rti == self.q.result_relation,
                             };
-                            let mut w = want.clone().unwrap_or_default();
-                            if let Some(m) = self.merge_keys.get(&rti)
+                            let w = want.clone().unwrap_or_default();
+                            if let Some(jw) = self.join_wants.get(&rti)
                                 && want.is_none()
                             {
-                                w.merge = m.clone();
-                                let paths = indxpath::scan_paths(self.cat, env, &w, &sr)?;
+                                let paths = indxpath::scan_paths(self.cat, env, jw, &sr)?;
                                 let plan = paths[0].0.clone();
                                 self.scan_paths.insert(rti, paths);
                                 plan

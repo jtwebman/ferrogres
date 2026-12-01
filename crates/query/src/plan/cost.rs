@@ -1226,4 +1226,29 @@ mod tests {
         // 1e6 rows of 100 bytes don't fit in 8MB
         assert!(p.hash_table_size(1.0e6, 100).1 > 1.0);
     }
+
+    #[test]
+    fn mergejoin_matches_stock() {
+        let p = Params::default();
+        let input = |rows: f64, total: f64, width: i32| Est {
+            startup: 0.0,
+            total,
+            rows,
+            width,
+        };
+        // two sorted seq scans (stock: Sort 88.17..91.35, 158.51..164.16)
+        let outer = p.sort(input(1270.0, 22.70, 36), None);
+        let inner = p.sort(input(2260.0, 32.60, 8), None);
+        let qc = QualCost {
+            startup: 0.0,
+            per_tuple: 0.0025,
+        };
+        let (bare, mat, mat_cheaper) =
+            p.mergejoin(outer, inner, qc, QualCost::default(), 14351.0, 14351.0);
+        assert_eq!(
+            format!("{:.2}..{:.2}", bare.startup, bare.total),
+            "246.68..468.29"
+        );
+        assert!(!mat_cheaper && mat.total > bare.total);
+    }
 }

@@ -312,7 +312,10 @@ pub(crate) fn best_scan(
     })
 }
 
-/// The paths `add_path` keeps for `r` (no ORDER BY or LIMIT in `want`),
+/// Scan plans with their pathkeys and disabled nodes.
+pub(crate) type ScanPaths = Vec<(Plan, Vec<PathKey>, u32)>;
+
+/// The paths `add_path` keeps for `r` (`want`: the useful orders, no LIMIT),
 /// cheapest total first, as plans with their pathkeys and disabled
 /// nodes: what a join search starts from.
 pub(crate) fn scan_paths(
@@ -320,7 +323,7 @@ pub(crate) fn scan_paths(
     env: &Env,
     want: &Want,
     r: &ScanRel,
-) -> Result<Vec<(Plan, Vec<PathKey>, u32)>> {
+) -> Result<ScanPaths> {
     rel_paths(cat, env, want, r, |rel, mut paths| {
         let best = paths.remove(cheapest(&paths));
         std::iter::once(best)
