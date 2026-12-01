@@ -67,6 +67,123 @@ pub struct Portal {
     generation: u64,
 }
 
+/// The client connection as COPY sees it: send what's queued, read the
+/// next message.
+pub trait ClientIo {
+    fn flush_out(&mut self, out: &mut Vec<u8>) -> std::io::Result<()>;
+    fn read_msg(&mut self) -> Result<wire::FrontendMessage, wire::Error>;
+}
+
+impl<S: std::io::Read + std::io::Write> ClientIo for std::io::BufReader<S> {
+    fn flush_out(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let w = self.get_mut();
+        w.write_all(out)?;
+        out.clear();
+        w.flush()
+    }
+    fn read_msg(&mut self) -> Result<wire::FrontendMessage, wire::Error> {
+        wire::read_frontend(self)
+    }
+}
+
+/// `CopyInResponse`/`CopyOutResponse` and the data messages, for
+/// `query::copy` (copyfromparse.c `CopyGetData`, copyto.c `SendCopyBegin`).
+struct CopyFe<'a> {
+    out: &'a mut Vec<u8>,
+    io: &'a mut dyn ClientIo,
+}
+
+impl CopyFe<'_> {
+    fn flush(&mut self) -> Result<(), PgError> {
+        self.io.flush_out(self.out).map_err(|_| {
+            error!(
+                sqlstate::CONNECTION_FAILURE,
+                "could not send data to client"
+            )
+        })
+    }
+}
+
+impl query::copy::Frontend for CopyFe<'_> {
+    fn copy_in_start(&mut self, binary: bool, natts: usize) -> Result<(), PgError> {
+        B::CopyInResponse(wire::CopyResponse {
+            format: binary as i8,
+            column_formats: vec![binary as i16; natts],
+        })
+        .encode(self.out);
+        self.flush()
+    }
+    fn copy_in_read(&mut self) -> Result<Option<Vec<u8>>, PgError> {
+        use wire::FrontendMessage as F;
+        loop {
+            let m = match self.io.read_msg() {
+                Ok(m) => m,
+                Err(wire::Error::Report(e)) => return Err(e),
+                Err(_) => {
+                    return Err(error!(
+                        sqlstate::CONNECTION_FAILURE,
+                        "unexpected EOF on client connection with an open transaction"
+                    ));
+                }
+            };
+            return match m {
+                F::CopyData(d) => Ok(Some(d)),
+                F::CopyDone => Ok(None),
+                F::CopyFail(msg) => Err(error!(
+                    sqlstate::QUERY_CANCELED,
+                    "COPY from stdin failed: %s",
+                    String::from_utf8_lossy(&msg).into_owned()
+                )),
+                F::Flush | F::Sync => continue,
+                F::Terminate => Err(error!(
+                    sqlstate::CONNECTION_FAILURE,
+                    "unexpected EOF on client connection with an open transaction"
+                )),
+                other => Err(error!(
+                    sqlstate::PROTOCOL_VIOLATION,
+                    "unexpected message type 0x%02X during COPY from stdin",
+                    frontend_tag(&other) as u32
+                )),
+            };
+        }
+    }
+    fn copy_out_start(&mut self, binary: bool, natts: usize) -> Result<(), PgError> {
+        B::CopyOutResponse(wire::CopyResponse {
+            format: binary as i8,
+            column_formats: vec![binary as i16; natts],
+        })
+        .encode(self.out);
+        Ok(())
+    }
+    fn copy_out_data(&mut self, data: &[u8]) -> Result<(), PgError> {
+        B::CopyData(data.to_vec()).encode(self.out);
+        if self.out.len() > 1 << 16 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn copy_out_end(&mut self) -> Result<(), PgError> {
+        B::CopyDone.encode(self.out);
+        Ok(())
+    }
+}
+
+/// The type byte of a frontend message.
+fn frontend_tag(m: &wire::FrontendMessage) -> u8 {
+    use wire::FrontendMessage as F;
+    match m {
+        F::Query(_) => b'Q',
+        F::Parse { .. } => b'P',
+        F::Bind { .. } => b'B',
+        F::Describe(..) => b'D',
+        F::Execute { .. } => b'E',
+        F::Close(..) => b'C',
+        F::FunctionCall { .. } => b'F',
+        F::AuthResponse(_) => b'p',
+        _ => b'?',
+    }
+}
+
 /// What a statement did: its command tag and, for SHOW and SELECT, rows.
 struct Done {
     tag: String,
@@ -345,7 +462,12 @@ impl Session {
     }
 
     /// `exec_simple_query`.
-    pub fn simple_query(&mut self, out: &mut Vec<u8>, q: &[u8]) -> Result<(), PgError> {
+    pub fn simple_query(
+        &mut self,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+        q: &[u8],
+    ) -> Result<(), PgError> {
         self.start_xact_command();
         // drop_unnamed_stmt, and CreatePortal("") drops the unnamed portal.
         self.prepared.remove(&b""[..]);
@@ -373,6 +495,8 @@ impl Session {
                     described = true;
                 }
                 self.run_plan(&p)?
+            } else if let Stmt::Copy(c) = &raw.stmt {
+                self.copy_stmt(sql, c, out, io)?
             } else {
                 self.execute(sql, &raw.stmt)?
             };
@@ -532,6 +656,23 @@ impl Session {
             tag: r.tag,
             rows: r.columns.map(|c| (c, rows)),
         })
+    }
+
+    /// COPY: the data flows over the connection while the statement runs.
+    fn copy_stmt(
+        &mut self,
+        sql: &str,
+        c: &parser::ast::CopyStmt,
+        out: &mut Vec<u8>,
+        io: &mut dyn ClientIo,
+    ) -> Result<Done, PgError> {
+        self.send_notices(out);
+        let r = {
+            let mut fe = CopyFe { out: &mut *out, io };
+            self.with_query_ctx(|ctx| query::copy::run(sql, c, ctx, &mut fe))?
+        };
+        self.notices.extend(r.notices);
+        Ok(Done::tag(&r.tag))
     }
 
     /// Runs one utility statement (`ProcessUtility` for the ones we have).

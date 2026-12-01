@@ -1,0 +1,2258 @@
+//! COPY (src/backend/commands/copy.c `DoCopy`, `ProcessCopyOptions`,
+//! `CopyGetAttnums`; copyfrom.c `BeginCopyFrom`/`CopyFrom`;
+//! copyfromparse.c `CopyReadLineText`, `CopyReadAttributesText/CSV`;
+//! copyto.c `BeginCopyTo`/`CopyAttributeOutText/CSV`).
+//!
+//! Text and CSV formats, `COPY rel FROM/TO file|PROGRAM|STDIN|STDOUT` and
+//! `COPY (query) TO`. The client side of the wire protocol (CopyInResponse
+//! and friends) is the caller's [`Frontend`].
+//!
+//! Not here yet: BINARY and JSON formats, FREEZE's checks, ENCODING other
+//! than UTF8, COPY FROM into tables with indexes/triggers/rules (as for
+//! INSERT), partitioned targets, row-level security, privilege checks other
+//! than "superuser for files and programs".
+
+use crate::analyze::{Cx, ParseState};
+use crate::exec::expr::{ExprState, Layout, Row, compile};
+use crate::exec::typeio::{self, IoCx};
+use crate::exec::{ExecCx, modify};
+use crate::nodes::{Expr, RteKind};
+use crate::{QueryCtx, utility::UtilityResult};
+use catalog::{PgAttribute, PgClass};
+use errors::{Msg, PgError, Result, error, report, sqlstate};
+use parser::ast::{CopyStmt, DefElem, Node, RangeVar, RawStmt, Stmt};
+use std::io::{Read, Write};
+use storage::{Attr, heapam};
+
+/// What COPY needs from the client connection. `copy_in_read` returns the
+/// next CopyData body, `None` at CopyDone; a CopyFail is an error.
+pub trait Frontend {
+    fn copy_in_start(&mut self, binary: bool, natts: usize) -> Result<()>;
+    fn copy_in_read(&mut self) -> Result<Option<Vec<u8>>>;
+    fn copy_out_start(&mut self, binary: bool, natts: usize) -> Result<()>;
+    fn copy_out_data(&mut self, data: &[u8]) -> Result<()>;
+    fn copy_out_end(&mut self) -> Result<()>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fmt {
+    Text,
+    Csv,
+    Binary,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnError {
+    Stop,
+    Ignore,
+    SetNull,
+}
+
+/// HEADER values: 0 false, 1 true, n lines, `MATCH` is a flag.
+#[derive(Default, Clone, Copy)]
+struct Header {
+    lines: i32,
+    matching: bool,
+}
+
+#[derive(Default)]
+enum ColSel {
+    #[default]
+    None,
+    All,
+    List(Vec<String>),
+}
+
+/// `CopyFormatOptions`.
+struct Opts {
+    format: Fmt,
+    freeze: bool,
+    delim: u8,
+    null_print: String,
+    default_print: Option<String>,
+    header: Header,
+    quote: u8,
+    escape: u8,
+    force_quote: ColSel,
+    force_notnull: ColSel,
+    force_null: ColSel,
+    convert_select: ColSel,
+    encoding: Option<String>,
+    force_array: bool,
+    on_error: OnError,
+    /// 0 = silent, 1 = default, 2 = verbose
+    log_verbosity: u8,
+    reject_limit: i64,
+}
+
+fn def_string(d: &DefElem) -> Result<String> {
+    Ok(match &d.arg {
+        Some(Node::String(s)) => s.clone(),
+        Some(Node::Integer(i)) => i.to_string(),
+        Some(Node::Float(s)) => s.clone(),
+        Some(Node::Boolean(b)) => b.to_string(),
+        _ => {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "%s requires a parameter", &d.defname
+            ));
+        }
+    })
+}
+
+/// `defGetBoolean`.
+fn def_bool(d: &DefElem) -> Result<bool> {
+    let bad = || {
+        error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "%s requires a Boolean value", &d.defname
+        )
+    };
+    match &d.arg {
+        None => Ok(true),
+        Some(Node::Boolean(b)) => Ok(*b),
+        Some(Node::Integer(0)) => Ok(false),
+        Some(Node::Integer(1)) => Ok(true),
+        Some(Node::String(s)) => match s.to_ascii_lowercase().as_str() {
+            "true" | "on" => Ok(true),
+            "false" | "off" => Ok(false),
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    }
+}
+
+fn col_sel(d: &DefElem) -> Result<ColSel> {
+    match &d.arg {
+        Some(Node::AStar) => Ok(ColSel::All),
+        Some(Node::List(l)) => Ok(ColSel::List(
+            l.iter()
+                .filter_map(|n| match n {
+                    Node::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )),
+        _ => Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "argument to option \"%s\" must be a list of column names", &d.defname
+        )),
+    }
+}
+
+fn is_set(c: &ColSel) -> bool {
+    !matches!(c, ColSel::None)
+}
+
+/// `ProcessCopyOptions`.
+fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> {
+    let pos = |e: PgError, d: &DefElem| cx.pos(e, d.location);
+    let conflicting = |d: &DefElem| {
+        pos(
+            error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+            d,
+        )
+    };
+    let mut format: Option<Fmt> = None;
+    let (mut freeze, mut header_set, mut on_error_set, mut verb_set, mut reject_set) =
+        (None, false, false, false, false);
+    let mut force_array_set = false;
+    let (mut delim, mut null_print, mut default_print, mut quote, mut escape) = (
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<String>,
+    );
+    let mut o = Opts {
+        format: Fmt::Text,
+        freeze: false,
+        delim: b'\t',
+        null_print: String::new(),
+        default_print: None,
+        header: Header::default(),
+        quote: b'"',
+        escape: b'"',
+        force_quote: ColSel::None,
+        force_notnull: ColSel::None,
+        force_null: ColSel::None,
+        convert_select: ColSel::None,
+        encoding: None,
+        force_array: false,
+        on_error: OnError::Stop,
+        log_verbosity: 1,
+        reject_limit: 0,
+    };
+    for d in options {
+        match d.defname.as_str() {
+            "format" => {
+                let f = def_string(d)?;
+                if format.is_some() {
+                    return Err(conflicting(d));
+                }
+                format = Some(match f.as_str() {
+                    "text" => Fmt::Text,
+                    "csv" => Fmt::Csv,
+                    "binary" => Fmt::Binary,
+                    "json" => Fmt::Json,
+                    _ => {
+                        return Err(pos(
+                            error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "COPY format \"%s\" not recognized", f
+                            ),
+                            d,
+                        ));
+                    }
+                });
+            }
+            "freeze" => {
+                if freeze.is_some() {
+                    return Err(conflicting(d));
+                }
+                freeze = Some(def_bool(d)?);
+            }
+            "delimiter" | "null" | "default" | "quote" | "escape" => {
+                let slot = match d.defname.as_str() {
+                    "delimiter" => &mut delim,
+                    "null" => &mut null_print,
+                    "default" => &mut default_print,
+                    "quote" => &mut quote,
+                    _ => &mut escape,
+                };
+                if slot.is_some() {
+                    return Err(conflicting(d));
+                }
+                *slot = Some(def_string(d)?);
+            }
+            "header" => {
+                if header_set {
+                    return Err(conflicting(d));
+                }
+                header_set = true;
+                o.header = def_header(d, is_from)?;
+            }
+            "force_quote" | "force_not_null" | "force_null" => {
+                let slot = match d.defname.as_str() {
+                    "force_quote" => &mut o.force_quote,
+                    "force_not_null" => &mut o.force_notnull,
+                    _ => &mut o.force_null,
+                };
+                if is_set(slot) {
+                    return Err(conflicting(d));
+                }
+                *slot = col_sel(d).map_err(|e| pos(e, d))?;
+            }
+            "convert_selectively" => {
+                if is_set(&o.convert_select) {
+                    return Err(conflicting(d));
+                }
+                o.convert_select = match &d.arg {
+                    None => ColSel::List(Vec::new()),
+                    _ => col_sel(d).map_err(|e| pos(e, d))?,
+                };
+            }
+            "encoding" => {
+                if o.encoding.is_some() {
+                    return Err(conflicting(d));
+                }
+                o.encoding = Some(def_string(d)?);
+            }
+            "force_array" => {
+                if force_array_set {
+                    return Err(conflicting(d));
+                }
+                force_array_set = true;
+                o.force_array = def_bool(d)?;
+            }
+            "on_error" => {
+                if on_error_set {
+                    return Err(conflicting(d));
+                }
+                on_error_set = true;
+                let s = def_string(d)?;
+                if !is_from {
+                    return Err(pos(
+                        error!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "COPY %s cannot be used with %s", "ON_ERROR", "COPY TO"
+                        ),
+                        d,
+                    ));
+                }
+                o.on_error = match s.to_ascii_lowercase().as_str() {
+                    "stop" => OnError::Stop,
+                    "ignore" => OnError::Ignore,
+                    "set_null" => OnError::SetNull,
+                    _ => {
+                        return Err(pos(
+                            error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "COPY %s \"%s\" not recognized", "ON_ERROR", s
+                            ),
+                            d,
+                        ));
+                    }
+                };
+            }
+            "log_verbosity" => {
+                if verb_set {
+                    return Err(conflicting(d));
+                }
+                verb_set = true;
+                let s = def_string(d)?;
+                o.log_verbosity = match s.to_ascii_lowercase().as_str() {
+                    "silent" => 0,
+                    "default" => 1,
+                    "verbose" => 2,
+                    _ => {
+                        return Err(pos(
+                            error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "COPY %s \"%s\" not recognized", "LOG_VERBOSITY", s
+                            ),
+                            d,
+                        ));
+                    }
+                };
+            }
+            "reject_limit" => {
+                if reject_set {
+                    return Err(conflicting(d));
+                }
+                reject_set = true;
+                let n = match &d.arg {
+                    None => {
+                        return Err(error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "%s requires a numeric value", &d.defname
+                        ));
+                    }
+                    Some(Node::Integer(i)) => *i as i64,
+                    Some(Node::String(s) | Node::Float(s)) => s.trim().parse().unwrap_or(0),
+                    _ => 0,
+                };
+                if n <= 0 {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "REJECT_LIMIT (%lld) must be greater than zero", n
+                    ));
+                }
+                o.reject_limit = n;
+            }
+            _ => {
+                return Err(pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "option \"%s\" not recognized", &d.defname
+                    ),
+                    d,
+                ));
+            }
+        }
+    }
+    o.format = format.unwrap_or(Fmt::Text);
+    o.freeze = freeze.unwrap_or(false);
+    let nonbin = |what: &'static str, has: bool| -> Result<()> {
+        if has && matches!(o.format, Fmt::Binary | Fmt::Json) {
+            return Err(if o.format == Fmt::Binary {
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "cannot specify %s in BINARY mode", what
+                )
+            } else {
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "cannot specify %s in JSON mode", what
+                )
+            });
+        }
+        Ok(())
+    };
+    nonbin("DELIMITER", delim.is_some())?;
+    nonbin("NULL", null_print.is_some())?;
+    nonbin("DEFAULT", default_print.is_some())?;
+    let csv = o.format == Fmt::Csv;
+    let delim = delim.unwrap_or_else(|| if csv { "," } else { "\t" }.into());
+    o.null_print = null_print.unwrap_or_else(|| if csv { "" } else { "\\N" }.into());
+    let quote_given = quote.is_some();
+    let escape_given = escape.is_some();
+    let quote = quote.unwrap_or_else(|| "\"".into());
+    let escape = escape.unwrap_or_else(|| quote.clone());
+    if delim.len() != 1 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY delimiter must be a single one-byte character"
+        ));
+    }
+    let has_eol = |s: &str| s.contains('\r') || s.contains('\n');
+    if has_eol(&delim) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter cannot be newline or carriage return"
+        ));
+    }
+    if has_eol(&o.null_print) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY null representation cannot use newline or carriage return"
+        ));
+    }
+    if let Some(d) = &default_print
+        && has_eol(d)
+    {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY default representation cannot use newline or carriage return"
+        ));
+    }
+    let dc = delim.as_bytes()[0];
+    if !csv && b"\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(&dc) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter cannot be \"%s\"", delim
+        ));
+    }
+    if (o.header.lines != 0 || o.header.matching) && matches!(o.format, Fmt::Binary | Fmt::Json) {
+        return Err(if o.format == Fmt::Binary {
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot specify %s in BINARY mode", "HEADER"
+            )
+        } else {
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot specify %s in JSON mode", "HEADER"
+            )
+        });
+    }
+    let requires_csv = |what: &'static str| {
+        error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY %s requires CSV mode", what
+        )
+    };
+    if !csv && quote_given {
+        return Err(requires_csv("QUOTE"));
+    }
+    if csv && quote.len() != 1 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY quote must be a single one-byte character"
+        ));
+    }
+    if csv && dc == quote.as_bytes()[0] {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter and quote must be different"
+        ));
+    }
+    if !csv && escape_given {
+        return Err(requires_csv("ESCAPE"));
+    }
+    if csv && escape.len() != 1 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY escape must be a single one-byte character"
+        ));
+    }
+    if !csv && is_set(&o.force_quote) {
+        return Err(requires_csv("FORCE_QUOTE"));
+    }
+    let cannot = |code, what: &'static str, dir: &'static str| {
+        error!(code, "COPY %s cannot be used with %s", what, dir)
+    };
+    if is_set(&o.force_quote) && is_from {
+        return Err(cannot(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "FORCE_QUOTE",
+            "COPY FROM",
+        ));
+    }
+    if !csv && is_set(&o.force_notnull) {
+        return Err(requires_csv("FORCE_NOT_NULL"));
+    }
+    if is_set(&o.force_notnull) && !is_from {
+        return Err(cannot(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "FORCE_NOT_NULL",
+            "COPY TO",
+        ));
+    }
+    if !csv && is_set(&o.force_null) {
+        return Err(requires_csv("FORCE_NULL"));
+    }
+    if is_set(&o.force_null) && !is_from {
+        return Err(cannot(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "FORCE_NULL",
+            "COPY TO",
+        ));
+    }
+    if o.null_print.as_bytes().contains(&dc) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter character must not appear in the %s specification", "NULL"
+        ));
+    }
+    if csv && o.null_print.as_bytes().contains(&quote.as_bytes()[0]) {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "CSV quote character must not appear in the %s specification", "NULL"
+        ));
+    }
+    if o.freeze && !is_from {
+        return Err(cannot(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "FREEZE",
+            "COPY TO",
+        ));
+    }
+    if o.format != Fmt::Json && o.force_array {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY %s can only be used with JSON mode", "FORCE_ARRAY"
+        ));
+    }
+    if o.format == Fmt::Json && is_from {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY %s is not supported for %s", "FORMAT JSON", "COPY FROM"
+        ));
+    }
+    if let Some(d) = &default_print {
+        if !is_from {
+            return Err(cannot(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DEFAULT",
+                "COPY TO",
+            ));
+        }
+        if d.as_bytes().contains(&dc) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY delimiter character must not appear in the %s specification", "DEFAULT"
+            ));
+        }
+        if csv && d.as_bytes().contains(&quote.as_bytes()[0]) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "CSV quote character must not appear in the %s specification", "DEFAULT"
+            ));
+        }
+        if *d == o.null_print {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "NULL specification and DEFAULT specification cannot be the same"
+            ));
+        }
+    }
+    if o.format == Fmt::Binary && o.on_error != OnError::Stop {
+        return Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "only ON_ERROR STOP is allowed in BINARY mode"
+        ));
+    }
+    if o.reject_limit != 0 && o.on_error != OnError::Ignore {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY %s requires %s to be set to %s", "REJECT_LIMIT", "ON_ERROR", "IGNORE"
+        ));
+    }
+    o.delim = dc;
+    o.default_print = default_print;
+    if csv {
+        o.quote = quote.as_bytes()[0];
+        o.escape = escape.as_bytes()[0];
+    }
+    Ok(o)
+}
+
+/// `defGetCopyHeaderOption`.
+fn def_header(d: &DefElem, is_from: bool) -> Result<Header> {
+    let t = Header {
+        lines: 1,
+        matching: false,
+    };
+    let ival = match &d.arg {
+        None => return Ok(t),
+        Some(Node::Integer(i)) => *i,
+        _ => {
+            let s = def_string(d)?;
+            match s.to_ascii_lowercase().as_str() {
+                "true" | "on" => return Ok(t),
+                "false" | "off" => return Ok(Header::default()),
+                "match" => {
+                    if !is_from {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "cannot use \"%s\" with HEADER in COPY TO", s
+                        ));
+                    }
+                    return Ok(Header {
+                        lines: 1,
+                        matching: true,
+                    });
+                }
+                _ => s.trim().parse::<i32>().map_err(|_| {
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "%s requires a Boolean value, an integer value greater than or equal to zero, or the string \"%s\"",
+                        &d.defname,
+                        "match"
+                    )
+                })?,
+            }
+        }
+    };
+    if ival < 0 {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "a negative integer value cannot be specified for %s", &d.defname
+        ));
+    }
+    if !is_from && ival > 1 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use multi-line header in COPY TO"
+        ));
+    }
+    Ok(Header {
+        lines: ival,
+        matching: false,
+    })
+}
+
+/// `CopyGetAttnums`: the 0-based column positions to copy.
+fn get_attnums(attrs: &[PgAttribute], rel: &str, list: &[String]) -> Result<Vec<usize>> {
+    if list.is_empty() {
+        return Ok(attrs
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.attisdropped && a.attgenerated == 0)
+            .map(|(i, _)| i)
+            .collect());
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for name in list {
+        let Some((i, a)) = attrs
+            .iter()
+            .enumerate()
+            .find(|(_, a)| !a.attisdropped && a.attname == *name)
+        else {
+            return Err(error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" of relation \"%s\" does not exist", name, rel
+            ));
+        };
+        if a.attgenerated != 0 {
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "column \"%s\" is a generated column", name
+            )
+            .detail("Generated columns cannot be used in COPY.", errors::args![]));
+        }
+        if out.contains(&i) {
+            return Err(error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column \"%s\" specified more than once", name
+            ));
+        }
+        out.push(i);
+    }
+    Ok(out)
+}
+
+/// The per-column flags of FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL
+/// (`CopyFromStateBuildFlags`-style), checking the names are copied.
+fn force_flags(
+    sel: &ColSel,
+    what: &'static str,
+    attrs: &[PgAttribute],
+    attnums: &[usize],
+) -> Result<Vec<bool>> {
+    let mut flags = vec![false; attrs.len()];
+    match sel {
+        ColSel::None => {}
+        ColSel::All => attnums.iter().for_each(|&i| flags[i] = true),
+        ColSel::List(l) => {
+            for name in l {
+                let found = attrs
+                    .iter()
+                    .position(|a| !a.attisdropped && a.attname == *name);
+                match found {
+                    Some(i) if attnums.contains(&i) => flags[i] = true,
+                    Some(_) => {
+                        return Err(error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "%s column \"%s\" not referenced by COPY", what, name
+                        ));
+                    }
+                    None => {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" does not exist", name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// `%m` text of an I/O error, without Rust's " (os error N)".
+fn strerror(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
+/// `errcode_for_file_access`.
+fn file_code(e: &std::io::Error) -> errors::SqlState {
+    use std::io::ErrorKind as K;
+    if matches!(e.raw_os_error(), Some(20 | 21)) {
+        return sqlstate::WRONG_OBJECT_TYPE;
+    }
+    match e.kind() {
+        K::NotFound => sqlstate::UNDEFINED_FILE,
+        K::PermissionDenied => sqlstate::INSUFFICIENT_PRIVILEGE,
+        K::AlreadyExists => sqlstate::DUPLICATE_FILE,
+        _ => sqlstate::IO_ERROR,
+    }
+}
+
+const HINT_FILE_FROM: &str = "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy.";
+const HINT_FILE_TO: &str = "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy.";
+
+/// The permission checks of `DoCopy` for files and programs.
+fn check_file_privs(stmt: &CopyStmt, ctx: &QueryCtx) -> Result<()> {
+    if stmt.filename.is_none() || ctx.superuser {
+        return Ok(());
+    }
+    // ponytail: only superusers pass; pg_read_server_files and friends
+    // need role membership checks.
+    let hint =
+        "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+    Err(if stmt.is_program {
+        error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to COPY to or from an external program"
+        )
+        .detail(
+            "Only roles with privileges of the \"%s\" role may COPY to or from an external program.",
+            errors::args!["pg_execute_server_program"],
+        )
+        .hint(hint, errors::args![])
+    } else if stmt.is_from {
+        error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to COPY from a file"
+        )
+        .detail(
+            "Only roles with privileges of the \"%s\" role may COPY from a file.",
+            errors::args!["pg_read_server_files"],
+        )
+        .hint(hint, errors::args![])
+    } else {
+        error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to COPY to a file"
+        )
+        .detail(
+            "Only roles with privileges of the \"%s\" role may COPY to a file.",
+            errors::args!["pg_write_server_files"],
+        )
+        .hint(hint, errors::args![])
+    })
+}
+
+/// `wait_result_to_str` for a failed program.
+fn program_failed(cmd: &str, st: std::process::ExitStatus) -> PgError {
+    let detail = match st.code() {
+        Some(127) => "command not found".to_string(),
+        Some(126) => "command not executable".to_string(),
+        Some(c) => format!("child process exited with exit code {c}"),
+        None => "child process was terminated by signal".to_string(),
+    };
+    error!(
+        sqlstate::EXTERNAL_ROUTINE_EXCEPTION,
+        "program \"%s\" failed", cmd
+    )
+    .detail("%s", errors::args![detail])
+}
+
+fn spawn_program(cmd: &str, input: bool) -> Result<std::process::Child> {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg(cmd);
+    if input {
+        c.stdin(Stdio::piped());
+    } else {
+        c.stdout(Stdio::piped());
+    }
+    c.spawn().map_err(|e| {
+        error!(
+            file_code(&e),
+            "could not execute command \"%s\": %m",
+            cmd,
+            strerror(&e)
+        )
+    })
+}
+
+// ---------------------------------------------------------------------
+// COPY FROM
+
+enum Src<'a> {
+    File(std::fs::File),
+    Prog(std::process::Child),
+    Fe(&'a mut dyn Frontend),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eol {
+    Unknown,
+    Nl,
+    Cr,
+    CrNl,
+}
+
+/// The input stream with the line splitter (`CopyReadLineText`).
+struct Input<'a> {
+    src: Src<'a>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    eol: Eol,
+    /// The current line without its terminator.
+    line: Vec<u8>,
+    lineno: u64,
+}
+
+impl Input<'_> {
+    fn fill(&mut self) -> Result<()> {
+        if self.pos > 1 << 16 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        match &mut self.src {
+            Src::Fe(fe) => match fe.copy_in_read()? {
+                Some(d) => self.buf.extend_from_slice(&d),
+                None => self.eof = true,
+            },
+            Src::File(f) => read_chunk(f, &mut self.buf, &mut self.eof)?,
+            Src::Prog(c) => read_chunk(c.stdout.as_mut().unwrap(), &mut self.buf, &mut self.eof)?,
+        }
+        Ok(())
+    }
+
+    /// The byte `i` past the read position, loading data as needed.
+    fn at(&mut self, i: usize) -> Result<Option<u8>> {
+        while self.pos + i >= self.buf.len() {
+            if self.eof {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+        Ok(Some(self.buf[self.pos + i]))
+    }
+
+    /// After `\.`: ignore anything the frontend still sends up to CopyDone.
+    fn drain(&mut self) -> Result<()> {
+        if !self.eof
+            && let Src::Fe(fe) = &mut self.src
+        {
+            while fe.copy_in_read()?.is_some() {}
+            self.eof = true;
+        }
+        self.buf.clear();
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// `CopyReadLineText`: the next line into `self.line`. True at EOF
+    /// (end of data or the `\.` marker).
+    fn read_line(&mut self, csv: bool, o: &Opts) -> Result<bool> {
+        let quotec = o.quote;
+        let escapec = if o.quote == o.escape { 0 } else { o.escape };
+        let (mut n, mut in_quote, mut last_esc) = (0usize, false, false);
+        let cr_error = |csv: bool| {
+            if csv {
+                error!(
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "unquoted carriage return found in data"
+                )
+                .hint(
+                    "Use quoted CSV field to represent carriage return.",
+                    errors::args![],
+                )
+            } else {
+                error!(
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "literal carriage return found in data"
+                )
+                .hint("Use \"\\r\" to represent carriage return.", errors::args![])
+            }
+        };
+        let (line_len, at_eof) = loop {
+            let Some(c) = self.at(n)? else {
+                break (n, true);
+            };
+            let start = n;
+            n += 1;
+            if csv {
+                if in_quote && c == escapec {
+                    last_esc = !last_esc;
+                }
+                if c == quotec && !last_esc {
+                    in_quote = !in_quote;
+                }
+                if c != escapec {
+                    last_esc = false;
+                }
+                if in_quote && c == if self.eol == Eol::Nl { b'\n' } else { b'\r' } {
+                    self.lineno += 1;
+                }
+            }
+            if c == b'\r' && (!csv || !in_quote) {
+                if matches!(self.eol, Eol::Unknown | Eol::CrNl) {
+                    if self.at(n)? == Some(b'\n') {
+                        n += 1;
+                        self.eol = Eol::CrNl;
+                    } else {
+                        if self.eol == Eol::CrNl {
+                            return Err(cr_error(csv));
+                        }
+                        self.eol = Eol::Cr;
+                    }
+                } else if self.eol == Eol::Nl {
+                    return Err(cr_error(csv));
+                }
+                break (start, false);
+            }
+            if c == b'\n' && (!csv || !in_quote) {
+                if matches!(self.eol, Eol::Cr | Eol::CrNl) {
+                    return Err(if csv {
+                        error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "unquoted newline found in data"
+                        )
+                        .hint(
+                            "Use quoted CSV field to represent newline.",
+                            errors::args![],
+                        )
+                    } else {
+                        error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "literal newline found in data"
+                        )
+                        .hint("Use \"\\n\" to represent newline.", errors::args![])
+                    });
+                }
+                self.eol = Eol::Nl;
+                break (start, false);
+            }
+            if c == b'\\' && !csv {
+                match self.at(n)? {
+                    None => break (n, true),
+                    Some(b'.') => {
+                        n += 1;
+                        let alone = || {
+                            error!(
+                                sqlstate::BAD_COPY_FILE_FORMAT,
+                                "end-of-copy marker is not alone on its line"
+                            )
+                        };
+                        let mismatch = || {
+                            error!(
+                                sqlstate::BAD_COPY_FILE_FORMAT,
+                                "end-of-copy marker does not match previous newline style"
+                            )
+                        };
+                        if self.eol == Eol::CrNl {
+                            let c2 = self.at(n)?.unwrap_or(0);
+                            n += 1;
+                            if c2 == b'\n' {
+                                return Err(mismatch());
+                            } else if c2 != b'\r' {
+                                return Err(alone());
+                            }
+                        }
+                        let c2 = self.at(n)?.unwrap_or(0);
+                        n += 1;
+                        if c2 != b'\r' && c2 != b'\n' {
+                            return Err(alone());
+                        }
+                        if (self.eol == Eol::Nl && c2 != b'\n')
+                            || (self.eol == Eol::CrNl && c2 != b'\n')
+                            || (self.eol == Eol::Cr && c2 != b'\r')
+                        {
+                            return Err(mismatch());
+                        }
+                        if start > 0 {
+                            return Err(alone());
+                        }
+                        self.line.clear();
+                        self.pos += n;
+                        return Ok(true);
+                    }
+                    Some(_) => n += 1,
+                }
+            }
+        };
+        self.line.clear();
+        self.line
+            .extend_from_slice(&self.buf[self.pos..self.pos + line_len]);
+        self.pos += n.min(self.buf.len() - self.pos);
+        Ok(at_eof)
+    }
+}
+
+fn read_chunk(r: &mut impl Read, buf: &mut Vec<u8>, eof: &mut bool) -> Result<()> {
+    let mut tmp = [0u8; 1 << 16];
+    match r.read(&mut tmp) {
+        Ok(0) => *eof = true,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        Err(e) => {
+            return Err(error!(
+                file_code(&e),
+                "could not read from COPY file: %m",
+                strerror(&e)
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum Field {
+    Null,
+    Default,
+    Val(Vec<u8>),
+}
+
+fn octal(c: u8) -> bool {
+    (b'0'..=b'7').contains(&c)
+}
+
+/// `CopyReadAttributesText`.
+fn attrs_text(line: &[u8], o: &Opts, ncols: usize, ndef: bool) -> Result<Vec<Field>> {
+    if ncols == 0 {
+        if !line.is_empty() {
+            return Err(error!(
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "extra data after last expected column"
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let _ = ndef;
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    loop {
+        let start = cur;
+        let mut val = Vec::new();
+        let mut found_delim = false;
+        let mut end;
+        loop {
+            end = cur;
+            if cur >= line.len() {
+                break;
+            }
+            let mut c = line[cur];
+            cur += 1;
+            if c == o.delim {
+                found_delim = true;
+                break;
+            }
+            if c == b'\\' {
+                if cur >= line.len() {
+                    break;
+                }
+                c = line[cur];
+                cur += 1;
+                match c {
+                    b'0'..=b'7' => {
+                        let mut v = (c - b'0') as u32;
+                        if cur < line.len() && octal(line[cur]) {
+                            v = (v << 3) + (line[cur] - b'0') as u32;
+                            cur += 1;
+                            if cur < line.len() && octal(line[cur]) {
+                                v = (v << 3) + (line[cur] - b'0') as u32;
+                                cur += 1;
+                            }
+                        }
+                        c = (v & 0xff) as u8;
+                    }
+                    b'x' => {
+                        if cur < line.len() && line[cur].is_ascii_hexdigit() {
+                            let h = |b: u8| (b as char).to_digit(16).unwrap();
+                            let mut v = h(line[cur]);
+                            cur += 1;
+                            if cur < line.len() && line[cur].is_ascii_hexdigit() {
+                                v = (v << 4) + h(line[cur]);
+                                cur += 1;
+                            }
+                            c = (v & 0xff) as u8;
+                        }
+                    }
+                    b'b' => c = 8,
+                    b'f' => c = 12,
+                    b'n' => c = b'\n',
+                    b'r' => c = b'\r',
+                    b't' => c = b'\t',
+                    b'v' => c = 11,
+                    _ => {}
+                }
+            }
+            val.push(c);
+        }
+        let raw = &line[start..end];
+        let idx = out.len();
+        out.push(if raw == o.null_print.as_bytes() {
+            Field::Null
+        } else if idx < ncols
+            && o.default_print
+                .as_deref()
+                .is_some_and(|d| raw == d.as_bytes())
+        {
+            Field::Default
+        } else {
+            Field::Val(val)
+        });
+        if !found_delim {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// `CopyReadAttributesCSV`.
+fn attrs_csv(line: &[u8], o: &Opts, ncols: usize) -> Result<Vec<Field>> {
+    if ncols == 0 {
+        if !line.is_empty() {
+            return Err(error!(
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "extra data after last expected column"
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let (delimc, quotec, escapec) = (o.delim, o.quote, o.escape);
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    loop {
+        let start = cur;
+        let mut val = Vec::new();
+        let (mut found_delim, mut saw_quote) = (false, false);
+        let mut end;
+        'field: loop {
+            // Not in quote
+            loop {
+                end = cur;
+                if cur >= line.len() {
+                    break 'field;
+                }
+                let c = line[cur];
+                cur += 1;
+                if c == delimc {
+                    found_delim = true;
+                    break 'field;
+                }
+                if c == quotec {
+                    saw_quote = true;
+                    break;
+                }
+                val.push(c);
+            }
+            // In quote
+            loop {
+                if cur >= line.len() {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "unterminated CSV quoted field"
+                    ));
+                }
+                let c = line[cur];
+                cur += 1;
+                if c == escapec && cur < line.len() && (line[cur] == escapec || line[cur] == quotec)
+                {
+                    val.push(line[cur]);
+                    cur += 1;
+                    continue;
+                }
+                if c == quotec {
+                    break;
+                }
+                val.push(c);
+            }
+        }
+        let raw = &line[start..end];
+        let idx = out.len();
+        out.push(if !saw_quote && raw == o.null_print.as_bytes() {
+            Field::Null
+        } else if idx < ncols
+            && o.default_print
+                .as_deref()
+                .is_some_and(|d| raw == d.as_bytes())
+        {
+            Field::Default
+        } else {
+            Field::Val(val)
+        });
+        if !found_delim {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// `CopyLimitPrintoutLength`.
+fn limit_len(s: &str) -> String {
+    if s.len() <= 100 {
+        return s.to_string();
+    }
+    let mut n = 100;
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    format!("{}...", &s[..n])
+}
+
+fn to_utf8(b: Vec<u8>) -> Result<String> {
+    String::from_utf8(b).map_err(|e| {
+        let u = e.utf8_error();
+        let bytes = e.as_bytes();
+        let from = u.valid_up_to();
+        let to = from + u.error_len().unwrap_or(bytes.len() - from);
+        let hex: Vec<String> = bytes[from..to]
+            .iter()
+            .map(|b| format!("0x{b:02x}"))
+            .collect();
+        error!(
+            sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+            "invalid byte sequence for encoding \"%s\": %s",
+            "UTF8",
+            hex.join(" ")
+        )
+    })
+}
+
+/// What `CopyFromErrorCallback` reports.
+struct Where {
+    rel: String,
+    lineno: u64,
+    attname: Option<String>,
+    attval: Option<String>,
+    line: Option<String>,
+}
+
+impl Where {
+    fn context(&self) -> Msg {
+        let a = |v: Vec<errors::Arg>| v;
+        let (id, args) = match (&self.attname, &self.attval, &self.line) {
+            (Some(n), Some(v), _) => (
+                "COPY %s, line %llu, column %s: \"%s\"",
+                a(errors::args![
+                    self.rel.clone(),
+                    self.lineno,
+                    n.clone(),
+                    limit_len(v)
+                ]),
+            ),
+            (Some(n), None, _) => (
+                "COPY %s, line %llu, column %s: null input",
+                a(errors::args![self.rel.clone(), self.lineno, n.clone()]),
+            ),
+            (None, _, Some(l)) => (
+                "COPY %s, line %llu: \"%s\"",
+                a(errors::args![self.rel.clone(), self.lineno, limit_len(l)]),
+            ),
+            _ => (
+                "COPY %s, line %llu",
+                a(errors::args![self.rel.clone(), self.lineno]),
+            ),
+        };
+        Msg { id, args }
+    }
+}
+
+fn open_input<'a>(stmt: &CopyStmt, fe: &'a mut dyn Frontend) -> Result<Src<'a>> {
+    let Some(name) = &stmt.filename else {
+        return Ok(Src::Fe(fe));
+    };
+    if stmt.is_program {
+        return Ok(Src::Prog(spawn_program(name, false)?));
+    }
+    let f = std::fs::File::open(name).map_err(|e| {
+        let mut err = error!(
+            file_code(&e),
+            "could not open file \"%s\" for reading: %m",
+            name,
+            strerror(&e)
+        );
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ) {
+            err = err.hint(HINT_FILE_FROM, errors::args![]);
+        }
+        err
+    })?;
+    if f.metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is a directory", name
+        ));
+    }
+    Ok(Src::File(f))
+}
+
+/// `ExecCx` for evaluating expressions outside any plan.
+fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
+    let io = IoCx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        env: Some(typeio::Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+        }),
+    };
+    ExecCx {
+        cluster: ctx.xact.cluster(),
+        xact: ctx.xact,
+        snapshot: ctx.snapshot,
+        xact_snapshot: ctx.xact_snapshot,
+        read_only: ctx.read_only,
+        io,
+        cancel: ctx.cancel,
+        notices: Default::default(),
+        params: Default::default(),
+        ext_params: Vec::new(),
+        cte_plans: &[],
+        ctes: Vec::new(),
+        worktables: Default::default(),
+    }
+}
+
+fn relation_check_from(rel: &PgClass) -> Result<()> {
+    let name = &rel.relname;
+    match rel.relkind {
+        b'r' | b'p' => Ok(()),
+        b'v' => Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot copy to view \"%s\"", name
+        )
+        .hint(
+            "To enable copying to a view, provide an INSTEAD OF INSERT trigger.",
+            errors::args![],
+        )),
+        b'm' => Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot copy to materialized view \"%s\"", name
+        )),
+        b'S' => Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot copy to sequence \"%s\"", name
+        )),
+        _ => Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot copy to non-table relation \"%s\"", name
+        )),
+    }
+}
+
+fn copy_from(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &CopyStmt,
+    rv: &RangeVar,
+    o: &Opts,
+    fe: &mut dyn Frontend,
+    notices: &mut Vec<PgError>,
+) -> Result<u64> {
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", "COPY FROM"
+        ));
+    }
+    let cat = ctx.catalog;
+    let mut ps = ParseState::new(cx);
+    let nsitem = ps.add_relation(rv)?;
+    ps.namespace.push(nsitem.clone());
+    let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
+        unreachable!()
+    };
+    let rel = cat.rel(relid).unwrap();
+    relation_check_from(rel)?;
+    modify::check_writable(rel)?;
+    if rel.relkind != b'r' {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot write to table \"%s\": %s are not supported yet",
+            &rel.relname,
+            "partitioned tables"
+        ));
+    }
+    if matches!(o.format, Fmt::Binary | Fmt::Json) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY %s is not supported yet",
+            if o.format == Fmt::Binary {
+                "BINARY"
+            } else {
+                "JSON"
+            }
+        ));
+    }
+    let attrs = cat.columns(relid);
+    let attnums = get_attnums(attrs, &rel.relname, &stmt.attlist)?;
+    let csv = o.format == Fmt::Csv;
+    let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
+    let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;
+    let convert: Option<Vec<bool>> = match &o.convert_select {
+        ColSel::None => None,
+        sel => {
+            let mut f = vec![false; attrs.len()];
+            if let ColSel::List(l) = sel {
+                for name in l {
+                    match attnums.iter().find(|&&i| attrs[i].attname == *name) {
+                        Some(&i) => f[i] = true,
+                        None => {
+                            return Err(error!(
+                                sqlstate::INVALID_COLUMN_REFERENCE,
+                                "selected column \"%s\" not referenced by COPY", name
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(f)
+        }
+    };
+    // WHERE
+    let layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((nsitem.rtindex, a.attnum), i))
+        .collect();
+    let where_expr = match &stmt.where_clause {
+        Some(w) => {
+            let e = ps.transform_where_clause(Some(w), "COPY FROM WHERE")?;
+            if let Some(e) = &e {
+                for v in e.vars() {
+                    let name = if v.varattno < 0 {
+                        "system"
+                    } else if attrs[v.varattno as usize - 1].attgenerated != 0 {
+                        "generated"
+                    } else {
+                        continue;
+                    };
+                    let a = cat.attribute(relid, v.varattno);
+                    let colname = a.map_or("", |a| a.attname.as_str()).to_string();
+                    return Err(if name == "system" {
+                        error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "system columns are not supported in COPY FROM WHERE conditions"
+                        )
+                        .detail("Column \"%s\" is a system column.", errors::args![colname])
+                    } else {
+                        error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "generated columns are not supported in COPY FROM WHERE conditions"
+                        )
+                        .detail(
+                            "Column \"%s\" is a generated column.",
+                            errors::args![colname],
+                        )
+                    });
+                }
+            }
+            e.map(|e| compile(cat, &e, &layout)).transpose()?
+        }
+        None => None,
+    };
+    // Defaults for columns not in the list, and for the DEFAULT marker.
+    let empty = Layout::new();
+    let mut defexprs: Vec<Option<ExprState>> = Vec::new();
+    for (i, a) in attrs.iter().enumerate() {
+        let listed = attnums.contains(&i);
+        let mut d = None;
+        if !a.attisdropped && (!listed || o.default_print.is_some()) {
+            let e: Option<Expr> = match cx.column_default(a) {
+                Ok(e) => e,
+                Err(_) if listed => None,
+                Err(e) => return Err(e),
+            };
+            d = e.map(|e| compile(cat, &e, &empty)).transpose()?;
+        }
+        defexprs.push(d);
+    }
+    let ecx = bare_cx(ctx);
+    let checks = modify_checks(&ecx, rel, attrs)?;
+    let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
+    let loc = cat.locator(ctx.xact.cluster(), relid)?;
+
+    if stmt.filename.is_none() {
+        fe.copy_in_start(false, attnums.len())?;
+    }
+    let mut inp = Input {
+        src: open_input(stmt, fe)?,
+        buf: Vec::new(),
+        pos: 0,
+        eof: false,
+        eol: Eol::Unknown,
+        line: Vec::new(),
+        lineno: 0,
+    };
+    let mut wh = Where {
+        rel: rel.relname.clone(),
+        lineno: 0,
+        attname: None,
+        attval: None,
+        line: None,
+    };
+    let mut processed = 0u64;
+    let mut num_errors = 0u64;
+    let result = (|| -> Result<()> {
+        loop {
+            cancel_check(ctx)?;
+            // Header lines.
+            if inp.lineno == 0 && o.header.lines > 0 {
+                let mut done = false;
+                for _ in 0..o.header.lines {
+                    inp.lineno += 1;
+                    wh.lineno = inp.lineno;
+                    if inp.read_line(csv, o)? {
+                        done = true;
+                        break;
+                    }
+                }
+                wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
+                if o.header.matching {
+                    let f = if csv {
+                        attrs_csv(&inp.line, o, attnums.len())?
+                    } else {
+                        attrs_text(&inp.line, o, attnums.len(), false)?
+                    };
+                    if f.len() != attnums.len() {
+                        return Err(error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "wrong number of fields in header line: got %d, expected %d",
+                            f.len(),
+                            attnums.len()
+                        ));
+                    }
+                    for (n, (fld, &i)) in f.into_iter().zip(&attnums).enumerate() {
+                        let name = &attrs[i].attname;
+                        match fld {
+                            Field::Val(v) if v == name.as_bytes() => {}
+                            Field::Val(v) => {
+                                return Err(error!(
+                                    sqlstate::BAD_COPY_FILE_FORMAT,
+                                    "column name mismatch in header line field %d: got \"%s\", expected \"%s\"",
+                                    n + 1,
+                                    String::from_utf8_lossy(&v).into_owned(),
+                                    name
+                                ));
+                            }
+                            _ => {
+                                return Err(error!(
+                                    sqlstate::BAD_COPY_FILE_FORMAT,
+                                    "column name mismatch in header line field %d: got null value (\"%s\"), expected \"%s\"",
+                                    n + 1,
+                                    &o.null_print,
+                                    name
+                                ));
+                            }
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            inp.lineno += 1;
+            wh.lineno = inp.lineno;
+            wh.attname = None;
+            wh.attval = None;
+            wh.line = None;
+            let done = inp.read_line(csv, o)?;
+            wh.lineno = inp.lineno;
+            wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
+            if done {
+                inp.drain()?;
+                if inp.line.is_empty() {
+                    break;
+                }
+            }
+            let fields = if csv {
+                attrs_csv(&inp.line, o, attnums.len())?
+            } else {
+                attrs_text(&inp.line, o, attnums.len(), false)?
+            };
+            if !attnums.is_empty() && fields.len() > attnums.len() {
+                return Err(error!(
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "extra data after last expected column"
+                ));
+            }
+            // Convert.
+            let mut row: Row = vec![None; attrs.len()];
+            let mut fields = fields.into_iter();
+            let mut skip = false;
+            let mut row_erroneous = false;
+            for &m in &attnums {
+                let a = &attrs[m];
+                let Some(fld) = fields.next() else {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "missing data for column \"%s\"", &a.attname
+                    ));
+                };
+                if convert.as_ref().is_some_and(|c| !c[m]) {
+                    continue;
+                }
+                let mut is_default = false;
+                let mut string: Option<String> = match fld {
+                    Field::Null => None,
+                    Field::Default => {
+                        if defexprs[m].is_none() {
+                            return Err(error!(
+                                sqlstate::BAD_COPY_FILE_FORMAT,
+                                "unexpected default marker in COPY data"
+                            )
+                            .detail(
+                                "Column \"%s\" has no default value.",
+                                errors::args![a.attname.clone()],
+                            ));
+                        }
+                        is_default = true;
+                        Some(String::new())
+                    }
+                    Field::Val(v) => Some(to_utf8(v)?),
+                };
+                if csv {
+                    if string.is_none() && force_notnull[m] {
+                        string = Some(o.null_print.clone());
+                    } else if string.as_deref() == Some(o.null_print.as_str()) && force_null[m] {
+                        string = None;
+                    }
+                }
+                wh.attname = Some(a.attname.clone());
+                wh.attval = string.clone();
+                if is_default {
+                    row[m] = defexprs[m].as_ref().unwrap().eval(&[], &ecx, None)?;
+                } else if let Some(s) = &string {
+                    match typeio::input(&ecx.io, a.atttypid, s, a.atttypmod) {
+                        Ok(d) => row[m] = Some(d),
+                        Err(e) if o.on_error == OnError::Stop => return Err(e),
+                        Err(_) => {
+                            soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
+                            if o.on_error == OnError::Ignore {
+                                skip = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                wh.attname = None;
+                wh.attval = None;
+            }
+            if skip {
+                wh.attname = None;
+                wh.attval = None;
+                if o.reject_limit > 0 && num_errors as i64 > o.reject_limit {
+                    return Err(error!(
+                        sqlstate::INVALID_TEXT_REPRESENTATION,
+                        "skipped more than REJECT_LIMIT (%lld) rows due to data type incompatibility",
+                        o.reject_limit
+                    ));
+                }
+                continue;
+            }
+            // Defaults for the columns not in the file.
+            for (i, d) in defexprs.iter().enumerate() {
+                if let Some(d) = d
+                    && !attnums.contains(&i)
+                {
+                    row[i] = d.eval(&[], &ecx, None)?;
+                }
+            }
+            if let Some(w) = &where_expr
+                && !w.eval(&row, &ecx, None)?.is_some_and(|v| v.as_bool())
+            {
+                continue;
+            }
+            // ExecConstraints and the writability of each value's type.
+            for ((a, v), i) in attrs.iter().zip(&row).zip(0..) {
+                if v.is_some()
+                    && !a.attbyval
+                    && cat.type_io(a.atttypid).is_none()
+                    && cat.element_type(a.atttypid) == 0
+                    && attnums.contains(&i)
+                {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "writing values of type %s is not supported yet",
+                        cat.typ(a.atttypid).map_or("?", |t| t.typname.as_str())
+                    ));
+                }
+            }
+            modify::check_not_null(&ecx, rel, attrs, &row)?;
+            modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
+            heapam::insert(ctx.xact, loc, &desc, &row)?;
+            processed += 1;
+        }
+        Ok(())
+    })();
+    let wait = match inp.src {
+        Src::Prog(mut c) => {
+            drop(c.stdout.take());
+            c.wait().ok().filter(|s| !s.success())
+        }
+        _ => None,
+    };
+    if let Err(mut e) = result {
+        if e.context.is_none() && e.code != sqlstate::QUERY_CANCELED {
+            e.context = Some(wh.context());
+        }
+        return Err(e);
+    }
+    if let Some(st) = wait {
+        return Err(program_failed(stmt.filename.as_deref().unwrap_or(""), st));
+    }
+    if num_errors > 0 && o.log_verbosity >= 1 {
+        notices.push(match (o.on_error, num_errors) {
+            (OnError::Ignore, 1) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "%llu row was skipped due to data type incompatibility",
+                num_errors
+            ),
+            (OnError::Ignore, _) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "%llu rows were skipped due to data type incompatibility",
+                num_errors
+            ),
+            (_, 1) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "in %llu row, columns were set to null due to data type incompatibility",
+                num_errors
+            ),
+            _ => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "in %llu rows, columns were set to null due to data type incompatibility",
+                num_errors
+            ),
+        });
+    }
+    Ok(processed)
+}
+
+/// ON_ERROR handling after an input function failed (copyfromparse.c).
+fn soft_error(
+    o: &Opts,
+    wh: &Where,
+    num_errors: &mut u64,
+    row_erroneous: &mut bool,
+    notices: &mut Vec<PgError>,
+) {
+    if o.on_error == OnError::Ignore {
+        *num_errors += 1;
+    } else if !*row_erroneous {
+        *row_erroneous = true;
+        *num_errors += 1;
+    }
+    if o.log_verbosity >= 2 {
+        // relname_only: the context is just the relation.
+        let rel = wh.rel.clone();
+        let (name, lineno) = (wh.attname.clone().unwrap_or_default(), wh.lineno);
+        let mut n = match (&wh.attval, o.on_error) {
+            (Some(v), OnError::Ignore) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "skipping row due to data type incompatibility at line %llu for column \"%s\": \"%s\"",
+                lineno,
+                name,
+                limit_len(v)
+            ),
+            (Some(v), _) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "setting to null due to data type incompatibility at line %llu for column \"%s\": \"%s\"",
+                lineno,
+                name,
+                limit_len(v)
+            ),
+            (None, _) => report!(
+                Notice,
+                sqlstate::SUCCESSFUL_COMPLETION,
+                "skipping row due to data type incompatibility at line %llu for column \"%s\": null input",
+                lineno,
+                name
+            ),
+        };
+        n.context = Some(Msg {
+            id: "COPY %s",
+            args: errors::args![rel],
+        });
+        notices.push(n);
+    }
+}
+
+fn modify_checks(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+) -> Result<Vec<(String, ExprState)>> {
+    modify::check_constraints(cx, rel, attrs)
+}
+
+fn cancel_check(ctx: &QueryCtx) -> Result<()> {
+    if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(error!(
+            sqlstate::QUERY_CANCELED,
+            "canceling statement due to user request"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// COPY TO
+
+enum Sink<'a> {
+    Fe(&'a mut dyn Frontend),
+    File(std::io::BufWriter<std::fs::File>),
+    Prog(std::process::Child),
+}
+
+impl Sink<'_> {
+    fn send(&mut self, data: &[u8]) -> Result<()> {
+        match self {
+            Sink::Fe(fe) => fe.copy_out_data(data),
+            Sink::File(f) => f.write_all(data).map_err(|e| {
+                error!(
+                    file_code(&e),
+                    "could not write to COPY file: %m",
+                    strerror(&e)
+                )
+            }),
+            Sink::Prog(c) => c.stdin.as_mut().unwrap().write_all(data).map_err(|e| {
+                error!(
+                    file_code(&e),
+                    "could not write to COPY program: %m",
+                    strerror(&e)
+                )
+            }),
+        }
+    }
+}
+
+/// `CopyAttributeOutText`.
+fn out_text(s: &str, delim: u8, out: &mut Vec<u8>) {
+    for &c in s.as_bytes() {
+        if c < 0x20 {
+            let e = match c {
+                8 => b'b',
+                12 => b'f',
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                11 => b'v',
+                _ if c == delim => c,
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            };
+            out.push(b'\\');
+            out.push(e);
+        } else {
+            if c == b'\\' || c == delim {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+    }
+}
+
+/// `CopyAttributeOutCSV`.
+fn out_csv(s: &str, o: &Opts, mut use_quote: bool, single_attr: bool, out: &mut Vec<u8>) {
+    if !use_quote && s == o.null_print {
+        use_quote = true;
+    }
+    if !use_quote {
+        use_quote = if single_attr && s == "\\." {
+            true
+        } else {
+            s.bytes()
+                .any(|c| c == o.delim || c == o.quote || c == b'\n' || c == b'\r')
+        };
+    }
+    if use_quote {
+        out.push(o.quote);
+        for &c in s.as_bytes() {
+            if c == o.quote || c == o.escape {
+                out.push(o.escape);
+            }
+            out.push(c);
+        }
+        out.push(o.quote);
+    } else {
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// `escape_json`.
+fn json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
+            }
+            c => out.extend_from_slice(c.to_string().as_bytes()),
+        }
+    }
+    out.push(b'"');
+}
+
+/// `composite_to_json` for one row of text values.
+// ponytail: scalars by type OID only; arrays, composites and timestamptz
+// come out as strings.
+fn json_row(names: &[String], types: &[storage::Oid], row: &[Option<String>], out: &mut Vec<u8>) {
+    out.push(b'{');
+    for (i, (n, v)) in names.iter().zip(row).enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        json_str(n, out);
+        out.push(b':');
+        let Some(v) = v else {
+            out.extend_from_slice(b"null");
+            continue;
+        };
+        match types[i] {
+            16 => out.extend_from_slice(if v == "t" { b"true" } else { b"false" }),
+            20 | 21 | 23 | 26 | 700 | 701 | 1700
+                if v.parse::<f64>().is_ok_and(|f| f.is_finite()) =>
+            {
+                out.extend_from_slice(v.as_bytes())
+            }
+            114 | 3802 => out.extend_from_slice(v.as_bytes()),
+            1114 => json_str(&v.replacen(' ', "T", 1), out),
+            _ => json_str(v, out),
+        }
+    }
+    out.push(b'}');
+}
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn copy_to(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    stmt: &CopyStmt,
+    o: &Opts,
+    fe: &mut dyn Frontend,
+) -> Result<u64> {
+    let cat = ctx.catalog;
+    // The rows as text, from the relation or the query.
+    let (names, rows, force_quote, types) = if let Some(rv) = &stmt.relation {
+        let mut ps = ParseState::new(cx);
+        let nsitem = ps.add_relation(rv)?;
+        let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
+            unreachable!()
+        };
+        let rel = cat.rel(relid).unwrap();
+        let name = &rel.relname;
+        match rel.relkind {
+            b'r' | b'p' => {}
+            b'v' => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from view \"%s\"", name
+                )
+                .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
+            }
+            b'm' => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from materialized view \"%s\"", name
+                )
+                .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
+            }
+            b'f' => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from foreign table \"%s\"", name
+                )
+                .hint("Try the COPY (SELECT ...) TO variant.", errors::args![]));
+            }
+            b'S' => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from sequence \"%s\"", name
+                ));
+            }
+            _ => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from non-table relation \"%s\"", name
+                ));
+            }
+        }
+        let attrs = cat.columns(relid);
+        let attnums = get_attnums(attrs, name, &stmt.attlist)?;
+        let fq = force_flags(&o.force_quote, "FORCE_QUOTE", attrs, &attnums)?;
+        let nsp = cat
+            .namespace(rel.relnamespace)
+            .map_or("", |n| n.nspname.as_str());
+        let cols: Vec<String> = attnums
+            .iter()
+            .map(|&i| quote_ident(&attrs[i].attname))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM {}{}.{}",
+            if cols.is_empty() {
+                "1".into()
+            } else {
+                cols.join(",")
+            },
+            if rel.relkind == b'p' { "" } else { "ONLY " },
+            quote_ident(nsp),
+            quote_ident(name)
+        );
+        let mut notices = Vec::new();
+        let mut raws = parser::raw_parser(&sql, Default::default(), &mut notices)?;
+        let r = crate::run(&sql, &raws.remove(0), ctx)?;
+        let names = attnums.iter().map(|&i| attrs[i].attname.clone()).collect();
+        let types: Vec<storage::Oid> = attnums.iter().map(|&i| attrs[i].atttypid).collect();
+        let fq: Vec<bool> = attnums.iter().map(|&i| fq[i]).collect();
+        let rows = if attnums.is_empty() {
+            r.rows.into_iter().map(|_| Vec::new()).collect()
+        } else {
+            r.rows
+        };
+        (names, rows, fq, types)
+    } else {
+        let q = stmt.query.as_ref().unwrap();
+        let raw = RawStmt {
+            stmt: (**q).clone(),
+            stmt_location: 0,
+            stmt_len: 0,
+        };
+        if !crate::handles(&raw.stmt) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY query must not be a utility command"
+            ));
+        }
+        let p = crate::prepare(cx.sql, &raw, ctx)?;
+        let Some(cols) = p.columns() else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY query must have a RETURNING clause"
+            ));
+        };
+        let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+        let types: Vec<storage::Oid> = cols.iter().map(|c| c.type_oid).collect();
+        let r = crate::execute(&p, ctx)?;
+        let fq = force_flags_query(&o.force_quote, &names)?;
+        (names, r.rows, fq, types)
+    };
+    let csv = o.format == Fmt::Csv;
+    if o.format == Fmt::Binary {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY %s is not supported yet", "BINARY"
+        ));
+    }
+    let json = o.format == Fmt::Json;
+    let mut sink = match &stmt.filename {
+        None => {
+            fe.copy_out_start(false, if json { 1 } else { names.len() })?;
+            Sink::Fe(fe)
+        }
+        Some(f) if stmt.is_program => Sink::Prog(spawn_program(f, true)?),
+        Some(f) => {
+            if !std::path::Path::new(f).is_absolute() {
+                return Err(error!(
+                    sqlstate::INVALID_NAME,
+                    "relative path not allowed for COPY to file"
+                ));
+            }
+            let file = std::fs::File::create(f).map_err(|e| {
+                let mut err = error!(
+                    file_code(&e),
+                    "could not open file \"%s\" for writing: %m",
+                    f,
+                    strerror(&e)
+                );
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) {
+                    err = err.hint(HINT_FILE_TO, errors::args![]);
+                }
+                err
+            })?;
+            if file.metadata().is_ok_and(|m| m.is_dir()) {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is a directory", f
+                ));
+            }
+            Sink::File(std::io::BufWriter::new(file))
+        }
+    };
+    let single = names.len() == 1;
+    let mut line = Vec::new();
+    if json && o.force_array {
+        sink.send(b"[\n")?;
+    }
+    if o.header.lines > 0 {
+        for (i, n) in names.iter().enumerate() {
+            if i > 0 {
+                line.push(o.delim);
+            }
+            if csv {
+                out_csv(n, o, false, single, &mut line);
+            } else {
+                out_text(n, o.delim, &mut line);
+            }
+        }
+        line.push(b'\n');
+        sink.send(&line)?;
+    }
+    let mut count = 0u64;
+    for r in &rows {
+        cancel_check(ctx)?;
+        line.clear();
+        if json {
+            if o.force_array {
+                line.push(if count == 0 { b' ' } else { b',' });
+            }
+            json_row(&names, &types, r, &mut line);
+            line.push(b'\n');
+            sink.send(&line)?;
+            count += 1;
+            continue;
+        }
+        for (i, v) in r.iter().enumerate() {
+            if i > 0 {
+                line.push(o.delim);
+            }
+            match v {
+                None => line.extend_from_slice(o.null_print.as_bytes()),
+                Some(s) if csv => out_csv(s, o, force_quote[i], single, &mut line),
+                Some(s) => out_text(s, o.delim, &mut line),
+            }
+        }
+        line.push(b'\n');
+        sink.send(&line)?;
+        count += 1;
+    }
+    if json && o.force_array {
+        sink.send(b"]\n")?;
+    }
+    match sink {
+        Sink::Fe(fe) => fe.copy_out_end()?,
+        Sink::File(mut f) => f.flush().map_err(|e| {
+            error!(
+                file_code(&e),
+                "could not write to COPY file: %m",
+                strerror(&e)
+            )
+        })?,
+        Sink::Prog(mut c) => {
+            drop(c.stdin.take());
+            let st = c.wait().map_err(|e| {
+                error!(
+                    sqlstate::IO_ERROR,
+                    "could not close pipe to external command: %m",
+                    strerror(&e)
+                )
+            })?;
+            if !st.success() {
+                return Err(program_failed(stmt.filename.as_deref().unwrap_or(""), st));
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn force_flags_query(sel: &ColSel, names: &[String]) -> Result<Vec<bool>> {
+    Ok(match sel {
+        ColSel::None => vec![false; names.len()],
+        ColSel::All => vec![true; names.len()],
+        ColSel::List(l) => {
+            let mut f = vec![false; names.len()];
+            for n in l {
+                match names.iter().position(|x| x == n) {
+                    Some(i) => f[i] = true,
+                    None => {
+                        return Err(error!(
+                            sqlstate::INVALID_COLUMN_REFERENCE,
+                            "%s column \"%s\" not referenced by COPY", "FORCE_QUOTE", n
+                        ));
+                    }
+                }
+            }
+            f
+        }
+    })
+}
+
+/// Whether [`run`] runs `stmt`.
+pub fn handles(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Copy(_))
+}
+
+/// `DoCopy`: run a COPY statement. Notices come back in the result.
+pub fn run(
+    sql: &str,
+    stmt: &CopyStmt,
+    ctx: &QueryCtx,
+    fe: &mut dyn Frontend,
+) -> Result<UtilityResult> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        sql,
+        params: None,
+    };
+    check_file_privs(stmt, ctx)?;
+    let o = process_options(&cx, stmt.is_from, &stmt.options)?;
+    let mut notices = Vec::new();
+    let n = match (&stmt.relation, stmt.is_from) {
+        (Some(rv), true) => copy_from(&cx, ctx, stmt, rv, &o, fe, &mut notices)?,
+        _ => copy_to(&cx, ctx, stmt, &o, fe)?,
+    };
+    Ok(UtilityResult {
+        tag: format!("COPY {n}"),
+        catalog: None,
+        notices,
+        rows: None,
+    })
+}

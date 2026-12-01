@@ -362,9 +362,15 @@ impl ParseState<'_> {
         let kind = match construct {
             "HAVING" => ExprKind::Having,
             "FILTER" => ExprKind::Filter,
+            "COPY FROM WHERE" => ExprKind::CopyWhere,
             _ => ExprKind::Where,
         };
         let e = self.with_kind(kind, |ps| ps.transform_expr(c))?;
+        let construct = if kind == ExprKind::CopyWhere {
+            "WHERE"
+        } else {
+            construct
+        };
         Ok(Some(self.cx.coerce_to_boolean(e, construct)?))
     }
 

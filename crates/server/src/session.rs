@@ -594,7 +594,7 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
                 sess.flags.cancel.store(false, Ordering::SeqCst);
                 sess.flags.timeout.store(false, Ordering::SeqCst);
                 send_ready = true;
-                sess.simple_query(out, &q)
+                sess.simple_query(out, &mut c.r, &q)
             }
             F::FunctionCall { .. } => {
                 send_ready = true;
