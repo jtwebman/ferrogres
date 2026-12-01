@@ -521,6 +521,7 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
                     && cat.type_io(a.atttypid).is_none()
                     && cat.element_type(a.atttypid) == 0
                     && !is_range_type(cat, a.atttypid)
+                    && cat.typ(a.atttypid).is_none_or(|t| t.typtype != b'c')
                 {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,

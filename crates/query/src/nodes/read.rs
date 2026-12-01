@@ -441,6 +441,35 @@ impl<'a> Reader<'a> {
                     ..a
                 })
             }
+            "ROWEXPR" => {
+                let args = self.list_field("args", Reader::expr)?;
+                let row_typeid = self.oid("row_typeid")?;
+                let row_format = self.coercion_form("row_format")?;
+                self.expect(":colnames")?;
+                let colnames = self.strings()?;
+                Expr::Row(RowExpr {
+                    args,
+                    row_typeid,
+                    row_format,
+                    colnames,
+                    location: self.location()?,
+                })
+            }
+            "FIELDSELECT" => Expr::FieldSelect(Box::new(FieldSelect {
+                arg: *self.expr_field("arg")?,
+                fieldnum: self.int("fieldnum")? as i16,
+                resulttype: self.oid("resulttype")?,
+                resulttypmod: self.int("resulttypmod")?,
+                resultcollid: self.oid("resultcollid")?,
+            })),
+            "ROWCOMPARE" => Expr::RowCompare(Box::new(RowCompareExpr {
+                rctype: self.int("cmptype")? as i16,
+                opnos: self.num_list("opnos")?,
+                opfamilies: self.num_list("opfamilies")?,
+                inputcollids: self.num_list("inputcollids")?,
+                largs: self.list_field("largs", Reader::expr)?,
+                rargs: self.list_field("rargs", Reader::expr)?,
+            })),
             "SUBSCRIPTINGREF" => Expr::SubscriptingRef(Box::new(SubscriptingRef {
                 refcontainertype: self.oid("refcontainertype")?,
                 refelemtype: self.oid("refelemtype")?,

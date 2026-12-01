@@ -1,10 +1,11 @@
 //! Subqueries in expressions: `transformSubLink` and
 //! `make_row_comparison_op` (src/backend/parser/parse_expr.c).
 
-use super::{BTREE_AM_OID, ExprKind, ParseState, not_supported};
+use super::{BTREE_AM_OID, ExprKind, ParseState};
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, BoolExprType, Node};
+use storage::Oid;
 use types::typoid::BOOL;
 
 const BT_EQUAL: i16 = 3;
@@ -239,50 +240,76 @@ impl ParseState<'_> {
         // get_op_index_interpretation, intersected over the operators;
         // the lowest comparison type wins.
         let cat = self.cx.cat;
-        let interpretations = |opno| -> Vec<i16> {
-            let mut v: Vec<i16> = cat
+        let interpretations = |opno| -> Vec<(i16, Oid)> {
+            let mut v: Vec<(i16, Oid)> = cat
                 .amops_of(opno)
                 .filter(|a| a.amopmethod == BTREE_AM_OID)
-                .map(|a| a.amopstrategy)
+                .map(|a| (a.amopstrategy, a.amopfamily))
                 .collect();
             if v.is_empty()
                 && let Some(neg) = cat.oper(opno).map(|o| o.oprnegate)
-                && cat
-                    .amops_of(neg)
-                    .any(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
             {
-                v.push(COMPARE_NE);
+                v.extend(
+                    cat.amops_of(neg)
+                        .filter(|a| a.amopmethod == BTREE_AM_OID && a.amopstrategy == BT_EQUAL)
+                        .map(|a| (COMPARE_NE, a.amopfamily)),
+                );
             }
             v
         };
-        let mut common: Option<Vec<i16>> = None;
-        for o in &ops {
-            let Expr::Op(o) = o else { unreachable!() };
-            let mine = interpretations(o.opno);
-            common = Some(match common {
-                None => mine,
-                Some(c) => c.into_iter().filter(|x| mine.contains(x)).collect(),
-            });
-        }
-        let boolop = match common.unwrap_or_default().into_iter().min() {
-            None => {
-                return Err(self.pos(
-                    error!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "could not determine interpretation of row comparison operator %s",
-                        opname.last().unwrap()
-                    )
-                    .hint(
-                        "Row comparison operators must be associated with btree operator families.",
-                        vec![],
-                    ),
-                    location,
-                ));
-            }
-            Some(BT_EQUAL) => BoolExprType::And,
-            Some(COMPARE_NE) => BoolExprType::Or,
-            Some(_) => {
-                return Err(self.pos(not_supported("row comparisons with < <= > >="), location));
+        let lists: Vec<Vec<(i16, Oid)>> = ops
+            .iter()
+            .map(|o| {
+                let Expr::Op(o) = o else { unreachable!() };
+                interpretations(o.opno)
+            })
+            .collect();
+        // The lowest comparison type common to all the operators wins.
+        let strategy = lists[0]
+            .iter()
+            .map(|x| x.0)
+            .filter(|s| lists.iter().all(|l| l.iter().any(|x| x.0 == *s)))
+            .min();
+        let Some(strategy) = strategy else {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "could not determine interpretation of row comparison operator %s",
+                    opname.last().unwrap()
+                )
+                .hint(
+                    "Row comparison operators must be associated with btree operator families.",
+                    vec![],
+                ),
+                location,
+            ));
+        };
+        let boolop = match strategy {
+            BT_EQUAL => BoolExprType::And,
+            COMPARE_NE => BoolExprType::Or,
+            _ => {
+                let mut opnos = Vec::new();
+                let mut inputcollids = Vec::new();
+                let (mut largs, mut rargs) = (Vec::new(), Vec::new());
+                for o in ops {
+                    let Expr::Op(mut o) = o else { unreachable!() };
+                    opnos.push(o.opno);
+                    inputcollids.push(o.inputcollid);
+                    rargs.push(o.args.pop().unwrap());
+                    largs.push(o.args.pop().unwrap());
+                }
+                let opfamilies = lists
+                    .iter()
+                    .map(|l| l.iter().filter(|x| x.0 == strategy).map(|x| x.1).min().unwrap())
+                    .collect();
+                return Ok(Expr::RowCompare(Box::new(RowCompareExpr {
+                    rctype: strategy,
+                    opfamilies,
+                    opnos,
+                    inputcollids,
+                    largs,
+                    rargs,
+                })));
             }
         };
         Ok(Expr::Bool(BoolExpr {

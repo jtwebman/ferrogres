@@ -365,6 +365,41 @@ fn node(s: &mut Out, e: &Expr) {
                 b(a.multidims)
             );
         }
+        Expr::Row(r) => {
+            s.push_str("{ROWEXPR :args ");
+            list(s, &r.args, node);
+            w!(
+                " :row_typeid {} :row_format {} :colnames ",
+                r.row_typeid,
+                r.row_format as i32
+            );
+            strings(s, &r.colnames);
+            s.push_str(" :location -1}");
+        }
+        Expr::FieldSelect(f) => {
+            s.push_str("{FIELDSELECT :arg ");
+            node(s, &f.arg);
+            w!(
+                " :fieldnum {} :resulttype {} :resulttypmod {} :resultcollid {}}}",
+                f.fieldnum,
+                f.resulttype,
+                f.resulttypmod,
+                f.resultcollid
+            );
+        }
+        Expr::RowCompare(r) => {
+            w!("{{ROWCOMPARE :cmptype {} :opnos ", r.rctype);
+            oids(s, 'o', &r.opnos);
+            s.push_str(" :opfamilies ");
+            oids(s, 'o', &r.opfamilies);
+            s.push_str(" :inputcollids ");
+            oids(s, 'o', &r.inputcollids);
+            s.push_str(" :largs ");
+            list(s, &r.largs, node);
+            s.push_str(" :rargs ");
+            list(s, &r.rargs, node);
+            s.push('}');
+        }
         Expr::SubscriptingRef(r) => {
             w!(
                 "{{SUBSCRIPTINGREF :refcontainertype {} :refelemtype {} :refrestype {} \

@@ -81,6 +81,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::Coalesce(k) => k.coalescecollid = c,
         Expr::MinMax(m) => m.minmaxcollid = c,
         Expr::Array(a) => a.array_collid = c,
+        Expr::FieldSelect(f) => f.resultcollid = c,
         Expr::SubscriptingRef(r) => r.refcollid = c,
         Expr::CoerceToDomain(d) => d.resultcollid = c,
         Expr::Aggref(a) => a.aggcollid = c,
@@ -95,6 +96,8 @@ fn set_collation(e: &mut Expr, c: Oid) {
         | Expr::CoerceToDomainValue(_)
         | Expr::SqlValueFunction(_)
         | Expr::NextValue(_)
+        | Expr::Row(_)
+        | Expr::RowCompare(_)
         | Expr::Param(_)
         | Expr::SubLink(_)
         | Expr::SubPlan(_) => {}

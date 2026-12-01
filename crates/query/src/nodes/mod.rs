@@ -55,6 +55,12 @@ pub enum Expr {
     Coalesce(CoalesceExpr),
     MinMax(MinMaxExpr),
     Array(ArrayExpr),
+    /// `ROW(...)`.
+    Row(RowExpr),
+    /// `(composite).field`.
+    FieldSelect(Box<FieldSelect>),
+    /// `ROW(...) < ROW(...)` (`<`, `<=`, `>`, `>=` only; `=` and `<>` expand to AND/OR).
+    RowCompare(Box<RowCompareExpr>),
     SubscriptingRef(Box<SubscriptingRef>),
     NullTest(NullTest),
     BooleanTest(BooleanTest),
@@ -246,6 +252,40 @@ pub struct MinMaxExpr {
     pub op: MinMaxOp,
     pub args: Vec<Expr>,
     pub location: Loc,
+}
+
+/// `ROW(...)`: `row_typeid` is `record` or a composite type, in which
+/// case the arguments are the type's columns (NULL for dropped ones).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowExpr {
+    pub args: Vec<Expr>,
+    pub row_typeid: Oid,
+    pub row_format: CoercionForm,
+    /// Field names, for `record` only.
+    pub colnames: Vec<String>,
+    pub location: Loc,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldSelect {
+    pub arg: Expr,
+    /// 1-based column of the composite.
+    pub fieldnum: i16,
+    pub resulttype: Oid,
+    pub resulttypmod: i32,
+    pub resultcollid: Oid,
+}
+
+/// Lexicographic comparison of two rows; `rctype` is the strategy
+/// (1 `<`, 2 `<=`, 4 `>=`, 5 `>`), `opnos`/`opfamilies` per column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowCompareExpr {
+    pub rctype: i16,
+    pub opnos: Vec<Oid>,
+    pub opfamilies: Vec<Oid>,
+    pub inputcollids: Vec<Oid>,
+    pub largs: Vec<Expr>,
+    pub rargs: Vec<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -487,6 +527,9 @@ impl Expr {
             Expr::Coalesce(c) => c.coalescetype,
             Expr::MinMax(m) => m.minmaxtype,
             Expr::Array(a) => a.array_typeid,
+            Expr::Row(r) => r.row_typeid,
+            Expr::FieldSelect(f) => f.resulttype,
+            Expr::RowCompare(_) => types::typoid::BOOL,
             Expr::SubscriptingRef(r) => r.refrestype,
             Expr::CoerceToDomain(c) => c.resulttype,
             Expr::CoerceToDomainValue(c) => c.type_id,
@@ -520,6 +563,7 @@ impl Expr {
             },
             Expr::NamedArg(n) => n.arg.typmod(),
             Expr::Relabel(r) => r.resulttypmod,
+            Expr::FieldSelect(f) => f.resulttypmod,
             Expr::Collate(c) => c.arg.typmod(),
             Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::SubscriptingRef(r) => r.reftypmod,
@@ -565,7 +609,10 @@ impl Expr {
             | Expr::Bool(_)
             | Expr::NullTest(_)
             | Expr::BooleanTest(_)
-            | Expr::NextValue(_) => 0,
+            | Expr::NextValue(_)
+            | Expr::Row(_)
+            | Expr::RowCompare(_) => 0,
+            Expr::FieldSelect(f) => f.resultcollid,
             Expr::Relabel(r) => r.resultcollid,
             Expr::Collate(c) => c.coll_oid,
             Expr::CoerceViaIO(c) => c.resultcollid,
@@ -618,6 +665,9 @@ impl Expr {
             Expr::Coalesce(c) => c.location.0,
             Expr::MinMax(m) => m.location.0,
             Expr::Array(a) => a.location.0,
+            Expr::Row(r) => r.location.0,
+            Expr::FieldSelect(f) => f.arg.location(),
+            Expr::RowCompare(r) => list(&r.largs),
             Expr::SubscriptingRef(r) => r.refexpr.location(),
             Expr::NullTest(n) => leftmost(n.location.0, n.arg.location()),
             Expr::BooleanTest(n) => leftmost(n.location.0, n.arg.location()),
@@ -668,6 +718,9 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter().collect(),
             Expr::MinMax(m) => m.args.iter().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
+            Expr::Row(r) => r.args.iter().collect(),
+            Expr::FieldSelect(f) => vec![&f.arg],
+            Expr::RowCompare(r) => r.largs.iter().chain(&r.rargs).collect(),
             Expr::SubscriptingRef(r) => r
                 .refupperindexpr
                 .iter()
@@ -720,6 +773,12 @@ impl Expr {
             Expr::Coalesce(c) => c.args.iter_mut().collect(),
             Expr::MinMax(m) => m.args.iter_mut().collect(),
             Expr::Array(a) => a.elements.iter_mut().collect(),
+            Expr::Row(r) => r.args.iter_mut().collect(),
+            Expr::FieldSelect(f) => vec![&mut f.arg],
+            Expr::RowCompare(r) => {
+                let r = &mut **r;
+                r.largs.iter_mut().chain(&mut r.rargs).collect()
+            }
             Expr::SubscriptingRef(r) => {
                 let r = &mut **r;
                 r.refupperindexpr

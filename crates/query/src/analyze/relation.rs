@@ -1,6 +1,6 @@
 //! Range table and name lookup: src/backend/parser/parse_relation.c.
 
-use super::{NsItem, ParseState, not_supported, var};
+use super::{NsItem, ParseState, var};
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
 use parser::ast;
@@ -581,6 +581,44 @@ impl ParseState<'_> {
         self.pos(e, location)
     }
 
+    /// A whole-row reference to namespace item `n` of the query `up` levels
+    /// out (`makeWholeRowVar`). Stock uses a whole-row Var; this is the
+    /// row of its columns (a typed row for a table, `record` otherwise).
+    // ponytail: EXPLAIN VERBOSE shows ROW(...) where stock shows `t.*`.
+    fn whole_row_expr(&self, up: u32, n: usize, loc: i32) -> Result<Expr> {
+        let p = self.up(up);
+        let ns = &p.namespace[n];
+        let mut args = Vec::new();
+        let mut colnames = Vec::new();
+        for (name, c) in ns.names.colnames.iter().zip(&ns.columns) {
+            match c {
+                Some(e) => {
+                    let mut e = e.clone();
+                    increment_levels_up(&mut e, up);
+                    if let Expr::Var(v) = &mut e {
+                        v.location = Loc(loc);
+                    }
+                    args.push(e);
+                    colnames.push(name.clone());
+                }
+                // a dropped column
+                None => args.push(super::null_const(types::typoid::INT4)),
+            }
+        }
+        let reltype = match &p.rtable[ns.rtindex - 1].kind {
+            RteKind::Relation { relid, .. } => self.cx.cat.rel(*relid).map_or(0, |c| c.reltype),
+            _ => 0,
+        };
+        let named = reltype != 0;
+        Ok(Expr::Row(RowExpr {
+            args,
+            row_typeid: if named { reltype } else { catalog::pseudo::RECORD },
+            row_format: ast::CoercionForm::ImplicitCast,
+            colnames: if named { Vec::new() } else { colnames },
+            location: Loc(loc),
+        }))
+    }
+
     /// `transformColumnRef`.
     pub fn transform_column_ref(&self, cref: &ast::ColumnRef) -> Result<Expr> {
         let loc = cref.location;
@@ -601,13 +639,13 @@ impl ParseState<'_> {
                 ast::ColumnField::AStar => None,
             })
             .collect();
-        let whole_row = || Err(self.pos(not_supported("whole-row references"), loc));
+        let whole_row = |up: u32, n: usize| self.whole_row_expr(up, n, loc);
         let qualified = |schema: Option<&str>, rel: &str, col: Option<&str>| -> Result<Expr> {
             let Some((up, n)) = self.refname_nsitem(schema, rel, loc)? else {
                 return Err(self.error_missing_rte(schema, rel, loc));
             };
             let Some(col) = col else {
-                return whole_row();
+                return whole_row(up, n);
             };
             let p = self.up(up);
             match p.scan_nsitem_for_column(&p.namespace[n], col, loc)? {
@@ -622,8 +660,8 @@ impl ParseState<'_> {
             [Some(col)] => match self.col_name_to_var(col, false, loc)? {
                 Some(e) => Ok(e),
                 None => {
-                    if self.refname_nsitem(None, col, loc)?.is_some() {
-                        return whole_row();
+                    if let Some((up, n)) = self.refname_nsitem(None, col, loc)? {
+                        return whole_row(up, n);
                     }
                     Err(self.error_missing_column(None, col, loc))
                 }
