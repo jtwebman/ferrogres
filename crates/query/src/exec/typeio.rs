@@ -317,7 +317,7 @@ fn regtypein(cx: &IoCx, s: &str) -> Result<Oid> {
 }
 
 /// `regclassin` (regproc.c).
-fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
+pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
     if s == "-" {
         return Ok(0);
     }

@@ -39,6 +39,8 @@ fn quote_qualified(nsp: Option<&str>, name: &str) -> String {
 pub(crate) struct Pretty {
     pub paren: bool,
     pub indent: bool,
+    /// `PRETTYFLAG_SCHEMA`.
+    pub schema: bool,
 }
 
 impl Pretty {
@@ -46,18 +48,87 @@ impl Pretty {
         Pretty {
             paren: pretty,
             indent: true,
+            schema: pretty,
         }
     }
 }
 
-/// `deparse_context` over one relation (`deparse_context_for`).
+/// Column names of one range table entry (`deparse_columns`).
+#[derive(Default, Clone)]
+struct Cols {
+    /// By attno - 1; `None` for dropped columns.
+    colnames: Vec<Option<String>>,
+    /// The names to print in a column alias list.
+    new_colnames: Vec<String>,
+    printaliases: bool,
+}
+
+/// `deparse_namespace` without the plan fields: one query level.
+#[derive(Default, Clone)]
+struct Ns {
+    /// `rtable_names`: `None` for joins without alias.
+    names: Vec<Option<String>>,
+    cols: Vec<Cols>,
+    /// Names of the query's WITH items.
+    ctes: Vec<String>,
+}
+
+/// `deparse_context`: the namespaces `ns` are innermost last
+/// (`deparse_context_for` makes one over a relation).
 struct Dp<'a, 'b> {
     io: &'a IoCx<'b>,
-    /// Var `varno` 1 is this relation (0 = none: `deparse_context_for` with NIL).
-    rel: Oid,
+    ns: Vec<Ns>,
     pretty: Pretty,
     indent_level: i32,
     buf: String,
+    varprefix: bool,
+    in_group_by: bool,
+    var_in_order_by: bool,
+    col_names_visible: bool,
+    /// The view's column names (`resultDesc`).
+    result_desc: Option<Vec<String>>,
+    target_list: Vec<TargetEntry>,
+    window_clause: Vec<WindowClause>,
+    wrap_column: i32,
+}
+
+impl<'a, 'b> Dp<'a, 'b> {
+    fn new(io: &'a IoCx<'b>, pretty: Pretty) -> Self {
+        Dp {
+            io,
+            ns: Vec::new(),
+            pretty,
+            indent_level: 0,
+            buf: String::new(),
+            varprefix: false,
+            in_group_by: false,
+            var_in_order_by: false,
+            col_names_visible: true,
+            result_desc: None,
+            target_list: Vec::new(),
+            window_clause: Vec::new(),
+            wrap_column: 0,
+        }
+    }
+}
+
+/// `deparse_context_for`.
+fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
+    let name = cat.rel(relid).map(|r| r.relname.clone());
+    let colnames: Vec<Option<String>> = cat
+        .columns(relid)
+        .iter()
+        .map(|a| (!a.attisdropped).then(|| a.attname.clone()))
+        .collect();
+    Ns {
+        names: vec![name],
+        cols: vec![Cols {
+            new_colnames: colnames.iter().flatten().cloned().collect(),
+            colnames,
+            printaliases: false,
+        }],
+        ctes: Vec::new(),
+    }
 }
 
 /// `generate_collation_name`.
@@ -395,23 +466,6 @@ impl<'a, 'b> Dp<'a, 'b> {
         }
     }
 
-    fn var(&mut self, v: &Var) {
-        let cat = self.cat();
-        if self.rel == 0 || v.varno != 1 {
-            self.buf.push_str("???");
-            return;
-        }
-        if v.varattno == 0 {
-            let n = cat.rel(self.rel).map_or("???", |r| r.relname.as_str());
-            self.buf.push_str(&quote(n));
-        } else {
-            let n = cat
-                .attribute(self.rel, v.varattno)
-                .map_or("???", |a| a.attname.as_str());
-            self.buf.push_str(&quote(n));
-        }
-    }
-
     /// `get_func_expr`.
     fn func(&mut self, e: &Expr, f: &FuncExpr, showimplicit: bool) {
         use CoercionForm::*;
@@ -432,6 +486,9 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.coercion(&f.args[0], f.funcresulttype, typmod, e);
             return;
         }
+        if f.funcformat == SqlSyntax && self.func_sql_syntax(e, f) {
+            return;
+        }
         let _ = write!(self.buf, "{}(", self.func_name(f.funcid));
         let n = f.args.len();
         for (i, a) in f.args.iter().enumerate() {
@@ -449,7 +506,9 @@ impl<'a, 'b> Dp<'a, 'b> {
     /// `get_rule_expr`.
     fn expr(&mut self, e: &Expr, showimplicit: bool) {
         match e {
-            Expr::Var(v) => self.var(v),
+            Expr::Var(v) => {
+                self.variable(v, false);
+            }
             Expr::Const(c) => self.constant(c, 0),
             Expr::Func(f) => self.func(e, f, showimplicit),
             Expr::NamedArg(n) => {
@@ -690,13 +749,18 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.constant_text(&name);
                 self.buf.push(')');
             }
-            // ponytail: no sublinks, aggregates, windows or params in the
-            // relation-level expressions this serves (views: next slice).
-            Expr::Param(_)
-            | Expr::Aggref(_)
-            | Expr::WindowFunc(_)
-            | Expr::SubLink(_)
-            | Expr::SubPlan(_) => self.buf.push_str("???"),
+            Expr::Param(p) => {
+                // get_parameter: only external parameters are named.
+                if p.paramkind == ParamKind::Extern {
+                    let _ = write!(self.buf, "${}", p.paramid);
+                } else {
+                    self.buf.push_str("???");
+                }
+            }
+            Expr::Aggref(a) => self.aggref(a),
+            Expr::WindowFunc(w) => self.window_func(w),
+            Expr::SubLink(s) => self.sublink(e, s),
+            Expr::SubPlan(_) => self.buf.push_str("???"),
         }
     }
 
@@ -715,13 +779,10 @@ impl<'a, 'b> Dp<'a, 'b> {
 
 /// `deparse_expression_pretty` over relation `rel` (0: none).
 pub(crate) fn deparse_expression(io: &IoCx, e: &Expr, rel: Oid, pretty: Pretty) -> String {
-    let mut d = Dp {
-        io,
-        rel,
-        pretty,
-        indent_level: 0,
-        buf: String::new(),
-    };
+    let mut d = Dp::new(io, pretty);
+    if rel != 0 {
+        d.ns.push(relation_ns(io.cat, rel));
+    }
     d.expr(e, false);
     d.buf
 }
@@ -1038,6 +1099,8 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
     Ok(r?.map(|s| Datum::from_bytes(s.as_bytes())))
 }
 
+mod query;
+
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
     use crate::exec::funcs::Native::Scalar;
     Some(match prosrc {
@@ -1085,6 +1148,54 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             let Some(c) = &a[0] else { return Ok(None) };
             let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
             reply(get_constraintdef(cx.io, c.as_oid(), false, p))
+        }),
+        "pg_get_viewdef" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(query::get_viewdef(
+                cx.io,
+                r.as_oid(),
+                Pretty::flags(false),
+                0,
+            ))
+        }),
+        "pg_get_viewdef_ext" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
+            reply(query::get_viewdef(cx.io, r.as_oid(), p, 0))
+        }),
+        "pg_get_viewdef_wrap" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            let wrap = a[1].as_ref().map_or(0, |d| d.as_i32());
+            reply(query::get_viewdef(
+                cx.io,
+                r.as_oid(),
+                Pretty::flags(true),
+                wrap,
+            ))
+        }),
+        "pg_get_viewdef_name" => Scalar(|cx, a| {
+            if a[0].is_none() {
+                return Ok(None);
+            }
+            let id = typeio::regclassin(cx.io, &text(&a[0]))?;
+            reply(query::get_viewdef(cx.io, id, Pretty::flags(false), 0))
+        }),
+        "pg_get_viewdef_name_ext" => Scalar(|cx, a| {
+            if a[0].is_none() {
+                return Ok(None);
+            }
+            let id = typeio::regclassin(cx.io, &text(&a[0]))?;
+            let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
+            reply(query::get_viewdef(cx.io, id, p, 0))
+        }),
+        "pg_get_ruledef" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(query::get_ruledef(cx.io, r.as_oid(), Pretty::flags(false)))
+        }),
+        "pg_get_ruledef_ext" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            let p = Pretty::flags(a[1].as_ref().is_some_and(|d| d.as_bool()));
+            reply(query::get_ruledef(cx.io, r.as_oid(), p))
         }),
         // namespace.c pg_table_is_visible: found by its unqualified name.
         "pg_table_is_visible" => Scalar(|cx, a| {

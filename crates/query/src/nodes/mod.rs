@@ -986,6 +986,9 @@ pub struct Query {
     pub window_clause: Vec<WindowClause>,
     /// INSERT ... ON CONFLICT.
     pub on_conflict: Option<Box<OnConflictExpr>>,
+    /// 1-based indexes of the LATERAL range table entries (read from a
+    /// stored tree, for the deparser; analysis doesn't track it yet).
+    pub lateral: Vec<usize>,
 }
 
 /// `OnConflictAction` (DO SELECT isn't supported).

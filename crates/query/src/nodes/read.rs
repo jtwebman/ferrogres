@@ -704,7 +704,7 @@ pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
 /// A range table entry as read: `RTE_GROUP` ones are replaced by their
 /// expressions before `query` returns.
 enum ReadRte {
-    Rte(RangeTblEntry),
+    Rte(RangeTblEntry, bool),
     Group(Vec<Expr>),
 }
 
@@ -938,13 +938,13 @@ impl Reader<'_> {
             }
             _ => return Err(unsupported("rtekind", "0, 1, 2, 3, 5, 6 or 9")),
         };
-        self.boolean("lateral")?;
+        let lateral = self.boolean("lateral")?;
         self.boolean("inFromCl")?;
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
         Ok(match group {
             Some(g) => ReadRte::Group(g),
-            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }),
+            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }, lateral),
         })
     }
 
@@ -1214,7 +1214,12 @@ impl Reader<'_> {
         let mut group = None;
         for (i, r) in rtable.into_iter().enumerate() {
             match r {
-                ReadRte::Rte(rte) => q.rtable.push(rte),
+                ReadRte::Rte(rte, lateral) => {
+                    q.rtable.push(rte);
+                    if lateral {
+                        q.lateral.push(i + 1);
+                    }
+                }
                 ReadRte::Group(exprs) => {
                     group = Some((i + 1, exprs));
                     q.rtable.push(RangeTblEntry {
