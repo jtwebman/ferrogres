@@ -121,6 +121,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .collect();
             Ok(Some(catalog::make_array(NAME, 1, &names, 64, b'c')))
         }),
+        "pg_get_userbyid" => Scalar(|cx, a| {
+            let oid = a[0].as_ref().unwrap().as_oid();
+            Ok(Some(match cx.io.cat.authid(oid) {
+                Some(r) => name(&r.rolname),
+                None => name(&format!("unknown (OID={oid})")),
+            }))
+        }),
         "pgsql_version" => Scalar(|_, _| Ok(Some(text(version().into_bytes())))),
         "pg_backend_pid" => Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid)))),
         "pg_input_is_valid" => Scalar(|cx, a| {

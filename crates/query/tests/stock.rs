@@ -387,6 +387,7 @@ const QUERIES: &[&str] = &[
     "select random(0, 'Inf'::numeric)",
     "select setseed(0.1), random_normal(), random_normal(10, 0)",
     "select pg_backend_pid() > 0",
+    "select pg_get_userbyid(10), pg_get_userbyid(1)",
     "select version() like 'PostgreSQL 19.0 on %'",
 ];
 
