@@ -18,7 +18,7 @@ pid=$!
 trap 'kill -INT $pid 2>/dev/null; wait $pid 2>/dev/null || true' EXIT
 i=0; until [ -S "$sock/.s.PGSQL.$port" ]; do i=$((i+1)); [ $i -gt 100 ] && { echo "ferrogres did not start"; exit 1; }; sleep 0.1; done
 export PG_ABS_SRCDIR="$regress" PG_ABS_BUILDDIR="$out" PG_LIBDIR="$build/pg/src/test/regress" PG_DLSUFFIX=.dylib
-export PGTZ=PST8PDT PGDATESTYLE='Postgres, MDY' PGOPTIONS='-c intervalstyle=postgres_verbose'
+export PGTZ=America/Los_Angeles PGDATESTYLE='Postgres, MDY' PGOPTIONS='-c intervalstyle=postgres_verbose'
 python3 - "$bin/psql" "$sock" "$port" "$regress" "$out" <<'PY'
 import os, subprocess, sys
 psql, sock, port, regress, out = sys.argv[1:]

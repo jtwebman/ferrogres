@@ -2333,6 +2333,7 @@ pub(crate) fn run_call(
             superuser: ctx.superuser,
             xact: ctx.xact,
             read_only: ctx.read_only,
+            cancel: ctx.cancel,
         }),
     };
     let mut ecx = ExecCx::new(

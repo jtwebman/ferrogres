@@ -182,6 +182,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         sql,
         params: None,
     };
+    crate::analyze::take_warnings();
     let mut notices = Vec::new();
     let n = &mut notices;
     let (tag, catalog) = match stmt {
@@ -198,6 +199,20 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         }
         _ => unreachable!(),
     };
+    // Typmod WARNINGs; CREATE TABLE resolves each column type twice
+    // (transformColumnDefinition, then DefineRelation without a position).
+    let warnings = crate::analyze::take_warnings();
+    if matches!(stmt, Stmt::Create(_)) {
+        let again = warnings.iter().cloned().map(|mut w| {
+            w.position = None;
+            w
+        });
+        let again: Vec<_> = again.collect();
+        notices.extend(warnings);
+        notices.extend(again);
+    } else {
+        notices.extend(warnings);
+    }
     Ok(UtilityResult {
         tag,
         catalog,

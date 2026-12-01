@@ -320,9 +320,16 @@ pub struct Prepared {
     /// What the statement needs permission for (checked at execution).
     perms: aclchk::Perms,
     columns: Option<Vec<Column>>,
+    /// WARNINGs from analysis, reported by the first execution.
+    notices: RefCell<Vec<PgError>>,
 }
 
 impl Prepared {
+    /// The analysis WARNINGs not yet reported (stock raises them in Parse).
+    pub fn take_notices(&self) -> Vec<PgError> {
+        self.notices.take()
+    }
+
     /// The RowDescription fields, `None` if it returns no rows.
     pub fn columns(&self) -> Option<&[Column]> {
         self.columns.as_deref()
@@ -354,10 +361,12 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         sql,
         params: None,
     };
+    analyze::take_warnings();
     let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    let warnings = analyze::take_warnings();
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
-    rewrite::rewrite(ctx.catalog, ctx.search_path, &mut query)?;
-    inline::inline_query(ctx.catalog, ctx.search_path, &mut query)?;
+    rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
+    inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
     aclchk::collect_funcs(&query, &mut perms);
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
@@ -391,6 +400,7 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
         plan,
         perms,
         columns,
+        notices: RefCell::new(warnings),
     })
 }
 
@@ -456,6 +466,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             superuser: ctx.superuser,
             xact: ctx.xact,
             read_only: ctx.read_only,
+            cancel: ctx.cancel,
         }),
     };
     let mut cx = exec::ExecCx::new(
@@ -519,7 +530,11 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
         columns: p.columns.clone(),
         rows,
         tag,
-        notices: cx.notices.take(),
+        notices: {
+            let mut n = p.notices.take();
+            n.extend(cx.notices.take());
+            n
+        },
     })
 }
 

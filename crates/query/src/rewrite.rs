@@ -14,9 +14,14 @@ use errors::{Result, error, sqlstate};
 use storage::Oid;
 
 /// `QueryRewrite` for one analyzed statement (in place).
-pub(crate) fn rewrite(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+pub(crate) fn rewrite(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    q: &mut Query,
+) -> Result<()> {
     fire_rir_rules(cat, sp, q, &mut Vec::new())?;
-    crate::inline::inline_query(cat, sp, q)
+    crate::inline::inline_query(cat, sp, dt, q)
 }
 
 /// `fireRIRrules`: expand the views `q` and the queries nested in it read.

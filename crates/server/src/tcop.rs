@@ -530,6 +530,7 @@ impl Session {
             let mut described = false;
             let done = if query::handles(&raw.stmt) {
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                self.notices.extend(p.take_notices());
                 self.with_query_ctx(|ctx| query::check_permissions(&p, ctx))?;
                 self.send_notices(out);
                 if let Some(cols) = p.columns()
@@ -1188,6 +1189,7 @@ impl Session {
             } else if query::handles(&raw.stmt) {
                 // Analysis errors come from Parse, as in stock.
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
+                self.notices.extend(p.take_notices());
                 result = p.columns().map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
             } else if query::utility::handles_utility(&raw.stmt) {

@@ -75,10 +75,8 @@ pub const fn interval_range(t: i32) -> i32 {
     (t >> 16) & 0x7FFF
 }
 
-/// `anytimestamp_typmod_check`.
-// ponytail: the "precision reduced to maximum allowed" WARNING is not
-// reported (no notice channel here); the value is clamped like stock.
-pub fn anytimestamp_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
+/// `anytimestamp_typmod_check`: the precision, plus the WARNING when reduced.
+pub fn anytimestamp_typmod_check(istz: bool, typmod: i32) -> Result<(i32, Option<PgError>)> {
     let tz = if istz { " WITH TIME ZONE" } else { "" };
     if typmod < 0 {
         return Err(error!(
@@ -86,11 +84,22 @@ pub fn anytimestamp_typmod_check(istz: bool, typmod: i32) -> Result<i32> {
             "TIMESTAMP(%d)%s precision must not be negative", typmod, tz
         ));
     }
-    Ok(typmod.min(MAX_TIMESTAMP_PRECISION))
+    if typmod > MAX_TIMESTAMP_PRECISION {
+        let w = errors::report!(
+            Warning,
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "TIMESTAMP(%d)%s precision reduced to maximum allowed, %d",
+            typmod,
+            tz,
+            MAX_TIMESTAMP_PRECISION
+        );
+        return Ok((MAX_TIMESTAMP_PRECISION, Some(w)));
+    }
+    Ok((typmod, None))
 }
 
 /// `timestamptypmodin` / `timestamptztypmodin` given the integer typmods.
-pub fn anytimestamp_typmodin(istz: bool, tl: &[i32]) -> Result<i32> {
+pub fn anytimestamp_typmodin(istz: bool, tl: &[i32]) -> Result<(i32, Option<PgError>)> {
     if tl.len() != 1 {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,

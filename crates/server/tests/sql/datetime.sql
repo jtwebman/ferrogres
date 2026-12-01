@@ -121,3 +121,28 @@ select * from generate_series('2015-07-17'::timestamp, '2015-07-20'::timestamp, 
 select count(*) from generate_series('2015-01-31'::timestamp, '2015-12-31'::timestamp, interval '1 month');
 select generate_series('2015-07-17'::date, '2015-07-19'::date, '1 day');
 -- explain
+select pg_sleep(0.01);
+select pg_sleep(0);
+select pg_sleep('NaN');
+select pg_sleep_for('10 milliseconds');
+select pg_sleep_until(now());
+set statement_timeout = '50ms';
+select pg_sleep(5);
+reset statement_timeout;
+set datestyle = 'DMY';
+create function dtlit() returns date as $$ select '03/04/2020'::date $$ language sql;
+select dtlit();
+create function dtlit2() returns text as $$ begin return '03/04/2020'::date::text; end $$ language plpgsql;
+select dtlit2();
+reset datestyle;
+select dtlit();
+create function voidf1() returns void as 'select 1' language sql;
+select voidf1();
+create function voidf2() returns void as 'select pg_sleep(0)' language sql;
+select voidf2();
+select '12:00'::time(7);
+select '2020-01-01'::timestamp(9);
+select '2020-01-01'::timestamptz(8);
+select '12:00'::timetz(10);
+create table tw (a time(8), b timestamp(7));
+select cast('12:00' as time(7));

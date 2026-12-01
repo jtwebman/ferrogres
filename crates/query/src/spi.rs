@@ -217,6 +217,7 @@ impl<'a> Spi<'a> {
                 superuser: ctx.superuser,
                 xact: ctx.xact,
                 read_only: ctx.read_only,
+                cancel: ctx.cancel,
             },
             cancel: ctx.cancel,
             snapshot: RefCell::new(ctx.snapshot.clone()),
@@ -316,7 +317,7 @@ impl<'a> Spi<'a> {
         }
         let mut query = crate::analyze::analyze(&cx, &raw.stmt)?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::rewrite::rewrite(cat, self.sp, &mut query)?;
+        crate::rewrite::rewrite(cat, self.sp, self.dt, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),

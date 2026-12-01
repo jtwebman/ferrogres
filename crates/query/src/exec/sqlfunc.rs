@@ -341,7 +341,7 @@ impl Body {
             }
         }
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::rewrite::rewrite(cat, io.sp, &mut query)?;
+        crate::rewrite::rewrite(cat, io.sp, io.dt, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let p = Rc::new(Prepared {
             planned,
