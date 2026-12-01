@@ -593,7 +593,12 @@ fn chunk_desc() -> [Attr; 3] {
 /// return the external pointer. `data` is the payload, or (`compressed`)
 /// a compressed varlena's bytes after its 4-byte header (`va_tcinfo` and
 /// the compressed data).
-fn save_datum(x: &Transaction, t: &ToastRelAndIndex, data: &[u8], compressed: bool) -> Result<Vec<u8>> {
+fn save_datum(
+    x: &Transaction,
+    t: &ToastRelAndIndex,
+    data: &[u8],
+    compressed: bool,
+) -> Result<Vec<u8>> {
     let c = x.cluster();
     let (rawsize, extinfo) = if compressed {
         let tcinfo = u32::from_le_bytes(data[..4].try_into().unwrap());
@@ -650,14 +655,19 @@ pub(crate) fn toast_tuple(
 ) -> Result<Vec<u8>> {
     let tgt = target(x, rel, desc.len())?;
     let has_nulls = values.iter().any(Option::is_none);
-    let hoff = (HEADER_LEN + if has_nulls { desc.len().div_ceil(8) } else { 0 }).next_multiple_of(8);
+    let hoff =
+        (HEADER_LEN + if has_nulls { desc.len().div_ceil(8) } else { 0 }).next_multiple_of(8);
     // toast_tuple_init
     let mut cols: Vec<Col> = desc
         .iter()
         .zip(values)
         .map(|(a, v)| match v {
             Some(v) if a.len == -1 => Col {
-                flags: if a.storage == b'p' { TOASTCOL_IGNORE } else { 0 },
+                flags: if a.storage == b'p' {
+                    TOASTCOL_IGNORE
+                } else {
+                    0
+                },
                 size: v.as_bytes().len() + 4,
                 cell: Cell::Plain,
             },

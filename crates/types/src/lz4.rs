@@ -246,95 +246,6 @@ fn generic(src: &[u8], output_size: usize, partial: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A tiny compressor for tests: literals, then one match, then the
-    /// mandatory trailing literals.
-    fn seq(lits: &[u8], offset: u16, mlen: usize) -> Vec<u8> {
-        let mut v = Vec::new();
-        let ll = lits.len().min(15) as u8;
-        let ml = (mlen - 4).min(15) as u8;
-        v.push(ll << 4 | ml);
-        if lits.len() >= 15 {
-            let mut n = lits.len() - 15;
-            while n >= 255 {
-                v.push(255);
-                n -= 255;
-            }
-            v.push(n as u8);
-        }
-        v.extend_from_slice(lits);
-        v.extend_from_slice(&offset.to_le_bytes());
-        if mlen - 4 >= 15 {
-            let mut n = mlen - 4 - 15;
-            while n >= 255 {
-                v.push(255);
-                n -= 255;
-            }
-            v.push(n as u8);
-        }
-        v
-    }
-
-    fn last(lits: &[u8]) -> Vec<u8> {
-        let mut v = vec![(lits.len().min(15) as u8) << 4];
-        if lits.len() >= 15 {
-            let mut n = lits.len() - 15;
-            while n >= 255 {
-                v.push(255);
-                n -= 255;
-            }
-            v.push(n as u8);
-        }
-        v.extend_from_slice(lits);
-        v
-    }
-
-    #[test]
-    fn decodes() {
-        // "abcd" + 100-byte overlapping match + 12 literals.
-        let mut src = seq(b"abcd", 4, 100);
-        src.extend(last(b"0123456789AB"));
-        let mut want = b"abcd".repeat(26);
-        want.extend_from_slice(b"0123456789AB");
-        assert_eq!(decompress_safe(&src, want.len()).unwrap(), want);
-        // More capacity: same bytes (liblz4 returns the decoded size).
-        assert_eq!(decompress_safe(&src, 1000).unwrap(), want);
-        // Less: an error, but partial decoding stops there.
-        assert!(decompress_safe(&src, 50).is_none());
-        assert_eq!(
-            decompress_safe_partial(&src, 50, 1000).unwrap(),
-            &want[..50]
-        );
-        // Long literal runs.
-        let lits: Vec<u8> = (0..600u32).map(|i| (i * 7) as u8).collect();
-        assert_eq!(decompress_safe(&last(&lits), 600).unwrap(), lits);
-        assert_eq!(decompress_safe(&[0], 0).unwrap(), b"");
-        assert!(decompress_safe(&[], 10).is_none());
-    }
-
-    #[test]
-    fn corrupt() {
-        // Offset before the start.
-        let mut src = seq(b"abcd", 9, 4);
-        src.extend(last(b"0123456789AB"));
-        assert!(decompress_safe(&src, 20).is_none());
-        // A match too close to the end.
-        let mut src = seq(b"abcd", 4, 8);
-        src.extend(last(b""));
-        assert!(decompress_safe(&src, 12).is_none());
-        // Truncated anywhere: never panics.
-        let mut src = seq(b"abcdefgh", 8, 300);
-        src.extend(last(&[b'z'; 40]));
-        for n in 0..src.len() {
-            let _ = decompress_safe(&src[..n], 400);
-            let _ = decompress_safe_partial(&src[..n], 200, 400);
-        }
-    }
-}
-
 /// `LZ4_compress_default(src, dst, src.len(), LZ4_compressBound)`: the
 /// fast-scan block compressor (lib/lz4.c `LZ4_compress_generic`, no
 /// dictionary, acceleration 1, hash4 for the 16-bit table, hash5 for the 32-bit one), step for step so the bytes
@@ -489,4 +400,93 @@ pub fn compress_default(src: &[u8]) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(&src[anchor..]);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tiny compressor for tests: literals, then one match, then the
+    /// mandatory trailing literals.
+    fn seq(lits: &[u8], offset: u16, mlen: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        let ll = lits.len().min(15) as u8;
+        let ml = (mlen - 4).min(15) as u8;
+        v.push(ll << 4 | ml);
+        if lits.len() >= 15 {
+            let mut n = lits.len() - 15;
+            while n >= 255 {
+                v.push(255);
+                n -= 255;
+            }
+            v.push(n as u8);
+        }
+        v.extend_from_slice(lits);
+        v.extend_from_slice(&offset.to_le_bytes());
+        if mlen - 4 >= 15 {
+            let mut n = mlen - 4 - 15;
+            while n >= 255 {
+                v.push(255);
+                n -= 255;
+            }
+            v.push(n as u8);
+        }
+        v
+    }
+
+    fn last(lits: &[u8]) -> Vec<u8> {
+        let mut v = vec![(lits.len().min(15) as u8) << 4];
+        if lits.len() >= 15 {
+            let mut n = lits.len() - 15;
+            while n >= 255 {
+                v.push(255);
+                n -= 255;
+            }
+            v.push(n as u8);
+        }
+        v.extend_from_slice(lits);
+        v
+    }
+
+    #[test]
+    fn decodes() {
+        // "abcd" + 100-byte overlapping match + 12 literals.
+        let mut src = seq(b"abcd", 4, 100);
+        src.extend(last(b"0123456789AB"));
+        let mut want = b"abcd".repeat(26);
+        want.extend_from_slice(b"0123456789AB");
+        assert_eq!(decompress_safe(&src, want.len()).unwrap(), want);
+        // More capacity: same bytes (liblz4 returns the decoded size).
+        assert_eq!(decompress_safe(&src, 1000).unwrap(), want);
+        // Less: an error, but partial decoding stops there.
+        assert!(decompress_safe(&src, 50).is_none());
+        assert_eq!(
+            decompress_safe_partial(&src, 50, 1000).unwrap(),
+            &want[..50]
+        );
+        // Long literal runs.
+        let lits: Vec<u8> = (0..600u32).map(|i| (i * 7) as u8).collect();
+        assert_eq!(decompress_safe(&last(&lits), 600).unwrap(), lits);
+        assert_eq!(decompress_safe(&[0], 0).unwrap(), b"");
+        assert!(decompress_safe(&[], 10).is_none());
+    }
+
+    #[test]
+    fn corrupt() {
+        // Offset before the start.
+        let mut src = seq(b"abcd", 9, 4);
+        src.extend(last(b"0123456789AB"));
+        assert!(decompress_safe(&src, 20).is_none());
+        // A match too close to the end.
+        let mut src = seq(b"abcd", 4, 8);
+        src.extend(last(b""));
+        assert!(decompress_safe(&src, 12).is_none());
+        // Truncated anywhere: never panics.
+        let mut src = seq(b"abcdefgh", 8, 300);
+        src.extend(last(&[b'z'; 40]));
+        for n in 0..src.len() {
+            let _ = decompress_safe(&src[..n], 400);
+            let _ = decompress_safe_partial(&src[..n], 200, 400);
+        }
+    }
 }

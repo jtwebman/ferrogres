@@ -56,7 +56,14 @@ impl Stock {
             .join(format!("storage-toastw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         run(Command::new(bin.join("initdb"))
-            .args(["-U", "postgres", "--auth=trust", "--no-sync", "--no-instructions", "-D"])
+            .args([
+                "-U",
+                "postgres",
+                "--auth=trust",
+                "--no-sync",
+                "--no-instructions",
+                "-D",
+            ])
             .arg(&dir));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -119,7 +126,11 @@ fn noise(seed: u64, n: usize) -> String {
 
 /// Text-like, compressible but not trivially so.
 fn words(n: usize) -> String {
-    (1..).map(|k: u64| format!("{:x} ", k * 2654435761 % 100_003)).take(n / 4).collect::<String>().repeat(8)
+    (1..)
+        .map(|k: u64| format!("{:x} ", k * 2654435761 % 100_003))
+        .take(n / 4)
+        .collect::<String>()
+        .repeat(8)
 }
 
 /// (id, a pglz, b lz4, c external, d main, e lz4 default-ish); `None` = NULL.
@@ -129,19 +140,58 @@ fn rows() -> Vec<Row> {
     let s = |v: String| Some(v);
     vec![
         // compressible everywhere, one incompressible
-        (1, [s("abcdefghij".repeat(1000)), s("abcdefghij".repeat(1000)), s(words(21000)), s(words(3000)), s(noise(1, 5000))]),
+        (
+            1,
+            [
+                s("abcdefghij".repeat(1000)),
+                s("abcdefghij".repeat(1000)),
+                s(words(21000)),
+                s(words(3000)),
+                s(noise(1, 5000)),
+            ],
+        ),
         // one big incompressible value among small ones
-        (2, [s(noise(2, 30000)), s("small".into()), s("small".into()), s("small".into()), s("small".into())]),
+        (
+            2,
+            [
+                s(noise(2, 30000)),
+                s("small".into()),
+                s("small".into()),
+                s("small".into()),
+                s("small".into()),
+            ],
+        ),
         // all big, a NULL in the middle (null bitmap changes the header size)
-        (3, [s(words(70000)), s(words(70000)), None, s(words(9000)), s(words(60000))]),
+        (
+            3,
+            [
+                s(words(70000)),
+                s(words(70000)),
+                None,
+                s(words(9000)),
+                s(words(60000)),
+            ],
+        ),
         // a MAIN value that must go out of line only as a last resort
-        (4, [s(noise(4, 3000)), s(noise(5, 3000)), s(noise(6, 3000)), s(noise(7, 12000)), s(noise(8, 1500))]),
+        (
+            4,
+            [
+                s(noise(4, 3000)),
+                s(noise(5, 3000)),
+                s(noise(6, 3000)),
+                s(noise(7, 12000)),
+                s(noise(8, 1500)),
+            ],
+        ),
         // just over the threshold, compressible
         (5, [s("xy".repeat(1100)), None, None, None, None]),
         // short
         (6, [s("tiny".into()), None, None, None, None]),
         // 4 MB: many chunks
-        (7, [s(words(4_000_000)), None, s(noise(9, 400_000)), None, None]),
+        (
+            7,
+            [s(words(4_000_000)), None, s(noise(9, 400_000)), None, None],
+        ),
     ]
 }
 
@@ -184,9 +234,8 @@ fn stock_reads_our_toast_writes() {
     s.start();
     s.psql(&format!("create table tt {}", SETUP.replace("TT", "tt")));
     s.psql(&format!("create table rf {}", SETUP.replace("TT", "rf")));
-    let info = s.psql(
-        "select c.oid, c.relfilenode, c.reltoastrelid from pg_class c where relname = 'tt'",
-    );
+    let info =
+        s.psql("select c.oid, c.relfilenode, c.reltoastrelid from pg_class c where relname = 'tt'");
     let ids: Vec<u32> = info.trim().split('|').map(|v| v.parse().unwrap()).collect();
     let attrs = s.psql(
         "select attname, atttypid, attlen, attbyval, attalign, attstorage from pg_attribute \
@@ -214,17 +263,33 @@ fn stock_reads_our_toast_writes() {
     let new_a = words(50000);
     s.psql(&format!("update rf set a = '{new_a}' where id = 2"));
     s.psql("delete from rf where id = 3");
-    let db: u32 = s.psql("select oid from pg_database where datname = 'postgres'").trim().parse().unwrap();
+    let db: u32 = s
+        .psql("select oid from pg_database where datname = 'postgres'")
+        .trim()
+        .parse()
+        .unwrap();
     s.stop();
 
     // Ours.
     let c = Arc::new(Cluster::open(&s.dir).unwrap());
     let loc = c
-        .locator(Some(Db { oid: db, tablespace: 1663 }), ids[0], "tt", ids[1], 0)
+        .locator(
+            Some(Db {
+                oid: db,
+                tablespace: 1663,
+            }),
+            ids[0],
+            "tt",
+            ids[1],
+            0,
+        )
         .unwrap();
     let datum_row = |id: i32, v: &[Option<String>; 5]| -> Vec<Option<Datum>> {
         let mut out = vec![Some(Datum::from_i32(id))];
-        out.extend(v.iter().map(|s| s.as_ref().map(|s| Datum::from_bytes(s.as_bytes()))));
+        out.extend(
+            v.iter()
+                .map(|s| s.as_ref().map(|s| Datum::from_bytes(s.as_bytes()))),
+        );
         out
     };
     let x = Transaction::start(&c);
@@ -248,7 +313,9 @@ fn stock_reads_our_toast_writes() {
             v[1] = Some(Datum::from_bytes(new_a.as_bytes()));
             heapam::update(&x, loc, *tid, &desc, &v).unwrap().unwrap();
         } else if id == 3 {
-            heapam::delete_toasted(&x, loc, *tid, &desc).unwrap().unwrap();
+            heapam::delete_toasted(&x, loc, *tid, &desc)
+                .unwrap()
+                .unwrap();
         }
     }
     x.commit().unwrap();
@@ -263,7 +330,11 @@ fn stock_reads_our_toast_writes() {
         let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
         for i in 0..w.len().max(g.len()) {
             if w.get(i) != g.get(i) {
-                eprintln!("line {i}:\n  stock: {:?}\n  ours:  {:?}", w.get(i), g.get(i));
+                eprintln!(
+                    "line {i}:\n  stock: {:?}\n  ours:  {:?}",
+                    w.get(i),
+                    g.get(i)
+                );
             }
         }
         panic!("TOAST contents differ from stock's");

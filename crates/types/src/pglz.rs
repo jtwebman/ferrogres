@@ -194,7 +194,7 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
             ents[head].prev = m;
             start[hindex] = m as u16;
             hist_next += 1;
-            if hist_next >= PGLZ_HISTORY_SIZE + 1 {
+            if hist_next > PGLZ_HISTORY_SIZE {
                 hist_next = 1;
                 recycle = true;
             }
@@ -254,7 +254,11 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
             ctrlb |= ctrl as u8;
             ctrl <<= 1;
             if len > 17 {
-                out.extend_from_slice(&[(((off & 0xf00) >> 4) | 0x0f) as u8, off as u8, (len - 18) as u8]);
+                out.extend_from_slice(&[
+                    (((off & 0xf00) >> 4) | 0x0f) as u8,
+                    off as u8,
+                    (len - 18) as u8,
+                ]);
             } else {
                 out.extend_from_slice(&[(((off & 0xf00) >> 4) | (len - 3)) as u8, off as u8]);
             }
@@ -283,7 +287,9 @@ mod compress_tests {
 
     #[test]
     fn round_trip() {
-        let v: Vec<u8> = (0..20000u32).map(|i| (i * i / 7 % 13) as u8 + b'a').collect();
+        let v: Vec<u8> = (0..20000u32)
+            .map(|i| (i * i / 7 % 13) as u8 + b'a')
+            .collect();
         let c = compress(&v).unwrap();
         assert_eq!(decompress(&c, v.len(), true).unwrap(), v);
         assert!(compress(b"short").is_none());
