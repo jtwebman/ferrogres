@@ -143,6 +143,15 @@ fn token(s: &mut Out, t: &str) {
     }
 }
 
+/// `_outString`: a String node.
+fn string_node(s: &mut Out, t: &str) {
+    s.push('"');
+    if !t.is_empty() {
+        token(s, t);
+    }
+    s.push('"');
+}
+
 fn b(v: bool) -> &'static str {
     if v { "true" } else { "false" }
 }
@@ -541,7 +550,7 @@ fn node(s: &mut Out, e: &Expr) {
         Expr::JsonExpr(j) => {
             w!("{{JSONEXPR :op {} :column_name ", j.op as i32);
             match &j.column_name {
-                Some(c) => s.push_str(&c.replace(' ', "\\ ")),
+                Some(c) => token(s, c),
                 None => s.push_str("<>"),
             }
             s.push_str(" :formatted_expr ");
@@ -559,7 +568,7 @@ fn node(s: &mut Out, e: &Expr) {
                     if i > 0 {
                         s.push(' ');
                     }
-                    s.push_str(&format!("\"{n}\""));
+                    string_node(s, n);
                 }
                 s.push(')');
             }
@@ -743,15 +752,7 @@ fn alias(s: &mut Out, a: &Alias) {
             if i > 0 {
                 s.push(' ');
             }
-            // String nodes print quoted (`outNode` of a String).
-            s.push('"');
-            for ch in c.chars() {
-                if ch == '"' || ch == '\\' {
-                    s.push('\\');
-                }
-                s.push(ch);
-            }
-            s.push('"');
+            string_node(s, c);
         }
         s.push(')');
     }
@@ -759,6 +760,54 @@ fn alias(s: &mut Out, a: &Alias) {
 }
 
 /// An integer or OID list (`(i 1 2)`, `(o 25)`), `<>` if empty.
+fn json_table_plan(s: &mut Out, p: &JsonTablePlan) {
+    match p {
+        JsonTablePlan::PathScan(c) => {
+            s.push_str("{JSONTABLEPATHSCAN :path {JSONTABLEPATH :value ");
+            node(s, &Expr::Const(c.path.clone()));
+            s.push_str(" :name ");
+            token(s, &c.name);
+            let _ = write!(s, "}} :errorOnError {} :child ", c.error_on_error);
+            match &c.child {
+                Some(ch) => json_table_plan(s, ch),
+                None => s.push_str("<>"),
+            }
+            let _ = write!(s, " :colMin {} :colMax {}}}", c.col_min, c.col_max);
+        }
+        JsonTablePlan::SiblingJoin(l, r) => {
+            s.push_str("{JSONTABLESIBLINGJOIN :lplan ");
+            json_table_plan(s, l);
+            s.push_str(" :rplan ");
+            json_table_plan(s, r);
+            s.push('}');
+        }
+    }
+}
+
+/// `_outTableFunc` for JSON_TABLE.
+fn table_func(s: &mut Out, tf: &TableFunc) {
+    s.push_str("{TABLEFUNC :functype 1 :ns_uris <> :ns_names <> :docexpr ");
+    node(s, &tf.docexpr);
+    s.push_str(" :rowexpr <> :colnames ");
+    list(s, &tf.colnames, |s, n| string_node(s, n));
+    s.push_str(" :coltypes ");
+    oids(s, 'o', &tf.coltypes);
+    s.push_str(" :coltypmods ");
+    oids(s, 'i', &tf.coltypmods);
+    s.push_str(" :colcollations ");
+    oids(s, 'o', &tf.colcollations);
+    s.push_str(" :colexprs <> :coldefexprs <> :colvalexprs ");
+    list(s, &tf.colvalexprs, |s, e| opt(s, e.as_ref()));
+    s.push_str(" :passingvalexprs ");
+    match &tf.docexpr {
+        Expr::JsonExpr(j) => list(s, &j.passing_values, node),
+        _ => s.push_str("<>"),
+    }
+    s.push_str(" :notnulls (b) :plan ");
+    json_table_plan(s, &tf.plan);
+    s.push_str(" :ordinalitycol -1 :location -1}");
+}
+
 fn oids<T: std::fmt::Display>(s: &mut Out, tag: char, l: &[T]) {
     if l.is_empty() {
         s.push_str("<>");
@@ -1235,6 +1284,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     });
                     w!(" :funcordinality {}", b(*ordinality));
                 }
+                RteKind::TableFunc(tf) => {
+                    s.push_str(" :rtekind 4 :tablefunc ");
+                    *s.levels.last_mut().unwrap() = Vec::new();
+                    table_func(s, tf);
+                }
                 RteKind::Values {
                     lists,
                     coltypes,
@@ -1283,8 +1337,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     oids(s, 'o', co);
                 }
             }
+            let lateral = matches!(&rte.kind, RteKind::TableFunc(tf) if tf.lateral);
             w!(
-                " :lateral false :inFromCl {} :securityQuals <>}}",
+                " :lateral {} :inFromCl {} :securityQuals <>}}",
+                b(lateral),
                 b(in_from)
             );
         }

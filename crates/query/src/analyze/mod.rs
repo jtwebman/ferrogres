@@ -31,6 +31,7 @@ pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;
 mod func;
 mod identity;
+mod jsontable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;

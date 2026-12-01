@@ -726,6 +726,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             // A function reading earlier FROM items (LATERAL) runs per row of
             // the join so far.
             if let JoinNode::Rel(rti) = n
+                && let RteKind::TableFunc(tf) = &q.rte(*rti).kind
+                && tf.is_lateral()
+            {
+                child = Some(Plan::TableFuncScan {
+                    scanrelid: *rti,
+                    tf: tf.clone(),
+                    qual: p.pushed.remove(rti).unwrap_or_default(),
+                    child: child.map(Box::new),
+                });
+                continue;
+            }
+            if let JoinNode::Rel(rti) = n
                 && let RteKind::Function { functions, .. } = &q.rte(*rti).kind
                 && functions
                     .iter()
@@ -2358,6 +2370,50 @@ impl Planner<'_, '_> {
                         qual,
                     },
                     CtePlan::Inline(_) => unreachable!("inlined CTE reference"),
+                },
+                RteKind::TableFunc(tf) if tf.is_lateral() => {
+                    // The columns it reads become parameters of the nested
+                    // loop above (as for a LATERAL subquery).
+                    let mut tf = tf.clone();
+                    let mut params: Vec<(usize, Expr)> = Vec::new();
+                    let g = &mut *self.g;
+                    for e in tf.exprs_mut() {
+                        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
+                            if v.varlevelsup != 0 || depth != 0 {
+                                return None;
+                            }
+                            let var = Expr::Var(v.clone());
+                            let id = match params.iter().find(|(_, x)| *x == var) {
+                                Some((id, _)) => *id,
+                                None => {
+                                    let id = g.new_param();
+                                    params.push((id, var.clone()));
+                                    id
+                                }
+                            };
+                            Some(Expr::Param(Param {
+                                paramkind: ParamKind::Exec,
+                                paramid: id,
+                                paramtype: var.typ(),
+                                paramtypmod: var.typmod(),
+                                paramcollid: var.collation(),
+                                location: Loc(-1),
+                            }))
+                        });
+                    }
+                    let plan = Plan::TableFuncScan {
+                        scanrelid: rti,
+                        tf,
+                        qual,
+                        child: None,
+                    };
+                    return Ok((plan, params));
+                }
+                RteKind::TableFunc(tf) => Plan::TableFuncScan {
+                    scanrelid: rti,
+                    tf: tf.clone(),
+                    qual,
+                    child: None,
                 },
                 RteKind::Function { functions, .. }
                     if functions

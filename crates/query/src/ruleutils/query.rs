@@ -127,6 +127,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             c.printaliases = match &rte.kind {
                 RteKind::Relation { .. } => changed,
                 RteKind::Function { .. } => true,
+                RteKind::TableFunc(_) => false,
                 _ if rte.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) => true,
                 _ => changed,
             };
@@ -807,7 +808,9 @@ impl<'a, 'b> Dp<'a, 'b> {
         match n {
             JoinNode::Rel(varno) => {
                 let rte = &q.rtable[*varno - 1];
-                if q.lateral.contains(varno) {
+                if q.lateral.contains(varno)
+                    || matches!(&rte.kind, RteKind::TableFunc(tf) if tf.lateral)
+                {
                     self.buf.push_str("LATERAL ");
                 }
                 match &rte.kind {
@@ -862,6 +865,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                             self.buf.push_str(" WITH ORDINALITY");
                         }
                     }
+                    RteKind::TableFunc(tf) => self.json_table(tf),
                     RteKind::Values { lists, .. } => {
                         self.buf.push('(');
                         self.values_def(lists);
@@ -929,7 +933,10 @@ impl<'a, 'b> Dp<'a, 'b> {
         } else {
             match &rte.kind {
                 RteKind::Relation { relid, .. } => refname != self.rel_name(*relid),
-                RteKind::Function { .. } | RteKind::Subquery(_) | RteKind::Values { .. } => true,
+                RteKind::Function { .. }
+                | RteKind::TableFunc(_)
+                | RteKind::Subquery(_)
+                | RteKind::Values { .. } => true,
                 RteKind::Cte { ctename, .. } => refname != *ctename,
                 RteKind::Join { .. } => false,
             }

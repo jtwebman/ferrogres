@@ -483,6 +483,8 @@ SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::char(3) AS c),
 SELECT JSON_VALUE(jsonb 'null', '$c' PASSING 'abc'::name AS c);
 SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'abc'::queryfuncs_text AS c);
 SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'ab'::queryfuncs_char3 AS c);
+SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' PASSING 'abc'::char(3) AS c
+  COLUMNS (v text PATH '$c'));
 DROP DOMAIN queryfuncs_text;
 DROP DOMAIN queryfuncs_char3;
 

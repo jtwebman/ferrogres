@@ -155,9 +155,9 @@ impl ParseState<'_> {
                 fn valid(e: &Expr) -> bool {
                     match e {
                         Expr::Const(_) | Expr::Func(_) | Expr::Op(_) => true,
+                        Expr::ArrayCoerce(a) => valid(&a.arg),
                         Expr::CoerceViaIO(_)
                         | Expr::CoerceToDomain(_)
-                        | Expr::ArrayCoerce(_)
                         | Expr::Relabel(_)
                         | Expr::Collate(_) => e.children().into_iter().all(valid),
                         _ => false,
@@ -288,6 +288,15 @@ impl ParseState<'_> {
 
     /// `transformJsonFuncExpr`.
     pub(super) fn transform_json_func_expr(&mut self, func: &ast::JsonFuncExpr) -> Result<Expr> {
+        self.transform_json_func_expr_ctx(func, None)
+    }
+
+    /// With `ctx`, the already transformed context item (JSON_TABLE's row pattern).
+    pub(super) fn transform_json_func_expr_ctx(
+        &mut self,
+        func: &ast::JsonFuncExpr,
+        ctx: Option<Expr>,
+    ) -> Result<Expr> {
         let (func_name, default_format) = match func.op {
             Op::Exists => ("JSON_EXISTS", Ft::Default),
             Op::Query => ("JSON_QUERY", Ft::Jsonb),
@@ -325,13 +334,16 @@ impl ParseState<'_> {
         }
         self.check_json_behaviors(func)?;
 
-        let formatted_expr = self.transform_json_value_expr(
-            func_name,
-            &func.context_item,
-            default_format,
-            JSONB,
-            false,
-        )?;
+        let formatted_expr = match ctx {
+            Some(e) => e,
+            None => self.transform_json_value_expr(
+                func_name,
+                &func.context_item,
+                default_format,
+                JSONB,
+                false,
+            )?,
+        };
         let path_spec = self.transform_expr(&func.pathspec)?;
         let pathspec_type = path_spec.typ();
         let pathspec_loc = path_spec.location();
@@ -360,7 +372,7 @@ impl ParseState<'_> {
 
         let mut returning = self.transform_json_output(func.output.as_ref(), false)?;
         let typcoll = |s: &Self, t| s.cx.cat.typ(t).map_or(0, |t| t.typcollation);
-        let mut collation = 0;
+        let collation;
         let mut use_io = false;
         let mut use_json = false;
         let mut omit_quotes = false;
@@ -375,6 +387,7 @@ impl ParseState<'_> {
                 if returning.typid != BOOL {
                     use_json = true;
                 }
+                collation = typcoll(self, returning.typid);
                 on_empty = None;
                 on_error =
                     self.transform_json_behavior(0, func.on_error.as_ref(), B::False, &returning)?;
@@ -438,7 +451,20 @@ impl ParseState<'_> {
                     &returning,
                 )?;
             }
-            Op::Table => unreachable!("JSON_TABLE is not a JsonFuncExpr here"),
+            Op::Table => {
+                if returning.typid == 0 {
+                    returning.typid = formatted_expr.typ();
+                    returning.typmod = -1;
+                }
+                collation = typcoll(self, returning.typid);
+                on_empty = None;
+                on_error = self.transform_json_behavior(
+                    collation,
+                    func.on_error.as_ref(),
+                    B::EmptyArray,
+                    &returning,
+                )?;
+            }
         }
         let _ = &mut on_empty;
         Ok(Expr::JsonExpr(Box::new(JsonExpr {

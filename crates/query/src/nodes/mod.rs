@@ -1077,6 +1077,8 @@ pub enum RteKind {
         functions: Vec<RangeTblFunction>,
         ordinality: bool,
     },
+    /// JSON_TABLE (`RTE_TABLEFUNC`).
+    TableFunc(Box<TableFunc>),
     /// A reference to WITH query `ctename` of the query `levelsup` levels
     /// up; `self_reference` inside its own recursive term.
     Cte {
@@ -1146,6 +1148,61 @@ pub struct SetOperationStmt {
     pub group_clauses: Vec<SortGroupClause>,
     pub larg_tlist: Vec<Expr>,
     pub rarg_tlist: Vec<Expr>,
+}
+
+/// `TableFunc` for JSON_TABLE. `docexpr` is a `JsonExpr` with op `Table`
+/// (the context item and PASSING arguments); `colvalexprs` has one entry per
+/// column, `None` for FOR ORDINALITY. `passingvalexprs` of stock is
+/// `docexpr`'s `passing_values`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableFunc {
+    pub docexpr: Expr,
+    pub colnames: Vec<String>,
+    pub coltypes: Vec<Oid>,
+    pub coltypmods: Vec<i32>,
+    pub colcollations: Vec<Oid>,
+    pub colvalexprs: Vec<Option<Expr>>,
+    pub plan: JsonTablePlan,
+    /// LATERAL written, or the expressions read other FROM items.
+    pub lateral: bool,
+    pub location: Loc,
+}
+
+/// `JsonTablePlan`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonTablePlan {
+    PathScan(JsonTablePathScan),
+    /// Union of the rows of two sibling NESTED paths.
+    SiblingJoin(Box<JsonTablePlan>, Box<JsonTablePlan>),
+}
+
+/// `JsonTablePathScan`; `path` is a jsonpath `Const`, `col_min..=col_max`
+/// the `colvalexprs` this path computes (-1 for none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonTablePathScan {
+    pub path: Const,
+    pub name: String,
+    pub error_on_error: bool,
+    pub child: Option<Box<JsonTablePlan>>,
+    pub col_min: i32,
+    pub col_max: i32,
+}
+
+impl TableFunc {
+    /// Every expression, for walkers.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.docexpr).chain(self.colvalexprs.iter().flatten())
+    }
+
+    /// Reads columns of other FROM items.
+    pub fn is_lateral(&self) -> bool {
+        self.exprs()
+            .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0))
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        std::iter::once(&mut self.docexpr).chain(self.colvalexprs.iter_mut().flatten())
+    }
 }
 
 /// One function of a [`RteKind::Function`].
@@ -1365,6 +1422,7 @@ impl Query {
                     out.extend(functions.iter().map(|f| &f.funcexpr))
                 }
                 RteKind::Values { lists, .. } => out.extend(lists.iter().flatten()),
+                RteKind::TableFunc(tf) => out.extend(tf.exprs()),
                 _ => {}
             }
         }
@@ -1408,6 +1466,7 @@ impl Query {
                     out.extend(functions.iter_mut().map(|f| &mut f.funcexpr))
                 }
                 RteKind::Values { lists, .. } => out.extend(lists.iter_mut().flatten()),
+                RteKind::TableFunc(tf) => out.extend(tf.exprs_mut()),
                 _ => {}
             }
         }
@@ -1775,6 +1834,14 @@ pub enum Plan {
         qual: Vec<Expr>,
         child: Option<Box<Plan>>,
     },
+    /// JSON_TABLE (nodeTableFuncscan.c). With a `child` (LATERAL references)
+    /// it runs once per child row, like [`Plan::FunctionScan`].
+    TableFuncScan {
+        scanrelid: usize,
+        tf: Box<TableFunc>,
+        qual: Vec<Expr>,
+        child: Option<Box<Plan>>,
+    },
     /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
     /// the child row holds the columns `attnums` (others are NULL).
     /// UPDATE/DELETE: the child row is the whole new (UPDATE) or old
@@ -1920,6 +1987,16 @@ impl Plan {
                 let mut l = child.as_ref().map_or(Vec::new(), |c| c.layout());
                 let n = functions.iter().map(|f| f.colcount).sum::<usize>() + *ordinality as usize;
                 l.extend((1..=n as i16).map(|a| (*scanrelid, a)));
+                l
+            }
+            Plan::TableFuncScan {
+                scanrelid,
+                tf,
+                child,
+                ..
+            } => {
+                let mut l = child.as_ref().map_or(Vec::new(), |c| c.layout());
+                l.extend((1..=tf.colnames.len() as i16).map(|a| (*scanrelid, a)));
                 l
             }
             Plan::Append { apprelid, cols, .. } if *apprelid > 0 => {
