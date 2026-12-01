@@ -1072,10 +1072,14 @@ impl Planner<'_, '_> {
             }
             Some(op.col_types.clone())
         };
+        let nonrec = Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?);
+        let start = self.g.ctes.len();
+        let rec = Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?);
         Ok(Plan::RecursiveUnion {
             wt,
-            nonrec: Box::new(self.set_op_child(&op.larg, &op.larg_tlist)?),
-            rec: Box::new(self.set_op_child(&op.rarg, &op.rarg_tlist)?),
+            nonrec,
+            rec,
+            rec_ctes: start..self.g.ctes.len(),
             distinct,
         })
     }

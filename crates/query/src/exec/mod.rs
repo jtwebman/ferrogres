@@ -204,6 +204,7 @@ pub struct RecursiveUnion<'a> {
     wt: usize,
     nonrec: Option<Node<'a>>,
     rec_plan: Plan,
+    rec_ctes: std::ops::Range<usize>,
     rec: Option<Node<'a>>,
     /// This round's rows: the next round's working table.
     intermediate: Vec<Row>,
@@ -618,11 +619,13 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             wt,
             nonrec,
             rec,
+            rec_ctes,
             distinct,
         } => Node::RecursiveUnion(Box::new(RecursiveUnion {
             wt: *wt,
             nonrec: Some(init(cx, nonrec)?),
             rec_plan: (**rec).clone(),
+            rec_ctes: rec_ctes.clone(),
             rec: None,
             intermediate: Vec::new(),
             seen: distinct.as_ref().map(|t| RowSet::new(cat, t)).transpose()?,
@@ -995,6 +998,9 @@ impl<'a> RecursiveUnion<'a> {
                     }
                     cx.worktables.borrow_mut()[self.wt] =
                         Rc::new(std::mem::take(&mut self.intermediate));
+                    // WITH queries inside the recursive term read the new
+                    // working table.
+                    cx.reset_ctes(self.rec_ctes.clone());
                     self.rec = Some(init(cx, &self.rec_plan)?);
                 }
                 cx.check_cancel()?;

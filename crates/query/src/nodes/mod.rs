@@ -1194,6 +1194,8 @@ pub enum Plan {
         wt: usize,
         nonrec: Box<Plan>,
         rec: Box<Plan>,
+        /// WITH queries planned inside `rec` (their rows reset each round).
+        rec_ctes: std::ops::Range<usize>,
         distinct: Option<Vec<Oid>>,
     },
     Sort {
