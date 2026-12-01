@@ -4,7 +4,8 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
-mode=${1:-}; port=${2:-55432}
+# Default port is derived from the checkout path so parallel worktrees don't collide.
+mode=${1:-}; port=${2:-$((55000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
 cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
 # A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).

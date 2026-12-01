@@ -20,7 +20,7 @@ agent picks up from it, so keep it current.
    tasks instead of half-finishing them. Blocked on a human decision? Put it under
    `## Questions` in `BACKLOG.md` and move on to something else.
 
-At most three agents work at once.
+At most three agents work at once. An agent working a task must not start sub-agents of its own.
 
 ## Code rules
 

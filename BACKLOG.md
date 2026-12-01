@@ -248,7 +248,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: numeric columns round-trip through INSERT/SELECT matching stock.
 
 ### P1-28 types — date/time
-- status: doing (agent p1-datetime)
+- status: done
 - deps: P1-6
 - owns: crates/types (datetime modules)
 - do: date, time, timetz, timestamp, timestamptz, interval (`datetime.c`, `date.c`, `timestamp.c`, `formatting.c` later): input parsing in all DateStyles, output per DateStyle/IntervalStyle, time zones (read `share/timezone` tzdata like stock; `PGTZ`/`TimeZone` guc), arithmetic, `now()`/`CURRENT_*` (transaction start time from the xact), `extract`/`date_part`/`date_trunc`, exact errors. On-disk format = stock (int64 µs, int32 days, interval struct).
@@ -276,7 +276,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: selecting from `pg_tables`, `pg_views`, `pg_settings` matches stock.
 
 ### P1-32 regex — port Spencer's engine
-- status: todo
+- status: doing (agent p1-regex)
 - deps: P1-6
 - owns: crates/regex (new), crates/types (regexp.c SQL functions)
 - do: faithful port of `src/backend/regex` (~9.9k C lines w/o comments): index-based NFA arenas, color map, lazy DFA cache, backtracking only for backrefs, ARE/ERE/BRE flavors, exact error texts; per-session compiled-regex cache (upstream keeps 32); then `regexp.c` (`~`, `~*`, `regexp_match/matches/replace/split_*`, `substring(... similar ...)`). Tests: `src/test/modules/test_regex` cases + random differential runs vs stock. Est. 6–8k Rust lines.
@@ -316,6 +316,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query
 - do: GROUPING SETS/ROLLUP/CUBE + `GROUPING()`, WITHIN GROUP ordered-set and hypothetical-set aggregates (`orderedsetaggs.c`), HashAgg (choice needs the Phase-3 cost model; until then a marked heuristic), grouping on hash-only types.
 - done when: `groupingsets.sql` core cases match stock (with ORDER BY).
+
+### P1-38 query — wire date/time into the session
+- status: todo
+- deps: P1-28, P1-33
+- owns: crates/query, crates/server, crates/guc (check hooks), crates/storage (xact start time)
+- do: the 7 steps from P1-28's note: shared `Arc<TzDb>` + cached `AbbrevTable`s; per-statement `DateTimeConfig` (DateStyle/IntervalStyle/TimeZone, `xact_start` recorded by storage `Transaction`, `stmt_start`) in `QueryCtx`; I/O via `input_with`/`output_with` (also server binary `to_binary`); function lookup order `builtin_full` → `builtin` → `builtin_cx` (catalog builtin map indexes all three); SQLValueFunction via `sql_value_function`; guc check hooks `check_datestyle`/`check_timezone`/`timezone_abbreviations` + `SET TIME ZONE INTERVAL`; interval avg/sum via `IntervalAggState`; timestamp generate_series via the SRF hook.
+- done when: difftest of date/time queries under several DateStyle/TimeZone settings matches stock; `now()` defaults work on INSERT.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -377,6 +384,8 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-28 `types::datetime`: date/time/timetz/timestamp/timestamptz/interval, stock on-disk formats, all 604 tz zones from stock's tzdata, every DateStyle/IntervalStyle. All runnable stmts of date/time/timetz/timestamp/timestamptz/interval/horology .out pass; ~930k randomized cases vs stock, 0 diffs. Registries now: `builtin`, `builtin_cx` (needs DateTimeConfig), `builtin_full` (Option args/result). Wiring into query/server → P1-38. Unimplemented builtins now 2,204.
+- `ferro-regress.sh`/`ferro-direct.sh` default ports now derive from the checkout path (parallel agents collided on 55432).
 - P1-17 aggregates: pg_aggregate loaded; GROUP BY/HAVING/DISTINCT/ORDER BY-in-call/FILTER, functional dependency on PKs, all parse_agg errors except window ones; sorted grouping only (no HashAgg → group order differs from stock without ORDER BY). `aggregates.sql` 85 stmts 0 diffs. Gaps → P1-36 (window), P1-37 (grouping sets, ordered-set, HashAgg); array_agg needs P1-20.
 - P1-4b grammar: **all of gram.y's default parse mode**. Rejected-only-by-us over the whole regress corpus 19,902 → 0; 564 identical syntax errors, 0 mismatched; 52,628/52,644 parse trees identical to stock's `debug_print_raw_parse` dumps (rest = log line-wrapping); ~300k token mutations, 0 error mismatches. Missing: other parse modes (type name, PL/pgSQL expr/assign). AST changes: `DefElem.arg: Option<Node>`, `DropStmt.objects: Vec<Node>`, many new variants/fields (see commit messages). Tools: `tools/stock_check.py`, `tools/tree_check.py`.
 - P1-21 types: +265 builtins (2,939 → 2,674 unimplemented): LIKE/ILIKE/escape, most string fns, bytea type + fns + encode/decode, sha*/crc32c, all float math, hash fns, pg_size_*. `crates/types/BUILTINS_TODO.md` (ranked top 300, regenerate with `rank_builtins.py`). 300k random diff cases vs stock match. `types` depends on `parser` (keyword list for quote_ident). bt*cmp return raw byte difference like stock on macOS. gamma/lgamma/erf skipped (need libm port). Query-side needs → P1-33. Regex → P1-32.

@@ -7,7 +7,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 build=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)/build
 mode=; [ "${1:-}" = --save ] && { mode=save; shift; }
-port=${1:-55433}
+port=${1:-$((56000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 900))}
 bin="$build/pg-install/bin"; regress="$root/upstream/src/test/regress"
 cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/direct-$port"; sock="$build/fsock-$port"; out="$build/direct/$port"
