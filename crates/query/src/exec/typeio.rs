@@ -30,6 +30,8 @@ pub mod oid {
     pub const REGROLE: Oid = 4096;
     pub const REGNAMESPACE: Oid = 4089;
     pub const REGTYPE: Oid = 2206;
+    pub const REGCONFIG: Oid = 3734;
+    pub const REGDICTIONARY: Oid = 3769;
     pub const PG_LSN: Oid = 3220;
     pub const XID8: Oid = 5069;
     pub const VOID: Oid = 2278;
@@ -93,6 +95,7 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     }
     match typ {
         REGCLASS => regclassin(cx, s).map(Datum::from_oid),
+        REGCONFIG | REGDICTIONARY => regtsin(cx, typ, s).map(Datum::from_oid),
         REGTYPE => regtypein(cx, s).map(Datum::from_oid),
         REGROLE | REGNAMESPACE => {
             if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
@@ -182,6 +185,7 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         OIDVECTOR => vector(d, types::typoid::OID, 4, b'i', |e| e.as_oid().to_string())?,
         INT2VECTOR => vector(d, types::typoid::INT2, 2, b's', |e| e.as_i16().to_string())?,
         REGCLASS => regclassout(cx, d.as_oid()),
+        REGCONFIG | REGDICTIONARY => regtsout(cx, typ, d.as_oid()),
         REGROLE | REGNAMESPACE => match d.as_oid() {
             0 => "-".into(),
             o => {
@@ -348,6 +352,66 @@ pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
             names.join(".")
         )),
     }
+}
+
+/// `stringToQualifiedNameList`.
+pub(crate) fn qualified_name_list(s: &str) -> Result<Vec<String>> {
+    guc::split_identifier_string(s, b'.')
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))
+}
+
+/// `regconfigin` / `regdictionaryin` (regproc.c).
+fn regtsin(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
+    if s == "-" {
+        return Ok(0);
+    }
+    if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+        return types::oidin(s);
+    }
+    let names = qualified_name_list(s)?;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if typ == oid::REGCONFIG {
+        match cx.cat.ts_config_oid_by_names(cx.sp, &refs)? {
+            Some(o) => Ok(o),
+            None => Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "text search configuration \"%s\" does not exist",
+                names.join(".")
+            )),
+        }
+    } else {
+        match cx.cat.ts_dict_oid_by_names(cx.sp, &refs)? {
+            Some(o) => Ok(o),
+            None => Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "text search dictionary \"%s\" does not exist",
+                names.join(".")
+            )),
+        }
+    }
+}
+
+/// `regconfigout` / `regdictionaryout`.
+fn regtsout(cx: &IoCx, typ: Oid, o: Oid) -> String {
+    if o == 0 {
+        return "-".into();
+    }
+    let (found, visible) = if typ == oid::REGCONFIG {
+        (
+            cx.cat.ts_config_name(o),
+            cx.cat.ts_config_is_visible(cx.sp, o),
+        )
+    } else {
+        (cx.cat.ts_dict_name(o), cx.cat.ts_dict_is_visible(cx.sp, o))
+    };
+    let Some((nsp, name)) = found else {
+        return o.to_string();
+    };
+    let nsp = (!visible)
+        .then(|| cx.cat.namespace(nsp).map(|n| n.nspname.as_str()))
+        .flatten();
+    quote_qualified(nsp, name)
 }
 
 fn quote_qualified(nsp: Option<&str>, name: &str) -> String {

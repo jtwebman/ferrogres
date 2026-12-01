@@ -200,6 +200,27 @@ impl<'a> Spi<'a> {
         })
     }
 
+    /// For a built-in that runs a query (`ts_stat`): read-only, with a
+    /// fresh snapshot (`None` without a session).
+    pub fn from_io(io: &IoCx<'a>) -> Option<Spi<'a>> {
+        let env = io.env?;
+        let mut snap = env.xact.snapshot();
+        snap.curcid = env.xact.command_id(false);
+        Some(Spi {
+            xact: env.xact,
+            xact_snapshot: false,
+            read_only: env.read_only,
+            readonly_func: true,
+            sp: io.sp,
+            cfg: io.cfg,
+            dt: io.dt,
+            env,
+            cancel: env.cancel,
+            snapshot: RefCell::new(snap),
+            fresh: Cell::new(false),
+        })
+    }
+
     /// For a statement of the session (DO, CALL).
     pub fn from_ctx(ctx: &QueryCtx<'a>) -> Spi<'a> {
         Spi {

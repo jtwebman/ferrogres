@@ -14,6 +14,7 @@ pub mod record;
 pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
+pub mod tsfuncs;
 pub mod typeio;
 pub mod window;
 
