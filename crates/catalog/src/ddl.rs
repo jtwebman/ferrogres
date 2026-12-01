@@ -19,7 +19,7 @@
 //! the caller (the query crate's `cookDefault`).
 //! Inheritance (pg_inherits, `attinhcount`, inherited NOT NULL constraints)
 //! comes merged from the caller (the query crate's `MergeAttributes`).
-//! No ACLs, partitioning, CHECK/UNIQUE/PK/FK constraints,
+//! Partition keys and bounds are `crate::partition`'s. No ACLs, CHECK/UNIQUE/PK/FK constraints,
 //! tablespaces, or `IF NOT EXISTS`
 //! (check `rel_by_name` first). A same-named auto-generated array type is an
 //! error instead of being renamed (`moveArrayTypeName`).
