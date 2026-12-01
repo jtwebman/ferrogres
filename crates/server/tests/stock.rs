@@ -2029,3 +2029,29 @@ fn tsearch_exec() {
     assert!(sum.statements > 200, "{sum:?}");
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
+
+/// `sql/tsdicts.sql` (P1-57 slice 2: upstream tsdicts.sql plus text search
+/// DDL extras) through `difftest`: zero differences.
+#[test]
+fn tsdicts_exec() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/tsdicts.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "tsdicts.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 100, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}

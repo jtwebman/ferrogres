@@ -80,13 +80,13 @@ fn tag(stmt: &Stmt) -> &'static str {
     ];
     match stmt {
         Stmt::Rename(r) if crate::tsearchcmds::is_ts_type(r.rename_type) => {
-            return crate::tsearchcmds::alter_tag(r.rename_type);
+            crate::tsearchcmds::alter_tag(r.rename_type)
         }
         Stmt::AlterOwner(a) if crate::tsearchcmds::is_ts_type(a.object_type) => {
-            return crate::tsearchcmds::alter_tag(a.object_type);
+            crate::tsearchcmds::alter_tag(a.object_type)
         }
         Stmt::AlterObjectSchema(a) if crate::tsearchcmds::is_ts_type(a.object_type) => {
-            return crate::tsearchcmds::alter_tag(a.object_type);
+            crate::tsearchcmds::alter_tag(a.object_type)
         }
         Stmt::Define(_) => "CREATE OPERATOR",
         Stmt::AlterOperator(_) => "ALTER OPERATOR",
@@ -2111,7 +2111,9 @@ fn alter_target(cx: &Cx, t: ObjectType, obj: &Node, missing_ok: bool) -> Result<
 fn check_no_opcf_conflict(cx: &Cx, t: &Target, name: &str, ns: Oid) -> Result<()> {
     if crate::tsearchcmds::is_ts_class(t.class) {
         return if crate::tsearchcmds::exists_in(cx.cat, t.class, name, ns) {
-            Err(crate::tsearchcmds::namespace_conflict(cx.cat, t.class, name, ns))
+            Err(crate::tsearchcmds::namespace_conflict(
+                cx.cat, t.class, name, ns,
+            ))
         } else {
             Ok(())
         };
@@ -2186,7 +2188,8 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
     } else {
         "opfname"
     };
-    alter_any(cx.cat,
+    alter_any(
+        cx.cat,
         ctx.xact,
         t.class,
         t.id,
@@ -2248,7 +2251,13 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Catal
         PG_OPCLASS => "opcowner",
         _ => "opfowner",
     };
-    alter_any(cx.cat, ctx.xact, t.class, t.id, &vec![(col, oid_datum(new))])
+    alter_any(
+        cx.cat,
+        ctx.xact,
+        t.class,
+        t.id,
+        &vec![(col, oid_datum(new))],
+    )
 }
 
 fn alter_schema(

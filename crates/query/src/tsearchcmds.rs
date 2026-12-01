@@ -197,9 +197,7 @@ pub fn row_info(cat: &CatalogSnapshot, class: Oid, id: Oid) -> (String, Oid, Oid
         PG_TS_CONFIG => cat
             .ts_config_by_oid(id)
             .map(|d| (d.cfgname.clone(), d.cfgnamespace, d.cfgowner)),
-        PG_TS_TEMPLATE => cat
-            .ts_template_name(id)
-            .map(|(n, s)| (s.to_string(), n, 0)),
+        PG_TS_TEMPLATE => cat.ts_template_name(id).map(|(n, s)| (s.to_string(), n, 0)),
         _ => cat.ts_parser_name(id).map(|(n, s)| (s.to_string(), n, 0)),
     }
     .unwrap_or_default()
@@ -219,19 +217,30 @@ pub fn columns(class: Oid) -> (&'static str, &'static str, &'static str) {
 pub fn exists_in(cat: &CatalogSnapshot, class: Oid, name: &str, ns: Oid) -> bool {
     let r = &cat.rows;
     match class {
-        PG_TS_DICT => r.ts_dict.iter().any(|d| d.dictname == name && d.dictnamespace == ns),
-        PG_TS_CONFIG => r.ts_config.iter().any(|d| d.cfgname == name && d.cfgnamespace == ns),
+        PG_TS_DICT => r
+            .ts_dict
+            .iter()
+            .any(|d| d.dictname == name && d.dictnamespace == ns),
+        PG_TS_CONFIG => r
+            .ts_config
+            .iter()
+            .any(|d| d.cfgname == name && d.cfgnamespace == ns),
         PG_TS_TEMPLATE => r
             .ts_template
             .iter()
             .any(|d| d.tmplname == name && d.tmplnamespace == ns),
-        _ => r.ts_parser.iter().any(|d| d.prsname == name && d.prsnamespace == ns),
+        _ => r
+            .ts_parser
+            .iter()
+            .any(|d| d.prsname == name && d.prsnamespace == ns),
     }
 }
 
 /// `report_namespace_conflict`.
 pub fn namespace_conflict(cat: &CatalogSnapshot, class: Oid, name: &str, ns: Oid) -> PgError {
-    let n = cat.namespace(ns).map_or(String::new(), |n| n.nspname.clone());
+    let n = cat
+        .namespace(ns)
+        .map_or(String::new(), |n| n.nspname.clone());
     match class {
         PG_TS_DICT => error!(
             sqlstate::DUPLICATE_OBJECT,
@@ -269,12 +278,20 @@ fn check_owner(ctx: &QueryCtx, class: Oid, owner: Oid, names: &[String]) -> Resu
             }
         }
         _ if ctx.superuser => Ok(()),
-        _ => Err(error!(sqlstate::INSUFFICIENT_PRIVILEGE, "must be superuser")),
+        _ => Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser"
+        )),
     }
 }
 
 /// COMMENT ON target: `(class, oid)` after the ownership check.
-pub fn comment_target(cx: &Cx, ctx: &QueryCtx, t: ObjectType, names: &[String]) -> Result<(Oid, Oid)> {
+pub fn comment_target(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    t: ObjectType,
+    names: &[String],
+) -> Result<(Oid, Oid)> {
     let class = class_of(t).unwrap();
     let id = lookup(cx, class, names, false)?.unwrap();
     let (_, _, owner) = row_info(cx.cat, class, id);
@@ -343,7 +360,11 @@ fn verify_options(cx: &Cx, ctx: &QueryCtx, template: Oid, opts: &[dict::DefElem]
         }
         return Ok(());
     }
-    let init = cx.cat.proc(t.tmplinit).map(|p| p.prosrc.clone()).unwrap_or_default();
+    let init = cx
+        .cat
+        .proc(t.tmplinit)
+        .map(|p| p.prosrc.clone())
+        .unwrap_or_default();
     let dir = tsearch_dir(ctx);
     let cache = cx.cat.ts_cache(&dir);
     let lookup = |name: &str| {
@@ -534,12 +555,8 @@ fn define_configuration(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<
     let (mut source, mut prs) = (0, 0);
     for def in &d.definition {
         match def.defname.as_str() {
-            "parser" => {
-                prs = lookup(cx, PG_TS_PARSER, &def_qualified_name(def)?, false)?.unwrap()
-            }
-            "copy" => {
-                source = lookup(cx, PG_TS_CONFIG, &def_qualified_name(def)?, false)?.unwrap()
-            }
+            "parser" => prs = lookup(cx, PG_TS_PARSER, &def_qualified_name(def)?, false)?.unwrap(),
+            "copy" => source = lookup(cx, PG_TS_CONFIG, &def_qualified_name(def)?, false)?.unwrap(),
             n => {
                 return Err(error!(
                     sqlstate::SYNTAX_ERROR,
@@ -564,7 +581,14 @@ fn define_configuration(cx: &Cx, ctx: &QueryCtx, d: &ast::DefineStmt) -> Result<
         ));
     }
     cx.cat
-        .ts_config_insert(ctx.xact, &name, ns, ctx.role, prs, (source != 0).then_some(source))
+        .ts_config_insert(
+            ctx.xact,
+            &name,
+            ns,
+            ctx.role,
+            prs,
+            (source != 0).then_some(source),
+        )
         .map(|r| r.1)
 }
 
@@ -575,7 +599,9 @@ fn token_types(prs: Oid, names: &[String]) -> Result<Vec<(i32, String)>> {
         return Ok(out);
     }
     if prs != DEFAULT_PARSER {
-        return Err(not_supported("token types of a user-defined text search parser"));
+        return Err(not_supported(
+            "token types of a user-defined text search parser",
+        ));
     }
     for n in names {
         if out.iter().any(|(_, o)| o == n) {
@@ -586,7 +612,8 @@ fn token_types(prs: Oid, names: &[String]) -> Result<Vec<(i32, String)>> {
             None => {
                 return Err(error!(
                     sqlstate::INVALID_PARAMETER_VALUE,
-                    "token type \"%s\" does not exist", n.as_str()
+                    "token type \"%s\" does not exist",
+                    n.as_str()
                 ));
             }
         }
@@ -651,7 +678,8 @@ fn alter_configuration(
             } else if !a.missing_ok {
                 return Err(error!(
                     sqlstate::UNDEFINED_OBJECT,
-                    "mapping for token type \"%s\" does not exist", name.as_str()
+                    "mapping for token type \"%s\" does not exist",
+                    name.as_str()
                 ));
             } else {
                 notices.push(skip(
@@ -710,8 +738,14 @@ fn drop_objects(
     if roots.is_empty() {
         return Ok(None);
     }
-    crate::typecmds::perform_deletion(cx, ctx, &roots, s.behavior == DropBehavior::Cascade, notices)
-        .map(Some)
+    crate::typecmds::perform_deletion(
+        cx,
+        ctx,
+        &roots,
+        s.behavior == DropBehavior::Cascade,
+        notices,
+    )
+    .map(Some)
 }
 
 // --- descriptions ----------------------------------------------------------
@@ -737,7 +771,10 @@ pub(crate) fn describe(cx: &Cx, class: Oid, obj: Oid) -> Msg {
             args: args![obj],
         };
     }
-    let visible = find(cat, cx, class, &[name.clone()]).ok().flatten() == Some(obj);
+    let visible = find(cat, cx, class, std::slice::from_ref(&name))
+        .ok()
+        .flatten()
+        == Some(obj);
     let q = |s: &str| String::from_utf8_lossy(&types::quote_identifier(s.as_bytes())).into_owned();
     let shown = if visible {
         q(&name)

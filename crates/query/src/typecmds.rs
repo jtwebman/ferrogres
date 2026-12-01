@@ -607,9 +607,10 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         | catalog::PG_OPFAMILY
         | catalog::PG_AMOP
         | catalog::PG_AMPROC => crate::opcmds::describe(cx, class, obj),
-        catalog::PG_TS_DICT | catalog::PG_TS_CONFIG | catalog::PG_TS_TEMPLATE | catalog::PG_TS_PARSER => {
-            crate::tsearchcmds::describe(cx, class, obj)
-        }
+        catalog::PG_TS_DICT
+        | catalog::PG_TS_CONFIG
+        | catalog::PG_TS_TEMPLATE
+        | catalog::PG_TS_PARSER => crate::tsearchcmds::describe(cx, class, obj),
         _ => Msg {
             id: "object %u of catalog %u",
             args: args![obj, class],
