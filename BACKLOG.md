@@ -137,7 +137,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: P1-8's "done when" holds through stock psql.
 
 ### P1-15 readfuncs — pg_node_tree reader
-- status: doing (agent p1-readfuncs)
+- status: done
 - deps: P1-8
 - owns: crates/query (nodes/read module)
 - do: parse `nodeToString` text (`readfuncs.c`, `read.c`) for the expression node types the analyzer has, so pg_attrdef.adbin, pg_proc.proargdefaults, pg_constraint.conbin, views (pg_rewrite) can be used; and the writer (`outfuncs.c`) for what we store. Byte-identical output to stock for the same expression.
@@ -192,7 +192,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: pg_regress gets past its setup (`DROP DATABASE IF EXISTS regression`, `CREATE DATABASE`, the `ALTER DATABASE ... SET` lines) and starts running test files.
 
 ### P1-17 query — aggregates, GROUP BY, HAVING
-- status: todo
+- status: doing (agent p1-agg)
 - deps: P1-8
 - owns: crates/query, crates/catalog (pg_aggregate)
 - do: load pg_aggregate; Agg node (plain + sorted grouping; hashed later with the cost model); transition/final functions via builtins; `count(*)`, sum/avg/min/max for implemented types; the parse_agg.c errors (`column "%s" must appear in the GROUP BY clause…`, `aggregate functions are not allowed in WHERE`).
@@ -246,6 +246,34 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query
 - do: delete the dead `NUMERIC` arms in `exec/typeio.rs`, the `numeric_float8/4` entries in `local_builtin` (`exec/expr.rs`), fix the lib.rs doc line; allow writing numeric columns (P1-24 refused them until numeric landed); a way for builtins to return NULL (`scale`, `min_scale`) and an SRF hook (`generate_series_numeric`).
 - done when: numeric columns round-trip through INSERT/SELECT matching stock.
+
+### P1-28 types — date/time
+- status: todo
+- deps: P1-6
+- owns: crates/types (datetime modules)
+- do: date, time, timetz, timestamp, timestamptz, interval (`datetime.c`, `date.c`, `timestamp.c`, `formatting.c` later): input parsing in all DateStyles, output per DateStyle/IntervalStyle, time zones (read `share/timezone` tzdata like stock; `PGTZ`/`TimeZone` guc), arithmetic, `now()`/`CURRENT_*` (transaction start time from the xact), `extract`/`date_part`/`date_trunc`, exact errors. On-disk format = stock (int64 µs, int32 days, interval struct).
+- done when: `date.sql`, `time.sql`, `timestamp.sql`, `timestamptz.sql`, `interval.sql` cases match stock (mostly; list gaps).
+
+### P1-29 sequences, serial, identity
+- status: todo
+- deps: P1-24, P1-15
+- owns: crates/catalog, crates/storage (sequence relation pages), crates/query
+- do: CREATE/ALTER/DROP SEQUENCE, sequence relation format identical to stock (one-tuple heap page + pg_sequence), nextval/currval/setval/lastval (non-transactional), serial/bigserial, identity columns, `OWNED BY` dependencies.
+- done when: `sequence.sql` core cases match stock.
+
+### P1-30 CREATE TABLE constraints (CHECK now, UNIQUE/PK/FK with btree)
+- status: todo
+- deps: P1-15
+- owns: crates/catalog, crates/query
+- do: CHECK constraints in CREATE TABLE (catalog rows, naming like `ChooseConstraintName`, relchecks, dependencies, NOT VALID/NO INHERIT); UNIQUE/PRIMARY KEY/FOREIGN KEY parse+catalog once P2-4 btree exists.
+- done when: CHECK cases from `constraints.sql` match stock.
+
+### P1-31 views
+- status: todo
+- deps: P1-15
+- owns: crates/query (Query/RTE node read/write, rewriter), crates/catalog
+- do: CREATE VIEW storing `pg_rewrite.ev_action` identical to stock, view expansion in the rewriter (`rewriteHandler.c`), so system views (pg_tables, pg_settings, pg_stats…) work.
+- done when: selecting from `pg_tables`, `pg_views`, `pg_settings` matches stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -307,6 +335,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-15 `query::nodes` read/out: 99/99 stored trees in a stock cluster round-trip byte-identical; our adbin = stock's for 40 defaults; pg_depend for defaults matches. Defaults applied on INSERT/UPDATE, function default args, CHECK enforcement on existing constraints. Collation fields now assigned (`analyze/collate.rs`). Gaps: now()/SQL value fns can be stored but not evaluated (P1-28), sequences (P1-29), CHECK creation (P1-30), views (P1-31).
 - P1-24 writes end to end: real storage transactions behind the server's xact hooks (RC snapshot per stmt, RR/SER per xact), INSERT/UPDATE/DELETE (+RETURNING, FROM/USING, assignment coercion, NOT NULL errors with DETAIL), CREATE/DROP TABLE with stock errors/notices, shared snapshot swap at commit, shutdown checkpoint on SIGINT/SIGTERM. `writes.sql` 129 stmts 0 diffs. SAVEPOINT ok; ROLLBACK TO errors if it would need to undo writes (P2-7). Gaps: non-NULL defaults (P1-15), indexed tables (P2-4), waits/EPQ (P2-5), SERIALIZABLE = RR, no catalog locks. Direct metric: 5,957 leading lines.
 - P1-23 `types::numeric`: on-disk bytes identical to stock; all 939 runnable numeric.out stmts + 552/552 numeric_big pass; ~1.1M randomized diff cases vs stock, 0 differ (`numeric_diff` test, `--ignored`). `NumericAggState` for sum/avg/variance (P1-17 should call it directly). `make_const` now builds real numerics. Not done: to_char/to_number, sortsupport.
 - P1-8c server runs queries via `crates/query`; difftest 0/160 diffs on `crates/server/tests/sql/catalog.sql` (simple + extended). Login checks (role/db/template0) match stock. Gap: constant-folding errors (→ P1-25), pg_proc×pg_proc joins time out (→ P1-26).
