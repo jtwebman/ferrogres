@@ -269,7 +269,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: CHECK cases from `constraints.sql` match stock.
 
 ### P1-31 views
-- status: todo
+- status: doing (agent p1-views)
 - deps: P1-15
 - owns: crates/query (Query/RTE node read/write, rewriter), crates/catalog
 - do: CREATE VIEW storing `pg_rewrite.ev_action` identical to stock, view expansion in the rewriter (`rewriteHandler.c`), so system views (pg_tables, pg_settings, pg_stats…) work.
@@ -318,7 +318,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `groupingsets.sql` core cases match stock (with ORDER BY).
 
 ### P1-38 query — wire date/time into the session
-- status: doing (agent p1-datetime-wire)
+- status: done (leftovers → P1-70)
 - deps: P1-28, P1-33
 - owns: crates/query, crates/server, crates/guc (check hooks), crates/storage (xact start time)
 - do: the 7 steps from P1-28's note: shared `Arc<TzDb>` + cached `AbbrevTable`s; per-statement `DateTimeConfig` (DateStyle/IntervalStyle/TimeZone, `xact_start` recorded by storage `Transaction`, `stmt_start`) in `QueryCtx`; I/O via `input_with`/`output_with` (also server binary `to_binary`); function lookup order `builtin_full` → `builtin` → `builtin_cx` (catalog builtin map indexes all three); SQLValueFunction via `sql_value_function`; guc check hooks `check_datestyle`/`check_timezone`/`timezone_abbreviations` + `SET TIME ZONE INTERVAL`; interval avg/sum via `IntervalAggState`; timestamp generate_series via the SRF hook.
@@ -541,6 +541,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: fails occasionally when several agents share the stock server (seen twice); find why (timeouts? connection limits? nondeterministic generator?) and fix.
 - done when: 10 runs in a row pass while another check.sh runs in parallel.
 
+### P1-70 date/time leftovers
+- status: todo
+- deps: P1-38
+- owns: crates/query, crates/plpgsql (comp.rs dt), crates/difftest
+- do: `pg_sleep` (+ `pg_sleep_for`/`_until`, honour cancel/statement_timeout); pass the session `DateTimeConfig` into SQL-function inlining and PL/pgSQL compile/validate (today `default_dt()`); `Impl::Cx` support in `function()` so config-needing comparison/sort/agg support fns (timestamp vs timestamptz) work; the "TIME/TIMESTAMP(%d)%s precision reduced to maximum allowed" WARNING at analysis; a difftest binary-result option to cover `to_binary`.
+- done when: timestamp/timestamptz/timetz regress diffs have no date/time-caused hunks left.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -596,6 +603,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-38 date/time wired in: per-statement `DateTimeConfig` (`QueryCtx.dt`/`IoCx.dt`/`analyze::Cx.dt`/`Spi.dt`), shared `TzDb` from `Guc::set_share_dir`, per-session abbrev cache, xact/stmt start times from storage, I/O via `input_with`/`output_with` (DateStyle bug fixed), lookup order builtin_full → builtin → builtin_cx, TimeZone/timezone_abbreviations check hooks, `SET TIME ZONE INTERVAL`, date/time typmods, interval sum/avg, timestamp generate_series. `crates/server/tests/sql/datetime.sql` 0 diffs (simple+extended). date/time/horology now pass; **pg_regress 26/243**. Leftovers (pg_sleep, dt in inlining/PL/pgSQL, Cx comparisons) → P1-70.
 - **MAIN METRIC: pg_regress 22/243.** test_setup blockers left: VACUUM/ANALYZE (→ P1-60), INHERITS (→ P1-61), GRANT ON SCHEMA (P1-51), CREATE TABLESPACE (P1-60), CREATE TYPE enum/range (P1-62), CREATE OPERATOR CLASS (P1-63).
 - P1-52 EXPLAIN (text/JSON/XML/YAML, all options + errors, ruleutils-style deparse incl. stock 19 SubPlan names) and `plan/cost.rs` (costsize.c: seqscan/sort/top-N/limit/agg/group/nestloop/unique/append/setop/SRF costs match stock exactly on unanalyzed tables; size from file length like stock). Planner: HAVING→WHERE, GROUP BY reordered to ORDER BY, explicit Sorts under SetOp. Exact-match blocks: select 0/12, join 3/365, aggregates 2/75 — the rest need hash/merge joins, HashAgg, index scans, stats, constant folding, pull-up (→ P1-26, P1-37, P2-4, P2-9, P1-25, P1-67). No EXPLAIN ANALYZE (→ P1-68). `storage::Cluster::nblocks` added.
 - P1-55 PL/pgSQL (`crates/plpgsql`: scanner, grammar, compiler, executor; SPI in `query/spi.rs`; parser RAW_PARSE_TYPE_NAME + PLpgSQL expr/assign modes): DO, functions, procedures, all control statements, RAISE, cursors, GET DIAGNOSTICS (PG_CONTEXT), FOREACH SLICE, CALL with OUT/INOUT write-back, extra_warnings/errors, print_strict_params, exact CONTEXT lines. Connection threads get 64 MB stacks; recursion limit ~950 deep. Exception blocks can't undo writes (own error until P2-7). plpgsql.sql diff 1678→1360 lines; left: triggers (→ P1-65), composites, COMMIT in procedures, SET via SPI (→ P1-66). `crates/server/tests/sql/plpgsql.sql` 0 diffs.
