@@ -24,7 +24,11 @@ Done means:
   - Third-party C extensions (`.so` files linked against the backend's internal C API) do not load unmodified. Emulating the C backend's structs and hooks would be a second project and works against threads, WASM, and the embedded library.
   - Instead there is a native Rust extension API, plus an optional compatibility layer for simple function-only C extensions (plain fmgr V1 functions, no hooks, access methods, or storage internals).
   - Popular third-party extensions (pgvector, PostGIS, TimescaleDB, Citus, and others by demand) become **built-in features with the same SQL surface**: same types, operators, functions, index access method names and catalog-visible objects, and `CREATE EXTENSION <name>` succeeds and enables the built-in. Apps written for the extension work unchanged; the implementation is ours and can be faster (e.g. SIMD distances, better HNSW, quantization, DiskANN-style indexes for vectors).
-  - **Licenses:** pgvector is under the PostgreSQL license, so its code can be read and ported. PostGIS (GPLv2), Citus (AGPL), and the Timescale-licensed parts of TimescaleDB must be built clean-room from their docs and observed behaviour, never from their source, so Ferrogres stays under the PostgreSQL license.
+  - **Licenses:** pgvector is under the PostgreSQL license, so its code can be read and ported. PostGIS (GPLv2), Citus (AGPL), and the Timescale-licensed parts of TimescaleDB are built **clean-room**, so Ferrogres stays under the PostgreSQL license:
+    - Never open, fetch, or grep their source. Write from their docs and the standards they implement (OGC Simple Features / ISO 19125, SQL/MM Spatial for PostGIS) and from textbook/paper algorithms.
+    - Each module notes what it was written from (like the upstream-C citations).
+    - Black-box testing is allowed: diff against a running stock install, and run their test suites against our server. Their test files are fetched into `build/` at test time and never committed.
+    - Before a release, a similarity scan of our code against their source, done as a separate step by someone not writing the code.
 
 ## Scope (C lines in upstream, for size only)
 
