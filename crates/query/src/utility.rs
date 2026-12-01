@@ -1,25 +1,31 @@
 //! CREATE TABLE and DROP TABLE: the analysis side of parse_utilcmd.c
 //! (`transformCreateStmt`, `transformColumnDefinition`), tablecmds.c
 //! (`DefineRelation`, `RemoveRelations`, `DropErrorMsgNonExistent`,
-//! `DropErrorMsgWrongType`) and heap.c `cookDefault`; the catalog rows are
-//! written by `catalog::ddl`.
+//! `DropErrorMsgWrongType`), namespace.c (`RangeVarGetCreationNamespace`,
+//! `RangeVarAdjustRelationPersistence`), reloptions.c and heap.c
+//! `cookDefault`; the catalog rows are written by `catalog::ddl`. ALTER
+//! TABLE, RENAME, SET SCHEMA, TRUNCATE and CREATE TABLE AS are in the
+//! `tablecmds` module.
 //!
 //! The new catalog snapshot comes back to the caller, who uses it for the
-//! rest of the transaction and publishes it at commit.
+//! rest of the transaction and publishes it at commit. TEMP tables go in
+//! the session's `pg_temp_N`, made on first use (see [`crate::Session`]).
 //!
-//! Not here yet: TEMP/UNLOGGED, INHERITS, table constraints, CHECK/UNIQUE/
-//! PRIMARY KEY, COLLATE, identity and generated columns, DROP ... CASCADE
-//! of dependents (P2-10).
+//! Not here yet: INHERITS, table constraints, CHECK/UNIQUE/PRIMARY KEY,
+//! COLLATE, identity and generated columns, DROP ... CASCADE of
+//! dependents (P2-10), `toast.` reloptions.
 
 use crate::QueryCtx;
 use crate::analyze::collate::assign_expr_collations;
 use crate::analyze::{Cx, ParseState, not_supported};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::{Expr, out::node_to_string};
+use crate::tablecmds;
+pub use crate::tablecmds::{pre_commit, remove_temp_relations};
 use catalog::CatalogSnapshot;
 use catalog::{ColumnDef, CreateTable};
 use errors::{PgError, Result, error, report, sqlstate};
-use parser::ast::{self, ConstrType, ObjectType, Stmt, TableElt};
+use parser::ast::{self, ConstrType, Node, ObjectType, OnCommitAction, Stmt, TableElt};
 use storage::Oid;
 
 /// Result columns and text-format rows.
@@ -37,20 +43,52 @@ pub struct UtilityResult {
 
 /// Whether [`utility`] runs `stmt`.
 pub fn handles_utility(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Create(_))
-        || matches!(stmt, Stmt::Drop(d) if d.remove_type == ObjectType::Table)
-        || crate::funccmds::handles(stmt)
+    match stmt {
+        Stmt::Create(_) | Stmt::Truncate(_) => true,
+        Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
+        Stmt::Drop(d) => d.remove_type == ObjectType::Table,
+        Stmt::AlterTable(a) => a.objtype == ObjectType::Table,
+        Stmt::Rename(r) => {
+            r.rename_type == ObjectType::Table
+                || (r.rename_type == ObjectType::Column && r.relation_type == ObjectType::Table)
+        }
+        Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Table,
+        Stmt::Select(_) => tablecmds::select_into(stmt).is_some(),
+        _ => crate::funccmds::handles(stmt),
+    }
 }
 
-/// Run CREATE TABLE or DROP TABLE in `ctx.xact`.
+/// Parse analysis of a utility statement (`transformStmt`): CREATE TABLE
+/// AS and SELECT INTO analyze their query; the others wait for execution.
+pub fn parse_analyze(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<()> {
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        sql,
+        params: None,
+    };
+    tablecmds::analyze_ctas(&cx, stmt)
+}
+
+/// `CreateCommandName`.
+fn command_name(stmt: &Stmt) -> &'static str {
+    match stmt {
+        Stmt::Create(_) => "CREATE TABLE",
+        Stmt::Drop(_) => "DROP TABLE",
+        Stmt::CreateTableAs(c) if c.is_select_into => "SELECT INTO",
+        Stmt::CreateTableAs(_) => "CREATE TABLE AS",
+        Stmt::Select(_) => "SELECT INTO",
+        Stmt::Truncate(_) => "TRUNCATE TABLE",
+        _ => "ALTER TABLE",
+    }
+}
+
+/// Run a table utility statement in `ctx.xact`.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     if crate::funccmds::handles(stmt) {
         return crate::funccmds::run(sql, stmt, ctx);
     }
-    let tag = match stmt {
-        Stmt::Create(_) => "CREATE TABLE",
-        _ => "DROP TABLE",
-    };
+    let tag = command_name(stmt);
     if ctx.read_only {
         return Err(error!(
             sqlstate::READ_ONLY_SQL_TRANSACTION,
@@ -63,34 +101,52 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         sql,
         params: None,
     };
-    let mut r = UtilityResult {
-        tag: tag.into(),
-        catalog: None,
-        notices: Vec::new(),
-        rows: None,
-    };
-    match stmt {
-        Stmt::Create(c) => r.catalog = create_table(&cx, c, ctx, &mut r.notices)?,
-        Stmt::Drop(d) => r.catalog = drop_table(&cx, d, ctx, &mut r.notices)?,
+    let mut notices = Vec::new();
+    let n = &mut notices;
+    let (tag, catalog) = match stmt {
+        Stmt::Create(c) => (tag.to_string(), create_table(&cx, c, ctx, n)?),
+        Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
+        Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
+        Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
+        Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
+        Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
+        Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx)?),
         _ => unreachable!(),
-    }
-    Ok(r)
+    };
+    Ok(UtilityResult {
+        tag,
+        catalog,
+        notices,
+        rows: None,
+    })
 }
 
-fn create_table(
-    cx: &Cx,
-    stmt: &ast::CreateStmt,
-    ctx: &QueryCtx,
-    notices: &mut Vec<PgError>,
-) -> Result<Option<CatalogSnapshot>> {
-    let rv = &stmt.relation;
-    let ps = ParseState::new(cx);
-    match rv.relpersistence {
-        b't' => return Err(ps.pos(not_supported("TEMPORARY tables"), rv.location)),
-        b'u' => return Err(ps.pos(not_supported("UNLOGGED tables"), rv.location)),
-        _ => {}
+/// `AccessTempTableNamespace`: the session's temp namespace, made now
+/// (`InitTempTableNamespace`) if it has none; `made` gets the catalogs
+/// with it.
+fn access_temp(cx: &Cx, ctx: &QueryCtx, made: &mut Option<CatalogSnapshot>) -> Result<Oid> {
+    if let Some(n) = ctx.session.temp_namespace(ctx.xact) {
+        return Ok(n);
     }
-    // RangeVarGetCreationNamespace
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    let (nsp, toast, snap) = cat.init_temp_namespace(ctx.xact, ctx.session.proc_number)?;
+    ctx.session.temp.set(Some(crate::TempNamespace {
+        nsp,
+        toast,
+        xid: ctx.xact.xid()?,
+        committed: false,
+    }));
+    *made = Some(snap);
+    Ok(nsp)
+}
+
+/// `RangeVarGetCreationNamespace`: where a new relation named `rv` goes.
+pub(crate) fn creation_namespace_only(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rv: &ast::RangeVar,
+    made: &mut Option<CatalogSnapshot>,
+) -> Result<Oid> {
     if let Some(c) = &rv.catalogname
         && Some(c.as_str()) != cx.cat.database(cx.cat.db.oid).map(|d| d.datname.as_str())
     {
@@ -102,32 +158,348 @@ fn create_table(
             &rv.relname
         ));
     }
-    let namespace = match &rv.schemaname {
-        Some(s) => cx
+    match &rv.schemaname {
+        Some(s) if s == "pg_temp" => access_temp(cx, ctx, made),
+        Some(s) => Ok(cx
             .cat
-            .lookup_explicit_namespace(cx.sp, s, false)
-            .map_err(|e| ps.pos(e, rv.location))?
-            .unwrap(),
+            .get_namespace_oid(s, false)
+            .map_err(|e| cx.pos(e, rv.location))?
+            .unwrap()),
+        None if rv.relpersistence == b't' || cx.sp.temp_creation_pending => {
+            access_temp(cx, ctx, made)
+        }
         None => cx.sp.creation.ok_or_else(|| {
             error!(
                 sqlstate::UNDEFINED_SCHEMA,
                 "no schema has been selected to create in"
             )
-        })?,
+        }),
+    }
+}
+
+/// `RangeVarGetCreationNamespace` + `RangeVarAdjustRelationPersistence`:
+/// the namespace and the persistence the relation really gets.
+pub(crate) fn creation_namespace(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rv: &ast::RangeVar,
+    made: &mut Option<CatalogSnapshot>,
+) -> Result<(Oid, u8)> {
+    let nsp = creation_namespace_only(cx, ctx, rv, made)?;
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    let mine = ctx.session.temp_namespace(ctx.xact) == Some(nsp);
+    let any_temp = cat.temp_backend(nsp).is_some();
+    let other = || {
+        error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "cannot create relations in temporary schemas of other sessions"
+        )
     };
-    if stmt.if_not_exists && cx.cat.rel_by_name(&rv.relname, namespace).is_some() {
+    let persistence = match rv.relpersistence {
+        b't' if !mine && any_temp => return Err(other()),
+        b't' if !mine => {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot create temporary relation in non-temporary schema"
+            ));
+        }
+        b'p' if mine => b't',
+        b'p' if any_temp => return Err(other()),
+        b'u' if any_temp => {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "only temporary relations may be created in temporary schemas"
+            ));
+        }
+        p => p,
+    };
+    Ok((nsp, persistence))
+}
+
+/// `DefineRelation`'s ON COMMIT check.
+pub(crate) fn check_on_commit(oc: OnCommitAction, persistence: u8) -> Result<()> {
+    if oc != OnCommitAction::Noop && persistence != b't' {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "ON COMMIT can only be used on temporary tables"
+        ));
+    }
+    Ok(())
+}
+
+/// `register_on_commit_action`.
+pub(crate) fn register_on_commit(ctx: &QueryCtx, relid: Oid, oc: OnCommitAction) -> Result<()> {
+    let drop = match oc {
+        OnCommitAction::Noop | OnCommitAction::PreserveRows => return Ok(()),
+        OnCommitAction::DeleteRows => false,
+        OnCommitAction::Drop => true,
+    };
+    ctx.session.on_commit.borrow_mut().push(crate::OnCommit {
+        relid,
+        drop,
+        xid: ctx.xact.xid()?,
+    });
+    Ok(())
+}
+
+/// `defGetString` of a reloption's value (`transformRelOptions`: no value
+/// is `true`).
+fn option_value(d: &ast::DefElem) -> String {
+    match &d.arg {
+        None => "true".into(),
+        Some(Node::Integer(i)) => i.to_string(),
+        Some(Node::Float(s) | Node::String(s)) => s.clone(),
+        Some(Node::Boolean(b)) => if *b { "true" } else { "false" }.into(),
+        Some(Node::TypeName(t)) => t.names.join("."),
+        Some(_) => String::new(),
+    }
+}
+
+/// Heap reloptions (reloptions.c `boolRelOpts`, `intRelOpts`,
+/// `realRelOpts`, `enumRelOpts` for `RELOPT_KIND_HEAP`): kind and, for
+/// numbers, bounds.
+fn heap_option(name: &str) -> Option<(u8, f64, f64)> {
+    const I: f64 = i32::MAX as f64;
+    Some(match name {
+        "autovacuum_enabled" | "user_catalog_table" | "vacuum_truncate" => (b'b', 0.0, 0.0),
+        "vacuum_index_cleanup" => (b'e', 0.0, 0.0),
+        "fillfactor" => (b'i', 10.0, 100.0),
+        "autovacuum_parallel_workers" => (b'i', -1.0, 1024.0),
+        "autovacuum_vacuum_threshold" | "autovacuum_analyze_threshold" => (b'i', 0.0, I),
+        "autovacuum_vacuum_max_threshold" | "autovacuum_vacuum_insert_threshold" => (b'i', -1.0, I),
+        "autovacuum_vacuum_cost_limit" => (b'i', 1.0, 10000.0),
+        "autovacuum_freeze_min_age" | "autovacuum_multixact_freeze_min_age" => (b'i', 0.0, 1e9),
+        "autovacuum_freeze_max_age" => (b'i', 100000.0, 2e9),
+        "autovacuum_multixact_freeze_max_age" => (b'i', 10000.0, 2e9),
+        "autovacuum_freeze_table_age" | "autovacuum_multixact_freeze_table_age" => (b'i', 0.0, 2e9),
+        "log_autovacuum_min_duration" | "log_autoanalyze_min_duration" => (b'i', -1.0, I),
+        "toast_tuple_target" => (b'i', 128.0, 8160.0),
+        "parallel_workers" => (b'i', 0.0, 1024.0),
+        "autovacuum_vacuum_cost_delay"
+        | "autovacuum_vacuum_scale_factor"
+        | "autovacuum_vacuum_insert_scale_factor"
+        | "autovacuum_analyze_scale_factor" => (b'r', 0.0, 100.0),
+        "vacuum_max_eager_freeze_failure_rate" => (b'r', 0.0, 1.0),
+        _ => return None,
+    })
+}
+
+/// `transformRelOptions` + `heap_reloptions(validate)`: the new
+/// `reloptions` items from the old ones and SET (or RESET) `defs`.
+pub(crate) fn reloptions(
+    old: &[String],
+    defs: &[ast::DefElem],
+    reset: bool,
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = (old.iter())
+        .filter(|o| {
+            let n = o.split('=').next().unwrap_or_default();
+            !defs
+                .iter()
+                .any(|d| d.defname == n && d.defnamespace.is_none())
+        })
+        .cloned()
+        .collect();
+    for d in defs {
+        if d.defnamespace.is_some() {
+            return Err(not_supported("toast. reloptions"));
+        }
+        if reset {
+            if d.arg.is_some() {
+                return Err(error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "RESET must not include values for parameters"
+                ));
+            }
+            continue;
+        }
+        if d.defname.contains('=') {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid option name \"%s\": must not contain \"=\"", &d.defname
+            ));
+        }
+        let value = option_value(d);
+        out.push(format!("{}={value}", d.defname));
+    }
+    for o in &out {
+        let (name, value) = o.split_once('=').unwrap_or((o, ""));
+        let Some((kind, lo, hi)) = heap_option(name) else {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "unrecognized parameter \"%s\"", name
+            ));
+        };
+        match kind {
+            b'b' if guc_bool(value).is_none() => {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid value for boolean option \"%s\": %s", name, value
+                ));
+            }
+            b'i' => {
+                let Ok(v) = value.trim().parse::<i64>() else {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid value for integer option \"%s\": %s", name, value
+                    ));
+                };
+                if (v as f64) < lo || (v as f64) > hi {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "value %s out of bounds for option \"%s\"", value, name
+                    )
+                    .detail(
+                        "Valid values are between \"%d\" and \"%d\".",
+                        errors::args![lo as i64, hi as i64],
+                    ));
+                }
+            }
+            b'r' => {
+                let Ok(v) = value.trim().parse::<f64>() else {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid value for floating point option \"%s\": %s", name, value
+                    ));
+                };
+                if v < lo || v > hi {
+                    return Err(error!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "value %s out of bounds for option \"%s\"", value, name
+                    )
+                    .detail(
+                        "Valid values are between \"%f\" and \"%f\".",
+                        errors::args![lo, hi],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// `parse_bool`.
+fn guc_bool(v: &str) -> Option<bool> {
+    let v = v.to_ascii_lowercase();
+    match v.as_str() {
+        "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => Some(true),
+        "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// `transformColumnDefinition` + `transformColumnType` for one column:
+/// the catalog column (without the default's text) and the cooked
+/// default.
+pub(crate) fn column_def(
+    ps: &mut ParseState,
+    col: &ast::ColumnDef,
+    relname: &str,
+    alter: bool,
+) -> Result<(ColumnDef, Option<Expr>)> {
+    let (typid, typmod) = ps.typename_type_id_and_mod(&col.type_name)?;
+    if let Some(c) = &col.coll_clause {
+        return Err(ps.pos(not_supported("COLLATE in column definitions"), c.location));
+    }
+    let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
+    for c in &col.constraints {
+        let conflict = || {
+            ps.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "conflicting NULL/NOT NULL declarations for column \"%s\" of table \"%s\"",
+                    &col.colname,
+                    relname
+                ),
+                c.location,
+            )
+        };
+        match c.contype {
+            ConstrType::Null => {
+                if not_null {
+                    return Err(conflict());
+                }
+                nullable = true;
+            }
+            ConstrType::NotNull => {
+                if nullable {
+                    return Err(conflict());
+                }
+                not_null = true;
+            }
+            ConstrType::Default => {
+                if saw_default {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "multiple default values specified for column \"%s\" of table \"%s\"",
+                            &col.colname,
+                            relname
+                        ),
+                        c.location,
+                    ));
+                }
+                saw_default = true;
+            }
+            _ => return Err(ps.pos(not_supported("this column constraint"), c.location)),
+        }
+    }
+    let mut default = None;
+    for c in &col.constraints {
+        if c.contype == ConstrType::Default
+            && let Some(raw) = &c.raw_expr
+        {
+            default = cook_default(ps, raw, &col.colname, typid, typmod).map_err(|mut e| {
+                // ALTER TABLE cooks without the query text.
+                if alter {
+                    e.position = None;
+                }
+                e
+            })?;
+        }
+    }
+    Ok((
+        ColumnDef {
+            name: col.colname.clone(),
+            typid,
+            typmod,
+            ndims: col.type_name.array_bounds.len() as i16,
+            collation: None,
+            not_null,
+            default_deps: Vec::new(),
+            default: None,
+        },
+        default,
+    ))
+}
+
+fn create_table(
+    cx: &Cx,
+    stmt: &ast::CreateStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let rv = &stmt.relation;
+    // transformCreateStmt: the namespace (perhaps making the temp one),
+    // then IF NOT EXISTS.
+    let mut made = None;
+    let (namespace, persistence) =
+        creation_namespace(cx, ctx, rv, &mut made).map_err(|e| cx.pos(e, rv.location))?;
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    if stmt.if_not_exists && cat.rel_by_name(&rv.relname, namespace).is_some() {
         notices.push(report!(
             Notice,
             sqlstate::DUPLICATE_TABLE,
             "relation \"%s\" already exists, skipping",
             &rv.relname
         ));
-        return Ok(None);
+        return Ok(made);
     }
     if !stmt.inh_relations.is_empty() {
         return Err(not_supported("INHERITS"));
     }
-    let mut ps = ps;
+    let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
     for elt in &stmt.table_elts {
         let col = match elt {
@@ -139,89 +511,37 @@ fn create_table(
                 return Err(ps.pos(not_supported("LIKE"), l.relation.location));
             }
         };
-        // transformColumnType
-        let (typid, typmod) = ps.typename_type_id_and_mod(&col.type_name)?;
-        if let Some(c) = &col.coll_clause {
-            return Err(ps.pos(not_supported("COLLATE in column definitions"), c.location));
-        }
-        let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
-        for c in &col.constraints {
-            let conflict = || {
-                ps.pos(
-                    error!(
-                        sqlstate::SYNTAX_ERROR,
-                        "conflicting NULL/NOT NULL declarations for column \"%s\" of table \"%s\"",
-                        &col.colname,
-                        &rv.relname
-                    ),
-                    c.location,
-                )
-            };
-            match c.contype {
-                ConstrType::Null => {
-                    if not_null {
-                        return Err(conflict());
-                    }
-                    nullable = true;
-                }
-                ConstrType::NotNull => {
-                    if nullable {
-                        return Err(conflict());
-                    }
-                    not_null = true;
-                }
-                ConstrType::Default => {
-                    if saw_default {
-                        return Err(ps.pos(
-                            error!(
-                                sqlstate::SYNTAX_ERROR,
-                                "multiple default values specified for column \"%s\" of table \"%s\"",
-                                &col.colname,
-                                &rv.relname
-                            ),
-                            c.location,
-                        ));
-                    }
-                    saw_default = true;
-                }
-                _ => return Err(ps.pos(not_supported("this column constraint"), c.location)),
-            }
-        }
-        let mut default = None;
-        for c in &col.constraints {
-            if c.contype == ConstrType::Default
-                && let Some(raw) = &c.raw_expr
-            {
-                default = cook_default(&mut ps, raw, &col.colname, typid, typmod)?;
-            }
-        }
-        columns.push(ColumnDef {
-            name: col.colname.clone(),
-            typid,
-            typmod,
-            ndims: col.type_name.array_bounds.len() as i16,
-            collation: None,
-            not_null,
-            default_deps: match &default {
-                Some(e) => expr_references(cx.cat, e)?,
-                None => Vec::new(),
-            },
-            default: default.as_ref().map(node_to_string),
-        });
+        let (mut c, default) = column_def(&mut ps, col, &rv.relname, false)?;
+        c.default_deps = match &default {
+            Some(e) => expr_references(cx.cat, e)?,
+            None => Vec::new(),
+        };
+        c.default = default.as_ref().map(node_to_string);
+        columns.push(c);
     }
+    // DefineRelation
+    check_on_commit(stmt.oncommit, persistence)?;
+    if stmt.partspec.is_some() || stmt.partbound.is_some() {
+        return Err(not_supported("partitioned tables"));
+    }
+    let options = reloptions(&[], &stmt.options, false)?;
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
         owner: ctx.role,
         columns,
+        persistence,
+        options,
     };
-    let (_, snap) = cx.cat.create_table(ctx.xact, &def)?;
+    let (relid, snap) = cat.create_table(ctx.xact, &def)?;
+    register_on_commit(ctx, relid, stmt.oncommit)?;
+    tablecmds::note_created(ctx, relid)?;
     Ok(Some(snap))
 }
 
 /// `cookDefault`. `None` for a NULL constant, which is no default at all
 /// (`AddRelationNewConstraints` skips it).
-fn cook_default(
+pub(crate) fn cook_default(
     ps: &mut ParseState,
     raw: &ast::Node,
     col: &str,

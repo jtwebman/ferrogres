@@ -250,9 +250,14 @@ pub fn update(
     Ok(Ok(new_tid))
 }
 
-/// Write a relation's first block directly through the pool (index
-/// metapages and other pages built whole by the caller).
-pub fn init_block(c: &Cluster, rel: RelFileLocator, fill: impl FnOnce(&mut [u8])) -> Result<u32> {
+/// Add a block built whole by the caller (index metapages) to a fork,
+/// through the pool.
+pub fn init_block(
+    c: &Cluster,
+    rel: RelFileLocator,
+    fork: Fork,
+    fill: impl FnOnce(&mut [u8]),
+) -> Result<u32> {
     let mut pool = c.buffers.lock();
-    Ok(pool.extend(&c.smgr, rel, Fork::Main, fill)?.0)
+    Ok(pool.extend(&c.smgr, rel, fork, fill)?.0)
 }

@@ -104,6 +104,16 @@ impl Pool {
         self.nblocks.retain(|t, _| t.0 != rel);
     }
 
+    /// Empty a relation now, not at commit (`RelationTruncate` to 0 blocks
+    /// of every fork; heap_truncate's non-transactional truncation).
+    pub fn truncate(&mut self, smgr: &Smgr, rel: RelFileLocator) -> Result<()> {
+        self.forget(rel);
+        for fork in [Fork::Main, Fork::Fsm, Fork::Vm] {
+            smgr.truncate(&rel, fork, 0)?;
+        }
+        Ok(())
+    }
+
     /// Drop a database's pages (`DropDatabaseBuffers`).
     pub fn forget_db(&mut self, db: crate::Db) {
         let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
@@ -158,10 +168,17 @@ impl Buffers {
     }
 
     /// Write every modified page (checksum set first) and fsync the files,
-    /// then forget them (`CheckPointBuffers`).
+    /// then forget them (`CheckPointBuffers`). Temporary relations' pages
+    /// are local buffers upstream, never checkpointed: they are left out
+    /// (and stay in memory until their relation goes).
+    // ponytail: temp pages share this one pool (keyed by proc number);
+    // per-session local buffers come with the phase 2 buffer manager.
     pub fn flush(&self, smgr: &Smgr, checksums: bool) -> Result<()> {
         let mut pool = self.lock();
-        let mut tags: Vec<Tag> = pool.pages.keys().copied().collect();
+        let mut tags: Vec<Tag> = (pool.pages.keys())
+            .filter(|t| t.0.backend.is_none())
+            .copied()
+            .collect();
         tags.sort_by_key(|t| (t.0.rel, t.1 as u8, t.2));
         for t in &tags {
             let p = pool.pages.get_mut(t).unwrap();
@@ -174,8 +191,8 @@ impl Buffers {
         for t in &tags {
             smgr.sync_rel(&t.0, t.1)?;
         }
-        pool.pages.clear();
-        pool.nblocks.clear();
+        pool.pages.retain(|t, _| t.0.backend.is_some());
+        pool.nblocks.retain(|t, _| t.0.backend.is_some());
         Ok(())
     }
 }

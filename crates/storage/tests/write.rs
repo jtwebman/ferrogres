@@ -131,6 +131,7 @@ fn describe(s: &Stock) -> Table {
         spc: storage::smgr::DEFAULT_TABLESPACE,
         db: ids[0],
         rel: ids[1],
+        backend: None,
     };
     let mut desc = Vec::new();
     let mut typmods = Vec::new();

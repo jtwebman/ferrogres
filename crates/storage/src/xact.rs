@@ -391,6 +391,20 @@ impl Transaction {
         Ok(())
     }
 
+    /// Create the init fork of an unlogged relation (`smgrcreate(...,
+    /// INIT_FORKNUM)`); it goes with the relation's other files.
+    pub fn create_init_fork(&self, rel: RelFileLocator) -> Result<()> {
+        self.cluster.smgr.create(&rel, crate::Fork::Init)
+    }
+
+    /// Empty a relation right away, whatever happens to the transaction
+    /// (`heap_truncate_one_rel`: only for relations this transaction
+    /// created, or ON COMMIT DELETE ROWS).
+    pub fn truncate_storage(&self, rel: RelFileLocator) -> Result<()> {
+        let c = &self.cluster;
+        c.buffers.lock().truncate(&c.smgr, rel)
+    }
+
     /// Remove a relation's files when we commit (`RelationDropStorage`).
     pub fn drop_storage(&self, rel: RelFileLocator) {
         self.pending_deletes

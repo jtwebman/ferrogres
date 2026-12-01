@@ -18,7 +18,7 @@
 //! The `adbin` text of defaults and the objects it depends on come from
 //! the caller (the query crate's `cookDefault`).
 //! No ACLs, no inheritance, partitioning, CHECK/UNIQUE/PK/FK constraints,
-//! tablespaces, temp/unlogged tables, `WITH` options, or `IF NOT EXISTS`
+//! tablespaces, or `IF NOT EXISTS`
 //! (check `rel_by_name` first). A same-named auto-generated array type is an
 //! error instead of being renamed (`moveArrayTypeName`).
 
@@ -31,29 +31,30 @@ use storage::{Attr, Oid, RelFileLocator, Transaction, heapam};
 use types::Datum;
 
 // Catalog OIDs (pg_*.h `CATALOG(..., oid)`).
-const PG_TYPE: Oid = 1247;
-const PG_ATTRIBUTE: Oid = 1249;
-const PG_CLASS: Oid = 1259;
-const PG_AUTHID: Oid = 1260;
-const PG_SHDEPEND: Oid = 1214;
-const PG_NAMESPACE: Oid = 2615;
-const PG_ATTRDEF: Oid = 2604;
-const PG_CONSTRAINT: Oid = 2606;
-const PG_DEPEND: Oid = 2608;
-const PG_DESCRIPTION: Oid = 2609;
-const PG_INDEX: Oid = 2610;
-const PG_STATISTIC: Oid = 2619;
-const PG_TOAST_NAMESPACE: Oid = 99;
-const BTREE_AM: Oid = 403;
-const HEAP_AM: Oid = 2;
-const BOOTSTRAP_SUPERUSERID: Oid = 10;
-const DEFAULT_COLLATION_OID: Oid = 100;
+pub(crate) const PG_TYPE: Oid = 1247;
+pub(crate) const PG_ATTRIBUTE: Oid = 1249;
+pub(crate) const PG_CLASS: Oid = 1259;
+pub(crate) const PG_AUTHID: Oid = 1260;
+pub(crate) const PG_SHDEPEND: Oid = 1214;
+pub(crate) const PG_NAMESPACE: Oid = 2615;
+pub(crate) const PG_ATTRDEF: Oid = 2604;
+pub(crate) const PG_CONSTRAINT: Oid = 2606;
+pub(crate) const PG_DEPEND: Oid = 2608;
+pub(crate) const PG_DESCRIPTION: Oid = 2609;
+pub(crate) const PG_INDEX: Oid = 2610;
+pub(crate) const PG_STATISTIC: Oid = 2619;
+pub(crate) const PG_COLLATION: Oid = 3456;
+pub(crate) const PG_TOAST_NAMESPACE: Oid = 99;
+pub(crate) const BTREE_AM: Oid = 403;
+pub(crate) const HEAP_AM: Oid = 2;
+pub(crate) const BOOTSTRAP_SUPERUSERID: Oid = 10;
+pub(crate) const DEFAULT_COLLATION_OID: Oid = 100;
 /// `FirstUnpinnedObjectId`: dependencies on objects below it aren't recorded.
-const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
-const MAX_HEAP_ATTRIBUTE_NUMBER: usize = 1600;
+pub(crate) const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+pub(crate) const MAX_HEAP_ATTRIBUTE_NUMBER: usize = 1600;
 /// `TOAST_TUPLE_THRESHOLD` for 8 kB pages.
-const TOAST_TUPLE_THRESHOLD: usize = 2032;
-const NAMEDATALEN: usize = 64;
+pub(crate) const TOAST_TUPLE_THRESHOLD: usize = 2032;
+pub(crate) const NAMEDATALEN: usize = 64;
 
 /// A column of CREATE TABLE, resolved by the analyzer.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,13 +76,27 @@ pub struct ColumnDef {
     pub default_deps: Vec<(Oid, Oid, i32)>,
 }
 
-/// CREATE TABLE (heap, permanent, no options).
+/// CREATE TABLE (heap).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateTable {
     pub name: String,
     pub namespace: Oid,
     pub owner: Oid,
     pub columns: Vec<ColumnDef>,
+    /// `relpersistence`: `p`, `u` (unlogged: init forks) or `t` (in the
+    /// session's `pg_temp_N`, TOAST in `pg_toast_temp_N`).
+    pub persistence: u8,
+    /// `reloptions` (`name=value` items, already validated), if any.
+    pub options: Vec<String>,
+}
+
+/// `pg_class.reloptions` / `attoptions` from `name=value` items.
+pub(crate) fn text_array(items: &[String]) -> Option<Datum> {
+    let elems: Vec<Datum> = items
+        .iter()
+        .map(|s| Datum::from_bytes(s.as_bytes()))
+        .collect();
+    (!items.is_empty()).then(|| make_array(25, 1, &elems, -1, b'i'))
 }
 
 /// A value list for one catalog row, by column name.
@@ -149,7 +164,12 @@ impl Writer<'_> {
     }
 
     /// `recordDependencyOn` (skipping pinned referenced objects).
-    fn depend(&self, obj: (Oid, Oid, i32), refobj: (Oid, Oid, i32), deptype: u8) -> Result<()> {
+    pub(crate) fn depend(
+        &self,
+        obj: (Oid, Oid, i32),
+        refobj: (Oid, Oid, i32),
+        deptype: u8,
+    ) -> Result<()> {
         if is_pinned(refobj.0, refobj.1) {
             return Ok(());
         }
@@ -170,7 +190,7 @@ impl Writer<'_> {
 }
 
 /// catalog.c `IsPinnedObject`.
-fn is_pinned(class: Oid, obj: Oid) -> bool {
+pub(crate) fn is_pinned(class: Oid, obj: Oid) -> bool {
     const PG_DATABASE: Oid = 1262;
     obj < FIRST_UNPINNED_OBJECT_ID
         && class != PG_DATABASE
@@ -201,7 +221,7 @@ fn type_maximum_size(typid: Oid, typmod: i32, enc: i32) -> i32 {
 }
 
 /// `heapam_relation_needs_toast_table`.
-fn needs_toast_table(atts: &[Attr], typmods: &[i32], enc: i32) -> bool {
+pub(crate) fn needs_toast_table(atts: &[Attr], typmods: &[i32], enc: i32) -> bool {
     let (mut len, mut unknown, mut toastable) = (0usize, false, false);
     for (a, &m) in atts.iter().zip(typmods) {
         len = len.next_multiple_of(storage::heap::alignby(a.align));
@@ -224,7 +244,7 @@ fn needs_toast_table(atts: &[Attr], typmods: &[i32], enc: i32) -> bool {
 }
 
 /// `pg_mbcliplen` for UTF8: the longest prefix of at most `n` bytes.
-fn clip(s: &str, mut n: usize) -> &str {
+pub(crate) fn clip(s: &str, mut n: usize) -> &str {
     while !s.is_char_boundary(n) {
         n -= 1;
     }
@@ -232,7 +252,7 @@ fn clip(s: &str, mut n: usize) -> &str {
 }
 
 /// indexcmds.c `makeObjectName`.
-fn make_object_name(name1: &str, name2: &str, label: &str) -> String {
+pub(crate) fn make_object_name(name1: &str, name2: &str, label: &str) -> String {
     let avail = NAMEDATALEN - 1 - (1 + label.len() + 1);
     let (mut n1, mut n2) = (name1.len(), name2.len());
     while n1 + n2 > avail {
@@ -252,24 +272,74 @@ const SYSTEM_COLUMNS: [(&str, i16, Oid, i16, bool, u8); 6] = [
     ("tableoid", -6, 26, 4, true, b'i'),
 ];
 
-/// One pg_attribute row's own fields.
-struct AttRow<'a> {
-    name: &'a str,
-    num: i16,
-    typid: Oid,
-    typmod: i32,
-    ndims: i16,
-    len: i16,
-    byval: bool,
-    align: u8,
-    storage: u8,
-    notnull: bool,
-    hasdef: bool,
-    collation: Oid,
-    options: Option<Datum>,
+/// The TOAST table to make for a relation.
+pub(crate) struct NewToast {
+    pub oid: Oid,
+    pub index: Oid,
+    pub namespace: Oid,
+    pub owner: Oid,
+    pub persistence: u8,
+    pub frozenxid: u32,
+    pub minmxid: u32,
 }
 
-fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
+/// An index build on an empty heap: the metapage, also in the init fork
+/// of an unlogged index (`btbuildempty`).
+pub(crate) fn build_empty_btree(
+    c: &storage::Cluster,
+    loc: RelFileLocator,
+    persistence: u8,
+) -> Result<()> {
+    heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, true))?;
+    if persistence == b'u' {
+        heapam::init_block(c, loc, storage::Fork::Init, |p| btree_metapage(p, true))?;
+    }
+    Ok(())
+}
+
+/// The system columns' pg_attribute rows.
+fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Result<()> {
+    for (n, num, typid, len, byval, align) in SYSTEM_COLUMNS {
+        rows.attribute.push(w.insert_row(attribute_vals(
+            rel,
+            &AttRow {
+                name: n,
+                num,
+                typid,
+                typmod: -1,
+                ndims: 0,
+                len,
+                byval,
+                align,
+                storage: b'p',
+                notnull: true,
+                hasdef: false,
+                collation: 0,
+                options: None,
+            },
+        ))?);
+    }
+    Ok(())
+}
+
+/// One pg_attribute row's own fields.
+pub(crate) struct AttRow<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) num: i16,
+    pub(crate) typid: Oid,
+    pub(crate) typmod: i32,
+    pub(crate) ndims: i16,
+    pub(crate) len: i16,
+    pub(crate) byval: bool,
+    pub(crate) align: u8,
+    pub(crate) storage: u8,
+    pub(crate) notnull: bool,
+    pub(crate) hasdef: bool,
+    pub(crate) collation: Oid,
+    pub(crate) options: Option<Datum>,
+}
+
+pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
     vec![
         ("attrelid", oid(relid)),
         ("attname", name(a.name)),
@@ -299,6 +369,43 @@ fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
     ]
 }
 
+/// A NOT NULL constraint's pg_constraint row (`StoreRelNotNull`).
+pub(crate) fn not_null_vals(con: Oid, conname: &str, nsp: Oid, relid: Oid, attnum: i16) -> Vals {
+    vec![
+        ("oid", oid(con)),
+        ("conname", name(conname)),
+        ("connamespace", oid(nsp)),
+        ("contype", ch(b'n')),
+        ("condeferrable", boolean(false)),
+        ("condeferred", boolean(false)),
+        ("conenforced", boolean(true)),
+        ("convalidated", boolean(true)),
+        ("conrelid", oid(relid)),
+        ("contypid", oid(0)),
+        ("conindid", oid(0)),
+        ("conparentid", oid(0)),
+        ("confrelid", oid(0)),
+        ("confupdtype", ch(b' ')),
+        ("confdeltype", ch(b' ')),
+        ("confmatchtype", ch(b' ')),
+        ("conislocal", boolean(true)),
+        ("coninhcount", int2(0)),
+        ("connoinherit", boolean(false)),
+        ("conperiod", boolean(false)),
+        (
+            "conkey",
+            Some(make_array(21, 1, &[Datum::from_i16(attnum)], 2, b's')),
+        ),
+        ("confkey", None),
+        ("conpfeqop", None),
+        ("conppeqop", None),
+        ("conffeqop", None),
+        ("confdelsetcols", None),
+        ("conexclop", None),
+        ("conbin", None),
+    ]
+}
+
 /// pg_class fields that differ between the relations we create.
 struct ClassRow<'a> {
     oid: Oid,
@@ -316,6 +423,8 @@ struct ClassRow<'a> {
     replident: u8,
     frozenxid: u32,
     minmxid: u32,
+    persistence: u8,
+    options: Option<Datum>,
 }
 
 fn class_vals(c: &ClassRow) -> Vals {
@@ -336,7 +445,7 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("reltoastrelid", oid(c.toastrelid)),
         ("relhasindex", boolean(c.hasindex)),
         ("relisshared", boolean(false)),
-        ("relpersistence", ch(b'p')),
+        ("relpersistence", ch(c.persistence)),
         ("relkind", ch(c.kind)),
         ("relnatts", int2(c.natts)),
         ("relchecks", int2(0)),
@@ -352,7 +461,7 @@ fn class_vals(c: &ClassRow) -> Vals {
         ("relfrozenxid", oid(c.frozenxid)),
         ("relminmxid", oid(c.minmxid)),
         ("relacl", None),
-        ("reloptions", None),
+        ("reloptions", c.options.clone()),
         ("relpartbound", None),
     ]
 }
@@ -366,7 +475,7 @@ fn type_vals(
 
 /// The empty btree an index build on an empty heap writes: just the
 /// metapage (nbtpage.c `_bt_initmetapage`, root `P_NONE`).
-fn btree_metapage(p: &mut [u8], allequalimage: bool) {
+pub(crate) fn btree_metapage(p: &mut [u8], allequalimage: bool) {
     const BTP_META: u16 = 1 << 3;
     storage::page::init(p, 16); // BTPageOpaqueData
     let m = storage::page::HEADER_SIZE;
@@ -392,8 +501,8 @@ impl CatalogSnapshot {
     }
 
     /// `GetNewRelFileNumber`: an OID unused in pg_class whose file doesn't
-    /// exist yet.
-    fn new_relfilenode(&self, x: &Transaction) -> Result<Oid> {
+    /// exist yet (`backend`: a temporary relation's, see `RelFileLocator`).
+    pub(crate) fn new_relfilenode(&self, x: &Transaction, backend: Option<u32>) -> Result<Oid> {
         let c = x.cluster();
         loop {
             let o = self.new_oid(x, |o| self.rel(o).is_some())?;
@@ -401,6 +510,7 @@ impl CatalogSnapshot {
                 spc: self.db.tablespace,
                 db: self.db.oid,
                 rel: o,
+                backend,
             };
             if !c.smgr.exists(&loc, storage::Fork::Main) {
                 return Ok(o);
@@ -412,6 +522,184 @@ impl CatalogSnapshot {
         self.procs_named(name)
             .find(|p| p.pronamespace == PG_CATALOG_NAMESPACE)
             .map_or(0, |p| p.oid)
+    }
+
+    /// `ChooseConstraintName`: `name1_name2_label`, else with a number
+    /// after the label, unused in namespace `nsp` and not in `others`.
+    pub fn choose_constraint_name(
+        &self,
+        name1: &str,
+        name2: &str,
+        label: &str,
+        nsp: Oid,
+        others: &[String],
+    ) -> String {
+        let taken = |n: &str| {
+            others.iter().any(|m| m == n)
+                || (self.rows.constraint.iter()).any(|k| k.conname == n && k.connamespace == nsp)
+        };
+        let mut conname = make_object_name(name1, name2, label);
+        for pass in 1.. {
+            if !taken(&conname) {
+                break;
+            }
+            conname = make_object_name(name1, name2, &format!("{label}{pass}"));
+        }
+        conname
+    }
+
+    /// `RelationCreateStorage` (+ the init fork of an unlogged relation,
+    /// `heapam_relation_set_new_filelocator`).
+    pub(crate) fn create_rel_storage(
+        &self,
+        x: &Transaction,
+        loc: RelFileLocator,
+        persistence: u8,
+    ) -> Result<()> {
+        x.create_storage(loc)?;
+        if persistence == b'u' {
+            x.create_init_fork(loc)?;
+        }
+        Ok(())
+    }
+
+    /// The TOAST namespace for tables in `nsp`: `pg_toast_temp_N` for
+    /// `pg_temp_N`, else `pg_toast`.
+    pub(crate) fn toast_namespace_for(&self, nsp: Oid) -> Oid {
+        self.namespace(nsp)
+            .and_then(|n| n.nspname.strip_prefix("pg_temp_"))
+            .and_then(|n| self.namespace_by_name(&format!("pg_toast_temp_{n}")))
+            .map_or(PG_TOAST_NAMESPACE, |n| n.oid)
+    }
+
+    /// The TOAST table of `relid` and its index (toasting.c
+    /// `create_toast_table`): rows, dependencies, files, the empty btree.
+    pub(crate) fn create_toast(
+        &self,
+        w: &Writer,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        t: &NewToast,
+        backend: Option<u32>,
+    ) -> Result<()> {
+        let x = w.x;
+        let loc = |rel| RelFileLocator {
+            spc: self.db.tablespace,
+            db: self.db.oid,
+            rel,
+            backend,
+        };
+        let (toast_oid, toast_index) = (t.oid, t.index);
+        let toast_name = format!("pg_toast_{relid}");
+        self.create_rel_storage(x, loc(toast_oid), t.persistence)?;
+        rows.class.push(w.insert_row(class_vals(&ClassRow {
+            oid: toast_oid,
+            name: &toast_name,
+            namespace: t.namespace,
+            reltype: 0,
+            owner: t.owner,
+            am: HEAP_AM,
+            pages: 0,
+            tuples: -1.0,
+            toastrelid: 0,
+            hasindex: true,
+            kind: b't',
+            natts: 3,
+            replident: b'n',
+            frozenxid: t.frozenxid,
+            minmxid: t.minmxid,
+            persistence: t.persistence,
+            options: None,
+        }))?);
+        let toast_cols: [(&str, Oid, i16, bool); 3] = [
+            ("chunk_id", 26, 4, true),
+            ("chunk_seq", 23, 4, true),
+            ("chunk_data", 17, -1, false),
+        ];
+        for (rel, cols) in [
+            (toast_oid, &toast_cols[..]),
+            (toast_index, &toast_cols[..2]),
+        ] {
+            if rel == toast_index {
+                rows.class.push(w.insert_row(class_vals(&ClassRow {
+                    oid: toast_index,
+                    name: &format!("{toast_name}_index"),
+                    namespace: t.namespace,
+                    reltype: 0,
+                    owner: t.owner,
+                    am: BTREE_AM,
+                    pages: 1,
+                    tuples: 0.0,
+                    toastrelid: 0,
+                    hasindex: false,
+                    kind: b'i',
+                    natts: 2,
+                    replident: b'n',
+                    frozenxid: 0,
+                    minmxid: 0,
+                    persistence: t.persistence,
+                    options: None,
+                }))?);
+            }
+            for (i, &(n, typid, len, byval)) in cols.iter().enumerate() {
+                rows.attribute.push(w.insert_row(attribute_vals(
+                    rel,
+                    &AttRow {
+                        name: n,
+                        num: i as i16 + 1,
+                        typid,
+                        typmod: -1,
+                        ndims: 0,
+                        len,
+                        byval,
+                        align: b'i',
+                        storage: b'p',
+                        notnull: false,
+                        hasdef: false,
+                        collation: 0,
+                        options: None,
+                    },
+                ))?);
+            }
+            if rel == toast_oid {
+                system_columns(w, rows, toast_oid)?;
+            }
+        }
+        let opclass =
+            |typ| -> Result<Oid> { Ok(self.default_opclass(typ, BTREE_AM)?.unwrap_or(0)) };
+        let int2v = |v: [i16; 2]| Some(make_array(21, 0, &v.map(Datum::from_i16), 2, b's'));
+        let oidv = |v: [Oid; 2]| Some(make_array(26, 0, &v.map(Datum::from_oid), 4, b'i'));
+        w.insert(
+            PG_INDEX,
+            vec![
+                ("indexrelid", oid(toast_index)),
+                ("indrelid", oid(toast_oid)),
+                ("indnatts", int2(2)),
+                ("indnkeyatts", int2(2)),
+                ("indisunique", boolean(true)),
+                ("indnullsnotdistinct", boolean(false)),
+                ("indisprimary", boolean(true)),
+                ("indisexclusion", boolean(false)),
+                ("indimmediate", boolean(true)),
+                ("indisclustered", boolean(false)),
+                ("indisvalid", boolean(true)),
+                ("indcheckxmin", boolean(false)),
+                ("indisready", boolean(true)),
+                ("indislive", boolean(true)),
+                ("indisreplident", boolean(false)),
+                ("indkey", int2v([1, 2])),
+                ("indcollation", oidv([0, 0])),
+                ("indclass", oidv([opclass(26)?, opclass(23)?])),
+                ("indoption", int2v([0, 0])),
+                ("indexprs", None),
+                ("indpred", None),
+            ],
+        )?;
+        w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 1), b'a')?;
+        w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 2), b'a')?;
+        w.depend((PG_CLASS, toast_oid, 0), (PG_CLASS, relid, 0), b'i')?;
+        self.create_rel_storage(x, loc(toast_index), t.persistence)?;
+        build_empty_btree(x.cluster(), loc(toast_index), t.persistence)
     }
 
     /// CREATE TABLE: write every catalog row stock writes (relation,
@@ -498,7 +786,11 @@ impl CatalogSnapshot {
 
         // OIDs in stock's order: relation, array type, row type, defaults,
         // NOT NULL constraints, TOAST table, TOAST index.
-        let relid = self.new_relfilenode(x)?;
+        let persistence = def.persistence;
+        let backend = (persistence == b't')
+            .then(|| self.temp_backend(def.namespace))
+            .flatten();
+        let relid = self.new_relfilenode(x, backend)?;
         let type_used = |o| self.typ(o).is_some();
         let array_oid = self.new_oid(x, type_used)?;
         let type_oid = self.new_oid(x, |o| type_used(o) || o == array_oid)?;
@@ -506,8 +798,9 @@ impl CatalogSnapshot {
             spc: self.db.tablespace,
             db: self.db.oid,
             rel,
+            backend,
         };
-        x.create_storage(loc(relid))?;
+        self.create_rel_storage(x, loc(relid), persistence)?;
         let toast = needs_toast_table(&atts, &typmods, encoding);
 
         // Defaults and constraints get their OIDs before the toast table.
@@ -527,28 +820,20 @@ impl CatalogSnapshot {
         let mut nn_names: Vec<String> = Vec::new();
         let mut notnulls = Vec::new();
         for (i, col) in def.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
-            let taken = |n: &str| {
-                nn_names.iter().any(|m| m == n)
-                    || self
-                        .rows
-                        .constraint
-                        .iter()
-                        .any(|k| k.conname == n && k.connamespace == def.namespace)
-            };
-            let mut conname = make_object_name(relname, &col.name, "not_null");
-            for pass in 1.. {
-                if !taken(&conname) {
-                    break;
-                }
-                conname = make_object_name(relname, &col.name, &format!("not_null{pass}"));
-            }
+            let conname = self.choose_constraint_name(
+                relname,
+                &col.name,
+                "not_null",
+                def.namespace,
+                &nn_names,
+            );
             nn_names.push(conname.clone());
             let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
             notnulls.push((con_oid, i as i16 + 1, conname));
         }
         let (toast_oid, toast_index) = if toast {
-            let t = self.new_relfilenode(x)?;
-            let i = self.new_relfilenode(x)?;
+            let t = self.new_relfilenode(x, backend)?;
+            let i = self.new_relfilenode(x, backend)?;
             (t, i)
         } else {
             (0, 0)
@@ -635,6 +920,8 @@ impl CatalogSnapshot {
             replident: b'd',
             frozenxid: recent_xmin,
             minmxid,
+            persistence,
+            options: text_array(&def.options),
         }))?);
 
         // pg_attribute: user columns (with the attribute version), then the
@@ -670,33 +957,10 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        let system_columns = |w: &Writer, rows: &mut crate::Rows, rel: Oid| -> Result<()> {
-            for (n, num, typid, len, byval, align) in SYSTEM_COLUMNS {
-                rows.attribute.push(w.insert_row(attribute_vals(
-                    rel,
-                    &AttRow {
-                        name: n,
-                        num,
-                        typid,
-                        typmod: -1,
-                        ndims: 0,
-                        len,
-                        byval,
-                        align,
-                        storage: b'p',
-                        notnull: true,
-                        hasdef: false,
-                        collation: 0,
-                        options: None,
-                    },
-                ))?);
-            }
-            Ok(())
-        };
         system_columns(&w, &mut rows, relid)?;
 
         // pg_depend / pg_shdepend for the relation and its columns.
-        if def.owner != BOOTSTRAP_SUPERUSERID {
+        if !is_pinned(PG_AUTHID, def.owner) {
             w.insert(
                 PG_SHDEPEND,
                 vec![
@@ -744,39 +1008,13 @@ impl CatalogSnapshot {
 
         // pg_constraint 'n' (StoreRelNotNull)
         for (con_oid, attnum, conname) in &notnulls {
-            rows.constraint.push(w.insert_row(vec![
-                ("oid", oid(*con_oid)),
-                ("conname", name(conname)),
-                ("connamespace", oid(def.namespace)),
-                ("contype", ch(b'n')),
-                ("condeferrable", boolean(false)),
-                ("condeferred", boolean(false)),
-                ("conenforced", boolean(true)),
-                ("convalidated", boolean(true)),
-                ("conrelid", oid(relid)),
-                ("contypid", oid(0)),
-                ("conindid", oid(0)),
-                ("conparentid", oid(0)),
-                ("confrelid", oid(0)),
-                ("confupdtype", ch(b' ')),
-                ("confdeltype", ch(b' ')),
-                ("confmatchtype", ch(b' ')),
-                ("conislocal", boolean(true)),
-                ("coninhcount", int2(0)),
-                ("connoinherit", boolean(false)),
-                ("conperiod", boolean(false)),
-                (
-                    "conkey",
-                    Some(make_array(21, 1, &[Datum::from_i16(*attnum)], 2, b's')),
-                ),
-                ("confkey", None),
-                ("conpfeqop", None),
-                ("conppeqop", None),
-                ("conffeqop", None),
-                ("confdelsetcols", None),
-                ("conexclop", None),
-                ("conbin", None),
-            ])?);
+            rows.constraint.push(w.insert_row(not_null_vals(
+                *con_oid,
+                conname,
+                def.namespace,
+                relid,
+                *attnum,
+            ))?);
             w.depend(
                 (PG_CONSTRAINT, *con_oid, 0),
                 (PG_CLASS, relid, *attnum as i32),
@@ -784,114 +1022,17 @@ impl CatalogSnapshot {
             )?;
         }
 
-        // TOAST table and its index (toasting.c create_toast_table).
         if toast {
-            let toast_name = format!("pg_toast_{relid}");
-            x.create_storage(loc(toast_oid))?;
-            rows.class.push(w.insert_row(class_vals(&ClassRow {
+            let t = NewToast {
                 oid: toast_oid,
-                name: &toast_name,
-                namespace: PG_TOAST_NAMESPACE,
-                reltype: 0,
+                index: toast_index,
+                namespace: self.toast_namespace_for(def.namespace),
                 owner: def.owner,
-                am: HEAP_AM,
-                pages: 0,
-                tuples: -1.0,
-                toastrelid: 0,
-                hasindex: true,
-                kind: b't',
-                natts: 3,
-                replident: b'n',
+                persistence,
                 frozenxid: recent_xmin,
                 minmxid,
-            }))?);
-            let toast_cols: [(&str, Oid, i16, bool); 3] = [
-                ("chunk_id", 26, 4, true),
-                ("chunk_seq", 23, 4, true),
-                ("chunk_data", 17, -1, false),
-            ];
-            for (rel, cols) in [
-                (toast_oid, &toast_cols[..]),
-                (toast_index, &toast_cols[..2]),
-            ] {
-                if rel == toast_index {
-                    rows.class.push(w.insert_row(class_vals(&ClassRow {
-                        oid: toast_index,
-                        name: &format!("{toast_name}_index"),
-                        namespace: PG_TOAST_NAMESPACE,
-                        reltype: 0,
-                        owner: def.owner,
-                        am: BTREE_AM,
-                        pages: 1,
-                        tuples: 0.0,
-                        toastrelid: 0,
-                        hasindex: false,
-                        kind: b'i',
-                        natts: 2,
-                        replident: b'n',
-                        frozenxid: 0,
-                        minmxid: 0,
-                    }))?);
-                }
-                for (i, &(n, typid, len, byval)) in cols.iter().enumerate() {
-                    rows.attribute.push(w.insert_row(attribute_vals(
-                        rel,
-                        &AttRow {
-                            name: n,
-                            num: i as i16 + 1,
-                            typid,
-                            typmod: -1,
-                            ndims: 0,
-                            len,
-                            byval,
-                            align: b'i',
-                            storage: b'p',
-                            notnull: false,
-                            hasdef: false,
-                            collation: 0,
-                            options: None,
-                        },
-                    ))?);
-                }
-                if rel == toast_oid {
-                    system_columns(&w, &mut rows, toast_oid)?;
-                }
-            }
-            let opclass =
-                |typ| -> Result<Oid> { Ok(self.default_opclass(typ, BTREE_AM)?.unwrap_or(0)) };
-            let int2v = |v: [i16; 2]| Some(make_array(21, 0, &v.map(Datum::from_i16), 2, b's'));
-            let oidv = |v: [Oid; 2]| Some(make_array(26, 0, &v.map(Datum::from_oid), 4, b'i'));
-            w.insert(
-                PG_INDEX,
-                vec![
-                    ("indexrelid", oid(toast_index)),
-                    ("indrelid", oid(toast_oid)),
-                    ("indnatts", int2(2)),
-                    ("indnkeyatts", int2(2)),
-                    ("indisunique", boolean(true)),
-                    ("indnullsnotdistinct", boolean(false)),
-                    ("indisprimary", boolean(true)),
-                    ("indisexclusion", boolean(false)),
-                    ("indimmediate", boolean(true)),
-                    ("indisclustered", boolean(false)),
-                    ("indisvalid", boolean(true)),
-                    ("indcheckxmin", boolean(false)),
-                    ("indisready", boolean(true)),
-                    ("indislive", boolean(true)),
-                    ("indisreplident", boolean(false)),
-                    ("indkey", int2v([1, 2])),
-                    ("indcollation", oidv([0, 0])),
-                    ("indclass", oidv([opclass(26)?, opclass(23)?])),
-                    ("indoption", int2v([0, 0])),
-                    ("indexprs", None),
-                    ("indpred", None),
-                ],
-            )?;
-            w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 1), b'a')?;
-            w.depend((PG_CLASS, toast_index, 0), (PG_CLASS, toast_oid, 2), b'a')?;
-            w.depend((PG_CLASS, toast_oid, 0), (PG_CLASS, relid, 0), b'i')?;
-            x.create_storage(loc(toast_index))?;
-            heapam::init_block(&c, loc(toast_index), |p| btree_metapage(p, true))?;
+            };
+            self.create_toast(&w, &mut rows, relid, &t, backend)?;
         }
         Ok((relid, CatalogSnapshot::new(self.db, rows)))
     }

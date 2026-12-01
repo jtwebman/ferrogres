@@ -49,13 +49,19 @@ pub struct RelFileLocator {
     pub db: Oid,
     /// `relfilenode` (upstream `RelFileNumber`).
     pub rel: Oid,
+    /// The owning session's proc number for a temporary relation
+    /// (`RelFileLocatorBackend.backend`), `None` otherwise.
+    pub backend: Option<u32>,
 }
 
 impl RelFileLocator {
-    /// Relative path of the fork's first segment (`GetRelationPath`, no
-    /// temp-relation `t<proc>_` form since we have no backends yet).
+    /// Relative path of the fork's first segment (`GetRelationPath`;
+    /// temporary relations are `t<proc>_<relfilenode>`).
     pub fn path(&self, fork: Fork) -> String {
-        let base = format!("{}/{}", db_path(self.spc, self.db), self.rel);
+        let base = match self.backend {
+            Some(b) => format!("{}/t{b}_{}", db_path(self.spc, self.db), self.rel),
+            None => format!("{}/{}", db_path(self.spc, self.db), self.rel),
+        };
         match fork {
             Fork::Main => base,
             f => format!("{base}_{}", f.name()),
@@ -234,6 +240,36 @@ impl Smgr {
         Ok(())
     }
 
+    /// Cut a fork down to `nblocks` blocks (`mdtruncate`): later segments
+    /// go, the last kept one is shortened. A missing fork is fine.
+    pub fn truncate(&self, rel: &RelFileLocator, fork: Fork, nblocks: u32) -> Result<()> {
+        for segno in 0.. {
+            let path = Self::seg_path(rel, fork, segno);
+            let full = self.root.join(&path);
+            if !full.exists() {
+                return Ok(());
+            }
+            let first = segno * RELSEG_SIZE;
+            let keep = nblocks.saturating_sub(first).min(RELSEG_SIZE) as u64 * BLCKSZ as u64;
+            let r = if keep == 0 && segno > 0 {
+                std::fs::remove_file(&full)
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&full)
+                    .and_then(|f| f.set_len(keep))
+            };
+            r.map_err(|e| {
+                let (code, m) = file_error(&e);
+                error!(
+                    code,
+                    "could not truncate file \"%s\" to %u blocks: %m", &path, nblocks, m
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Whether a directory exists (`check_db_file_conflict`).
     pub fn dir_exists(&self, path: &str) -> bool {
         self.root.join(path).is_dir()
@@ -391,6 +427,7 @@ mod tests {
             spc: GLOBAL_TABLESPACE,
             db: 0,
             rel: 1262,
+            backend: None,
         };
         assert_eq!(shared.path(Fork::Main), "global/1262");
         assert_eq!(shared.path(Fork::Fsm), "global/1262_fsm");
@@ -398,6 +435,7 @@ mod tests {
             spc: DEFAULT_TABLESPACE,
             db: 5,
             rel: 16384,
+            backend: None,
         };
         assert_eq!(r.path(Fork::Vm), "base/5/16384_vm");
         assert_eq!(Smgr::seg_path(&r, Fork::Main, 2), "base/5/16384.2");
@@ -407,5 +445,10 @@ mod tests {
             t.path(Fork::Main),
             "pg_tblspc/16400/PG_19_202610061/5/16384"
         );
+        let tmp = RelFileLocator {
+            backend: Some(3),
+            ..r
+        };
+        assert_eq!(tmp.path(Fork::Init), "base/5/t3_16384_init");
     }
 }

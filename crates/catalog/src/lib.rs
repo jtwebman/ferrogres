@@ -23,8 +23,9 @@
 //!
 //! # Not here yet
 //!
-//! No ACL checks (every lookup acts as superuser), no temp namespace of our
-//! own (callers pass the session's, if any), no TOAST (a TOASTed column we
+//! No ACL checks (every lookup acts as superuser). Temp namespaces are made
+//! by `init_temp_namespace`, but which one is the session's is the caller's to
+//! remember (it passes it to `search_path`). No TOAST (a TOASTed column we
 //! read is an error, so we read only short columns).
 
 mod database;
@@ -32,12 +33,14 @@ mod ddl;
 mod namespace;
 mod proc_ddl;
 mod rows;
+mod tablecmds;
 
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use rows::*;
+pub use tablecmds::{ColumnType, NewStorage};
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;
@@ -363,7 +366,21 @@ impl CatalogSnapshot {
     pub fn locator(&self, c: &Cluster, relid: Oid) -> Result<RelFileLocator> {
         let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
         let db = (!r.relisshared).then_some(self.db);
-        c.locator(db, r.oid, &r.relname, r.relfilenode, r.reltablespace)
+        let mut loc = c.locator(db, r.oid, &r.relname, r.relfilenode, r.reltablespace)?;
+        if r.relpersistence == b't' {
+            loc.backend = self.temp_backend(r.relnamespace);
+        }
+        Ok(loc)
+    }
+
+    /// The proc number whose temporary namespace `nsp` is (`pg_temp_N` or
+    /// `pg_toast_temp_N`; `GetTempNamespaceProcNumber`).
+    pub fn temp_backend(&self, nsp: Oid) -> Option<u32> {
+        let n = &self.namespace(nsp)?.nspname;
+        let n = n
+            .strip_prefix("pg_temp_")
+            .or_else(|| n.strip_prefix("pg_toast_temp_"))?;
+        n.parse().ok()
     }
 
     /// The storage tuple descriptor: one entry per `attnum` 1..=relnatts,

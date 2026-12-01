@@ -391,6 +391,25 @@ impl Xact {
         }
     }
 
+    /// The next `commit_command` commits the top transaction.
+    pub fn commit_pending(&self) -> bool {
+        match self.block() {
+            Started | End => true,
+            SubCommit => self.stack[0].block == End,
+            _ => false,
+        }
+    }
+
+    /// `AbortOutOfAnyTransaction`: back to idle, whatever the state.
+    pub fn abort_out_of_any(&mut self, guc: &mut Guc) {
+        self.abort_current(guc);
+        if self.block() != Default {
+            let _ = self.user_abort_block(false);
+            let _ = self.commit_command(guc);
+        }
+        self.notices.clear();
+    }
+
     /// `AbortCurrentTransaction`: the error path.
     pub fn abort_current(&mut self, guc: &mut Guc) {
         loop {

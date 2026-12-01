@@ -1153,3 +1153,120 @@ fn stock_reads_our_folder() {
         " x \n---\n 7\n(1 row)\n\n work_mem \n----------\n 3MB\n(1 row)\n\n  datname  \n-----------\n p16db\n postgres\n template0\n template1\n(4 rows)\n\n"
     );
 }
+
+/// Stop ferrogres (SIGTERM: a clean shutdown) and start stock on its
+/// folder with `ignore_system_indexes` (our catalog rows have no index
+/// entries yet).
+fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
+    let mut child = ours.child.take().unwrap();
+    let st = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(child.wait().unwrap().success());
+    let opts = format!(
+        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        ours.port,
+        ours.dir.display()
+    );
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(ours.dir.join("data"))
+        .args(["-w", "-o", &opts, "-l"])
+        .arg(ours.dir.join("log"))
+        .arg("start")
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "pg_ctl: {}{}",
+        String::from_utf8_lossy(&st.stderr),
+        std::fs::read_to_string(ours.dir.join("log")).unwrap_or_default()
+    );
+}
+
+/// `sql/ddl.sql` (P1-53: TEMP/UNLOGGED, ON COMMIT, CREATE TABLE AS,
+/// SELECT INTO, ALTER TABLE, RENAME, SET SCHEMA, TRUNCATE) through
+/// `difftest`, simple and extended protocol, each on fresh folders: zero
+/// differences.
+#[test]
+fn ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/ddl.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "ddl.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 200, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// P1-53: `sql/ddl_catalog.sql` on fresh stock and ferrogres folders gives
+/// identical catalog rows, OIDs and relfilenodes included: the temp
+/// tables' rows dumped in the session (`ddl_dump.sql`), then every row
+/// from 16384 up and the ALTERed tables' data as stock reads both folders
+/// (ours after our shutdown). Also the same relation files on disk (temp
+/// files gone, unlogged init forks there).
+#[test]
+fn ddl_catalog_rows() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-f", "ddl_catalog.sql"]));
+        let b = s.spawn(|| ours.psql(&["-f", "ddl_catalog.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(!a.contains("ERROR") && a.contains("class|"), "stock:\n{a}");
+    assert!(a == b, "ddl_catalog.sql: {}", first_diff(&a, &b));
+    let want = stock.psql(&["-f", "ddl_dump.sql"]);
+    stock_on_our_folder(&bin, &mut ours);
+    // Stock warns about the pg_statistic TOAST index it uses anyway.
+    let got: String = (ours.psql(&["-f", "ddl_dump.sql"]).lines())
+        .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(want.contains("t5|1|2|0"), "stock dump:\n{want}");
+    assert!(want == got, "ddl_dump.sql: {}", first_diff(&want, &got));
+    let files = |s: &Server| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(s.dir.join("data/base/5"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                n.starts_with('t')
+                    || (n.split('_').next().unwrap().parse::<u32>()).is_ok_and(|o| o >= 16384)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    // Stock unlinks dropped files at its next checkpoint: stop it first.
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock.dir.join("data"))
+        .args(["-m", "fast", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let (fa, fb) = (files(&stock), files(&ours));
+    assert!(fa.iter().any(|f| f.ends_with("_init")), "{fa:?}");
+    assert_eq!(fa, fb);
+}

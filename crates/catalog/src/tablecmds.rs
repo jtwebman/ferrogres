@@ -1,0 +1,1099 @@
+//! ALTER TABLE, TRUNCATE and the session's temp namespace: the catalog rows
+//! stock 19 writes (tablecmds.c, heap.c `RemoveAttributeById`/
+//! `StoreAttrMissingVal`, pg_attrdef.c, namespace.c
+//! `InitTempTableNamespace`, relcache.c `RelationSetNewRelfilenumber`,
+//! cluster.c `make_new_heap`/`finish_heap_swap`).
+//!
+//! Callers (the query crate) check names, permissions and relkinds and
+//! pick the error texts; these write rows and return the snapshot with
+//! them. Each call updates a catalog row at most once, so the caller
+//! increments the command counter between calls, as stock does between
+//! subcommands.
+
+use crate::ddl::*;
+use crate::rows::{FromDatum, make_array};
+use crate::{CatalogSnapshot, PgAttrdef, PgAttribute, PgClass, PgConstraint, PgType, Row};
+use errors::{Result, error, sqlstate};
+use std::collections::HashSet;
+use storage::{Attr, Oid, RelFileLocator, Transaction, heapam};
+use types::Datum;
+
+/// An object a default uses: `(classid, objid, objsubid)`.
+type Dep = (Oid, Oid, i32);
+
+/// One catalog row's values, edited by column name.
+pub(crate) struct Ed<'a> {
+    desc: &'a [Attr],
+    vals: &'a mut [Option<Datum>],
+}
+
+impl Ed<'_> {
+    fn ix(&self, col: &str) -> usize {
+        (self.desc.iter().position(|a| a.name == col)).unwrap_or_else(|| panic!("no column {col}"))
+    }
+    pub(crate) fn set(&mut self, col: &str, v: Option<Datum>) {
+        let i = self.ix(col);
+        self.vals[i] = v;
+    }
+    pub(crate) fn get(&self, col: &str) -> Option<&Datum> {
+        self.vals[self.ix(col)].as_ref()
+    }
+}
+
+/// The typed row of full catalog values.
+fn typed<R: Row>(desc: &[Attr], vals: &[Option<Datum>]) -> R {
+    let picked: Vec<Option<Datum>> = (R::COLUMNS.iter())
+        .map(|c| vals[desc.iter().position(|a| a.name == *c).unwrap()].clone())
+        .collect();
+    R::from_values(&picked).expect("catalog row")
+}
+
+/// Put `new` rows in place of the ones with the same key.
+fn swap_in<R, K: PartialEq>(v: &mut Vec<R>, new: Vec<R>, key: impl Fn(&R) -> K) {
+    for n in new {
+        match v.iter().position(|r| key(r) == key(&n)) {
+            Some(i) => v[i] = n,
+            None => v.push(n),
+        }
+    }
+}
+
+/// `attoptions` with the attribute version set (`attoptions_set_version`:
+/// other options kept, the version last).
+fn with_version(opts: Option<&Datum>, version: u64) -> Option<Datum> {
+    let mut items: Vec<String> = opts
+        .and_then(|d| Vec::<String>::from_datum(Some(d)))
+        .unwrap_or_default();
+    items.retain(|o| !o.starts_with("pg_attver="));
+    items.push(format!("pg_attver={version}"));
+    text_array(&items)
+}
+
+/// The attribute version alone, other options dropped (`RemoveAttributeById`).
+fn only_version(opts: Option<&Datum>) -> Option<Datum> {
+    let items: Vec<String> = opts
+        .and_then(|d| Vec::<String>::from_datum(Some(d)))
+        .unwrap_or_default();
+    text_array(
+        &(items.into_iter())
+            .filter(|o| o.starts_with("pg_attver="))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// A column's new type for ALTER COLUMN TYPE.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnType {
+    pub typid: Oid,
+    pub typmod: i32,
+    pub collation: Oid,
+    pub ndims: i16,
+}
+
+/// What a relation's files were and are after TRUNCATE or a rewrite.
+#[derive(Clone, Copy, Debug)]
+pub struct NewStorage {
+    pub old: RelFileLocator,
+    pub new: RelFileLocator,
+}
+
+fn tuple_failed(f: storage::TmFailure) -> errors::PgError {
+    match f {
+        storage::TmFailure::SelfModified { .. } => {
+            error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")
+        }
+        _ => error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"),
+    }
+}
+
+impl CatalogSnapshot {
+    /// `CatalogTupleUpdate` of each visible row of `R` matching `pred`
+    /// after `edit`; returns the new rows.
+    pub(crate) fn update<R: Row>(
+        &self,
+        x: &Transaction,
+        pred: impl Fn(&R) -> bool,
+        mut edit: impl FnMut(&R, &mut Ed),
+    ) -> Result<Vec<R>> {
+        let desc = self.tuple_desc(R::RELID);
+        let loc = self.locator(x.cluster(), R::RELID)?;
+        let mut out = Vec::new();
+        for (tid, row, mut vals) in self.scan_rows::<R>(x)? {
+            if !pred(&row) {
+                continue;
+            }
+            edit(
+                &row,
+                &mut Ed {
+                    desc: &desc,
+                    vals: &mut vals,
+                },
+            );
+            heapam::update(x, loc, tid, &desc, &vals)?.map_err(tuple_failed)?;
+            out.push(typed(&desc, &vals));
+        }
+        Ok(out)
+    }
+
+    fn update_class(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        edit: impl FnMut(&PgClass, &mut Ed),
+    ) -> Result<()> {
+        let new = self.update::<PgClass>(x, |r| r.oid == relid, edit)?;
+        swap_in(&mut rows.class, new, |r| r.oid);
+        Ok(())
+    }
+
+    fn update_atts(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        pred: impl Fn(&PgAttribute) -> bool,
+        edit: impl FnMut(&PgAttribute, &mut Ed),
+    ) -> Result<()> {
+        let new = self.update::<PgAttribute>(x, pred, edit)?;
+        swap_in(&mut rows.attribute, new, |r| (r.attrelid, r.attnum));
+        Ok(())
+    }
+
+    fn update_types(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        types: &[Oid],
+        edit: impl FnMut(&PgType, &mut Ed),
+    ) -> Result<()> {
+        let new = self.update::<PgType>(x, |t| types.contains(&t.oid), edit)?;
+        swap_in(&mut rows.typ, new, |r| r.oid);
+        Ok(())
+    }
+
+    fn rel_row(&self, relid: Oid) -> Result<&PgClass> {
+        self.rel(relid).ok_or_else(|| crate::lookup_failed(relid))
+    }
+
+    // --- temp namespaces ---
+
+    /// `InitTempTableNamespace` for proc number `proc`: `pg_temp_N` and
+    /// `pg_toast_temp_N`, made if missing (owned by the bootstrap
+    /// superuser, no ACL), else emptied of an earlier session's tables.
+    /// Returns both OIDs. Assigns an xid even if nothing was written, so
+    /// the caller can tell later whether this transaction committed.
+    pub fn init_temp_namespace(
+        &self,
+        x: &Transaction,
+        proc: u32,
+    ) -> Result<(Oid, Oid, CatalogSnapshot)> {
+        x.xid()?;
+        let name = format!("pg_temp_{proc}");
+        let (nsp, mut cur) = match self.namespace_by_name(&name) {
+            Some(n) => {
+                let o = n.oid;
+                (o, self.drop_relations_in(x, o)?)
+            }
+            None => self.create_namespace(x, &name)?,
+        };
+        x.command_counter_increment()?;
+        let tname = format!("pg_toast_temp_{proc}");
+        let toast = match cur.namespace_by_name(&tname) {
+            Some(n) => n.oid,
+            None => {
+                let (o, s) = cur.create_namespace(x, &tname)?;
+                x.command_counter_increment()?;
+                cur = s;
+                o
+            }
+        };
+        Ok((nsp, toast, cur))
+    }
+
+    /// `NamespaceCreate(name, BOOTSTRAP_SUPERUSERID, isTemp = true)`.
+    fn create_namespace(&self, x: &Transaction, name: &str) -> Result<(Oid, CatalogSnapshot)> {
+        if self.namespace_by_name(name).is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_SCHEMA,
+                "schema \"%s\" already exists", name
+            ));
+        }
+        let w = Writer { snap: self, x };
+        let o = self.new_oid(x, |o| self.namespace(o).is_some())?;
+        let mut rows = self.rows.clone();
+        rows.namespace.push(w.insert_row(vec![
+            ("oid", oid(o)),
+            ("nspname", self::name(name)),
+            ("nspowner", oid(BOOTSTRAP_SUPERUSERID)),
+            ("nspacl", None),
+        ])?);
+        Ok((o, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `RemoveTempRelations`: drop every table in namespace `nsp`.
+    pub fn drop_relations_in(&self, x: &Transaction, nsp: Oid) -> Result<CatalogSnapshot> {
+        let relids: Vec<Oid> = (self.rows.class.iter())
+            .filter(|r| r.relnamespace == nsp && r.relkind == b'r')
+            .map(|r| r.oid)
+            .collect();
+        let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
+        for r in relids {
+            cur = cur.drop_table(x, r)?;
+            x.command_counter_increment()?;
+        }
+        Ok(cur)
+    }
+
+    // --- columns ---
+
+    /// ADD COLUMN (`ATExecAddColumn`): the pg_attribute row (a new
+    /// attribute version; `missing` = the fast default, `StoreAttrMissingVal`),
+    /// relnatts, the default and the type/collation dependencies. A NOT
+    /// NULL constraint is the caller's next step ([`Self::add_not_null`]).
+    /// Returns the new attnum.
+    pub fn add_column(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        col: &ColumnDef,
+        missing: Option<Datum>,
+    ) -> Result<(i16, CatalogSnapshot)> {
+        let rel = self.rel_row(relid)?;
+        let attnum = rel.relnatts as usize + 1;
+        if attnum > MAX_HEAP_ATTRIBUTE_NUMBER {
+            return Err(error!(
+                sqlstate::TOO_MANY_COLUMNS,
+                "tables can have at most %d columns", MAX_HEAP_ATTRIBUTE_NUMBER
+            ));
+        }
+        let attnum = attnum as i16;
+        let t = self.typ(col.typid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for type %u", col.typid
+            )
+        })?;
+        if t.typtype == b'p' {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "column \"%s\" has pseudo-type %s", &col.name, &t.typname
+            ));
+        }
+        let collation = col.collation.unwrap_or(t.typcollation);
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let version = x.cluster().insert_lsn()?;
+        let mut vals = attribute_vals(
+            relid,
+            &AttRow {
+                name: &col.name,
+                num: attnum,
+                typid: col.typid,
+                typmod: col.typmod,
+                ndims: col.ndims,
+                len: t.typlen,
+                byval: t.typbyval,
+                align: t.typalign,
+                storage: t.typstorage,
+                notnull: col.not_null,
+                hasdef: col.default.is_some(),
+                collation,
+                options: with_version(None, version),
+            },
+        );
+        if let Some(m) = &missing {
+            for v in vals.iter_mut() {
+                match v.0 {
+                    "atthasmissing" => v.1 = boolean(true),
+                    "attmissingval" => {
+                        v.1 = Some(make_array(
+                            col.typid,
+                            1,
+                            std::slice::from_ref(m),
+                            t.typlen,
+                            t.typalign,
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rows.attribute.push(w.insert_row(vals)?);
+        self.update_class(x, &mut rows, relid, |_, e| {
+            e.set("relnatts", int2(attnum));
+        })?;
+        if let Some(adbin) = &col.default {
+            let used: HashSet<Oid> = self.rows.attrdef.iter().map(|d| d.oid).collect();
+            let def_oid = self.new_oid(x, |o| used.contains(&o))?;
+            self.store_default(
+                &w,
+                &mut rows,
+                relid,
+                attnum,
+                def_oid,
+                adbin,
+                &col.default_deps,
+            )?;
+        }
+        let att = (PG_CLASS, relid, attnum as i32);
+        w.depend(att, (PG_TYPE, col.typid, 0), b'n')?;
+        if collation != 0 && collation != DEFAULT_COLLATION_OID {
+            w.depend(att, (crate::ddl::PG_COLLATION, collation, 0), b'n')?;
+        }
+        Ok((attnum, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// `StoreAttrDefault`'s pg_attrdef row and dependencies.
+    #[allow(clippy::too_many_arguments)]
+    fn store_default(
+        &self,
+        w: &Writer,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        attnum: i16,
+        def_oid: Oid,
+        adbin: &str,
+        deps: &[(Oid, Oid, i32)],
+    ) -> Result<()> {
+        rows.attrdef.push(w.insert_row::<PgAttrdef>(vec![
+            ("oid", oid(def_oid)),
+            ("adrelid", oid(relid)),
+            ("adnum", int2(attnum)),
+            ("adbin", text(adbin)),
+        ])?);
+        w.depend(
+            (PG_ATTRDEF, def_oid, 0),
+            (PG_CLASS, relid, attnum as i32),
+            b'a',
+        )?;
+        for &d in deps {
+            w.depend((PG_ATTRDEF, def_oid, 0), d, b'n')?;
+        }
+        Ok(())
+    }
+
+    /// Delete pg_depend and pg_description rows of objects `(class, oid,
+    /// subid)` (as dependents), as `deleteOneObject` does.
+    fn forget_objects(&self, x: &Transaction, objs: &[(Oid, Oid, i32)]) -> Result<()> {
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let s = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
+        self.delete_where(x, PG_DEPEND, 3, |v| {
+            objs.contains(&(o(v, 0), o(v, 1), s(v, 2)))
+        })?;
+        self.delete_where(x, PG_DESCRIPTION, 3, |v| {
+            objs.contains(&(o(v, 1), o(v, 0), s(v, 2)))
+        })?;
+        Ok(())
+    }
+
+    /// Remove the column's default, if any (`RemoveAttrDefault`), without
+    /// touching `atthasdef`.
+    fn remove_default(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        attnum: i16,
+    ) -> Result<bool> {
+        let Some(d) = self.attrdef(relid, attnum).map(|d| d.oid) else {
+            return Ok(false);
+        };
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_ATTRDEF, 1, |v| o(v, 0) == d)?;
+        self.forget_objects(x, &[(PG_ATTRDEF, d, 0)])?;
+        rows.attrdef.retain(|a| a.oid != d);
+        Ok(true)
+    }
+
+    /// SET DEFAULT / DROP DEFAULT (`ATExecColumnDefault`): the old default
+    /// goes, the new one (cooked `adbin` and what it uses) gets a new OID.
+    pub fn set_default(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        new: Option<(&str, &[Dep])>,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        let had = self.remove_default(x, &mut rows, relid, attnum)?;
+        let w = Writer { snap: self, x };
+        if let Some((adbin, deps)) = new {
+            let used: HashSet<Oid> = self.rows.attrdef.iter().map(|d| d.oid).collect();
+            let def_oid = self.new_oid(x, |o| used.contains(&o))?;
+            self.store_default(&w, &mut rows, relid, attnum, def_oid, adbin, deps)?;
+        }
+        if had || new.is_some() {
+            self.update_atts(
+                x,
+                &mut rows,
+                |a| a.attrelid == relid && a.attnum == attnum,
+                |_, e| e.set("atthasdef", boolean(new.is_some())),
+            )?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// The NOT NULL constraint of a column (`findNotNullConstraintAttnum`).
+    pub fn not_null_constraint(&self, relid: Oid, attnum: i16) -> Option<&PgConstraint> {
+        self.constraints_of(relid)
+            .find(|c| c.contype == b'n' && c.conkey.as_deref() == Some(&[attnum][..]))
+    }
+
+    /// SET NOT NULL (`ATExecSetNotNull`): a pg_constraint `n` row named
+    /// `conname` and `attnotnull`. Checking the rows is the caller's.
+    pub fn add_not_null(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        conname: &str,
+    ) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?;
+        let w = Writer { snap: self, x };
+        let mut rows = self.rows.clone();
+        let con_oid = self.new_oid(x, |o| self.constraint(o).is_some())?;
+        rows.constraint.push(w.insert_row(not_null_vals(
+            con_oid,
+            conname,
+            rel.relnamespace,
+            relid,
+            attnum,
+        ))?);
+        w.depend(
+            (PG_CONSTRAINT, con_oid, 0),
+            (PG_CLASS, relid, attnum as i32),
+            b'a',
+        )?;
+        if self.attribute(relid, attnum).is_some_and(|a| !a.attnotnull) {
+            self.update_atts(
+                x,
+                &mut rows,
+                |a| a.attrelid == relid && a.attnum == attnum,
+                |_, e| e.set("attnotnull", boolean(true)),
+            )?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Delete a constraint row and its dependency/comment rows.
+    fn remove_constraint(&self, x: &Transaction, rows: &mut crate::Rows, con: Oid) -> Result<()> {
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_CONSTRAINT, 1, |v| o(v, 0) == con)?;
+        self.forget_objects(x, &[(PG_CONSTRAINT, con, 0)])?;
+        rows.constraint.retain(|c| c.oid != con);
+        Ok(())
+    }
+
+    /// DROP NOT NULL (`ATExecDropNotNull`): the constraint goes,
+    /// `attnotnull` is cleared. `keep_flag`: leave `attnotnull` (ALTER
+    /// TYPE drops and re-adds the constraint).
+    pub fn drop_not_null(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        keep_flag: bool,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        if let Some(c) = self.not_null_constraint(relid, attnum).map(|c| c.oid) {
+            self.remove_constraint(x, &mut rows, c)?;
+        }
+        if !keep_flag {
+            self.update_atts(
+                x,
+                &mut rows,
+                |a| a.attrelid == relid && a.attnum == attnum,
+                |_, e| e.set("attnotnull", boolean(false)),
+            )?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Objects depending on a column other than its default and NOT NULL
+    /// constraint, as `(classid, objid, deptype)`.
+    fn column_dependents(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+    ) -> Result<Vec<(Oid, Oid, u8)>> {
+        let loc = self.locator(x.cluster(), PG_DEPEND)?;
+        let desc = self.tuple_desc(PG_DEPEND);
+        let snap = x.snapshot();
+        let mut out = Vec::new();
+        for t in x.scan(loc, &snap)? {
+            let v = t?.deform(&desc)?;
+            let g = |i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+            let sub = v[5].as_ref().map_or(0, |d| d.as_i32());
+            if (g(3), g(4), sub) == (PG_CLASS, relid, attnum as i32) {
+                out.push((g(0), g(1), v[6].as_ref().map_or(0, |d| d.as_char())));
+            }
+        }
+        Ok(out)
+    }
+
+    /// DROP COLUMN (`ATExecDropColumn` → `RemoveAttributeById`): the
+    /// column's default and NOT NULL constraint go, the attribute is
+    /// marked dropped and renamed `........pg.dropped.N........`. Other
+    /// dependents (indexes, views, ...) aren't supported yet.
+    pub fn drop_column(&self, x: &Transaction, relid: Oid, attnum: i16) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        for (class, obj, _) in self.column_dependents(x, relid, attnum)? {
+            match class {
+                PG_ATTRDEF => {
+                    self.remove_default(x, &mut rows, relid, attnum)?;
+                }
+                PG_CONSTRAINT if self.constraint(obj).is_some_and(|c| c.contype == b'n') => {
+                    self.remove_constraint(x, &mut rows, obj)?;
+                }
+                _ => {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "DROP COLUMN of a column with dependent objects in catalog %u is not supported yet",
+                        class
+                    ));
+                }
+            }
+        }
+        self.forget_objects(x, &[(PG_CLASS, relid, attnum as i32)])?;
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let s = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_i16());
+        self.delete_where(x, PG_STATISTIC, 2, |v| {
+            o(v, 0) == relid && s(v, 1) == attnum
+        })?;
+        let dropped = format!("........pg.dropped.{attnum}........");
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum == attnum,
+            |_, e| {
+                e.set("attisdropped", boolean(true));
+                e.set("atttypid", oid(0));
+                e.set("attnotnull", boolean(false));
+                e.set("atthasdef", boolean(false));
+                e.set("attgenerated", ch(0));
+                e.set("attname", name(&dropped));
+                e.set("atthasmissing", boolean(false));
+                e.set("attmissingval", None);
+                e.set("attstattarget", None);
+                e.set("attacl", None);
+                let opts = only_version(e.get("attoptions"));
+                e.set("attoptions", opts);
+                e.set("attfdwoptions", None);
+            },
+        )?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// RENAME COLUMN (`renameatt_internal`).
+    pub fn rename_column(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        newname: &str,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum == attnum,
+            |_, e| e.set("attname", name(newname)),
+        )?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `makeArrayTypeName`: `_name`, with more underscores until unused.
+    fn array_type_name(&self, name: &str, nsp: Oid, skip: Oid) -> Result<String> {
+        (1..NAMEDATALEN - 1)
+            .map(|i| clip(&format!("{}{name}", "_".repeat(i)), NAMEDATALEN - 1).to_string())
+            .find(|n| self.typ_by_name(n, nsp).is_none_or(|t| t.oid == skip))
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "could not form array type name for type \"%s\"", name
+                )
+            })
+    }
+
+    /// RENAME TO (`RenameRelationInternal` + `RenameTypeInternal` of the
+    /// row type and its array type).
+    pub fn rename_relation(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        newname: &str,
+    ) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?;
+        let nsp = rel.relnamespace;
+        if self.rel_by_name(newname, nsp).is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_TABLE,
+                "relation \"%s\" already exists", newname
+            ));
+        }
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| e.set("relname", name(newname)))?;
+        if let Some(t) = self.typ(rel.reltype) {
+            if self
+                .typ_by_name(newname, nsp)
+                .is_some_and(|o| o.oid != t.oid)
+            {
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "type \"%s\" already exists", newname
+                ));
+            }
+            let arr = t.typarray;
+            let arrname = self.array_type_name(newname, nsp, arr)?;
+            self.update_types(x, &mut rows, &[t.oid], |_, e| {
+                e.set("typname", name(newname))
+            })?;
+            if arr != 0 {
+                self.update_types(x, &mut rows, &[arr], |_, e| {
+                    e.set("typname", name(&arrname))
+                })?;
+            }
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// SET SCHEMA (`AlterTableNamespaceInternal`): the relation, its row
+    /// and array types, its constraints, and its namespace dependency.
+    pub fn set_namespace(&self, x: &Transaction, relid: Oid, nsp: Oid) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?;
+        let old = rel.relnamespace;
+        let nspname = self.namespace(nsp).map_or("", |n| n.nspname.as_str());
+        if self.rel_by_name(&rel.relname, nsp).is_some() {
+            return Err(error!(
+                sqlstate::DUPLICATE_TABLE,
+                "relation \"%s\" already exists in schema \"%s\"", &rel.relname, nspname
+            ));
+        }
+        let types: Vec<Oid> = self
+            .typ(rel.reltype)
+            .map(|t| [t.oid, t.typarray])
+            .into_iter()
+            .flatten()
+            .filter(|&t| t != 0)
+            .collect();
+        for &t in &types {
+            let tn = &self.typ(t).unwrap().typname;
+            if self.typ_by_name(tn, nsp).is_some() {
+                return Err(error!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "type \"%s\" already exists in schema \"%s\"", tn, nspname
+                ));
+            }
+        }
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| e.set("relnamespace", oid(nsp)))?;
+        self.update_types(x, &mut rows, &types, |_, e| e.set("typnamespace", oid(nsp)))?;
+        let new = self.update::<PgConstraint>(
+            x,
+            |c| c.conrelid == relid && c.connamespace == old,
+            |_, e| e.set("connamespace", oid(nsp)),
+        )?;
+        swap_in(&mut rows.constraint, new, |c| c.oid);
+        // changeDependencyFor
+        let w = Writer { snap: self, x };
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let me = (PG_CLASS, relid);
+        self.delete_where(x, PG_DEPEND, 5, |v| {
+            (o(v, 0), o(v, 1)) == me && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
+        })?;
+        w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// OWNER TO (`ATExecChangeOwner`): the relation, its TOAST table and
+    /// index, its row and array types, and the owner dependency.
+    pub fn change_owner(&self, x: &Transaction, relid: Oid, owner: Oid) -> Result<CatalogSnapshot> {
+        let rel = self.rel_row(relid)?;
+        if rel.relowner == owner {
+            return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
+        }
+        let mut rels = vec![relid];
+        if rel.reltoastrelid != 0 {
+            rels.push(rel.reltoastrelid);
+            rels.extend(self.toast_index(rel.reltoastrelid));
+        }
+        let mut rows = self.rows.clone();
+        let new = self.update::<PgClass>(
+            x,
+            |r| rels.contains(&r.oid),
+            |_, e| e.set("relowner", oid(owner)),
+        )?;
+        swap_in(&mut rows.class, new, |r| r.oid);
+        let types: Vec<Oid> = self
+            .typ(rel.reltype)
+            .map(|t| [t.oid, t.typarray])
+            .into_iter()
+            .flatten()
+            .filter(|&t| t != 0)
+            .collect();
+        self.update_types(x, &mut rows, &types, |_, e| e.set("typowner", oid(owner)))?;
+        // changeDependencyOnOwner (shdepChangeDep)
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_SHDEPEND, 7, |v| {
+            o(v, 0) == self.db.oid
+                && (o(v, 1), o(v, 2)) == (PG_CLASS, relid)
+                && v[6].as_ref().map_or(0, |d| d.as_char()) == b'o'
+        })?;
+        if !is_pinned(PG_AUTHID, owner) {
+            Writer { snap: self, x }.insert(
+                PG_SHDEPEND,
+                vec![
+                    ("dbid", oid(self.db.oid)),
+                    ("classid", oid(PG_CLASS)),
+                    ("objid", oid(relid)),
+                    ("objsubid", int4(0)),
+                    ("refclassid", oid(PG_AUTHID)),
+                    ("refobjid", oid(owner)),
+                    ("deptype", ch(b'o')),
+                ],
+            )?;
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// SET/RESET (storage parameters): the new `reloptions`.
+    pub fn set_reloptions(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        options: &[String],
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| {
+            e.set("reloptions", text_array(options))
+        })?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// A relation's `reloptions` items.
+    pub fn reloptions(&self, x: &Transaction, relid: Oid) -> Result<Vec<String>> {
+        let desc = self.tuple_desc(PgClass::RELID);
+        let i = desc.iter().position(|a| a.name == "reloptions").unwrap();
+        Ok(self
+            .scan_rows::<PgClass>(x)?
+            .into_iter()
+            .find(|r| r.1.oid == relid)
+            .and_then(|r| Vec::<String>::from_datum(r.2[i].as_ref()))
+            .unwrap_or_default())
+    }
+
+    /// ALTER COLUMN TYPE's catalog part (`ATExecAlterColumnType`): the
+    /// attribute (new attribute versions for it and every later column),
+    /// its type/collation dependencies, statistics. `rewrite`: the table is
+    /// rewritten, so every missing value goes (`RelationClearMissing`); else
+    /// this column's is repacked as the new type. The default is the
+    /// caller's ([`Self::set_default`]), as is the NOT NULL constraint.
+    pub fn alter_column_type(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        t: &ColumnType,
+        rewrite: bool,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        let mut cur = self;
+        let cleared;
+        if rewrite && self.attributes(relid).iter().any(|a| a.atthasmissing) {
+            self.update_atts(
+                x,
+                &mut rows,
+                |a| a.attrelid == relid && a.atthasmissing,
+                |_, e| {
+                    e.set("atthasmissing", boolean(false));
+                    e.set("attmissingval", None);
+                },
+            )?;
+            x.command_counter_increment()?;
+            cleared = CatalogSnapshot::new(self.db, rows.clone());
+            cur = &cleared;
+        }
+        let old = cur
+            .attribute(relid, attnum)
+            .ok_or_else(|| crate::lookup_failed(relid))?;
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        let s = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_i32());
+        let (oldtyp, oldcoll) = (old.atttypid, old.attcollation);
+        cur.delete_where(x, PG_DEPEND, 6, |v| {
+            (o(v, 0), o(v, 1), s(v, 2)) == (PG_CLASS, relid, attnum as i32)
+                && ((o(v, 3), o(v, 4)) == (PG_TYPE, oldtyp)
+                    || (o(v, 3), o(v, 4)) == (crate::ddl::PG_COLLATION, oldcoll))
+        })?;
+        let ty = cur.typ(t.typid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for type %u", t.typid
+            )
+        })?;
+        let version = x.cluster().insert_lsn()?;
+        let missing = (!rewrite && old.atthasmissing)
+            .then(|| old.missing_value())
+            .flatten();
+        cur.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.attnum >= attnum,
+            |a, e| {
+                if a.attnum == attnum {
+                    if let Some(m) = &missing {
+                        let arr =
+                            make_array(t.typid, 1, std::slice::from_ref(m), ty.typlen, ty.typalign);
+                        e.set("attmissingval", Some(arr));
+                    }
+                    e.set("atttypid", oid(t.typid));
+                    e.set("atttypmod", int4(t.typmod));
+                    e.set("attcollation", oid(t.collation));
+                    e.set("attndims", int2(t.ndims));
+                    e.set("attlen", int2(ty.typlen));
+                    e.set("attbyval", boolean(ty.typbyval));
+                    e.set("attalign", ch(ty.typalign));
+                    e.set("attstorage", ch(ty.typstorage));
+                    e.set("attcompression", ch(0));
+                }
+                let opts = with_version(e.get("attoptions"), version);
+                e.set("attoptions", opts);
+            },
+        )?;
+        let w = Writer { snap: cur, x };
+        let att = (PG_CLASS, relid, attnum as i32);
+        w.depend(att, (PG_TYPE, t.typid, 0), b'n')?;
+        if t.collation != 0 && t.collation != DEFAULT_COLLATION_OID {
+            w.depend(att, (crate::ddl::PG_COLLATION, t.collation, 0), b'n')?;
+        }
+        let s2 = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_i16());
+        cur.delete_where(x, PG_STATISTIC, 2, |v| {
+            o(v, 0) == relid && s2(v, 1) == attnum
+        })?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    // --- new files: TRUNCATE and table rewrites ---
+
+    /// The TOAST index of a TOAST table.
+    fn toast_index(&self, toast: Oid) -> Option<Oid> {
+        let want = format!("{}_index", self.rel(toast)?.relname);
+        let nsp = self.rel(toast)?.relnamespace;
+        (self.rows.class.iter())
+            .find(|r| r.relkind == b'i' && r.relnamespace == nsp && r.relname == want)
+            .map(|r| r.oid)
+    }
+
+    /// `RelationSetNewRelfilenumber`: a new, empty file for `relid`
+    /// (dropped at abort; the old one goes at commit) and its pg_class
+    /// row updated. An index gets its empty btree (`reindex_index`).
+    fn set_new_relfilenode(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        relid: Oid,
+    ) -> Result<NewStorage> {
+        let rel = self.rel_row(relid)?.clone();
+        let old = self.locator(x.cluster(), relid)?;
+        let new_rel = self.new_relfilenode(x, old.backend)?;
+        let new = RelFileLocator {
+            rel: new_rel,
+            ..old
+        };
+        self.create_rel_storage(x, new, rel.relpersistence)?;
+        let index = rel.relkind == b'i';
+        if index {
+            build_empty_btree(x.cluster(), new, rel.relpersistence)?;
+        }
+        let (xmin, mxid) = if index {
+            (0, 0)
+        } else {
+            (x.snapshot().xmin, x.cluster().control.next_multi)
+        };
+        self.update_class(x, rows, relid, |_, e| {
+            e.set("relfilenode", oid(new_rel));
+            // index_update_stats leaves a never-counted index at -1.
+            e.set("relpages", int4(0));
+            e.set("reltuples", Some(Datum::from_f32(-1.0)));
+            e.set("relallvisible", int4(0));
+            e.set("relallfrozen", int4(0));
+            e.set("relfrozenxid", oid(xmin));
+            e.set("relminmxid", oid(mxid));
+        })?;
+        x.drop_storage(old);
+        Ok(NewStorage { old, new })
+    }
+
+    /// TRUNCATE of a table made in an earlier transaction
+    /// (`ExecuteTruncateGuts`): new files for it, its TOAST table and the
+    /// TOAST index, in that order.
+    pub fn truncate_new_files(&self, x: &Transaction, relid: Oid) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.set_new_relfilenode(x, &mut rows, relid)?;
+        let toast = self.rel_row(relid)?.reltoastrelid;
+        if toast != 0 {
+            self.set_new_relfilenode(x, &mut rows, toast)?;
+            if let Some(i) = self.toast_index(toast) {
+                self.set_new_relfilenode(x, &mut rows, i)?;
+            }
+        }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `heap_truncate_one_rel`: empty a table made in this transaction (or
+    /// an ON COMMIT DELETE ROWS one) in place, with its TOAST table; the
+    /// TOAST index gets its empty btree back.
+    pub fn truncate_in_place(&self, x: &Transaction, relid: Oid) -> Result<()> {
+        let c = x.cluster();
+        x.truncate_storage(self.locator(c, relid)?)?;
+        let toast = self.rel_row(relid)?.reltoastrelid;
+        if toast != 0 {
+            x.truncate_storage(self.locator(c, toast)?)?;
+            if let Some(i) = self.toast_index(toast) {
+                let loc = self.locator(c, i)?;
+                x.truncate_storage(loc)?;
+                heapam::init_block(c, loc, storage::Fork::Main, |p| btree_metapage(p, true))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A table rewrite's catalog side (`make_new_heap` + `finish_heap_swap`
+    /// without swapping TOAST by content): the transient table's OIDs (its
+    /// relation, which becomes the new relfilenode, array and row types,
+    /// TOAST table and index), a new TOAST table `pg_toast_<relid>` if the
+    /// current columns need one, the old TOAST table dropped. The caller
+    /// copies the rows from `old` to `new`.
+    pub fn rewrite_table(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+    ) -> Result<(NewStorage, CatalogSnapshot)> {
+        let rel = self.rel_row(relid)?.clone();
+        let old = self.locator(x.cluster(), relid)?;
+        let backend = old.backend;
+        let transient = self.new_relfilenode(x, backend)?;
+        let type_used = |o| self.typ(o).is_some();
+        let a = self.new_oid(x, type_used)?;
+        self.new_oid(x, |o| type_used(o) || o == a)?;
+        let new = RelFileLocator {
+            rel: transient,
+            ..old
+        };
+        self.create_rel_storage(x, new, rel.relpersistence)?;
+        let cols: Vec<&PgAttribute> = self
+            .columns(relid)
+            .iter()
+            .filter(|c| !c.attisdropped)
+            .collect();
+        let atts: Vec<Attr> = cols.iter().map(|c| c.attr()).collect();
+        let typmods: Vec<i32> = cols.iter().map(|c| c.atttypmod).collect();
+        let encoding = self.database(self.db.oid).map_or(6, |d| d.encoding);
+        let toast = if needs_toast_table(&atts, &typmods, encoding) {
+            let t = self.new_relfilenode(x, backend)?;
+            Some((t, self.new_relfilenode(x, backend)?))
+        } else {
+            None
+        };
+        // Drop the old TOAST table and index.
+        let mut cur = CatalogSnapshot::new(self.db, self.rows.clone());
+        if rel.reltoastrelid != 0 {
+            cur = cur.drop_toast(x, rel.reltoastrelid)?;
+        }
+        let mut rows = cur.rows.clone();
+        let (xmin, mxid) = (x.snapshot().xmin, x.cluster().control.next_multi);
+        if let Some((t, i)) = toast {
+            let nt = NewToast {
+                oid: t,
+                index: i,
+                namespace: cur.toast_namespace_for(rel.relnamespace),
+                owner: rel.relowner,
+                persistence: rel.relpersistence,
+                frozenxid: xmin,
+                minmxid: mxid,
+            };
+            cur.create_toast(&Writer { snap: &cur, x }, &mut rows, relid, &nt, backend)?;
+        }
+        cur.update_class(x, &mut rows, relid, |_, e| {
+            e.set("relfilenode", oid(transient));
+            e.set("reltoastrelid", oid(toast.map_or(0, |t| t.0)));
+            e.set("relpages", int4(0));
+            e.set("reltuples", Some(Datum::from_f32(-1.0)));
+            e.set("relallvisible", int4(0));
+            e.set("relallfrozen", int4(0));
+            e.set("relfrozenxid", oid(xmin));
+            e.set("relminmxid", oid(mxid));
+        })?;
+        // finish_heap_swap: the rewritten rows hold every value.
+        cur.update_atts(
+            x,
+            &mut rows,
+            |a| a.attrelid == relid && a.atthasmissing,
+            |_, e| {
+                e.set("atthasmissing", boolean(false));
+                e.set("attmissingval", None);
+            },
+        )?;
+        x.drop_storage(old);
+        Ok((NewStorage { old, new }, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// Whether the live columns of `relid` may need TOAST.
+    fn needs_toast(&self, relid: Oid) -> bool {
+        let cols: Vec<&PgAttribute> = self
+            .columns(relid)
+            .iter()
+            .filter(|c| !c.attisdropped)
+            .collect();
+        let atts: Vec<Attr> = cols.iter().map(|c| c.attr()).collect();
+        let typmods: Vec<i32> = cols.iter().map(|c| c.atttypmod).collect();
+        let encoding = self.database(self.db.oid).map_or(6, |d| d.encoding);
+        needs_toast_table(&atts, &typmods, encoding)
+    }
+
+    /// `AlterTableCreateToastTable` after ALTER TABLE's catalog changes:
+    /// a TOAST table if the table has none and now needs one.
+    pub fn ensure_toast(&self, x: &Transaction, relid: Oid) -> Result<Option<CatalogSnapshot>> {
+        let rel = self.rel_row(relid)?.clone();
+        if rel.reltoastrelid != 0 || !self.needs_toast(relid) {
+            return Ok(None);
+        }
+        let backend = self.locator(x.cluster(), relid)?.backend;
+        let t = self.new_relfilenode(x, backend)?;
+        let i = self.new_relfilenode(x, backend)?;
+        let mut rows = self.rows.clone();
+        let nt = NewToast {
+            oid: t,
+            index: i,
+            namespace: self.toast_namespace_for(rel.relnamespace),
+            owner: rel.relowner,
+            persistence: rel.relpersistence,
+            frozenxid: x.snapshot().xmin,
+            minmxid: x.cluster().control.next_multi,
+        };
+        self.create_toast(&Writer { snap: self, x }, &mut rows, relid, &nt, backend)?;
+        self.update_class(x, &mut rows, relid, |_, e| e.set("reltoastrelid", oid(t)))?;
+        Ok(Some(CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// Delete a TOAST table, its index, and their rows.
+    fn drop_toast(&self, x: &Transaction, toast: Oid) -> Result<CatalogSnapshot> {
+        let mut rels = vec![toast];
+        rels.extend(self.toast_index(toast));
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        for r in &rels {
+            x.drop_storage(self.locator(x.cluster(), *r)?);
+        }
+        self.delete_where(x, PG_CLASS, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_ATTRIBUTE, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_INDEX, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, PG_DEPEND, 5, |v| {
+            (o(v, 0) == PG_CLASS && rels.contains(&o(v, 1)))
+                || (o(v, 3) == PG_CLASS && rels.contains(&o(v, 4)))
+        })?;
+        let mut rows = self.rows.clone();
+        rows.class.retain(|c| !rels.contains(&c.oid));
+        rows.attribute.retain(|a| !rels.contains(&a.attrelid));
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}

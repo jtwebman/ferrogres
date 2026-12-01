@@ -181,6 +181,15 @@ fn cancel(shared: &Shared, pid: i32, key: &[u8]) {
     }
 }
 
+/// Gives the proc number back however the thread ends (`ProcKill`).
+struct ProcSlot<'a>(&'a Shared, u32);
+
+impl Drop for ProcSlot<'_> {
+    fn drop(&mut self) {
+        self.0.procs.lock().unwrap().push_back(self.1);
+    }
+}
+
 /// Removes the session from the shared map however its thread ends.
 struct Registered<'a>(&'a Shared, i32);
 
@@ -300,6 +309,17 @@ fn run<S: Read + Write>(
     apply_settings(&mut guc, &catalog, db.oid, role.oid);
     let flags = Arc::new(Flags::default());
     let pid = shared.next_pid.fetch_add(1, Ordering::SeqCst);
+    // InitProcess
+    let Some(proc) = shared.procs.lock().unwrap().pop_front() else {
+        return c.report(&report!(
+            Fatal,
+            sqlstate::TOO_MANY_CONNECTIONS,
+            "sorry, too many clients already"
+        ));
+    };
+    let _proc = ProcSlot(shared, proc);
+    let mut query = query::Session::new(pid);
+    query.proc_number = proc;
     let mut sess = Session {
         pid,
         superuser,
@@ -317,7 +337,7 @@ fn run<S: Read + Write>(
         portals: HashMap::new(),
         notices: Vec::new(),
         flags: flags.clone(),
-        query: query::Session::new(pid),
+        query,
         shared: shared.clone(),
         timer: None,
     };
@@ -345,6 +365,7 @@ fn run<S: Read + Write>(
     }
     c.send(B::BackendKeyData { pid: sess.pid, key });
     let r = command_loop(c, &mut sess);
+    sess.end_session();
     // Abort an open transaction before leaving the session list, so
     // shutdown finds none running.
     drop(sess);

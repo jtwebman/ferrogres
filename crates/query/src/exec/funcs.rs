@@ -130,6 +130,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_backend_pid" => {
             Scalar(|cx, _| Ok(Some(Datum::from_i32(cx.env()?.session.backend_pid))))
         }
+        // namespace.c (the session checked the temp namespace at statement start)
+        "pg_my_temp_schema" => Scalar(|cx, _| {
+            let t = cx.env()?.session.temp.get();
+            Ok(Some(Datum::from_oid(t.map_or(0, |t| t.nsp))))
+        }),
         "pg_input_is_valid" => Scalar(|cx, a| {
             let r = input_check(cx, bytes(&a[0]), bytes(&a[1]))?;
             Ok(Some(Datum::from_bool(r.is_none())))

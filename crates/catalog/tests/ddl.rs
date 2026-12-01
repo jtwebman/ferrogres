@@ -259,6 +259,8 @@ fn create_and_drop_like_stock() {
         namespace: s2,
         owner,
         columns: columns(&cat, name, &adbin),
+        persistence: b'p',
+        options: Vec::new(),
     };
 
     // 1. Create the twins and fill one; committed.

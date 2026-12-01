@@ -82,6 +82,7 @@ pub mod funccmds;
 mod inline;
 pub mod nodes;
 pub mod plan;
+mod tablecmds;
 pub mod utility;
 
 use catalog::{CatalogSnapshot, SearchPath};
@@ -144,6 +145,37 @@ pub struct Session {
     pub(crate) prng: Cell<Option<[u64; 2]>>,
     /// How deeply SQL-language function calls are nested right now.
     pub(crate) sql_depth: Cell<u32>,
+    /// `MyProcNumber`: the session's temp namespace is `pg_temp_N`.
+    pub proc_number: u32,
+    /// `myTempNamespace`/`myTempToastNamespace`, once made or claimed,
+    /// with the transaction that did it (forgotten if that aborts).
+    pub(crate) temp: Cell<Option<TempNamespace>>,
+    /// `on_commits`: ON COMMIT DELETE ROWS / DROP tables, each with the
+    /// transaction that created it.
+    pub(crate) on_commit: RefCell<Vec<OnCommit>>,
+    /// Relations whose files this transaction made (`rd_createSubid`,
+    /// `rd_newRelfilelocatorSubid`): TRUNCATE empties those in place.
+    pub(crate) new_files: RefCell<Vec<(Oid, storage::TransactionId)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TempNamespace {
+    pub nsp: Oid,
+    pub toast: Oid,
+    pub xid: storage::TransactionId,
+    pub committed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnCommit {
+    pub relid: Oid,
+    pub drop: bool,
+    pub xid: storage::TransactionId,
+}
+
+/// Whether work of transaction `xid` stands: ours, or committed.
+pub(crate) fn xid_stands(x: &Transaction, xid: storage::TransactionId) -> bool {
+    x.is_current(xid) || x.cluster().xid_did_commit(xid).unwrap_or(false)
 }
 
 impl Session {
@@ -152,7 +184,39 @@ impl Session {
             backend_pid,
             prng: Cell::new(None),
             sql_depth: Cell::new(0),
+            proc_number: 0,
+            temp: Cell::new(None),
+            on_commit: RefCell::default(),
+            new_files: RefCell::default(),
         }
+    }
+
+    /// The session's temp namespace, if it has one that stands (the
+    /// transaction that made it is `x` or committed).
+    pub fn temp_namespace(&self, x: &Transaction) -> Option<Oid> {
+        let mut t = self.temp.get()?;
+        if !t.committed {
+            if x.is_current(t.xid) {
+                return Some(t.nsp);
+            }
+            if !xid_stands(x, t.xid) {
+                self.temp.set(None);
+                return None;
+            }
+            t.committed = true;
+            self.temp.set(Some(t));
+        }
+        Some(t.nsp)
+    }
+
+    /// Whether the session may own temp tables to drop at its end.
+    pub fn may_have_temp(&self) -> bool {
+        self.temp.get().is_some()
+    }
+
+    /// Whether COMMIT has ON COMMIT work to do ([`utility::pre_commit`]).
+    pub fn has_on_commit(&self) -> bool {
+        !self.on_commit.borrow().is_empty()
     }
 }
 
@@ -214,7 +278,7 @@ pub fn handles(stmt: &Stmt) -> bool {
     matches!(
         stmt,
         Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-    )
+    ) && tablecmds::select_into(stmt).is_none()
 }
 
 /// Analyze and plan `stmt`, which came from the query string `sql`.
@@ -256,8 +320,8 @@ pub fn prepare(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Prepared> {
     })
 }
 
-/// Run a prepared statement.
-pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+/// The executor state for running `p` in `ctx`.
+fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
     let io = IoCx {
         cat: ctx.catalog,
         sp: ctx.search_path,
@@ -278,18 +342,28 @@ pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
     );
     cx.xact_snapshot = ctx.xact_snapshot;
     cx.read_only = ctx.read_only;
+    cx
+}
+
+/// Run `p` to completion: the row count and the rows as datums.
+fn run_datums(cx: &exec::ExecCx, p: &Prepared) -> Result<(u64, Vec<exec::expr::Row>)> {
+    if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
+        return exec::modify::run(cx, &p.plan.plan);
+    }
+    let mut node = exec::init(cx, &p.plan.plan)?;
+    let mut rows = Vec::new();
+    while let Some(r) = node.next(cx)? {
+        cx.check_cancel()?;
+        rows.push(r);
+    }
+    Ok((rows.len() as u64, rows))
+}
+
+/// Run a prepared statement.
+pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
+    let cx = exec_cx(p, ctx);
     let cols = p.columns.as_deref().unwrap_or_default();
-    let (count, datums) = if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
-        exec::modify::run(&cx, &p.plan.plan)?
-    } else {
-        let mut node = exec::init(&cx, &p.plan.plan)?;
-        let mut rows = Vec::new();
-        while let Some(r) = node.next(&cx)? {
-            cx.check_cancel()?;
-            rows.push(r);
-        }
-        (rows.len() as u64, rows)
-    };
+    let (count, datums) = run_datums(&cx, p)?;
     let mut rows = Vec::with_capacity(datums.len());
     for r in datums {
         let mut out = Vec::with_capacity(cols.len());

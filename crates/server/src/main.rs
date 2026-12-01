@@ -63,6 +63,9 @@ pub struct Shared {
     pub cluster: Arc<Cluster>,
     /// Each database's committed catalog snapshot.
     pub catalogs: Arc<Catalogs>,
+    /// Free proc numbers (`ProcGlobal->freeProcs`: taken from the front,
+    /// given back at the end), which name temp namespaces `pg_temp_N`.
+    pub procs: Mutex<std::collections::VecDeque<u32>>,
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -163,10 +166,12 @@ fn start() -> Result<(), PgError> {
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
+    let procs = (0..guc.int("max_connections").max(1) as u32).collect();
     let shared = Arc::new(Shared {
         guc,
         sessions: Mutex::new(HashMap::new()),
         next_pid: AtomicI32::new(std::process::id() as i32),
+        procs: Mutex::new(procs),
         catalogs: Arc::new(Catalogs {
             cluster: cluster.clone(),
             map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),

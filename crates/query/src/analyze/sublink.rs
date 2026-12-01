@@ -30,6 +30,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == ExprKind::AlterColTransform {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in transform expression"
+                ),
+                location,
+            ));
+        }
         let q = super::parse_sub_analyze(self, &s.subselect, None, true)?;
         let kind = match (rowcompare, s.sub_link_type) {
             (Some(_), _) => SubLinkType::RowCompare,

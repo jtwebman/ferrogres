@@ -312,6 +312,11 @@ impl Session {
     /// `finish_xact_command`.
     fn finish_xact_command(&mut self) -> Result<(), PgError> {
         self.disarm_timeout();
+        if self.xact_started && self.xact.commit_pending() && self.query.has_on_commit() {
+            // PreCommit_on_commit_actions
+            let c = self.with_query_ctx(query::utility::pre_commit)?;
+            self.ddl_done(c)?;
+        }
         if self.xact_started {
             self.xact.commit_command(&mut self.guc)?;
             self.xact_started = false;
@@ -435,8 +440,10 @@ impl Session {
         let setting = self.guc.str("search_path");
         let user = self.current_user();
         let role = self.catalog.authid_by_name(user).map_or(0, |a| a.oid);
-        if !matches!(&self.search_path, Some((s, u, _)) if s == setting && u == user) {
-            let sp = self.catalog.search_path(setting, role, None)?;
+        let temp = (self.xact.tx().ok()).and_then(|tx| self.query.temp_namespace(tx));
+        if !matches!(&self.search_path, Some((s, u, p)) if s == setting && u == user && p.temp == temp)
+        {
+            let sp = self.catalog.search_path(setting, role, temp)?;
             self.search_path = Some((setting.into(), user.into(), sp));
         }
         let xact_snapshot = matches!(
@@ -469,12 +476,7 @@ impl Session {
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
         let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))?;
         self.notices.extend(r.notices);
-        if let Some(c) = r.catalog {
-            self.xact.set_catalog(self.catalog.clone(), c);
-            if let Some(c) = self.xact.catalog()? {
-                self.catalog = c;
-            }
-        }
+        self.ddl_done(r.catalog)?;
         let rows = r.rows.map(|(cols, rows)| {
             let rows = rows
                 .into_iter()
@@ -483,6 +485,38 @@ impl Session {
             (cols, rows)
         });
         Ok(Done { tag: r.tag, rows })
+    }
+
+    /// The session uses catalogs changed by DDL from now on.
+    fn ddl_done(&mut self, c: Option<catalog::CatalogSnapshot>) -> Result<(), PgError> {
+        if let Some(c) = c {
+            self.xact.set_catalog(self.catalog.clone(), c);
+            if let Some(c) = self.xact.catalog()? {
+                self.catalog = c;
+            }
+        }
+        Ok(())
+    }
+
+    /// `RemoveTempRelationsCallback`: at session end, drop the session's
+    /// temp tables in a transaction of their own.
+    pub fn end_session(&mut self) {
+        if !self.query.may_have_temp() {
+            return;
+        }
+        self.xact.abort_out_of_any(&mut self.guc);
+        self.xact_started = false;
+        self.start_xact_command();
+        let r = (|| {
+            let c = self.with_query_ctx(query::utility::remove_temp_relations)?;
+            self.ddl_done(c)?;
+            self.finish_xact_command()
+        })();
+        if let Err(e) = r {
+            crate::session::log(&e);
+            self.xact.abort_out_of_any(&mut self.guc);
+        }
+        self.disarm_timeout();
     }
 
     /// `PortalRun` of a planned statement.
@@ -834,6 +868,9 @@ impl Session {
                 let p = self.with_query_ctx(|ctx| query::prepare(sql, raw, ctx))?;
                 result = p.columns().map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
+            } else if query::utility::handles_utility(&raw.stmt) {
+                // CREATE TABLE AS analyzes its query at Parse.
+                self.with_query_ctx(|ctx| query::utility::parse_analyze(sql, &raw.stmt, ctx))?;
             }
         }
         if !name.is_empty() && self.prepared.contains_key(&name) {
@@ -1038,7 +1075,7 @@ impl Session {
                 // and PORTAL_ONE_SELECT vs PORTAL_MULTI_QUERY).
                 p.done = p.stmt.result.is_none();
                 // SELECT's tag counts this Execute's rows (PortalRun).
-                let tag = if tag.starts_with("SELECT") {
+                let tag = if tag.starts_with("SELECT") && p.stmt.result.is_some() {
                     format!("SELECT {n}")
                 } else {
                     tag.clone()

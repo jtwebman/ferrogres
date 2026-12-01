@@ -291,6 +291,8 @@ pub(crate) enum ExprKind {
     UpdateSource,
     Returning,
     ColumnDefault,
+    /// ALTER COLUMN TYPE ... USING.
+    AlterColTransform,
     WindowPartition,
     WindowOrder,
     WindowFrameRange,
@@ -319,6 +321,7 @@ impl ExprKind {
             ExprKind::UpdateSource => "UPDATE",
             ExprKind::Returning => "RETURNING",
             ExprKind::ColumnDefault => "DEFAULT",
+            ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
             ExprKind::WindowFrameRange => "window RANGE",
@@ -409,6 +412,10 @@ impl ParseState<'_> {
             ExprKind::ColumnDefault => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in DEFAULT expressions"
+            ),
+            ExprKind::AlterColTransform => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in transform expressions"
             ),
             ExprKind::WindowPartition
             | ExprKind::WindowOrder

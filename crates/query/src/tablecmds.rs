@@ -1,0 +1,1454 @@
+//! ALTER TABLE (tablecmds.c `AlterTable`: phase 1 checks and transforms
+//! each subcommand, phase 2 runs them pass by pass, phase 3 rewrites or
+//! verifies the rows), RENAME, SET SCHEMA, TRUNCATE, CREATE TABLE AS /
+//! SELECT INTO (createas.c), and ON COMMIT actions. The catalog rows are
+//! written by `catalog`'s tablecmds module.
+//!
+//! Not here yet: constraints other than NOT NULL, identity and generated
+//! columns, inheritance, ALTER of anything but plain tables' columns
+//! (views, sequences, indexes), rebuilding indexes or views that depend on
+//! a changed column (an error instead), RESTART IDENTITY (no sequences).
+
+use crate::analyze::collate::assign_expr_collations;
+use crate::analyze::{CoercionContext, Cx, ExprKind, ParseState, not_supported, var};
+use crate::exec::typeio::{Env, IoCx};
+use crate::nodes::{Expr, Plan, out::node_to_string, read::string_to_node};
+use crate::utility::{cook_default, creation_namespace, expr_references, reloptions};
+use crate::{OnCommit, Prepared, QueryCtx};
+use catalog::{CatalogSnapshot, ColumnDef, ColumnType, CreateTable};
+use errors::{PgError, Result, error, report, sqlstate};
+use parser::ast::{self, AlterTableType as T, CoercionForm, ConstrType, Node, ObjectType, Stmt};
+use storage::{Oid, heapam};
+use types::Datum;
+
+const PG_TOAST_NAMESPACE: Oid = 99;
+
+/// `errdetail_relkind_not_supported`.
+pub(crate) fn relkind_detail(relkind: u8) -> &'static str {
+    match relkind {
+        b'r' => "This operation is not supported for tables.",
+        b'i' => "This operation is not supported for indexes.",
+        b'S' => "This operation is not supported for sequences.",
+        b't' => "This operation is not supported for TOAST tables.",
+        b'v' => "This operation is not supported for views.",
+        b'm' => "This operation is not supported for materialized views.",
+        b'c' => "This operation is not supported for composite types.",
+        b'f' => "This operation is not supported for foreign tables.",
+        b'p' => "This operation is not supported for partitioned tables.",
+        _ => "This operation is not supported for partitioned indexes.",
+    }
+}
+
+/// `aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(...))`.
+fn not_owner(relkind: u8, name: &str) -> PgError {
+    let msg = match relkind {
+        b'v' => "must be owner of view %s",
+        b'm' => "must be owner of materialized view %s",
+        b'S' => "must be owner of sequence %s",
+        b'i' | b'I' => "must be owner of index %s",
+        b'f' => "must be owner of foreign table %s",
+        _ => "must be owner of table %s",
+    };
+    PgError::new(
+        errors::Severity::Error,
+        sqlstate::INSUFFICIENT_PRIVILEGE,
+        msg,
+        errors::args![name.to_string()],
+    )
+}
+
+/// `IsSystemClass`: catalogs and TOAST tables.
+fn is_system_class(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    let Some(r) = cat.rel(relid) else {
+        return false;
+    };
+    relid < storage::xact::FIRST_NORMAL_OBJECT_ID
+        || r.relnamespace == catalog::PG_CATALOG_NAMESPACE
+        || r.relkind == b't'
+}
+
+/// The session's own temp namespace and its TOAST twin.
+fn my_temp(cat: &CatalogSnapshot, ctx: &QueryCtx) -> Option<(Oid, Oid)> {
+    let nsp = ctx.session.temp_namespace(ctx.xact)?;
+    let toast = ctx.session.temp.get().map_or(0, |t| t.toast);
+    let _ = cat;
+    Some((nsp, toast))
+}
+
+/// A temporary relation of another session?
+fn others_temp(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid) -> bool {
+    let Some(r) = cat.rel(relid) else {
+        return false;
+    };
+    r.relpersistence == b't'
+        && my_temp(cat, ctx).is_none_or(|(n, t)| r.relnamespace != n && r.relnamespace != t)
+}
+
+/// `RangeVarGetRelidExtended` + `RangeVarCallbackForAlterRelation` (the
+/// common checks of ALTER TABLE, RENAME and SET SCHEMA). `None`: missing
+/// and `missing_ok` (the caller gives the NOTICE).
+fn alter_target(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rv: &ast::RangeVar,
+    missing_ok: bool,
+) -> Result<Option<Oid>> {
+    let cat = cx.cat;
+    let Some(relid) = cat.range_var_get_relid(
+        cx.sp,
+        rv.catalogname.as_deref(),
+        rv.schemaname.as_deref(),
+        &rv.relname,
+        missing_ok,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rel = cat.rel(relid).unwrap();
+    if !ctx.superuser && rel.relowner != ctx.role {
+        return Err(not_owner(rel.relkind, &rv.relname));
+    }
+    if is_system_class(cat, relid) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", &rv.relname
+        ));
+    }
+    if rel.relkind == b'c' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is a composite type", &rv.relname
+        )
+        .hint("Use ALTER TYPE instead.", vec![]));
+    }
+    Ok(Some(relid))
+}
+
+fn skip_notice(notices: &mut Vec<PgError>, relname: &str) {
+    notices.push(report!(
+        Notice,
+        sqlstate::SUCCESSFUL_COMPLETION,
+        "relation \"%s\" does not exist, skipping",
+        relname
+    ));
+}
+
+/// A plain `CatalogSnapshot` copy to chain changes from.
+fn copy(cat: &CatalogSnapshot) -> CatalogSnapshot {
+    CatalogSnapshot::new(cat.db, cat.rows.clone())
+}
+
+// --- running internal plans ---
+
+/// Run `plan` (no parameters, no WITH) against catalogs `cat` with a
+/// fresh snapshot of the transaction: the result rows.
+fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec<Option<Datum>>>> {
+    let planned = crate::plan::Planned {
+        plan,
+        nparams: 0,
+        ctes: Vec::new(),
+        nworktables: 0,
+    };
+    let snapshot = ctx.xact.snapshot();
+    let io = IoCx {
+        cat,
+        sp: ctx.search_path,
+        cfg: ctx.output,
+        env: Some(Env {
+            guc: ctx.guc,
+            session: ctx.session,
+            role: ctx.role,
+        }),
+    };
+    let cx = crate::exec::ExecCx::new(
+        ctx.xact.cluster(),
+        ctx.xact,
+        &snapshot,
+        io,
+        ctx.cancel,
+        &planned,
+    );
+    let mut node = crate::exec::init(&cx, &planned.plan)?;
+    let mut rows = Vec::new();
+    while let Some(r) = node.next(&cx)? {
+        cx.check_cancel()?;
+        rows.push(r);
+    }
+    Ok(rows)
+}
+
+/// `tlist` over every row of table `relid` (as `cat` describes it), the
+/// table's columns as `Var(1, attnum)`.
+fn scan_table(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    tlist: Vec<Expr>,
+) -> Result<Vec<Vec<Option<Datum>>>> {
+    let cols = (cat.columns(relid).iter())
+        .filter(|a| !a.attisdropped)
+        .map(|a| a.attnum)
+        .collect();
+    let child = Plan::SeqScan {
+        scanrelid: 1,
+        relid,
+        cols,
+        qual: Vec::new(),
+    };
+    run_plan(
+        cat,
+        ctx,
+        Plan::Result {
+            tlist,
+            qual: Vec::new(),
+            child: Some(Box::new(child)),
+        },
+    )
+}
+
+/// `contain_volatile_functions` for one expression.
+fn is_volatile(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    let f = match e {
+        Expr::Func(f) => f.funcid,
+        Expr::Op(o) => o.opfuncid,
+        Expr::NextValue(_) => return true,
+        _ => 0,
+    };
+    (f != 0 && cat.proc(f).is_some_and(|p| p.provolatile == b'v'))
+        || e.children().into_iter().any(|c| is_volatile(cat, c))
+}
+
+/// The column of a Var of table 1.
+fn column_var(cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> Expr {
+    let a = cat.attribute(relid, attnum).unwrap();
+    var(1, attnum, a.atttypid, a.atttypmod, a.attcollation)
+}
+
+/// `strip_implicit_coercions` (top level only).
+fn strip_implicit(e: Expr) -> Expr {
+    match e {
+        Expr::Func(f) if f.funcformat == CoercionForm::ImplicitCast && !f.args.is_empty() => {
+            strip_implicit(f.args.into_iter().next().unwrap())
+        }
+        Expr::Relabel(r) if r.relabelformat == CoercionForm::ImplicitCast => strip_implicit(*r.arg),
+        Expr::CoerceViaIO(r) if r.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit(*r.arg)
+        }
+        Expr::ArrayCoerce(r) if r.coerceformat == CoercionForm::ImplicitCast => {
+            strip_implicit(*r.arg)
+        }
+        e => e,
+    }
+}
+
+/// `ATColumnChangeRequiresRewrite`.
+fn requires_rewrite(e: &Expr, attnum: i16) -> bool {
+    match e {
+        Expr::Var(v) => v.varattno != attnum,
+        Expr::Relabel(r) => requires_rewrite(&r.arg, attnum),
+        _ => true,
+    }
+}
+
+// --- ALTER TABLE ---
+
+/// One phase-2 work item (`AlterTableCmd` after phase 1).
+enum Work<'a> {
+    AddColumn {
+        def: &'a ast::ColumnDef,
+        if_not_exists: bool,
+    },
+    /// The NOT NULL a column definition or `ADD CONSTRAINT ... NOT NULL`
+    /// asked for; `name` given, else chosen.
+    AddNotNull {
+        col: String,
+        name: Option<String>,
+    },
+    /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
+    ReAddNotNull {
+        attnum: i16,
+        name: String,
+    },
+    Default {
+        col: &'a str,
+        raw: Option<&'a Node>,
+    },
+    DropNotNull(&'a str),
+    DropColumn {
+        col: &'a str,
+        missing_ok: bool,
+    },
+    AlterType {
+        col: &'a str,
+        attnum: i16,
+        t: ColumnType,
+        /// The new value from the old row (`Var(1, n)`s of the old table).
+        transform: Expr,
+    },
+    Owner(Oid),
+    Options {
+        defs: Vec<ast::DefElem>,
+        reset: bool,
+    },
+}
+
+/// ALTER TABLE's state across passes (`AlteredTableInfo`).
+struct Altered<'a> {
+    relid: Oid,
+    relname: String,
+    /// The catalogs before the statement (what the old rows look like).
+    old: &'a CatalogSnapshot,
+    cur: CatalogSnapshot,
+    rewrite: bool,
+    verify_not_null: bool,
+    /// New column values for phase 3: (attnum, expression on the old row).
+    newvals: Vec<(i16, Expr)>,
+}
+
+/// `alter_table_type_to_string`.
+fn cmd_name(t: T) -> &'static str {
+    match t {
+        T::AddColumn => "ADD COLUMN",
+        T::ColumnDefault => "ALTER COLUMN ... SET DEFAULT",
+        T::DropNotNull => "ALTER COLUMN ... DROP NOT NULL",
+        T::SetNotNull => "ALTER COLUMN ... SET NOT NULL",
+        T::DropColumn => "DROP COLUMN",
+        T::AlterColumnType => "ALTER COLUMN ... SET DATA TYPE",
+        T::ChangeOwner => "OWNER TO",
+        T::SetRelOptions => "SET",
+        T::ResetRelOptions => "RESET",
+        T::AddConstraint => "ADD CONSTRAINT",
+        _ => "ALTER TABLE",
+    }
+}
+
+/// `get_rolespec_oid`.
+fn role_oid(cat: &CatalogSnapshot, ctx: &QueryCtx, r: &ast::RoleSpec) -> Result<Oid> {
+    use ast::RoleSpecType as R;
+    let name = match r.roletype {
+        R::CString => r.rolename.clone().unwrap_or_default(),
+        R::CurrentUser | R::CurrentRole => return Ok(ctx.role),
+        R::SessionUser => ctx.guc.guc().str("session_authorization").to_string(),
+        R::Public => "public".into(),
+    };
+    match cat.authid_by_name(&name) {
+        Some(a) if r.roletype != R::Public => Ok(a.oid),
+        _ => Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "role \"%s\" does not exist", name
+        )),
+    }
+}
+
+pub(crate) fn alter_table(
+    cx: &Cx,
+    stmt: &ast::AlterTableStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let Some(relid) = alter_target(cx, ctx, &stmt.relation, stmt.missing_ok)? else {
+        skip_notice(notices, &stmt.relation.relname);
+        return Ok(None);
+    };
+    let cat = cx.cat;
+    let rel = cat.rel(relid).unwrap().clone();
+    if others_temp(cat, ctx, relid) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter temporary tables of other sessions"
+        ));
+    }
+    // Phase 1 (ATPrepCmd): checks and transforms, then each into its pass.
+    let mut passes: Vec<Vec<Work>> = (0..12).map(|_| Vec::new()).collect();
+    const DROP: usize = 0;
+    const ALTER_TYPE: usize = 1;
+    const ADD_COL: usize = 2;
+    const OLD_CONSTR: usize = 5;
+    const COL_ATTRS: usize = 7;
+    const ADD_OTHERCONSTR: usize = 10;
+    const MISC: usize = 11;
+    let mut ps = ParseState::new(cx);
+    for cmd in &stmt.cmds {
+        if rel.relkind != b'r' && cmd.subtype != T::ChangeOwner {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "ALTER action %s cannot be performed on relation \"%s\"",
+                cmd_name(cmd.subtype),
+                &rel.relname
+            )
+            .detail(relkind_detail(rel.relkind), vec![]));
+        }
+        let col = cmd.name.as_deref().unwrap_or_default();
+        let (pass, w) = match cmd.subtype {
+            T::AddColumn => {
+                let Some(Node::ColumnDef(def)) = &cmd.def else {
+                    return Err(not_supported("this ADD COLUMN"));
+                };
+                (
+                    ADD_COL,
+                    Work::AddColumn {
+                        def,
+                        if_not_exists: cmd.missing_ok,
+                    },
+                )
+            }
+            T::ColumnDefault => (
+                if cmd.def.is_some() {
+                    ADD_OTHERCONSTR
+                } else {
+                    DROP
+                },
+                Work::Default {
+                    col,
+                    raw: cmd.def.as_ref(),
+                },
+            ),
+            T::DropNotNull => (DROP, Work::DropNotNull(col)),
+            T::SetNotNull => (
+                COL_ATTRS,
+                Work::AddNotNull {
+                    col: col.to_string(),
+                    name: None,
+                },
+            ),
+            T::AddConstraint => match &cmd.def {
+                Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull => (
+                    COL_ATTRS,
+                    Work::AddNotNull {
+                        col: c.keys.first().cloned().unwrap_or_default(),
+                        name: c.conname.clone(),
+                    },
+                ),
+                _ => return Err(not_supported("ADD CONSTRAINT other than NOT NULL")),
+            },
+            T::DropColumn => {
+                if cmd.behavior == ast::DropBehavior::Cascade {
+                    // Nothing but defaults and NOT NULLs can depend on a
+                    // column yet, and those go either way.
+                }
+                (
+                    DROP,
+                    Work::DropColumn {
+                        col,
+                        missing_ok: cmd.missing_ok,
+                    },
+                )
+            }
+            T::AlterColumnType => {
+                let Some(Node::ColumnDef(def)) = &cmd.def else {
+                    return Err(not_supported("this ALTER COLUMN TYPE"));
+                };
+                let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                (
+                    ALTER_TYPE,
+                    Work::AlterType {
+                        col,
+                        attnum,
+                        t,
+                        transform,
+                    },
+                )
+            }
+            T::ChangeOwner => {
+                let r = cmd.newowner.as_ref().unwrap();
+                (MISC, Work::Owner(role_oid(cat, ctx, r)?))
+            }
+            T::SetRelOptions | T::ResetRelOptions => {
+                let defs: Vec<ast::DefElem> = match &cmd.def {
+                    Some(Node::List(l)) => (l.iter())
+                        .filter_map(|n| match n {
+                            Node::DefElem(d) => Some((**d).clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (
+                    MISC,
+                    Work::Options {
+                        defs,
+                        reset: cmd.subtype == T::ResetRelOptions,
+                    },
+                )
+            }
+            _ => return Err(not_supported("this ALTER TABLE subcommand")),
+        };
+        passes[pass].push(w);
+    }
+    let _ = OLD_CONSTR;
+    let mut tab = Altered {
+        relid,
+        relname: rel.relname.clone(),
+        old: cat,
+        cur: copy(cat),
+        rewrite: false,
+        verify_not_null: false,
+        newvals: Vec::new(),
+    };
+    // Phase 2 (ATRewriteCatalogs).
+    for pass in 0..passes.len() {
+        let work = std::mem::take(&mut passes[pass]);
+        let mut readd = Vec::new();
+        for w in work {
+            exec_cmd(
+                cx,
+                ctx,
+                &mut tab,
+                w,
+                notices,
+                &mut passes[COL_ATTRS],
+                &mut readd,
+            )?;
+            ctx.xact.command_counter_increment()?;
+        }
+        if pass == ALTER_TYPE {
+            // ATPostAlterTypeCleanup: NOT NULL constraints of changed
+            // columns are dropped now and made again by name.
+            for (attnum, name) in readd {
+                tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
+                ctx.xact.command_counter_increment()?;
+                passes[OLD_CONSTR].push(Work::ReAddNotNull { attnum, name });
+            }
+        }
+    }
+    // Check to see if a toast table must be added.
+    if rel.relkind == b'r'
+        && let Some(s) = tab.cur.ensure_toast(ctx.xact, relid)?
+    {
+        tab.cur = s;
+        ctx.xact.command_counter_increment()?;
+    }
+    // Phase 3 (ATRewriteTables).
+    phase3(ctx, &mut tab)?;
+    Ok(Some(tab.cur))
+}
+
+/// `ATPrepAlterColumnType`: the column, its new type, and the expression
+/// computing the new value from the old row.
+fn prep_alter_type(
+    ps: &mut ParseState,
+    relid: Oid,
+    col: &str,
+    def: &ast::ColumnDef,
+) -> Result<(i16, ColumnType, Expr)> {
+    let cx = ps.cx;
+    let cat = cx.cat;
+    let relname = cat.rel(relid).unwrap().relname.clone();
+    // transformAlterTableStmt: the USING expression over the table's row,
+    // then the column (no position).
+    let given = def.raw_default.is_some();
+    let using = match &def.raw_default {
+        Some(raw) => {
+            let mut p = ParseState::new(cx);
+            let rv = ast::RangeVar {
+                catalogname: None,
+                schemaname: (cat.namespace(cat.rel(relid).unwrap().relnamespace))
+                    .map(|n| n.nspname.clone()),
+                relname: relname.clone(),
+                inh: true,
+                relpersistence: b'p',
+                alias: None,
+                location: -1,
+            };
+            let ns = p.add_relation(&rv)?;
+            p.namespace.push(ns);
+            Some(p.with_kind(ExprKind::AlterColTransform, |p| p.transform_expr(raw))?)
+        }
+        None => None,
+    };
+    let att = (cat.attributes(relid).iter())
+        .find(|a| a.attname == col && !a.attisdropped)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"%s\" of relation \"%s\" does not exist", col, &relname
+            )
+        })?
+        .clone();
+    // ATPrepAlterColumnType
+    if att.attnum <= 0 {
+        return Err(ps.pos(
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot alter system column \"%s\"", col
+            ),
+            def.location,
+        ));
+    }
+    let (typid, typmod) = ps.typename_type_id_and_mod(&def.type_name)?;
+    if let Some(c) = &def.coll_clause {
+        return Err(ps.pos(not_supported("COLLATE in ALTER COLUMN TYPE"), c.location));
+    }
+    let t = cat.typ(typid).unwrap();
+    if t.typtype == b'p' {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "column \"%s\" has pseudo-type %s",
+            col,
+            cx.format_type(typid)
+        ));
+    }
+    let collation = t.typcollation;
+    let ndims = def.type_name.array_bounds.len() as i16;
+    let transform = using.unwrap_or_else(|| column_var(cat, relid, att.attnum));
+    let from = transform.typ();
+    let coerced = cx.coerce_to_target_type(
+        transform,
+        from,
+        typid,
+        typmod,
+        CoercionContext::Assignment,
+        CoercionForm::ImplicitCast,
+        -1,
+    )?;
+    let Some(mut transform) = coerced else {
+        let target = cx.format_type(typid);
+        return Err(if given {
+            error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "result of USING clause for column \"%s\" cannot be cast automatically to type %s",
+                col,
+                target
+            )
+            .hint("You might need to add an explicit cast.", vec![])
+        } else {
+            let q = guc::quote_identifier(col, false);
+            error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" cannot be cast automatically to type %s", col, target
+            )
+            .hint(
+                "You might need to specify \"USING %s::%s\".",
+                errors::args![
+                    q,
+                    crate::analyze::format_type_with_typemod(cx, typid, typmod)
+                ],
+            )
+        });
+    };
+    assign_expr_collations(cat, &mut transform);
+    Ok((
+        att.attnum,
+        ColumnType {
+            typid,
+            typmod,
+            collation,
+            ndims,
+        },
+        transform,
+    ))
+}
+
+/// `ATExecCmd` for one work item.
+fn exec_cmd<'a>(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    tab: &mut Altered<'a>,
+    w: Work<'a>,
+    notices: &mut Vec<PgError>,
+    col_attrs: &mut Vec<Work<'a>>,
+    readd: &mut Vec<(i16, String)>,
+) -> Result<()> {
+    let x = ctx.xact;
+    let relid = tab.relid;
+    let relname = tab.relname.clone();
+    let no_column = |col: &str| {
+        error!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"%s\" of relation \"%s\" does not exist", col, &relname
+        )
+    };
+    // The live column `col`, or the error.
+    let find = |cat: &CatalogSnapshot, col: &str| -> Result<i16> {
+        let a = (cat.attributes(relid).iter())
+            .find(|a| a.attname == col && !a.attisdropped)
+            .ok_or_else(|| no_column(col))?;
+        if a.attnum <= 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot alter system column \"%s\"", col
+            ));
+        }
+        Ok(a.attnum)
+    };
+    match w {
+        Work::AddColumn { def, if_not_exists } => {
+            // check_for_column_name_collision
+            if let Some(a) = tab.cur.attribute_by_name(relid, &def.colname) {
+                if a.attnum <= 0 {
+                    return Err(error!(
+                        sqlstate::DUPLICATE_COLUMN,
+                        "column name \"%s\" conflicts with a system column name", &def.colname
+                    ));
+                }
+                if if_not_exists {
+                    notices.push(report!(
+                        Notice,
+                        sqlstate::DUPLICATE_COLUMN,
+                        "column \"%s\" of relation \"%s\" already exists, skipping",
+                        &def.colname,
+                        &relname
+                    ));
+                    return Ok(());
+                }
+                return Err(error!(
+                    sqlstate::DUPLICATE_COLUMN,
+                    "column \"%s\" of relation \"%s\" already exists", &def.colname, &relname
+                ));
+            }
+            let pcx = Cx {
+                cat: &tab.cur,
+                sp: cx.sp,
+                sql: cx.sql,
+                params: None,
+            };
+            let mut ps = ParseState::new(&pcx);
+            let col = crate::utility::column_def(&mut ps, def, &relname, true)?;
+            let default_expr = col.1;
+            let mut col = col.0;
+            col.default_deps = match &default_expr {
+                Some(e) => expr_references(&tab.cur, e)?,
+                None => Vec::new(),
+            };
+            col.default = default_expr.as_ref().map(node_to_string);
+            // The fast default: a non-volatile default evaluated once.
+            let mut missing = None;
+            if let Some(e) = &default_expr {
+                if is_volatile(&tab.cur, e) {
+                    tab.rewrite = true;
+                } else {
+                    let r = run_plan(
+                        &tab.cur,
+                        ctx,
+                        Plan::Result {
+                            tlist: vec![e.clone()],
+                            qual: Vec::new(),
+                            child: None,
+                        },
+                    )?;
+                    missing = r
+                        .into_iter()
+                        .next()
+                        .and_then(|r| r.into_iter().next().flatten());
+                }
+            }
+            let not_null = col.not_null;
+            let (attnum, next) = tab.cur.add_column(x, relid, &col, missing.clone())?;
+            tab.cur = next;
+            if let Some(e) = default_expr {
+                tab.newvals.push((attnum, e));
+            }
+            if missing.is_none() && not_null {
+                tab.verify_not_null = true;
+            }
+            if not_null {
+                let name = def
+                    .constraints
+                    .iter()
+                    .find(|c| c.contype == ConstrType::NotNull)
+                    .and_then(|c| c.conname.clone());
+                col_attrs.push(Work::AddNotNull {
+                    col: def.colname.clone(),
+                    name,
+                });
+            }
+        }
+        Work::AddNotNull { col, name } => {
+            let attnum = find(&tab.cur, &col)?;
+            if tab.cur.not_null_constraint(relid, attnum).is_some() {
+                return Ok(());
+            }
+            let nsp = tab.cur.rel(relid).unwrap().relnamespace;
+            let name = match name {
+                Some(n) => n,
+                None => tab
+                    .cur
+                    .choose_constraint_name(&relname, &col, "not_null", nsp, &[]),
+            };
+            let had = tab.cur.attribute(relid, attnum).unwrap().attnotnull;
+            tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
+            if !had {
+                tab.verify_not_null = true;
+            }
+        }
+        Work::ReAddNotNull { attnum, name } => {
+            tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
+        }
+        Work::Default { col, raw } => {
+            let attnum = find(&tab.cur, col)?;
+            let new = match raw {
+                Some(raw) => {
+                    let a = tab.cur.attribute(relid, attnum).unwrap().clone();
+                    let pcx = Cx {
+                        cat: &tab.cur,
+                        sp: cx.sp,
+                        sql: cx.sql,
+                        params: None,
+                    };
+                    let mut ps = ParseState::new(&pcx);
+                    cook_default(&mut ps, raw, col, a.atttypid, a.atttypmod).map_err(no_position)?
+                }
+                None => None,
+            };
+            let deps = match &new {
+                Some(e) => expr_references(&tab.cur, e)?,
+                None => Vec::new(),
+            };
+            let adbin = new.as_ref().map(node_to_string);
+            tab.cur =
+                tab.cur
+                    .set_default(x, relid, attnum, adbin.as_deref().map(|b| (b, &deps[..])))?;
+        }
+        Work::DropNotNull(col) => {
+            let a = (tab.cur.attributes(relid).iter())
+                .find(|a| a.attname == col && !a.attisdropped)
+                .ok_or_else(|| no_column(col))?;
+            if !a.attnotnull {
+                return Ok(());
+            }
+            let attnum = find(&tab.cur, col)?;
+            tab.cur = tab.cur.drop_not_null(x, relid, attnum, false)?;
+        }
+        Work::DropColumn { col, missing_ok } => {
+            let Some(a) = (tab.cur.attributes(relid).iter())
+                .find(|a| a.attname == col && !a.attisdropped)
+                .cloned()
+            else {
+                if missing_ok {
+                    notices.push(report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "column \"%s\" of relation \"%s\" does not exist, skipping",
+                        col,
+                        &relname
+                    ));
+                    return Ok(());
+                }
+                return Err(no_column(col));
+            };
+            if a.attnum <= 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot drop system column \"%s\"", col
+                ));
+            }
+            tab.cur = tab.cur.drop_column(x, relid, a.attnum)?;
+        }
+        Work::AlterType {
+            col,
+            attnum,
+            t,
+            transform,
+        } => {
+            let now = tab.cur.attribute(relid, attnum).unwrap().clone();
+            let was = tab.old.attribute(relid, attnum).unwrap();
+            if now.atttypid != was.atttypid || now.atttypmod != was.atttypmod {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter type of column \"%s\" twice", col
+                ));
+            }
+            if requires_rewrite(&transform, attnum) {
+                tab.rewrite = true;
+            }
+            // The default, re-coerced to the new type.
+            let default = match tab.cur.attrdef(relid, attnum) {
+                Some(d) => {
+                    let e = strip_implicit(string_to_node(&d.adbin)?);
+                    let from = e.typ();
+                    let pcx = Cx {
+                        cat: &tab.cur,
+                        sp: cx.sp,
+                        sql: cx.sql,
+                        params: None,
+                    };
+                    // No collation pass here, as in stock.
+                    let Some(e) = pcx.coerce_to_target_type(
+                        e,
+                        from,
+                        t.typid,
+                        t.typmod,
+                        CoercionContext::Assignment,
+                        CoercionForm::ImplicitCast,
+                        -1,
+                    )?
+                    else {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "default for column \"%s\" cannot be cast automatically to type %s",
+                            col,
+                            pcx.format_type(t.typid)
+                        ));
+                    };
+                    Some(e)
+                }
+                None => None,
+            };
+            // RememberAllDependentForRebuilding
+            if let Some(c) = tab.cur.not_null_constraint(relid, attnum) {
+                readd.push((attnum, c.conname.clone()));
+            }
+            tab.cur = tab
+                .cur
+                .alter_column_type(x, relid, attnum, &t, tab.rewrite)?;
+            tab.newvals.push((attnum, transform));
+            if let Some(e) = default {
+                x.command_counter_increment()?;
+                let deps = expr_references(&tab.cur, &e)?;
+                let adbin = node_to_string(&e);
+                tab.cur = tab
+                    .cur
+                    .set_default(x, relid, attnum, Some((&adbin, &deps)))?;
+            }
+        }
+        Work::Owner(owner) => {
+            let r = tab.cur.rel(relid).unwrap();
+            if r.relowner != owner && !ctx.superuser {
+                if r.relowner != ctx.role {
+                    return Err(not_owner(r.relkind, &relname));
+                }
+                if owner != ctx.role {
+                    let name = tab
+                        .cur
+                        .authid(owner)
+                        .map_or(String::new(), |a| a.rolname.clone());
+                    return Err(error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "must be able to SET ROLE \"%s\"", name
+                    ));
+                }
+            }
+            tab.cur = tab.cur.change_owner(x, relid, owner)?;
+        }
+        Work::Options { defs, reset } => {
+            let have = tab.cur.reloptions(x, relid)?;
+            let opts = reloptions(&have, &defs, reset)?;
+            tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
+        }
+    }
+    Ok(())
+}
+
+/// Phase 3: rewrite the table into a new file computing the new values,
+/// or check the rows against new NOT NULL constraints.
+fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
+    let relid = tab.relid;
+    let x = ctx.xact;
+    if tab.rewrite {
+        if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
+            && others_temp(tab.old, ctx, relid)
+        {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot rewrite temporary tables of other sessions"
+            ));
+        }
+        if tab.old.rel(relid).is_some_and(|r| r.relhasindex) {
+            return Err(not_supported("rewriting a table with indexes"));
+        }
+        // The new row: kept columns read from the old row, changed and
+        // added ones computed.
+        let natts = tab.cur.columns(relid).len();
+        let mut tlist = Vec::new();
+        let mut slots: Vec<Option<usize>> = vec![None; natts];
+        for a in tab.cur.columns(relid) {
+            if a.attisdropped {
+                continue;
+            }
+            let i = a.attnum as usize - 1;
+            let e = match tab.newvals.iter().rev().find(|v| v.0 == a.attnum) {
+                Some((_, e)) => e.clone(),
+                None if tab
+                    .old
+                    .attribute(relid, a.attnum)
+                    .is_some_and(|o| !o.attisdropped) =>
+                {
+                    column_var(tab.old, relid, a.attnum)
+                }
+                None => continue, // added without a default: NULL
+            };
+            slots[i] = Some(tlist.len());
+            tlist.push(e);
+        }
+        let rows = scan_table(tab.old, ctx, relid, tlist)?;
+        let (st, next) = tab.cur.rewrite_table(x, relid)?;
+        tab.cur = next;
+        let desc = tab.cur.tuple_desc(relid);
+        let atts = tab.cur.columns(relid).to_vec();
+        for r in rows {
+            let vals: Vec<Option<Datum>> =
+                slots.iter().map(|s| s.and_then(|i| r[i].clone())).collect();
+            for (a, v) in atts.iter().zip(&vals) {
+                if a.attnotnull && !a.attisdropped && v.is_none() {
+                    return Err(null_values(&tab.cur, relid, &a.attname, &tab.relname));
+                }
+            }
+            heapam::insert(x, st.new, &desc, &vals)?;
+        }
+        note_new_files(ctx, relid)?;
+    } else if tab.verify_not_null {
+        let cols: Vec<_> = (tab.cur.columns(relid).iter())
+            .filter(|a| a.attnotnull && !a.attisdropped)
+            .cloned()
+            .collect();
+        let tlist = cols
+            .iter()
+            .map(|a| var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            .collect();
+        for r in scan_table(&tab.cur, ctx, relid, tlist)? {
+            if let Some(i) = r.iter().position(|v| v.is_none()) {
+                return Err(null_values(&tab.cur, relid, &cols[i].attname, &tab.relname));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The phase 3 NOT NULL failure, with `errtablecol`.
+fn null_values(cat: &CatalogSnapshot, relid: Oid, col: &str, rel: &str) -> PgError {
+    let mut e = error!(
+        sqlstate::NOT_NULL_VIOLATION,
+        "column \"%s\" of relation \"%s\" contains null values", col, rel
+    );
+    e.schema = (cat.rel(relid))
+        .and_then(|r| cat.namespace(r.relnamespace))
+        .map(|n| n.nspname.clone());
+    e.table = Some(rel.to_string());
+    e.column = Some(col.to_string());
+    e
+}
+
+/// Defaults are cooked without the query text upstream
+/// (`AddRelationNewConstraints`): no error position.
+fn no_position(mut e: PgError) -> PgError {
+    e.position = None;
+    e
+}
+
+/// Remember that `relid`'s files are this transaction's.
+fn note_new_files(ctx: &QueryCtx, relid: Oid) -> Result<()> {
+    let xid = ctx.xact.xid()?;
+    let mut v = ctx.session.new_files.borrow_mut();
+    v.retain(|&(r, x)| r != relid && ctx.xact.is_current(x));
+    v.push((relid, xid));
+    Ok(())
+}
+
+/// The files of `relid` were made by this transaction.
+fn files_are_new(ctx: &QueryCtx, relid: Oid) -> bool {
+    (ctx.session.new_files.borrow().iter()).any(|&(r, x)| r == relid && ctx.xact.is_current(x))
+}
+
+pub(crate) fn note_created(ctx: &QueryCtx, relid: Oid) -> Result<()> {
+    note_new_files(ctx, relid)
+}
+
+// --- RENAME, SET SCHEMA ---
+
+pub(crate) fn rename(
+    cx: &Cx,
+    stmt: &ast::RenameStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let rv = stmt.relation.as_ref().unwrap();
+    let cat = cx.cat;
+    if stmt.rename_type == ObjectType::Table {
+        let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
+            skip_notice(notices, &rv.relname);
+            return Ok(None);
+        };
+        return Ok(Some(cat.rename_relation(ctx.xact, relid, &stmt.newname)?));
+    }
+    // renameatt
+    let Some(relid) = cat.range_var_get_relid(
+        cx.sp,
+        rv.catalogname.as_deref(),
+        rv.schemaname.as_deref(),
+        &rv.relname,
+        stmt.missing_ok,
+    )?
+    else {
+        skip_notice(notices, &rv.relname);
+        return Ok(None);
+    };
+    let rel = cat.rel(relid).unwrap();
+    if !matches!(
+        rel.relkind,
+        b'r' | b'v' | b'm' | b'c' | b'i' | b'I' | b'f' | b'p'
+    ) {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot rename columns of relation \"%s\"", &rel.relname
+        )
+        .detail(relkind_detail(rel.relkind), vec![]));
+    }
+    if !ctx.superuser && rel.relowner != ctx.role {
+        return Err(not_owner(rel.relkind, &rel.relname));
+    }
+    if is_system_class(cat, relid) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog", &rel.relname
+        ));
+    }
+    let old = stmt.subname.as_deref().unwrap_or_default();
+    let Some(a) = (cat.attributes(relid).iter()).find(|a| a.attname == old && !a.attisdropped)
+    else {
+        return Err(error!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"%s\" does not exist", old
+        ));
+    };
+    if a.attnum <= 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot rename system column \"%s\"", old
+        ));
+    }
+    if let Some(b) = cat.attribute_by_name(relid, &stmt.newname) {
+        return Err(if b.attnum <= 0 {
+            error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column name \"%s\" conflicts with a system column name", &stmt.newname
+            )
+        } else {
+            error!(
+                sqlstate::DUPLICATE_COLUMN,
+                "column \"%s\" of relation \"%s\" already exists", &stmt.newname, &rel.relname
+            )
+        });
+    }
+    Ok(Some(cat.rename_column(
+        ctx.xact,
+        relid,
+        a.attnum,
+        &stmt.newname,
+    )?))
+}
+
+pub(crate) fn set_schema(
+    cx: &Cx,
+    stmt: &ast::AlterObjectSchemaStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let rv = stmt.relation.as_ref().unwrap();
+    let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
+        skip_notice(notices, &rv.relname);
+        return Ok(None);
+    };
+    let rel = cx.cat.rel(relid).unwrap().clone();
+    if rel.relkind == b't' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot change schema of TOAST table \"%s\"", &rel.relname
+        )
+        .hint("Change the schema of the table instead.", vec![]));
+    }
+    let newrv = ast::RangeVar {
+        catalogname: None,
+        schemaname: Some(stmt.newschema.clone()),
+        relname: rel.relname.clone(),
+        inh: true,
+        relpersistence: b'p',
+        alias: None,
+        location: -1,
+    };
+    let mut made = None;
+    let nsp = crate::utility::creation_namespace_only(cx, ctx, &newrv, &mut made)?;
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    let old = rel.relnamespace;
+    // CheckSetNamespace
+    if cat.temp_backend(nsp).is_some() || cat.temp_backend(old).is_some() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move objects into or out of temporary schemas"
+        ));
+    }
+    if nsp == PG_TOAST_NAMESPACE || old == PG_TOAST_NAMESPACE {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move objects into or out of TOAST schema"
+        ));
+    }
+    if nsp == old {
+        return Ok(made);
+    }
+    Ok(Some(cat.set_namespace(ctx.xact, relid, nsp)?))
+}
+
+// --- TRUNCATE ---
+
+pub(crate) fn truncate(
+    cx: &Cx,
+    stmt: &ast::TruncateStmt,
+    ctx: &QueryCtx,
+) -> Result<Option<CatalogSnapshot>> {
+    let cat = cx.cat;
+    let mut relids: Vec<Oid> = Vec::new();
+    for rv in &stmt.relations {
+        let relid = cat
+            .range_var_get_relid(
+                cx.sp,
+                rv.catalogname.as_deref(),
+                rv.schemaname.as_deref(),
+                &rv.relname,
+                false,
+            )?
+            .unwrap();
+        if relids.contains(&relid) {
+            continue;
+        }
+        // truncate_check_rel, truncate_check_activity
+        let rel = cat.rel(relid).unwrap();
+        if !matches!(rel.relkind, b'r' | b'p' | b'f') {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot truncate relation \"%s\"", &rel.relname
+            )
+            .detail(relkind_detail(rel.relkind), vec![]));
+        }
+        if !ctx.superuser && rel.relowner != ctx.role {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied for table %s", &rel.relname
+            ));
+        }
+        if is_system_class(cat, relid) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"%s\" is a system catalog", &rel.relname
+            ));
+        }
+        if others_temp(cat, ctx, relid) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot truncate temporary tables of other sessions"
+            ));
+        }
+        if rel.relhasindex {
+            return Err(not_supported("TRUNCATE of a table with indexes"));
+        }
+        relids.push(relid);
+    }
+    let mut cur = copy(cat);
+    for relid in relids {
+        if files_are_new(ctx, relid) {
+            cur.truncate_in_place(ctx.xact, relid)?;
+        } else {
+            cur = cur.truncate_new_files(ctx.xact, relid)?;
+            note_new_files(ctx, relid)?;
+        }
+        ctx.xact.command_counter_increment()?;
+    }
+    Ok(Some(cur))
+}
+
+// --- CREATE TABLE AS / SELECT INTO ---
+
+/// The query and INTO clause of `SELECT ... INTO` (the leftmost SELECT of
+/// a set operation holds it), if `stmt` is one.
+pub(crate) fn select_into(stmt: &Stmt) -> Option<&ast::IntoClause> {
+    let Stmt::Select(s) = stmt else { return None };
+    let mut s: &ast::SelectStmt = s;
+    while let Some(l) = s
+        .larg
+        .as_deref()
+        .filter(|_| s.op != ast::SetOperation::None)
+    {
+        s = l;
+    }
+    s.into_clause.as_deref()
+}
+
+/// `stmt` without its INTO clause.
+fn strip_into(stmt: &Stmt) -> Stmt {
+    let Stmt::Select(s) = stmt else {
+        unreachable!()
+    };
+    let mut s = s.clone();
+    fn strip(s: &mut ast::SelectStmt) {
+        s.into_clause = None;
+        if s.op != ast::SetOperation::None
+            && let Some(l) = s.larg.as_deref_mut()
+        {
+            strip(l);
+        }
+    }
+    strip(&mut s);
+    Stmt::Select(s)
+}
+
+/// `ExecCreateTableAs`. Returns the tag and the new catalogs.
+pub(crate) fn create_table_as(
+    cx: &Cx,
+    query: &Stmt,
+    into: &ast::IntoClause,
+    if_not_exists: bool,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<(String, Option<CatalogSnapshot>)> {
+    let query = analyze_query(cx, query)?;
+    // CreateTableAsRelExists
+    let mut made = None;
+    let rv = &into.rel;
+    let (nsp, persistence) = creation_namespace(cx, ctx, rv, &mut made)?;
+    let cat = made.as_ref().unwrap_or(cx.cat);
+    if cat.rel_by_name(&rv.relname, nsp).is_some() {
+        if !if_not_exists {
+            return Err(error!(
+                sqlstate::DUPLICATE_TABLE,
+                "relation \"%s\" already exists", &rv.relname
+            ));
+        }
+        notices.push(report!(
+            Notice,
+            sqlstate::DUPLICATE_TABLE,
+            "relation \"%s\" already exists, skipping",
+            &rv.relname
+        ));
+        return Ok(("CREATE TABLE AS".into(), made));
+    }
+    let plan = if into.skip_data {
+        None
+    } else {
+        Some(crate::plan::plan(cx.cat, &query)?)
+    };
+    // intorel_startup: the columns from the target list.
+    let mut names = into.col_names.iter();
+    let mut columns = Vec::new();
+    for t in query.target_list.iter().filter(|t| !t.resjunk) {
+        let name = names
+            .next()
+            .cloned()
+            .unwrap_or_else(|| t.resname.clone().unwrap_or_default());
+        let typid = t.expr.typ();
+        let coll = t.expr.collation();
+        if coll == 0 && cat.typ(typid).is_some_and(|ty| ty.typcollation != 0) {
+            return Err(error!(
+                sqlstate::INDETERMINATE_COLLATION,
+                "no collation was derived for column \"%s\" with collatable type %s",
+                &name,
+                cx.format_type(typid)
+            )
+            .hint(
+                "Use the COLLATE clause to set the collation explicitly.",
+                vec![],
+            ));
+        }
+        columns.push(ColumnDef {
+            name,
+            typid,
+            typmod: t.expr.typmod(),
+            ndims: 0,
+            collation: Some(coll),
+            not_null: false,
+            default: None,
+            default_deps: Vec::new(),
+        });
+    }
+    if names.next().is_some() {
+        return Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "too many column names were specified"
+        ));
+    }
+    let def = CreateTable {
+        name: rv.relname.clone(),
+        namespace: nsp,
+        owner: ctx.role,
+        columns,
+        persistence,
+        options: reloptions(&[], &into.options, false)?,
+    };
+    crate::utility::check_on_commit(into.on_commit, persistence)?;
+    let (relid, snap) = cat.create_table(ctx.xact, &def)?;
+    crate::utility::register_on_commit(ctx, relid, into.on_commit)?;
+    note_created(ctx, relid)?;
+    ctx.xact.command_counter_increment()?;
+    let Some(plan) = plan else {
+        return Ok(("CREATE TABLE AS".into(), Some(snap)));
+    };
+    let p = Prepared {
+        query,
+        plan,
+        columns: None,
+    };
+    let ecx = crate::exec_cx(&p, ctx);
+    let (_, rows) = crate::run_datums(&ecx, &p)?;
+    let desc = snap.tuple_desc(relid);
+    let loc = snap.locator(ctx.xact.cluster(), relid)?;
+    let n = desc.len();
+    for mut r in rows.iter().cloned() {
+        r.truncate(n);
+        heapam::insert(ctx.xact, loc, &desc, &r)?;
+    }
+    Ok((format!("SELECT {}", rows.len()), Some(snap)))
+}
+
+fn analyze_query(cx: &Cx, stmt: &Stmt) -> Result<crate::nodes::Query> {
+    crate::analyze::analyze(cx, stmt)
+}
+
+/// Analyze the query of CREATE TABLE AS / SELECT INTO (others: nothing).
+pub(crate) fn analyze_ctas(cx: &Cx, stmt: &Stmt) -> Result<()> {
+    match stmt {
+        Stmt::CreateTableAs(c) => analyze_query(cx, &c.query).map(drop),
+        Stmt::Select(_) => analyze_query(cx, &strip_into(stmt)).map(drop),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn ctas(
+    cx: &Cx,
+    stmt: &Stmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+) -> Result<(String, Option<CatalogSnapshot>)> {
+    match stmt {
+        Stmt::CreateTableAs(c) => {
+            create_table_as(cx, &c.query, &c.into, c.if_not_exists, ctx, notices)
+        }
+        _ => {
+            let into = select_into(stmt).unwrap().clone();
+            create_table_as(cx, &strip_into(stmt), &into, false, ctx, notices)
+        }
+    }
+}
+
+// --- ON COMMIT and session end ---
+
+/// `PreCommit_on_commit_actions`: empty the ON COMMIT DELETE ROWS tables,
+/// drop the ON COMMIT DROP ones. Returns the new catalogs if any were
+/// dropped.
+pub fn pre_commit(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
+    let x = ctx.xact;
+    let items: Vec<OnCommit> = {
+        let mut v = ctx.session.on_commit.borrow_mut();
+        v.retain(|i| crate::xid_stands(x, i.xid) && ctx.catalog.rel(i.relid).is_some());
+        v.clone()
+    };
+    let mut cur: Option<CatalogSnapshot> = None;
+    for i in &items {
+        let cat = cur.as_ref().unwrap_or(ctx.catalog);
+        if i.drop {
+            cur = Some(cat.drop_table(x, i.relid)?);
+        } else {
+            cat.truncate_in_place(x, i.relid)?;
+        }
+        x.command_counter_increment()?;
+    }
+    if cur.is_some() {
+        ctx.session.on_commit.borrow_mut().retain(|i| !i.drop);
+    }
+    Ok(cur)
+}
+
+/// `RemoveTempRelations` at session end: drop the session's temp tables.
+pub fn remove_temp_relations(ctx: &QueryCtx) -> Result<Option<CatalogSnapshot>> {
+    match ctx.session.temp_namespace(ctx.xact) {
+        Some(nsp) => Ok(Some(ctx.catalog.drop_relations_in(ctx.xact, nsp)?)),
+        None => Ok(None),
+    }
+}

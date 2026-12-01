@@ -232,6 +232,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in DEFAULT expressions"
             ),
+            ExprKind::AlterColTransform => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in transform expressions"
+            ),
             k => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in %s",
@@ -277,6 +281,9 @@ impl ParseState<'_> {
             }
             ExprKind::ColumnDefault => {
                 Some("window functions are not allowed in DEFAULT expressions")
+            }
+            ExprKind::AlterColTransform => {
+                Some("window functions are not allowed in transform expressions")
             }
             k => {
                 return Err(self.pos(

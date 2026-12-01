@@ -159,6 +159,7 @@ impl Cluster {
                 spc: smgr::GLOBAL_TABLESPACE,
                 db: 0,
                 rel,
+                backend: None,
             },
             Some(d) => RelFileLocator {
                 spc: if reltablespace == 0 {
@@ -168,6 +169,7 @@ impl Cluster {
                 },
                 db: d.oid,
                 rel,
+                backend: None,
             },
         })
     }

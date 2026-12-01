@@ -310,7 +310,7 @@ impl CatalogSnapshot {
     /// Every row of catalog `R` visible to a fresh snapshot of `x` (so
     /// including what other sessions committed after this catalog
     /// snapshot was taken), with its tid and leading values.
-    fn scan_rows<R: Row>(&self, x: &Transaction) -> Result<Found<R>> {
+    pub(crate) fn scan_rows<R: Row>(&self, x: &Transaction) -> Result<Found<R>> {
         let relname = self.rel(R::RELID).map_or("", |r| r.relname.as_str());
         let desc = self.tuple_desc(R::RELID);
         let (idx, n) = row_columns::<R>(&desc, relname)?;
