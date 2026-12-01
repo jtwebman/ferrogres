@@ -2569,7 +2569,8 @@ fn sqljson() {
     };
     let script = difftest::split::split(include_str!("sql/sqljson.sql"));
     // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
-    for extended in [false] {
+    {
+        let extended = false;
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
@@ -2600,7 +2601,8 @@ fn sqljson_queryfuncs() {
     };
     let script = difftest::split::split(include_str!("sql/sqljson_queryfuncs.sql"));
     // ponytail: simple protocol only; Describe of EXPLAIN in extended protocol is NoData here.
-    for extended in [false] {
+    {
+        let extended = false;
         let (stock, ours) = both(&bin);
         let mut a = difftest::Session::connect(config(&stock)).unwrap();
         let mut b = difftest::Session::connect(config(&ours)).unwrap();
