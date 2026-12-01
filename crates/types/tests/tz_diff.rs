@@ -40,7 +40,7 @@ fn stock() -> Option<Client> {
 
 /// All rows of the last result, or the error message.
 fn rows(c: &mut Client, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let o = c.run(sql, None, false);
+    let o = c.run(sql, None, false, false);
     assert!(o.lost.is_none(), "lost connection on {sql}");
     let mut out = vec![];
     for m in o.msgs {

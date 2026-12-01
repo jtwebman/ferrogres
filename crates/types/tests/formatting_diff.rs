@@ -242,7 +242,7 @@ fn stock() -> Option<Client> {
 
 /// One value, `NULL`, or `ERROR <sqlstate>: <message> | <detail> | <hint>`.
 fn query(c: &mut Client, sql: &str) -> String {
-    let o = c.run(sql, None, false);
+    let o = c.run(sql, None, false, false);
     assert!(o.lost.is_none(), "lost connection on {sql}: {:?}", o.lost);
     let mut out = None;
     for m in o.msgs {

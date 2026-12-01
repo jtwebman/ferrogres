@@ -49,7 +49,7 @@ fn stock() -> Option<Client> {
 
 /// First value of the last row, or "ERROR: msg [HINT: h]".
 fn query(c: &mut Client, sql: &str) -> String {
-    let o = c.run(sql, None, false);
+    let o = c.run(sql, None, false, false);
     assert!(o.lost.is_none(), "lost connection on {sql}");
     let mut v = None;
     for m in o.msgs {
