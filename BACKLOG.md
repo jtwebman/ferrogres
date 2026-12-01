@@ -227,7 +227,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: a ranked list is in the task notes and the top ~100 are implemented with stock-matching tests.
 
 ### P1-22 query — SQL-language functions
-- status: doing (folded into P1-50)
+- status: done (in P1-50)
 - deps: P1-15, P1-8
 - owns: crates/query
 - do: execute/inline `LANGUAGE sql` functions (`functions.c`, `inline_function`), incl. the catalog's built-in SQL functions (e.g. the one behind `'x' || 1`).
@@ -402,7 +402,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: grouped ordered-aggregate queries match stock row/element order.
 
 ### P1-50 CREATE FUNCTION / PROCEDURE, CALL, DO (+ P1-22 SQL functions)
-- status: doing (agent p1-createfunc)
+- status: done
 - deps: P1-15
 - owns: crates/catalog (pg_proc writes), crates/query
 - do: CREATE [OR REPLACE] FUNCTION/PROCEDURE for LANGUAGE sql (incl. `RETURN`/`BEGIN ATOMIC` bodies stored as prosqlbody), internal, and C (map `regress.so` symbols to Rust built-ins — test_setup needs `binary_coercible` etc.); pg_proc rows identical to stock (proargtypes, proallargtypes, proargmodes, proargnames, proargdefaults, prosrc, probin, provolatile…), pg_depend; DROP FUNCTION; CALL; DO (needs PL/pgSQL → Phase 4; error clearly). All the CREATE FUNCTION errors.
@@ -435,6 +435,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query
 - do: from P1-45's note: JSON_OBJECT/ARRAY(+AGG), IS JSON, JSON(), JSON_SCALAR/SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, ON ERROR/EMPTY, RETURNING coercion), JSON_TABLE (plan + scan); to_json[b]/json_build_*/row_to_json/array_to_json via `ToJsonHooks`; json aggregates; register json SRFs (`*_each*`, `*_array_elements*`, `*_object_keys`, `jsonb_path_query[_tz]`); populate_record family (needs records P1-42); jsonb subscripting; `max_stack_depth_kb` from guc.
 - done when: json.sql/jsonb.sql/sqljson*.sql pass through pg_regress (or their remaining diffs are other features).
+
+### P1-55 PL/pgSQL (pulled forward from Phase 4)
+- status: todo
+- deps: P1-50
+- owns: crates/plpgsql (new), crates/query (SPI-like interface), crates/parser (PL/pgSQL expression/assign parse modes)
+- do: port `src/pl/plpgsql` (pl_gram.y, pl_scanner.c, pl_comp.c, pl_exec.c, pl_funcs.c): validator at CREATE (stock checks body syntax at CREATE FUNCTION), DO blocks, all statements (assign, IF/CASE/LOOP/WHILE/FOR (int, query, cursor, FOREACH), EXIT/CONTINUE, RETURN [NEXT|QUERY], RAISE with all options, PERFORM, EXECUTE [USING], GET DIAGNOSTICS, cursors, exception blocks with subtransactions → needs P2-7 or a lighter rollback), triggers later (with CREATE TRIGGER), exact error CONTEXT lines (`PL/pgSQL function %s line %d at %s`). Needs the parser's PL/pgSQL parse modes (P1-4b left them out).
+- done when: `plpgsql.sql` core sections match stock.
+
+### P1-56 storage — TOAST reads (and compressed values)
+- status: todo
+- deps: P1-5
+- owns: crates/storage (toast module), crates/types (pglz/lz4 decompression)
+- do: detoast external values via the TOAST table (chunk_id/chunk_seq, `toast_fetch_datum`, slices), decompress pglz (port `common/pg_lzcompress.c`) and lz4 (port the decompressor — no dependency), wire into tuple deforming so every reader gets plain values. Writes stay in P2-6.
+- done when: built-in SQL functions with TOASTed `prosqlbody` run, and large values written by stock read back correctly.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -496,7 +510,8 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
-- **MAIN METRIC: pg_regress against ferrogres = 17/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252 json_encoding jsonpath jsonpath_encoding.
+- P1-50 CREATE [OR REPLACE] FUNCTION/PROCEDURE (pg_proc + pg_depend rows identical to stock incl. prosqlbody for simple bodies), DROP/ALTER FUNCTION, CALL, DO (errors until PL/pgSQL), SQL-function execution + inlining (`exec/sqlfunc.rs`, `inline.rs`), regress.so symbols mapped to Rust where cheap. functions_ddl.sql 145 stmts 0 diffs. Gaps: TOASTed prosqlbody of built-ins (→ TOAST reads), stored bodies with joins/aggs/defaults, constant folding (P1-25). PL/pgSQL is the biggest blocker here (~470 errors). `check.sh` caps `RUST_TEST_THREADS=4` (macOS shared memory).
+- **MAIN METRIC: pg_regress against ferrogres = 18/243** (`tests/passcount.txt`): boolean int2 int4 int8 money md5 lseg line path circle comments prepared_xacts dbsize collate.windows.win1252 json_encoding jsonpath jsonpath_encoding.
 - P1-45 json/jsonb/jsonpath (types): jsonb on-disk bytes identical, full jsonpath parser+executor, formatting standard mode (`.datetime()`); all runnable stmts in json/jsonb/jsonpath/jsonb_jsonpath/json_encoding .out pass; ~128k random diff cases 0 diffs. Unimplemented builtins 1,606. Query side → P1-54. `scripts/check.sh` fails if it drops.
 - P1-16 databases: CREATE/DROP [FORCE]/ALTER DATABASE, ALTER ROLE [IN DATABASE] SET, pg_db_role_setting byte-identical, settings applied at login, startup `options`, `statement_timeout`, every ErrorResponse flushed (psql pipeline fix). `DEVIATIONS.md` started (file-copy strategy). Gaps: no database lock, not crash-safe, pg_default tablespace only, no ICU. `ferro-regress.sh`: 5s statement timeout + 120s psql watchdog. Server stock tests: temp dirs from a counter, 60s socket read timeout.
 - P1-39 named args: `f(a => 1)`, mixed notation, all 19 hints/errors, NamedArgExpr node (stored-tree identical); defaults by parameter number.
