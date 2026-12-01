@@ -989,10 +989,11 @@ pub(crate) fn get_constraintdef(
                     cols(&i.indkey[keys.len()..]).join(", ")
                 );
             }
-            if full && let Some(r) = cat.rel(con.conindid) {
-                if let Some(o) = &r.reloptions {
-                    let _ = write!(buf, " WITH ({})", flatten_reloptions(o));
-                }
+            if full
+                && let Some(r) = cat.rel(con.conindid)
+                && let Some(o) = &r.reloptions
+            {
+                let _ = write!(buf, " WITH ({})", flatten_reloptions(o));
             }
         }
         b'c' => {
