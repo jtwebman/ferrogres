@@ -43,6 +43,9 @@ enum K {
     Fmt,
     /// text full of unistr() escapes
     Uni,
+    /// pg_size_bytes() input
+    Size,
+    Num,
     Name,
     Bytea,
     /// int4 anywhere in range, biased to edges and code points
@@ -88,6 +91,24 @@ fn arg(r: &mut Rng, k: K) -> (String, Oid, &'static str) {
                 "\\D83D", "\\DE00", "\\u00e9", "\\+01F600", "\\U0001F600", "\\0000", "\\+110000",
             ];
             (r.string(pick, 6), TEXT_OID, "text")
+        }
+        K::Size => {
+            let pick = &[
+                " ", "1", "2", "9", "0", ".", "-", "+", "e", "E", "k", "B", "M", "G", "T", "P",
+                "bytes", "kB", "mb", " 10", "x", "5",
+            ];
+            (r.string(pick, 6), TEXT_OID, "text")
+        }
+        K::Num => {
+            let digits = &["0", "1", "2", "5", "9"];
+            let mut v = format!("{}{}", r.pick(&["", "-"]), r.string(digits, 22));
+            if v.trim_start_matches('-').is_empty() {
+                v.push('7');
+            }
+            if r.below(3) == 0 {
+                v += &format!(".{}", r.string(digits, 3));
+            }
+            (v, typoid::NUMERIC, "numeric")
         }
         K::Name => (r.string(ALPHA, 8), NAME, "name"),
         K::Bytea => {
@@ -327,6 +348,9 @@ fn cases() -> Vec<Case> {
         "quote_ident($1)", "quote_ident", [T], TEXT;
         "quote_literal($1)", "quote_literal", [T], TEXT;
         "unistr($1)", "unistr", [Uni], TEXT;
+        "pg_size_pretty($1)", "pg_size_pretty", [I8], TEXT;
+        "pg_size_pretty($1)", "pg_size_pretty_numeric", [Num], TEXT;
+        "pg_size_bytes($1)", "pg_size_bytes", [Size], INT8;
         "$1 ~<~ $2", "text_pattern_lt", [T, T], BOOL;
         "$1 ~>=~ $2", "text_pattern_ge", [T, T], BOOL;
         "bttext_pattern_cmp($1, $2)", "bttext_pattern_cmp", [T, T], INT4;

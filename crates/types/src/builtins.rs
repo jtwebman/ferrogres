@@ -344,6 +344,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             width_bucket_float8(a[0].as_f64(), a[1].as_f64(), a[2].as_f64(), a[3].as_i32()).map(Datum::from_i32)
         }) as Builtin,
         "int4inc" => f1!(int4inc), "int8inc" => f1!(int8inc), "int8dec" => f1!(int8dec),
+        "pg_size_pretty" => f1!(pg_size_pretty), "pg_size_pretty_numeric" => f1!(pg_size_pretty_numeric),
+        "pg_size_bytes" => f1!(pg_size_bytes),
         "int4range_subdiff" => f2!(|x: i32, y: i32| x as f64 - y as f64),
         "int8range_subdiff" => f2!(|x: i64, y: i64| x as f64 - y as f64),
         "booland_statefunc" => f2!(|x: bool, y: bool| x && y),
