@@ -352,10 +352,12 @@ impl<'a> Solver<'_, 'a> {
             Shape::Join {
                 method: Method::Hash { batches },
                 ..
-            } => self
-                .est
-                .cp
-                .rescan_of(Rescan::HashJoin { batches: *batches }, p.est),
+            } => self.est.cp.rescan_of(
+                Rescan::HashJoin {
+                    one_batch: *batches == 1.0,
+                },
+                p.est,
+            ),
             _ => self.est.cp.rescan_of(Rescan::Plain, p.est),
         }
     }

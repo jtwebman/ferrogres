@@ -4,7 +4,7 @@
 //! estimate is the one stock makes for a never-analyzed table.
 //!
 //! ponytail: the planner uses these only to choose table scans (see
-//! `indxpath`); EXPLAIN costs the rest. Extended statistics,
+//! `indxpath`) and joins (`joinpath`); EXPLAIN costs the rest. Extended statistics,
 //! support-function row counts and spill costs of sorts that exceed
 //! `work_mem` beyond the run count are not modeled.
 
@@ -278,7 +278,7 @@ impl Params {
             Plan::FunctionScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
             Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
-            Plan::HashJoin { .. } => Rescan::HashJoin { batches: 1.0 },
+            Plan::HashJoin { .. } => Rescan::HashJoin { one_batch: true },
             _ => Rescan::Plain,
         };
         self.rescan_of(kind, e)
@@ -296,7 +296,7 @@ impl Params {
         };
         match kind {
             Rescan::Function => (0.0, e.total - e.startup),
-            Rescan::HashJoin { batches } if batches == 1.0 => (0.0, e.total - e.startup),
+            Rescan::HashJoin { one_batch: true } => (0.0, e.total - e.startup),
             Rescan::Tuplestore => (0.0, self.cpu_tuple_cost * e.rows + spill()),
             Rescan::Materialized => (0.0, self.cpu_operator_cost * e.rows + spill()),
             Rescan::HashJoin { .. } | Rescan::Plain => (e.startup, e.total),
@@ -505,7 +505,7 @@ pub enum Rescan {
     /// Material and Sort.
     Materialized,
     HashJoin {
-        batches: f64,
+        one_batch: bool,
     },
 }
 
@@ -1044,5 +1044,42 @@ mod tests {
             "39.11..39.12 rows=3"
         );
         assert_eq!(clamp_row_est(1270.0 * DEFAULT_EQ_SEL), 6.0);
+    }
+
+    // `t1 join t2 on t1.a = t2.a`, t2 (2260 rows) probing a hash of t1.
+    #[test]
+    fn hashjoin_matches_stock() {
+        let p = Params::default();
+        let outer = Est {
+            startup: 0.0,
+            total: 32.60,
+            rows: 2260.0,
+            width: 8,
+        };
+        let inner = Est {
+            startup: 0.0,
+            total: 22.70,
+            rows: 1270.0,
+            width: 36,
+        };
+        assert_eq!(p.hash_table_size(1270.0, 36), (2048.0, 1.0));
+        let hqc = QualCost {
+            startup: 0.0,
+            per_tuple: 0.0025,
+        };
+        let (e, batches) = p.hashjoin(
+            outer,
+            inner,
+            1,
+            &|_| 0.1,
+            hqc,
+            QualCost::default(),
+            14351.0,
+            14351.0,
+        );
+        assert_eq!(format!("{:.2}..{:.2}", e.startup, e.total), "38.58..579.11");
+        assert_eq!(batches, 1.0);
+        // 1e6 rows of 100 bytes don't fit in 8MB
+        assert!(p.hash_table_size(1.0e6, 100).1 > 1.0);
     }
 }
