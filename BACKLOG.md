@@ -339,7 +339,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` core cases and test_setup's COPY lines match stock.
 
 ### P1-41 query — regex in the executor
-- status: doing (agent p1-regex-exec)
+- status: done (regex prefix index scans, SQL-fn CONTEXT on folded calls → P1-83)
 - deps: P1-32, P1-38
 - owns: crates/query
 - do: per-session `types::regexp::RegexCache` passed to regex calls (today every call recompiles); register `regexp_matches` / `regexp_split_to_table` as SRFs (Rust fns ready in `types::regexp`); NULL-returning regex fns via `builtin_full` (wired in P1-38).
@@ -451,7 +451,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: built-in SQL functions with TOASTed `prosqlbody` run, and large values written by stock read back correctly.
 
 ### P1-57 text search — catalog, regconfig, DDL, executor wiring
-- status: todo
+- status: doing (slice 1: catalog + regconfig + executor, agent p1-tsearch-wire; DDL later)
 - deps: P1-47
 - owns: crates/catalog, crates/query, crates/types (regconfig I/O)
 - do: from P1-47's note: load pg_ts_* into `TsCatalogData` + shared `TsCache` (invalidate after DDL), share/tsearch_data path, regconfig/regdictionary I/O + casts, `builtin_ts(prosrc)` dispatch with `default_text_search_config` (+ its check hook), notices forwarded, SRFs (unnest(tsvector), ts_parse, ts_token_type, ts_debug, ts_stat, ts_rewrite(query, text)), CREATE/ALTER/DROP TEXT SEARCH DICTIONARY/CONFIGURATION/TEMPLATE/PARSER with stock-identical rows.
@@ -636,7 +636,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-25
 - owns: crates/query (plan/clauses.rs, explain)
-- do: fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
+- do: `textregexeq_support`/`regexp_fixed_prefix` + LIKE prefix → index range conds; evaluate SQL functions before inlining where stock does (CONTEXT `SQL function "substring" statement 1`); fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
 - done when: constfold-related explain blocks in the suite match.
 
 ### P1-25 query — analyze/plan split and constant folding
@@ -747,6 +747,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-41 regex in the executor: per-session `RegexCache` in `query::Session` (32 entries, stock eviction) used by all regex operators/functions (`types::builtins::regexp_call`), regexp_matches/regexp_split_to_table as SRFs, SIMILAR TO. `tests/sql/regex.sql` (regex.sql + 147 strings.sql stmts) 0 diffs.
 - P2-6 TOAST writes: `types::pglz::compress` / `types::lz4::compress_default` byte-identical to libpgcommon / liblz4 1.11.1 (4000 oracle rounds); `storage::toast` heap_toast_insert_or_update (threshold/target, p/e/m/x attempts, inline compression, external chunks via the TOAST btree), delete of old chunks on UPDATE/DELETE (`heapam::delete_toasted`, used by catalog deletes), per-column attcompression + session `default_toast_compression`. Oracle test: stock reads ours, TOAST chunk md5s match a stock twin. Large views (3-way UNION) now create. `tests/sql/toast.sql` 0 diffs. Leftovers → P2-6b.
 - P1-42 slice 1 composite values: record datums in stock layout (`exec/record.rs`, plus a trailer of column type OIDs stock ignores, so record_eq/cmp run catalog-free), record_in/out, ROW()/(a,b), casts to named composites, FieldSelect execution, `(x).*`, row IS NULL, row comparisons (RowCompare), whole-row `t`/`t.*`, composite columns; reader/writer ROWEXPR/ROWCOMPARE; `information_schema.columns` matches stock. `tests/sql/rows.sql` ~85 stmts 0 diffs. Slice 2 listed under P1-42.
 - P1-25 constant folding: `plan/clauses.rs` (eval_const_expressions, negate_clause, canonicalize_qual) run in `prepare` with the executor's evaluator; planning errors before RowDescription (simple) / at Bind (extended, via `prepare_for_bind` + `Prepared::check_planned`); EXPLAIN shows folded consts, constant-false scans/joins → `Plan::Dummy` (`Replaces:` like stock 19); `precheck_consts` removed. `tests/sql/constfold.sql` ~80 stmts 0 diffs. Leftovers → P1-83.
