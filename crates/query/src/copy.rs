@@ -1683,9 +1683,13 @@ fn copy_from(
                 wh.attval = string.clone();
                 if is_default {
                     row[m] = defexprs[m].as_ref().unwrap().eval(&[], &ecx, None)?;
-                } else if let Some(s) = &string {
-                    match typeio::input(&ecx.io, a.atttypid, s, a.atttypmod) {
-                        Ok(d) => row[m] = Some(d),
+                } else {
+                    let r = match &string {
+                        Some(s) => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
+                        None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
+                    };
+                    match r {
+                        Ok(d) => row[m] = d,
                         Err(e) if o.on_error == OnError::Stop => return Err(e),
                         Err(_) => {
                             soft_error(o, &wh, &mut num_errors, &mut row_erroneous, notices);
@@ -1729,8 +1733,8 @@ fn copy_from(
                 if v.is_some()
                     && !a.attbyval
                     && cat.type_io(a.atttypid).is_none()
-                    && cat.element_type(a.atttypid) == 0
-                    && !modify::is_range_type(cat, a.atttypid)
+                    && cat.element_type(cat.base_type(a.atttypid)) == 0
+                    && !modify::is_range_type(cat, cat.base_type(a.atttypid))
                     && attnums.contains(&i)
                 {
                     return Err(error!(

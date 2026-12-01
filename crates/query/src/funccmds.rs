@@ -2370,7 +2370,7 @@ pub(crate) fn run_call(
     let row = if f.funcresulttype == RECORD {
         call.rows(&[], &ecx)?.into_iter().next()
     } else {
-        call.eval(&[], &ecx)?;
+        call.eval(&[], &ecx, None)?;
         None
     };
     Ok((row, ecx.notices.take()))

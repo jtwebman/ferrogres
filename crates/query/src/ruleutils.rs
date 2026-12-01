@@ -1285,7 +1285,11 @@ pub(crate) fn get_constraintdef(
         }
         b'n' => {
             let keys = con.conkey.clone().unwrap_or_default();
-            let _ = write!(buf, "NOT NULL {}", cols(&keys).join(", "));
+            if con.conrelid == 0 {
+                buf.push_str("NOT NULL");
+            } else {
+                let _ = write!(buf, "NOT NULL {}", cols(&keys).join(", "));
+            }
             if con.connoinherit {
                 buf.push_str(" NO INHERIT");
             }

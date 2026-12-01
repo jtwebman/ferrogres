@@ -289,7 +289,7 @@ impl PgAttribute {
     }
 }
 
-catalog_row!(/// `pg_type`. Domain defaults (`typdefaultbin`) are left out.
+catalog_row!(/// `pg_type`. `typdefaultbin` is `nodeToString` text (domains only).
 PgType = 1247; {
     oid: Oid, typname: String, typnamespace: Oid, typowner: Oid, typlen: i16,
     typbyval: bool, typtype: u8, typcategory: u8, typispreferred: bool,
@@ -297,6 +297,7 @@ PgType = 1247; {
     typarray: Oid, typinput: Oid, typoutput: Oid, typreceive: Oid, typsend: Oid,
     typmodin: Oid, typmodout: Oid, typanalyze: Oid, typalign: u8, typstorage: u8,
     typnotnull: bool, typbasetype: Oid, typtypmod: i32, typndims: i32, typcollation: Oid,
+    typdefaultbin: Option<String>, typdefault: Option<String>,
 });
 
 catalog_row!(/// `pg_proc`. Reads up to `probin`; `prosqlbody` (often compressed)

@@ -155,6 +155,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
             }
         }),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
+        // misc.c: NULL for a bogus OID
+        "pg_basetype" => Scalar(|cx, a| {
+            Ok(a[0].as_ref().and_then(|t| {
+                let t = t.as_oid();
+                cx.io
+                    .cat
+                    .typ(t)
+                    .map(|_| Datum::from_oid(cx.io.cat.base_type(t)))
+            }))
+        }),
         // numeric.c: NULL for NaN and infinities
         "numeric_scale" => {
             Scalar(|_, a| Ok(types::numeric_scale(bytes(&a[0])).map(Datum::from_i32)))
@@ -246,6 +256,24 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_bool(r.is_none())))
         }),
         "pg_input_error_info" => Set(pg_input_error_info),
+        // uuid.c: gen_random_uuid() and uuidv4(); uuidv7() ascends within the session
+        "gen_random_uuid" => Scalar(|_, _| {
+            Ok(Some(Datum::from_bytes(
+                types::uuid::gen_random_uuid()?.to_vec(),
+            )))
+        }),
+        "uuidv7" => Scalar(|cx, _| {
+            let mut clock = cx.env()?.session.uuid_clock.borrow_mut();
+            Ok(Some(Datum::from_bytes(
+                types::uuid::uuidv7(&mut clock)?.to_vec(),
+            )))
+        }),
+        "uuidv7_interval" => Scalar(|cx, a| {
+            let mut clock = cx.env()?.session.uuid_clock.borrow_mut();
+            let shift = types::datetime::Interval::from_bytes(bytes(&a[0]));
+            let u = types::uuid::uuidv7_interval(&mut clock, &shift, cx.io.dt)?;
+            Ok(Some(Datum::from_bytes(u.to_vec())))
+        }),
         // pseudorandomfuncs.c
         "setseed" => Scalar(setseed),
         "pg_sleep" => Scalar(pg_sleep),

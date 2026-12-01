@@ -90,6 +90,12 @@ fn not_supported(cat: &CatalogSnapshot, what: &'static str, typ: Oid) -> errors:
 /// The input function (`typinput`) of `typ` applied to `s`.
 pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
     use oid::*;
+    // domain_in: the base type's input, then the domain's constraints
+    if let Some(t) = cx.cat.typ(typ).filter(|t| t.typtype == b'd') {
+        let d = input(cx, t.typbasetype, s, t.typtypmod)?;
+        super::expr::domain_check(cx, typ, Some(d.clone()))?;
+        return Ok(d);
+    }
     if let Some(io) = cx.cat.type_io(typ) {
         return io.input_with(s, typmod, cx.dt);
     }
@@ -154,6 +160,14 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
             _ => Err(not_supported(cx.cat, "input", typ)),
         },
     }
+}
+
+/// `domain_in` of a NULL: a NOT NULL domain refuses it.
+pub fn input_null(cx: &IoCx, typ: Oid) -> Result<()> {
+    if cx.cat.typ(typ).is_some_and(|t| t.typtype == b'd') {
+        super::expr::domain_check(cx, typ, None)?;
+    }
+    Ok(())
 }
 
 /// The output function (`typoutput`) of `typ`.

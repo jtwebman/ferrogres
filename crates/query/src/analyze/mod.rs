@@ -234,7 +234,10 @@ impl<'a> Cx<'a> {
 
     /// `ISCOMPLEX`: a composite (row) type.
     pub fn is_complex(&self, t: Oid) -> bool {
-        self.cat.typ(t).is_some_and(|t| t.typrelid != 0)
+        // typeOrDomainTypeRelid
+        self.cat
+            .typ(self.cat.base_type(t))
+            .is_some_and(|t| t.typrelid != 0)
     }
 
     /// `type_is_rowtype` (domains over composites aside).
@@ -1182,7 +1185,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     // target list in attribute order.
     for a in attrs.iter().filter(|a| !a.attisdropped) {
         if !q.target_list.iter().any(|t| t.resno == a.attnum)
-            && let Some(e) = cx.column_default(a)?
+            && let Some(e) = cx.column_default_or_domain_null(a)?
         {
             q.target_list.push(TargetEntry {
                 expr: e,
@@ -1232,7 +1235,7 @@ impl ParseState<'_> {
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
                     match a {
-                        Some(a) => self.cx.column_default(a)?,
+                        Some(a) => self.cx.column_default_or_domain_null(a)?,
                         None => None,
                     }
                     .unwrap_or_else(|| null_const(UNKNOWN))

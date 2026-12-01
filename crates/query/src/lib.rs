@@ -84,6 +84,7 @@ mod castagg;
 mod comment;
 mod constraints;
 pub mod copy;
+pub mod domaincmds;
 pub mod exec;
 pub mod explain;
 mod extension;
@@ -175,6 +176,8 @@ pub struct Session {
     /// `random()`'s xoroshiro128** state, seeded on first use or by
     /// `setseed` (pseudorandomfuncs.c).
     pub(crate) prng: Cell<Option<[u64; 2]>>,
+    /// `uuidv7()`'s previous timestamp (uuid.c `previous_ns`).
+    pub(crate) uuid_clock: RefCell<types::uuid::UuidV7Clock>,
     /// Compiled regular expressions (`RE_compile_and_cache`).
     pub(crate) regex: RefCell<types::regexp::RegexCache>,
     /// `currval`/`lastval` state (sequence.c `seqhashtab`, `last_used_seq`).
@@ -424,15 +427,17 @@ fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Resul
         tl.iter()
             .filter(|t| !t.resjunk)
             .map(|t| {
-                // RowDescription gives a domain's base type
-                let typ = ctx.catalog.base_type(t.expr.typ());
+                // RowDescription gives a domain's base type and typmod
+                let (typ, typmod) = ctx
+                    .catalog
+                    .base_type_and_typmod(t.expr.typ(), t.expr.typmod());
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
                     table_oid: t.resorigtbl,
                     column: t.resorigcol,
                     type_oid: typ,
                     type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
-                    type_modifier: t.expr.typmod(),
+                    type_modifier: typmod,
                 }
             })
             .collect()

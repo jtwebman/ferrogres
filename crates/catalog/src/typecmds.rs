@@ -19,6 +19,8 @@ use types::Datum;
 
 #[path = "basetype.rs"]
 pub(crate) mod basetype;
+#[path = "domain.rs"]
+pub(crate) mod domain;
 
 const PG_ENUM: Oid = 3501;
 const PG_RANGE: Oid = 3541;
@@ -1004,7 +1006,7 @@ impl CatalogSnapshot {
                     }
                 }
                 self.stack.push(obj);
-                let kids: Vec<(ObjAddr, u8)> = self
+                let mut kids: Vec<(ObjAddr, u8)> = self
                     .deps
                     .iter()
                     .rev()
@@ -1013,6 +1015,22 @@ impl CatalogSnapshot {
                     })
                     .map(|&(dep, _, ty)| (dep, ty))
                     .collect();
+                // Stock reaches the columns of one table in column order,
+                // though the tables latest first.
+                let mut i = 0;
+                while i < kids.len() {
+                    let mut j = i + 1;
+                    while kids[i].0.2 > 0
+                        && j < kids.len()
+                        && kids[j].0.0 == kids[i].0.0
+                        && kids[j].0.1 == kids[i].0.1
+                        && kids[j].0.2 > 0
+                    {
+                        j += 1;
+                    }
+                    kids[i..j].reverse();
+                    i = j;
+                }
                 for (dep, ty) in kids {
                     self.visit(dep, Some(obj), ty);
                 }
@@ -1171,6 +1189,14 @@ impl CatalogSnapshot {
         cur.delete_where(x, PG_CAST, 1, |v| casts.contains(&o(v, 0)))?;
         cur.delete_where(x, PG_ENUM, 2, |v| types.contains(&o(v, 1)))?;
         cur.delete_where(x, PG_RANGE, 1, |v| types.contains(&o(v, 0)))?;
+        let domcons: Vec<Oid> = (cur.rows.constraint.iter())
+            .filter(|c| {
+                c.contypid != 0
+                    && (types.contains(&c.contypid) || ids(PG_CONSTRAINT).contains(&c.oid))
+            })
+            .map(|c| c.oid)
+            .collect();
+        cur.delete_where(x, PG_CONSTRAINT, 1, |v| domcons.contains(&o(v, 0)))?;
         cur.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
         let doomed: Vec<(Oid, Oid)> = plan
             .objects
@@ -1193,6 +1219,7 @@ impl CatalogSnapshot {
         cur.delete_extension_rows(x, &ids(crate::PG_EXTENSION))?;
         let mut rows = cur.rows.clone();
         rows.typ.retain(|t| !types.contains(&t.oid));
+        rows.constraint.retain(|c| !domcons.contains(&c.oid));
         rows.enums.retain(|e| !types.contains(&e.enumtypid));
         rows.range.retain(|r| !types.contains(&r.rngtypid));
         rows.cast.retain(|c| !casts.contains(&c.oid));

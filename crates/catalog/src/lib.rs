@@ -73,6 +73,7 @@ pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
 pub use typecmds::basetype::BaseTypeDef;
+pub use typecmds::domain::DomainDef;
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
 
 use errors::{Result, error, sqlstate};
@@ -808,7 +809,7 @@ impl CatalogSnapshot {
     /// A type's I/O functions, if `types::type_io` implements the
     /// `typinput`/`typoutput`/`typreceive`/`typsend` it uses.
     pub fn type_io(&self, typ: Oid) -> Option<TypeIo> {
-        self.type_io.get(&typ).copied()
+        self.type_io.get(&self.base_type(typ)).copied()
     }
 
     /// Internal-language functions with no Rust implementation yet (neither
@@ -829,6 +830,18 @@ impl CatalogSnapshot {
             typ = t.typbasetype;
         }
         typ
+    }
+
+    /// `getBaseTypeAndTypmod`: the base type, and the domain's typmod when
+    /// `typmod` is -1.
+    pub fn base_type_and_typmod(&self, mut typ: Oid, mut typmod: i32) -> (Oid, i32) {
+        while let Some(t) = self.typ(typ).filter(|t| t.typtype == b'd') {
+            typ = t.typbasetype;
+            if typmod == -1 {
+                typmod = t.typtypmod;
+            }
+        }
+        (typ, typmod)
     }
 
     /// `get_element_type`: the element type of a true array type, else 0.
