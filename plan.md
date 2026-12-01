@@ -21,10 +21,11 @@ Done means:
 - **Extensions.**
   - SQL and PL/pgSQL extensions (a `.control` file plus SQL scripts) work through `CREATE EXTENSION`.
   - contrib is ported to Rust as built-ins, like the `regress.so` functions, because check-world tests it.
-  - Third-party C extensions (`.so` files linked against the backend's internal C API) do not load unmodified. Emulating the C backend's structs and hooks would be a second project and works against threads, WASM, and the embedded library.
-  - Instead there is a native Rust extension API, plus an optional compatibility layer for simple function-only C extensions (plain fmgr V1 functions, no hooks, access methods, or storage internals).
-  - Popular third-party extensions (pgvector, PostGIS, TimescaleDB, Citus, and others by demand) become **built-in features with the same SQL surface**: same types, operators, functions, index access method names and catalog-visible objects, and `CREATE EXTENSION <name>` succeeds and enables the built-in. Apps written for the extension work unchanged; the implementation is ours and can be faster (e.g. SIMD distances, better HNSW, quantization, DiskANN-style indexes for vectors).
-  - **Licenses:** pgvector is under the PostgreSQL license, so its code can be read and ported. PostGIS (GPLv2), Citus (AGPL), and the Timescale-licensed parts of TimescaleDB are built **clean-room**, so Ferrogres stays under the PostgreSQL license:
+  - Third-party C extensions (`.so` files linked against the backend's internal C API) do not load unmodified. Emulating the C backend's structs and hooks would be a second project and works against threads, WASM, and the embedded library. Instead there is a native **Rust extension API**, plus an optional compatibility layer for simple function-only C extensions (plain fmgr V1 functions, no hooks, access methods, or storage internals).
+  - **Popular third-party extensions ship with Ferrogres, each in its own GitHub repo** (e.g. `ferrogres-ext-vector`) built on the Rust extension API. The server pulls them in as dependencies behind Cargo features that are on by default, so `CREATE EXTENSION vector` just works with nothing to install, and builds like the embedded library or WASM can leave them out. Each keeps the same SQL surface as the original (types, operators, functions, index access method names, catalog-visible objects), so apps work unchanged; the implementation is ours and can be faster (e.g. SIMD distances, better HNSW, quantization, DiskANN-style indexes for vectors).
+  - **Which ones:** by real-world demand, starting with the top 10–20 (cloud providers' supported-extension lists are a guide; pgvector first, then PostGIS, TimescaleDB, Citus, …). Everything else goes through the Rust extension API.
+  - **If an extension's own team ships a Rust-API version, we switch to theirs** and retire or hand over our repo. Each of our extension repos says so in its README.
+  - **Licenses:** permissive originals (MIT, BSD, Apache-2.0, PostgreSQL) are ported directly, keeping their copyright notice (and Apache's NOTICE). Copyleft or source-available originals (GPL, AGPL, Timescale license, BSL) are built **clean-room**, so Ferrogres stays under the PostgreSQL license:
     - **Two contexts.** A *spec* agent reads their docs and source and writes a detailed behavioural spec under `specs/<extension>/`: SQL surface, inputs/outputs, edge cases, error texts, on-disk/wire formats, and algorithms described in prose or math. No code, comments, internal names, or file structure copied from their source. A separate review pass checks the spec for copied material before it is used.
     - An *implementing* agent, in a fresh context that never reads or fetches their source, builds from the spec, their public docs, and the standards they implement (OGC Simple Features / ISO 19125, SQL/MM Spatial for PostGIS). Each module notes which spec sections it implements.
     - **Our own tests** come from the spec and are written by us.
@@ -88,7 +89,7 @@ A blank page gives no test signal until the server can run. So we build one thin
 5. **Speed.** Profile it and beat the baseline.
 6. **New powers.** Threads, the embedded library, and WASM. These are designed in from phase 1, so here we mostly turn them on.
 7. **Clients.** A Rust client library, then psql and pg_dump.
-8. **Extensions.** The Rust extension API and the C compatibility layer, then popular third-party extensions as built-ins with the same SQL surface (pgvector first). `CREATE EXTENSION` for SQL extensions and the contrib ports come earlier, in phases 3 and 4.
+8. **Extensions.** The Rust extension API and the C compatibility layer, then popular third-party extensions in their own repos, shipped on by default with the same SQL surface (pgvector first). `CREATE EXTENSION` for SQL extensions and the contrib ports come earlier, in phases 3 and 4.
 
 ## Hard parts
 
