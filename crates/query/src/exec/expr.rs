@@ -159,6 +159,8 @@ pub struct SubscriptState {
     slice: bool,
     assign: Option<ExprState>,
     elem: Elem,
+    /// jsonb subscripting (jsonbsubs.c): which subscripts are integers.
+    jsonb: Option<Vec<bool>>,
 }
 
 /// A call of a [`super::funcs`] function.
@@ -882,6 +884,13 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 slice: !r.reflowerindexpr.is_empty(),
                 assign: r.refassgnexpr.as_ref().map(c).transpose()?,
                 elem: elem_info(cat, r.refelemtype)?,
+                jsonb: (cat.typ(r.refcontainertype).map(|t| t.typsubscript) == Some(JSONB_SUBSCRIPT_HANDLER))
+                    .then(|| {
+                        r.refupperindexpr
+                            .iter()
+                            .map(|e| e.as_ref().is_some_and(|e| e.typ() == types::typoid::INT4))
+                            .collect()
+                    }),
             }))
         }
         Expr::CoerceToDomain(d) => {
@@ -1429,7 +1438,68 @@ fn array_of_arrays(io: &IoCx, elem: &Elem, vals: Vec<Option<Datum>>) -> Result<D
     .build(elem)
 }
 
+/// `jsonb_subscript_handler`.
+pub const JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
+
 impl SubscriptState {
+    /// `ExecEvalSubscriptingRef` with the jsonb handlers (jsonbsubs.c).
+    fn eval_jsonb(
+        &self,
+        ints: &[bool],
+        row: &[Option<Datum>],
+        cx: &ExecCx,
+        case: Option<&Option<Datum>>,
+    ) -> Result<Option<Datum>> {
+        use types::jsonb::{self, Jv, funcs as jf};
+        let ev = |e: &ExprState| e.eval(row, cx, case);
+        let container = ev(&self.container)?;
+        let assign = self.assign.is_some();
+        if container.is_none() && !assign {
+            return Ok(None);
+        }
+        // jsonb_subscript_check_subscripts
+        let mut path = Vec::with_capacity(self.upper.len());
+        for (e, &is_int) in self.upper.iter().zip(ints) {
+            let Some(v) = e.as_ref().map(ev).transpose()? else {
+                continue;
+            };
+            match v {
+                None if assign => {
+                    return Err(error!(
+                        sqlstate::NULL_VALUE_NOT_ALLOWED,
+                        "jsonb subscript in assignment must not be null"
+                    ));
+                }
+                None => return Ok(None),
+                Some(v) if is_int => path.push(v.as_i32().to_string()),
+                Some(v) => path.push(String::from_utf8_lossy(v.as_bytes()).into_owned()),
+            }
+        }
+        let src = container
+            .as_ref()
+            .map(jsonb::from_datum)
+            .transpose()?;
+        let Some(assign) = &self.assign else {
+            let v = src.unwrap();
+            return jf::get_path(&v, &path)
+                .map(|v| jsonb::to_datum(&v))
+                .transpose();
+        };
+        let new = match ev(assign)? {
+            Some(d) => jsonb::from_datum(&d)?,
+            None => Jv::Null,
+        };
+        let src = src.unwrap_or_else(|| {
+            if ints.first() == Some(&true) {
+                Jv::Array(vec![])
+            } else {
+                Jv::Object(vec![])
+            }
+        });
+        let path: Vec<Option<String>> = path.into_iter().map(Some).collect();
+        Ok(Some(jsonb::to_datum(&jf::set_element(&src, &path, &new)?)?))
+    }
+
     /// `ExecEvalSubscriptingRef` with the array handlers (arraysubs.c).
     fn eval(
         &self,
@@ -1437,6 +1507,9 @@ impl SubscriptState {
         cx: &ExecCx,
         case: Option<&Option<Datum>>,
     ) -> Result<Option<Datum>> {
+        if let Some(ints) = &self.jsonb {
+            return self.eval_jsonb(ints, row, cx, case);
+        }
         let ev = |e: &ExprState| e.eval(row, cx, case);
         let container = ev(&self.container)?;
         let assign = self.assign.is_some();
