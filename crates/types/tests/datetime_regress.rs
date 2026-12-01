@@ -429,6 +429,9 @@ struct Db {
     uuid_clock: std::cell::RefCell<types::uuid::UuidV7Clock>,
     /// Unique indexes per table: (index name, column).
     unique: HashMap<String, Vec<(String, String)>>,
+    /// `\set filename :abs_srcdir '/data/x'`: the file `COPY ... FROM
+    /// :'filename'` reads.
+    copy_file: Option<String>,
 }
 
 type Row<'a> = Vec<(&'a str, &'a [(String, u32, i32)], &'a [V])>;
@@ -455,6 +458,7 @@ impl Db {
             copy_data: HashMap::new(),
             uuid_clock: Default::default(),
             unique: Default::default(),
+            copy_file: None,
             out: OutputConfig::default(),
         }
     }
@@ -1116,7 +1120,9 @@ impl Db {
     fn op(&self, name: &str, l: Option<V>, r: V) -> R<V> {
         if let (true, Some(lv)) = (name == "||", &l) {
             let texty = |t: u32| t == TEXT || t == UNKNOWN;
-            if texty(lv.typ) != texty(r.typ) {
+            // jsonb || unknown is jsonb_concat
+            let jsonb = lv.typ == 3802 || r.typ == 3802;
+            if texty(lv.typ) != texty(r.typ) && !jsonb {
                 // textanycat / anytextcat (polymorphic): `$1 || $2::text`
                 let (Some(_), Some(_)) = (&lv.d, &r.d) else {
                     return Ok(V::null(TEXT));
@@ -1232,7 +1238,7 @@ impl Db {
             let t = self.cat.oid(name);
             return self.coerce(args.into_iter().next().unwrap(), t, -1, Ctx::Explicit);
         }
-        if let Some(v) = self.json_special(name, &args)? {
+        if let Some(v) = self.json_special(name, &args, f.func_variadic)? {
             return Ok(v);
         }
         let (p, args) = match self.resolve_and_coerce(name, args.clone(), f.func_variadic) {
@@ -1320,8 +1326,40 @@ impl Db {
     }
 
     /// The json functions taking "any"/anyelement arguments.
-    fn json_special(&self, name: &str, args: &[V]) -> R<Option<V>> {
+    fn json_special(&self, name: &str, args: &[V], variadic: bool) -> R<Option<V>> {
         use types::json;
+        let expanded;
+        let args = if variadic
+            && matches!(
+                name,
+                "json_build_object" | "json_build_array" | "jsonb_build_object" | "jsonb_build_array"
+            ) {
+            // extract_variadic_args: the array's elements are the arguments
+            let Some(last) = args.last() else {
+                return Ok(None);
+            };
+            let Some(d) = &last.d else {
+                let t = if name.starts_with("jsonb") { 3802 } else { 114 };
+                return Ok(Some(V::null(t)));
+            };
+            let Some(&et) = self.cat.elem_of.get(&last.typ) else {
+                return skip("VARIADIC non-array");
+            };
+            let Some(e) = types::json::builtin_elem(et) else {
+                return skip("array of this type");
+            };
+            let a = types::array::Array::decode(d.as_bytes(), &e)?;
+            let mut v = args[..args.len() - 1].to_vec();
+            v.extend(a.items.into_iter().map(|d| V {
+                typ: et,
+                typmod: -1,
+                d,
+            }));
+            expanded = v;
+            &expanded[..]
+        } else {
+            args
+        };
         let h = json::BuiltinHooks {
             cfg: &self.cfg,
             out: self.out,
@@ -1361,6 +1399,22 @@ impl Db {
                 } else {
                     jsonb(json::to_jsonb(d, a.0, &h)?)?
                 }
+            }
+            "json_build_object" | "json_build_array" | "jsonb_build_object"
+            | "jsonb_build_array"
+                if args.is_empty() =>
+            {
+                let t = if name.starts_with("jsonb") { 3802 } else { 114 };
+                let s = if name.ends_with("object") { "{}" } else { "[]" };
+                return Ok(Some(V {
+                    typ: t,
+                    typmod: -1,
+                    d: Some(if t == 114 {
+                        Datum::from_bytes(s.as_bytes().to_vec())
+                    } else {
+                        types::jsonb::to_datum(&types::jsonb::parse(s, false, 2048)?)?
+                    }),
+                }));
             }
             "json_build_object" if !args.is_empty() => {
                 text(json::json_build_object(&anyargs(args)?, false, false, &h)?)
@@ -1659,6 +1713,10 @@ fn restore(cfg: &mut DateTimeConfig, saved: &DateTimeConfig, names: &[&str]) {
 }
 
 fn statement(sql: &str, db: &mut Db) -> R<Res> {
+    if let Some(rest) = sql.trim().strip_prefix("\\set filename :abs_srcdir ") {
+        db.copy_file = Some(rest.trim_matches('\'').trim_start_matches('/').to_string());
+        return Ok(Res::Nothing);
+    }
     if sql.trim_start().starts_with('\\') {
         return skip("psql command");
     }
@@ -1875,9 +1933,18 @@ fn statement(sql: &str, db: &mut Db) -> R<Res> {
 /// `COPY t FROM STDIN;` with its data lines (tab-separated, `\N` = NULL).
 fn copy(sql: &str, db: &mut Db) -> R<Res> {
     let head = sql.trim().to_ascii_lowercase();
-    let lines = db.copy_data.get(&head).cloned().unwrap_or_default();
+    let mut lines = db.copy_data.get(&head).cloned().unwrap_or_default();
     let w: Vec<&str> = head.split_whitespace().collect();
-    if w.len() < 4 || w[2] != "from" || !w[3].starts_with("stdin") {
+    if w.len() >= 4
+        && w[2] == "from"
+        && w[3].starts_with(":'filename'")
+        && let Some(f) = &db.copy_file
+    {
+        lines = upstream(&format!("src/test/regress/{f}"))
+            .lines()
+            .map(String::from)
+            .collect();
+    } else if w.len() < 4 || w[2] != "from" || !w[3].starts_with("stdin") {
         return skip("copy form");
     }
     let Some(t) = db.tables.get(w[1]).cloned() else {
@@ -2440,11 +2507,44 @@ fn expected(output: &[String], ctx: bool) -> (Vec<Vec<String>>, Vec<String>) {
         .iter()
         .position(|l| l.starts_with("---") || l.starts_with("-+"))
     {
+        let mut cont: Option<String> = None;
         for l in &output[d + 1..] {
             if l.starts_with('(') && l.ends_with(')') && l.contains(" row") {
                 break;
             }
-            rows.push(l.split('|').map(|c| c.trim().to_string()).collect());
+            // a multi-line value: psql ends each of its lines but the
+            // last with '+'
+            if output[d].find('+').is_none()
+                && let Some(prev) = cont.take()
+            {
+                let line = l.trim_end().trim_end_matches('+').trim().to_string();
+                let joined = format!("{prev}\n{line}");
+                if l.trim_end().ends_with('+') {
+                    cont = Some(joined);
+                } else {
+                    rows.push(vec![joined]);
+                }
+                continue;
+            }
+            if output[d].find('+').is_none() && l.trim_end().ends_with('+') {
+                cont = Some(l.trim_end().trim_end_matches('+').trim().to_string());
+                continue;
+            }
+            // split at the column boundaries of the --+-- line (values
+            // may contain '|')
+            let mut cells = vec![];
+            let mut st = 0;
+            for (i, ch) in output[d].char_indices() {
+                if ch == '+' {
+                    cells.push(l.get(st..i).unwrap_or("").trim().to_string());
+                    st = i + 1;
+                }
+            }
+            cells.push(l.get(st..).unwrap_or("").trim().to_string());
+            if !l.is_ascii() {
+                cells = l.split('|').map(|c| c.trim().to_string()).collect();
+            }
+            rows.push(cells);
         }
     }
     (rows, errs)
@@ -2719,6 +2819,17 @@ fn run_file_after(name: &str, only_fmt: bool, pre: &[&str]) -> Stats {
             }
             Ok(Res::Rows(mut rows, _, ordered)) => {
                 st.run += 1;
+                for r in rows.iter_mut() {
+                    for c in r.iter_mut() {
+                        // as psql shows it, lines trimmed
+                        *c = c
+                            .trim()
+                            .split('\n')
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                    }
+                }
                 let mut want = want_rows.clone();
                 if !ordered {
                     rows.sort();
