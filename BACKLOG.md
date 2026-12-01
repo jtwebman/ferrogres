@@ -199,7 +199,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stock-comparison tests for typical aggregate queries over catalog tables match.
 
 ### P1-18 query — DISTINCT, set operations, sublinks
-- status: doing (agent p1-sublinks)
+- status: done
 - deps: P1-8
 - owns: crates/query
 - do: DISTINCT / DISTINCT ON, UNION/INTERSECT/EXCEPT [ALL] (parse_clause/prepunion type resolution), EXISTS, IN (subquery), ANY/ALL, scalar and correlated subqueries (parent levels in the analyzer, `more than one row returned by a subquery used as an expression`).
@@ -304,7 +304,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: point/lseg/line/box/path/polygon/circle/geometry .out cases match.
 
 ### P1-36 query — window functions
-- status: todo
+- status: doing (agent p1-window)
 - deps: P1-17
 - owns: crates/query
 - do: WindowAgg (`nodeWindowAgg.c`, `parse_agg.c` window parts): OVER/PARTITION BY/ORDER BY/frames (ROWS/RANGE/GROUPS, EXCLUDE), WINDOW clause, row_number/rank/dense_rank/percent_rank/cume_dist/ntile/lag/lead/first_value/last_value/nth_value, aggregates as window functions, the errors.
@@ -344,6 +344,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query
 - do: per-session `types::regexp::RegexCache` passed to regex calls (today every call recompiles); register `regexp_matches` / `regexp_split_to_table` as SRFs (Rust fns ready in `types::regexp`); NULL-returning regex fns via `builtin_full` (wired in P1-38).
 - done when: regex-using lines of `strings.sql`/`regex.sql` match through the server.
+
+### P1-42 query — row constructors, RowCompareExpr, composite values
+- status: todo
+- deps: P1-18
+- owns: crates/query, crates/types (record I/O)
+- do: `ROW(...)`/`(a, b)` values, record_in/out/send/recv, row comparisons `(a,b) < (c,d)` incl. subquery forms, whole-row references `t.*` as a value, field selection `(x).f`, composite-returning functions in FROM and target list.
+- done when: `rowtypes.sql` core cases match stock.
+
+### P1-43 query — data-modifying WITH, SEARCH/CYCLE
+- status: todo
+- deps: P1-18, P1-24
+- owns: crates/query
+- do: INSERT/UPDATE/DELETE inside WITH (with RETURNING feeding the outer query, snapshot rules), SEARCH DEPTH/BREADTH FIRST, CYCLE.
+- done when: those sections of `with.sql` match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
@@ -405,6 +419,7 @@ One line per finished task, newest first.
 - P1-7 `crates/catalog`: `CatalogSnapshot::load(&cluster, db)` → immutable `Arc` snapshot of 17 catalogs; `search_path`, `range_var_get_relid`, `lookup_type_name`, `func_candidates` (FuncnameGetCandidates semantics), `oper_candidates`, `cast`, `default_opclass`/`amop`/`amproc`, `builtin(proc_oid)`, `type_io(type_oid)`. **2,939 of 3,312 internal pg_proc functions have no Rust impl yet** (Phase 3 list; `builtin_registry` test prints it). proargnames/proargdefaults/adbin not parsed (→ P1-15). No ACLs. DDL: build a new snapshot (`CatalogSnapshot::new(db, rows)`) and swap the Arc; row structs are column subsets, write full tuples via the catalog's `tuple_desc`.
 - P1-4 `parser::raw_parser(sql, opts, &mut notices) -> Result<Vec<RawStmt>>`; AST in `parser::ast` named after parsenodes.h. ~33K regress statements parse; 328/328 shared syntax errors match stock message+position. Desugaring matches gram.y (NOT LIKE → `!~~`, IN lists, doNegate, `pg_catalog.int4` names, flattened AND/OR). Not covered: CTEs, window fns, FILTER, GROUPING SETS, ON CONFLICT, REFERENCES/PARTITION/LIKE in CREATE TABLE, XML/JSON, all other statement types — list at top of `src/grammar/mod.rs`. `tools/stock_check.py` reruns the stock comparison.
 - P1-14 `crates/guc`: all 426 params generated from guc_parameters.dat; SHOW ALL matches stock on all 420 rows. Server switch-over recipe is under P1-8. Catalog-dependent check hooks stubbed (`ponytail:`).
+- P1-18 DISTINCT/DISTINCT ON (Sort+Unique), UNION/INTERSECT/EXCEPT [ALL], sublinks (EXISTS, IN/NOT IN, ANY/ALL, scalar, ARRAY(subquery), correlated any depth, outer-level aggregates), LATERAL subqueries, WITH (inline/materialize rules) and WITH RECURSIVE. ~230 stock comparisons 0 diffs. No hashing anywhere (row order without ORDER BY may differ). Gaps → P1-42 (rows), P1-43 (DML in WITH), P1-37 (hashing).
 - P1-34 `types::formatting`: to_char (numbers, timestamps, intervals), to_number, to_date, to_timestamp; all runnable formatting stmts in numeric/int4/int8/horology/timestamp/timestamptz/interval .out pass; ~1.48M random diff cases 0 diffs. No picture cache (speed only); jsonpath standard mode not ported; C locale only.
 - P1-32 `crates/regex`: our own port of Spencer's engine (6.5k lines, no deps) + `types::regexp` (regexp.c functions, `RegexCache`). test_regex 690/690 runnable cases, strings.out 137/137 and regex.out 95/95 regex stmts, ~1.8M random diff cases vs stock 0 diffs, "too complex" limits identical. Deep patterns run on a 256MB-stack scoped thread. ~2–3× slower than stock (DFA table allocation; Phase 5). Executor wiring → P1-41.
 - P1-20 arrays: `types::array` (stock layout, array_in/out with all error details, recv/send, comparisons/hash/containment), ARRAY[], casts with element coercion, subscripts/slices/assignment, ANY/ALL, `||`, ~25 array fns, unnest (multi-arg), array_agg, VARIADIC array. `arrays.sql` difftest ~230 stmts 0 diffs; stock reads our array table. Gaps: ARRAY(subquery) (P1-18), element compare only for built-in types, composites, numeric typmods.
@@ -419,7 +434,7 @@ One line per finished task, newest first.
 - P1-24 writes end to end: real storage transactions behind the server's xact hooks (RC snapshot per stmt, RR/SER per xact), INSERT/UPDATE/DELETE (+RETURNING, FROM/USING, assignment coercion, NOT NULL errors with DETAIL), CREATE/DROP TABLE with stock errors/notices, shared snapshot swap at commit, shutdown checkpoint on SIGINT/SIGTERM. `writes.sql` 129 stmts 0 diffs. SAVEPOINT ok; ROLLBACK TO errors if it would need to undo writes (P2-7). Gaps: non-NULL defaults (P1-15), indexed tables (P2-4), waits/EPQ (P2-5), SERIALIZABLE = RR, no catalog locks. Direct metric: 5,957 leading lines.
 - P1-23 `types::numeric`: on-disk bytes identical to stock; all 939 runnable numeric.out stmts + 552/552 numeric_big pass; ~1.1M randomized diff cases vs stock, 0 differ (`numeric_diff` test, `--ignored`). `NumericAggState` for sum/avg/variance (P1-17 should call it directly). `make_const` now builds real numerics. Not done: to_char/to_number, sortsupport.
 - P1-8c server runs queries via `crates/query`; difftest 0/160 diffs on `crates/server/tests/sql/catalog.sql` (simple + extended). Login checks (role/db/template0) match stock. Gap: constant-folding errors (→ P1-25), pg_proc×pg_proc joins time out (→ P1-26).
-- Secondary metric `scripts/ferro-direct.sh [--save]` (~4 min, not in check.sh): runs each regress file directly via psql vs upstream expected. Now: **6/243 files match fully, 7,124/295,990 leading lines** (`tests/directcount.txt`).
+- Secondary metric `scripts/ferro-direct.sh [--save]` (~4 min, not in check.sh): runs each regress file directly via psql vs upstream expected. Now: **9/243 files match fully, 8,667/294,993 leading lines** (`tests/directcount.txt`).
 - P1-9 storage writes: `storage::xact::Transaction` (start/commit/abort, lazy xid, command ids, snapshots, MVCC scan/fetch), `storage::heapam::{insert,delete,update}` (conflicts → `TmFailure`, no waiting), `catalog` `create_table`/`drop_table` return a new snapshot (rows identical to stock's after OID mapping, incl. pg_depend/pg_shdepend/TOAST table+index). `Cluster::shutdown()` appends a shutdown-checkpoint WAL record (stock reads nextXid/nextOid from WAL, not pg_control). No catalog index entries → stock sees our DDL only with `ignore_system_indexes=on`. Not crash-safe: everything is in memory until shutdown. Refuses to write unless stock left the folder cleanly shut down. 19 writes `pg_attver=<LSN>` attoptions on user columns.
 - P1-8 `crates/query`: `query::run(sql, &RawStmt, &QueryCtx)`, `prepare`/`execute`/`Prepared::columns()`, `handles(stmt)`; results are collected (not streamed). 150 stock-comparison queries match (rows, RowDescription, tags, errors with position/hints). Planner: Result/SeqScan/Values/SubqueryScan/NestLoop/Sort/Limit/ModifyTable, no costs. Gaps → P1-17..P1-23 (aggregates, DISTINCT/setops/sublinks, params, arrays, LIKE+builtins, SQL functions, numeric). Functions without Rust impl fail at executor start.
 - P1-8a server on `crates/guc`; `src/xact.rs` = full TBlockState machine (HOOK fns at bottom for P1-9: start/commit/abort/cleanup + subxact); `src/tcop.rs` = postgres.c flow, SET/SHOW/RESET, extended protocol with real statements/portals. psql session script output byte-identical to stock. Executor hook: `Session::execute` `_ => Err(not_implemented())` arm and `describe_message`. Server now requires `postgresql.conf` in the data dir (ferro-regress.sh runs stock initdb). pg_regress now stops at `DROP DATABASE IF EXISTS` (syntax error) → P1-4b + P1-16.
