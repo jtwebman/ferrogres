@@ -57,6 +57,8 @@ At most three agents work at once. An agent working a task must not start sub-ag
   running server; prints `passed/total`. Stock passes 243/243.
 - `scripts/ferro-direct.sh [--save]` — secondary metric: each regression file run directly
   through psql against ferrogres vs upstream's expected output (full matches + leading lines).
+- Other agents run servers and regress suites at the same time: stop only PIDs you started,
+  never `pkill`/`killall` by pattern.
 
 ## After a shutdown or rate limit
 

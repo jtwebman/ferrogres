@@ -255,7 +255,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `date.sql`, `time.sql`, `timestamp.sql`, `timestamptz.sql`, `interval.sql` cases match stock (mostly; list gaps).
 
 ### P1-29 sequences, serial, identity
-- status: todo
+- status: doing (agent p1-sequences)
 - deps: P1-24, P1-15
 - owns: crates/catalog, crates/storage (sequence relation pages), crates/query
 - do: CREATE/ALTER/DROP SEQUENCE, sequence relation format identical to stock (one-tuple heap page + pg_sequence), nextval/currval/setval/lastval (non-transactional), serial/bigserial, identity columns, `OWNED BY` dependencies.
@@ -493,7 +493,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: test_setup's CREATE TYPE lines and `enum.sql` core cases match stock.
 
 ### P1-63 CREATE OPERATOR / OPERATOR CLASS / FAMILY
-- status: doing (agent p1-opclass)
+- status: done (non-btree/hash AMs → P1-79)
 - deps: P1-50
 - owns: crates/catalog, crates/query
 - do: CREATE/ALTER/DROP OPERATOR, OPERATOR CLASS, OPERATOR FAMILY (pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc rows identical to stock, `opclasscmds.c` checks).
@@ -604,6 +604,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION] with schema elements, ALTER SCHEMA RENAME/OWNER, DROP SCHEMA [CASCADE] (stock DETAIL/NOTICE order), COMMENT ON every object kind with pg_description/pg_shdescription rows identical to stock, obj_description/col_description/shobj_description (needs the built-in SQL fns from P1-58 or Rust impls).
 - done when: `namespace.sql` core cases and COMMENT lines across create_role/privileges match stock.
 
+### P1-79 operator classes for other index AMs, regoper
+- status: todo
+- deps: P1-63
+- owns: crates/catalog, crates/query (opclass DDL, typeio)
+- do: CREATE OPERATOR CLASS/FAMILY for gist/gin/spgist/brin (their IndexAmRoutine properties and `amadjustmembers`), regoper/regoperator input+output, then the schema-permission cases from create_operator.sql in `tests/sql/opcmds.sql` (after P1-78).
+- done when: `create_operator.sql` fully matches stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: todo
 - deps: P1-8
@@ -682,6 +689,7 @@ GIN, GiST, BRIN, hash, SP-GiST; replication; PL/pgSQL; contrib; isolation and TA
 ## Done log
 One line per finished task, newest first.
 
+- P1-63 CREATE/ALTER/DROP OPERATOR (shell operators for COMMUTATOR/NEGATOR, all checks), OPERATOR CLASS/FAMILY for btree/hash (support-fn signature checks, hard/soft member deps per amadjustmembers); pg_operator/pg_opclass/pg_opfamily/pg_amop/pg_amproc/pg_depend identical to stock; user operators run SQL/PL/pgSQL fns. DROP FUNCTION now uses the shared `typecmds::perform_deletion`. test_setup's hash opclasses work. `tests/sql/opcmds.sql` ~230 stmts 0 diffs. **pg_regress 33/243.** Leftovers → P1-79.
 - P1-31 views: stored `ev_action` read + view expansion (`query/rewrite.rs`); node reader handles joins/subqueries/function RTEs/VALUES/CTEs/setops/sublinks/aggs/windows; pg_tables/pg_roles/pg_user/pg_shadow/pg_group match stock, pg_settings via `pg_show_all_settings()`; domain casts execute with constraints; CREATE [OR REPLACE] [TEMP] VIEW (ev_action byte-identical on fresh folders), DROP/ALTER VIEW RENAME, DROP TABLE sees dependent views, auto-updatable views (+RETURNING). `tests/sql/views.sql` 0 diffs. Gaps: pg_get_viewdef (→ P1-73), CHECK OPTION/rules/checkAsUser (→ P1-74), information_schema needs FieldSelect (P1-42).
 - P1-51 roles/ACLs: aclitem + ACL arrays + grant/revoke merge (cascading, best grantor), pg_authid/pg_auth_members identical, CREATE/ALTER/DROP ROLE/USER/GROUP, membership with INHERIT/SET/ADMIN, SET ROLE / SET SESSION AUTHORIZATION, GRANT/REVOKE on all main object kinds incl. ALL IN SCHEMA, pg_shdepend ACL rows, DROP/REASSIGN OWNED (partial), permission checks on DML (column-level)/EXECUTE/TRUNCATE/COPY/schema USAGE+CREATE/MAINTAIN, has_*_privilege & co. `tests/sql/roles.sql` 0 diffs. **pg_regress 31/243.** Leftovers → P1-75; CREATE SCHEMA/COMMENT → P1-78.
 - P1-46 + P1-62: range/multirange types (stock bytes, all rangetypes.c/multirangetypes.c fns, range_agg for built-ins, anyrange resolution; `range_diff` vs stock); CREATE TYPE enum/composite/shell/range (+multirange, arrays, constructors, casts), ALTER TYPE ADD/RENAME VALUE, DROP TYPE [CASCADE]; regtypein. `tests/sql/typecmds.sql` 0 diffs. `CreateTable.kind` (`r`/`c`/`v`). Leftovers → P1-76 (sorting user ranges/enums), P1-77.
