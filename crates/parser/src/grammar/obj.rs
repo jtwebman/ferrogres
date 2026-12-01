@@ -125,7 +125,7 @@ impl Parser<'_, '_> {
                 let b = self.opt_drop_behavior()?;
                 return Ok(drop(objects, O::Index, b, missing_ok, true));
             }
-            T::Kw(K::OPERATOR) if matches!(n, T::Kw(K::CLASS | K::FAMILY)) => {
+            T::Kw(K::OPERATOR) if matches!(n, T::Kw(K::CLASS | K::FAMILY)) && self.tok_n(2)? != T::Ch('.') => {
                 self.skip()?;
                 let o = if self.next()?.kind == TokenKind::Keyword(K::CLASS) {
                     O::Opclass
@@ -380,7 +380,7 @@ impl Parser<'_, '_> {
                 };
                 Ok((o, owa(self.function_with_argtypes()?)))
             }
-            T::Kw(K::OPERATOR) if not_sec && matches!(n, T::Kw(K::CLASS | K::FAMILY)) => {
+            T::Kw(K::OPERATOR) if not_sec && matches!(n, T::Kw(K::CLASS | K::FAMILY)) && self.tok_n(2)? != T::Ch('.') => {
                 self.skip()?;
                 let o = if self.next()?.kind == TokenKind::Keyword(K::CLASS) {
                     O::Opclass

@@ -1795,7 +1795,7 @@ impl Parser<'_, '_> {
     fn create_operator_stmt(&mut self) -> Result<Stmt> {
         self.expect_kw(K::OPERATOR)?;
         match self.tok()? {
-            T::Kw(K::CLASS) => {
+            T::Kw(K::CLASS) if self.tok_n(1)? != T::Ch('.') => {
                 self.skip()?;
                 let opclassname = self.any_name()?;
                 let is_default = self.eat_kw(K::DEFAULT)?;
@@ -1820,7 +1820,7 @@ impl Parser<'_, '_> {
                     is_default,
                 })))
             }
-            T::Kw(K::FAMILY) => {
+            T::Kw(K::FAMILY) if self.tok_n(1)? != T::Ch('.') => {
                 self.skip()?;
                 let opfamilyname = self.any_name()?;
                 self.expect_kw(K::USING)?;

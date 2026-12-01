@@ -1295,7 +1295,7 @@ impl Parser<'_, '_> {
     fn alter_operator_stmt(&mut self) -> Result<Stmt> {
         use ObjectType as O;
         match self.tok()? {
-            T::Kw(k @ (K::CLASS | K::FAMILY)) => {
+            T::Kw(k @ (K::CLASS | K::FAMILY)) if self.tok_n(1)? != T::Ch('.') => {
                 self.skip()?;
                 let name = self.any_name()?;
                 self.expect_kw(K::USING)?;
@@ -1448,7 +1448,7 @@ impl Parser<'_, '_> {
                 Ok(rename(ObjectType::Database, Target::Object(Node::Integer(0)), Some(dbname), newname))
                     .map(clear_object)
             }
-            (T::Kw(K::OWNER), _) => self.alter_tail(
+            (T::Kw(K::OWNER), T::Kw(K::TO)) => self.alter_tail(
                 ObjectType::Database,
                 Target::Object(Node::String(dbname)),
                 "O",

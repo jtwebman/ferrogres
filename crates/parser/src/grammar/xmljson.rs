@@ -377,6 +377,7 @@ impl Parser<'_, '_> {
                 T::Ident => {
                     let n = name_text(self.next()?);
                     if n == "__pg__is_not_null" {
+                        self.b_expr()?;
                         return Err(errors::error!(
                             sqlstate::SYNTAX_ERROR,
                             "option name \"%s\" cannot be used in XMLTABLE",
