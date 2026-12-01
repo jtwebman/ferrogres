@@ -391,10 +391,10 @@ pub fn textregexreplace_extended(
     if start <= 0 {
         return Err(bad_param("start", start));
     }
-    if let Some(n) = n {
-        if n < 0 {
-            return Err(bad_param("n", n));
-        }
+    if let Some(n) = n
+        && n < 0
+    {
+        return Err(bad_param("n", n));
     }
     let (cflags, glob) = parse_re_flags(flags)?;
     let n = n.unwrap_or(if glob { 0 } else { 1 });
@@ -413,6 +413,7 @@ struct Matches {
 }
 
 /// `setup_regexp_matches`.
+#[allow(clippy::too_many_arguments)]
 fn setup_matches(
     cache: &mut RegexCache,
     s: &[u8],

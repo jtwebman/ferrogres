@@ -141,10 +141,11 @@ pub(crate) fn longest(
     }
     if d.backno >= 0 && v.pmatch[d.backno as usize].so >= 0 {
         let cp = dfa_backref(v, d, start, start, stop, false);
-        if cp == Some(vstop) && stop == vstop {
-            if let Some(h) = hitstop {
-                *h = true;
-            }
+        if cp == Some(vstop)
+            && stop == vstop
+            && let Some(h) = hitstop
+        {
+            *h = true;
         }
         return Ok(cp);
     }
@@ -155,16 +156,17 @@ pub(crate) fn longest(
             return Ok(None);
         }
         if maxmatchall == DUPINF {
-            if stop == vstop {
-                if let Some(h) = hitstop {
-                    *h = true;
-                }
+            if stop == vstop
+                && let Some(h) = hitstop
+            {
+                *h = true;
             }
         } else {
-            if stop == vstop && nchr as i64 <= maxmatchall as i64 + 1 {
-                if let Some(h) = hitstop {
-                    *h = true;
-                }
+            if stop == vstop
+                && nchr as i64 <= maxmatchall as i64 + 1
+                && let Some(h) = hitstop
+            {
+                *h = true;
             }
             if nchr as i64 > maxmatchall as i64 {
                 return Ok(Some(start + maxmatchall as usize));
@@ -243,10 +245,10 @@ pub(crate) fn shortest(
     }
     if d.backno >= 0 && v.pmatch[d.backno as usize].so >= 0 {
         let cp = dfa_backref(v, d, start, min, max, true);
-        if cp.is_some() {
-            if let Some(c) = coldp {
-                *c = Some(start);
-            }
+        if cp.is_some()
+            && let Some(c) = coldp
+        {
+            *c = Some(start);
         }
         return Ok(cp);
     }

@@ -213,7 +213,7 @@ pub(crate) fn element(name: &[Chr], info: &mut i64) -> R<Chr> {
 
 /// `range`: the characters `a..=b`, with case counterparts if `cases`.
 pub(crate) fn range(a: Chr, b: Chr, cases: bool) -> R<Cvec> {
-    if a != b && a >= b {
+    if a > b {
         return Err(Error::ERange);
     }
     let mut cv = Cvec::new();

@@ -167,13 +167,11 @@ fn test_regex(pattern: &str, string: &str, opts: &str) -> Result<Vec<String>, St
     let s: Vec<Chr> = string.chars().map(|c| c as Chr).collect();
     let npatterns = re.nsub() + 1;
     let mut pmatch = vec![RegMatch::UNSET; npatterns];
-    let mut details = RegMatch::UNSET;
+    let mut details;
     let mut matches: Vec<Vec<RegMatch>> = Vec::new();
     let mut start = 0;
     loop {
-        for m in &mut pmatch {
-            *m = RegMatch::UNSET;
-        }
+        pmatch.fill(RegMatch::UNSET);
         details = RegMatch::UNSET;
         let ok = re
             .exec(&s, start, &mut pmatch, f.eflags, Some(&mut details))

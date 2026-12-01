@@ -269,7 +269,8 @@ impl ColorMap {
     fn cclass_column_index(&self, c: Chr) -> usize {
         use locale::*;
         let mut colnum = 0;
-        let probes: [(usize, fn(Chr) -> bool); 10] = [
+        type Probe = (usize, fn(Chr) -> bool);
+        let probes: [Probe; 10] = [
             (CC_PRINT, isprint),
             (CC_ALNUM, isalnum),
             (CC_ALPHA, isalpha),

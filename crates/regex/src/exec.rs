@@ -358,13 +358,11 @@ fn ccondissect(v: &mut Vars, t: usize, begin: usize, end: usize) -> R<bool> {
         return Ok(false);
     };
     loop {
-        if sub_longest(v, right, mid, end)? == Some(end) {
-            if cdissect(v, left, begin, mid)? {
-                if cdissect(v, right, mid, end)? {
-                    return Ok(true);
-                }
-                zaptreesubs(v, left);
+        if sub_longest(v, right, mid, end)? == Some(end) && cdissect(v, left, begin, mid)? {
+            if cdissect(v, right, mid, end)? {
+                return Ok(true);
             }
+            zaptreesubs(v, left);
         }
         if mid == begin {
             return Ok(false);
@@ -384,13 +382,11 @@ fn crevcondissect(v: &mut Vars, t: usize, begin: usize, end: usize) -> R<bool> {
         return Ok(false);
     };
     loop {
-        if sub_longest(v, right, mid, end)? == Some(end) {
-            if cdissect(v, left, begin, mid)? {
-                if cdissect(v, right, mid, end)? {
-                    return Ok(true);
-                }
-                zaptreesubs(v, left);
+        if sub_longest(v, right, mid, end)? == Some(end) && cdissect(v, left, begin, mid)? {
+            if cdissect(v, right, mid, end)? {
+                return Ok(true);
             }
+            zaptreesubs(v, left);
         }
         if mid == end {
             return Ok(false);
@@ -419,7 +415,7 @@ fn cbrdissect(v: &Vars, t: usize, begin: usize, end: usize) -> bool {
         return min == 0;
     }
     let tlen = end - begin;
-    if tlen % brlen != 0 {
+    if !tlen.is_multiple_of(brlen) {
         return false;
     }
     let numreps = tlen / brlen;
