@@ -1604,3 +1604,31 @@ fn indexes() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
     assert!(sum.statements > 75, "{sum:?}");
 }
+
+/// `sql/constraints.sql` (P1-30: CHECK, PRIMARY KEY and UNIQUE constraints,
+/// their catalog rows, ALTER TABLE ADD/DROP/VALIDATE CONSTRAINT, inheritance,
+/// INSERT ... ON CONFLICT) through `difftest`, simple protocol: zero
+/// differences.
+#[test]
+fn constraints() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/constraints.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "constraints.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 250, "{sum:?}");
+}

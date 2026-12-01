@@ -4,8 +4,8 @@
 //! SELECT INTO (createas.c), and ON COMMIT actions. The catalog rows are
 //! written by `catalog`'s tablecmds module.
 //!
-//! Not here yet: constraints other than NOT NULL, identity and generated
-//! columns, recursing to inheritance children for ALTER COLUMN TYPE and
+//! Constraints are in `constraints`. Not here yet: FOREIGN KEY and EXCLUDE,
+//! identity and generated columns, recursing to inheritance children for ALTER COLUMN TYPE and
 //! NOT NULL changes (an error; ADD/DROP COLUMN, RENAME and SET DEFAULT do
 //! recurse), ALTER of anything but plain tables' columns
 //! (views, sequences, indexes), rebuilding indexes or views that depend on
@@ -144,7 +144,11 @@ fn copy(cat: &CatalogSnapshot) -> CatalogSnapshot {
 
 /// Run `plan` (no parameters, no WITH) against catalogs `cat` with a
 /// fresh snapshot of the transaction: the result rows.
-fn run_plan(cat: &CatalogSnapshot, ctx: &QueryCtx, plan: Plan) -> Result<Vec<Vec<Option<Datum>>>> {
+pub(crate) fn run_plan(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    plan: Plan,
+) -> Result<Vec<Vec<Option<Datum>>>> {
     let planned = crate::plan::Planned {
         plan,
         nparams: 0,
@@ -292,6 +296,17 @@ enum Work<'a> {
         transform: Expr,
     },
     Owner(Oid),
+    /// ADD CONSTRAINT CHECK.
+    AddCheck(ast::Constraint),
+    /// The index of an ADD PRIMARY KEY or UNIQUE.
+    AddIndex(ast::IndexStmt),
+    /// ADD PRIMARY KEY or UNIQUE USING INDEX.
+    UsingIndex(ast::Constraint, Oid),
+    DropConstraint {
+        name: &'a str,
+        missing_ok: bool,
+    },
+    ValidateConstraint(&'a str),
     /// INHERIT (`true`) or NO INHERIT of this parent.
     Inherit(&'a ast::RangeVar, bool),
     Options {
@@ -315,6 +330,8 @@ struct Altered<'a> {
     recurse: bool,
     /// This table is a child the parent's command recursed to.
     recursing: bool,
+    /// New CHECK constraints the rows of a table must satisfy.
+    verify: Vec<(Oid, String, Expr)>,
 }
 
 /// `alter_table_type_to_string`.
@@ -330,6 +347,8 @@ fn cmd_name(t: T) -> &'static str {
         T::SetRelOptions => "SET",
         T::ResetRelOptions => "RESET",
         T::AddConstraint => "ADD CONSTRAINT",
+        T::DropConstraint => "DROP CONSTRAINT",
+        T::ValidateConstraint => "VALIDATE CONSTRAINT",
         T::AddInherit => "INHERIT",
         T::DropInherit => "NO INHERIT",
         _ => "ALTER TABLE",
@@ -426,6 +445,8 @@ fn alter_table_rec(
     const ADD_COL: usize = 2;
     const OLD_CONSTR: usize = 5;
     const COL_ATTRS: usize = 7;
+    const ADD_INDEX: usize = 8;
+    const ADD_CONSTR: usize = 9;
     const ADD_OTHERCONSTR: usize = 10;
     const MISC: usize = 11;
     let mut ps = ParseState::new(cx);
@@ -494,8 +515,57 @@ fn alter_table_rec(
                         name: c.conname.clone(),
                     },
                 ),
-                _ => return Err(not_supported("ADD CONSTRAINT other than NOT NULL")),
+                Some(Node::Constraint(c)) => match c.contype {
+                    ConstrType::Check => (ADD_CONSTR, Work::AddCheck((**c).clone())),
+                    ConstrType::Unique | ConstrType::Primary => {
+                        let primary = c.contype == ConstrType::Primary;
+                        let rv = crate::constraints::rangevar_of(cat, relid);
+                        if primary && !cat.inheritance_children(relid).is_empty() {
+                            return Err(not_supported(
+                                "PRIMARY KEY on a table with inheritance children",
+                            ));
+                        }
+                        if let Some(ixname) = &c.indexname {
+                            let ix = crate::constraints::check_using_index(cx, c, relid, ixname)?;
+                            if primary {
+                                let ind = cat.index(ix).unwrap();
+                                for &k in &ind.indkey[..ind.indnkeyatts as usize] {
+                                    let col = cat.attribute(relid, k).unwrap().attname.clone();
+                                    passes[COL_ATTRS].push(Work::AddNotNull { col, name: None });
+                                }
+                            }
+                            (ADD_INDEX, Work::UsingIndex((**c).clone(), ix))
+                        } else {
+                            let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
+                            if primary {
+                                for col in &c.keys {
+                                    passes[COL_ATTRS].push(Work::AddNotNull {
+                                        col: col.clone(),
+                                        name: None,
+                                    });
+                                }
+                            }
+                            (ADD_INDEX, Work::AddIndex(stmt))
+                        }
+                    }
+                    ConstrType::Foreign => {
+                        return Err(not_supported("FOREIGN KEY constraints"));
+                    }
+                    ConstrType::Exclusion => {
+                        return Err(not_supported("exclusion constraints"));
+                    }
+                    _ => return Err(not_supported("this ADD CONSTRAINT")),
+                },
+                _ => return Err(not_supported("this ADD CONSTRAINT")),
             },
+            T::DropConstraint => (
+                DROP,
+                Work::DropConstraint {
+                    name: col,
+                    missing_ok: cmd.missing_ok,
+                },
+            ),
+            T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
             T::DropColumn => {
                 if cmd.behavior == ast::DropBehavior::Cascade {
                     // Nothing but defaults and NOT NULLs can depend on a
@@ -576,21 +646,14 @@ fn alter_table_rec(
         newvals: Vec::new(),
         recurse: stmt.relation.inh,
         recursing,
+        verify: Vec::new(),
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
         let work = std::mem::take(&mut passes[pass]);
         let mut readd = Vec::new();
         for w in work {
-            exec_cmd(
-                cx,
-                ctx,
-                &mut tab,
-                w,
-                notices,
-                &mut passes[COL_ATTRS],
-                &mut readd,
-            )?;
+            exec_cmd(cx, ctx, &mut tab, w, notices, &mut passes, &mut readd)?;
             ctx.xact.command_counter_increment()?;
         }
         if pass == ALTER_TYPE {
@@ -738,7 +801,7 @@ fn exec_cmd<'a>(
     tab: &mut Altered<'a>,
     w: Work<'a>,
     notices: &mut Vec<PgError>,
-    col_attrs: &mut Vec<Work<'a>>,
+    passes: &mut [Vec<Work<'a>>],
     readd: &mut Vec<(i16, String)>,
 ) -> Result<()> {
     let x = ctx.xact;
@@ -898,10 +961,36 @@ fn exec_cmd<'a>(
                     .iter()
                     .find(|c| c.contype == ConstrType::NotNull)
                     .and_then(|c| c.conname.clone());
-                col_attrs.push(Work::AddNotNull {
+                passes[7].push(Work::AddNotNull {
                     col: def.colname.clone(),
                     name,
                 });
+            }
+            // CHECK, PRIMARY KEY and UNIQUE of the column definition (the
+            // children get theirs from the CHECK's own recursion).
+            if !tab.recursing {
+                let mut tc = crate::constraints::TableConstraints::default();
+                let folded = crate::constraints::constraint_attrs(cx, &def.constraints)?;
+                crate::constraints::collect_column(cx, &def.colname, &folded, &mut tc)?;
+                let rv = crate::constraints::rangevar_of(&tab.cur, relid);
+                for c in tc.checks {
+                    passes[9].push(Work::AddCheck(c));
+                }
+                for c in &tc.index_cons {
+                    if c.contype == ConstrType::Primary {
+                        if !tab.cur.inheritance_children(relid).is_empty() {
+                            return Err(not_supported(
+                                "PRIMARY KEY on a table with inheritance children",
+                            ));
+                        }
+                        passes[7].push(Work::AddNotNull {
+                            col: def.colname.clone(),
+                            name: None,
+                        });
+                    }
+                    let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
+                    passes[8].push(Work::AddIndex(stmt));
+                }
             }
         }
         Work::AddNotNull { col, name } => {
@@ -1091,6 +1180,15 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
+            // Stock rebuilds CHECK, PRIMARY KEY and UNIQUE constraints on the
+            // column (ATPostAlterTypeCleanup); we don't yet.
+            if tab.cur.constraints_of(relid).any(|k| {
+                k.contype != b'n' && k.conkey.as_ref().is_some_and(|ks| ks.contains(&attnum))
+            }) {
+                return Err(not_supported(
+                    "ALTER COLUMN TYPE of a column used by a constraint",
+                ));
+            }
             // RememberAllDependentForRebuilding
             if let Some(c) = tab.cur.not_null_constraint(relid, attnum) {
                 readd.push((attnum, c.conname.clone()));
@@ -1137,6 +1235,59 @@ fn exec_cmd<'a>(
             let have = tab.cur.reloptions(x, relid)?;
             let opts = reloptions(&have, &defs, reset)?;
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
+        }
+        Work::AddCheck(c) => {
+            let mut verify = Vec::new();
+            tab.cur = crate::constraints::add_check_rec(
+                cx,
+                ctx,
+                &tab.cur,
+                relid,
+                &c,
+                (tab.recurse, tab.recursing),
+                &mut verify,
+            )?;
+            tab.verify.extend(verify);
+        }
+        Work::AddIndex(stmt) => {
+            if tab.rewrite || !tab.newvals.is_empty() {
+                return Err(not_supported(
+                    "adding an index in the same command as a table rewrite",
+                ));
+            }
+            let pcx = Cx {
+                cat: &tab.cur,
+                sp: cx.sp,
+                sql: cx.sql,
+                params: None,
+                dt: cx.dt,
+            };
+            if let Some(next) = crate::indexcmds::define_index(&pcx, &stmt, ctx, notices, true)? {
+                tab.cur = next;
+            }
+        }
+        Work::UsingIndex(c, ix) => {
+            tab.cur = crate::constraints::constraint_using_index(ctx, &tab.cur, relid, ix, &c)?;
+        }
+        Work::DropConstraint { name, missing_ok } => {
+            tab.cur = crate::constraints::drop_constraint_rec(
+                ctx,
+                &tab.cur,
+                relid,
+                name,
+                (tab.recurse, tab.recursing),
+                missing_ok,
+                notices,
+            )?;
+        }
+        Work::ValidateConstraint(name) => {
+            tab.cur = crate::constraints::validate_constraint(
+                ctx,
+                &tab.cur,
+                relid,
+                name,
+                (tab.recurse, tab.recursing),
+            )?;
         }
     }
     Ok(())
@@ -1212,6 +1363,22 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             if let Some(i) = r.iter().position(|v| v.is_none()) {
                 return Err(null_values(&tab.cur, relid, &cols[i].attname, &tab.relname));
             }
+        }
+    }
+    // New CHECK constraints against the rows as they are now.
+    if !tab.verify.is_empty() {
+        x.command_counter_increment()?;
+        let mut done: Vec<Oid> = Vec::new();
+        for (rel, _, _) in &tab.verify {
+            if done.contains(rel) {
+                continue;
+            }
+            done.push(*rel);
+            let quals: Vec<(String, Expr)> = (tab.verify.iter())
+                .filter(|v| v.0 == *rel)
+                .map(|v| (v.1.clone(), v.2.clone()))
+                .collect();
+            crate::constraints::verify_checks(&tab.cur, ctx, *rel, &quals)?;
         }
     }
     Ok(())

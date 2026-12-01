@@ -723,9 +723,210 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),
+            on_conflict: match &q.on_conflict {
+                Some(oc) => Some(Box::new(OnConflictPlan {
+                    action: oc.action,
+                    arbiters: infer_arbiter_indexes(cat, relid, oc)?,
+                    excl_rel_index: oc.excl_rel_index,
+                    set: oc.set.clone(),
+                    where_clause: oc.where_clause.clone(),
+                    lock_strength: oc.lock_strength,
+                })),
+                None => None,
+            },
         };
     }
     Ok((plan, q.rtable.clone()))
+}
+
+/// plancat.c `infer_arbiter_indexes`: the unique indexes of `relid` that
+/// the ON CONFLICT clause names (empty for DO NOTHING without a target:
+/// every unique index arbitrates). The elements' expressions are compared
+/// as written, not simplified, and a partial index needs the same
+/// predicate (not just an implied one).
+fn infer_arbiter_indexes(
+    cat: &CatalogSnapshot,
+    relid: storage::Oid,
+    oc: &OnConflictExpr,
+) -> Result<Vec<storage::Oid>> {
+    use crate::nodes::out::node_to_string;
+    if oc.arbiter_elems.is_empty() && oc.constraint == 0 {
+        return Ok(Vec::new());
+    }
+    // The index expressions' Vars are those of table 1.
+    fn as_table_one(e: &Expr) -> String {
+        let mut e = e.clone();
+        fn go(e: &mut Expr) {
+            if let Expr::Var(v) = e {
+                v.varno = 1;
+            }
+            for c in e.children_mut() {
+                go(c);
+            }
+        }
+        go(&mut e);
+        node_to_string(&e)
+    }
+    let mut infer_attrs: Vec<i16> = Vec::new();
+    let mut infer_exprs: Vec<String> = Vec::new();
+    for el in &oc.arbiter_elems {
+        match &el.expr {
+            Expr::Var(v) if v.varattno == 0 => {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "whole row unique index inference specifications are not supported"
+                ));
+            }
+            Expr::Var(v) => {
+                if !infer_attrs.contains(&v.varattno) {
+                    infer_attrs.push(v.varattno)
+                }
+            }
+            e => infer_exprs.push(as_table_one(e)),
+        }
+    }
+    infer_attrs.sort_unstable();
+    let from_constraint = if oc.constraint != 0 {
+        let c = cat.constraint(oc.constraint).unwrap();
+        if c.conindid == 0 {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "constraint in ON CONFLICT clause has no associated index"
+            ));
+        }
+        Some(c.conindid)
+    } else {
+        None
+    };
+    let mut results: Vec<storage::Oid> = Vec::new();
+    let mut indexes: Vec<&catalog::PgIndex> = cat.indexes_of(relid).collect();
+    indexes.sort_by_key(|i| i.indexrelid);
+    for ind in indexes {
+        if !ind.indisready {
+            continue;
+        }
+        if let Some(ci) = from_constraint {
+            if ind.indexrelid == ci {
+                if ind.indisexclusion && oc.action != OnConflictKind::Nothing {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "%s not supported with exclusion constraints",
+                        if oc.action == OnConflictKind::Update {
+                            "ON CONFLICT DO UPDATE"
+                        } else {
+                            "ON CONFLICT DO SELECT"
+                        }
+                    ));
+                }
+                results.push(ind.indexrelid);
+            }
+            continue;
+        }
+        if !ind.indisunique || ind.indisexclusion {
+            continue;
+        }
+        let idx_exprs: Vec<Expr> = match &ind.indexprs {
+            Some(s) => crate::nodes::read::string_to_list(s)?,
+            None => Vec::new(),
+        };
+        let mut next_expr = idx_exprs.iter();
+        let mut idx_attrs: Vec<i16> = Vec::new();
+        let mut idx_nonvar: Vec<String> = Vec::new();
+        for k in 0..ind.indnkeyatts as usize {
+            let a = ind.indkey[k];
+            if a == 0 {
+                let e = next_expr.next();
+                match e {
+                    Some(Expr::Var(v)) if v.varattno > 0 => idx_attrs.push(v.varattno),
+                    Some(e) => idx_nonvar.push(as_table_one(e)),
+                    None => {}
+                }
+            } else {
+                idx_attrs.push(a);
+            }
+        }
+        idx_attrs.sort_unstable();
+        idx_attrs.dedup();
+        if idx_attrs != infer_attrs {
+            continue;
+        }
+        // infer_collation_opclass_match, and each expression element must
+        // be one the index has
+        let mut ok = true;
+        for el in &oc.arbiter_elems {
+            if el.infercollid != 0 || el.inferopclass != 0 {
+                let this = match &el.expr {
+                    Expr::Var(v) => Some(v.varattno),
+                    _ => None,
+                };
+                let mut exprs = idx_exprs.iter();
+                let mut hit = false;
+                for k in 0..ind.indnkeyatts as usize {
+                    let a = ind.indkey[k];
+                    let matches = if a == 0 {
+                        let e = exprs.next();
+                        match (e, this) {
+                            (Some(Expr::Var(v)), Some(t)) => v.varattno == t,
+                            (Some(e), None) => as_table_one(e) == as_table_one(&el.expr),
+                            _ => false,
+                        }
+                    } else {
+                        this == Some(a)
+                    };
+                    if matches
+                        && (el.infercollid == 0 || ind.indcollation.get(k) == Some(&el.infercollid))
+                        && (el.inferopclass == 0 || ind.indclass.get(k) == Some(&el.inferopclass))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    ok = false;
+                    break;
+                }
+            } else if !matches!(el.expr, Expr::Var(_))
+                && !idx_exprs
+                    .iter()
+                    .any(|e| as_table_one(e) == as_table_one(&el.expr))
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        // every index expression must be named
+        if idx_nonvar.iter().any(|e| !infer_exprs.contains(e)) {
+            continue;
+        }
+        // partial index: its predicate must be implied by the WHERE of the
+        // ON CONFLICT (predicate_implied_by, here: each conjunct of the
+        // predicate is one of the WHERE's)
+        match (&ind.indpred, &oc.arbiter_where) {
+            (None, _) => {}
+            (Some(p), Some(w)) => {
+                let mut have = Vec::new();
+                conjuncts(w.clone(), &mut have);
+                let have: Vec<String> = have.iter().map(as_table_one).collect();
+                let mut need = Vec::new();
+                conjuncts(crate::nodes::read::string_to_node(p)?, &mut need);
+                if need.iter().any(|n| !have.contains(&as_table_one(n))) {
+                    continue;
+                }
+            }
+            (Some(_), None) => continue,
+        }
+        results.push(ind.indexrelid);
+    }
+    if results.is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_COLUMN_REFERENCE,
+            "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+        ));
+    }
+    Ok(results)
 }
 
 /// Sort keys over the target list positions of `clauses`.

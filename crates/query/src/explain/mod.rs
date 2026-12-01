@@ -1050,6 +1050,38 @@ impl<'a> Ex<'a> {
         let upper = self.rtable_size > 1 || self.opts.verbose;
         let own = |es: &'a [Expr]| -> Vec<At<'a>> { es.iter().map(|e| (e, p, lvl)).collect() };
         let merged = sh.quals.clone();
+        // show_modifytable_info: INSERT ... ON CONFLICT
+        if let Plan::ModifyTable {
+            on_conflict: Some(oc),
+            ..
+        } = p
+        {
+            self.out.text(
+                "Conflict Resolution",
+                match (oc.action, oc.lock_strength) {
+                    (crate::nodes::OnConflictKind::Nothing, _) => "NOTHING",
+                    (crate::nodes::OnConflictKind::Update, _) => "UPDATE",
+                    (_, 0) => "SELECT",
+                    (_, 1) => "SELECT FOR KEY SHARE",
+                    (_, 2) => "SELECT FOR SHARE",
+                    (_, 3) => "SELECT FOR NO KEY UPDATE",
+                    (_, _) => "SELECT FOR UPDATE",
+                },
+            );
+            if !oc.arbiters.is_empty() {
+                let names: Vec<String> = (oc.arbiters.iter())
+                    .map(|o| {
+                        self.cat
+                            .rel(*o)
+                            .map_or(String::new(), |r| r.relname.clone())
+                    })
+                    .collect();
+                self.out.list("Conflict Arbiter Indexes", &names);
+            }
+            if let Some(w) = &oc.where_clause {
+                self.show_qual("Conflict Filter", &[(w, p, lvl)], upper);
+            }
+        }
         match p {
             Plan::SeqScan { qual, .. }
             | Plan::ValuesScan { qual, .. }

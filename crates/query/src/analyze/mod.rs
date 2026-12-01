@@ -29,6 +29,7 @@ pub(crate) use expr::parse_type_string;
 pub use expr::type_name_type_id_and_mod;
 mod func;
 mod modify;
+mod onconflict;
 mod relation;
 pub(crate) mod target;
 
@@ -346,6 +347,7 @@ pub(crate) enum ExprKind {
     WindowFrameGroups,
     IndexExpression,
     IndexPredicate,
+    CheckConstraint,
 }
 
 impl ExprKind {
@@ -372,6 +374,7 @@ impl ExprKind {
             ExprKind::ColumnDefault => "DEFAULT",
             ExprKind::IndexExpression => "index expression",
             ExprKind::IndexPredicate => "index predicate",
+            ExprKind::CheckConstraint => "CHECK",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -471,6 +474,10 @@ impl ParseState<'_> {
             ExprKind::IndexPredicate => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in index predicates"
+            ),
+            ExprKind::CheckConstraint => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in check constraints"
             ),
             ExprKind::AlterColTransform => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -622,6 +629,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         cte_list: Vec::new(),
         has_window_funcs: false,
         window_clause: Vec::new(),
+        on_conflict: None,
     }
 }
 
@@ -1078,8 +1086,23 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
     if let RteKind::Relation { inh, .. } = &mut ps.rtable[target_rti - 1].kind {
         *inh = false;
     }
-    ps.namespace = vec![target];
+    ps.namespace = vec![target.clone()];
     q.result_relation = target_rti;
+    if let Some(oc) = &stmt.on_conflict_clause {
+        if oc.action == ast::OnConflictAction::Select && stmt.returning_clause.is_none() {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "ON CONFLICT DO SELECT requires a RETURNING clause"
+                ),
+                oc.location,
+            ));
+        }
+        q.on_conflict = Some(Box::new(
+            ps.transform_on_conflict(oc, rel, relid, &target, &attrs)?,
+        ));
+        ps.namespace = vec![target];
+    }
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
         // process_matched_tle
         if let Some(t) = q.target_list.iter_mut().find(|t| t.resno == *attnum) {

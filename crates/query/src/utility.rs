@@ -518,7 +518,8 @@ pub(crate) fn column_def(
         return Err(ps.pos(not_supported("COLLATE in column definitions"), c.location));
     }
     let (mut not_null, mut nullable, mut saw_default) = (false, false, false);
-    for c in &col.constraints {
+    let folded = crate::constraints::constraint_attrs(ps.cx, &col.constraints)?;
+    for c in &folded {
         let conflict = || {
             ps.pos(
                 error!(
@@ -556,6 +557,12 @@ pub(crate) fn column_def(
                     ));
                 }
                 saw_default = true;
+            }
+            // CHECK, PRIMARY KEY and UNIQUE are the caller's (after the table
+            // exists); the folded ATTR clauses are gone.
+            ConstrType::Check | ConstrType::Primary | ConstrType::Unique => {}
+            ConstrType::Foreign => {
+                return Err(ps.pos(not_supported("FOREIGN KEY constraints"), c.location));
             }
             _ => return Err(ps.pos(not_supported("this column constraint"), c.location)),
         }
@@ -685,16 +692,23 @@ pub(crate) fn create_relation(
     }
     let mut ps = ParseState::new(cx);
     let mut columns = Vec::new();
+    let mut tcons = crate::constraints::TableConstraints::default();
     for elt in &stmt.table_elts {
         let col = match elt {
             TableElt::ColumnDef(c) => c,
             TableElt::Constraint(c) => {
-                return Err(ps.pos(not_supported("table constraints"), c.location));
+                if kind != b'r' {
+                    return Err(ps.pos(not_supported("table constraints"), c.location));
+                }
+                crate::constraints::collect_table(cx, c, &mut tcons)?;
+                continue;
             }
             TableElt::TableLikeClause(l) => {
                 return Err(ps.pos(not_supported("LIKE"), l.relation.location));
             }
         };
+        let folded = crate::constraints::constraint_attrs(cx, &col.constraints)?;
+        crate::constraints::collect_column(cx, &col.colname, &folded, &mut tcons)?;
         let (mut c, default) = column_def(&mut ps, col, &rv.relname, false)?;
         c.default_deps = match &default {
             Some(e) => expr_references(cx.cat, e)?,
@@ -710,7 +724,25 @@ pub(crate) fn create_relation(
     }
     let options = reloptions(&[], &stmt.options, false)?;
     let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
-    let m = crate::inherit::merge_attributes(cx, ctx, &stmt.inh_relations, columns, persistence)?;
+    let mut m =
+        crate::inherit::merge_attributes(cx, ctx, &stmt.inh_relations, columns, persistence)?;
+    // transformIndexConstraints: PRIMARY KEY columns are NOT NULL.
+    let table_rv = ast::RangeVar {
+        catalogname: None,
+        schemaname: cat.namespace(namespace).map(|n| n.nspname.clone()),
+        relname: rv.relname.clone(),
+        inh: false,
+        relpersistence: persistence,
+        alias: None,
+        location: -1,
+    };
+    let colnames: Vec<String> = m.columns.iter().map(|c| c.name.clone()).collect();
+    let (ix_stmts, pk_cols) =
+        crate::constraints::create_index_stmts(cx, &tcons.index_cons, &table_rv, &colnames)?;
+    for c in m.columns.iter_mut().filter(|c| pk_cols.contains(&c.name)) {
+        c.not_null = true;
+    }
+    let inh_checks = std::mem::take(&mut m.checks);
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
@@ -723,7 +755,34 @@ pub(crate) fn create_relation(
         inherited_not_nulls: m.not_nulls,
         kind,
     };
-    let (relid, snap) = cat.create_table(ctx.xact, &def)?;
+    let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
+    if kind == b'r' {
+        // DefineRelation: the inherited CHECKs, the table's own, then the
+        // indexes of PRIMARY KEY and UNIQUE constraints.
+        ctx.xact.command_counter_increment()?;
+        snap = crate::constraints::add_inherited_checks(ctx, snap, relid, inh_checks)?;
+        let checks: Vec<&ast::Constraint> = tcons.checks.iter().collect();
+        let pcx = Cx {
+            cat: &snap,
+            sp: cx.sp,
+            sql: cx.sql,
+            params: None,
+            dt: cx.dt,
+        };
+        snap = crate::constraints::add_new_checks(&pcx, ctx, relid, &checks, (true, true))?.0;
+        for s in &ix_stmts {
+            let pcx = Cx {
+                cat: &snap,
+                sp: cx.sp,
+                sql: cx.sql,
+                params: None,
+                dt: cx.dt,
+            };
+            if let Some(n) = crate::indexcmds::define_index(&pcx, s, ctx, notices, false)? {
+                snap = n;
+            }
+        }
+    }
     register_on_commit(ctx, relid, stmt.oncommit)?;
     if kind != b'c' {
         tablecmds::note_created(ctx, relid)?;

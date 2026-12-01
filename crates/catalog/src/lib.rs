@@ -30,6 +30,7 @@
 
 mod acl;
 mod aclcheck;
+mod constraint;
 mod database;
 mod ddl;
 mod index;
@@ -46,6 +47,7 @@ mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
+pub use constraint::{IndexConstraint, NewCheck};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};

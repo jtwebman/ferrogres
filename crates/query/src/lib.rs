@@ -80,6 +80,7 @@
 pub mod aclchk;
 pub mod analyze;
 mod comment;
+mod constraints;
 pub mod copy;
 pub mod exec;
 pub mod explain;
@@ -322,6 +323,13 @@ impl Prepared {
     /// The RowDescription fields, `None` if it returns no rows.
     pub fn columns(&self) -> Option<&[Column]> {
         self.columns.as_deref()
+    }
+
+    /// INSERT, UPDATE or DELETE: stock runs these to completion before
+    /// sending any RETURNING rows (`PORTAL_ONE_RETURNING`), so a failure
+    /// comes before the row description.
+    pub fn modifies(&self) -> bool {
+        matches!(self.plan.plan, nodes::Plan::ModifyTable { .. })
     }
 }
 

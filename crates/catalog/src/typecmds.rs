@@ -975,6 +975,14 @@ impl CatalogSnapshot {
             }
             fn visit(&mut self, obj: ObjAddr, from: Option<ObjAddr>, kind: u8) {
                 if self.has(obj) {
+                    // dependency flags are ORed: an automatic or internal one
+                    // (a CHECK constraint on a column has both that and a
+                    // normal one) wins over a normal one
+                    if kind != b'n'
+                        && let Some(d) = self.done.iter_mut().find(|d| d.0 == obj && d.2 == b'n')
+                    {
+                        d.2 = kind;
+                    }
                     return;
                 }
                 // part of another object: that one goes (or blocks) instead
