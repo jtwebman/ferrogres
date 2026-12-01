@@ -61,6 +61,8 @@ fn builtin_attr(typid: u32) -> Result<Attr> {
     if typid == 0 {
         // dropped: always NULL
         Ok(mk(-1, false, b'i'))
+    } else if typid == 705 {
+        Ok(mk(-2, false, b'c'))
     } else if typid & COMPOSITE != 0 {
         Ok(mk(-1, false, b'd'))
     } else if let Some(o) = types::array::elem_ops(typid) {

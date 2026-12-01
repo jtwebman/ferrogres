@@ -909,6 +909,21 @@ impl ParseState<'_> {
                 Expr::Row(r) => r.colnames.iter().position(|c| c == name).map(|i| {
                     (i, r.args[i].typ(), r.args[i].typmod(), r.args[i].collation())
                 }),
+                // expandRecordVariable: a column of a subquery that is a ROW
+                Expr::Var(v) => {
+                    let p = self.up(v.varlevelsup);
+                    match &p.rtable[v.varno - 1].kind {
+                        RteKind::Subquery(q) => match q.target_list.get(v.varattno as usize - 1) {
+                            Some(TargetEntry { expr: Expr::Row(r), .. }) => {
+                                r.colnames.iter().position(|c| c == name).map(|i| {
+                                    (i, r.args[i].typ(), r.args[i].typmod(), r.args[i].collation())
+                                })
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         } else if self.cx.is_complex(t) {

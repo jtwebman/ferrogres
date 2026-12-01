@@ -264,6 +264,10 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
         "record_le" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? <= 0))),
         "record_ge" => Some(|a| Ok(Datum::from_bool(super::record::compare(&a[0], &a[1], false)? >= 0))),
         "btrecordcmp" => Some(|a| Ok(Datum::from_i32(super::record::compare(&a[0], &a[1], false)?))),
+        // mbutils.c; ponytail: only UTF8 (6) is multibyte here.
+        "pg_encoding_max_length_sql" => {
+            Some(|a| Ok(Datum::from_i32(if a[0].as_i32() == 6 { 4 } else { 1 })))
+        }
         "booland_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() && a[1].as_bool()))),
         "boolor_statefunc" => Some(|a| Ok(Datum::from_bool(a[0].as_bool() || a[1].as_bool()))),
         _ => None,
