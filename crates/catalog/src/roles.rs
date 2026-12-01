@@ -340,7 +340,9 @@ impl CatalogSnapshot {
         debug_assert_eq!(n, 1);
         let old = old.map_or(Vec::new(), |a| CatalogSnapshot::aclmembers(a));
         let new = acl.map_or(Vec::new(), |a| CatalogSnapshot::aclmembers(a));
-        self.update_acl_dependencies(x, classid, objid, subid as i32, owner, &old, &new)
+        // Column ACLs depend as `pg_class` sub-objects.
+        let dep_class = if classid == 1249 { 1259 } else { classid };
+        self.update_acl_dependencies(x, dep_class, objid, subid as i32, owner, &old, &new)
     }
 
     /// The snapshot with these ACLs (NULL for `None`) in place.

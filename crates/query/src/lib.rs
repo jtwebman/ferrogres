@@ -411,6 +411,13 @@ fn run_datums(cx: &exec::ExecCx, p: &Prepared) -> Result<(u64, Vec<exec::expr::R
     Ok((rows.len() as u64, rows))
 }
 
+/// `ExecCheckPermissions`: fails if the current user may not run `p`
+/// (also checked by [`execute`]; the simple query protocol checks before
+/// sending the row description, as `ExecutorStart` does).
+pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
+    aclchk::check(ctx, &p.perms)
+}
+
 /// Run a prepared statement.
 pub fn execute(p: &Prepared, ctx: &QueryCtx) -> Result<QueryResult> {
     aclchk::check(ctx, &p.perms)?;
