@@ -395,7 +395,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: queries ordering by non-unique keys (e.g. `select * from onek order by ten`-style on a table we fill) return the same row order as stock.
 
 ### P1-49 planner — presorted aggregate input, sort abbreviation for new types
-- status: todo
+- status: doing (agent p1-presorted-agg)
 - deps: P1-48
 - owns: crates/query (plan.rs, exec/sort.rs)
 - do: `adjust_group_pathkeys_for_groupagg` (PG16+: sort once on (group keys, agg ORDER BY keys) so aggregates don't re-sort — changes tie order of `string_agg(x order by a) … group by g`); add uuid/macaddr/inet to `sort.rs` `lead_of` (their abbreviation exists in stock, types landed in P1-44); loosen the tie-avoidance workarounds in `crates/server/tests/sql/window.sql`. External merge sort past work_mem belongs with the Phase-3 executor work.
@@ -732,7 +732,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `merge.sql` core cases match stock.
 
 ### P1-97 crash and cross-cutting fixes
-- status: doing (agent p1-fixes)
+- status: done (window VERBOSE Output order left)
 - deps: —
 - owns: crates/query, crates/server
 - do: `unnest()` of a composite-type array crashes the server (found by P1-54) — fix and make sure no query input can panic a connection thread (catch_unwind at the connection boundary returning an internal error, like stock's elog(ERROR), if not already); extended-protocol Describe of EXPLAIN returns NoData instead of a "QUERY PLAN" RowDescription (several agents had to run tests simple-only); window-clause deparse parens in EXPLAIN (`PARTITION BY ((i.i % 2))` vs stock); aggregate ORDER BY not shown in EXPLAIN VERBOSE; `FROM (VALUES …) t(a)` should plan as a Values Scan, not a subquery scan.
@@ -855,6 +855,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-97: unnest(composite[]) expands in FROM (was a panic); per-message `catch_unwind` in `session.rs` turns panics into XX000 + xact abort; extended-protocol Describe of EXPLAIN returns "QUERY PLAN" (text/json/xml); window keys and aggregate ORDER BY deparse like stock; constant `SELECT * FROM (VALUES …)` subqueries pulled up to `Values Scan`. inherit/constfold/uuid/sqljson tests now run in both protocols. `tests/sql/explainfix.sql`.
 - P1-54 slice 2 SQL/JSON (`analyze/sqljson*.rs`, `exec/sqljson.rs`, `jsondeparse.rs`): JSON_OBJECT/ARRAY (+subquery), JSON_OBJECTAGG/ARRAYAGG (ORDER BY, FILTER, OVER), RETURNING … FORMAT JSON, NULL/ABSENT ON NULL, UNIQUE KEYS, IS JSON, JSON()/JSON_SCALAR/JSON_SERIALIZE, JSON_EXISTS/QUERY/VALUE (PASSING, RETURNING coercion, wrappers, quotes, ON EMPTY/ERROR); stored-tree read/write + viewdef/EXPLAIN deparse; convert_to. `tests/sql/sqljson.sql`, `sqljson_queryfuncs.sql` 0 diffs (simple protocol). JSON_TABLE not done. Found: unnest(composite[]) crashes → P1-97.
 - P1-84 slice 1 merge join (`exec/mergejoin.rs`, stock's state machine incl. mark/restore and read-ahead, inner/left/right/full), merge paths in `plan/joinpath.rs` (explicit Sorts or presorted index scans) chosen by stock's costs, computed sort keys for expression merge clauses, join order satisfying ORDER BY skips the top Sort (no LIMIT yet). `enable_mergejoin` back on in hashjoin/explainanalyze/hashagg/merge tests. `tests/sql/mergejoin.sql` ~120 stmts 0 diffs.
 - P1-54 slice 1 json executor (`exec/jsonfuncs.rs`): json/jsonb SRFs (each/array_elements/object_keys, jsonb_path_query[_tz], populate/to_record[set] with column definition lists), jsonb_path_* scalars, to_json/to_jsonb/row_to_json/array_to_json via ToJsonHooks, json[b]_build_*/object, json[b]_agg/object_agg (+strict/unique, as window fns), jsonb subscripting incl. UPDATE assignment; analyzer: coldef lists (`RangeTblFunction.coldefs`, not yet in stored trees), record SRFs in the select list, `(f(x)).col`, `(x).name` as `name(x)`; anonymous records carry column names (record trailer format changed). `tests/sql/json_exec.sql` 2,495 stmts of json/jsonb/jsonb_jsonpath 0 diffs (both protocols); 27 stmts left (GIN, pg_column_size, row_security_active, jsonpath precision WARNINGs in types).
