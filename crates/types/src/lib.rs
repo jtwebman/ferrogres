@@ -44,6 +44,7 @@ pub mod array;
 mod boolean;
 mod builtins;
 mod bytea;
+pub mod cash;
 pub mod datetime;
 mod dbsize;
 pub mod digest;
@@ -54,11 +55,17 @@ pub mod geo;
 pub mod hashfn;
 mod int;
 mod like;
+pub mod mac;
+pub mod network;
 mod numeric;
+pub mod pg_lsn;
 pub mod regexp;
 mod strfuncs;
 mod text;
+pub mod uuid;
+pub mod varbit;
 pub mod varlena;
+pub mod xid;
 
 pub use boolean::*;
 pub use builtins::{Builtin, BuiltinCx, BuiltinFull, builtin, builtin_cx, builtin_full};
@@ -105,6 +112,21 @@ pub mod typoid {
     pub const INTERVAL: Oid = 1186;
     pub const TIMETZ: Oid = 1266;
     pub const NUMERIC: Oid = 1700;
+    pub const XID: Oid = 28;
+    pub const CID: Oid = 29;
+    pub const XID8: Oid = 5069;
+    pub const MONEY: Oid = 790;
+    pub const MACADDR: Oid = 829;
+    pub const INET: Oid = 869;
+    pub const CIDR: Oid = 650;
+    pub const MACADDR8: Oid = 774;
+    pub const BIT: Oid = 1560;
+    pub const VARBIT: Oid = 1562;
+    pub const UUID: Oid = 2950;
+    pub const PG_LSN: Oid = 3220;
+    pub const TXID_SNAPSHOT: Oid = 2970;
+    pub const PG_SNAPSHOT: Oid = 5038;
+    pub const OID8: Oid = 6437;
 }
 
 /// A value; see the crate docs.
@@ -352,6 +374,8 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
+        XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID | MACADDR
+        | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
         _ => return None,
     })
 }
@@ -425,6 +449,124 @@ fn geo_io(typ: Oid) -> Option<TypeIo> {
         POLYGON => g!(Polygon, poly_in, poly_out, poly_recv, poly_send),
         LINE => g!(Line, line_in, line_out, line_recv, line_send),
         CIRCLE => g!(Circle, circle_in, circle_out, circle_recv, circle_send),
+        _ => return None,
+    })
+}
+
+/// I/O of the small scalar types (uuid, money, bit/varbit, inet/cidr,
+/// macaddr/macaddr8, pg_lsn, xid/xid8/cid/oid8, pg_snapshot).
+fn small_io(typ: Oid) -> Option<TypeIo> {
+    use typoid::*;
+    macro_rules! io {
+        ($in:expr, $out:expr, $recv:expr, $send:expr) => {
+            TypeIo {
+                input: $in,
+                output: $out,
+                recv: $recv,
+                send: $send,
+                input_cx: None,
+                output_cx: None,
+            }
+        };
+    }
+    // by-reference types: functions over the datum bytes
+    macro_rules! byref {
+        ($in:expr, $out:path, $recv:expr, $send:expr) => {
+            io!(
+                |s, m| $in(s, m).map(|v| Datum::from_bytes(v.to_vec())),
+                |d, _| $out(d.as_bytes()),
+                |b, m| $recv(b, m).map(Datum::from_bytes),
+                |d| $send(d.as_bytes())
+            )
+        };
+    }
+    let u32send = |d: &Datum| d.as_oid().to_be_bytes().to_vec();
+    let u64send = |d: &Datum| d.word().to_be_bytes().to_vec();
+    Some(match typ {
+        XID => io!(
+            |s, _| xid::xidin(s).map(Datum::from_oid),
+            |d, _| d.as_oid().to_string(),
+            |b, _| xid::u32recv(b).map(Datum::from_oid),
+            u32send
+        ),
+        CID => io!(
+            |s, _| xid::cidin(s).map(Datum::from_oid),
+            |d, _| d.as_oid().to_string(),
+            |b, _| xid::u32recv(b).map(Datum::from_oid),
+            u32send
+        ),
+        XID8 => io!(
+            |s, _| xid::xid8in(s).map(Datum::ByVal),
+            |d, _| d.word().to_string(),
+            |b, _| xid::u64recv(b).map(Datum::ByVal),
+            u64send
+        ),
+        OID8 => io!(
+            |s, _| xid::oid8in(s).map(Datum::ByVal),
+            |d, _| d.word().to_string(),
+            |b, _| xid::u64recv(b).map(Datum::ByVal),
+            u64send
+        ),
+        MONEY => io!(
+            |s, _| cash::cash_in(s).map(Datum::from_i64),
+            |d, _| cash::cash_out(d.as_i64()),
+            |b, _| int8recv(b).map(Datum::from_i64),
+            |d| int8send(d.as_i64())
+        ),
+        PG_LSN => io!(
+            |s, _| pg_lsn::pg_lsn_in(s).map(Datum::ByVal),
+            |d, _| pg_lsn::pg_lsn_out(d.word()),
+            |b, _| xid::u64recv(b).map(Datum::ByVal),
+            u64send
+        ),
+        TXID_SNAPSHOT | PG_SNAPSHOT => byref!(
+            |s, _| xid::pg_snapshot_in(s),
+            xid::pg_snapshot_out,
+            |b, _| xid::pg_snapshot_recv(b),
+            xid::pg_snapshot_send
+        ),
+        UUID => byref!(
+            |s, _| uuid::uuid_in(s),
+            uuid::uuid_out,
+            |b, _| uuid::uuid_recv(b),
+            <[u8]>::to_vec
+        ),
+        MACADDR => byref!(
+            |s, _| mac::macaddr_in(s),
+            mac::macaddr_out,
+            |b, _| mac::macaddr_recv(b),
+            <[u8]>::to_vec
+        ),
+        MACADDR8 => byref!(
+            |s, _| mac::macaddr8_in(s),
+            mac::macaddr_out,
+            |b, _| mac::macaddr8_recv(b),
+            <[u8]>::to_vec
+        ),
+        INET => byref!(
+            |s, _| network::inet_in(s),
+            network::inet_out,
+            |b, _| network::inet_recv(b),
+            network::inet_send
+        ),
+        CIDR => byref!(
+            |s, _| network::cidr_in(s),
+            network::cidr_out,
+            |b, _| network::cidr_recv(b),
+            network::cidr_send
+        ),
+        BIT => byref!(
+            varbit::bit_in,
+            varbit::varbit_out,
+            varbit::bit_recv,
+            varbit::varbit_send
+        ),
+        VARBIT => byref!(
+            varbit::varbit_in,
+            varbit::varbit_out,
+            varbit::varbit_recv,
+            varbit::varbit_send
+        ),
         _ => return None,
     })
 }

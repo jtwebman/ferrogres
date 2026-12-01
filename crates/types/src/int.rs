@@ -96,9 +96,24 @@ pub fn int8in(s: &str) -> Result<i64> {
     strtoint(s, 1 << 63, "bigint")
 }
 
+pub fn oidin(s: &str) -> Result<Oid> {
+    uint32in_subr(s, "oid")
+}
+
 /// `uint32in_subr` (strtoul with base 0, then the minus-sign compatibility
 /// rule: "-1" is 4294967295).
-pub fn oidin(s: &str) -> Result<Oid> {
+pub fn uint32in_subr(s: &str, typname: &str) -> Result<u32> {
+    let cvt = uint64in_subr(s, typname)?;
+    let result = cvt as u32;
+    if cvt != result as u64 && cvt != result as i32 as i64 as u64 {
+        return Err(out_of_range(typname, s));
+    }
+    Ok(result)
+}
+
+/// `uint64in_subr`: strtoull with base 0 (a minus sign negates modulo
+/// 2^64), then only whitespace.
+pub fn uint64in_subr(s: &str, typname: &str) -> Result<u64> {
     let b = s.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let mut i = 0;
@@ -132,25 +147,21 @@ pub fn oidin(s: &str) -> Result<Oid> {
         i += 1;
     }
     if i == first {
-        return Err(invalid("oid", s));
+        return Err(invalid(typname, s));
     }
     if erange {
-        return Err(out_of_range("oid", s));
+        return Err(out_of_range(typname, s));
     }
     while is_space(at(i)) {
         i += 1;
     }
     if i != b.len() {
-        return Err(invalid("oid", s));
+        return Err(invalid(typname, s));
     }
     if neg {
         cvt = cvt.wrapping_neg();
     }
-    let result = cvt as u32;
-    if cvt != result as u64 && cvt != result as i32 as i64 as u64 {
-        return Err(out_of_range("oid", s));
-    }
-    Ok(result)
+    Ok(cvt)
 }
 
 pub fn int2out(v: i16) -> String {
