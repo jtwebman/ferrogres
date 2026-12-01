@@ -1,0 +1,409 @@
+//! The grammar: `src/backend/parser/gram.y`, hand-written as recursive descent
+//! with precedence climbing for `a_expr`/`b_expr` (see `expr.rs`).
+//!
+//! Functions are named after the gram.y nonterminal they parse (`select_clause`,
+//! `table_ref`, `func_application`, ...), so a missing rule can be found and
+//! added next to its neighbours.
+//!
+//! Syntax errors must point at the token bison reports: the first token that
+//! cannot continue a valid prefix. Every decision below looks at that token
+//! (and, where bison's LR(1) state would have shifted an ambiguous keyword
+//! first, at the one after it: [`Parser::tok_n`]). Tokens are lexed only when
+//! looked at, so lexer errors win exactly when bison would have read the
+//! offending token.
+//!
+//! Not parsed yet (a syntax error at the first unsupported token, where stock
+//! would accept): WITH/CTEs, SELECT INTO, FOR UPDATE/SHARE, WINDOW and OVER,
+//! FILTER, WITHIN GROUP, IGNORE/RESPECT NULLS, GROUPING SETS/ROLLUP/CUBE/`()`,
+//! GROUPING(), TABLESAMPLE, ROWS FROM, column definition lists, XML/JSON
+//! syntax, OVERLAPS, IS DOCUMENT/NORMALIZED/JSON, UNIQUE (subquery), UPDATE
+//! `(a, b) = ...`, WHERE CURRENT OF, ON CONFLICT, OVERRIDING, RETURNING
+//! WITH (...); CREATE TABLE beyond columns with NULL/NOT NULL/DEFAULT/CHECK/
+//! UNIQUE/PRIMARY KEY/COLLATE, table CHECK/UNIQUE/PRIMARY KEY and INHERITS
+//! (no REFERENCES, LIKE, PARTITION, WITH, ON COMMIT, TABLESPACE, AS, OF,
+//! constraint attributes); every other statement type.
+//!
+//! `tools/stock_check.py` compares this grammar with a stock server over the
+//! regression suite and regenerates the test data.
+
+mod expr;
+mod select;
+mod stmt;
+
+use std::collections::VecDeque;
+
+use crate::ast::*;
+use crate::keywords::{Keyword as K, KeywordCategory};
+use crate::lexer::{LexerOptions, Token, TokenKind, char_position, scanner_yyerror};
+use crate::lookahead::TokenStream;
+use errors::{PgError, Result};
+
+/// Parse a query string into raw statements (upstream's `raw_parser` in
+/// `RAW_PARSE_DEFAULT` mode). NOTICEs and WARNINGs raised while parsing are
+/// appended to `notices` in order, also when parsing fails; send them first.
+pub fn raw_parser(
+    sql: &str,
+    opts: LexerOptions,
+    notices: &mut Vec<PgError>,
+) -> Result<Vec<RawStmt>> {
+    let mut p = Parser {
+        ts: TokenStream::new(sql, opts),
+        buf: VecDeque::new(),
+        last: (0, 0),
+        notices,
+    };
+    p.stmtmulti()
+}
+
+/// A token's kind without its payload, cheap to copy and match on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum T {
+    Ident,
+    IConst(i32),
+    FConst,
+    SConst,
+    BConst,
+    XConst,
+    Op,
+    Param(i32),
+    Typecast,
+    DotDot,
+    ColonEquals,
+    EqualsGreater,
+    LessEquals,
+    GreaterEquals,
+    NotEquals,
+    Ch(char),
+    Kw(K),
+    FormatLa,
+    NotLa,
+    NullsLa,
+    WithLa,
+    WithoutLa,
+    Eof,
+}
+
+fn summarize(k: &TokenKind) -> T {
+    match k {
+        TokenKind::Ident(_) | TokenKind::UIdent(_) => T::Ident,
+        TokenKind::FConst(_) => T::FConst,
+        TokenKind::SConst(_) | TokenKind::UsConst(_) => T::SConst,
+        TokenKind::BConst(_) => T::BConst,
+        TokenKind::XConst(_) => T::XConst,
+        TokenKind::Op(_) => T::Op,
+        TokenKind::IConst(i) => T::IConst(*i),
+        TokenKind::Param(i) => T::Param(*i),
+        TokenKind::Typecast => T::Typecast,
+        TokenKind::DotDot => T::DotDot,
+        TokenKind::ColonEquals => T::ColonEquals,
+        TokenKind::EqualsGreater => T::EqualsGreater,
+        TokenKind::LessEquals => T::LessEquals,
+        TokenKind::GreaterEquals => T::GreaterEquals,
+        TokenKind::NotEquals => T::NotEquals,
+        TokenKind::Char(c) => T::Ch(*c),
+        TokenKind::Keyword(k) => T::Kw(*k),
+        TokenKind::FormatLa => T::FormatLa,
+        TokenKind::NotLa => T::NotLa,
+        TokenKind::NullsLa => T::NullsLa,
+        TokenKind::WithLa => T::WithLa,
+        TokenKind::WithoutLa => T::WithoutLa,
+        TokenKind::Eof => T::Eof,
+    }
+}
+
+fn category(t: T) -> Option<KeywordCategory> {
+    match t {
+        T::Kw(k) => Some(k.category()),
+        _ => None,
+    }
+}
+
+/// ColId: IDENT | unreserved_keyword | col_name_keyword
+pub(crate) fn is_col_id(t: T) -> bool {
+    t == T::Ident
+        || matches!(
+            category(t),
+            Some(KeywordCategory::Unreserved | KeywordCategory::ColName)
+        )
+}
+
+/// type_function_name: IDENT | unreserved_keyword | type_func_name_keyword
+pub(crate) fn is_type_function_name(t: T) -> bool {
+    t == T::Ident
+        || matches!(
+            category(t),
+            Some(KeywordCategory::Unreserved | KeywordCategory::TypeFuncName)
+        )
+}
+
+/// NonReservedWord: everything but reserved keywords.
+pub(crate) fn is_non_reserved_word(t: T) -> bool {
+    t == T::Ident || matches!(category(t), Some(c) if c != KeywordCategory::Reserved)
+}
+
+/// ColLabel: IDENT or any keyword.
+pub(crate) fn is_col_label(t: T) -> bool {
+    matches!(t, T::Ident | T::Kw(_))
+}
+
+/// BareColLabel: IDENT | bare_label_keyword
+pub(crate) fn is_bare_col_label(t: T) -> bool {
+    match t {
+        T::Ident => true,
+        T::Kw(k) => k.bare_label(),
+        _ => false,
+    }
+}
+
+/// A name token's text: the identifier, or the keyword's lower-case text.
+pub(crate) fn name_text(tok: Token) -> String {
+    match tok.kind {
+        TokenKind::Ident(s) => s,
+        TokenKind::Keyword(k) => k.text().to_owned(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn sconst_text(tok: Token) -> String {
+    match tok.kind {
+        TokenKind::SConst(s) | TokenKind::FConst(s) | TokenKind::Op(s) => s,
+        TokenKind::BConst(s) | TokenKind::XConst(s) => s,
+        _ => String::new(),
+    }
+}
+
+pub(crate) struct Parser<'a, 'n> {
+    ts: TokenStream<'a>,
+    /// Tokens lexed but not consumed yet.
+    buf: VecDeque<Token>,
+    /// Span of the most recently lexed token: bison's `yylloc`, where
+    /// `parser_yyerror` errors from grammar actions point.
+    last: (usize, usize),
+    notices: &'n mut Vec<PgError>,
+}
+
+impl<'a> Parser<'a, '_> {
+    fn sql(&self) -> &'a str {
+        self.ts.sql()
+    }
+
+    fn fill(&mut self, n: usize) -> Result<()> {
+        while self.buf.len() <= n {
+            let t = self.ts.next_token();
+            self.notices.extend(self.ts.take_notices());
+            let t = t?;
+            self.last = (t.start, t.end);
+            self.buf.push_back(t);
+        }
+        Ok(())
+    }
+
+    /// The current token's kind.
+    pub(crate) fn tok(&mut self) -> Result<T> {
+        self.tok_n(0)
+    }
+
+    /// The kind of the token `n` places ahead (0 = current).
+    pub(crate) fn tok_n(&mut self, n: usize) -> Result<T> {
+        self.fill(n)?;
+        Ok(summarize(&self.buf[n].kind))
+    }
+
+    /// Byte offset of the current token.
+    pub(crate) fn loc(&mut self) -> Result<Loc> {
+        self.fill(0)?;
+        Ok(self.buf[0].start as Loc)
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Token> {
+        self.fill(0)?;
+        Ok(self.buf.pop_front().expect("filled"))
+    }
+
+    /// Consume the current token, returning its location.
+    pub(crate) fn skip(&mut self) -> Result<Loc> {
+        Ok(self.next()?.start as Loc)
+    }
+
+    pub(crate) fn eat(&mut self, t: T) -> Result<bool> {
+        if self.tok()? == t {
+            self.next()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn eat_kw(&mut self, k: K) -> Result<bool> {
+        self.eat(T::Kw(k))
+    }
+
+    pub(crate) fn expect(&mut self, t: T) -> Result<Loc> {
+        if self.tok()? == t {
+            self.skip()
+        } else {
+            self.syntax_error()
+        }
+    }
+
+    pub(crate) fn expect_kw(&mut self, k: K) -> Result<Loc> {
+        self.expect(T::Kw(k))
+    }
+
+    /// `syntax error at or near "<current token>"`.
+    pub(crate) fn syntax_error<R>(&mut self) -> Result<R> {
+        self.fill(0)?;
+        let t = &self.buf[0];
+        Err(scanner_yyerror(self.sql(), "syntax error", t.start, t.end))
+    }
+
+    /// `parser_yyerror(msg)`: a grammar-action error at bison's `yylloc`.
+    pub(crate) fn yyerror(&self, msg: &'static str) -> PgError {
+        scanner_yyerror(self.sql(), msg, self.last.0, self.last.1)
+    }
+
+    /// `parser_errposition(loc)`: the 1-based character position of `loc`.
+    pub(crate) fn pos(&self, loc: Loc) -> u32 {
+        if loc < 0 {
+            0
+        } else {
+            char_position(self.sql(), loc as usize)
+        }
+    }
+
+    pub(crate) fn warn(&mut self, w: PgError) {
+        self.notices.push(w);
+    }
+
+    // ---- names ----
+
+    fn name_if(&mut self, ok: fn(T) -> bool) -> Result<(String, Loc)> {
+        if ok(self.tok()?) {
+            let t = self.next()?;
+            let loc = t.start as Loc;
+            Ok((name_text(t), loc))
+        } else {
+            self.syntax_error()
+        }
+    }
+
+    pub(crate) fn col_id(&mut self) -> Result<String> {
+        Ok(self.name_if(is_col_id)?.0)
+    }
+
+    pub(crate) fn col_id_loc(&mut self) -> Result<(String, Loc)> {
+        self.name_if(is_col_id)
+    }
+
+    pub(crate) fn col_label(&mut self) -> Result<String> {
+        Ok(self.name_if(is_col_label)?.0)
+    }
+
+    pub(crate) fn non_reserved_word(&mut self) -> Result<String> {
+        Ok(self.name_if(is_non_reserved_word)?.0)
+    }
+
+    /// Sconst
+    pub(crate) fn sconst(&mut self) -> Result<(String, Loc)> {
+        if self.tok()? == T::SConst {
+            let t = self.next()?;
+            let loc = t.start as Loc;
+            Ok((sconst_text(t), loc))
+        } else {
+            self.syntax_error()
+        }
+    }
+
+    /// Iconst
+    pub(crate) fn iconst(&mut self) -> Result<(i32, Loc)> {
+        match self.tok()? {
+            T::IConst(i) => Ok((i, self.skip()?)),
+            _ => self.syntax_error(),
+        }
+    }
+
+    /// NonReservedWord_or_Sconst
+    pub(crate) fn non_reserved_word_or_sconst(&mut self) -> Result<(String, Loc)> {
+        if self.tok()? == T::SConst {
+            self.sconst()
+        } else {
+            self.name_if(is_non_reserved_word)
+        }
+    }
+
+    /// any_name: ColId attrs
+    pub(crate) fn any_name(&mut self) -> Result<Vec<String>> {
+        let mut v = vec![self.col_id()?];
+        while self.eat(T::Ch('.'))? {
+            v.push(self.col_label()?);
+        }
+        Ok(v)
+    }
+
+    /// name_list: name (',' name)*
+    pub(crate) fn name_list(&mut self) -> Result<Vec<String>> {
+        let mut v = vec![self.col_id()?];
+        while self.eat(T::Ch(','))? {
+            v.push(self.col_id()?);
+        }
+        Ok(v)
+    }
+
+    // ---- statements ----
+
+    /// parse_toplevel / stmtmulti: statements separated by ';', empty ones dropped.
+    fn stmtmulti(&mut self) -> Result<Vec<RawStmt>> {
+        let mut stmts: Vec<RawStmt> = Vec::new();
+        loop {
+            if !matches!(self.tok()?, T::Ch(';') | T::Eof) {
+                let stmt_location = self.loc()?;
+                let stmt = self.stmt()?;
+                stmts.push(RawStmt {
+                    stmt,
+                    stmt_location,
+                    stmt_len: 0,
+                });
+            }
+            match self.tok()? {
+                T::Ch(';') => {
+                    let semi = self.skip()?;
+                    // updateRawStmtEnd: only the first ';' after a statement counts.
+                    if let Some(last) = stmts.last_mut().filter(|s| s.stmt_len == 0) {
+                        last.stmt_len = semi - last.stmt_location;
+                    }
+                }
+                T::Eof => return Ok(stmts),
+                _ => return self.syntax_error(),
+            }
+        }
+    }
+
+    /// stmt (plus TransactionStmtLegacy): dispatch on the first token.
+    fn stmt(&mut self) -> Result<Stmt> {
+        Ok(match self.tok()? {
+            T::Kw(K::SELECT | K::VALUES | K::TABLE) | T::Ch('(') => {
+                Stmt::Select(Box::new(self.select_stmt()?))
+            }
+            T::Kw(K::INSERT) => Stmt::Insert(Box::new(self.insert_stmt()?)),
+            T::Kw(K::UPDATE) => Stmt::Update(Box::new(self.update_stmt()?)),
+            T::Kw(K::DELETE_P) => Stmt::Delete(Box::new(self.delete_stmt()?)),
+            T::Kw(K::CREATE) => Stmt::Create(Box::new(self.create_stmt()?)),
+            T::Kw(K::DROP) => Stmt::Drop(self.drop_stmt()?),
+            T::Kw(
+                K::ABORT_P
+                | K::BEGIN_P
+                | K::START
+                | K::COMMIT
+                | K::END_P
+                | K::ROLLBACK
+                | K::SAVEPOINT
+                | K::RELEASE
+                | K::PREPARE,
+            ) => Stmt::Transaction(self.transaction_stmt()?),
+            T::Kw(K::SET) => Stmt::VariableSet(self.variable_set_stmt()?),
+            T::Kw(K::RESET) => Stmt::VariableSet(self.variable_reset_stmt()?),
+            T::Kw(K::SHOW) => Stmt::VariableShow(self.variable_show_stmt()?),
+            _ => return self.syntax_error(),
+        })
+    }
+}

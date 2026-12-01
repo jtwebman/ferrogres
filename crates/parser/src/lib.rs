@@ -1,13 +1,16 @@
-//! The SQL parser. So far: the lexer (`scan.l`, `scansup.c`) and the token
-//! filter in front of the grammar (`parser.c`). The grammar goes in its own
-//! modules next to these.
+//! The SQL parser: the lexer (`scan.l`, `scansup.c`), the token filter in
+//! front of the grammar (`parser.c`), and the grammar (`gram.y`), which
+//! builds the raw parse tree in [`ast`]. Entry point: [`raw_parser`].
 
 // PgError is ~300 bytes; errors are rare and end the parse, so returning it unboxed is fine.
 
+pub mod ast;
+mod grammar;
 mod keywords;
 mod lexer;
 mod lookahead;
 
+pub use grammar::raw_parser;
 pub use keywords::{Keyword, KeywordCategory};
 pub use lexer::{
     BackslashQuote, Lexer, LexerOptions, NAMEDATALEN, Token, TokenKind, char_position,
