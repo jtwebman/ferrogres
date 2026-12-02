@@ -17,7 +17,9 @@
 
 use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
-use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan, ReturningType};
+use crate::nodes::{
+    CmdType, Expr, OnConflictKind, OnConflictPlan, Plan, ReturningType, WcoKind, WithCheckOption,
+};
 use crate::trigger::{AfterQueue, BEFORE, DELETE, INSERT, INSTEAD, ROW, RelTriggers, UPDATE};
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
@@ -64,6 +66,28 @@ pub(crate) fn tid_datum((blk, off): Tid) -> Datum {
     b.extend((blk as u16).to_le_bytes());
     b.extend(off.to_le_bytes());
     Datum::from_bytes(b)
+}
+
+/// A `Failing row contains ...` detail.
+trait FailingRow: Sized {
+    fn failing_row(self, cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<PgError>;
+}
+
+impl FailingRow for PgError {
+    /// None when row-level security applies to the table
+    /// (`ExecBuildSlotValueDescription` returns NULL then).
+    fn failing_row(self, cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<PgError> {
+        if attrs
+            .first()
+            .is_some_and(|a| crate::rowsecurity::hides(&cx.io, a.attrelid))
+        {
+            return Ok(self);
+        }
+        Ok(self.detail(
+            "Failing row contains %s.",
+            errors::args![row_description(cx, attrs, row)?],
+        ))
+    }
 }
 
 /// `ExecBuildSlotValueDescription`: `(v1, v2, ...)`.
@@ -130,10 +154,7 @@ pub(crate) fn check_checks(
                 sqlstate::CHECK_VIOLATION,
                 "new row for relation \"%s\" violates check constraint \"%s\"", &rel.relname, name
             )
-            .detail(
-                "Failing row contains %s.",
-                errors::args![row_description(cx, attrs, row)?],
-            );
+            .failing_row(cx, attrs, row)?;
             // errtableconstraint
             e.schema = cx
                 .io
@@ -154,10 +175,10 @@ pub(crate) fn in_root(cx: &ExecCx, e: PgError, attrs: &[PgAttribute], row: &Row)
     if e.code != sqlstate::CHECK_VIOLATION && e.code != sqlstate::NOT_NULL_VIOLATION {
         return e;
     }
-    match row_description(cx, attrs, row) {
-        Ok(d) => e.detail("Failing row contains %s.", errors::args![d]),
-        Err(_) => e,
-    }
+    let mut e = e;
+    e.detail = None;
+    let plain = e.clone();
+    e.failing_row(cx, attrs, row).unwrap_or(plain)
 }
 
 /// `row` of a child (its columns by `map`, per parent column) in the
@@ -252,10 +273,7 @@ pub(crate) fn partition_error(
         sqlstate::CHECK_VIOLATION,
         "new row for relation \"%s\" violates partition constraint", &rel.relname
     )
-    .detail(
-        "Failing row contains %s.",
-        errors::args![row_description(cx, attrs, row)?],
-    );
+    .failing_row(cx, attrs, row)?;
     e.schema = cx
         .io
         .cat
@@ -289,10 +307,7 @@ fn check_options(
                 sqlstate::WITH_CHECK_OPTION_VIOLATION,
                 "new row violates check option for view \"%s\"", *view
             )
-            .detail(
-                "Failing row contains %s.",
-                errors::args![row_description(cx, attrs, r)?],
-            ));
+            .failing_row(cx, attrs, r)?);
         }
     }
     r.truncate(n);
@@ -321,10 +336,7 @@ pub(crate) fn check_not_null(
                 &a.attname,
                 &rel.relname
             )
-            .detail(
-                "Failing row contains %s.",
-                errors::args![row_description(cx, attrs, row)?],
-            );
+            .failing_row(cx, attrs, row)?;
             // errtablecol
             e.schema = cx
                 .io
@@ -587,8 +599,77 @@ struct Conflict<'p> {
     /// The columns SET assigns (UPDATE OF triggers).
     set_cols: Vec<bool>,
     where_clause: Option<ExprState>,
-    /// `WCO_VIEW_CONFLICT_CHECK`s, innermost view first.
-    view_checks: Vec<(String, ExprState)>,
+    /// `WCO_RLS_CONFLICT_CHECK`s, then `WCO_VIEW_CONFLICT_CHECK`s
+    /// (innermost view first) on the existing row, and the
+    /// `WCO_RLS_UPDATE_CHECK`s of DO UPDATE's new row.
+    checks: Checks<'p>,
+}
+
+/// Compiled [`WithCheckOption`]s.
+type Checks<'p> = Vec<(&'p WithCheckOption, ExprState)>;
+
+/// The `kinds` of `wcos`, compiled for rows laid out by `layout`.
+fn compile_checks<'p>(
+    cat: &catalog::CatalogSnapshot,
+    wcos: &'p [WithCheckOption],
+    kinds: &[WcoKind],
+    layout: &Layout,
+) -> Result<Checks<'p>> {
+    (wcos.iter())
+        .filter(|w| kinds.contains(&w.kind))
+        .filter_map(|w| Some((w, w.qual.as_ref()?)))
+        .map(|(w, e)| Ok((w, compile(cat, e, layout)?)))
+        .collect()
+}
+
+/// `ExecWithCheckOptions` of the checks of `kind` (other than
+/// `WCO_VIEW_CHECK`, see [`check_options`]) on `row`.
+fn exec_checks(cx: &ExecCx, checks: &Checks, kind: WcoKind, row: &Row) -> Result<()> {
+    for (w, e) in checks.iter().filter(|c| c.0.kind == kind) {
+        if e.eval(row, cx, None)?.is_some_and(|v| v.as_bool()) {
+            continue;
+        }
+        let rel = w.relname.as_str();
+        let pol = w.polname.as_deref();
+        let priv_ = sqlstate::INSUFFICIENT_PRIVILEGE;
+        return Err(match (kind, pol) {
+            (WcoKind::ViewConflictCheck, _) => error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "conflicting row is not visible through view \"%s\"", rel
+            ),
+            (WcoKind::RlsMergeUpdateCheck | WcoKind::RlsMergeDeleteCheck, Some(p)) => error!(
+                priv_,
+                "target row violates row-level security policy \"%s\" (USING expression) for table \"%s\"",
+                p,
+                rel
+            ),
+            (WcoKind::RlsMergeUpdateCheck | WcoKind::RlsMergeDeleteCheck, None) => error!(
+                priv_,
+                "target row violates row-level security policy (USING expression) for table \"%s\"",
+                rel
+            ),
+            (WcoKind::RlsConflictCheck, Some(p)) => error!(
+                priv_,
+                "new row violates row-level security policy \"%s\" (USING expression) for table \"%s\"",
+                p,
+                rel
+            ),
+            (WcoKind::RlsConflictCheck, None) => error!(
+                priv_,
+                "new row violates row-level security policy (USING expression) for table \"%s\"",
+                rel
+            ),
+            (_, Some(p)) => error!(
+                priv_,
+                "new row violates row-level security policy \"%s\" for table \"%s\"", p, rel
+            ),
+            (_, None) => error!(
+                priv_,
+                "new row violates row-level security policy for table \"%s\"", rel
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn conflict_target<'p>(
@@ -596,7 +677,7 @@ fn conflict_target<'p>(
     plan: &'p OnConflictPlan,
     main: &Target,
     rti: usize,
-    wcos: &[crate::nodes::WithCheckOption],
+    wcos: &'p [WithCheckOption],
 ) -> Result<Conflict<'p>> {
     let cat = cx.io.cat;
     let attrs = main.attrs;
@@ -632,14 +713,19 @@ fn conflict_target<'p>(
             })
             .collect()
     };
-    let view_checks = (wcos.iter())
-        .filter(|w| w.conflict)
-        .filter_map(|w| Some((w.relname.clone(), w.qual.as_ref()?)))
-        .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
-        .collect::<Result<_>>()?;
+    let checks = compile_checks(
+        cat,
+        wcos,
+        &[
+            WcoKind::RlsConflictCheck,
+            WcoKind::ViewConflictCheck,
+            WcoKind::RlsUpdateCheck,
+        ],
+        &layout,
+    )?;
     Ok(Conflict {
         plan,
-        view_checks,
+        checks,
         arbiters,
         set: plan
             .set
@@ -657,24 +743,17 @@ fn conflict_target<'p>(
     })
 }
 
-/// `ExecWithCheckOptions(WCO_VIEW_CONFLICT_CHECK)`: the existing row must
-/// be visible through each view the INSERT went through.
+/// `ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK)` and
+/// `(WCO_VIEW_CONFLICT_CHECK)`: the existing row must pass the policies
+/// and be visible through each view the INSERT went through.
 fn conflict_view_check(cx: &ExecCx, c: &Conflict, old: &Row, excluded: &Row) -> Result<()> {
-    if c.view_checks.is_empty() {
+    if c.checks.is_empty() {
         return Ok(());
     }
     let mut both = old.clone();
     both.extend(excluded.iter().cloned());
-    for (view, e) in &c.view_checks {
-        if !e.eval(&both, cx, None)?.is_some_and(|v| v.as_bool()) {
-            return Err(error!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "conflicting row is not visible through view \"%s\"",
-                view.as_str()
-            ));
-        }
-    }
-    Ok(())
+    exec_checks(cx, &c.checks, WcoKind::RlsConflictCheck, &both)?;
+    exec_checks(cx, &c.checks, WcoKind::ViewConflictCheck, &both)
 }
 
 /// `ExecOnConflictSelect`: the existing row, if the WHERE condition holds.
@@ -769,6 +848,11 @@ fn on_conflict_update(
         return Ok(None);
     }
     compute_stored(cx, t, &mut new)?;
+    if !c.checks.is_empty() {
+        let mut both = new.clone();
+        both.extend(excluded.iter().cloned());
+        exec_checks(cx, &c.checks, WcoKind::RlsUpdateCheck, &both)?;
+    }
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let newtid = match heapam::update(cx.xact, t.loc, tid, &t.desc, &new)? {
@@ -823,6 +907,9 @@ struct Mt<'c, 'p, 'a> {
     /// The row the last `write` replaced or deleted (in the statement's
     /// table's columns), its tid and tableoid; for RETURNING's OLD.
     old: Option<(Row, Tid, storage::Oid)>,
+    /// The row-level security checks of new rows (and MERGE's of target
+    /// rows), over the statement's table's columns.
+    rls: Checks<'p>,
 }
 
 /// MERGE's `%s command cannot affect row a second time`.
@@ -910,6 +997,18 @@ pub(crate) fn run_into(
         router = Some(crate::partition::Router::new(cat, *relid)?);
     }
     let attrs = main.attrs;
+    let rls = {
+        let layout: Layout = (attrs.iter().enumerate())
+            .map(|(i, a)| ((*rti, a.attnum), i))
+            .collect();
+        let kinds = [
+            WcoKind::RlsInsertCheck,
+            WcoKind::RlsUpdateCheck,
+            WcoKind::RlsMergeUpdateCheck,
+            WcoKind::RlsMergeDeleteCheck,
+        ];
+        compile_checks(cat, wcos, &kinds, &layout)?
+    };
     if let Some(m) = merge {
         let mut mt = Mt {
             cx,
@@ -926,6 +1025,7 @@ pub(crate) fn run_into(
             merge: true,
             want_old: uses_old_new(returning),
             old: None,
+            rls,
         };
         let key = super::instr::key(plan);
         return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
@@ -944,7 +1044,7 @@ pub(crate) fn run_into(
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<_>>()?;
     let checks: Vec<(&str, ExprState)> = (wcos.iter())
-        .filter(|w| !w.conflict)
+        .filter(|w| w.kind == crate::nodes::WcoKind::ViewCheck)
         .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
         .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;
@@ -1027,6 +1127,7 @@ pub(crate) fn run_into(
         merge: false,
         want_old: uses_old_new(returning),
         old: None,
+        rls,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -1220,6 +1321,14 @@ fn run_merge(
                 Cmd::Delete => (CmdType::Delete, "DELETE", 2),
                 _ => break,
             };
+            // the UPDATE/DELETE policies' USING on the target row
+            if op != CmdType::Insert && !mt.rls.is_empty() {
+                let k = match op {
+                    CmdType::Update => WcoKind::RlsMergeUpdateCheck,
+                    _ => WcoKind::RlsMergeDeleteCheck,
+                };
+                exec_checks(cx, &mt.rls, k, &input[..natts].to_vec())?;
+            }
             let mut row: Row = match op {
                 CmdType::Insert => vec![None; natts],
                 _ => input[..natts].to_vec(),
@@ -1431,6 +1540,18 @@ impl<'c> Mt<'c, '_, '_> {
             }
         }
         let wrow = wrow;
+        // ExecWithCheckOptions(WCO_RLS_INSERT_CHECK / _UPDATE_CHECK), before
+        // the constraints
+        if !self.rls.is_empty() {
+            let kind = match operation {
+                CmdType::Insert => Some(WcoKind::RlsInsertCheck),
+                CmdType::Update => Some(WcoKind::RlsUpdateCheck),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                exec_checks(cx, &self.rls, k, prow.as_ref().unwrap_or(&wrow))?;
+            }
+        }
         // ExecUpdate: a row no longer in its partition moves
         // (ExecCrossPartitionUpdate), unless there's nowhere to move it.
         if operation == CmdType::Update && !part_ok(cx, t, &wrow)? {
@@ -1695,7 +1816,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<_>>()?;
     let checks: Vec<(&str, ExprState)> = (wcos.iter())
-        .filter(|w| !w.conflict)
+        .filter(|w| w.kind == crate::nodes::WcoKind::ViewCheck)
         .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
         .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;

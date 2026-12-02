@@ -456,6 +456,19 @@ pub fn native(prosrc: &str) -> Option<Native> {
         });
     }
     Some(match prosrc {
+        "row_security_active" => Native::Scalar(|cx, a| {
+            let relid = a[0].as_ref().map_or(0, |d| d.as_oid());
+            Ok(Some(Datum::from_bool(crate::rowsecurity::hides(
+                cx.io, relid,
+            ))))
+        }),
+        "row_security_active_name" => Native::Scalar(|cx, a| {
+            let name = String::from_utf8_lossy(a[0].as_ref().unwrap().as_bytes()).into_owned();
+            let relid = crate::exec::typeio::input(cx.io, 2205, &name, -1)?.as_oid();
+            Ok(Some(Datum::from_bool(crate::rowsecurity::hides(
+                cx.io, relid,
+            ))))
+        }),
         "aclexplode" => Native::Set(aclexplode),
         "makeaclitem" => Native::Scalar(makeaclitem),
         "acldefault_sql" => Native::Scalar(acldefault),

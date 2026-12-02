@@ -534,7 +534,8 @@ impl<'a> Spi<'a> {
             .extend(cx.take_warnings());
         let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::rewrite::rewrite(cat, self.sp(), self.dt, &mut query)?;
+        let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
+        crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),

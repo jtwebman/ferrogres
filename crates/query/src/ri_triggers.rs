@@ -340,7 +340,7 @@ fn execute(
     spill: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
     let cat = cx.io.cat;
-    crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, &mut q)?;
+    crate::rewrite::rewrite(cat, cx.io.sp, cx.io.dt, None, &mut q)?;
     let planned = crate::plan::plan(cat, &q)?;
     cx.xact.command_counter_increment()?;
     let mut snap = if fresh || !cx.xact_snapshot {
@@ -414,39 +414,61 @@ fn violation(
     let fkname = relname(cat, i.con.conrelid);
     let pkname = relname(cat, i.con.confrelid);
     let con = i.con.conname.as_str();
+    // no key values when row-level security hides the rows
+    let checked = if onfk {
+        i.con.conrelid
+    } else {
+        i.con.confrelid
+    };
+    let shown = !crate::rowsecurity::hides(&cx.io, checked);
     let e = if onfk {
-        error!(
+        let e = error!(
             sqlstate::FOREIGN_KEY_VIOLATION,
             "insert or update on table \"%s\" violates foreign key constraint \"%s\"", &fkname, con
-        )
-        .detail(
-            "Key (%s)=(%s) is not present in table \"%s\".",
-            errors::args![names, vals, pkname],
-        )
+        );
+        match shown {
+            true => e.detail(
+                "Key (%s)=(%s) is not present in table \"%s\".",
+                errors::args![names, vals, pkname],
+            ),
+            false => e.detail("Key is not present in table \"%s\".", errors::args![pkname]),
+        }
     } else if restrict {
-        error!(
+        let e = error!(
             sqlstate::RESTRICT_VIOLATION,
             "update or delete on table \"%s\" violates RESTRICT setting of foreign key constraint \"%s\" on table \"%s\"",
             &pkname,
             con,
             &fkname
-        )
-        .detail(
-            "Key (%s)=(%s) is referenced from table \"%s\".",
-            errors::args![names, vals, fkname],
-        )
+        );
+        match shown {
+            true => e.detail(
+                "Key (%s)=(%s) is referenced from table \"%s\".",
+                errors::args![names, vals, fkname],
+            ),
+            false => e.detail(
+                "Key is referenced from table \"%s\".",
+                errors::args![fkname],
+            ),
+        }
     } else {
-        error!(
+        let e = error!(
             sqlstate::FOREIGN_KEY_VIOLATION,
             "update or delete on table \"%s\" violates foreign key constraint \"%s\" on table \"%s\"",
             &pkname,
             con,
             &fkname
-        )
-        .detail(
-            "Key (%s)=(%s) is still referenced from table \"%s\".",
-            errors::args![names, vals, fkname],
-        )
+        );
+        match shown {
+            true => e.detail(
+                "Key (%s)=(%s) is still referenced from table \"%s\".",
+                errors::args![names, vals, fkname],
+            ),
+            false => e.detail(
+                "Key is still referenced from table \"%s\".",
+                errors::args![fkname],
+            ),
+        }
     };
     Ok(on_table(cat, e, i.con.conrelid, con))
 }

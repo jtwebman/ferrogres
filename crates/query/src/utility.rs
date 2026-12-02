@@ -64,6 +64,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::seqcmds::handles(stmt)
         || crate::trigger::handles(stmt)
         || crate::rulecmds::handles(stmt)
+        || crate::policycmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -232,6 +233,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::rulecmds::handles(stmt) {
         return crate::rulecmds::run(sql, stmt, ctx);
+    }
+    if crate::policycmds::handles(stmt) {
+        return crate::policycmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;
@@ -1443,9 +1447,19 @@ fn drop_table(
             },
         })
     });
-    // Rules of other tables whose actions use them.
+    // Rules (and policies) of other tables whose actions use them.
     let mut rules: Vec<(Oid, Oid)> = Vec::new();
+    let mut pols: Vec<(Oid, Oid)> = Vec::new();
     for (dep, refd, ty) in cat.all_deps(ctx.xact)? {
+        if dep.0 == catalog::PG_POLICY
+            && refd.0 == 1259
+            && ty == b'n'
+            && doomed.contains(&refd.1)
+            && !pols.iter().any(|r| r.0 == dep.1)
+            && (cat.rows.policy.iter()).any(|p| p.oid == dep.1 && !doomed.contains(&p.polrelid))
+        {
+            pols.push((dep.1, refd.1));
+        }
         if dep.0 == 2618
             && refd.0 == 1259
             && ty == b'n'
@@ -1457,8 +1471,11 @@ fn drop_table(
         }
     }
     rules.sort_unstable();
-    let rule_lines = rules.iter().map(|&(r, t)| {
-        let rule = Arg::Msg(crate::typecmds::describe(cx, (2618, r, 0)));
+    pols.sort_unstable();
+    let classed = (rules.iter().map(|&(r, t)| (2618, r, t)))
+        .chain(pols.iter().map(|&(p, t)| (catalog::PG_POLICY, p, t)));
+    let rule_lines = classed.map(|(c, r, t)| {
+        let rule = Arg::Msg(crate::typecmds::describe(cx, (c, r, 0)));
         Arg::Msg(match stmt.behavior {
             ast::DropBehavior::Restrict => Msg {
                 id: "%s depends on %s",
@@ -1534,6 +1551,12 @@ fn drop_table(
     if !rules.is_empty() {
         let ids: Vec<Oid> = rules.iter().map(|r| r.0).collect();
         snap = Some(cat.drop_rules(ctx.xact, &ids)?);
+        ctx.xact.command_counter_increment()?;
+    }
+    if !pols.is_empty() {
+        let ids: Vec<Oid> = pols.iter().map(|r| r.0).collect();
+        let cur = snap.as_ref().unwrap_or(cat);
+        snap = Some(cur.drop_policies(ctx.xact, &ids)?);
         ctx.xact.command_counter_increment()?;
     }
     for f in all_fks {

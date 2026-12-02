@@ -378,6 +378,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in trigger WHEN conditions"
             ),
+            ExprKind::Policy => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in policy expressions"
+            ),
             ExprKind::MergeWhen => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in MERGE WHEN conditions"
@@ -429,6 +433,9 @@ fn grouping_msg(m: &'static str) -> &'static str {
         }
         "aggregate functions are not allowed in check constraints" => {
             "grouping operations are not allowed in check constraints"
+        }
+        "aggregate functions are not allowed in policy expressions" => {
+            "grouping operations are not allowed in policy expressions"
         }
         "aggregate functions are not allowed in partition bound" => {
             "grouping operations are not allowed in partition bound"
@@ -524,6 +531,7 @@ impl ParseState<'_> {
             ExprKind::TriggerWhen => {
                 Some("window functions are not allowed in trigger WHEN conditions")
             }
+            ExprKind::Policy => Some("window functions are not allowed in policy expressions"),
             ExprKind::MergeWhen => {
                 Some("window functions are not allowed in MERGE WHEN conditions")
             }

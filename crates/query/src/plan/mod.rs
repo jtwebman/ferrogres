@@ -1298,12 +1298,13 @@ pub(crate) fn order_qual_clauses(
     cat: &CatalogSnapshot,
     mut qs: Vec<Expr>,
     sec: &[Expr],
+    user: usize,
 ) -> Vec<Expr> {
     let cp = cost::Params::default();
     let key = |e: &Expr| {
         let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
         (
-            qual_security_level(cat, &cp, sec, e, c.per_tuple),
+            qual_security_level(cat, &cp, sec, user, e, c.per_tuple),
             has_subplan(e),
             c.per_tuple,
         )
@@ -1325,10 +1326,11 @@ pub(crate) fn qual_security_level(
     cat: &CatalogSnapshot,
     cp: &cost::Params,
     sec: &[Expr],
+    user: usize,
     e: &Expr,
     cost: f64,
 ) -> usize {
-    let level = security_level(sec, e);
+    let level = security_level(sec, user, e);
     if level > 0 && cost < 10.0 * cp.cpu_operator_cost && !clauses::contain_leaked_vars(cat, e) {
         return 0;
     }
@@ -1336,20 +1338,38 @@ pub(crate) fn qual_security_level(
 }
 
 /// `RestrictInfo.security_level` of qual `e` on a relation with
-/// `securityQuals` `sec`.
-pub(crate) fn security_level(sec: &[Expr], e: &Expr) -> usize {
+/// `securityQuals` `sec`; user quals are at `user`
+/// (`qual_security_level`, see [`qual_level`]) or above the relation's.
+pub(crate) fn security_level(sec: &[Expr], user: usize, e: &Expr) -> usize {
     fn part_of(s: &Expr, e: &Expr) -> bool {
         s == e
             || matches!(s, Expr::Bool(b) if b.boolop == BoolExprType::And
                 && b.args.iter().any(|a| part_of(a, e)))
     }
-    sec.iter().position(|s| part_of(s, e)).unwrap_or(sec.len())
+    sec.iter()
+        .position(|s| part_of(s, e))
+        .unwrap_or(sec.len().max(user))
+}
+
+/// `root->qual_security_level`: the security level of a query's own
+/// quals, above every `securityQuals` entry of its relations.
+pub(crate) fn qual_level(rtable: &[RangeTblEntry]) -> usize {
+    rtable
+        .iter()
+        .map(|r| r.security_quals.len())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `restriction_is_securely_promotable`: qual `e` may run before the
 /// relation's other quals (as an index condition).
-pub(crate) fn securely_promotable(cat: &CatalogSnapshot, sec: &[Expr], e: &Expr) -> bool {
-    security_level(sec, e) == 0 || !clauses::contain_leaked_vars(cat, e)
+pub(crate) fn securely_promotable(
+    cat: &CatalogSnapshot,
+    sec: &[Expr],
+    user: usize,
+    e: &Expr,
+) -> bool {
+    security_level(sec, user, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
 /// `set_subquery_pathlist`'s qual pushdown for a security barrier
@@ -2566,6 +2586,24 @@ impl Planner<'_, '_> {
 
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
+        // a constant FALSE restriction (a row-level security default deny)
+        // makes it a dummy rel (relation_excluded_by_constraints)
+        if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
+            && qual.iter().any(is_const_false)
+        {
+            let scan = if self.inh.contains_key(&rti) {
+                self.inherited_scan(rti, Vec::new())?
+            } else {
+                Plan::SeqScan {
+                    scanrelid: rti,
+                    relid,
+                    cols: (self.needed.get(&rti))
+                        .map_or(Vec::new(), |s| s.iter().copied().collect()),
+                    qual: Vec::new(),
+                }
+            };
+            return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+        }
         if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
             && self.inh.contains_key(&rti)
             && !qual.is_empty()
@@ -2681,6 +2719,7 @@ impl Planner<'_, '_> {
                                 total_table_pages: self.total_table_pages,
                                 is_target: rti == self.q.result_relation,
                                 security: &self.q.rte(rti).security_quals,
+                                qual_level: qual_level(&self.q.rtable),
                             };
                             let w = want.clone().unwrap_or_default();
                             if let Some(jw) = self.join_wants.get(&rti)
@@ -2704,6 +2743,7 @@ impl Planner<'_, '_> {
                                 self.cat,
                                 qual,
                                 &self.q.rte(rti).security_quals,
+                                qual_level(&self.q.rtable),
                             ),
                         },
                     }

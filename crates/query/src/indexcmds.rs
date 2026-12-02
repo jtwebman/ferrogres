@@ -1246,7 +1246,13 @@ pub(crate) fn insert_entries(
                 sqlstate::UNIQUE_VIOLATION,
                 "duplicate key value violates unique constraint \"%s\"", &ix.bt.name
             );
-            if let Ok(d) = detail {
+            // BuildIndexValueDescription: nothing when row-level security
+            // hides the table's rows
+            let rls = (cx.io.cat.index(ix.oid))
+                .is_some_and(|i| crate::rowsecurity::hides(&cx.io, i.indrelid));
+            if let Ok(d) = detail
+                && !rls
+            {
                 e = e.detail("Key %s already exists.", errors::args![d]);
             }
             ix.constraint_error(e)

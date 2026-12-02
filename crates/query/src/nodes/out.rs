@@ -53,6 +53,17 @@ pub fn node_to_string(e: &Expr) -> String {
     s.s
 }
 
+/// [`node_to_string`] with the catalogs at hand (for SubLink operator
+/// names).
+pub fn node_to_string_cat(cat: &catalog::CatalogSnapshot, e: &Expr) -> String {
+    let mut s = Out {
+        cat: Some(cat),
+        ..Out::default()
+    };
+    node(&mut s, e);
+    s.s
+}
+
 /// `nodeToString` of a partition bound (`pg_class.relpartbound`).
 pub fn partbound_to_string(b: &PartitionBoundSpec) -> String {
     let mut s = Out::default();

@@ -138,6 +138,8 @@ pub fn owns(ctx: &QueryCtx, owner: Oid) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RelPerm {
     pub relid: Oid,
+    /// `checkAsUser` (0: the current user).
+    pub check_as: Oid,
     pub required: u64,
     /// Columns read; 0 is the whole row.
     pub selected: BTreeSet<i16>,
@@ -211,6 +213,7 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
         _ => None,
     };
     collect_query(q, inserted.as_ref(), &mut p);
+    p.rels.extend(q.rls_perms.iter().cloned());
     collect_funcs(q, &mut p);
     p
 }
@@ -407,17 +410,21 @@ pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
 
 /// [`check`] for role `role`.
 pub fn check_as(cat: &CatalogSnapshot, role: Oid, superuser: bool, p: &Perms) -> Result<()> {
-    if superuser {
-        return Ok(());
-    }
     for r in &p.rels {
-        if !check_one(cat, role, r) {
+        let ok = match r.check_as {
+            0 => superuser || check_one(cat, role, r),
+            u => cat.is_superuser(u) || check_one(cat, u, r),
+        };
+        if !ok {
             let rel = cat.rel(r.relid);
             return Err(aclcheck_error(
                 relkind_objtype(rel.map_or(b'r', |r| r.relkind)),
                 rel.map_or("", |r| r.relname.as_str()),
             ));
         }
+    }
+    if superuser {
+        return Ok(());
     }
     for &(f, agg) in &p.funcs {
         if !cat.object_aclcheck(PG_PROC_RELID, f, role, ACL_EXECUTE) {
@@ -448,6 +455,26 @@ pub fn check_insert_cols(
                 relid,
                 required: ACL_INSERT,
                 inserted: cols.collect(),
+                ..Default::default()
+            }],
+            funcs: Vec::new(),
+        },
+    )
+}
+
+/// COPY TO: SELECT on the relation or on each listed column.
+pub fn check_select_cols(
+    ctx: &QueryCtx,
+    relid: Oid,
+    cols: impl Iterator<Item = i16>,
+) -> Result<()> {
+    check(
+        ctx,
+        &Perms {
+            rels: vec![RelPerm {
+                relid,
+                required: ACL_SELECT,
+                selected: cols.collect(),
                 ..Default::default()
             }],
             funcs: Vec::new(),

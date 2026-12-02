@@ -1484,6 +1484,16 @@ fn copy_from(
     let attrs = cat.columns(relid);
     let attnums = get_attnums(attrs, &rel.relname, &stmt.attlist)?;
     crate::aclchk::check_insert_cols(ctx, relid, attnums.iter().map(|&i| attrs[i].attnum))?;
+    let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
+    if crate::rowsecurity::check_enable_rls(cat, relid, 0, rls, false)?
+        == crate::rowsecurity::RlsStatus::Enabled
+    {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY FROM not supported with row-level security"
+        )
+        .hint("Use INSERT statements instead.", vec![]));
+    }
     let csv = o.format == Fmt::Csv;
     if binary {
         for &i in &attnums {
@@ -2328,6 +2338,8 @@ fn copy_to(
             quote_ident(nsp),
             quote_ident(name)
         );
+        // DoCopy checks permissions before row-level security
+        crate::aclchk::check_select_cols(ctx, relid, attnums.iter().map(|&i| attrs[i].attnum))?;
         let mut notices = Vec::new();
         let mut raws = parser::raw_parser(&sql, Default::default(), &mut notices)?;
         let prep = crate::prepare(&sql, &raws.remove(0), ctx)?;

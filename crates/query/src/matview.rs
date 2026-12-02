@@ -258,7 +258,10 @@ fn unique_indexes(cat: &CatalogSnapshot, relid: Oid) -> Vec<Vec<i16>> {
 /// Run the stored query of matview `relid` (`refresh_matview_datafill`).
 fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Row>> {
     let mut q = crate::rewrite::view_query(cat, ctx.search_path, relid)?;
-    crate::rewrite::rewrite(cat, ctx.search_path, ctx.dt, &mut q)?;
+    // refreshed as the owner
+    let owner = cat.rel(relid).map_or(ctx.role, |r| r.relowner);
+    let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, owner);
+    crate::rewrite::rewrite(cat, ctx.search_path, ctx.dt, Some(rls), &mut q)?;
     let plan = crate::plan::plan(cat, &q)?;
     let p = crate::Prepared {
         perms: crate::aclchk::collect(cat, &q, None),
@@ -268,6 +271,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
         notices: Default::default(),
         plan_error: None,
         rules: Default::default(),
+        rls_env: None,
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);

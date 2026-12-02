@@ -830,6 +830,11 @@ impl St<'_, '_> {
                 crate::analyze::format_type_be(cat, self.ctx.search_path, objid)
             ),
             1262 => format!("database {}", cat.database(objid)?.datname),
+            3256 => {
+                let p = cat.rows.policy.iter().find(|p| p.oid == objid)?;
+                let t = self.object_description(1259, p.polrelid, 0)?;
+                format!("policy {} on {t}", p.polname)
+            }
             2612 => format!(
                 "language {}",
                 cat.rows.language.iter().find(|l| l.oid == objid)?.lanname
@@ -1260,6 +1265,7 @@ impl St<'_, '_> {
         }
         let mut members: Vec<Oid> = Vec::new();
         let mut tables: Vec<Oid> = Vec::new();
+        let mut doomed_pols: Vec<Oid> = Vec::new();
         for &r in &ids {
             if CatalogSnapshot::role_is_pinned(r) {
                 return Err(self.pinned_error(r, true));
@@ -1280,6 +1286,11 @@ impl St<'_, '_> {
                     (b'o', 1259) => {
                         if !tables.contains(&d.2) {
                             tables.push(d.2);
+                        }
+                    }
+                    (b'r', catalog::PG_POLICY) => {
+                        if !self.remove_role_from_policy(r, d.2)? && !doomed_pols.contains(&d.2) {
+                            doomed_pols.push(d.2);
                         }
                     }
                     (b'o', _) => {
@@ -1304,6 +1315,11 @@ impl St<'_, '_> {
             let snap = self.cat().delete_auth_member(self.ctx.xact, m)?;
             self.cur = Some(snap);
         }
+        if !doomed_pols.is_empty() {
+            let snap = self.cat().drop_policies(self.ctx.xact, &doomed_pols)?;
+            self.cur = Some(snap);
+            self.cci()?;
+        }
         for t in tables {
             if self.cat().rel(t).is_some() {
                 let snap = self.cat().drop_table(self.ctx.xact, t)?;
@@ -1311,6 +1327,38 @@ impl St<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// `RemoveRoleFromObjectPolicy`: false if no role would remain (the
+    /// policy goes instead).
+    fn remove_role_from_policy(&mut self, role: Oid, pol: Oid) -> Result<bool> {
+        let cat = self.cat();
+        let Some(p) = cat.rows.policy.iter().find(|p| p.oid == pol).cloned() else {
+            return Ok(true);
+        };
+        let rel = cat.rel(p.polrelid).cloned();
+        let owner = rel.as_ref().map_or(0, |r| r.relowner);
+        if !(self.ctx.superuser || cat.has_privs_of_role(self.me(), owner)) {
+            self.notices.push(PgError::new(
+                errors::Severity::Warning,
+                sqlstate::WARNING_PRIVILEGE_NOT_REVOKED,
+                "role \"%s\" could not be removed from policy \"%s\" for table \"%s\"",
+                args![
+                    self.role_name(role).as_str(),
+                    p.polname.as_str(),
+                    rel.map_or(String::new(), |r| r.relname).as_str()
+                ],
+            ));
+            return Ok(true);
+        }
+        let left: Vec<Oid> = p.polroles.iter().copied().filter(|&r| r != role).collect();
+        if left.is_empty() {
+            return Ok(false);
+        }
+        let snap = cat.remove_policy_role(self.ctx.xact, pol, &left)?;
+        self.cur = Some(snap);
+        self.cci()?;
+        Ok(true)
     }
 
     /// `ReassignOwnedObjects` / `shdepReassignOwned`.

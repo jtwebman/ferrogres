@@ -41,6 +41,7 @@ mod index;
 mod namespace;
 mod opcmds;
 mod partition;
+mod policy;
 mod proc_ddl;
 mod roles;
 mod rows;
@@ -68,6 +69,7 @@ pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
 pub use partition::PartitionKeyDef;
+pub use policy::{NewPolicy, PG_POLICY};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
@@ -129,6 +131,7 @@ pub struct Rows {
     pub ts_config_map: Vec<PgTsConfigMap>,
     pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
+    pub policy: Vec<PgPolicy>,
     pub trigger: Vec<PgTrigger>,
     pub index: Vec<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
@@ -182,6 +185,7 @@ pub struct CatalogSnapshot {
     /// `enumtypid` → pg_enum positions in `enumsortorder` order.
     enum_type: Multi<Oid>,
     rule_rel: Multi<Oid>,
+    pol_rel: Multi<Oid>,
     trig_oid: Ix<Oid>,
     trig_rel: Multi<Oid>,
     ind_oid: Ix<Oid>,
@@ -342,6 +346,7 @@ impl CatalogSnapshot {
         rows.ts_config_map = get(c, &s)?;
         rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
+        rows.policy = get(c, &s)?;
         rows.trigger = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
@@ -474,6 +479,7 @@ impl CatalogSnapshot {
                 m
             },
             rule_rel: multi(&r.rewrite, |w| w.ev_class),
+            pol_rel: multi(&r.policy, |p| p.polrelid),
             trig_oid: ix(&r.trigger, |t| t.oid),
             trig_rel: multi(&r.trigger, |t| t.tgrelid),
             ind_oid: ix(&r.index, |i| i.indexrelid),
@@ -704,6 +710,13 @@ impl CatalogSnapshot {
     pub fn rules(&self, relid: Oid) -> Vec<&PgRewrite> {
         let mut v: Vec<&PgRewrite> = list(&self.rows.rewrite, &self.rule_rel, &relid).collect();
         v.sort_by(|a, b| a.rulename.cmp(&b.rulename));
+        v
+    }
+    /// The row-level security policies of `relid` (`RelationBuildRowSecurity`,
+    /// in `pg_policy_polrelid_polname_index` order).
+    pub fn policies(&self, relid: Oid) -> Vec<&PgPolicy> {
+        let mut v: Vec<&PgPolicy> = list(&self.rows.policy, &self.pol_rel, &relid).collect();
+        v.sort_by(|a, b| a.polname.as_bytes().cmp(b.polname.as_bytes()));
         v
     }
     /// The triggers of relation `relid` (`RelationBuildTriggers`), by name

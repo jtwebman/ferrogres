@@ -1384,6 +1384,7 @@ impl CatalogSnapshot {
                 PG_ATTRDEF,
                 PG_REWRITE,
                 crate::PG_TRIGGER,
+                crate::PG_POLICY,
             ]
             .contains(&d.0)
         }) {
@@ -1429,6 +1430,8 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_REWRITE, 1, |v| rules.contains(&o(v, 0)))?;
         let trigs = ids(crate::PG_TRIGGER);
         self.delete_where(x, crate::PG_TRIGGER, 1, |v| trigs.contains(&o(v, 0)))?;
+        let pols = ids(crate::PG_POLICY);
+        self.delete_where(x, crate::PG_POLICY, 1, |v| pols.contains(&o(v, 0)))?;
         self.delete_where(x, PG_DEPEND, 5, |v| {
             doomed.contains(&(o(v, 0), o(v, 1))) || doomed.contains(&(o(v, 3), o(v, 4)))
         })?;
@@ -1459,6 +1462,7 @@ impl CatalogSnapshot {
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
         rows.rewrite.retain(|r| !rules.contains(&r.oid));
         rows.trigger.retain(|t| !trigs.contains(&t.oid));
+        rows.policy.retain(|p| !pols.contains(&p.oid));
         rows.index.retain(|i| !rels.contains(&i.indexrelid));
         Ok(CatalogSnapshot::new(self.db, rows))
     }

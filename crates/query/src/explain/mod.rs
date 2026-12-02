@@ -288,10 +288,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
+    // ExecutorStart checks permissions also for a plain EXPLAIN
+    crate::aclchk::check(ctx, &prepared.perms)?;
     if opts.analyze {
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
-        crate::aclchk::check(ctx, &prepared.perms)?;
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.instr = Some(Instrumentation::new(opts.timing));
         if ctas.is_some_and(|c| c.into.skip_data) {
@@ -887,13 +888,21 @@ impl<'a> Ex<'a> {
             .map(|q| self.scan_security(q.1, q.2))
             .find(|s| !s.is_empty())
             .unwrap_or(&[]);
+        let user = (quals.first())
+            .and_then(|q| self.p.levels.get(q.2))
+            .map_or(0, |l| {
+                (l.rtes.iter())
+                    .map(|r| r.security_quals.len())
+                    .max()
+                    .unwrap_or(0)
+            });
         quals.sort_by(|a, b| {
             if !sort {
                 return std::cmp::Ordering::Equal;
             }
             let key = |q: &At<'a>| {
                 let c = self.qual_cost([q.0]).per_tuple;
-                let l = crate::plan::qual_security_level(self.cat, &self.cp, sec, q.0, c);
+                let l = crate::plan::qual_security_level(self.cat, &self.cp, sec, user, q.0, c);
                 (l, c)
             };
             let (ka, kb) = (key(a), key(b));
