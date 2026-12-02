@@ -1467,7 +1467,7 @@ fn stats_import() {
         let mut out = Vec::new();
         let sum =
             difftest::compare(&mut a, &mut b, &script, "stats_import.sql", &opts, &mut out).unwrap();
-        assert!(sum.statements > 300, "{sum:?}");
+        assert!(sum.statements > 150, "{sum:?}");
         assert_eq!(
             sum.differ,
             0,

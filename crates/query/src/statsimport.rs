@@ -38,7 +38,7 @@ pub(crate) struct ArgInfo {
     pub typ: Oid,
 }
 
-const fn ai(name: &'static str, typ: Oid) -> ArgInfo {
+pub(crate) const fn ai(name: &'static str, typ: Oid) -> ArgInfo {
     ArgInfo { name, typ }
 }
 
@@ -136,7 +136,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
     }
 }
 
-fn text_of(d: &Datum) -> String {
+pub(crate) fn text_of(d: &Datum) -> String {
     String::from_utf8_lossy(d.as_bytes())
         .trim_end_matches('\0')
         .to_string()
@@ -233,7 +233,12 @@ pub(crate) fn fill_from_pairs(
     Ok((out, result))
 }
 
-fn restore(cx: &FnCx, a: &[Option<Datum>], info: &[ArgInfo], upd: Update) -> Result<Option<Datum>> {
+pub(crate) fn restore(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    info: &[ArgInfo],
+    upd: Update,
+) -> Result<Option<Datum>> {
     let c = Ctx::new(cx)?;
     let (args, mut result) = fill_from_pairs(&c, a, info)?;
     if !upd(&c, &args)? {
