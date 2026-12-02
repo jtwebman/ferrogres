@@ -441,6 +441,8 @@ impl Prepared {
     /// comes before the row description.
     pub fn modifies(&self) -> bool {
         matches!(self.plan.plan, nodes::Plan::ModifyTable { .. })
+            // (PORTAL_ONE_MOD_WITH: a SELECT with data-modifying WITH items)
+            || (self.plan.ctes.iter()).any(|p| matches!(p, nodes::Plan::ModifyTable { .. }))
     }
 }
 

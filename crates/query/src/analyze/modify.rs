@@ -443,14 +443,19 @@ pub(crate) fn whole_row(
 
 /// The Vars RETURNING reads from tables other than the target `rti` (the
 /// FROM/USING tables), first use first.
-pub(crate) fn returning_extras<'a>(rti: usize, ret: impl IntoIterator<Item = &'a Expr>) -> Vec<Var> {
+pub(crate) fn returning_extras<'a>(
+    rti: usize,
+    ret: impl IntoIterator<Item = &'a Expr>,
+) -> Vec<Var> {
     let mut out: Vec<Var> = Vec::new();
     for e in ret {
         for v in e.vars() {
             if v.varlevelsup == 0
                 && v.varno != rti
                 && v.varreturningtype == ReturningType::Default
-                && !out.iter().any(|o| (o.varno, o.varattno) == (v.varno, v.varattno))
+                && !out
+                    .iter()
+                    .any(|o| (o.varno, o.varattno) == (v.varno, v.varattno))
             {
                 out.push(v.clone());
             }

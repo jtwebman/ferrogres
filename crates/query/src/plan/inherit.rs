@@ -48,8 +48,8 @@ pub(super) fn expand_inherited_tables(
         };
         // (the target of UPDATE/DELETE stays expanded, with itself as the
         // only member)
-        let target = rti == q.result_relation
-            && matches!(q.command_type, CmdType::Update | CmdType::Delete);
+        let target =
+            rti == q.result_relation && matches!(q.command_type, CmdType::Update | CmdType::Delete);
         if relkind == b'r' && members.len() == 1 && !target {
             // No children left: stock's single-member Append is removed
             // (setrefs.c), so this is a plain scan; the unused member

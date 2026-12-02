@@ -730,11 +730,15 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if matches!(q.command_type, CmdType::Update | CmdType::Delete)
         && matches!(
             q.rte(q.result_relation).kind,
-            RteKind::Relation { relkind: b'r' | b'p', .. }
+            RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            }
         )
     {
         let rti = q.result_relation;
-        let nextra = crate::analyze::returning_extras(rti, q.returning_list.iter().map(|t| &t.expr)).len();
+        let nextra =
+            crate::analyze::returning_extras(rti, q.returning_list.iter().map(|t| &t.expr)).len();
         let plain = |t: &TargetEntry| {
             matches!(&t.expr, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0
                 && v.varattno == t.resno && v.location.0 < 0)
@@ -744,9 +748,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             _ => unreachable!(),
         });
         let dead = |t: &TargetEntry| {
-            attrs.iter().any(|a| {
-                a.attnum == t.resno && (a.attisdropped || a.attgenerated == b'v')
-            })
+            attrs
+                .iter()
+                .any(|a| a.attnum == t.resno && (a.attisdropped || a.attgenerated == b'v'))
         };
         let delete = q.command_type == CmdType::Delete;
         q.target_list
@@ -2534,9 +2538,16 @@ impl Planner<'_, '_> {
         matches!(self.q.command_type, CmdType::Update | CmdType::Delete)
             && matches!(
                 self.q.rte(self.q.result_relation).kind,
-                RteKind::Relation { relkind: b'r' | b'p', .. }
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                }
             )
-            && self.q.returning_list.iter().any(|t| std::ptr::eq(&t.expr, e))
+            && self
+                .q
+                .returning_list
+                .iter()
+                .any(|t| std::ptr::eq(&t.expr, e))
     }
 
     fn collect_needed(&mut self) {

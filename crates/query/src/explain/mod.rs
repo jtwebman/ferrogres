@@ -3072,7 +3072,7 @@ impl<'a> Estimator<'a> {
                     total: i.total,
                     rows: if returning.is_empty() { 0.0 } else { i.rows },
                     // (the subplan's rows)
-                    width: i.width,
+                    width: if returning.is_empty() { 0 } else { i.width },
                 }
             }
         };

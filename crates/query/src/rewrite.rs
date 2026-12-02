@@ -705,7 +705,9 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 .collect();
             q.target_list = crate::analyze::whole_row(rr, &attrs, set, &q.returning_list);
         }
-        CmdType::Delete => q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new(), &q.returning_list),
+        CmdType::Delete => {
+            q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new(), &q.returning_list)
+        }
         _ => {}
     }
     Ok(())
