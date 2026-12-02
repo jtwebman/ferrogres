@@ -836,6 +836,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: GIN with stock's on-disk format (metapage, entry tree, posting lists/trees with varbyte-encoded item pointers, `ginbtree.c`/`ginentrypage.c`/`gindatapage.c`/`ginpostinglist.c`, fastupdate pending list or `fastupdate=off` first), build + insert + bitmap scan via the opclass support fns (extractValue/extractQuery/consistent/triConsistent/compare); opclasses array_ops, jsonb_ops, jsonb_path_ops, tsvector_ops, pg_trgm gin_trgm_ops; planner: GIN index paths are bitmap-only, with stock's `gincostestimate`; EXPLAIN `Bitmap Index Scan on …`. Oracle test: stock reads our GIN index (amcheck `gin_index_check` if available) and we read stock's.
 - done when: GIN cases of create_index.sql / jsonb / tsearch / pg_trgm index sections give the same results and EXPLAIN as stock.
 
+### P1-112 publications and subscriptions (DDL)
+- status: doing (agent p1-pubsub)
+- deps: P1-51, P1-90
+- owns: crates/query (publicationcmds, subscriptioncmds), crates/catalog (pg_publication, pg_publication_rel, pg_publication_namespace, pg_subscription, pg_subscription_rel)
+- do: CREATE/ALTER/DROP PUBLICATION (FOR ALL TABLES / FOR TABLE t [(cols)] [WHERE (…)] / FOR TABLES IN SCHEMA, WITH (publish, publish_via_partition_root, publish_generated_columns), ADD/SET/DROP, OWNER, RENAME) with stock's validation (row filter and column list rules, REPLICA IDENTITY checks on UPDATE/DELETE for published tables — `cannot update table "%s" because it does not have a replica identity and publishes updates`), pg_publication* rows identical, `pg_publication_tables`, `pg_get_publication_tables`, psql `\dRp` (+ verbose) and the "Publications:" footer in `\d`; CREATE/ALTER/DROP SUBSCRIPTION with `connect = false` paths and option validation (no actual replication worker — connecting errors clearly), `pg_subscription` ACL hiding of subconninfo, psql `\dRs`. ~200 regress errors.
+- done when: `publication.sql` and `subscription.sql` core cases match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
