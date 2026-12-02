@@ -879,7 +879,12 @@ impl<'a> Ex<'a> {
             .unwrap_or(&[]);
         let user = (quals.first())
             .and_then(|q| self.p.levels.get(q.2))
-            .map_or(0, |l| (l.rtes.iter()).map(|r| r.security_quals.len()).max().unwrap_or(0));
+            .map_or(0, |l| {
+                (l.rtes.iter())
+                    .map(|r| r.security_quals.len())
+                    .max()
+                    .unwrap_or(0)
+            });
         quals.sort_by(|a, b| {
             if !sort {
                 return std::cmp::Ordering::Equal;

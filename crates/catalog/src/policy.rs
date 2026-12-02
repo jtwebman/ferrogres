@@ -121,12 +121,16 @@ impl CatalogSnapshot {
         let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
         let arr: Vec<Datum> = roles.iter().map(|&r| Datum::from_oid(r)).collect();
         let arr = Some(make_array(26, 1, &arr, 4, b'i'));
-        let new = self.update::<PgPolicy>(x, |r| r.oid == pol, |_, e| e.set("polroles", arr.clone()))?;
+        let new =
+            self.update::<PgPolicy>(x, |r| r.oid == pol, |_, e| e.set("polroles", arr.clone()))?;
         swap_in(&mut rows.policy, new, |r| r.oid);
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
             o(v, 0) == self.db.oid && o(v, 1) == PG_POLICY && o(v, 2) == pol
         })?;
-        for &r in roles.iter().filter(|&&r| r != 0 && !is_pinned(PG_AUTHID, r)) {
+        for &r in roles
+            .iter()
+            .filter(|&&r| r != 0 && !is_pinned(PG_AUTHID, r))
+        {
             w.insert(
                 PG_SHDEPEND,
                 vec![

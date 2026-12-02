@@ -1350,7 +1350,11 @@ pub(crate) fn security_level(sec: &[Expr], user: usize, e: &Expr) -> usize {
 /// `root->qual_security_level`: the security level of a query's own
 /// quals, above every `securityQuals` entry of its relations.
 pub(crate) fn qual_level(rtable: &[RangeTblEntry]) -> usize {
-    rtable.iter().map(|r| r.security_quals.len()).max().unwrap_or(0)
+    rtable
+        .iter()
+        .map(|r| r.security_quals.len())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `restriction_is_securely_promotable`: qual `e` may run before the
@@ -2578,6 +2582,24 @@ impl Planner<'_, '_> {
 
     fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
+        // a constant FALSE restriction (a row-level security default deny)
+        // makes it a dummy rel (relation_excluded_by_constraints)
+        if let RteKind::Relation { relid, .. } = self.q.rte(rti).kind
+            && qual.iter().any(is_const_false)
+        {
+            let scan = if self.inh.contains_key(&rti) {
+                self.inherited_scan(rti, Vec::new())?
+            } else {
+                Plan::SeqScan {
+                    scanrelid: rti,
+                    relid,
+                    cols: (self.needed.get(&rti))
+                        .map_or(Vec::new(), |s| s.iter().copied().collect()),
+                    qual: Vec::new(),
+                }
+            };
+            return Ok((dummy(&scan, BTreeSet::from([rti])), Vec::new()));
+        }
         if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
             && self.inh.contains_key(&rti)
             && !qual.is_empty()

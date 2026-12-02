@@ -727,6 +727,60 @@ fn secbarrier() {
     }
 }
 
+/// `sql/rowsecurity.sql` (P1-108: row-level security, most of upstream
+/// rowsecurity.sql: policies as security quals and WITH CHECK options for
+/// SELECT/INSERT/UPDATE/DELETE/ON CONFLICT/MERGE, permissive and
+/// restrictive, roles, owner/BYPASSRLS/FORCE, `row_security`, inheritance
+/// and partitions, views, recursion, plan invalidation, DDL and
+/// dependencies; leaky functions RAISE NOTICE only visible rows) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn rowsecurity() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/rowsecurity.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "rowsecurity.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 1200, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/rowsecurity_psql.sql` (P1-108: psql's `\d` "Policies:" section and
+/// `\dp`) through psql on fresh stock and ferrogres folders: identical
+/// output.
+#[test]
+fn rowsecurity_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "rowsecurity_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "rowsecurity_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Policies:"), "stock:\n{a}");
+    assert!(a == b, "rowsecurity_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/onconflict_views.sql` (P1-106: INSERT .. ON CONFLICT through
 /// auto-updatable views checks the existing row against the view's quals;
 /// Describe of EXECUTE) through `difftest`, simple and extended protocol.

@@ -496,10 +496,11 @@ pub(crate) fn apply(
                         // ExecCheckPermissions of what the sublink reads,
                         // as the policy's user (setRuleCheckAsUser)
                         let p = crate::aclchk::collect(cat, s, None);
-                        rls.perms.extend(p.rels.into_iter().map(|r| crate::aclchk::RelPerm {
-                            check_as: added.check_as,
-                            ..r
-                        }));
+                        rls.perms
+                            .extend(p.rels.into_iter().map(|r| crate::aclchk::RelPerm {
+                                check_as: added.check_as,
+                                ..r
+                            }));
                         res = fire(s, active, rls);
                     }
                 });

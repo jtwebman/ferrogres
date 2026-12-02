@@ -1894,7 +1894,12 @@ impl Rel<'_, '_> {
                 scanrelid: r.rti,
                 relid: r.relid,
                 cols: r.cols.clone(),
-                qual: super::order_qual_clauses(self.cat, r.quals.clone(), r.security, r.qual_level),
+                qual: super::order_qual_clauses(
+                    self.cat,
+                    r.quals.clone(),
+                    r.security,
+                    r.qual_level,
+                ),
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];

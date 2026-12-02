@@ -1339,18 +1339,16 @@ impl St<'_, '_> {
         let rel = cat.rel(p.polrelid).cloned();
         let owner = rel.as_ref().map_or(0, |r| r.relowner);
         if !(self.ctx.superuser || cat.has_privs_of_role(self.me(), owner)) {
-            self.notices.push(
-                PgError::new(
-                    errors::Severity::Warning,
-                    sqlstate::WARNING_PRIVILEGE_NOT_REVOKED,
-                    "role \"%s\" could not be removed from policy \"%s\" for table \"%s\"",
-                    args![
-                        self.role_name(role).as_str(),
-                        p.polname.as_str(),
-                        rel.map_or(String::new(), |r| r.relname).as_str()
-                    ],
-                ),
-            );
+            self.notices.push(PgError::new(
+                errors::Severity::Warning,
+                sqlstate::WARNING_PRIVILEGE_NOT_REVOKED,
+                "role \"%s\" could not be removed from policy \"%s\" for table \"%s\"",
+                args![
+                    self.role_name(role).as_str(),
+                    p.polname.as_str(),
+                    rel.map_or(String::new(), |r| r.relname).as_str()
+                ],
+            ));
             return Ok(true);
         }
         let left: Vec<Oid> = p.polroles.iter().copied().filter(|&r| r != role).collect();
