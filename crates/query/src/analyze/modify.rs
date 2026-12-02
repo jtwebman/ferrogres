@@ -299,7 +299,7 @@ impl ParseState<'_> {
 }
 
 /// The UPDATE/DELETE target list the executor runs (`rewriteTargetListIU`
-/// + `preprocess_targetlist`): every column, `set`'s new values, then
+/// and `preprocess_targetlist`): every column, `set`'s new values, then
 /// the row's ctid.
 pub(crate) fn whole_row(
     rti: usize,

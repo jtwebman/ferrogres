@@ -367,12 +367,11 @@ fn add_qual(q: &mut Query, qual: Expr) {
 /// those without one become `nomatch`'s (a Var of that entry, or a NULL
 /// when `None`).
 fn replace_vars_from_tlist(
-    q_or_e: &mut dyn FnMut(&mut dyn FnMut(&Var, u32) -> Option<Expr>),
     varno: usize,
     tl: &[TargetEntry],
     nomatch: Option<usize>,
-) {
-    q_or_e(&mut |v, d| {
+) -> impl FnMut(&Var, u32) -> Option<Expr> + '_ {
+    move |v, d| {
         if v.varno != varno || v.varlevelsup != d {
             return None;
         }
@@ -393,7 +392,7 @@ fn replace_vars_from_tlist(
                 location: Loc(-1),
             }),
         })
-    });
+    }
 }
 
 /// `CopyAndAddInvertedQual`: `qual IS NOT TRUE` over `q`'s own target
@@ -411,7 +410,11 @@ fn add_inverted_qual(q: &mut Query, qual: &Expr, rti: usize) {
     if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
         let nomatch = (q.command_type == CmdType::Update).then_some(rti);
         let tl = q.target_list.clone();
-        replace_vars_from_tlist(&mut |f| map_vars(&mut qual, 0, f), NEW_VARNO, &tl, nomatch);
+        map_vars(
+            &mut qual,
+            0,
+            &mut replace_vars_from_tlist(NEW_VARNO, &tl, nomatch),
+        );
     }
     add_qual(
         q,
@@ -600,12 +603,8 @@ fn rewrite_rule_action(
         }
         if matches!(event, CmdType::Insert | CmdType::Update) {
             let nomatch = (event == CmdType::Update).then_some(rti);
-            replace_vars_from_tlist(
-                &mut |f| map_query_vars(sub, 0, f),
-                new_varno,
-                &q.target_list,
-                nomatch,
-            );
+            let mut f = replace_vars_from_tlist(new_varno, &q.target_list, nomatch);
+            map_query_vars(sub, 0, &mut f);
         }
     }
     if q.returning_list.is_empty() {
