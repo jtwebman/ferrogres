@@ -774,7 +774,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `generated_stored.sql` and `generated_virtual.sql` core cases match stock.
 
 ### P1-104 security_barrier views and leakproof ordering (security)
-- status: todo
+- status: doing (agent p1-secbarrier)
 - deps: P1-74
 - owns: crates/query (plan qual ordering, rewrite)
 - do: quals from a security_barrier view (and RLS later) must run before any non-leakproof user qual: stock tags RestrictInfos with `security_level` and only reorders within a level (`order_qual_clauses`, `leakproof` in pg_proc, `contain_leaked_vars`). Today for UPDATE/DELETE through a barrier view the planner can reorder a cheap user function ahead of the view's qual, so the function sees hidden rows. **Leaks data** — do before RLS.
