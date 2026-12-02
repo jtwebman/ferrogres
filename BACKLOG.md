@@ -844,7 +844,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `publication.sql` and `subscription.sql` core cases match stock.
 
 ### P1-113 CLUSTER, LOCK TABLE, ALTER DEFAULT PRIVILEGES
-- status: doing (agent p1-misc-utility)
+- status: done (rewrite keeps only snapshot-visible rows, no VERBOSE report, whole-db VACUUM FULL stops at oidvector btree catalogs, LOCK never waits (P2-5), bttidcmp/hash indexes/regprocedure missing)
 - deps: P2-4a, P1-51
 - owns: crates/query (cluster, lock, default ACLs), crates/catalog (pg_default_acl, indisclustered)
 - do: CLUSTER [VERBOSE] [table [USING index]] (rewrite in index order into a new relfilenode, rebuild indexes, indisclustered, CLUSTER without args over marked tables, partitioned-table rules/errors), LOCK [TABLE] [ONLY] t [, …] [IN mode MODE] [NOWAIT] (mode parsing, permission checks, `LOCK TABLE can only be used in transaction blocks`, views lock their base tables; real waiting needs P2-5 — single-session semantics), ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT/REVOKE … ON TABLES|SEQUENCES|FUNCTIONS|ROUTINES|TYPES|SCHEMAS|LARGE OBJECTS with pg_default_acl rows identical and the defaults applied at CREATE time; psql `\ddp`. (~80 regress errors.)
@@ -974,6 +974,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-113: ALTER DEFAULT PRIVILEGES (all object kinds, FOR ROLE/IN SCHEMA, applied at CREATE; DROP OWNED/SCHEMA CASCADE/DROP ROLE details; \ddp) in `catalog/defacl.rs` + grantcmds; LOCK TABLE (modes, perms, ONLY/children, views recursive, xact-block check; locks tracked per xact in `pg_locks` via pg_lock_status, never wait) in `lockcmds.rs`; CLUSTER / REPACK / VACUUM FULL via the ALTER TABLE rewrite (`cluster.rs`: new relfilenode + TOAST, indexes rebuilt, stats, indisclustered, partitioned, CLUSTER;). 4 new stock tests 0 diffs.
 - **pg_regress 44/243.**
 - P1-112 publications/subscriptions: CREATE/ALTER/DROP PUBLICATION (ALL TABLES [EXCEPT], tables with column lists/WHERE/ONLY, TABLES IN SCHEMA, options, OWNER/RENAME/COMMENT) with stock validation and the replica-identity check on UPDATE/DELETE (incl. ON CONFLICT/MERGE/partitions), pg_publication_tables & co, \dRp(+), \d+ footers; CREATE/ALTER/DROP SUBSCRIPTION (all options, conninfo checks, server-based; connecting ops fail like an unreachable publisher), \dRs; DROP/REASSIGN OWNED. 6 new stock tests 0 diffs.
 - P1-65 slice 3 event triggers (`query/evtrig.rs`): CREATE/ALTER/DROP EVENT TRIGGER (rows/deps, COMMENT, DROP OWNED/ROLE), ddl_command_start/sql_drop/ddl_command_end/table_rewrite firing with tag filters, `event_triggers` GUC, session_replication_role; pg_event_trigger_ddl_commands/dropped_objects/table_rewrite_oid/_reason (collected by catalog diff); pg_identify_object[_as_address], pg_get_object_address (`objaddr.rs`); PL/pgSQL event triggers (TG_EVENT/TG_TAG). Fixed DROP SCHEMA CASCADE leaving stale pg_class rows for partitioned tables; requires_rewrite like upstream for typmod/tz cases. `tests/sql/event_trigger.sql` 0 diffs.
