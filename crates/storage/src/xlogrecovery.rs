@@ -135,28 +135,47 @@ impl<'a> Redo<'a> {
     /// `RestoreBlockImage` into the block's page.
     fn restore(&mut self, r: &Rec, b: &Block) -> Result<()> {
         let img = b.image.as_ref().unwrap();
-        if img.info & BKPIMAGE_COMPRESSED != 0 {
-            let method = match img.info & BKPIMAGE_COMPRESSED {
-                0x04 => "pglz",
-                0x08 => "LZ4",
-                _ => "zstd",
-            };
-            // ponytail: wal_compression images aren't decompressed.
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "could not restore image at %X/%08X compressed with %s not supported by build, block %d",
+        let (off, len) = (img.hole_off, img.hole_len);
+        let raw = BLCKSZ - len;
+        // matches xlogreader.c RestoreBlockImage
+        let unpacked;
+        let bytes = match img.info & BKPIMAGE_COMPRESSED {
+            0 => Some(&img.bytes),
+            0x04 => {
+                unpacked = types::pglz::decompress(&img.bytes, raw, true);
+                unpacked.as_ref()
+            }
+            0x08 => {
+                unpacked = types::lz4::decompress_safe(&img.bytes, raw);
+                unpacked.as_ref()
+            }
+            _ => {
+                // ponytail: no zstd decoder (it would be a dependency).
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "could not restore image at %X/%08X compressed with %s not supported by build, block %d",
+                    hi(r.lsn),
+                    lo(r.lsn),
+                    "zstd",
+                    b.id as i32
+                ));
+            }
+        }
+        .filter(|u| u.len() == raw)
+        .ok_or_else(|| {
+            error!(
+                sqlstate::DATA_CORRUPTED,
+                "could not decompress image at %X/%08X, block %d",
                 hi(r.lsn),
                 lo(r.lsn),
-                method,
                 b.id as i32
-            ));
-        }
+            )
+        })?;
         let end = r.end;
         let p = self.buffer(b.rel, b.fork, b.blk, true, false)?.unwrap();
-        let (off, len) = (img.hole_off, img.hole_len);
-        p[..off].copy_from_slice(&img.bytes[..off]);
+        p[..off].copy_from_slice(&bytes[..off]);
         p[off..off + len].fill(0);
-        p[off + len..].copy_from_slice(&img.bytes[off..]);
+        p[off + len..].copy_from_slice(&bytes[off..]);
         if !page::is_new(&p[..]) {
             xlog::set_page_lsn(&mut p[..], end);
         }
