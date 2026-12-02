@@ -1134,8 +1134,12 @@ struct Planner<'a, 'g> {
     scan_paths: HashMap<usize, indxpath::ScanPaths>,
     /// Per relation: its output columns and the VIRTUAL ones among them
     /// that its scan computes ([`Planner::virtual_scan`]).
-    virt: HashMap<usize, (Vec<i16>, Vec<(i16, Expr)>)>,
+    virt: HashMap<usize, VirtScan>,
 }
+
+/// A scan's output attnums, and the VIRTUAL columns among them with their
+/// expressions.
+type VirtScan = (Vec<i16>, Vec<(i16, Expr)>);
 
 /// A bit of `eval_const_expressions`: immutable built-in functions and
 /// operators of constants, relabeled constants and ARRAY[...] of
