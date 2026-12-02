@@ -857,6 +857,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: GiST with stock's on-disk format (page layout, split via picksplit, NSN/F_FOLLOW_RIGHT, buffering build or sorted build per stock's choice), insert, index/bitmap scans and ORDER BY distance (KNN) scans with consistent/distance support fns; opclasses for range types, multiranges, geometric types (point/box/polygon/circle), inet, tsvector/tsquery, pg_trgm gist_trgm_ops (siglen); EXCLUDE constraints (`ExclusionConstraint` checking via the index, `conflicting key value violates exclusion constraint "%s"`), and temporal `WITHOUT OVERLAPS` PRIMARY KEY/UNIQUE (needs btree_gist-style equality for scalar columns — check stock 19's built-in support) (~77 regress errors); planner gistcostestimate; EXPLAIN like stock; oracle test vs stock (amcheck gist checks if available).
 - done when: GiST cases of create_index.sql / rangetypes / geometric / tsearch / pg_trgm index sections and core without_overlaps.sql cases match stock.
 
+### P1-114 tid + reg* types, TID scans, pg_get_function_*
+- status: doing (agent p1-tid-reg)
+- deps: P1-6, P1-73
+- owns: crates/types (tid, reg* I/O), crates/query (TID scan nodes, typeio, ruleutils fns)
+- do: `tid` input/output/send/recv, comparison operators + `bttidcmp` (ORDER BY ctid), `currtid`-style fns; TidScan (`WHERE ctid = …`, `= ANY`, `CURRENT OF` already) and TidRangeScan (`ctid > '(1,0)'`) plan nodes with stock's costs/EXPLAIN; regproc/regprocedure/regoper/regoperator/regclass/regtype/regrole/regnamespace/regconfig/regdictionary/regcollation input+output everywhere incl. `to_regproc()` & friends (`utils/adt/regproc.c`, stock's ambiguity/does-not-exist errors); `pg_get_function_result`, `pg_get_function_arguments`, `pg_get_function_identity_arguments`, `pg_get_functiondef` (ruleutils). (~170 regress errors: tid input 76, regproc input 52, pg_get_function_result 44.)
+- done when: `tid.sql`, `tidscan.sql`, `tidrangescan.sql`, `regproc.sql` core cases match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
