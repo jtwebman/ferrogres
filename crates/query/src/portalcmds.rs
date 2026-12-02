@@ -459,7 +459,9 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
     match p {
         Result { child, .. } => child.as_deref().is_some_and(supports_backward),
         Append { children, .. } => children.iter().all(supports_backward),
-        SubqueryScan { child, .. } | Limit { child, .. } => supports_backward(child),
+        SubqueryScan { child, .. } | Limit { child, .. } | LockRows { child, .. } => {
+            supports_backward(child)
+        }
         // btree can scan backward
         SeqScan { .. }
         | IndexScan { .. }
@@ -596,7 +598,9 @@ fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
         | TidScan { relid: r, .. } => *r == relid,
         Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,
         Result { child: Some(c), .. } => search_plan(c, relid),
-        Limit { child, .. } | SubqueryScan { child, .. } => search_plan(child, relid),
+        Limit { child, .. } | LockRows { child, .. } | SubqueryScan { child, .. } => {
+            search_plan(child, relid)
+        }
         _ => false,
     }
 }

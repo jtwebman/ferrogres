@@ -4343,6 +4343,8 @@ fn wal_records_match_stock() {
         "-c",
         "begin; insert into h values (6, 'y'); savepoint a; insert into h values (7, 'z'); release a; commit",
         "-c",
+        "begin; select * from h where a = 2 for update; select * from h where a = 3 for key share; select * from h where a = 3 for share; update h set b = 'drei' where a = 3; commit",
+        "-c",
         "insert into t select g, 'y' from generate_series(12, 800) g",
         "-c",
         "delete from t where a < 5",
@@ -4384,6 +4386,7 @@ fn wal_records_match_stock() {
     }
     assert!(dumps[1].contains("SPLIT_R"), "{}", dumps[1]);
     assert!(dumps[1].contains("Sequence"), "{}", dumps[1]);
+    assert!(dumps[1].contains(" LOCK\n"), "{}", dumps[1]);
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 
@@ -4853,6 +4856,87 @@ fn row_lock_waits() {
     ];
     let (stock, ours) = both(&bin);
     let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}
+
+/// P2-5: SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE: LockRows in
+/// EXPLAIN, a locked row blocks other lockers and updaters until its
+/// transaction ends, NOWAIT fails and SKIP LOCKED skips it, REPEATABLE
+/// READ can't lock a row changed since its snapshot. Same replies as stock.
+#[test]
+fn row_locks() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table fl (id int primary key, v text)")),
+        (0, Run("insert into fl values (1, 'a'), (2, 'b'), (3, 'c')")),
+        (0, Run("explain (costs off) select * from fl for update")),
+        (
+            0,
+            Run("explain (costs off) select v from fl where id < 3 order by v limit 1 for share"),
+        ),
+        (
+            0,
+            Run("explain (costs off) select * from fl for no key update skip locked"),
+        ),
+        (0, Run("explain select * from fl for update")),
+        (0, Run("select count(*) from fl for update")),
+        (0, Run("select distinct v from fl for key share")),
+        (0, Run("select v from fl group by v for no key update")),
+        (0, Run("begin")),
+        (0, Run("select * from fl where id = 1 for update")),
+        (1, Blocks("select * from fl where id = 1 for update")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("select * from fl where id = 2 for no key update")),
+        (
+            1,
+            Run("select * from fl order by id for update skip locked"),
+        ),
+        (1, Run("select * from fl where id = 2 for update nowait")),
+        (1, Run("set lock_timeout = '100ms'")),
+        (1, Run("select * from fl where id = 2 for share")),
+        (1, Run("reset lock_timeout")),
+        (1, Blocks("update fl set v = 'b1' where id = 2")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("update fl set v = 'c1' where id = 3")),
+        (1, Blocks("select * from fl where id = 3 for update")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("delete from fl where id = 3")),
+        (1, Blocks("select * from fl order by id for share")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select * from fl order by id")),
+        (0, Run("update fl set v = 'a2' where id = 1")),
+        (1, Run("select * from fl where id = 1 for update")),
+        (1, Run("rollback")),
+        (0, Run("begin")),
+        (0, Run("select * from fl where id = 1 for share")),
+        (0, Run("select * from fl where id = 1 for update")),
+        (0, Run("update fl set v = 'a3' where id = 1")),
+        (0, Run("select * from fl where id = 1 for update")),
+        (0, Run("commit")),
+        (0, Run("select * from fl order by id")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    if std::env::var("LK_DUMP").is_ok() {
+        eprintln!("{}", b.join("\n"));
+    }
     assert!(
         a.iter().any(|l| l.contains("blocks: true")),
         "{}",

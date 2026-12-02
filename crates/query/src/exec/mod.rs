@@ -267,6 +267,57 @@ impl ExecCx<'_> {
     }
 }
 
+/// nodeLockRows.c `ExecLockRows` for one mark: lock `row`'s row of the
+/// mark's table; `false` drops the row (deleted meanwhile under READ
+/// COMMITTED, locked with SKIP LOCKED, or changed by this command).
+fn lock_row(
+    cx: &ExecCx,
+    m: &crate::nodes::LockMark,
+    loc: storage::RelFileLocator,
+    rel: &str,
+    row: &Row,
+) -> Result<bool> {
+    use parser::ast::{LockClauseStrength as S, LockWaitPolicy as W};
+    use storage::TmFailure;
+    use storage::heapam::LockMode;
+    use storage::lmgr::WaitPolicy;
+    let Some(d) = &row[m.col] else {
+        return Err(error!(sqlstate::INTERNAL_ERROR, "ctid is NULL"));
+    };
+    let tid = types::tid::tid_parts(d.as_bytes());
+    let mode = match m.strength {
+        S::ForUpdate => LockMode::Exclusive,
+        S::ForNoKeyUpdate => LockMode::NoKeyExclusive,
+        S::ForShare => LockMode::Share,
+        _ => LockMode::KeyShare,
+    };
+    let policy = match m.wait {
+        W::Block => WaitPolicy::Block,
+        W::Skip => WaitPolicy::Skip,
+        W::Error => WaitPolicy::Error,
+    };
+    let w = cx.wait(rel);
+    match storage::heapam::lock_tuple(cx.xact, &w, policy, loc, tid, mode)? {
+        Ok(()) => Ok(true),
+        Err(TmFailure::WouldBlock | TmFailure::SelfModified { .. }) => Ok(false),
+        Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => Ok(false),
+        Err(TmFailure::Deleted { .. }) => Err(error!(
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent delete"
+        )),
+        Err(TmFailure::Updated { .. }) if cx.xact_snapshot => Err(error!(
+            sqlstate::T_R_SERIALIZATION_FAILURE,
+            "could not serialize access due to concurrent update"
+        )),
+        // Our own msgid: stock locks the newest version and rechecks the
+        // query's quals on it (EvalPlanQual).
+        Err(_) => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not lock a row updated by a concurrent transaction: READ COMMITTED rechecks are not supported yet"
+        )),
+    }
+}
+
 /// A plan node's run-time state (`PlanState`).
 pub enum Node {
     Result {
@@ -308,6 +359,10 @@ pub enum Node {
         /// Extra sort columns, computed over the child's rows of `width`.
         exprs: Vec<ExprState>,
         width: usize,
+    },
+    LockRows {
+        child: Box<Node>,
+        marks: Vec<(crate::nodes::LockMark, storage::RelFileLocator, String)>,
     },
     Limit {
         child: Box<Node>,
@@ -686,6 +741,25 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             rows: None,
             exprs: quals(exprs, &layout_of(&child.layout()))?,
             width: child.layout().len(),
+        },
+        Plan::LockRows { marks, child } => Node::LockRows {
+            child: Box::new(init(cx, child)?),
+            marks: marks
+                .iter()
+                .map(|m| {
+                    let rel = cat.rel(m.relid).ok_or_else(|| {
+                        error!(
+                            sqlstate::UNDEFINED_TABLE,
+                            "could not open relation with OID %u", m.relid
+                        )
+                    })?;
+                    Ok((
+                        m.clone(),
+                        cat.locator(cx.cluster, m.relid)?,
+                        rel.relname.clone(),
+                    ))
+                })
+                .collect::<Result<_>>()?,
         },
         Plan::Limit {
             offset,
@@ -1317,6 +1391,17 @@ impl<'a> Node {
                 }
                 Ok(rows.as_mut().unwrap().next())
             }
+            Node::LockRows { child, marks } => 'row: loop {
+                let Some(row) = child.next(cx)? else {
+                    break Ok(None);
+                };
+                for (m, loc, name) in marks.iter() {
+                    if !lock_row(cx, m, *loc, name, &row)? {
+                        continue 'row;
+                    }
+                }
+                break Ok(Some(row));
+            },
             Node::Limit {
                 child,
                 offset,

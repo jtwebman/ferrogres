@@ -903,6 +903,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         result_select: None,
         rls_perms: Vec::new(),
         locked: Vec::new(),
+        row_marks: Vec::new(),
     }
 }
 
@@ -1112,10 +1113,37 @@ fn transform_select_stmt(
     {
         agg::parse_check_aggregates(cx, &mut q)?;
     }
+    if let Some(l) = s.locking_clause.first() {
+        // matches src/backend/parser/analyze.c CheckSelectLocking
+        let what = setop::lcs_as_string(l.strength);
+        let not = |id| {
+            Err(PgError::new(
+                errors::Severity::Error,
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                id,
+                errors::args![what],
+            ))
+        };
+        if !q.distinct_clause.is_empty() {
+            return not("%s is not allowed with DISTINCT clause");
+        }
+        if !q.group_clause.is_empty() || !q.grouping_sets.is_empty() {
+            return not("%s is not allowed with GROUP BY clause");
+        }
+        if q.having_qual.is_some() {
+            return not("%s is not allowed with HAVING clause");
+        }
+        if q.has_aggs {
+            return not("%s is not allowed with aggregate functions");
+        }
+        if q.has_window_funcs {
+            return not("%s is not allowed with window functions");
+        }
+    }
     Ok(q)
 }
 
-/// `transformValuesClause`: a bare `VALUES (...), (...)`.
+///`transformValuesClause`: a bare `VALUES (...), (...)`.
 fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Select);

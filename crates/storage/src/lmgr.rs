@@ -25,6 +25,16 @@ pub struct Wait<'a> {
     pub rel: &'a str,
 }
 
+/// `LockWaitPolicy`: what a row lock does when the row is locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitPolicy {
+    Block,
+    /// SKIP LOCKED
+    Skip,
+    /// NOWAIT
+    Error,
+}
+
 /// `XLTW_Oper`: what the waiter was doing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Oper {

@@ -879,7 +879,7 @@ pub struct MergeSupportFunc {
     pub location: Loc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockClauseStrength {
     None,
     ForKeyShare,

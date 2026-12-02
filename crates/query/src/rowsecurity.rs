@@ -166,6 +166,45 @@ pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> 
     out
 }
 
+/// `transformLockingClause` / `applyLockingClause`: the row marks of the
+/// plain relations `locking` names (all with no OF list); a relation named
+/// twice gets the strongest strength and wait policy.
+pub(crate) fn row_marks(
+    q: &Query,
+    locking: &[parser::ast::LockingClause],
+) -> Vec<crate::nodes::RowMark> {
+    use parser::ast::LockWaitPolicy as W;
+    let rank = |w: W| match w {
+        W::Block => 0,
+        W::Skip => 1,
+        W::Error => 2,
+    };
+    let mut out: Vec<crate::nodes::RowMark> = Vec::new();
+    for l in locking {
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let named = l.locked_rels.is_empty()
+                || (l.locked_rels.iter()).any(|rv| rv.relname == rte.eref.aliasname);
+            if !named || !matches!(rte.kind, RteKind::Relation { .. }) {
+                continue;
+            }
+            match out.iter_mut().find(|m| m.rti == i + 1) {
+                Some(m) => {
+                    m.strength = m.strength.max(l.strength);
+                    if rank(l.wait_policy) > rank(m.wait) {
+                        m.wait = l.wait_policy;
+                    }
+                }
+                None => out.push(crate::nodes::RowMark {
+                    rti: i + 1,
+                    strength: l.strength,
+                    wait: l.wait_policy,
+                }),
+            }
+        }
+    }
+    out
+}
+
 /// Policies of `rel` for command `cmd` that apply to `user`
 /// (`get_policies_for_relation`): (permissive, restrictive), each in name
 /// order.

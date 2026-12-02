@@ -22,7 +22,7 @@ use crate::heap::{
     HEAP_XMAX_IS_MULTI, HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY, HEAP_XMAX_SHR_LOCK,
     HEAP_XMIN_COMMITTED, HeapTuple, Tid, TmFailure,
 };
-use crate::lmgr::{Oper, Wait};
+use crate::lmgr::{Oper, Wait, WaitPolicy};
 use crate::page::{self, LP_NORMAL, MAX_HEAP_TUPLE_SIZE, PD_ALL_VISIBLE};
 use crate::xact::{CommandId, Transaction};
 use crate::xlog::{self, Put, Record};
@@ -123,6 +123,18 @@ fn clear_all_visible(
         return Ok((false, None));
     }
     page::set_flags(&mut p[..], flags & !PD_ALL_VISIBLE);
+    Ok((true, vm_clear(pool, c, rel, blk, 3)?))
+}
+
+/// `visibilitymap_clear` of `bits` (1 all-visible, 2 all-frozen) for heap
+/// block `blk`: the map block, if they were set.
+fn vm_clear(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+    bits: u8,
+) -> Result<Option<u32>> {
     // visibilitymap.c: 2 bits per heap block after the page header.
     const PER_PAGE: u32 = (BLCKSZ as u32 - page::HEADER_SIZE as u32) * 4;
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
@@ -130,14 +142,14 @@ fn clear_all_visible(
         let vm = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
         let (b, mask) = (
             &mut vm[page::HEADER_SIZE + rest as usize / 4],
-            3 << ((rest % 4) * 2),
+            bits << ((rest % 4) * 2),
         );
         if *b & mask != 0 {
             *b &= !mask;
-            return Ok((true, Some(map_blk)));
+            return Ok(Some(map_blk));
         }
     }
-    Ok((true, None))
+    Ok(None)
 }
 
 /// Where `put` put a tuple, and what `clear_all_visible` did there.
@@ -196,6 +208,7 @@ fn put_anywhere(
 const XLOG_HEAP_INSERT: u8 = 0x00;
 const XLOG_HEAP_DELETE: u8 = 0x10;
 const XLOG_HEAP_UPDATE: u8 = 0x20;
+const XLOG_HEAP_LOCK: u8 = 0x60;
 const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
 
 /// `compute_infobits`.
@@ -457,6 +470,118 @@ pub fn delete_wait(
     }
     c.buffers.log(&mut pool, &r)?;
     Ok(Ok(()))
+}
+
+/// `heap_lock_tuple` with `LockRows`' flags (minus `follow_updates`'s
+/// locking of newer versions): lock the tuple at `tid` in `mode` for this
+/// transaction, waiting (`policy` Block) for a conflicting holder, skipping
+/// the row (`TmFailure::WouldBlock`) or failing (NOWAIT). `Updated` /
+/// `Deleted` when a committed transaction changed it; `SelfModified` when
+/// this one did, in this command or a later one.
+pub fn lock_tuple(
+    x: &Transaction,
+    w: &Wait,
+    policy: WaitPolicy,
+    rel: RelFileLocator,
+    tid: Tid,
+    mode: LockMode,
+) -> Result<Result<(), TmFailure>> {
+    let c = x.cluster();
+    let cid = x.command_id(true);
+    let mut first = true;
+    loop {
+        let mut pool = c.buffers.lock();
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        let mut t = tuple_on(&p[..], tid)?;
+        let f = match heap::satisfies_update(&t, cid, x)? {
+            Ok(()) => None,
+            Err(f @ TmFailure::SelfModified { .. }) => return Ok(Err(f)),
+            Err(f) => Some(f),
+        };
+        if let Some(f) = f {
+            let (xwait, m, m2) = (t.xmax, t.infomask, t.infomask2);
+            if m & HEAP_XMAX_IS_MULTI != 0 {
+                return Err(heap::multi_unsupported());
+            }
+            let locked_only = heap::xmax_locked_only(m);
+            let lock = m & HEAP_LOCK_MASK;
+            // A lock of ours at least as strong: nothing to do.
+            if std::mem::take(&mut first) && x.is_current(xwait) {
+                let held = match mode {
+                    LockMode::KeyShare => true,
+                    LockMode::Share => lock == HEAP_XMAX_SHR_LOCK || lock == HEAP_XMAX_EXCL_LOCK,
+                    LockMode::NoKeyExclusive => lock == HEAP_XMAX_EXCL_LOCK,
+                    LockMode::Exclusive => {
+                        lock == HEAP_XMAX_EXCL_LOCK && m2 & HEAP_KEYS_UPDATED != 0
+                    }
+                };
+                if held {
+                    return Ok(Ok(()));
+                }
+            }
+            let require_sleep = match mode {
+                // ponytail: no heap_lock_updated_tuple for an in-progress
+                // update that leaves the key alone.
+                LockMode::KeyShare => m2 & HEAP_KEYS_UPDATED != 0,
+                LockMode::Share => !locked_only || lock == HEAP_XMAX_EXCL_LOCK,
+                LockMode::NoKeyExclusive => lock != HEAP_XMAX_KEYSHR_LOCK,
+                LockMode::Exclusive => true,
+            } && !x.is_current(xwait);
+            if require_sleep {
+                if matches!(f, TmFailure::Updated { .. } | TmFailure::Deleted { .. }) {
+                    return Ok(Err(f));
+                }
+                if c.xid_in_progress(xwait) {
+                    match policy {
+                        WaitPolicy::Block => {
+                            drop(pool);
+                            c.xact_wait(xwait, w, Oper::Lock, tid)?;
+                        }
+                        WaitPolicy::Skip => return Ok(Err(TmFailure::WouldBlock)),
+                        WaitPolicy::Error => {
+                            return Err(error!(
+                                sqlstate::LOCK_NOT_AVAILABLE,
+                                "could not obtain lock on row in relation \"%s\"", w.rel
+                            ));
+                        }
+                    }
+                }
+                continue; // l3: look again
+            }
+        }
+        let xid = x.xid()?;
+        let (xmax, nm, nm2) =
+            compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, false)?;
+        t.infomask = t.infomask & !HEAP_XMAX_BITS | nm;
+        t.infomask2 = t.infomask2 & !HEAP_KEYS_UPDATED | nm2;
+        if heap::xmax_locked_only(nm) {
+            t.infomask2 &= !HEAP_HOT_UPDATED;
+            t.ctid = tid;
+        }
+        t.xmax = xmax;
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        store_header(&mut p[..], &t);
+        let all_visible = page::header(&p[..]).flags & PD_ALL_VISIBLE != 0;
+        let vm = if all_visible {
+            vm_clear(&mut pool, c, rel, tid.0, 2)?
+        } else {
+            None
+        };
+        let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_LOCK, xid);
+        r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+        // xl_heap_lock: xmax, offnum, infobits_set, flags
+        // (XLH_LOCK_ALL_FROZEN_CLEARED)
+        (r.main)
+            .u32(xmax)
+            .u16(tid.1)
+            .u8(infobits(nm, t.infomask2))
+            .u8(vm.is_some() as u8);
+        if let Some(vm) = vm {
+            r.block(1, rel, Fork::Vm, vm, 0);
+        }
+        c.buffers.log(&mut pool, &r)?;
+        return Ok(Ok(()));
+    }
 }
 
 /// `heap_update` (never HOT): write the new version, on the same page if

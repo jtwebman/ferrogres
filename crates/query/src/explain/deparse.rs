@@ -63,6 +63,7 @@ pub(super) fn same_level_children(p: &Plan) -> Vec<&Plan> {
         Plan::Unique { child, .. }
         | Plan::Sort { child, .. }
         | Plan::Limit { child, .. }
+        | Plan::LockRows { child, .. }
         | Plan::Agg { child, .. }
         | Plan::WindowAgg { child, .. }
         | Plan::ModifyTable { child, .. } => vec![child],
@@ -119,9 +120,10 @@ pub(super) fn out_col(p: &Plan, i: usize, lvl: usize) -> Option<Col<'_>> {
                 lvl,
             })
         }
-        Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
-            out_col(child, i, lvl)
-        }
+        Plan::Sort { child, .. }
+        | Plan::Limit { child, .. }
+        | Plan::LockRows { child, .. }
+        | Plan::Unique { child, .. } => out_col(child, i, lvl),
         // hashed DISTINCT
         Plan::Agg { layout, child, .. } if layout.is_empty() => out_col(child, i, lvl),
         // An inheritance parent's Append returns the parent's columns

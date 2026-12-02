@@ -942,6 +942,28 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         q.target_list.splice(at..at, marks);
         renumber_junk(&mut q.target_list);
     }
+    // preprocess_rowmarks + preprocess_targetlist: SELECT ... FOR UPDATE
+    // reads each locked row's ctid. ponytail: plain tables only (no
+    // inheritance children, views or subqueries in FROM).
+    if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
+        let cat = g.cat;
+        q.row_marks.retain(|m| {
+            matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relkind: b'r', relid, inh, .. }
+                if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
+        });
+        for (i, m) in q.row_marks.iter().enumerate() {
+            q.target_list.push(TargetEntry {
+                expr: crate::analyze::var(m.rti, -1, crate::exec::typeio::oid::TID, -1, 0),
+                resno: 0,
+                resname: Some(format!("ctid{}", i + 1)),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            });
+        }
+        renumber_junk(&mut q.target_list);
+    }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
     for e in q.rtable.iter_mut().flat_map(|r| &mut r.security_quals) {
@@ -1919,7 +1941,9 @@ fn has_pathkeys(mut p: &Plan) -> bool {
             }
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
-            Plan::Limit { child, .. } | Plan::Unique { child, .. } => child,
+            Plan::Limit { child, .. }
+            | Plan::LockRows { child, .. }
+            | Plan::Unique { child, .. } => child,
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
             _ => return false,
         }
@@ -1963,6 +1987,7 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
                 }
             }
             Plan::Limit { child, .. }
+            | Plan::LockRows { child, .. }
             | Plan::Unique { child, .. }
             | Plan::WindowAgg { child, .. } => child,
             Plan::Result { child: Some(c), .. } | Plan::ProjectSet { child: Some(c), .. } => c,
@@ -2507,6 +2532,29 @@ impl Planner<'_, '_> {
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
+                    child: Box::new(plan),
+                };
+            }
+            if !q.row_marks.is_empty() {
+                // create_lockrows_path, under the LIMIT
+                let marks = (q.row_marks.iter().enumerate())
+                    .map(|(i, m)| {
+                        let name = format!("ctid{}", i + 1);
+                        LockMark {
+                            relid: match q.rtable[m.rti - 1].kind {
+                                RteKind::Relation { relid, .. } => relid,
+                                _ => 0,
+                            },
+                            col: (q.target_list.iter())
+                                .position(|t| t.resjunk && t.resname.as_deref() == Some(&name))
+                                .unwrap(),
+                            strength: m.strength,
+                            wait: m.wait,
+                        }
+                    })
+                    .collect();
+                plan = Plan::LockRows {
+                    marks,
                     child: Box::new(plan),
                 };
             }

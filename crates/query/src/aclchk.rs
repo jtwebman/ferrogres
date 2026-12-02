@@ -229,6 +229,7 @@ pub fn gather(q: &Query, out: &mut Perms) {
 pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
     if let Some(Stmt::Select(s)) = stmt {
         q.locked = crate::rowsecurity::locked_rels(q, &s.locking_clause);
+        q.row_marks = crate::rowsecurity::row_marks(q, &s.locking_clause);
     }
     let inserted: Option<BTreeSet<i16>> = match stmt {
         Some(Stmt::Merge(m)) => {
