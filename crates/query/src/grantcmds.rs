@@ -27,11 +27,13 @@ use std::collections::HashMap;
 use storage::Oid;
 
 pub fn handles(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Grant(g) if g.targtype != GrantTargetType::Defaults)
+    matches!(stmt, Stmt::AlterDefaultPrivileges(_))
+        || matches!(stmt, Stmt::Grant(g) if g.targtype != GrantTargetType::Defaults)
 }
 
 pub fn tag(stmt: &Stmt) -> &'static str {
     match stmt {
+        Stmt::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
         Stmt::Grant(g) if g.is_grant => "GRANT",
         _ => "REVOKE",
     }
@@ -115,7 +117,7 @@ fn privilege_name(p: AclMode) -> &'static str {
     }
 }
 
-fn rv_relid(cx: &Cx, rv: &parser::ast::RangeVar) -> Result<Oid> {
+pub(crate) fn rv_relid(cx: &Cx, rv: &parser::ast::RangeVar) -> Result<Oid> {
     match cx.cat.range_var_get_relid(
         cx.sp,
         rv.catalogname.as_deref(),
@@ -758,6 +760,9 @@ fn object_name(cat: &CatalogSnapshot, classid: Oid, objid: Oid) -> String {
 
 /// `ExecuteGrantStmt`: GRANT and REVOKE on objects.
 pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if let Stmt::AlterDefaultPrivileges(a) = stmt {
+        return alter_default_privileges(sql, a, ctx);
+    }
     let Stmt::Grant(g) = stmt else { unreachable!() };
     if ctx.read_only {
         return Err(error!(
@@ -1009,4 +1014,344 @@ pub(crate) fn revoke_role_from_objects(
     }
     let pending: Vec<_> = gr.pending.into_iter().collect();
     Ok(ctx.catalog.with_acls(pending))
+}
+
+/// `ExecAlterDefaultPrivilegesStmt`.
+fn alter_default_privileges(
+    sql: &str,
+    stmt: &parser::ast::AlterDefaultPrivilegesStmt,
+    ctx: &QueryCtx,
+) -> Result<UtilityResult> {
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction", "ALTER DEFAULT PRIVILEGES"
+        ));
+    }
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+        warnings: Default::default(),
+    };
+    let action = &stmt.action;
+    let (mut roles, mut schemas) = (None, None);
+    for d in &stmt.options {
+        let slot = match d.defname.as_str() {
+            "schemas" => &mut schemas,
+            "roles" => &mut roles,
+            n => {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "option \"%s\" not recognized", n
+                ));
+            }
+        };
+        if slot.is_some() {
+            return Err(cx.pos(
+                error!(sqlstate::SYNTAX_ERROR, "conflicting or redundant options"),
+                d.location,
+            ));
+        }
+        *slot = Some(d);
+    }
+    let list = |d: Option<&parser::ast::DefElem>| match d.and_then(|d| d.arg.as_ref()) {
+        Some(Node::List(l)) => l.clone(),
+        _ => Vec::new(),
+    };
+    let (rolespecs, nspnames) = (list(roles), list(schemas));
+    let mut grantees = Vec::new();
+    for r in &action.grantees {
+        grantees.push(match r.roletype {
+            RoleSpecType::Public => ACL_ID_PUBLIC,
+            _ => rolespec_oid(ctx, r, false)?,
+        });
+    }
+    let (all_rights, what, kind, objtype) = match action.objtype {
+        ObjectType::Table => (ACL_ALL_RIGHTS_RELATION, "relation", AclKind::Table, b'r'),
+        ObjectType::Sequence => (ACL_ALL_RIGHTS_SEQUENCE, "sequence", AclKind::Sequence, b'S'),
+        ObjectType::Function => (ACL_ALL_RIGHTS_FUNCTION, "function", AclKind::Function, b'f'),
+        ObjectType::Type => (ACL_ALL_RIGHTS_TYPE, "type", AclKind::Type, b'T'),
+        ObjectType::Schema => (ACL_ALL_RIGHTS_SCHEMA, "schema", AclKind::Schema, b'n'),
+        _ => (
+            catalog::ACL_SELECT | catalog::ACL_UPDATE,
+            "large object",
+            AclKind::LargeObject,
+            b'L',
+        ),
+    };
+    let all_privs = action.privileges.is_empty();
+    let mut privileges: AclMode = 0;
+    for p in &action.privileges {
+        if !p.cols.is_empty() {
+            return Err(error!(
+                sqlstate::INVALID_GRANT_OPERATION,
+                "default privileges cannot be set for columns"
+            ));
+        }
+        let Some(name) = &p.priv_name else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "AccessPriv node must specify privilege"
+            ));
+        };
+        let m = privilege_mask(name)?;
+        if m & !all_rights != 0 {
+            let pn = privilege_name(m);
+            return Err(match what {
+                "relation" => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for relation", pn
+                ),
+                "sequence" => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for sequence", pn
+                ),
+                "function" => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for function", pn
+                ),
+                "type" => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for type", pn
+                ),
+                "schema" => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for schema", pn
+                ),
+                _ => error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "invalid privilege type %s for large object", pn
+                ),
+            });
+        }
+        privileges |= m;
+    }
+    if all_privs {
+        privileges = all_rights;
+    }
+    let behavior = if action.behavior == DropBehavior::Cascade {
+        Behavior::Cascade
+    } else {
+        Behavior::Restrict
+    };
+    // the role OIDs (checked up front), then each schema
+    let mut role_ids = Vec::new();
+    if rolespecs.is_empty() {
+        role_ids.push(ctx.role);
+    }
+    for r in &rolespecs {
+        let Node::RoleSpec(rs) = r else { continue };
+        let id = rolespec_oid(ctx, rs, false)?;
+        if !ctx.catalog.has_privs_of_role(ctx.role, id) {
+            return Err(error!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied to change default privileges"
+            ));
+        }
+        role_ids.push(id);
+    }
+    let mut cur: Option<CatalogSnapshot> = None;
+    let mut notices = Vec::new();
+    let x = ctx.xact;
+    for role in role_ids {
+        let mut nsps = Vec::new();
+        if nspnames.is_empty() {
+            nsps.push(0);
+        }
+        for n in &nspnames {
+            let s = node_string(n);
+            nsps.push(
+                cur.as_ref()
+                    .unwrap_or(ctx.catalog)
+                    .get_namespace_oid(s, false)?
+                    .unwrap(),
+            );
+        }
+        for nsp in nsps {
+            if nsp != 0 && matches!(action.objtype, ObjectType::Schema | ObjectType::Largeobject) {
+                return Err(error!(
+                    sqlstate::INVALID_GRANT_OPERATION,
+                    "cannot use IN SCHEMA clause when using %s",
+                    if action.objtype == ObjectType::Schema {
+                        "GRANT/REVOKE ON SCHEMAS"
+                    } else {
+                        "GRANT/REVOKE ON LARGE OBJECTS"
+                    }
+                ));
+            }
+            let c = cur.as_ref().unwrap_or(ctx.catalog);
+            let d = DefAcl {
+                role,
+                nsp,
+                objtype,
+                kind,
+                is_grant: action.is_grant,
+                grant_option: action.grant_option,
+                behavior,
+                grantees: &grantees,
+                privileges,
+            };
+            if let Some(n) = set_default_acl(&cx, ctx, c, &d, &mut notices)? {
+                cur = Some(n);
+            }
+            x.command_counter_increment()?;
+        }
+    }
+    Ok(UtilityResult {
+        tag: "ALTER DEFAULT PRIVILEGES".into(),
+        catalog: cur,
+        notices,
+        rows: None,
+    })
+}
+
+/// `performDeletion` of one pg_default_acl row.
+fn delete_default_acl(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    cur: &CatalogSnapshot,
+    id: Oid,
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let cx2 = Cx {
+        cat: cur,
+        sp: cx.sp,
+        dt: cx.dt,
+        sql: cx.sql,
+        params: None,
+        warnings: Default::default(),
+    };
+    crate::typecmds::perform_deletion(
+        &cx2,
+        ctx,
+        &[(catalog::PG_DEFAULT_ACL, id, 0)],
+        false,
+        notices,
+    )
+}
+
+/// `getObjectDescription` of a pg_default_acl row.
+pub(crate) fn describe_default_acl(cat: &CatalogSnapshot, id: Oid) -> errors::Msg {
+    use errors::{Msg, args};
+    let Some(d) = cat.rows.default_acl.iter().find(|d| d.oid == id) else {
+        return Msg::new("default privileges");
+    };
+    let role = cat.role_name(d.defaclrole);
+    let nsp = (d.defaclnamespace != 0).then(|| {
+        cat.namespace(d.defaclnamespace)
+            .map_or(String::new(), |n| n.nspname.clone())
+    });
+    let id = match (d.defaclobjtype, nsp.is_some()) {
+        (b'r', true) => "default privileges on new relations belonging to role %s in schema %s",
+        (b'r', false) => "default privileges on new relations belonging to role %s",
+        (b'S', true) => "default privileges on new sequences belonging to role %s in schema %s",
+        (b'S', false) => "default privileges on new sequences belonging to role %s",
+        (b'f', true) => "default privileges on new functions belonging to role %s in schema %s",
+        (b'f', false) => "default privileges on new functions belonging to role %s",
+        (b'T', true) => "default privileges on new types belonging to role %s in schema %s",
+        (b'T', false) => "default privileges on new types belonging to role %s",
+        (b'n', _) => "default privileges on new schemas belonging to role %s",
+        (b'L', _) => "default privileges on new large objects belonging to role %s",
+        (_, true) => "default privileges belonging to role %s in schema %s",
+        (_, false) => "default privileges belonging to role %s",
+    };
+    Msg {
+        id,
+        args: match nsp {
+            Some(n) if !matches!(d.defaclobjtype, b'n' | b'L') => args![role, n],
+            _ => args![role],
+        },
+    }
+}
+
+/// `InternalDefaultACL`.
+struct DefAcl<'a> {
+    role: Oid,
+    nsp: Oid,
+    objtype: u8,
+    kind: AclKind,
+    is_grant: bool,
+    grant_option: bool,
+    behavior: Behavior,
+    grantees: &'a [Oid],
+    privileges: AclMode,
+}
+
+/// `SetDefaultACL`: the catalogs with the row changed, `None` if it
+/// stays as it was.
+fn set_default_acl(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    c: &CatalogSnapshot,
+    d: &DefAcl,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    // global entries replace the built-in default, others add to it
+    let mut def = if d.nsp == 0 {
+        acl_default(d.kind, d.role)
+    } else {
+        Vec::new()
+    };
+    let existing = c.default_acl_row(d.role, d.nsp, d.objtype).map(|r| r.oid);
+    let old = existing.and_then(|id| c.acl(catalog::PG_DEFAULT_ACL, id, 0).cloned());
+    let start = old.clone().unwrap_or_else(|| def.clone());
+    let mut new = c.merge_acl_with_grant(
+        &start,
+        d.is_grant,
+        d.grant_option,
+        d.behavior,
+        d.grantees,
+        d.privileges,
+        d.role,
+        d.role,
+    )?;
+    catalog::aclitemsort(&mut new);
+    catalog::aclitemsort(&mut def);
+    let out = if new == def {
+        match existing {
+            Some(id) => Some(delete_default_acl(cx, ctx, c, id, notices)?),
+            None => None,
+        }
+    } else {
+        Some(c.defacl_put(ctx.xact, d.role, d.nsp, d.objtype, &new, old.as_ref())?)
+    };
+    ctx.xact.command_counter_increment()?;
+    Ok(out)
+}
+
+/// `RemoveRoleFromObjectACL` for a pg_default_acl row.
+pub(crate) fn remove_role_from_default_acl(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    c: &CatalogSnapshot,
+    role: Oid,
+    id: Oid,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let Some(r) = c.rows.default_acl.iter().find(|r| r.oid == id) else {
+        return Ok(None);
+    };
+    let (kind, all) = match r.defaclobjtype {
+        b'r' => (AclKind::Table, ACL_ALL_RIGHTS_RELATION),
+        b'S' => (AclKind::Sequence, ACL_ALL_RIGHTS_SEQUENCE),
+        b'f' => (AclKind::Function, ACL_ALL_RIGHTS_FUNCTION),
+        b'T' => (AclKind::Type, ACL_ALL_RIGHTS_TYPE),
+        b'n' => (AclKind::Schema, ACL_ALL_RIGHTS_SCHEMA),
+        _ => (AclKind::LargeObject, AclKind::LargeObject.all_rights()),
+    };
+    let d = DefAcl {
+        role: r.defaclrole,
+        nsp: r.defaclnamespace,
+        objtype: r.defaclobjtype,
+        kind,
+        is_grant: false,
+        grant_option: false,
+        behavior: Behavior::Cascade,
+        grantees: &[role],
+        privileges: all,
+    };
+    set_default_acl(cx, ctx, c, &d, notices)
 }

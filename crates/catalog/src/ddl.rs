@@ -25,7 +25,7 @@
 //! error instead of being renamed (`moveArrayTypeName`).
 
 use crate::rows::make_array;
-use crate::{CatalogSnapshot, PG_CATALOG_NAMESPACE, Row};
+use crate::{AclKind, CatalogSnapshot, PG_CATALOG_NAMESPACE, Row};
 use errors::{Arg, Msg, Result, args, error, sqlstate};
 use std::collections::HashSet;
 use storage::xact::FIRST_NORMAL_OBJECT_ID;
@@ -488,6 +488,14 @@ pub(crate) struct ClassRow<'a> {
     pub(crate) persistence: u8,
     pub(crate) options: Option<Datum>,
     pub(crate) tablespace: Oid,
+}
+
+/// `vals` with column `col` set to `v`.
+pub(crate) fn with_col(mut vals: Vals, col: &str, v: Option<Datum>) -> Vals {
+    for e in vals.iter_mut().filter(|e| e.0 == col) {
+        e.1 = v.clone();
+    }
+    vals
 }
 
 pub(crate) fn class_vals(c: &ClassRow) -> Vals {
@@ -1031,30 +1039,40 @@ impl CatalogSnapshot {
         w.depend((PG_TYPE, array_oid, 0), (PG_TYPE, type_oid, 0), b'i')?;
 
         // pg_class
-        rows.class.push(w.insert_row(class_vals(&ClassRow {
-            oid: relid,
-            name: relname,
-            namespace: def.namespace,
-            reltype: type_oid,
-            owner: def.owner,
-            am: if stored { HEAP_AM } else { 0 },
-            pages: 0,
-            tuples: -1.0,
-            toastrelid: toast_oid,
-            hasindex: false,
-            kind,
-            natts: atts.len() as i16,
-            replident: if matches!(kind, b'r' | b'm' | b'p') {
-                b'd'
-            } else {
-                b'n'
-            },
-            frozenxid: if stored { recent_xmin } else { 0 },
-            minmxid: if stored { minmxid } else { 0 },
-            persistence,
-            options: text_array(&def.options),
-            tablespace: def.tablespace,
-        }))?);
+        let (relacl, new_acl) = if matches!(kind, b'r' | b'v' | b'm' | b'p' | b'f') {
+            self.new_object_acl(AclKind::Table, b'r', def.owner, def.namespace)
+        } else {
+            (None, None)
+        };
+        rows.class.push(w.insert_row(with_col(
+            class_vals(&ClassRow {
+                oid: relid,
+                name: relname,
+                namespace: def.namespace,
+                reltype: type_oid,
+                owner: def.owner,
+                am: if stored { HEAP_AM } else { 0 },
+                pages: 0,
+                tuples: -1.0,
+                toastrelid: toast_oid,
+                hasindex: false,
+                kind,
+                natts: atts.len() as i16,
+                replident: if matches!(kind, b'r' | b'm' | b'p') {
+                    b'd'
+                } else {
+                    b'n'
+                },
+                frozenxid: if stored { recent_xmin } else { 0 },
+                minmxid: if stored { minmxid } else { 0 },
+                persistence,
+                options: text_array(&def.options),
+                tablespace: def.tablespace,
+            }),
+            "relacl",
+            relacl,
+        ))?);
+        self.record_new_acl(x, &mut rows, PG_CLASS, relid, def.owner, &new_acl)?;
 
         // pg_attribute: user columns (with the attribute version), then the
         // system columns.

@@ -37,12 +37,14 @@ impl CatalogSnapshot {
         let w = Writer { snap: self, x };
         let id = self.new_oid(x, |o| self.namespace(o).is_some())?;
         let mut rows = self.rows.clone();
+        let (nspacl, new_acl) = self.new_object_acl(crate::AclKind::Schema, b'n', owner, 0);
         rows.namespace.push(w.insert_row(vec![
             ("oid", oid(id)),
             ("nspname", name(nspname)),
             ("nspowner", oid(owner)),
-            ("nspacl", None),
+            ("nspacl", nspacl),
         ])?);
+        self.record_new_acl(x, &mut rows, PG_NAMESPACE, id, owner, &new_acl)?;
         if owner != BOOTSTRAP_SUPERUSERID && !is_pinned(PG_AUTHID, owner) {
             w.insert(
                 PG_SHDEPEND,

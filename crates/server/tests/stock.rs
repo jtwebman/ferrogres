@@ -3868,3 +3868,34 @@ fn pubsub_catalog() {
 fn pubsub_psql() {
     psql_file("pubsub_psql.sql", "List of publications");
 }
+
+/// `sql/default_privs.sql` (P1-113: ALTER DEFAULT PRIVILEGES, defaults at CREATE
+/// time, DROP OWNED, dependencies).
+#[test]
+fn default_privs() {
+    difftest_file(
+        "default_privs.sql",
+        include_str!("sql/default_privs.sql"),
+        90,
+    );
+}
+
+/// `sql/default_privs_psql.sql`: `\ddp`.
+#[test]
+fn default_privs_psql() {
+    psql_file("default_privs_psql.sql", "Default access privileges");
+}
+
+/// `sql/lock.sql` (P1-113: LOCK TABLE modes, permissions, views and
+/// inheritance children; single-session `pg_locks`).
+#[test]
+fn lock() {
+    difftest_file("lock.sql", include_str!("sql/lock.sql"), 100);
+}
+
+/// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
+/// toast tables, indisclustered, permissions, expression indexes, errors).
+#[test]
+fn cluster() {
+    difftest_file("cluster.sql", include_str!("sql/cluster.sql"), 150);
+}

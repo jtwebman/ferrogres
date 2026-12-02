@@ -1477,7 +1477,7 @@ pub(crate) fn build_index(
     Ok(snap)
 }
 
-fn ctx_check_cancel(ctx: &QueryCtx) -> Result<()> {
+pub(crate) fn ctx_check_cancel(ctx: &QueryCtx) -> Result<()> {
     if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(error!(
             sqlstate::QUERY_CANCELED,

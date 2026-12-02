@@ -842,6 +842,7 @@ impl St<'_, '_> {
             catalog::PG_EVENT_TRIGGER => {
                 format!("event trigger {}", cat.event_trigger(objid)?.evtname)
             }
+            catalog::PG_DEFAULT_ACL => crate::grantcmds::describe_default_acl(cat, objid).render(),
             catalog::PG_PUBLICATION => {
                 format!("publication {}", cat.publication_by_oid(objid)?.pubname)
             }
@@ -1326,6 +1327,7 @@ impl St<'_, '_> {
                         | catalog::PG_USER_MAPPING
                         | catalog::PG_EVENT_TRIGGER
                         | catalog::PG_NAMESPACE_RELID
+                        | catalog::PG_DEFAULT_ACL
                         | catalog::PG_PUBLICATION),
                     ) => {
                         if !foreign.contains(&(c, d.2, 0)) {
@@ -1341,6 +1343,32 @@ impl St<'_, '_> {
                         ));
                     }
                     _ => {}
+                }
+            }
+            let (defs, targets): (Vec<_>, Vec<_>) = targets
+                .into_iter()
+                .partition(|t| t.0 == catalog::PG_DEFAULT_ACL);
+            for (_, id) in defs {
+                let cx = Cx {
+                    cat: self.cat(),
+                    sp: self.ctx.search_path,
+                    dt: self.ctx.dt,
+                    sql: self.cx.sql,
+                    params: None,
+                    warnings: Default::default(),
+                };
+                let mut n = Vec::new();
+                let snap = crate::grantcmds::remove_role_from_default_acl(
+                    &cx,
+                    self.ctx,
+                    self.cat(),
+                    r,
+                    id,
+                    &mut n,
+                )?;
+                self.notices.extend(n);
+                if let Some(snap) = snap {
+                    self.cur = Some(snap);
                 }
             }
             if !targets.is_empty() {

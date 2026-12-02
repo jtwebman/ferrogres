@@ -1,0 +1,664 @@
+//! CLUSTER, REPACK and VACUUM FULL (src/backend/commands/repack.c
+//! `ExecRepack`, `cluster_rel`, `rebuild_relation`, `copy_table_data`).
+//!
+//! The visible rows are copied, in index order for CLUSTER and REPACK USING
+//! INDEX and in heap order otherwise, into a new relfilenode (and a new
+//! TOAST table) by the same catalog machinery as ALTER TABLE's rewrite;
+//! then the indexes are rebuilt.
+// ponytail: only what the current snapshot sees is copied (stock keeps
+// recently dead versions for older snapshots); no VERBOSE report (its
+// plan and CPU numbers can't match); everything of a multi-table command
+// runs in the one transaction (stock commits per table); no CONCURRENTLY.
+
+use crate::QueryCtx;
+use crate::aclchk::{aclcheck_error, relkind_objtype};
+use crate::analyze::Cx;
+use crate::exec::expr::Row;
+use crate::utility::UtilityResult;
+use catalog::{CatalogSnapshot, MaskHow};
+use errors::{PgError, Result, error, report, sqlstate};
+use parser::ast::{self, RepackCommand, RepackStmt, Stmt};
+use storage::nbtree::scan::BtScan;
+use storage::{Oid, heapam};
+
+const BTREE_AM_OID: Oid = 403;
+const FIRST_UNPINNED_OBJECT_ID: Oid = 12000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cmd {
+    Cluster,
+    Repack,
+    VacuumFull,
+}
+
+impl Cmd {
+    /// `RepackCommandAsString`.
+    fn name(self) -> &'static str {
+        match self {
+            Cmd::Cluster => "CLUSTER",
+            Cmd::Repack => "REPACK",
+            Cmd::VacuumFull => "VACUUM",
+        }
+    }
+}
+
+pub fn handles(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Repack(_))
+}
+
+fn cmd_of(s: &RepackStmt) -> Cmd {
+    match s.command {
+        RepackCommand::Cluster => Cmd::Cluster,
+        _ => Cmd::Repack,
+    }
+}
+
+fn option_true(s: &RepackStmt, name: &str) -> bool {
+    s.params
+        .iter()
+        .any(|p| p.defname == name && crate::copy::def_bool(p).unwrap_or(false))
+}
+
+/// The `PreventInTransactionBlock` name of a statement that must run
+/// outside a transaction block: REPACK (ANALYZE), and the commands that
+/// handle several tables (no table named, or a partitioned one).
+pub(crate) fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str> {
+    let Stmt::Repack(s) = stmt else { return None };
+    let cmd = cmd_of(s);
+    if cmd == Cmd::Repack && option_true(s, "analyze") {
+        return Some("REPACK (ANALYZE)");
+    }
+    match &s.relation {
+        None => Some(cmd.name()),
+        Some(r) => {
+            let rv = &r.relation;
+            let partitioned = cat.rows.class.iter().any(|c| {
+                c.relkind == b'p'
+                    && c.relname == rv.relname
+                    && rv.schemaname.as_ref().is_none_or(|n| {
+                        cat.namespace(c.relnamespace)
+                            .is_some_and(|ns| ns.nspname == *n)
+                    })
+            });
+            partitioned.then_some(cmd.name())
+        }
+    }
+}
+
+fn is_catalog(relid: Oid) -> bool {
+    relid < FIRST_UNPINNED_OBJECT_ID
+}
+
+/// `repack_is_permitted_for_relation`: the WARNING, if not.
+fn permitted(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    cmd: Cmd,
+    relid: Oid,
+    notices: &mut Vec<PgError>,
+) -> bool {
+    if cat.rel(relid).is_none() {
+        return false;
+    }
+    if cat.pg_class_aclmask(relid, ctx.role, catalog::ACL_MAINTAIN, MaskHow::Any) != 0 {
+        return true;
+    }
+    notices.push(report!(
+        Warning,
+        sqlstate::WARNING,
+        "permission denied to execute %s on \"%s\", skipping it",
+        cmd.name(),
+        cat.rel(relid).map_or("", |r| r.relname.as_str())
+    ));
+    false
+}
+
+/// `check_index_is_clusterable`.
+fn check_index_is_clusterable(cat: &CatalogSnapshot, relid: Oid, index: Oid) -> Result<()> {
+    let heap = cat.rel(relid).unwrap();
+    let ixrel = cat.rel(index).unwrap();
+    let ind = match cat.index(index) {
+        Some(i) if i.indrelid == relid => i,
+        _ => {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not an index for table \"%s\"",
+                ixrel.relname.as_str(),
+                heap.relname.as_str()
+            ));
+        }
+    };
+    if ixrel.relam != BTREE_AM_OID {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot cluster on index \"%s\" because access method does not support clustering",
+            ixrel.relname.as_str()
+        ));
+    }
+    if ind.indpred.is_some() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot cluster on partial index \"%s\"",
+            ixrel.relname.as_str()
+        ));
+    }
+    if !ind.indisvalid {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot cluster on invalid index \"%s\"",
+            ixrel.relname.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// `determine_clustered_index`: 0 for none.
+fn determine_clustered_index(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    usingindex: bool,
+    indexname: Option<&str>,
+) -> Result<Oid> {
+    let rel = cat.rel(relid).unwrap();
+    match indexname {
+        None if usingindex => {
+            let mut ixs: Vec<_> = cat.indexes_of(relid).collect();
+            ixs.sort_by_key(|i| i.indexrelid);
+            match ixs.iter().find(|i| i.indisclustered) {
+                Some(i) => Ok(i.indexrelid),
+                None => Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "there is no previously clustered index for table \"%s\"",
+                    rel.relname.as_str()
+                )),
+            }
+        }
+        Some(n) => match cat.rel_by_name(n, rel.relnamespace) {
+            Some(r) => Ok(r.oid),
+            None => Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "index \"%s\" for table \"%s\" does not exist",
+                n,
+                rel.relname.as_str()
+            )),
+        },
+        None => Ok(0),
+    }
+}
+
+/// `check_index_requirements`.
+fn check_index_requirements(cat: &CatalogSnapshot, cmd: Cmd, relid: Oid) -> Result<()> {
+    let mut bad: Vec<_> = cat
+        .indexes_of(relid)
+        .filter(|i| !i.indisvalid)
+        .map(|i| i.indexrelid)
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    bad.sort_unstable();
+    let names: Vec<String> = bad
+        .iter()
+        .map(|&i| format!("\"{}\"", cat.rel(i).map_or("", |r| r.relname.as_str())))
+        .collect();
+    let e = error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "cannot execute %s on relation \"%s\"",
+        cmd.name(),
+        cat.rel(relid).map_or("", |r| r.relname.as_str())
+    );
+    let names = names.join(", ");
+    let e = if bad.len() == 1 {
+        e.detail(
+            "An invalid index cannot be processed correctly: %s.",
+            errors::args![names],
+        )
+    } else {
+        e.detail(
+            "Some invalid indexes cannot be processed correctly: %s.",
+            errors::args![names],
+        )
+    };
+    Err(e.hint("Use DROP INDEX or REINDEX.", errors::args![]))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Recheck {
+    on: bool,
+    isclustered: bool,
+}
+
+/// `cluster_rel`: the catalogs after, `None` if nothing changed.
+fn cluster_rel(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    cmd: Cmd,
+    relid: Oid,
+    index: Oid,
+    recheck: Recheck,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    if cmd == Cmd::Repack {
+        check_index_requirements(cat, cmd, relid)?;
+    }
+    let rel = cat.rel(relid).unwrap();
+    if recheck.on {
+        if !permitted(cat, ctx, cmd, relid, notices) {
+            return Ok(None);
+        }
+        if crate::tablecmds::others_temp(cat, ctx, relid) {
+            return Ok(None);
+        }
+        if index != 0 {
+            if cat.rel(index).is_none() {
+                return Ok(None);
+            }
+            if recheck.isclustered && !cat.index(index).is_some_and(|i| i.indisclustered) {
+                return Ok(None);
+            }
+        }
+    }
+    if index != 0 && rel.relisshared {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot execute %s on a shared catalog",
+            if cmd == Cmd::Repack {
+                "REPACK ... USING INDEX"
+            } else {
+                "CLUSTER"
+            }
+        )
+        .detail(
+            "Marking an index as clustered on a shared catalog would only take effect in the current database.",
+            errors::args![],
+        ));
+    }
+    if crate::tablecmds::others_temp(cat, ctx, relid) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot execute %s on temporary tables of other sessions",
+            cmd.name()
+        ));
+    }
+    crate::trigger::check_not_in_use(ctx, relid, cmd.name())?;
+    if index != 0 {
+        check_index_is_clusterable(cat, relid, index)?;
+    }
+    if cmd != Cmd::Cluster
+        && index != 0
+        && is_catalog(relid)
+        && !(ctx.guc.guc().get("allow_system_table_mods"))
+            .and_then(|v| crate::utility::guc_bool(&v))
+            .unwrap_or(false)
+        && !cat.index(index).is_some_and(|i| i.indisclustered)
+    {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied: \"%s\" is a system catalog",
+            rel.relname.as_str()
+        )
+        .detail(
+            "System catalogs can only be clustered by the index they're already clustered on, if any, unless \"%s\" is enabled.",
+            errors::args!["allow_system_table_mods"],
+        ));
+    }
+    if rel.relkind == b'm' && !rel.relispopulated {
+        return Ok(None);
+    }
+    rebuild_relation(ctx, cat, relid, index).map(Some)
+}
+
+/// The visible rows of the table, in the order of `index` (0: heap order).
+fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> Result<Vec<Row>> {
+    let x = ctx.xact;
+    let c = x.cluster();
+    let loc = cat.locator(c, relid)?;
+    let desc = cat.tuple_desc(relid);
+    let cols = cat.columns(relid);
+    let snap = x.snapshot();
+    let row = |t: &storage::HeapTuple| -> Result<Row> {
+        let vals = t.deform(c, &desc)?;
+        Ok(vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                None if i >= t.natts() => cols[i].missing_value(),
+                v => v,
+            })
+            .collect())
+    };
+    let mut rows = Vec::new();
+    if index == 0 {
+        for t in x.scan(loc, &snap)? {
+            crate::indexcmds::ctx_check_cancel(ctx)?;
+            rows.push(row(&t?)?);
+        }
+    } else {
+        let bt = cat.btree(c, index)?;
+        for r in BtScan::new(c, &bt, Vec::new(), false) {
+            crate::indexcmds::ctx_check_cancel(ctx)?;
+            let (tid, _) = r?;
+            if let Some(t) = x.fetch(loc, tid, &snap)? {
+                rows.push(row(&t)?);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// `rebuild_relation`: mark the index, copy the rows into a new file,
+/// rebuild the indexes.
+fn rebuild_relation(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    index: Oid,
+) -> Result<CatalogSnapshot> {
+    let x = ctx.xact;
+    let marked;
+    let cat = if index != 0 {
+        marked = cat.set_index_clustered(x, relid, index)?;
+        x.command_counter_increment()?;
+        &marked
+    } else {
+        cat
+    };
+    let rows = read_rows(ctx, cat, relid, index)?;
+    let (st, mut cur) = cat.rewrite_table(x, relid)?;
+    x.command_counter_increment()?;
+    let desc = cur.tuple_desc(relid);
+    for r in &rows {
+        heapam::insert(x, st.new, &desc, r)?;
+    }
+    x.command_counter_increment()?;
+    crate::tablecmds::note_created(ctx, relid)?;
+    // copy_table_data's statistics
+    let pages = x.cluster().nblocks(st.new)? as i32;
+    if let Some(n) = cur.set_rel_stats(x, relid, pages, rows.len() as f32, Some((0, 0)))? {
+        cur = n;
+        x.command_counter_increment()?;
+    }
+    // finish_heap_swap's reindex_relation
+    let mut ixs: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
+    ixs.sort_unstable();
+    for ix in ixs {
+        let next = cur.reindex_new_file(x, ix)?;
+        x.command_counter_increment()?;
+        cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
+    }
+    Ok(cur)
+}
+
+/// VACUUM FULL of one table (`vacuum_rel` → `cluster_rel`).
+pub(crate) fn vacuum_full(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    cluster_rel(
+        ctx,
+        cat,
+        Cmd::VacuumFull,
+        relid,
+        0,
+        Recheck::default(),
+        notices,
+    )
+}
+
+/// `ExecRepack`.
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let Stmt::Repack(s) = stmt else {
+        unreachable!()
+    };
+    let cmd = cmd_of(s);
+    if ctx.read_only {
+        return Err(error!(
+            sqlstate::READ_ONLY_SQL_TRANSACTION,
+            "cannot execute %s in a read-only transaction",
+            cmd.name()
+        ));
+    }
+    let cx = Cx {
+        cat: ctx.catalog,
+        sp: ctx.search_path,
+        dt: ctx.dt,
+        sql,
+        params: None,
+        warnings: Default::default(),
+    };
+    let (mut analyze, mut concurrently) = (false, false);
+    for p in &s.params {
+        match p.defname.as_str() {
+            "verbose" => {
+                crate::copy::def_bool(p)?;
+            }
+            "analyze" | "analyse" => {
+                if cmd != Cmd::Repack {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "ANALYZE option not supported for %s",
+                        cmd.name()
+                    ));
+                }
+                analyze = crate::copy::def_bool(p)?;
+            }
+            "concurrently" => {
+                if cmd != Cmd::Repack {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "CONCURRENTLY option not supported for %s",
+                        cmd.name()
+                    ));
+                }
+                concurrently = crate::copy::def_bool(p)?;
+            }
+            n => {
+                return Err(cx.pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "unrecognized %s option \"%s\"",
+                        cmd.name(),
+                        n
+                    ),
+                    p.location,
+                ));
+            }
+        }
+    }
+    if concurrently {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "REPACK (CONCURRENTLY) is not supported yet"
+        ));
+    }
+    let mut notices = Vec::new();
+    let mut cur: Option<CatalogSnapshot> = None;
+    let mut partitioned: Option<Oid> = None;
+    if let Some(vr) = &s.relation {
+        let cat = ctx.catalog;
+        if !analyze && !vr.va_cols.is_empty() {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "ANALYZE option must be specified when a column list is provided"
+            ));
+        }
+        let rv = &vr.relation;
+        let relid = cat
+            .range_var_get_relid(
+                cx.sp,
+                rv.catalogname.as_deref(),
+                rv.schemaname.as_deref(),
+                &rv.relname,
+                false,
+            )?
+            .unwrap();
+        let rel = cat.rel(relid).unwrap();
+        // RangeVarCallbackMaintainsTable
+        if !matches!(rel.relkind, b'r' | b't' | b'm' | b'p') {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a table or materialized view",
+                rv.relname.as_str()
+            ));
+        }
+        if cat.pg_class_aclmask(relid, ctx.role, catalog::ACL_MAINTAIN, MaskHow::Any) == 0 {
+            return Err(aclcheck_error(relkind_objtype(rel.relkind), &rv.relname));
+        }
+        if crate::tablecmds::others_temp(cat, ctx, relid) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot execute %s on temporary tables of other sessions",
+                cmd.name()
+            ));
+        }
+        if rel.relkind == b'p' {
+            partitioned = Some(relid);
+        } else {
+            let index =
+                determine_clustered_index(cat, relid, s.usingindex, s.indexname.as_deref())?;
+            if index != 0 {
+                check_index_is_clusterable(cat, relid, index)?;
+            }
+            cur = cluster_rel(
+                ctx,
+                cat,
+                cmd,
+                relid,
+                index,
+                Recheck::default(),
+                &mut notices,
+            )?;
+            if analyze {
+                let base = cur.as_ref().unwrap_or(cat);
+                let vs = ast::VacuumStmt {
+                    options: Vec::new(),
+                    rels: vec![vr.clone()],
+                    is_vacuumcmd: false,
+                };
+                let cx2 = Cx {
+                    cat: base,
+                    sp: ctx.search_path,
+                    dt: ctx.dt,
+                    sql,
+                    params: None,
+                    warnings: Default::default(),
+                };
+                if let Some(n) = crate::vacuum::exec_vacuum(&cx2, &vs, ctx, &mut notices)? {
+                    cur = Some(n);
+                }
+            }
+            return Ok(UtilityResult {
+                tag: cmd.name().into(),
+                catalog: cur,
+                notices,
+                rows: None,
+            });
+        }
+    }
+    if analyze {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot execute %s on multiple tables", "REPACK (ANALYZE)"
+        ));
+    }
+    // The tables to process, each with its index (0: none).
+    let cat = ctx.catalog;
+    let mut rtcs: Vec<(Oid, Oid)> = Vec::new();
+    let mut recheck = Recheck {
+        on: true,
+        isclustered: false,
+    };
+    if let Some(rel) = partitioned {
+        // get_tables_to_repack_partitioned
+        let relname = cat.rel(rel).unwrap().relname.clone();
+        let (target, rel_is_index) = if s.usingindex {
+            if s.indexname.is_none() {
+                return Err(if cmd == Cmd::Cluster {
+                    error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "there is no previously clustered index for table \"%s\"",
+                        relname.as_str()
+                    )
+                } else {
+                    error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "cannot execute %s on partitioned table \"%s\" USING INDEX with no index name",
+                        cmd.name(),
+                        relname.as_str()
+                    )
+                });
+            }
+            let ix = determine_clustered_index(cat, rel, true, s.indexname.as_deref())?;
+            check_index_is_clusterable(cat, rel, ix)?;
+            (ix, true)
+        } else {
+            (rel, false)
+        };
+        for child in cat.find_all_inheritors(target) {
+            let (table, index) = if rel_is_index {
+                if cat.rel(child).is_none_or(|r| r.relkind != b'i') {
+                    continue;
+                }
+                match cat.index(child) {
+                    Some(i) => (i.indrelid, child),
+                    None => continue,
+                }
+            } else {
+                if cat.rel(child).is_none_or(|r| r.relkind != b'r') {
+                    continue;
+                }
+                (child, 0)
+            };
+            if permitted(cat, ctx, cmd, table, &mut notices) {
+                rtcs.push((table, index));
+            }
+        }
+    } else {
+        recheck.isclustered = true;
+        if s.usingindex {
+            for i in cat.rows.index.iter().filter(|i| i.indisclustered) {
+                let Some(r) = cat.rel(i.indrelid) else {
+                    continue;
+                };
+                if others_temp_ns(cat, ctx, i.indrelid) {
+                    continue;
+                }
+                let _ = r;
+                if permitted(cat, ctx, cmd, i.indrelid, &mut notices) {
+                    rtcs.push((i.indrelid, i.indexrelid));
+                }
+            }
+        } else {
+            for r in cat.rows.class.iter() {
+                if !matches!(r.relkind, b'r' | b'm') || others_temp_ns(cat, ctx, r.oid) {
+                    continue;
+                }
+                if permitted(cat, ctx, cmd, r.oid, &mut notices) {
+                    rtcs.push((r.oid, 0));
+                }
+            }
+        }
+    }
+    for (table, index) in rtcs {
+        let base = cur.as_ref().unwrap_or(cat);
+        let Some(r) = base.rel(table) else { continue };
+        if !matches!(r.relkind, b'r' | b'm') {
+            continue;
+        }
+        if let Some(n) = cluster_rel(ctx, base, cmd, table, index, recheck, &mut notices)? {
+            cur = Some(n);
+        }
+    }
+    Ok(UtilityResult {
+        tag: cmd.name().into(),
+        catalog: cur,
+        notices,
+        rows: None,
+    })
+}
+
+fn others_temp_ns(cat: &CatalogSnapshot, ctx: &QueryCtx, relid: Oid) -> bool {
+    crate::tablecmds::others_temp(cat, ctx, relid)
+}

@@ -15,7 +15,7 @@
 //! The whole command runs in the statement's transaction, not one per table.
 
 use crate::QueryCtx;
-use crate::analyze::{Cx, not_supported};
+use crate::analyze::Cx;
 use crate::tablecmds::others_temp;
 use catalog::CatalogSnapshot;
 use errors::{PgError, Result, args, error, report, sqlstate};
@@ -296,7 +296,7 @@ fn warning(msg: PgError, notices: &mut Vec<PgError>) {
 
 /// `vacuum` with the work of `vacuum_rel`/`analyze_rel` that ends in
 /// `pg_class`.
-fn exec_vacuum(
+pub(crate) fn exec_vacuum(
     cx: &Cx,
     stmt: &ast::VacuumStmt,
     ctx: &QueryCtx,
@@ -392,7 +392,11 @@ fn exec_vacuum(
             }
             if r.relkind != b'p' {
                 if o.full {
-                    return Err(not_supported("VACUUM FULL"));
+                    let base = cur.as_ref().unwrap_or(cat);
+                    if let Some(n) = crate::cluster::vacuum_full(ctx, base, relid, notices)? {
+                        cur = Some(n);
+                    }
+                    continue;
                 }
                 // The numbers VACUUM would write (a combined VACUUM ANALYZE
                 // writes ANALYZE's, which are the same ones here).
