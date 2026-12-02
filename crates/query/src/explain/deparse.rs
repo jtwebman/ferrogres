@@ -922,6 +922,10 @@ impl<'a> Ex<'a> {
             }
             Expr::SubLink(_) => buf.push_str("(SubLink)"),
             Expr::MergeSupportFunc(_) => buf.push_str("MERGE_ACTION()"),
+            Expr::CurrentOf(c) => {
+                buf.push_str("CURRENT OF ");
+                buf.push_str(&quote(&c.cursor_name));
+            }
             Expr::JsonValueExpr(j) => {
                 self.expr(buf, &j.raw_expr, ctx, lvl, prefix, false);
                 buf.push_str(&crate::jsondeparse::format(&j.format));

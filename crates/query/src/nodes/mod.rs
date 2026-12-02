@@ -77,6 +77,7 @@ pub enum Expr {
     SubPlan(Box<SubPlan>),
     /// `MERGE_ACTION()` in MERGE's RETURNING (`MergeSupportFunc`).
     MergeSupportFunc(MergeSupportFunc),
+    CurrentOf(Box<CurrentOfExpr>),
     /// `JSON_OBJECT()` and friends (`JsonConstructorExpr`).
     JsonConstructor(Box<JsonConstructorExpr>),
     /// An argument of a SQL/JSON constructor (`JsonValueExpr`).
@@ -480,6 +481,17 @@ pub struct SqlValueFunction {
     pub location: Loc,
 }
 
+/// `CurrentOfExpr` (`WHERE CURRENT OF cursor` of UPDATE/DELETE): true for
+/// the row the cursor is on. `args` are the target's ctid and tableoid
+/// Vars, so the scan reads them and inheritance maps them per child.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurrentOfExpr {
+    pub cursor_name: String,
+    /// The target table (`cvarno`'s relation).
+    pub relid: Oid,
+    pub args: Vec<Expr>,
+}
+
 /// `MergeSupportFunc`: the MERGE action being run, as text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeSupportFunc {
@@ -674,6 +686,7 @@ impl Expr {
             Expr::SubLink(s) => s.typ,
             Expr::SubPlan(s) => s.typ,
             Expr::MergeSupportFunc(m) => m.msftype,
+            Expr::CurrentOf(_) => types::typoid::BOOL,
             Expr::JsonConstructor(c) => c.coercion.as_ref().map_or_else(
                 || {
                     c.func.as_ref().map_or(
@@ -787,6 +800,7 @@ impl Expr {
             Expr::SubLink(s) => s.collid,
             Expr::SubPlan(s) => s.collid,
             Expr::MergeSupportFunc(m) => m.msfcollid,
+            Expr::CurrentOf(_) => 0,
             Expr::JsonConstructor(c) => c
                 .coercion
                 .as_ref()
@@ -845,6 +859,7 @@ impl Expr {
             }
             Expr::SubPlan(s) => s.testexpr.as_ref().map_or(-1, Expr::location),
             Expr::MergeSupportFunc(m) => m.location.0,
+            Expr::CurrentOf(_) => -1,
             Expr::JsonConstructor(c) => leftmost(c.location.0, -1),
             Expr::JsonValueExpr(j) => j.raw_expr.location(),
             Expr::JsonIsPredicate(p) => p.location.0,
@@ -863,6 +878,7 @@ impl Expr {
             | Expr::Param(_)
             | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
+            Expr::CurrentOf(c) => c.args.iter().collect(),
             Expr::SubLink(s) => s.testexpr.iter().collect(),
             Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
             Expr::Func(f) => f.args.iter().collect(),
@@ -925,6 +941,7 @@ impl Expr {
             | Expr::Param(_)
             | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
+            Expr::CurrentOf(c) => c.args.iter_mut().collect(),
             Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
             Expr::SubPlan(s) => {
                 let s = &mut **s;

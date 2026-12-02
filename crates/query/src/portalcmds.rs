@@ -396,6 +396,9 @@ pub(crate) struct Cursor {
     held: bool,
     /// Failed while running (`PORTAL_FAILED`): FETCH refuses it.
     failed: bool,
+    /// FOR UPDATE/SHARE: the tables it locks, once per reference
+    /// (`es_rowmarks`).
+    locks: Option<Vec<Oid>>,
 }
 
 /// Forget the cursors of ended transactions and rolled-back
@@ -479,10 +482,11 @@ pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<Utili
         stmt_len: 0,
     };
     let p = crate::prepare(sql, &raw, ctx)?;
-    let lock = match &raw.stmt {
-        Stmt::Select(s) => s.locking_clause.first().map(|l| l.strength),
+    let locking = match &raw.stmt {
+        Stmt::Select(s) if !s.locking_clause.is_empty() => Some(&s.locking_clause[..]),
         _ => None,
     };
+    let lock = locking.map(|l| l[0].strength);
     if let Some(l) = lock {
         let lcs = crate::analyze::setop::lcs_as_string(l);
         if opts & CURSOR_OPT_HOLD != 0 {
@@ -529,6 +533,7 @@ pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<Utili
             CURSOR_OPT_NO_SCROLL
         };
     }
+    let locks = locking.map(|l| locked_rels(&p.query, l));
     let mut notices = p.take_notices();
     let portal = Portal::start(ctx, Rc::new(p), Vec::new(), options)?;
     notices.extend(portal.prepared.take_notices());
@@ -542,11 +547,139 @@ pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<Utili
             subid: ctx.xact.subid(),
             held: false,
             failed: false,
+            locks,
         },
     );
     let mut r = done("DECLARE CURSOR");
     r.notices = notices;
     Ok(r)
+}
+
+/// The tables FOR UPDATE/SHARE `l` locks in `q`'s FROM list: all of
+/// them, or those named after OF (`transformLockingClause`).
+fn locked_rels(q: &crate::nodes::Query, l: &[parser::ast::LockingClause]) -> Vec<Oid> {
+    let all = l.iter().any(|c| c.locked_rels.is_empty());
+    q.rtable
+        .iter()
+        .filter_map(|r| match r.kind {
+            crate::nodes::RteKind::Relation { relid, .. } => Some((relid, &r.eref.aliasname)),
+            _ => None,
+        })
+        .filter(|(_, n)| {
+            all || l
+                .iter()
+                .any(|c| c.locked_rels.iter().any(|rv| &rv.relname == *n))
+        })
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// Whether a scan of `relid` is reachable through Result, Limit,
+/// SubqueryScan and Append nodes, once (execCurrent.c `search_plan_tree`).
+fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
+    use crate::nodes::Plan::*;
+    match p {
+        SeqScan { relid: r, .. } | IndexScan { relid: r, .. } | BitmapHeapScan { relid: r, .. } => {
+            *r == relid
+        }
+        Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,
+        Result { child: Some(c), .. } => search_plan(c, relid),
+        Limit { child, .. } | SubqueryScan { child, .. } => search_plan(child, relid),
+        _ => false,
+    }
+}
+
+fn tid_of(d: &Datum) -> Tid {
+    let b = d.as_bytes();
+    let hi = u16::from_le_bytes([b[0], b[1]]) as u32;
+    let lo = u16::from_le_bytes([b[2], b[3]]) as u32;
+    ((hi << 16) | lo, u16::from_le_bytes([b[4], b[5]]))
+}
+
+/// `execCurrentOf` (`WHERE CURRENT OF`): arguments cursor name, target
+/// table, the row's ctid and tableoid; true for the row the cursor is on.
+pub(crate) fn current_of(cx: &exec::funcs::FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let arg = |i: usize| a[i].as_ref().unwrap();
+    let name = String::from_utf8_lossy(arg(0).as_bytes()).into_owned();
+    let relid = arg(1).as_oid();
+    let row = (arg(3).as_oid(), tid_of(arg(2)));
+    let env = cx.io.env.ok_or_else(|| does_not_exist(&name))?;
+    prune(env.session, env.xact);
+    let map = env.session.cursors.borrow();
+    let c = map.get(&name).ok_or_else(|| does_not_exist(&name))?;
+    let table = cx.io.cat.rel(relid).map_or("", |r| r.relname.as_str());
+    let n = name.as_str();
+    if c.held {
+        return Err(error!(
+            sqlstate::INVALID_CURSOR_STATE,
+            "cursor \"%s\" is held from a previous transaction", n
+        ));
+    }
+    match &c.locks {
+        Some(l) => match l.iter().filter(|&&r| r == relid).count() {
+            0 => {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cursor \"%s\" does not have a FOR UPDATE/SHARE reference to table \"%s\"",
+                    n,
+                    table
+                ));
+            }
+            1 => {}
+            _ => {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cursor \"%s\" has multiple FOR UPDATE/SHARE references to table \"%s\"",
+                    n,
+                    table
+                ));
+            }
+        },
+        None if !search_plan(&c.portal.prepared.plan.plan, relid) => {
+            return Err(error!(
+                sqlstate::INVALID_CURSOR_STATE,
+                "cursor \"%s\" is not a simply updatable scan of table \"%s\"", n, table
+            ));
+        }
+        None => {}
+    }
+    if c.portal.at_start || c.portal.at_end {
+        return Err(error!(
+            sqlstate::INVALID_CURSOR_STATE,
+            "cursor \"%s\" is not positioned on a row", n
+        ));
+    }
+    // ponytail: the current row of a FOR UPDATE join cursor isn't
+    // tracked (stock reads the row mark's ctid): it matches nothing.
+    let Some((rel, tid)) = c.portal.cur_tid else {
+        return Ok(Some(Datum::from_bool(false)));
+    };
+    let loc = cx.io.cat.locator(env.xact.cluster(), rel)?;
+    let tid = latest_tid(env.xact, loc, tid)?;
+    Ok(Some(Datum::from_bool((rel, tid) == row)))
+}
+
+/// `heap_get_latest_tid`: the newest version of the row at `tid` along
+/// its update chain, skipping versions of rolled-back writes.
+// ponytail: "stands" (ours or committed) instead of the statement
+// snapshot's visibility; enough for the cursor's own transaction.
+fn latest_tid(x: &Transaction, rel: storage::RelFileLocator, mut tid: Tid) -> Result<Tid> {
+    const HEAP_XMAX_LOCK_ONLY: u16 = 0x0080;
+    const HEAP_XMAX_INVALID: u16 = 0x0800;
+    let mut found = tid;
+    let mut prior = None;
+    while let Some(t) = storage::heapam::read_tuple(x.cluster(), rel, tid)? {
+        if prior.is_some_and(|p| p != t.xmin) || !crate::xid_stands(x, t.xmin) {
+            break;
+        }
+        found = tid;
+        if t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_LOCK_ONLY) != 0 || t.ctid == t.tid {
+            break;
+        }
+        prior = Some(t.xmax);
+        tid = t.ctid;
+    }
+    Ok(found)
 }
 
 /// Take cursor `name` out of the session's map while it runs.

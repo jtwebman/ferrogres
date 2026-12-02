@@ -465,6 +465,39 @@ impl ParseState<'_> {
     }
 }
 
+/// `WHERE CURRENT OF cursor` of UPDATE/DELETE on range table entry `rti`
+/// (table `relid`): `transformCurrentOfExpr`, after the view check of
+/// `transformDeleteStmt`/`transformUpdateStmt`. `None` for another WHERE.
+fn current_of(
+    cx: &super::Cx,
+    w: Option<&Node>,
+    rti: usize,
+    relid: storage::Oid,
+) -> Result<Option<Expr>> {
+    let Some(Node::CurrentOfExpr(c)) = w else {
+        return Ok(None);
+    };
+    if cx.cat.rel(relid).is_some_and(|r| r.relkind == b'v') {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "WHERE CURRENT OF on a view is not implemented"
+        ));
+    }
+    // ponytail: a cursor named by a parameter (PL/pgSQL's refcursor
+    // variables, `cursor_param`) isn't supported yet.
+    let Some(name) = &c.cursor_name else {
+        return Err(not_supported("WHERE CURRENT OF a cursor parameter"));
+    };
+    Ok(Some(Expr::CurrentOf(Box::new(CurrentOfExpr {
+        cursor_name: name.clone(),
+        relid,
+        args: vec![
+            var(rti, -1, TID, -1, 0),
+            var(rti, -6, types::typoid::OID, -1, 0),
+        ],
+    }))))
+}
+
 /// `transformUpdateStmt`.
 pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> Result<Query> {
     let mut ps = ParseState::new(cx);
@@ -475,7 +508,11 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         unreachable!()
     };
     ps.transform_from_clause(&stmt.from_clause)?;
-    let quals = ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?;
+    let quals = current_of(cx, stmt.where_clause.as_ref(), rti, relid)?;
+    let quals = match quals {
+        Some(q) => Some(q),
+        None => ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?,
+    };
     q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), rti)?;
 
     // transformUpdateTargetList: the expressions first, then the columns.
@@ -516,7 +553,11 @@ pub(crate) fn transform_delete_stmt(cx: &super::Cx, stmt: &ast::DeleteStmt) -> R
         unreachable!()
     };
     ps.transform_from_clause(&stmt.using_clause)?;
-    let quals = ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?;
+    let quals = current_of(cx, stmt.where_clause.as_ref(), rti, relid)?;
+    let quals = match quals {
+        Some(q) => Some(q),
+        None => ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?,
+    };
     q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), rti)?;
     let attrs = cx.cat.columns(relid).to_vec();
     q.target_list = ps.whole_row(rti, &attrs, Vec::new());
