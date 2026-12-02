@@ -342,7 +342,13 @@ impl<'a> Cx<'a> {
     /// `parser_errposition`: point an error at byte offset `loc` (if known
     /// and the error has no position yet, like the errposition callback).
     pub fn pos(&self, e: PgError, loc: i32) -> PgError {
-        if loc >= 0 && e.position.is_none() {
+        // (a type name that failed to parse, read by regtypein: the callback's
+        // position replaces the scanner's)
+        let reparse = e
+            .context
+            .as_ref()
+            .is_some_and(|c| c.id.starts_with("invalid type name"));
+        if loc >= 0 && (e.position.is_none() || reparse) {
             let p = parser::char_position(self.sql, loc as usize);
             e.position(p)
         } else {

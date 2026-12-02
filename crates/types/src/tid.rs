@@ -41,7 +41,8 @@ fn strtoul10(s: &[u8]) -> (u64, usize, bool) {
         i += 1;
     }
     if i == first {
-        return (0, 0, false);
+        // nothing converted: errno is set (EINVAL) on the platforms tested
+        return (0, 0, true);
     }
     if erange {
         return (u64::MAX, i, true);

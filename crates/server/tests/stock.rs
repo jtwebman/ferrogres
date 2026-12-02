@@ -3899,3 +3899,16 @@ fn lock() {
 fn cluster() {
     difftest_file("cluster.sql", include_str!("sql/cluster.sql"), 150);
 }
+
+/// `sql/tid_reg.sql` (P1-114: tid, TID Scan and TID Range Scan, the reg*
+/// types and `to_reg*`, `pg_get_function_*`), both protocols.
+#[test]
+fn tid_reg() {
+    difftest_file("tid_reg.sql", include_str!("sql/tid_reg.sql"), 200);
+}
+
+/// `sql/functions_psql.sql` (P1-114): `\df`, `\sf` and `pg_get_functiondef`.
+#[test]
+fn functions_psql() {
+    psql_file("functions_psql.sql", "CREATE OR REPLACE FUNCTION");
+}

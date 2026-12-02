@@ -68,9 +68,9 @@ pub mod pg_lsn;
 pub mod pglz;
 pub mod range;
 pub mod regexp;
-pub mod tid;
 mod strfuncs;
 mod text;
+pub mod tid;
 pub mod tsearch;
 pub mod uuid;
 pub mod varbit;
@@ -396,8 +396,8 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
         JSON | JSONB | JSONPATH => return json_io(typ),
         TSVECTOR | TSQUERY => return tsearch_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
-        TID | XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID | MACADDR
-        | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
+        TID | XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID
+        | MACADDR | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
         _ => return None,
     })
 }

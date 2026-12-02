@@ -2481,7 +2481,15 @@ impl<'a> Estimator<'a> {
             rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
                 tuples: r.0,
                 unique: cost::has_unique_index(self.cat, r.2, v.varattno),
-                ..Default::default()
+                // only ctid's estimate uses the page count
+                pages: if v.varattno == -1 {
+                    let cur = (self.cat.locator(self.cluster, r.2))
+                        .and_then(|l| self.cluster.nblocks(l))
+                        .unwrap_or(0);
+                    cost::rel_size(self.cat, r.2, cur).0
+                } else {
+                    0.0
+                },
             })
         };
         cost::clauselist_selectivity_of(self.cat, quals, &col)

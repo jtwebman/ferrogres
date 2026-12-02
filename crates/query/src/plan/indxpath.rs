@@ -394,10 +394,7 @@ fn rel_paths<T>(
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
     rel.index_paths(&mut paths);
-    if rel.tid_paths(&mut paths) {
-        // WHERE CURRENT OF: the TID scan is the only path that works
-        paths.retain(|p| matches!(p.kind, Kind::Tid(..)));
-    }
+    rel.tid_paths(&mut paths);
     Ok(f(&rel, paths))
 }
 
@@ -954,8 +951,9 @@ impl Rel<'_, '_> {
     }
 
     /// `create_tidscan_paths` (unparameterized paths).
-    /// True if WHERE CURRENT OF forces the TID scan.
-    fn tid_paths(&self, paths: &mut Vec<Path>) -> bool {
+    /// `create_tidscan_paths`; a `WHERE CURRENT OF` TID scan replaces the
+    /// other paths.
+    fn tid_paths(&self, paths: &mut Vec<Path>) {
         use crate::exec::tidscan::{TID_GE, TID_GT, TID_LE, TID_LT};
         let quals: Vec<&Expr> = self.r.quals.iter().collect();
         let cur = quals.iter().find(|q| {
@@ -963,7 +961,11 @@ impl Rel<'_, '_> {
                 && self.promotable(q)
         });
         if !self.en.tidscan && cur.is_none() {
-            return false;
+            return;
+        }
+        // WHERE CURRENT OF: the TID scan is the only path that works
+        if cur.is_some() {
+            paths.clear();
         }
         let tidquals = match cur {
             Some(q) => vec![(*q).clone()],
@@ -997,7 +999,7 @@ impl Rel<'_, '_> {
                 },
             );
             if cur.is_some() {
-                return true;
+                return;
             }
         }
         // TidRangeQualFromRestrictInfoList
@@ -1021,8 +1023,10 @@ impl Rel<'_, '_> {
             let tc = self.qual_cost(&rangequals);
             let startup = all.startup + tc.per_tuple;
             let cpu_per_tuple = cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
-            let total =
-                startup + cpu_per_tuple * ntuples + cp.random_page_cost + cp.seq_page_cost * (pages - 1.0);
+            let total = startup
+                + cpu_per_tuple * ntuples
+                + cp.random_page_cost
+                + cp.seq_page_cost * (pages - 1.0);
             self.add_path(
                 paths,
                 Path {
@@ -1036,7 +1040,6 @@ impl Rel<'_, '_> {
                 },
             );
         }
-        false
     }
 
     // --- clause matching ---
@@ -2303,7 +2306,11 @@ impl Rel<'_, '_> {
                     tq[0].clone()
                 } else {
                     Expr::Bool(crate::nodes::BoolExpr {
-                        boolop: if *range { BoolExprType::And } else { BoolExprType::Or },
+                        boolop: if *range {
+                            BoolExprType::And
+                        } else {
+                            BoolExprType::Or
+                        },
                         args: tq.clone(),
                         location: crate::nodes::Loc(-1),
                     })

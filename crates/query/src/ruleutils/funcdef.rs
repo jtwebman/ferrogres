@@ -247,9 +247,7 @@ pub(super) fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
     use crate::exec::funcs::Native::Scalar;
     Some(match prosrc {
         "pg_get_function_arguments" => Scalar(|cx, a| function_arguments(cx.io, a, true)),
-        "pg_get_function_identity_arguments" => {
-            Scalar(|cx, a| function_arguments(cx.io, a, false))
-        }
+        "pg_get_function_identity_arguments" => Scalar(|cx, a| function_arguments(cx.io, a, false)),
         "pg_get_function_result" => Scalar(|cx, a| {
             let Some(p) = lookup(cx.io, a) else {
                 return Ok(None);
@@ -335,7 +333,9 @@ fn get_functiondef(io: &IoCx, p: &PgProc) -> Result<String> {
         buf.push('\n');
     }
     // (transforms aren't supported)
-    let lang = cat.language(p.prolang).map_or("???", |l| l.lanname.as_str());
+    let lang = cat
+        .language(p.prolang)
+        .map_or("???", |l| l.lanname.as_str());
     let _ = writeln!(buf, " LANGUAGE {}", quote(lang));
     let oldlen = buf.len();
     if p.prokind == b'w' {

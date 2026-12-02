@@ -461,7 +461,11 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
         Append { children, .. } => children.iter().all(supports_backward),
         SubqueryScan { child, .. } | Limit { child, .. } => supports_backward(child),
         // btree can scan backward
-        SeqScan { .. } | IndexScan { .. } | TidScan { .. } | FunctionScan { .. } | ValuesScan { .. } => true,
+        SeqScan { .. }
+        | IndexScan { .. }
+        | TidScan { .. }
+        | FunctionScan { .. }
+        | ValuesScan { .. } => true,
         CteScan { .. } | Material { .. } | Sort { .. } => true,
         _ => false,
     }
@@ -589,9 +593,7 @@ fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
         SeqScan { relid: r, .. }
         | IndexScan { relid: r, .. }
         | BitmapHeapScan { relid: r, .. }
-        | TidScan { relid: r, .. } => {
-            *r == relid
-        }
+        | TidScan { relid: r, .. } => *r == relid,
         Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,
         Result { child: Some(c), .. } => search_plan(c, relid),
         Limit { child, .. } | SubqueryScan { child, .. } => search_plan(child, relid),

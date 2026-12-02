@@ -60,13 +60,13 @@ fn parse_name_and_arg_types(
     let names = qualified_name_list(&string[..ptr])?;
     // the last non-space character must be the closing parenthesis
     let mut ptr2 = b.len();
-    while ptr2 > ptr + 1 {
+    loop {
         ptr2 -= 1;
-        if !scanner_isspace(b[ptr2]) {
+        if ptr2 <= ptr || !scanner_isspace(b[ptr2]) {
             break;
         }
     }
-    if ptr2 <= ptr || b[ptr2] != b')' {
+    if b[ptr2] != b')' {
         return Err(error!(
             sqlstate::INVALID_TEXT_REPRESENTATION,
             "expected a right parenthesis"
@@ -128,10 +128,7 @@ fn parse_name_and_arg_types(
             crate::analyze::parse_type_string(cx.cat, cx.sp, typename)?.0
         };
         if argtypes.len() >= FUNC_MAX_ARGS {
-            return Err(error!(
-                sqlstate::TOO_MANY_ARGUMENTS,
-                "too many arguments"
-            ));
+            return Err(error!(sqlstate::TOO_MANY_ARGUMENTS, "too many arguments"));
         }
         argtypes.push(typeid);
     }
@@ -249,11 +246,12 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
             }
             let (names, a) = parse_name_and_arg_types(cx, s, true)?;
             if a.len() == 1 {
-                return Err(error!(sqlstate::UNDEFINED_PARAMETER, "missing argument")
-                    .hint(
+                return Err(
+                    error!(sqlstate::UNDEFINED_PARAMETER, "missing argument").hint(
                         "Use NONE to denote the missing argument of a unary operator.",
                         vec![],
-                    ));
+                    ),
+                );
             }
             if a.len() != 2 {
                 return Err(error!(sqlstate::TOO_MANY_ARGUMENTS, "too many arguments")
