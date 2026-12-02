@@ -2453,6 +2453,45 @@ impl Planner<'_, '_> {
                         },
                     }
                 }
+                RteKind::Values { lists, .. }
+                    if (lists.iter().flatten()).any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != rti)) =>
+                {
+                    // A rule action's VALUES reading OLD/NEW (LATERAL): the
+                    // columns it reads become parameters of the nested loop.
+                    let mut lists = lists.clone();
+                    let mut params: Vec<(usize, Expr)> = Vec::new();
+                    let g = &mut *self.g;
+                    for e in lists.iter_mut().flatten() {
+                        crate::nodes::read::map_vars(e, 0, &mut |v, depth| {
+                            if v.varlevelsup != 0 || depth != 0 {
+                                return None;
+                            }
+                            let var = Expr::Var(v.clone());
+                            let id = match params.iter().find(|(_, x)| *x == var) {
+                                Some((id, _)) => *id,
+                                None => {
+                                    let id = g.new_param();
+                                    params.push((id, var.clone()));
+                                    id
+                                }
+                            };
+                            Some(Expr::Param(Param {
+                                paramkind: ParamKind::Exec,
+                                paramid: id,
+                                paramtype: var.typ(),
+                                paramtypmod: var.typmod(),
+                                paramcollid: var.collation(),
+                                location: Loc(-1),
+                            }))
+                        });
+                    }
+                    let plan = Plan::ValuesScan {
+                        scanrelid: rti,
+                        lists,
+                        qual,
+                    };
+                    return Ok((plan, params));
+                }
                 RteKind::Values { lists, .. } => Plan::ValuesScan {
                     scanrelid: rti,
                     lists: lists.clone(),

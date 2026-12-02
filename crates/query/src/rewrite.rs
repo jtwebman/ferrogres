@@ -544,6 +544,17 @@ fn rewrite_rule_action(
             newjoin.append(&mut sub.jointree.fromlist);
             sub.jointree.fromlist = newjoin;
         }
+        // VALUES reading OLD/NEW runs per row of the rest (LATERAL)
+        let rtable = &sub.rtable;
+        let lateral = |n: &JoinNode| {
+            matches!(n, JoinNode::Rel(r) if matches!(&rtable[r - 1].kind,
+                RteKind::Values { lists, .. } if (lists.iter().flatten())
+                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != *r))))
+        };
+        let (late, mut from): (Vec<JoinNode>, Vec<JoinNode>) =
+            std::mem::take(&mut sub.jointree.fromlist).into_iter().partition(|n| lateral(n));
+        from.extend(late);
+        sub.jointree.fromlist = from;
         if !q.cte_list.is_empty() {
             for c in &q.cte_list {
                 if sub.cte_list.iter().any(|c2| c2.ctename == c.ctename) {

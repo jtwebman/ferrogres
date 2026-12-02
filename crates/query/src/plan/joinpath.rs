@@ -1553,6 +1553,8 @@ impl Planner<'_, '_> {
                     .iter()
                     .any(|f| f.funcexpr.vars().iter().any(|v| v.varno != r)),
                 RteKind::TableFunc(tf) => tf.is_lateral(),
+                RteKind::Values { lists, .. } => (lists.iter().flatten())
+                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != r)),
                 RteKind::Subquery(sq) => {
                     let mut found = false;
                     walk_query(sq, 1, &mut |e, depth| {

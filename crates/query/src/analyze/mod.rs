@@ -1166,6 +1166,9 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
 fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Insert);
+    if let Some(w) = &stmt.with_clause {
+        ps.transform_with_clause(w)?;
+    }
     let rel = &stmt.relation;
     let relid = ps.range_var_relid(rel)?;
     let relname = rel.relname.clone();
@@ -1329,9 +1332,10 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         });
     }
     q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), target_rti)?;
-    q.rtable = ps.rtable;
+    q.cte_list = ps.take_cte_list();
+    q.rtable = std::mem::take(&mut ps.rtable);
     q.jointree = FromExpr {
-        fromlist: ps.joinlist,
+        fromlist: std::mem::take(&mut ps.joinlist),
         quals: None,
     };
     collate::try_assign_query_collations(cx, &mut q)?;
@@ -1430,7 +1434,15 @@ impl ParseState<'_> {
         attrs: &[catalog::PgAttribute],
     ) -> Result<Vec<Expr>> {
         let mut out = Vec::new();
-        for (i, n) in l.iter().enumerate() {
+        for n in l {
+            let i = out.len();
+            // `t.*` stands for its columns
+            if let ast::Node::ColumnRef(c) = n
+                && matches!(c.fields.last(), Some(ast::ColumnField::AStar))
+            {
+                out.extend(self.expand_column_ref_star(c)?.into_iter().map(|e| e.1));
+                continue;
+            }
             out.push(match n {
                 ast::Node::SetToDefault(_) => {
                     if let Some(first) = cols.get(i).and_then(|c| c.indirection.first()) {
