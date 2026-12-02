@@ -834,8 +834,8 @@ fn foreign_data_psql() {
     };
     let lib = format!("regresslib={}", regress_lib(&bin));
     let (stock, ours) = both(&bin);
+    let args = ["-a", "-v", lib.as_str(), "-f", "foreign_data_psql.sql"];
     let (a, b) = std::thread::scope(|s| {
-        let args = ["-a", "-v", lib.as_str(), "-f", "foreign_data_psql.sql"];
         let a = s.spawn(|| stock.psql(&args));
         let b = s.spawn(|| ours.psql(&args));
         (a.join().unwrap(), b.join().unwrap())

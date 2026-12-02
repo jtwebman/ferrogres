@@ -1399,7 +1399,7 @@ fn drop_table(
                 )),
                 _ if ftable => {
                     return Err(error!(
-                        sqlstate::UNDEFINED_TABLE,
+                        sqlstate::UNDEFINED_OBJECT,
                         "foreign table \"%s\" does not exist", relname
                     ));
                 }
