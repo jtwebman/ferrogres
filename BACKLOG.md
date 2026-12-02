@@ -858,7 +858,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: GiST cases of create_index.sql / rangetypes / geometric / tsearch / pg_trgm index sections and core without_overlaps.sql cases match stock.
 
 ### P1-114 tid + reg* types, TID scans, pg_get_function_*
-- status: doing (agent p1-tid-reg)
+- status: done (parameterized TID scans in joins, parallel plans, fillfactor, TID range scan reads whole heap (`ponytail:`), proconfig not in catalog snapshot, currtid2 left)
 - deps: P1-6, P1-73
 - owns: crates/types (tid, reg* I/O), crates/query (TID scan nodes, typeio, ruleutils fns)
 - do: `tid` input/output/send/recv, comparison operators + `bttidcmp` (ORDER BY ctid), `currtid`-style fns; TidScan (`WHERE ctid = …`, `= ANY`, `CURRENT OF` already) and TidRangeScan (`ctid > '(1,0)'`) plan nodes with stock's costs/EXPLAIN; regproc/regprocedure/regoper/regoperator/regclass/regtype/regrole/regnamespace/regconfig/regdictionary/regcollation input+output everywhere incl. `to_regproc()` & friends (`utils/adt/regproc.c`, stock's ambiguity/does-not-exist errors); `pg_get_function_result`, `pg_get_function_arguments`, `pg_get_function_identity_arguments`, `pg_get_functiondef` (ruleutils). (~170 regress errors: tid input 76, regproc input 52, pg_get_function_result 44.)
@@ -981,6 +981,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-114: tid type (I/O, comparisons, bttidcmp, hash, ORDER BY ctid), Tid Scan / Tid Range Scan with stock costs + selectivity, CURRENT OF as TID scan, enable_tidscan; all reg* types (regproc … regdatabase) input/output with stock errors + to_reg*() + to_regtypemod; format_type typmods; pg_*_is_visible; pg_get_function_result/arguments/identity_arguments/functiondef/arg_default/sqlbody → psql \df \df+ \sf match. `tid_reg` (219 stmts) + `functions_psql` tests 0 diffs; regproc.sql matches.
 - P1-113: ALTER DEFAULT PRIVILEGES (all object kinds, FOR ROLE/IN SCHEMA, applied at CREATE; DROP OWNED/SCHEMA CASCADE/DROP ROLE details; \ddp) in `catalog/defacl.rs` + grantcmds; LOCK TABLE (modes, perms, ONLY/children, views recursive, xact-block check; locks tracked per xact in `pg_locks` via pg_lock_status, never wait) in `lockcmds.rs`; CLUSTER / REPACK / VACUUM FULL via the ALTER TABLE rewrite (`cluster.rs`: new relfilenode + TOAST, indexes rebuilt, stats, indisclustered, partitioned, CLUSTER;). 4 new stock tests 0 diffs.
 - **pg_regress 44/243.**
 - P1-112 publications/subscriptions: CREATE/ALTER/DROP PUBLICATION (ALL TABLES [EXCEPT], tables with column lists/WHERE/ONLY, TABLES IN SCHEMA, options, OWNER/RENAME/COMMENT) with stock validation and the replica-identity check on UPDATE/DELETE (incl. ON CONFLICT/MERGE/partitions), pg_publication_tables & co, \dRp(+), \d+ footers; CREATE/ALTER/DROP SUBSCRIPTION (all options, conninfo checks, server-based; connecting ops fail like an unreachable publisher), \dRs; DROP/REASSIGN OWNED. 6 new stock tests 0 diffs.
