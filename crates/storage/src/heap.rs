@@ -197,9 +197,11 @@ pub(crate) fn fill_data(
                 types::varlena::write_4b(t, b);
             }
         } else {
-            // cstring (-2): never aligned
+            // cstring (-2): never aligned. Up to the first NUL: a name
+            // stored as cstring (btree name_ops' opckeytype) is NUL-padded.
             infomask |= HEAP_HASVARWIDTH;
-            t.extend_from_slice(v.as_bytes());
+            let b = v.as_bytes();
+            t.extend_from_slice(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
             t.push(0);
         }
     }

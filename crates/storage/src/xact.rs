@@ -815,6 +815,57 @@ impl Transaction {
             .push((Pending::Rel(rel), true, self.nest_level()));
     }
 
+    /// `RelationMapUpdateMap`: mapped relation `relid` of `db` (`None`:
+    /// shared) gets file `node`, for us right away
+    /// ([`Cluster::pending_relmap`]), for everyone when we commit.
+    pub fn relmap_update(&self, db: Option<Db>, relid: Oid, node: Oid) -> Result<()> {
+        if self.nest_level() > 0 {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "cannot change relation mapping within subtransaction"
+            ));
+        }
+        let xid = self.xid()?;
+        let e = crate::relmap::Pending {
+            xid,
+            db,
+            relid,
+            node,
+        };
+        self.cluster.add_pending_relmap(e);
+        Ok(())
+    }
+
+    /// `AtEOXact_RelationMap` at commit: write the changed maps, then keep
+    /// their new files whatever happens next (`RelationPreserveStorage`).
+    // ponytail: rewritten rows carry our xid (stock's rewriteheap keeps
+    // their xmin), so a crash between the map write and the commit record
+    // leaves the new files' rows invisible; keep tuple headers in rewrites.
+    fn write_relmaps(&self, xid: TransactionId) -> Result<()> {
+        let mine = self.cluster.take_pending_relmap(xid);
+        let mut dbs: Vec<Option<Db>> = Vec::new();
+        for e in &mine {
+            if !dbs.contains(&e.db) {
+                dbs.push(e.db);
+            }
+        }
+        for db in dbs {
+            let ups: Vec<(Oid, Oid)> = (mine.iter())
+                .filter(|e| e.db == db)
+                .map(|e| (e.relid, e.node))
+                .collect();
+            self.cluster.write_relmap(xid, db, &ups)?;
+        }
+        self.pending_deletes
+            .borrow_mut()
+            .retain(|(p, at_commit, _)| {
+                *at_commit
+                    || !matches!(p, Pending::Rel(r)
+                    if mine.iter().any(|e| e.node == r.rel && e.db.map_or(0, |d| d.oid) == r.db))
+            });
+        Ok(())
+    }
+
     /// CREATE DATABASE's copy (file-copy strategy): `dst`'s directory gets
     /// `src`'s files plus `src`'s modified pages (see `Pool::copy_db`);
     /// removed again if we abort. Only the default tablespace: a database
@@ -897,7 +948,14 @@ impl Transaction {
     fn finish(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
-        let pending = self.log_pending_create();
+        let mut pending = self.log_pending_create();
+        if let Some(top) = self.top_xid_if_any() {
+            if commit && pending.is_ok() {
+                pending = self.write_relmaps(top);
+            } else {
+                c.take_pending_relmap(top);
+            }
+        }
         let rels = self.pending_rels(commit, 0);
         let levels = self.levels.take();
         if let Some(top) = levels[0].xid {

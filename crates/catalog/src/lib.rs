@@ -172,6 +172,10 @@ pub struct Rows {
     /// `pg_depend` internal dependencies of sequences on columns, as
     /// `(sequence, table, attnum)`.
     pub identity_seqs: Vec<(Oid, Oid, i16)>,
+    /// The transaction whose relation map changes this snapshot sees
+    /// (`Cluster::pending_relmap`; 0: none). Once it ends they are in
+    /// `pg_filenode.map` or gone, so a published snapshot needs no reset.
+    pub relmap_xid: storage::TransactionId,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -571,7 +575,11 @@ impl CatalogSnapshot {
     pub fn locator(&self, c: &Cluster, relid: Oid) -> Result<RelFileLocator> {
         let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
         let db = (!r.relisshared).then_some(self.db);
-        let mut loc = c.locator(db, r.oid, &r.relname, r.relfilenode, r.reltablespace)?;
+        let node = match r.relfilenode {
+            0 => c.pending_relmap(self.rows.relmap_xid, relid).unwrap_or(0),
+            n => n,
+        };
+        let mut loc = c.locator(db, r.oid, &r.relname, node, r.reltablespace)?;
         if r.relpersistence == b't' {
             loc.backend = self.temp_backend(r.relnamespace);
         }

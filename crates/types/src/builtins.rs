@@ -1088,6 +1088,12 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
             "array_gt" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_gt()))) as Builtin,
             "array_ge" => (|a: &[Datum]| Ok(Datum::from_bool(array_cmp(&a[0], &a[1])?.is_ge()))) as Builtin,
             "btarraycmp" => (|a: &[Datum]| Ok(Datum::from_i32(array_cmp(&a[0], &a[1])? as i32))) as Builtin,
+            // nbtcompare.c btoidvectorcmp: the length first (pg_proc's index on proargtypes).
+            "btoidvectorcmp" => (|a: &[Datum]| {
+                let len = |d: &Datum| cardinality(d.as_bytes());
+                let c = len(&a[0])?.cmp(&len(&a[1])?).then(array_cmp(&a[0], &a[1])?);
+                Ok(Datum::from_i32(c as i32))
+            }) as Builtin,
             "array_larger" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_gt() { a[0].clone() } else { a[1].clone() })) as Builtin,
             "array_smaller" => (|a: &[Datum]| Ok(if array_cmp(&a[0], &a[1])?.is_lt() { a[0].clone() } else { a[1].clone() })) as Builtin,
             "hash_array" => (|a: &[Datum]| Ok(Datum::from_i32(hash_array(&a[0])? as i32))) as Builtin,

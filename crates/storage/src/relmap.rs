@@ -1,11 +1,21 @@
 //! `pg_filenode.map`: relfilenodes of mapped catalogs (those with
 //! `pg_class.relfilenode = 0`). Layout and checks match
 //! src/backend/utils/cache/relmapper.c `RelMapFile` / `read_relmap_file`.
+//!
+//! Changes (VACUUM FULL / CLUSTER of a mapped catalog, a new file for one
+//! of its indexes) are relmapper.c's "active updates": the transaction
+//! sees them at once ([`Cluster::pending_relmap`]), everyone else after
+//! commit: `Transaction::commit` writes the file with an
+//! `XLOG_RELMAP_UPDATE` record before the commit record
+//! (`AtEOXact_RelationMap`); abort forgets them.
 
-use crate::{Oid, Smgr, crc32c, u32_at};
+use crate::xlog::{self, Put, Record};
+use crate::{Cluster, Db, Oid, RelFileLocator, Smgr, TransactionId, crc32c, u32_at};
 use errors::{Result, error, sqlstate};
 
 const FILENAME: &str = "pg_filenode.map";
+const TEMP_FILENAME: &str = "pg_filenode.map.tmp";
+pub(crate) const XLOG_RELMAP_UPDATE: u8 = 0x00;
 const FILEMAGIC: u32 = 0x592717;
 const MAX_MAPPINGS: usize = 64;
 /// `sizeof(RelMapFile)`: magic, count, 64 (oid, filenumber) pairs, crc.
@@ -56,6 +66,138 @@ impl RelMap {
     pub fn get(&self, relid: Oid) -> Option<Oid> {
         self.0.iter().find(|m| m.0 == relid).map(|m| m.1)
     }
+
+    /// `apply_map_update` with `add_okay = false`.
+    fn set(&mut self, relid: Oid, node: Oid) -> Result<()> {
+        let m = self.0.iter_mut().find(|m| m.0 == relid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "attempt to apply a mapping to unmapped relation %u", relid
+            )
+        })?;
+        m.1 = node;
+        Ok(())
+    }
+
+    /// The file's bytes, CRC included (`write_relmap_file`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(FILE_SIZE);
+        b.u32(FILEMAGIC).u32(self.0.len() as u32);
+        for &(o, n) in &self.0 {
+            b.u32(o).u32(n);
+        }
+        b.resize(FILE_SIZE - 4, 0);
+        let crc = crc32c(&b);
+        b.u32(crc);
+        b
+    }
+}
+
+/// The directory of a map: `global` or the database's.
+pub(crate) fn dir(db: Option<Db>) -> String {
+    db.map_or("global".into(), |d| {
+        crate::smgr::db_path(d.tablespace, d.oid)
+    })
+}
+
+/// Put a map file's bytes in place: a temp file, then a durable rename.
+pub(crate) fn write_file(smgr: &Smgr, dir: &str, bytes: &[u8]) -> Result<()> {
+    smgr.replace_file(
+        &format!("{dir}/{TEMP_FILENAME}"),
+        &format!("{dir}/{FILENAME}"),
+        bytes,
+    )
+}
+
+/// A transaction's map change, not yet committed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pending {
+    pub xid: TransactionId,
+    /// `None`: the shared map.
+    pub db: Option<Db>,
+    pub relid: Oid,
+    pub node: Oid,
+}
+
+impl Pending {
+    fn holds(&self, rel: &RelFileLocator) -> bool {
+        self.node == rel.rel && self.db.map_or(0, |d| d.oid) == rel.db
+    }
+}
+
+impl Cluster {
+    /// Mapped relation `relid`'s file as transaction `xid` changed it, if
+    /// it did (`RelationMapOidToFilenumber` seeing the active updates).
+    pub fn pending_relmap(&self, xid: TransactionId, relid: Oid) -> Option<Oid> {
+        if xid == 0 {
+            return None;
+        }
+        let p = self.relmap_pending.lock().unwrap();
+        (p.iter().find(|e| e.xid == xid && e.relid == relid)).map(|e| e.node)
+    }
+
+    /// The transaction that mapped a relation to `rel`'s file, and that
+    /// relation: until it commits, only that transaction reads the file.
+    pub(crate) fn pending_relmap_owner(
+        &self,
+        rel: &RelFileLocator,
+    ) -> Option<(TransactionId, Oid)> {
+        let p = self.relmap_pending.lock().unwrap();
+        p.iter().find(|e| e.holds(rel)).map(|e| (e.xid, e.relid))
+    }
+
+    /// The files any transaction mapped `relid` of database `db` to.
+    pub(crate) fn pending_files_of(&self, db: Option<Db>, relid: Oid) -> Vec<Oid> {
+        let p = self.relmap_pending.lock().unwrap();
+        (p.iter())
+            .filter(|e| e.relid == relid && e.db.map(|d| d.oid) == db.map(|d| d.oid))
+            .map(|e| e.node)
+            .collect()
+    }
+
+    pub(crate) fn add_pending_relmap(&self, e: Pending) {
+        let mut p = self.relmap_pending.lock().unwrap();
+        match p.iter_mut().find(|o| o.xid == e.xid && o.relid == e.relid) {
+            Some(o) => o.node = e.node,
+            None => p.push(e),
+        }
+    }
+
+    /// Take transaction `xid`'s pending changes out.
+    pub(crate) fn take_pending_relmap(&self, xid: TransactionId) -> Vec<Pending> {
+        let mut p = self.relmap_pending.lock().unwrap();
+        let (mine, rest) = p.drain(..).partition(|e| e.xid == xid);
+        *p = rest;
+        mine
+    }
+
+    /// `perform_relmap_update`: merge `updates` into the current map of
+    /// `db` (`None`: shared) and write it as `write_relmap_file` does, the
+    /// WAL record flushed first. One writer at a time
+    /// (`RelationMappingLock`).
+    pub(crate) fn write_relmap(
+        &self,
+        xid: TransactionId,
+        db: Option<Db>,
+        updates: &[(Oid, Oid)],
+    ) -> Result<()> {
+        let _g = self.relmap_write.lock().unwrap();
+        let dir = dir(db);
+        let mut map = RelMap::read(&self.smgr, &dir)?;
+        for &(relid, node) in updates {
+            map.set(relid, node)?;
+        }
+        let bytes = map.to_bytes();
+        // xl_relmap_update {dbid, tsid, nbytes}, then the map.
+        let (dbid, tsid) = db.map_or((0, crate::smgr::GLOBAL_TABLESPACE), |d| {
+            (d.oid, d.tablespace)
+        });
+        let mut r = Record::new(xlog::RM_RELMAP_ID, XLOG_RELMAP_UPDATE, xid);
+        r.main.u32(dbid).u32(tsid).u32(FILE_SIZE as u32);
+        r.main.extend_from_slice(&bytes);
+        self.log(&r, true)?;
+        write_file(&self.smgr, &dir, &bytes)
+    }
 }
 
 #[cfg(test)]
@@ -80,6 +222,12 @@ mod tests {
             e.message.render(),
             "relation mapping file \"global/pg_filenode.map\" contains incorrect checksum"
         );
+        assert_eq!(RelMap::parse(&m.to_bytes(), "x").unwrap(), m);
+        let mut m2 = m.clone();
+        m2.set(1259, 16500).unwrap();
+        assert!(m2.set(1249, 1).is_err());
+        let m2 = RelMap::parse(&m2.to_bytes(), "x").unwrap();
+        assert_eq!(m2.get(1259), Some(16500));
         b[4] = 65;
         assert!(RelMap::parse(&b, "x").is_err());
         assert!(RelMap::parse(&b[..10], "x").is_err());

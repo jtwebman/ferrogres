@@ -1297,8 +1297,15 @@ impl CatalogSnapshot {
         } else {
             (x.snapshot().xmin, x.cluster().control.next_multi)
         };
+        // A mapped relation's new file goes in the relation map instead.
+        let mapped = rel.relfilenode == 0;
+        if mapped {
+            self.map_relation(x, rows, &rel, new_rel)?;
+        }
         self.update_class(x, rows, relid, |_, e| {
-            e.set("relfilenode", oid(new_rel));
+            if !mapped {
+                e.set("relfilenode", oid(new_rel));
+            }
             // index_update_stats leaves a never-counted index at -1.
             e.set("relpages", int4(0));
             e.set("reltuples", Some(Datum::from_f32(-1.0)));
@@ -1309,6 +1316,21 @@ impl CatalogSnapshot {
         })?;
         x.drop_storage(old);
         Ok(NewStorage { old, new })
+    }
+
+    /// `RelationMapUpdateMap`: mapped relation `rel` gets file `node`,
+    /// seen by snapshots built from `rows` until we commit and by everyone
+    /// after.
+    fn map_relation(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        rel: &PgClass,
+        node: Oid,
+    ) -> Result<()> {
+        x.relmap_update((!rel.relisshared).then_some(self.db), rel.oid, node)?;
+        rows.relmap_xid = x.xid()?;
+        Ok(())
     }
 
     /// TRUNCATE of a table made in an earlier transaction
@@ -1378,6 +1400,9 @@ impl CatalogSnapshot {
             ..old
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
+        if relid < storage::xact::FIRST_NORMAL_OBJECT_ID {
+            return self.rewrite_catalog(x, &rel, NewStorage { old, new });
+        }
         let cols: Vec<&PgAttribute> = self
             .columns(relid)
             .iter()
@@ -1434,6 +1459,48 @@ impl CatalogSnapshot {
         )?;
         x.drop_storage(old);
         Ok((NewStorage { old, new }, CatalogSnapshot::new(self.db, rows)))
+    }
+
+    /// [`Self::rewrite_table`] of a system catalog (CLUSTER / VACUUM FULL),
+    /// as repack.c `swap_relation_files` does it: the TOAST table is
+    /// swapped by content (it and its index keep their OIDs and get new
+    /// files, `make_new_heap`'s OIDs for them), a mapped catalog gets its
+    /// new file through the relation map, and pg_class's own row is left
+    /// alone (`target_is_pg_class`: it would be updated in the old file).
+    /// Missing attribute values stay (catalogs have none).
+    fn rewrite_catalog(
+        &self,
+        x: &Transaction,
+        rel: &PgClass,
+        st: NewStorage,
+    ) -> Result<(NewStorage, CatalogSnapshot)> {
+        let mut rows = self.rows.clone();
+        if rel.reltoastrelid != 0 {
+            self.set_new_relfilenode(x, &mut rows, rel.reltoastrelid)?;
+            if let Some(i) = self.toast_index(rel.reltoastrelid) {
+                self.set_new_relfilenode(x, &mut rows, i)?;
+            }
+        }
+        let mapped = rel.relfilenode == 0;
+        if mapped {
+            self.map_relation(x, &mut rows, rel, st.new.rel)?;
+        }
+        if rel.oid != PG_CLASS {
+            let (xmin, mxid) = (x.snapshot().xmin, x.cluster().control.next_multi);
+            self.update_class(x, &mut rows, rel.oid, |_, e| {
+                if !mapped {
+                    e.set("relfilenode", oid(st.new.rel));
+                }
+                e.set("relpages", int4(0));
+                e.set("reltuples", Some(Datum::from_f32(-1.0)));
+                e.set("relallvisible", int4(0));
+                e.set("relallfrozen", int4(0));
+                e.set("relfrozenxid", oid(xmin));
+                e.set("relminmxid", oid(mxid));
+            })?;
+        }
+        x.drop_storage(st.old);
+        Ok((st, CatalogSnapshot::new(self.db, rows)))
     }
 
     /// Whether the live columns of `relid` may need TOAST.

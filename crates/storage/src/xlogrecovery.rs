@@ -8,7 +8,7 @@
 //! xlogutils.c `XLogReadBufferForRedo`): full-page images are restored
 //! first, a page whose LSN is at least the record's end is skipped, and
 //! everything is written and fsynced at the end. The resource managers
-//! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop),
+//! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
 //! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`])
 //! and Btree ([`crate::nbtree::xlog`]): what we write, and what stock's
 //! plain DML writes. Anything else is an error naming the record.
@@ -270,6 +270,7 @@ impl<'a> Redo<'a> {
             xlog::RM_SMGR_ID => self.smgr_redo(r)?,
             xlog::RM_CLOG_ID => self.clog_redo(r),
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
+            xlog::RM_RELMAP_ID => self.relmap_redo(r)?,
             // standby_redo: only hot standby needs its records.
             xlog::RM_STANDBY_ID => r.op() <= 0x20,
             xlog::RM_HEAP_ID => crate::heapam_xlog::heap_redo(self, r)?,
@@ -499,8 +500,31 @@ impl<'a> Redo<'a> {
                         .map_err(|e| io_error(&path, &e))?;
                 }
             }
-            _ => return Ok(false), // CREATE_WAL_LOG (its relmap records aren't replayed)
+            _ => return Ok(false), // CREATE_WAL_LOG
         }
+        Ok(true)
+    }
+
+    /// relmapper.c `relmap_redo`: put the logged map in place.
+    fn relmap_redo(&mut self, r: &Rec) -> Result<bool> {
+        let m = &r.main;
+        if r.op() != crate::relmap::XLOG_RELMAP_UPDATE || m.len() < 12 {
+            return Ok(false);
+        }
+        // xl_relmap_update {dbid, tsid, nbytes, data}
+        let n = u32_at(m, 8) as usize;
+        if n != crate::relmap::FILE_SIZE || m.len() < 12 + n {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "relmap_redo: wrong size %u in relmap update record", n as u32
+            ));
+        }
+        let (db, spc) = (u32_at(m, 0), u32_at(m, 4));
+        let dir = crate::relmap::dir((db != 0).then_some(crate::Db {
+            oid: db,
+            tablespace: spc,
+        }));
+        crate::relmap::write_file(self.smgr, &dir, &m[12..12 + n])?;
         Ok(true)
     }
 
