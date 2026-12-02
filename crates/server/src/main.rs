@@ -66,6 +66,8 @@ pub struct Shared {
     /// Free proc numbers (`ProcGlobal->freeProcs`: taken from the front,
     /// given back at the end), which name temp namespaces `pg_temp_N`.
     pub procs: Mutex<std::collections::VecDeque<u32>>,
+    /// Held by a checkpoint; `true` once shut down (no more checkpoints).
+    pub checkpointing: Mutex<bool>,
 }
 
 /// The latest committed catalog snapshot of each database, loaded on first
@@ -202,6 +204,14 @@ fn start() -> Result<(), PgError> {
         e
     };
     let cluster = Arc::new(Cluster::open(&data_dir).map_err(fatal)?);
+    // ponytail: no crash recovery of our own yet (P2-3); stock replays the WAL.
+    if cluster.control.state != storage::control::DbState::Shutdowned {
+        return Err(report!(
+            Fatal,
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "database system was not shut down cleanly; start stock postgres once to recover it"
+        ));
+    }
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
@@ -216,7 +226,12 @@ fn start() -> Result<(), PgError> {
             map: Mutex::new(HashMap::from([(template1.db.oid, template1)])),
         }),
         cluster,
+        checkpointing: Mutex::new(false),
     });
+    {
+        let shared = shared.clone();
+        thread::spawn(move || checkpointer(&shared));
+    }
 
     let mut threads = Vec::new();
     for addr in list(shared.guc.str("listen_addresses")) {
@@ -313,6 +328,8 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
         let _ = std::fs::remove_file(f);
     }
     // The shutdown checkpoint, so stock can open the folder.
+    let mut stopped = shared.checkpointing.lock().unwrap();
+    *stopped = true;
     if let Err(mut e) = shared.cluster.shutdown() {
         e.severity = Severity::Log;
         log(&e);
@@ -322,6 +339,30 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
         sqlstate::SUCCESSFUL_COMPLETION,
         "database system is shut down"
     ));
+}
+
+/// The checkpointer (checkpointer.c `CheckpointerMain`): an online
+/// checkpoint every `checkpoint_timeout`, which also bounds the pages kept
+/// in memory and the WAL crash recovery replays.
+// ponytail: time-driven only; max_wal_size-driven checkpoints come with the buffer manager.
+fn checkpointer(shared: &Shared) {
+    let every = Duration::from_secs(shared.guc.int("checkpoint_timeout").max(1) as u64);
+    let mut last = Instant::now();
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        if last.elapsed() < every {
+            continue;
+        }
+        last = Instant::now();
+        let stopped = shared.checkpointing.lock().unwrap();
+        if *stopped {
+            return;
+        }
+        if let Err(mut e) = shared.cluster.checkpoint() {
+            e.severity = Severity::Log;
+            log(&e);
+        }
+    }
 }
 
 /// A comma-separated list setting, blanks trimmed, empties dropped.

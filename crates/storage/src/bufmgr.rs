@@ -2,21 +2,36 @@
 //! every page we modify stays in memory until [`Buffers::flush`] writes it
 //! (with its checksum) through smgr. Pages only read are not cached.
 //!
+//! WAL: every change to a page of a WAL-logged relation is logged before
+//! the pool lock is let go. Code with its own record (heap, btree) calls
+//! [`Buffers::log`], which takes full-page images as stock decides them and
+//! stamps `pd_lsn`. Any other page changed under a [`PoolGuard`] is logged
+//! when the guard drops, as `XLOG_FPI` images (`log_newpages`: up to 32
+//! blocks per record), which stock replays whatever the access method.
+//!
 //! ponytail: one global lock, no eviction, write-back only at checkpoint;
 //! memory grows with the pages written between checkpoints. Phase 2's
 //! shared buffer pool (clock sweep, per-buffer content locks, WAL-before-data)
 //! replaces this module; callers only see `with_lock`/`read`/`flush`.
 
+use crate::xlog::{self, Lsn, Record, Wal};
 use crate::{BLCKSZ, Fork, RelFileLocator, Result, Smgr, page};
+use errors::{error, sqlstate};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 pub type Page = Box<[u8; BLCKSZ]>;
 type Tag = (RelFileLocator, Fork, u32);
 
-#[derive(Default)]
 pub struct Buffers {
     inner: Mutex<Pool>,
+    /// The WAL, opened on first use. Lock order: pool, transaction state,
+    /// WAL.
+    wal: Mutex<Option<Wal>>,
+    smgr: Smgr,
+    /// `pg_control` as read at open, and whether it said "shut down".
+    control: Vec<u8>,
+    shut_down: bool,
 }
 
 impl std::fmt::Debug for Buffers {
@@ -31,6 +46,39 @@ impl std::fmt::Debug for Buffers {
 pub struct Pool {
     pages: HashMap<Tag, Page>,
     nblocks: HashMap<(RelFileLocator, Fork), u32>,
+    /// Pages handed out for change under the current guard, with their
+    /// content as of then or as last logged (`None`: a new block).
+    touched: HashMap<Tag, Option<Page>>,
+    /// `RelationNeedsWAL` by relation: not temp, no init fork (unlogged).
+    logged: HashMap<RelFileLocator, bool>,
+}
+
+/// The locked pool. Dropping it logs the pages changed under it that no
+/// record covered (see the module doc).
+pub struct PoolGuard<'a> {
+    pool: MutexGuard<'a, Pool>,
+    b: &'a Buffers,
+}
+
+impl std::ops::Deref for PoolGuard<'_> {
+    type Target = Pool;
+    fn deref(&self) -> &Pool {
+        &self.pool
+    }
+}
+
+impl std::ops::DerefMut for PoolGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Pool {
+        &mut self.pool
+    }
+}
+
+impl Drop for PoolGuard<'_> {
+    fn drop(&mut self) {
+        // A failed WAL write sticks in `Wal` and fails the next flush
+        // (commit); nothing else can go wrong here.
+        let _ = self.b.log_touched(&mut self.pool);
+    }
 }
 
 impl Pool {
@@ -58,24 +106,37 @@ impl Pool {
         fork: Fork,
         blk: u32,
     ) -> Result<&mut [u8; BLCKSZ]> {
-        use std::collections::hash_map::Entry;
-        let slot = match self.pages.entry((rel, fork, blk)) {
-            Entry::Occupied(e) => return Ok(e.into_mut()),
-            Entry::Vacant(e) => e,
-        };
-        {
+        let tag = (rel, fork, blk);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.pages.entry(tag) {
             let mut p: Page = Box::new([0; BLCKSZ]);
             smgr.read_block(&rel, fork, blk, &mut p)?;
             if page::verify(&p[..], blk, checksums).is_err() {
-                return Err(errors::error!(
-                    errors::sqlstate::DATA_CORRUPTED,
+                return Err(error!(
+                    sqlstate::DATA_CORRUPTED,
                     "invalid page in block %u of relation \"%s\"",
                     blk,
                     rel.path(fork)
                 ));
             }
-            Ok(slot.insert(p))
+            e.insert(p);
         }
+        let p = self.pages.get_mut(&tag).unwrap();
+        if rel.backend.is_none() {
+            self.touched.entry(tag).or_insert_with(|| Some(p.clone()));
+        }
+        Ok(p)
+    }
+
+    /// `RelationNeedsWAL` for a relation's files: not temporary, and not
+    /// unlogged (an unlogged relation has an init fork, which is logged).
+    pub fn needs_wal(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> bool {
+        if rel.backend.is_some() {
+            return false;
+        }
+        fork == Fork::Init
+            || *(self.logged)
+                .entry(rel)
+                .or_insert_with(|| !smgr.exists(&rel, Fork::Init))
     }
 
     /// Copy a block into `buf` without caching it: our modified copy, or
@@ -117,6 +178,9 @@ impl Pool {
         self.nblocks.insert((rel, fork), blk + 1);
         let mut p: Page = Box::new([0; BLCKSZ]);
         init(&mut p[..]);
+        if rel.backend.is_none() {
+            self.touched.insert((rel, fork, blk), None);
+        }
         let slot = self
             .pages
             .entry((rel, fork, blk))
@@ -152,6 +216,8 @@ impl Pool {
     pub fn forget(&mut self, rel: RelFileLocator) {
         self.pages.retain(|t, _| t.0 != rel);
         self.nblocks.retain(|t, _| t.0 != rel);
+        self.touched.retain(|t, _| t.0 != rel);
+        self.logged.remove(&rel);
     }
 
     /// Empty a relation now, not at commit (`RelationTruncate` to 0 blocks
@@ -169,6 +235,8 @@ impl Pool {
         let ours = |r: &RelFileLocator| r.db == db.oid && r.spc == db.tablespace;
         self.pages.retain(|t, _| !ours(&t.0));
         self.nblocks.retain(|t, _| !ours(&t.0));
+        self.touched.retain(|t, _| !ours(&t.0));
+        self.logged.retain(|r, _| !ours(r));
     }
 
     /// Give database `dst` copies of `src`'s modified pages: what a file
@@ -194,8 +262,123 @@ impl Pool {
 }
 
 impl Buffers {
-    pub fn lock(&self) -> MutexGuard<'_, Pool> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn new(smgr: Smgr, control: &crate::ControlFile) -> Buffers {
+        Buffers {
+            inner: Default::default(),
+            wal: Default::default(),
+            smgr,
+            control: control.raw.clone(),
+            shut_down: control.state == crate::control::DbState::Shutdowned,
+        }
+    }
+
+    pub fn lock(&self) -> PoolGuard<'_> {
+        PoolGuard {
+            pool: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            b: self,
+        }
+    }
+
+    /// Run `f` on the WAL, opening it on first use (the folder must have
+    /// been shut down cleanly: we don't do recovery yet). `begin`: we are
+    /// about to write, so mark `pg_control` "in production" first, which
+    /// makes a crash visible to stock (it then replays our WAL).
+    pub fn with_wal<R>(
+        &self,
+        begin: bool,
+        f: impl FnOnce(&mut Wal, &Smgr) -> Result<R>,
+    ) -> Result<R> {
+        let mut g = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            if !self.shut_down {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "database system was not shut down cleanly; start stock postgres once to recover it"
+                ));
+            }
+            *g = Some(Wal::open(&self.smgr, &self.control)?);
+        }
+        let w = g.as_mut().unwrap();
+        if begin && !w.writing {
+            w.set_state(&self.smgr, xlog::DB_IN_PRODUCTION)?;
+            w.writing = true;
+        }
+        f(w, &self.smgr)
+    }
+
+    /// Whether the WAL was opened (something was written).
+    pub fn wal_open(&self) -> bool {
+        self.wal.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// `XLogInsert` of a record whose blocks are pages in `pool` (all
+    /// changed already, as in stock's critical sections); stamps their
+    /// `pd_lsn` with the record's end. Nothing is logged (0 comes back) for
+    /// relations that need no WAL.
+    pub fn log(&self, pool: &mut Pool, rec: &Record) -> Result<Lsn> {
+        for b in &rec.blocks {
+            if !pool.needs_wal(&self.smgr, b.rel, b.fork) {
+                return Ok(0);
+            }
+        }
+        let pages: Vec<&[u8]> = (rec.blocks.iter())
+            .map(|b| &pool.pages[&(b.rel, b.fork, b.blk)][..])
+            .collect();
+        let lsn = self.with_wal(true, |w, smgr| {
+            let bytes = xlog::assemble(rec, &pages, w.redo);
+            w.insert(smgr, bytes)
+        })?;
+        for b in &rec.blocks {
+            let tag = (b.rel, b.fork, b.blk);
+            let p = pool.pages.get_mut(&tag).unwrap();
+            if !page::is_new(&p[..]) {
+                xlog::set_page_lsn(&mut p[..], lsn);
+            }
+            let logged = p.clone();
+            pool.touched.insert(tag, Some(logged));
+        }
+        Ok(lsn)
+    }
+
+    /// Log the pages changed under the guard being dropped that no record
+    /// covered, as `XLOG_FPI` images (`log_newpages`). New blocks that
+    /// stayed all zeros need nothing (replay extends the file).
+    fn log_touched(&self, pool: &mut Pool) -> Result<()> {
+        if pool.touched.is_empty() {
+            return Ok(());
+        }
+        let touched = std::mem::take(&mut pool.touched);
+        let mut tags: Vec<Tag> = Vec::new();
+        for (tag, before) in touched {
+            let Some(p) = pool.pages.get(&tag) else {
+                continue;
+            };
+            let changed = match before {
+                Some(b) => b[..] != p[..],
+                None => !page::is_new(&p[..]),
+            };
+            if changed && pool.needs_wal(&self.smgr, tag.0, tag.1) {
+                tags.push(tag);
+            }
+        }
+        tags.sort_by_key(|t| (t.0.spc, t.0.db, t.0.rel, t.1 as u8, t.2));
+        for chunk in tags.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for batch in chunk.chunks(xlog::MAX_BLOCKS - 1) {
+                let mut rec = Record::new(xlog::RM_XLOG_ID, xlog::XLOG_FPI, 0);
+                for (i, t) in batch.iter().enumerate() {
+                    let p = &pool.pages[t];
+                    // log_newpage's page_std: safe to leave out the hole
+                    // only if it holds nothing.
+                    let std = xlog::page_hole(&p[..])
+                        .is_some_and(|(lo, up)| p[lo..up].iter().all(|&b| b == 0));
+                    let flags = xlog::REGBUF_FORCE_IMAGE | if std { xlog::REGBUF_STANDARD } else { 0 };
+                    rec.block(i as u8, t.0, t.1, t.2, flags);
+                }
+                self.log(pool, &rec)?;
+            }
+        }
+        pool.touched.clear();
+        Ok(())
     }
 
     /// Copy a block into `buf` for reading: our modified copy if we have one
@@ -225,6 +408,10 @@ impl Buffers {
     // per-session local buffers come with the phase 2 buffer manager.
     pub fn flush(&self, smgr: &Smgr, checksums: bool) -> Result<()> {
         let mut pool = self.lock();
+        // WAL before data.
+        if self.wal_open() {
+            self.with_wal(false, |w, smgr| w.flush(smgr))?;
+        }
         let mut tags: Vec<Tag> = (pool.pages.keys())
             .filter(|t| t.0.backend.is_none())
             .copied()

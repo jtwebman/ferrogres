@@ -117,10 +117,11 @@ impl Cluster {
         let smgr = Smgr::new(datadir);
         let control = ControlFile::read(&smgr)?;
         let transam = xact::Transam::new(control.next_xid, control.next_oid);
+        let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
         Ok(Cluster {
             smgr,
             control,
-            buffers: Default::default(),
+            buffers,
             clog: Default::default(),
             subtrans: Default::default(),
             transam,
@@ -199,6 +200,11 @@ impl Cluster {
 /// CRC-32C (Castagnoli), as `INIT_CRC32C`/`COMP_CRC32C`/`FIN_CRC32C` in
 /// src/include/port/pg_crc32c.h.
 pub(crate) fn crc32c(data: &[u8]) -> u32 {
+    crc32c_parts(&[data])
+}
+
+/// CRC-32C of the concatenation of `parts`.
+pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut t = [0u32; 256];
         let mut i = 0;
@@ -218,10 +224,12 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
         }
         t
     };
-    // ponytail: bytewise table, ~500 MB/s; only control files use it. Slice-by-8 or hw crc if WAL needs it.
+    // ponytail: bytewise table, ~500 MB/s, WAL included. Slice-by-8 or hw crc if WAL volume needs it.
     let mut crc = !0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    for data in parts {
+        for &b in *data {
+            crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
     }
     !crc
 }

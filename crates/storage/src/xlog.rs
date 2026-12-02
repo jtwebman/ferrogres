@@ -1,21 +1,25 @@
-//! Just enough WAL to hand a data folder back to stock Postgres: find the
-//! end of WAL after stock's clean shutdown, and append one new
-//! `XLOG_CHECKPOINT_SHUTDOWN` record carrying our `nextXid`/`nextOid`, then
-//! point `pg_control` at it.
+//! The write-ahead log in stock's format: records (src/include/access/
+//! xlogrecord.h, assembled like xloginsert.c `XLogRecordAssemble`, full-page
+//! images with the hole left out, `wal_compression` off), pages and segments
+//! (xlog_internal.h, xlog.c `CopyXLogRecordToWAL` / `AdvanceXLInsertBuffer`),
+//! `XLogFlush`, and checkpoint records with their `pg_control` update
+//! (xlog.c `CreateCheckPoint`, layouts in pg_control.h).
 //!
-//! Stock takes `nextXid`/`nextOid` from the checkpoint *record*, not from
-//! `pg_control`'s copy (xlog.c `StartupXLOG`), and `TrimCLOG` zeroes commit
-//! bits past `nextXid`; so without a new record stock would reuse our xids
-//! and lose our commits. Layouts: src/include/access/xlogrecord.h,
-//! xlog_internal.h (page headers), pg_control.h (`CheckPoint`).
+//! WAL continues stock's: [`Wal::open`] finds the end of WAL after stock's
+//! (or our) clean shutdown, the last record being that shutdown checkpoint.
+//! Records are appended to an in-memory tail; complete pages go to the
+//! segment files (`pg_wal/<tli><log><seg>`, `wal_segment_size` from
+//! `pg_control`) when the tail grows, everything at [`Wal::flush`]. File
+//! I/O goes through [`Smgr`]'s path-based calls, like `pg_control`.
 //!
-//! We copy stock's last checkpoint record as a template (same rmgr, info,
-//! `wal_level`, timelines, oldest* horizons) and patch `redo`, `nextXid`,
-//! `nextOid`, `time`, `xl_prev` and the CRC.
+//! Redo (our own crash recovery) is P2-3: a folder that needs recovery is
+//! refused, stock recovers it.
 
 use crate::control::{self, CONTROL_DATA_SIZE, CRC_OFFSET};
-use crate::{Oid, Smgr, crc32c, u16_at, u32_at, u64_at};
-use errors::{Result, error, sqlstate};
+use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
+use errors::{PgError, Result, error, sqlstate};
+
+pub type Lsn = u64;
 
 const XLOG_BLCKSZ: u64 = 8192;
 const SHORT_PHD: u64 = 24;
@@ -24,10 +28,49 @@ const XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
 const XLP_LONG_HEADER: u16 = 0x0002;
 /// `SizeOfXLogRecord`.
 const RECORD_HEADER: usize = 24;
-const RM_XLOG_ID: u8 = 0;
-const XLOG_CHECKPOINT_SHUTDOWN: u8 = 0x00;
-/// `XLR_BLOCK_ID_DATA_SHORT` + 1 length byte, then the `CheckPoint`.
-const CHECKPOINT_DATA: usize = RECORD_HEADER + 2;
+/// Write complete pages out once the in-memory tail is this big.
+const TAIL_LIMIT: usize = 1 << 20;
+
+// rmgrlist.h
+pub const RM_XLOG_ID: u8 = 0;
+pub const RM_XACT_ID: u8 = 1;
+pub const RM_SMGR_ID: u8 = 2;
+pub const RM_CLOG_ID: u8 = 3;
+pub const RM_DBASE_ID: u8 = 4;
+pub const RM_STANDBY_ID: u8 = 8;
+pub const RM_HEAP2_ID: u8 = 9;
+pub const RM_HEAP_ID: u8 = 10;
+pub const RM_BTREE_ID: u8 = 11;
+
+// pg_control.h
+pub const XLOG_CHECKPOINT_SHUTDOWN: u8 = 0x00;
+pub const XLOG_CHECKPOINT_ONLINE: u8 = 0x10;
+pub const XLOG_NEXTOID: u8 = 0x30;
+pub const XLOG_FPI: u8 = 0xB0;
+pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;
+/// `XLR_SPECIAL_REL_UPDATE`.
+pub const XLR_SPECIAL_REL_UPDATE: u8 = 0x01;
+
+// xloginsert.h
+pub const REGBUF_FORCE_IMAGE: u8 = 0x01;
+pub const REGBUF_NO_IMAGE: u8 = 0x02;
+pub const REGBUF_WILL_INIT: u8 = 0x04 | 0x02;
+pub const REGBUF_STANDARD: u8 = 0x08;
+pub const REGBUF_KEEP_DATA: u8 = 0x10;
+
+// xlogrecord.h
+const BKPBLOCK_HAS_IMAGE: u8 = 0x10;
+const BKPBLOCK_HAS_DATA: u8 = 0x20;
+const BKPBLOCK_WILL_INIT: u8 = 0x40;
+const BKPBLOCK_SAME_REL: u8 = 0x80;
+const BKPIMAGE_HAS_HOLE: u8 = 0x01;
+const BKPIMAGE_APPLY: u8 = 0x02;
+const XLR_BLOCK_ID_DATA_SHORT: u8 = 255;
+const XLR_BLOCK_ID_DATA_LONG: u8 = 254;
+/// `XLR_MAX_BLOCK_ID` + 1: block references per record.
+pub const MAX_BLOCKS: usize = 33;
+
+/// `sizeof(CheckPoint)`.
 const SIZEOF_CHECKPOINT: usize = 96;
 /// `offsetof(ControlFileData, checkPointCopy)`.
 const CONTROL_CHECKPOINT_COPY: usize = 40;
@@ -36,7 +79,179 @@ pub const PG_CONTROL_FILE_SIZE: usize = 8192;
 pub const DB_SHUTDOWNED: u32 = 1;
 pub const DB_IN_PRODUCTION: u32 = 6;
 
-fn bad_wal(lsn: u64) -> errors::PgError {
+/// A block reference (`XLogRegisterBuffer` + `XLogRegisterBufData`).
+#[derive(Clone, Debug)]
+pub struct BlockRef {
+    pub id: u8,
+    pub rel: RelFileLocator,
+    pub fork: Fork,
+    pub blk: u32,
+    /// `REGBUF_*`.
+    pub flags: u8,
+    pub data: Vec<u8>,
+}
+
+/// A record to insert (`XLogBeginInsert` ... `XLogInsert`).
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub rmid: u8,
+    /// rmgr bits plus maybe `XLR_SPECIAL_REL_UPDATE`.
+    pub info: u8,
+    /// `xl_xid`: `GetCurrentTransactionIdIfAny`.
+    pub xid: u32,
+    pub blocks: Vec<BlockRef>,
+    pub main: Vec<u8>,
+}
+
+impl Record {
+    pub fn new(rmid: u8, info: u8, xid: u32) -> Record {
+        Record {
+            rmid,
+            info,
+            xid,
+            ..Default::default()
+        }
+    }
+
+    /// `XLogRegisterBuffer`; returns the block's data to append to.
+    pub fn block(&mut self, id: u8, rel: RelFileLocator, fork: Fork, blk: u32, flags: u8) -> &mut Vec<u8> {
+        self.blocks.push(BlockRef {
+            id,
+            rel,
+            fork,
+            blk,
+            flags,
+            data: Vec::new(),
+        });
+        &mut self.blocks.last_mut().unwrap().data
+    }
+}
+
+/// Little-endian appends for building record data.
+pub trait Put {
+    fn u8(&mut self, v: u8) -> &mut Self;
+    fn u16(&mut self, v: u16) -> &mut Self;
+    fn u32(&mut self, v: u32) -> &mut Self;
+    fn u64(&mut self, v: u64) -> &mut Self;
+    fn locator(&mut self, r: &RelFileLocator) -> &mut Self;
+}
+
+impl Put for Vec<u8> {
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.push(v);
+        self
+    }
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    /// `RelFileLocator`: spcOid, dbOid, relNumber.
+    fn locator(&mut self, r: &RelFileLocator) -> &mut Self {
+        self.u32(r.spc).u32(r.db).u32(r.rel)
+    }
+}
+
+/// `PageGetLSN`.
+pub fn page_lsn(p: &[u8]) -> Lsn {
+    (u32_at(p, 0) as u64) << 32 | u32_at(p, 4) as u64
+}
+
+/// `PageSetLSN`.
+pub fn set_page_lsn(p: &mut [u8], lsn: Lsn) {
+    p[0..4].copy_from_slice(&((lsn >> 32) as u32).to_le_bytes());
+    p[4..8].copy_from_slice(&(lsn as u32).to_le_bytes());
+}
+
+/// The hole of a standard page (`pd_lower`..`pd_upper`), if it has one.
+pub fn page_hole(p: &[u8]) -> Option<(usize, usize)> {
+    let (lower, upper) = (u16_at(p, 12) as usize, u16_at(p, 14) as usize);
+    (lower >= crate::page::HEADER_SIZE && upper > lower && upper <= BLCKSZ).then_some((lower, upper))
+}
+
+/// `XLogRecordAssemble`: the record's bytes, header first (`xl_prev` and
+/// the CRC still unset: see [`Wal::insert`]), given each block's page and
+/// `RedoRecPtr`.
+pub fn assemble(rec: &Record, pages: &[&[u8]], redo: Lsn) -> Vec<u8> {
+    let mut hdr: Vec<u8> = vec![0; RECORD_HEADER];
+    let mut payload: Vec<u8> = Vec::new();
+    let mut prev_rel: Option<RelFileLocator> = None;
+    for (b, page) in rec.blocks.iter().zip(pages) {
+        let needs_backup = if b.flags & REGBUF_FORCE_IMAGE != 0 {
+            true
+        } else if b.flags & REGBUF_NO_IMAGE != 0 {
+            false
+        } else {
+            page_lsn(page) <= redo
+        };
+        let needs_data = !b.data.is_empty() && (b.flags & REGBUF_KEEP_DATA != 0 || !needs_backup);
+        let mut fork_flags = b.fork as u8;
+        if b.flags & REGBUF_WILL_INIT == REGBUF_WILL_INIT {
+            fork_flags |= BKPBLOCK_WILL_INIT;
+        }
+        let mut image = None;
+        if needs_backup {
+            let (hole_off, hole_len) = match (b.flags & REGBUF_STANDARD != 0)
+                .then(|| page_hole(page))
+                .flatten()
+            {
+                Some((lo, up)) => (lo, up - lo),
+                None => (0, 0),
+            };
+            fork_flags |= BKPBLOCK_HAS_IMAGE;
+            payload.extend_from_slice(&page[..hole_off]);
+            payload.extend_from_slice(&page[hole_off + hole_len..]);
+            let mut info = BKPIMAGE_APPLY;
+            if hole_len != 0 {
+                info |= BKPIMAGE_HAS_HOLE;
+            }
+            image = Some(((BLCKSZ - hole_len) as u16, hole_off as u16, info));
+        }
+        if needs_data {
+            fork_flags |= BKPBLOCK_HAS_DATA;
+            payload.extend_from_slice(&b.data);
+        }
+        let samerel = prev_rel == Some(b.rel);
+        if samerel {
+            fork_flags |= BKPBLOCK_SAME_REL;
+        }
+        prev_rel = Some(b.rel);
+        hdr.u8(b.id)
+            .u8(fork_flags)
+            .u16(if needs_data { b.data.len() as u16 } else { 0 });
+        if let Some((len, off, info)) = image {
+            hdr.u16(len).u16(off).u8(info);
+        }
+        if !samerel {
+            hdr.locator(&b.rel);
+        }
+        hdr.u32(b.blk);
+    }
+    if !rec.main.is_empty() {
+        if rec.main.len() > 255 {
+            hdr.u8(XLR_BLOCK_ID_DATA_LONG).u32(rec.main.len() as u32);
+        } else {
+            hdr.u8(XLR_BLOCK_ID_DATA_SHORT).u8(rec.main.len() as u8);
+        }
+        payload.extend_from_slice(&rec.main);
+    }
+    let total = hdr.len() + payload.len();
+    hdr[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+    hdr[4..8].copy_from_slice(&rec.xid.to_le_bytes());
+    hdr[16] = rec.info;
+    hdr[17] = rec.rmid;
+    hdr.extend_from_slice(&payload);
+    hdr
+}
+
+fn bad_wal(lsn: u64) -> PgError {
     error!(
         sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
         "invalid checkpoint record at %X/%08X",
@@ -45,21 +260,34 @@ fn bad_wal(lsn: u64) -> errors::PgError {
     )
 }
 
-/// The write position in WAL and the state to write the next checkpoint.
+/// The WAL insert position, its unwritten tail, and `pg_control`.
 #[derive(Debug)]
 pub struct Wal {
     seg_size: u64,
     tli: u32,
     sysid: u64,
     magic: u16,
-    /// The last checkpoint record, header included.
-    template: Vec<u8>,
-    /// Its LSN (`xl_prev` of the next record).
-    prev: u64,
-    /// Where the next record goes (MAXALIGNed end of WAL; may be a page start).
-    insert: u64,
+    /// The `CheckPoint` last written (`ControlFile->checkPointCopy`).
+    checkpoint: Vec<u8>,
+    /// Start of the last record (`xl_prev` of the next one).
+    prev: Lsn,
+    /// `RedoRecPtr`: blocks whose LSN is at most this get a full-page image.
+    pub redo: Lsn,
+    /// WAL bytes from `tail_start` (a page start) to the insert position,
+    /// page headers included; written up to `written`.
+    tail: Vec<u8>,
+    tail_start: u64,
+    /// Durable (fsynced) up to here.
+    flushed: u64,
+    /// Segments written since the last fsync, and the one last made full size.
+    unsynced: Vec<String>,
+    ready_seg: Option<u64>,
+    /// A failed write: WAL is unusable from then on (stock PANICs).
+    failed: Option<PgError>,
     /// `pg_control` as last written.
     pub control: Vec<u8>,
+    /// `pg_control` says "in production" (we wrote since the last shutdown).
+    pub writing: bool,
 }
 
 impl Wal {
@@ -67,44 +295,49 @@ impl Wal {
     /// is `ControlFile.raw`.
     pub fn open(smgr: &Smgr, control: &[u8]) -> Result<Wal> {
         let ckpt = u64_at(control, 32);
+        let cp = &control[CONTROL_CHECKPOINT_COPY..CONTROL_CHECKPOINT_COPY + SIZEOF_CHECKPOINT];
         let mut w = Wal {
             seg_size: u32_at(control, 240) as u64,
-            tli: u32_at(control, CONTROL_CHECKPOINT_COPY + 8),
+            tli: u32_at(cp, 8),
             sysid: u64_at(control, 0),
             magic: 0,
-            template: Vec::new(),
+            checkpoint: cp.to_vec(),
             prev: ckpt,
-            insert: 0,
+            redo: u64_at(cp, 0),
+            tail: Vec::new(),
+            tail_start: 0,
+            flushed: 0,
+            unsynced: Vec::new(),
+            ready_seg: None,
+            failed: None,
             control: control[..CONTROL_DATA_SIZE].to_vec(),
+            writing: false,
         };
         let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
         w.magic = u16_at(&page, 0);
         let head = w.read_bytes(smgr, ckpt, RECORD_HEADER)?.0;
         let len = u32_at(&head, 0) as usize;
-        if len != CHECKPOINT_DATA + SIZEOF_CHECKPOINT {
+        if len != RECORD_HEADER + 2 + SIZEOF_CHECKPOINT {
             return Err(bad_wal(ckpt));
         }
         let (rec, end) = w.read_bytes(smgr, ckpt, len)?;
         let ok = rec[17] == RM_XLOG_ID
             && rec[16] & 0xF0 == XLOG_CHECKPOINT_SHUTDOWN
-            && rec[24] == 255
+            && rec[24] == XLR_BLOCK_ID_DATA_SHORT
             && rec[25] as usize == SIZEOF_CHECKPOINT
             && record_crc(&rec) == u32_at(&rec, 20)
-            && rec[CHECKPOINT_DATA..]
-                == control[CONTROL_CHECKPOINT_COPY..CONTROL_CHECKPOINT_COPY + SIZEOF_CHECKPOINT];
+            && rec[RECORD_HEADER + 2..] == *cp;
         if !ok {
             return Err(bad_wal(ckpt));
         }
-        w.template = rec;
-        w.insert = end.next_multiple_of(8);
+        let insert = end.next_multiple_of(8);
         // Nothing may follow the checkpoint: zeros, or a stale page.
-        let next = w.insert;
-        let after = if next.is_multiple_of(XLOG_BLCKSZ) {
-            w.read_page(smgr, next)
-                .map(|p| u16_at(&p, 0) == w.magic && u64_at(&p, 8) == next)
+        let after = if insert.is_multiple_of(XLOG_BLCKSZ) {
+            w.read_page(smgr, insert)
+                .map(|p| u16_at(&p, 0) == w.magic && u64_at(&p, 8) == insert)
                 .unwrap_or(false)
         } else {
-            w.read_bytes(smgr, next, 4).map(|b| u32_at(&b.0, 0) != 0)?
+            w.read_bytes(smgr, insert, 4).map(|b| u32_at(&b.0, 0) != 0)?
         };
         if after {
             return Err(error!(
@@ -114,20 +347,37 @@ impl Wal {
                 ckpt as u32
             ));
         }
+        w.tail_start = insert - insert % XLOG_BLCKSZ;
+        if !insert.is_multiple_of(XLOG_BLCKSZ) {
+            let p = w.read_page(smgr, w.tail_start)?;
+            w.tail = p[..(insert - w.tail_start) as usize].to_vec();
+        }
+        w.flushed = insert;
         Ok(w)
     }
 
-    /// `GetXLogInsertRecPtr`: the LSN the next record will get.
-    pub fn insert_lsn(&self) -> u64 {
-        self.record_lsn(self.insert)
+    /// The byte position the next record's bytes go to.
+    fn insert_pos(&self) -> u64 {
+        self.tail_start + self.tail.len() as u64
     }
 
-    fn record_lsn(&self, pos: u64) -> u64 {
+    /// `GetXLogInsertRecPtr`: the LSN the next record will get.
+    pub fn insert_lsn(&self) -> Lsn {
+        let pos = self.insert_pos();
         if pos.is_multiple_of(XLOG_BLCKSZ) {
             pos + self.page_header_len(pos)
         } else {
             pos
         }
+    }
+
+    /// The end of the last record (`XactLastRecEnd`).
+    pub fn end_lsn(&self) -> Lsn {
+        self.insert_pos()
+    }
+
+    pub fn wal_level(&self) -> u32 {
+        u32_at(&self.checkpoint, 20)
     }
 
     fn page_header_len(&self, page: u64) -> u64 {
@@ -138,9 +388,9 @@ impl Wal {
         }
     }
 
-    /// `XLogFilePath` of the segment holding `lsn`.
-    fn seg_path(&self, lsn: u64) -> String {
-        let segno = lsn / self.seg_size;
+    /// `XLogFilePath` of the segment holding byte `pos`.
+    fn seg_path(&self, pos: u64) -> String {
+        let segno = pos / self.seg_size;
         let per_id = 0x1_0000_0000 / self.seg_size;
         format!(
             "pg_wal/{:08X}{:08X}{:08X}",
@@ -181,81 +431,180 @@ impl Wal {
         Ok((out, pos))
     }
 
-    /// Write a record at `self.insert`, with page headers where it crosses
-    /// pages (`CopyXLogRecordToWAL`); new pages are zero past the record.
-    fn write_record(&mut self, smgr: &Smgr, rec: &[u8]) -> Result<()> {
-        let mut pos = self.insert;
+    /// `XLogInsertRecord`: append an assembled record (see [`assemble`]),
+    /// setting `xl_prev` and the CRC. Returns the end LSN (what `PageSetLSN`
+    /// gets); [`Wal::prev`] is its start.
+    pub fn insert(&mut self, smgr: &Smgr, mut rec: Vec<u8>) -> Result<Lsn> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let start = self.insert_lsn();
+        rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
+        let crc = record_crc(&rec);
+        rec[20..24].copy_from_slice(&crc.to_le_bytes());
         let mut done = 0;
-        let mut synced = Vec::new();
         while done < rec.len() {
-            let page_start = pos - pos % XLOG_BLCKSZ;
-            let mut page = if pos.is_multiple_of(XLOG_BLCKSZ) {
-                let mut p = vec![0u8; XLOG_BLCKSZ as usize];
-                let long = page_start.is_multiple_of(self.seg_size);
+            let pos = self.insert_pos();
+            if pos.is_multiple_of(XLOG_BLCKSZ) {
+                let long = pos.is_multiple_of(self.seg_size);
                 let mut info = if done > 0 { XLP_FIRST_IS_CONTRECORD } else { 0 };
                 if long {
                     info |= XLP_LONG_HEADER;
                 }
-                p[0..2].copy_from_slice(&self.magic.to_le_bytes());
-                p[2..4].copy_from_slice(&info.to_le_bytes());
-                p[4..8].copy_from_slice(&self.tli.to_le_bytes());
-                p[8..16].copy_from_slice(&page_start.to_le_bytes());
-                p[16..20].copy_from_slice(&((rec.len() - done) as u32).to_le_bytes());
+                let rem = if done > 0 { rec.len() - done } else { 0 };
+                let t = &mut self.tail;
+                t.u16(self.magic).u16(info).u32(self.tli).u64(pos).u32(rem as u32).u32(0);
                 if long {
-                    p[24..32].copy_from_slice(&self.sysid.to_le_bytes());
-                    p[32..36].copy_from_slice(&(self.seg_size as u32).to_le_bytes());
-                    p[36..40].copy_from_slice(&(XLOG_BLCKSZ as u32).to_le_bytes());
+                    t.u64(self.sysid).u32(self.seg_size as u32).u32(XLOG_BLCKSZ as u32);
                 }
-                pos += self.page_header_len(pos);
-                p
-            } else {
-                self.read_page(smgr, page_start)?
-            };
-            let at = (pos % XLOG_BLCKSZ) as usize;
-            let take = (rec.len() - done).min(page.len() - at);
-            page[at..at + take].copy_from_slice(&rec[done..done + take]);
-            let path = self.seg_path(page_start);
-            smgr.extend_file(&path, self.seg_size)?;
-            smgr.write_at(&path, page_start % self.seg_size, &page)?;
-            if !synced.contains(&path) {
-                synced.push(path);
             }
+            let room = (XLOG_BLCKSZ - self.insert_pos() % XLOG_BLCKSZ) as usize;
+            let take = room.min(rec.len() - done);
+            self.tail.extend_from_slice(&rec[done..done + take]);
             done += take;
-            pos += take as u64;
         }
-        for p in &synced {
-            smgr.sync(p)?;
+        let end = self.insert_pos().next_multiple_of(8);
+        self.tail.resize((end - self.tail_start) as usize, 0);
+        self.prev = start;
+        if self.tail.len() > TAIL_LIMIT {
+            self.write_out(smgr, false)?;
         }
-        self.prev = self.record_lsn(self.insert);
-        self.insert = pos.next_multiple_of(8);
+        Ok(end)
+    }
+
+    /// Start of the last record inserted (`ProcLastRecPtr`).
+    pub fn prev(&self) -> Lsn {
+        self.prev
+    }
+
+    /// Write the tail to its segments: complete pages (then forget them),
+    /// and with `partial` the last, incomplete page too (zero-padded).
+    fn write_out(&mut self, smgr: &Smgr, partial: bool) -> Result<()> {
+        let r = self.write_out_inner(smgr, partial);
+        if let Err(e) = &r {
+            self.failed = Some(e.clone());
+        }
+        r
+    }
+
+    fn write_out_inner(&mut self, smgr: &Smgr, partial: bool) -> Result<()> {
+        let full = self.tail.len() - self.tail.len() % XLOG_BLCKSZ as usize;
+        let upto = if partial && full < self.tail.len() {
+            full + XLOG_BLCKSZ as usize
+        } else {
+            full
+        };
+        let mut data = std::mem::take(&mut self.tail);
+        let keep = data[full..].to_vec();
+        data.resize(upto, 0);
+        let mut off = 0;
+        while off < upto {
+            let pos = self.tail_start + off as u64;
+            let seg = pos / self.seg_size;
+            let n = ((self.seg_size - pos % self.seg_size) as usize).min(upto - off);
+            let path = self.seg_path(pos);
+            if self.ready_seg != Some(seg) {
+                smgr.extend_file(&path, self.seg_size)?;
+                self.ready_seg = Some(seg);
+            }
+            smgr.write_at(&path, pos % self.seg_size, &data[off..off + n])?;
+            if !self.unsynced.contains(&path) {
+                self.unsynced.push(path);
+            }
+            off += n;
+        }
+        self.tail_start += full as u64;
+        self.tail = keep;
         Ok(())
     }
 
-    /// Append a shutdown checkpoint with our counters and write a
-    /// `pg_control` saying "shut down" that points at it
-    /// (xlog.c `CreateCheckPoint(CHECKPOINT_IS_SHUTDOWN)`). Data pages and
-    /// `pg_xact` must be flushed first.
-    pub fn shutdown_checkpoint(&mut self, smgr: &Smgr, next_xid: u64, next_oid: Oid) -> Result<()> {
-        let lsn = self.insert_lsn();
-        let now = unix_now();
-        let mut rec = self.template.clone();
-        rec[4..8].copy_from_slice(&0u32.to_le_bytes()); // xl_xid
-        rec[8..16].copy_from_slice(&self.prev.to_le_bytes());
-        let cp = CHECKPOINT_DATA;
-        rec[cp..cp + 8].copy_from_slice(&lsn.to_le_bytes()); // redo = this record
-        rec[cp + 32..cp + 40].copy_from_slice(&next_xid.to_le_bytes());
-        rec[cp + 40..cp + 44].copy_from_slice(&next_oid.to_le_bytes());
-        rec[cp + 72..cp + 80].copy_from_slice(&now.to_le_bytes());
-        let crc = record_crc(&rec);
-        rec[20..24].copy_from_slice(&crc.to_le_bytes());
-        self.write_record(smgr, &rec)?;
-        self.template = rec;
+    /// `XLogFlush`: make everything inserted so far durable.
+    pub fn flush(&mut self, smgr: &Smgr) -> Result<()> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        if self.flushed >= self.insert_pos() {
+            return Ok(());
+        }
+        self.write_out(smgr, true)?;
+        for p in std::mem::take(&mut self.unsynced) {
+            if let Err(e) = smgr.sync(&p) {
+                self.failed = Some(e.clone());
+                return Err(e);
+            }
+        }
+        self.flushed = self.insert_pos();
+        Ok(())
+    }
 
+    /// Insert a record with no block references.
+    pub fn insert_simple(&mut self, smgr: &Smgr, rec: &Record) -> Result<Lsn> {
+        let bytes = assemble(rec, &[], self.redo);
+        self.insert(smgr, bytes)
+    }
+
+    /// `XLogPutNextOid`.
+    pub fn put_next_oid(&mut self, smgr: &Smgr, next_oid: Oid) -> Result<()> {
+        let mut r = Record::new(RM_XLOG_ID, XLOG_NEXTOID, 0);
+        r.main.u32(next_oid);
+        self.insert_simple(smgr, &r).map(drop)
+    }
+
+    /// The first half of an online checkpoint: the `XLOG_CHECKPOINT_REDO`
+    /// record, whose start becomes `RedoRecPtr`.
+    pub fn checkpoint_redo(&mut self, smgr: &Smgr) -> Result<Lsn> {
+        let mut r = Record::new(RM_XLOG_ID, XLOG_CHECKPOINT_REDO, 0);
+        r.main.u32(self.wal_level());
+        self.insert_simple(smgr, &r)?;
+        self.redo = self.prev;
+        Ok(self.redo)
+    }
+
+    /// The checkpoint record and `pg_control` (`CreateCheckPoint` after
+    /// `CheckPointGuts`): `redo` is this record (shutdown) or the redo
+    /// record's start (online). Data pages and `pg_xact` must be flushed
+    /// first.
+    pub fn checkpoint(
+        &mut self,
+        smgr: &Smgr,
+        shutdown: bool,
+        next_xid: u64,
+        next_oid: Oid,
+        oldest_active: u32,
+    ) -> Result<()> {
+        let redo = if shutdown {
+            self.insert_lsn()
+        } else {
+            self.redo
+        };
+        let mut cp = self.checkpoint.clone();
+        cp[0..8].copy_from_slice(&redo.to_le_bytes());
+        cp[32..40].copy_from_slice(&next_xid.to_le_bytes());
+        cp[40..44].copy_from_slice(&next_oid.to_le_bytes());
+        cp[72..80].copy_from_slice(&unix_now().to_le_bytes());
+        cp[88..92].copy_from_slice(&oldest_active.to_le_bytes());
+        let info = if shutdown {
+            XLOG_CHECKPOINT_SHUTDOWN
+        } else {
+            XLOG_CHECKPOINT_ONLINE
+        };
+        let mut r = Record::new(RM_XLOG_ID, info, 0);
+        r.main = cp.clone();
+        self.insert_simple(smgr, &r)?;
+        self.flush(smgr)?;
+        self.redo = redo;
+        self.checkpoint = cp;
+        let lsn = self.prev;
         let c = &mut self.control;
         c[32..40].copy_from_slice(&lsn.to_le_bytes());
         c[CONTROL_CHECKPOINT_COPY..CONTROL_CHECKPOINT_COPY + SIZEOF_CHECKPOINT]
-            .copy_from_slice(&self.template[cp..]);
-        self.set_state(smgr, DB_SHUTDOWNED)
+            .copy_from_slice(&self.checkpoint);
+        let state = if shutdown {
+            DB_SHUTDOWNED
+        } else {
+            DB_IN_PRODUCTION
+        };
+        self.set_state(smgr, state)
     }
 
     /// Rewrite `pg_control` with a new `state` (`UpdateControlFile`).
@@ -263,7 +612,7 @@ impl Wal {
         let c = &mut self.control;
         c[16..20].copy_from_slice(&state.to_le_bytes());
         c[24..32].copy_from_slice(&unix_now().to_le_bytes());
-        let crc = crc32c(&c[..CRC_OFFSET]);
+        let crc = crate::crc32c(&c[..CRC_OFFSET]);
         c[CRC_OFFSET..CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
         let mut file = vec![0u8; PG_CONTROL_FILE_SIZE];
         file[..CONTROL_DATA_SIZE].copy_from_slice(c);
@@ -275,11 +624,61 @@ impl Wal {
 /// `xl_crc`: CRC-32C of the data after the header, then the header up to
 /// `xl_crc` (xloginsert.c `XLogRecordAssemble`).
 fn record_crc(rec: &[u8]) -> u32 {
-    crc32c(&[&rec[RECORD_HEADER..], &rec[..20]].concat())
+    crc32c_parts(&[&rec[RECORD_HEADER..], &rec[..20]])
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// `GetCurrentTimestamp`: microseconds since 2000-01-01.
+pub(crate) fn timestamp_now() -> i64 {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_secs() as i64 - 946_684_800) * 1_000_000 + d.subsec_micros() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc() -> RelFileLocator {
+        RelFileLocator {
+            spc: 1663,
+            db: 5,
+            rel: 16384,
+            backend: None,
+        }
+    }
+
+    #[test]
+    fn assemble_insert_shape() {
+        // A heap insert without image: header, one block header with data,
+        // short main data.
+        let mut r = Record::new(RM_HEAP_ID, 0, 750);
+        r.main.u16(1).u8(0);
+        r.block(0, loc(), Fork::Main, 0, REGBUF_STANDARD).extend_from_slice(&[1, 2, 3]);
+        let mut page = vec![0u8; BLCKSZ];
+        crate::page::init(&mut page, 0);
+        set_page_lsn(&mut page, 100);
+        let b = assemble(&r, &[&page], 50);
+        // 24 + (4 + 12 + 4) + 2 + 3 + 3
+        assert_eq!(b.len(), 52);
+        assert_eq!(u32_at(&b, 0), 52);
+        assert_eq!(b[24], 0);
+        assert_eq!(b[25], BKPBLOCK_HAS_DATA);
+        assert_eq!(u16_at(&b, 26), 3);
+        assert_eq!(b[44], XLR_BLOCK_ID_DATA_SHORT);
+        assert_eq!(b[45], 3);
+        // With RedoRecPtr past the page LSN: an image with the hole cut,
+        // no data.
+        let b = assemble(&r, &[&page], 100);
+        assert_eq!(b[25], BKPBLOCK_HAS_IMAGE);
+        assert_eq!(u16_at(&b, 28), 24); // image length: header only
+        assert_eq!(u16_at(&b, 30), 24); // hole offset
+        assert_eq!(b[32], BKPIMAGE_HAS_HOLE | BKPIMAGE_APPLY);
+    }
 }
