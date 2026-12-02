@@ -277,11 +277,22 @@ impl SetCall {
             Some(rf) => {
                 let rf = rf.clone();
                 Box::new(rows.map(move |r| {
+                    let r = r?;
+                    if r.len() != rf.desc.len() {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "returned record type does not match expected record type"
+                        )
+                        .detail(
+                            "Number of returned columns (%d) does not match expected column count (%d).",
+                            vec![errors::Arg::from(r.len() as i32), errors::Arg::from(rf.desc.len() as i32)],
+                        ));
+                    }
                     Ok(vec![Some(super::record::form(
                         rf.typid,
                         &rf.desc,
                         &rf.trailer,
-                        &r?,
+                        &r,
                     )?)])
                 }))
             }
@@ -468,6 +479,11 @@ pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
             cat.proc(funcid).map_or("", |p| p.proname.as_str())
         )),
     }
+}
+
+/// A function written in SQL or a procedural language (not built in).
+pub fn is_sql_impl(cat: &CatalogSnapshot, funcid: Oid) -> bool {
+    matches!(implementation(cat, funcid), Ok((Impl::Sql, _)))
 }
 
 /// The arguments of a call, defaults added, compiled, and their types.

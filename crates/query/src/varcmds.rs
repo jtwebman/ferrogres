@@ -1,0 +1,254 @@
+//! SET, RESET and SHOW run by procedural code through SPI
+//! (`ExecSetVariableStmt`, `GetPGVariable` in src/backend/utils/misc/guc_funcs.c).
+//! The server runs top-level ones itself (it also keeps the current role);
+//! the checks both share live here.
+
+use crate::QueryCtx;
+use catalog::{CatalogSnapshot, SearchPath};
+use errors::{PgError, Result, Severity, error, sqlstate};
+use guc::{Action, Context, Guc, SetArg, Source};
+use parser::ast::{AConst, Node, Value, VariableSetKind as V, VariableSetStmt};
+
+fn not_implemented() -> PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "this statement is not supported in procedural code yet"
+    )
+}
+
+/// `parse_bool`: `None` if not a boolean.
+pub fn parse_bool(s: &str) -> Option<bool> {
+    let s = s.to_ascii_lowercase();
+    let prefix = |w: &str, min: usize| s.len() >= min && w.starts_with(&s);
+    if prefix("true", 1) || prefix("yes", 1) || prefix("on", 2) || s == "1" {
+        Some(true)
+    } else if prefix("false", 1) || prefix("no", 1) || prefix("off", 2) || s == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// An `A_Const` argument of SET (`flatten_set_variable_args`).
+pub fn set_arg(n: &Node) -> Result<SetArg> {
+    Ok(match n {
+        Node::AConst(AConst { val, .. }) => match val {
+            None => SetArg::Null,
+            Some(Value::Integer(i)) => SetArg::Int(*i),
+            Some(Value::Float(s)) => SetArg::Float(s.clone()),
+            Some(Value::String(s) | Value::BitString(s)) => SetArg::Str(s.clone()),
+            Some(Value::Boolean(b)) => SetArg::Str(b.to_string()),
+        },
+        // SET TIME ZONE INTERVAL '...' [fields]: through interval_in and
+        // back to normalize, as flatten_set_variable_args does.
+        Node::TypeCast(tc) => {
+            let Node::AConst(AConst {
+                val: Some(Value::String(s)),
+                ..
+            }) = &tc.arg
+            else {
+                return Err(not_implemented());
+            };
+            let mods = tc
+                .type_name
+                .typmods
+                .iter()
+                .map(|m| match m {
+                    Node::AConst(AConst {
+                        val: Some(Value::Integer(i)),
+                        ..
+                    }) => Ok(*i),
+                    _ => Err(not_implemented()),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let typmod = if mods.is_empty() {
+                -1
+            } else {
+                types::datetime::timestamp::intervaltypmodin(&mods)?
+            };
+            let cfg = types::DateTimeConfig::default();
+            let iv = types::datetime::timestamp::interval_in(s, typmod, &cfg)?;
+            SetArg::Interval(types::datetime::timestamp::interval_out(&iv, &cfg))
+        }
+        _ => return Err(not_implemented()),
+    })
+}
+
+/// The check hooks of `transaction_isolation`, `transaction_read_only`
+/// and `transaction_deferrable` (commands/variable.c), which need the
+/// transaction state the guc crate doesn't have: `sub`: in a
+/// subtransaction; `snap`: a snapshot was taken.
+pub fn check_transaction_setting(
+    guc: &Guc,
+    sub: bool,
+    snap: bool,
+    name: &str,
+    v: &str,
+) -> Result<()> {
+    let msg = match name.to_ascii_lowercase().as_str() {
+        "transaction_isolation" => {
+            let v = v.to_ascii_lowercase();
+            let levels = [
+                "serializable",
+                "repeatable read",
+                "read committed",
+                "read uncommitted",
+            ];
+            let change = levels.contains(&v.as_str())
+                && guc.get("transaction_isolation").as_deref() != Some(&v);
+            if change && snap {
+                Some("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+            } else if change && sub {
+                Some("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction")
+            } else {
+                None
+            }
+        }
+        "transaction_read_only" => {
+            let to_rw = parse_bool(v) == Some(false) && guc.bool("transaction_read_only");
+            if to_rw && sub {
+                Some("cannot set transaction read-write mode inside a read-only transaction")
+            } else if to_rw && snap {
+                Some("transaction read-write mode must be set before any query")
+            } else {
+                None
+            }
+        }
+        "transaction_deferrable" => (sub && parse_bool(v).is_some())
+            .then_some("SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction"),
+        _ => None,
+    };
+    match msg {
+        Some(m) => Err(PgError::new(
+            Severity::Error,
+            sqlstate::ACTIVE_SQL_TRANSACTION,
+            m,
+            vec![],
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `check_default_text_search_config` (ts_cache.c): the configuration
+/// must exist, and the value is stored schema-qualified. `Some` is the
+/// value to store.
+pub fn check_ts_config_setting(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    name: &str,
+    v: &str,
+) -> Result<Option<String>> {
+    if !name.eq_ignore_ascii_case("default_text_search_config") {
+        return Ok(None);
+    }
+    let cfg = guc::split_identifier_string(v, b'.')
+        .filter(|n| !n.is_empty())
+        .and_then(|n| {
+            let refs: Vec<&str> = n.iter().map(String::as_str).collect();
+            cat.ts_config_oid_by_names(sp, &refs).ok().flatten()
+        })
+        .and_then(|o| cat.ts_config_name(o));
+    let Some((nsp, cfgname)) = cfg else {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"%s\": \"%s\"", "default_text_search_config", v
+        ));
+    };
+    let nspname = cat.namespace(nsp).map_or("", |n| n.nspname.as_str());
+    Ok(Some(format!(
+        "{}.{}",
+        guc::quote_identifier(nspname, false),
+        guc::quote_identifier(cfgname, false)
+    )))
+}
+
+/// `ExecSetVariableStmt` for procedural code. `snap`: a snapshot was
+/// taken in this transaction. SET ROLE and SESSION AUTHORIZATION change
+/// what the running statement is, which only the server can do.
+pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
+    let action = if s.is_local {
+        Action::Local
+    } else {
+        Action::Set
+    };
+    let name = s.name.as_deref().unwrap_or("");
+    let sub = ctx.xact.nest_level() > 0;
+    let value = |name: &str, v: Option<&str>, action: Action| -> Result<()> {
+        let mut g = ctx.guc.guc();
+        if name.eq_ignore_ascii_case("role") || name.eq_ignore_ascii_case("session_authorization") {
+            return Err(not_implemented());
+        }
+        let canon = match v {
+            Some(v) => {
+                check_transaction_setting(&g, sub, snap, name, v)?;
+                check_ts_config_setting(ctx.catalog, ctx.search_path, name, v)?
+            }
+            None => None,
+        };
+        let c = if ctx.superuser {
+            Context::Suset
+        } else {
+            Context::Userset
+        };
+        g.set(name, canon.as_deref().or(v), c, Source::Session, action)
+            .map(|_| ())
+    };
+    let var = |name: &str, args: &[&Node], action: Action| -> Result<()> {
+        let args = args
+            .iter()
+            .map(|a| set_arg(a))
+            .collect::<Result<Vec<_>>>()?;
+        let v = ctx.guc.guc().flatten_set_args(name, &args)?;
+        value(name, v.as_deref(), action)
+    };
+    match s.kind {
+        V::Value => var(name, &s.args.iter().collect::<Vec<_>>(), action),
+        V::Current => {
+            let v = ctx.guc.guc().show(name)?.1;
+            value(name, Some(&v), action)
+        }
+        V::Multi if name == "TRANSACTION SNAPSHOT" => Err(not_implemented()),
+        V::Multi => {
+            // TRANSACTION sets transaction_*, SESSION CHARACTERISTICS
+            // the default_transaction_* ones.
+            let prefix = if name == "TRANSACTION" {
+                ""
+            } else {
+                "default_"
+            };
+            for a in &s.args {
+                if let Node::DefElem(d) = a {
+                    var(
+                        &format!("{prefix}{}", d.defname),
+                        &d.arg.iter().collect::<Vec<_>>(),
+                        action,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        V::Default | V::Reset => value(name, None, action),
+        V::ResetAll => {
+            ctx.guc.guc().reset_all();
+            Ok(())
+        }
+    }
+}
+
+/// SHOW: the column names and the rows (one, or all settings).
+pub fn show(ctx: &QueryCtx, name: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    let mut g = ctx.guc.guc();
+    if name.eq_ignore_ascii_case("all") {
+        let rows = g
+            .show_all()
+            .into_iter()
+            .map(|(n, v, d)| vec![n.into(), v, d.into()])
+            .collect();
+        return Ok((
+            vec!["name".into(), "setting".into(), "description".into()],
+            rows,
+        ));
+    }
+    let (col, v) = g.show(name)?;
+    Ok((vec![col], vec![vec![v]]))
+}

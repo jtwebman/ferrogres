@@ -119,6 +119,7 @@ pub mod tsearchcmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
+pub mod varcmds;
 mod view;
 
 use catalog::{CatalogSnapshot, SearchPath};
@@ -231,6 +232,36 @@ pub struct Session {
     /// Which top-level transaction this is (the server bumps it at each
     /// transaction end): cursors from an ended one are gone.
     pub xact_gen: Cell<u64>,
+    /// The running CALL/DO may end transactions (`!atomic`): set by the
+    /// server for a top-level CALL or DO outside a transaction block, and
+    /// by procedural code for the CALL/DO it runs when it is not atomic.
+    pub nonatomic: Cell<bool>,
+    /// How many times procedural code ended and restarted the transaction
+    /// during the running statement (the server catches up afterwards).
+    pub xact_restarts: Cell<u32>,
+    /// The committed catalogs the current transaction's started from.
+    pub catalog_base: RefCell<Option<Arc<CatalogSnapshot>>>,
+    /// Ends the transaction on behalf of procedural COMMIT/ROLLBACK.
+    pub xact_end: Option<Box<dyn XactEnd>>,
+    /// Search paths procedural code switched to (`SET search_path`),
+    /// kept for the session's life so statements can borrow them.
+    // ponytail: one small leak per distinct path per session.
+    pub(crate) sp_intern: RefCell<Vec<&'static SearchPath>>,
+}
+
+/// What the server does to end a transaction from inside a statement
+/// (`CommitTransaction`/`AbortTransaction` and publishing catalog changes).
+pub trait XactEnd {
+    /// End `x` (commit or abort) and start the next transaction in it at
+    /// `start_time`. `ddl`: the catalogs changed from the first to the
+    /// second; the committed catalogs are what the session sees after.
+    fn end(
+        &self,
+        x: &Transaction,
+        commit: bool,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        start_time: i64,
+    ) -> Result<Arc<CatalogSnapshot>>;
 }
 
 #[derive(Clone, Copy, Debug)]

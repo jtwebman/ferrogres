@@ -10,10 +10,13 @@
 //! Trigger functions run through [`ProcLanguage::call_trigger`]
 //! ([`exec::exec_trigger`]), compiled once per function and table.
 //!
-//! Not here yet: transition tables (REFERENCING), event triggers, COMMIT and
-//! ROLLBACK in procedures, composite values crossing into SQL (whole-row
-//! variables as query parameters, `RETURN` of a row expression). Exception
-//! blocks run in a subtransaction ([`query::spi::Spi::begin_subxact`]).
+//! COMMIT and ROLLBACK work in procedures and DO blocks called from the top
+//! level outside a transaction block ([`query::spi::Spi::end_transaction`]).
+//! Exception blocks run in a subtransaction
+//! ([`query::spi::Spi::begin_subxact`]).
+//!
+//! Not here yet: transition tables (REFERENCING), event triggers, nested
+//! record field assignment, procedures with SET clauses staying atomic.
 
 pub mod comp;
 pub mod exec;
@@ -103,6 +106,7 @@ impl ProcLanguage for Plpgsql {
             ));
         };
         let func = compiled(&spi, cat, p, f, false)?;
+        spi.nonatomic.set(f.nonatomic);
         exec::exec_function(&func, spi, args, set)
     }
 
@@ -124,6 +128,7 @@ impl ProcLanguage for Plpgsql {
 
     fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()> {
         let spi = Spi::from_ctx(ctx);
+        spi.nonatomic.set(ctx.session.nonatomic.get());
         let check = guc_bool(ctx.guc, "check_function_bodies", true);
         let opts = comp::Options::from_guc(ctx.guc);
         let func = comp::compile_inline(
@@ -160,6 +165,7 @@ impl ProcLanguage for Plpgsql {
             rettype: comp::TRIGGER,
             inputcollid: 0,
             argtypes: &[t.rel.oid],
+            nonatomic: false,
         };
         let func = compiled(&spi, cat, p, &call, true)?;
         exec::exec_trigger(&func, spi, t)
@@ -188,7 +194,7 @@ fn compiled(
     let opts = comp::Options::from_guc(spi.env.guc);
     let func = Rc::new(comp::compile(
         cat,
-        spi.sp,
+        spi.sp(),
         p,
         (!trigger).then_some(f),
         None,

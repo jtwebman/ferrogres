@@ -718,7 +718,9 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             for f in functions {
                 let call = match &f.funcexpr {
                     crate::nodes::Expr::Func(fe)
-                        if fe.funcretset || expr::returns_rows(cat, fe)? =>
+                        if fe.funcretset
+                            || expr::returns_rows(cat, fe)?
+                            || (!f.coldefs.is_empty() && expr::is_sql_impl(cat, fe.funcid)) =>
                     {
                         let mut c = expr::compile_set_call(cat, fe, &l)?;
                         c.coldefs = f.coldefs.clone();

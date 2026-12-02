@@ -118,8 +118,19 @@ impl Catalogs {
         ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
         shared: bool,
     ) -> Result<(), PgError> {
+        self.commit_with(|| tx.commit(), db, ddl, shared)
+    }
+
+    /// [`Catalogs::commit`] with the commit itself done by `commit`.
+    pub fn commit_with(
+        &self,
+        commit: impl FnOnce() -> storage::Result<()>,
+        db: Oid,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        shared: bool,
+    ) -> Result<(), PgError> {
         let mut m = self.map.lock().unwrap();
-        tx.commit()?;
+        commit()?;
         if shared {
             m.clear();
         } else if let Some((base, ours)) = ddl {
@@ -133,6 +144,31 @@ impl Catalogs {
             }
         }
         Ok(())
+    }
+}
+
+/// Procedural COMMIT/ROLLBACK: ends the session's transaction in place.
+pub struct EndHook {
+    pub catalogs: Arc<Catalogs>,
+    pub db: Oid,
+    pub dbname: String,
+}
+
+impl query::XactEnd for EndHook {
+    fn end(
+        &self,
+        x: &storage::Transaction,
+        commit: bool,
+        ddl: Option<(Arc<CatalogSnapshot>, Arc<CatalogSnapshot>)>,
+        start_time: i64,
+    ) -> Result<Arc<CatalogSnapshot>, PgError> {
+        if commit {
+            self.catalogs
+                .commit_with(|| x.restart(true, start_time), self.db, ddl, false)?;
+        } else {
+            x.restart(false, start_time)?;
+        }
+        self.catalogs.get(self.db, &self.dbname)
     }
 }
 

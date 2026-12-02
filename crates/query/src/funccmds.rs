@@ -2339,7 +2339,7 @@ pub(crate) fn run_call(
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<Vec<_>>>()?;
     let argtypes = exprs.iter().map(Expr::typ).collect();
-    let call = crate::exec::sqlfunc::SqlFnCall::new(
+    let mut call = crate::exec::sqlfunc::SqlFnCall::new(
         f.funcid,
         f.funcresulttype,
         f.inputcollid,
@@ -2347,6 +2347,11 @@ pub(crate) fn run_call(
         args,
         argtypes,
     );
+    // ExecuteCallStmt: SECURITY DEFINER procedures run atomically.
+    // ponytail: SET clauses (proconfig) aren't in the snapshot, so a
+    // procedure with them can still end transactions.
+    call.nonatomic =
+        ctx.session.nonatomic.get() && cat.proc(f.funcid).is_some_and(|p| !p.prosecdef);
     let planned = crate::plan::Planned {
         plan: crate::nodes::Plan::Result {
             tlist: Vec::new(),

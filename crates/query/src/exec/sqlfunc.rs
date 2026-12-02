@@ -368,6 +368,9 @@ pub struct SqlFnCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    /// A procedure called by a top-level CALL (or one non-atomic code
+    /// CALLs): it may end transactions.
+    pub nonatomic: bool,
     body: OnceCell<Rc<Body>>,
 }
 
@@ -387,6 +390,7 @@ impl SqlFnCall {
             strict,
             args,
             argtypes,
+            nonatomic: false,
             body: OnceCell::new(),
         }
     }
@@ -506,9 +510,42 @@ impl SqlFnCall {
         };
         let (rows, tuple) = self.run(vals, cx, false)?;
         if tuple {
-            return Err(crate::analyze::not_supported(
-                "SQL functions returning rows outside FROM",
-            ));
+            // A row result as one composite value.
+            let Some(r) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            let cat = cx.io.cat;
+            let mut it = r.into_iter();
+            let base = cat.base_type(self.rettype);
+            if base != RECORD && cat.typ(base).is_some_and(|t| t.typrelid != 0) {
+                let desc = super::record::named_desc(cat, base)?;
+                let vals: Row = desc
+                    .iter()
+                    .map(|a| {
+                        if a.typid == 0 {
+                            None
+                        } else {
+                            it.next().flatten()
+                        }
+                    })
+                    .collect();
+                let tr = super::record::trailer(cat, &desc);
+                return super::record::form(base, &desc, &tr, &vals).map(Some);
+            }
+            let p = cat.proc(self.funcid);
+            let cols = p.and_then(|p| result_columns(cat, p, self.rettype));
+            let Some(cols) = cols else {
+                return Err(crate::analyze::not_supported(
+                    "SQL functions returning rows outside FROM",
+                ));
+            };
+            let desc: Vec<storage::Attr> = cols
+                .iter()
+                .map(|c| super::record::attr_of_type(cat, c.map_or(0, |c| c.0)))
+                .collect();
+            let vals: Row = it.collect();
+            let tr = super::record::trailer(cat, &desc);
+            return super::record::form(RECORD, &desc, &tr, &vals).map(Some);
         }
         Ok(rows
             .into_iter()
@@ -521,7 +558,30 @@ impl SqlFnCall {
         let Some(vals) = self.arg_values(row, cx, None)? else {
             return Ok(Vec::new());
         };
-        Ok(self.run(vals, cx, true)?.0)
+        let (rows, tuple) = self.run(vals, cx, true)?;
+        // A RECORD function without declared columns returns each row as
+        // one record value: its fields are the row.
+        let cat = cx.io.cat;
+        let undeclared = self.rettype == RECORD
+            && !tuple
+            && cat
+                .proc(self.funcid)
+                .is_some_and(|p| result_columns(cat, p, RECORD).is_none())
+            && cat
+                .proc(self.funcid)
+                .is_some_and(|p| p.prolang != catalog::SQL_LANGUAGE_ID);
+        if !undeclared {
+            return Ok(rows);
+        }
+        rows.into_iter()
+            .map(|r| match r.into_iter().next().flatten() {
+                Some(d) => Ok(super::record::deform(cat, &d)?
+                    .vals
+                    .into_iter()
+                    .collect::<Row>()),
+                None => Ok(Vec::new()),
+            })
+            .collect()
     }
 
     /// `fmgr_sql`: run every statement; the final one's projected rows
@@ -571,6 +631,7 @@ impl SqlFnCall {
             rettype: self.rettype,
             inputcollid: self.inputcollid,
             argtypes: &self.argtypes,
+            nonatomic: self.nonatomic,
         };
         h.call(cx, &f, vals, all)
     }

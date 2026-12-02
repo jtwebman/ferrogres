@@ -111,12 +111,24 @@ struct Estate<'f, 'a> {
     opts: crate::comp::Options,
     /// The USING values of the last EXECUTE (`format_preparedparamsdata`).
     dyn_params: Vec<(Option<Datum>, Oid)>,
+    /// `estate->atomic`: false only for a top-level CALL or DO (and what
+    /// they call), which may COMMIT and ROLLBACK.
+    atomic: bool,
+    /// The error being passed up gets no SQL statement context line.
+    skip_spi_ctx: bool,
+    /// The error that ends the cursor loop running now, once the rows
+    /// fetched before it are done; a COMMIT or ROLLBACK in the loop body
+    /// runs the cursor to its end, so it raises the error.
+    pending_err: Option<PgError>,
+    /// How many FOR loops over a DML statement's RETURNING rows run.
+    dml_loops: u32,
 }
 
 impl<'f, 'a> Estate<'f, 'a> {
     fn new(func: &'f Function, spi: Spi<'a>) -> Result<Self> {
         let cat = spi.catalog()?;
         let opts = crate::comp::Options::from_guc(spi.env.guc);
+        let atomic = !spi.nonatomic.get();
         Ok(Estate {
             func,
             spi,
@@ -139,6 +151,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             unnamed_bound: Vec::new(),
             opts,
             dyn_params: Vec::new(),
+            atomic,
+            skip_spi_ctx: false,
+            pending_err: None,
+            dml_loops: 0,
         })
     }
 }
@@ -287,8 +303,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         if let Ok(c) = self.spi.catalog() {
             self.cat = c;
         }
+        let skip = std::mem::take(&mut self.skip_spi_ctx);
         r.map_err(|e| {
-            if spi_ctx {
+            if spi_ctx && !skip {
                 spi_error(e, mode, query)
             } else {
                 e
@@ -381,10 +398,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             match &mut self.vals[dno] {
                 Val::Scalar { value, .. } => *value = v,
                 Val::Rec(r) => {
-                    if v.is_some() {
-                        return Err(composite_not_supported());
-                    }
-                    if let Some(r) = r {
+                    if let Some(d) = v {
+                        let (cols, row) = self.datum_row(&d)?;
+                        self.move_row(dno, &cols, Some(&row))?;
+                    } else if let Some(r) = r {
                         r.values = None;
                     }
                 }
@@ -408,6 +425,19 @@ impl<'f, 'a> Estate<'f, 'a> {
             let _ = set;
             let tuple = func.fn_retistuple;
             return Ok((std::mem::take(&mut self.tuple_rows), tuple));
+        }
+        if func.fn_retistuple && self.result_cols.is_none() {
+            // RECORD with no declared columns: the value carries its own.
+            let cols = self.rettuple_cols.take().unwrap_or_default();
+            let v = match self.rettuple.take() {
+                Some(row) => self.form_record(&RecVal {
+                    typid: RECORD,
+                    cols: Rc::new(cols),
+                    values: Some(row),
+                })?,
+                None => None,
+            };
+            return Ok((vec![vec![v]], false));
         }
         if func.fn_retistuple {
             let n = self.result_cols.as_ref().map_or(0, Vec::len);
@@ -508,7 +538,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             if g.typ != want.typ || (g.typmod != want.typmod && want.typmod >= 0) {
                 let cx = Cx {
                     cat: &self.cat,
-                    sp: self.spi.sp,
+                    sp: self.spi.sp(),
                     dt: self.spi.dt,
                     sql: "",
                     params: None,
@@ -731,8 +761,16 @@ impl<'f, 'a> Estate<'f, 'a> {
                 Ok(())
             }
             nodes::Datum::Row(_) | nodes::Datum::Rec(_) => {
-                if v.is_some() {
-                    return Err(composite_not_supported());
+                if let Some(d) = &v {
+                    let base = self.cat.base_type(typ);
+                    if base != RECORD && self.cat.typ(base).is_none_or(|t| t.typtype != b'c') {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "cannot assign non-composite value to a record variable"
+                        ));
+                    }
+                    let (cols, row) = self.datum_row(d)?;
+                    return self.move_row(target, &cols, Some(&row));
                 }
                 if let nodes::Datum::Rec(r) = &func.datums[target]
                     && r.notnull
@@ -746,6 +784,26 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.move_row(target, &[], None)
             }
         }
+    }
+
+    /// A composite value's columns and fields (`expanded_record_...` /
+    /// `heap_deform_tuple` of a `HeapTupleHeader` result).
+    fn datum_row(&self, d: &Datum) -> Result<(Vec<SpiColumn>, Row)> {
+        let rec = query::exec::record::deform(&self.cat, d)?;
+        let mut cols = Vec::new();
+        let mut row = Vec::new();
+        for (a, v) in rec.desc.iter().zip(rec.vals) {
+            if a.typid == 0 {
+                continue;
+            }
+            cols.push(SpiColumn {
+                name: a.name.clone(),
+                typ: a.typid,
+                typmod: -1,
+            });
+            row.push(v);
+        }
+        Ok((cols, row))
     }
 
     /// `exec_move_row`: assign a row (columns `cols`, or none: all NULL)
@@ -906,6 +964,14 @@ impl<'f, 'a> Estate<'f, 'a> {
         let e = &self.func.exprs[id];
         let (mode, q) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
+        if p.plan.stmts.iter().any(|st| {
+            matches!(st, query::spi::SpiStmt::Utility(raw) if matches!(raw.stmt, ast::Stmt::Transaction(_)))
+        }) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "unsupported transaction command in PL/pgSQL"
+            ));
+        }
         let params = self.param_values(&p)?;
         // A simple expression already being evaluated up the stack
         // (recursion) runs through SPI (exec_eval_simple_expr).
@@ -1116,7 +1182,10 @@ impl<'f, 'a> Estate<'f, 'a> {
                 query,
                 body,
             } => {
-                let (r, _) = self.run_expr(*query, 0)?;
+                self.spi.partial.set(!self.atomic);
+                let r = self.run_expr(*query, 0);
+                self.spi.partial.set(false);
+                let (r, _) = r?;
                 if r.kind != SpiKind::Select && r.columns.is_empty() {
                     let q = &self.func.exprs[*query].query;
                     return Err(error!(
@@ -1136,7 +1205,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                         )
                     }));
                 }
-                self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
+                let dml = r.kind != SpiKind::Select;
+                self.dml_loops += u32::from(dml);
+                let rc = self.for_query(label.as_deref(), *var, r.columns, r.rows, r.error, body);
+                self.dml_loops -= u32::from(dml);
+                rc?
             }
             StmtKind::DynForS {
                 label,
@@ -1146,7 +1219,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 body,
             } => {
                 let r = self.dynamic(*query, params, 0, false)?;
-                self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
+                self.for_query(label.as_deref(), *var, r.columns, r.rows, None, body)?
             }
             StmtKind::ForC {
                 label,
@@ -1158,7 +1231,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 let name = self.open_cursor(*curvar, *argquery, None, None, &[], 0)?;
                 let portal = with_state(self.spi.session(), |st| st.portals.remove(&name));
                 let p = portal.expect("opened");
-                let rc = self.for_query(label.as_deref(), *var, p.columns, p.rows, body);
+                let rc = self.for_query(label.as_deref(), *var, p.columns, p.rows, None, body);
                 // The loop closes the cursor; a bound unnamed cursor's
                 // variable goes back to NULL.
                 if let Val::Scalar { value, .. } = &mut self.vals[*curvar]
@@ -1291,15 +1364,50 @@ impl<'f, 'a> Estate<'f, 'a> {
                 }
                 Rc_::Ok
             }
-            StmtKind::Commit { .. } | StmtKind::Rollback { .. } => {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "transaction control in PL/pgSQL is not supported yet"
-                ));
+            StmtKind::Commit { chain } | StmtKind::Rollback { chain } => {
+                self.exec_end_xact(matches!(&s.kind, StmtKind::Commit { .. }), *chain)?;
+                Rc_::Ok
             }
         };
         self.err_stmt = save;
         Ok(rc)
+    }
+
+    /// `exec_stmt_commit` / `exec_stmt_rollback`: `SPI_commit` and friends.
+    fn exec_end_xact(&mut self, commit: bool, chain: bool) -> Result<()> {
+        // matches src/backend/executor/spi.c _SPI_commit
+        if self.atomic {
+            return Err(error!(
+                sqlstate::INVALID_TRANSACTION_TERMINATION,
+                "invalid transaction termination"
+            ));
+        }
+        if self.spi.xact.nest_level() > 0 {
+            return Err(if commit {
+                error!(
+                    sqlstate::INVALID_TRANSACTION_TERMINATION,
+                    "cannot commit while a subtransaction is active"
+                )
+            } else {
+                error!(
+                    sqlstate::INVALID_TRANSACTION_TERMINATION,
+                    "cannot roll back while a subtransaction is active"
+                )
+            });
+        }
+        // HoldPinnedPortals: the cursor runs to its end first.
+        if let Some(e) = self.pending_err.take() {
+            return Err(e);
+        }
+        if self.dml_loops > 0 {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot perform transaction commands inside a cursor loop that is not read-only"
+            ));
+        }
+        self.spi.end_transaction(commit, chain)?;
+        self.cat = self.spi.catalog()?;
+        Ok(())
     }
 
     /// `LOOP_RC_PROCESSING`: `Some(rc)` ends the loop with `rc`.
@@ -1542,20 +1650,38 @@ impl<'f, 'a> Estate<'f, 'a> {
         var: Dno,
         cols: Vec<SpiColumn>,
         rows: Vec<Row>,
+        err: Option<PgError>,
         body: &'f [Stmt],
     ) -> Result<Rc_> {
+        // A non-atomic loop fetches one row at a time, so the rows
+        // before the error all run.
         let found = !rows.is_empty();
         let mut rc = Rc_::Ok;
         if rows.is_empty() {
             self.move_row(var, &cols, None)?;
         }
+        let saved = std::mem::replace(&mut self.pending_err, err.clone());
+        let mut broke = false;
         for r in &rows {
-            self.move_row(var, &cols, Some(r))?;
-            let x = self.exec_stmts(body)?;
+            let x = self
+                .move_row(var, &cols, Some(r))
+                .and_then(|()| self.exec_stmts(body));
+            let x = match x {
+                Ok(x) => x,
+                Err(e) => {
+                    self.pending_err = saved;
+                    return Err(e);
+                }
+            };
             if let Some(x) = self.loop_rc(x, label) {
                 rc = x;
+                broke = true;
                 break;
             }
+        }
+        self.pending_err = saved;
+        if let (Some(e), false) = (err, broke) {
+            return Err(e);
         }
         self.set_found(found);
         Ok(rc)
@@ -1690,8 +1816,20 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         if let Some(e) = expr {
             let (v, t, _) = self.eval_expr(e)?;
-            if func.fn_retistuple && v.is_some() {
-                return Err(composite_not_supported());
+            if func.fn_retistuple
+                && let Some(d) = &v
+            {
+                let bt = self.cat.base_type(t);
+                if bt != RECORD && self.cat.typ(bt).is_none_or(|ty| ty.typtype != b'c') {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "cannot return non-composite value from function returning composite type"
+                    ));
+                }
+                let (cols, row) = self.datum_row(d)?;
+                self.rettuple = Some(self.coerce_row(&cols, row)?);
+                self.rettuple_cols = Some(cols);
+                return Ok(Rc_::Return);
             }
             self.retval = v;
             self.rettype = t;
@@ -1753,10 +1891,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         } else if let Some(e) = expr {
             if func.fn_retistuple {
                 let (v, _, _) = self.eval_expr(e)?;
-                if v.is_some() {
-                    return Err(composite_not_supported());
+                match v {
+                    Some(d) => {
+                        let (cols, row) = self.datum_row(&d)?;
+                        self.coerce_row(&cols, row)?
+                    }
+                    None => vec![None; self.result_cols.as_ref().map_or(0, Vec::len)],
                 }
-                vec![None; self.result_cols.as_ref().map_or(0, Vec::len)]
             } else {
                 let (v, t, m) = self.eval_expr(e)?;
                 vec![self.cast(v, t, m, func.fn_rettype, -1)?]
@@ -2073,6 +2214,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 too_many
             };
             self.assign_into(target, strict, level, true, &r, Some(id))?;
+        } else if r.kind == SpiKind::Utility && !r.columns.is_empty() {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "query has no destination for result data"
+            ));
         } else if r.kind == SpiKind::Select {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
@@ -2211,19 +2357,35 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         self.dyn_params = vals.iter().cloned().zip(types.iter().copied()).collect();
         let hooks = FixedParams { types };
-        self.spi_call(RawParseMode::Default, &sql, true, |s| {
-            let plan = s.spi.prepare(&sql, RawParseMode::Default, Some(&hooks))?;
+        // EXECUTE doesn't allow transaction control in what it runs.
+        let nonatomic = self.spi.nonatomic.replace(false);
+        let r = self.dynamic_run(&sql, &hooks, &vals, limit, must_return_tuples);
+        self.spi.nonatomic.set(nonatomic);
+        r
+    }
+
+    fn dynamic_run(
+        &mut self,
+        sql: &str,
+        hooks: &FixedParams,
+        vals: &[Option<Datum>],
+        limit: u64,
+        must_return_tuples: bool,
+    ) -> Result<SpiResult> {
+        self.spi_call(RawParseMode::Default, sql, true, |s| {
+            let plan = s.spi.prepare(sql, RawParseMode::Default, Some(hooks))?;
             for st in &plan.stmts {
                 if let query::spi::SpiStmt::Utility(raw) = st
                     && matches!(raw.stmt, ast::Stmt::Transaction(_))
                 {
+                    s.skip_spi_ctx = true;
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "EXECUTE of transaction commands is not implemented"
                     ));
                 }
                 if let query::spi::SpiStmt::Planned { .. } = st
-                    && is_select_into(&sql)
+                    && is_select_into(sql)
                 {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -2242,7 +2404,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     command_tag(&plan)
                 ));
             }
-            s.spi.execute(&plan, &vals, limit)
+            s.spi.execute(&plan, vals, limit)
         })
     }
 

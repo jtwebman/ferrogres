@@ -786,8 +786,25 @@ impl Session {
             dt: &dt,
         };
         *self.query.catalog.borrow_mut() = Some(self.catalog.clone());
+        *self.query.catalog_base.borrow_mut() = Some(self.xact.catalog_base(&self.catalog));
         self.query.xact_gen.set(self.xact.generation);
         let r = f(&ctx);
+        // Procedural code ended transactions: catch up.
+        let restarts = self.query.xact_restarts.take();
+        if restarts > 0 {
+            // The running portal carries on in the new transaction.
+            let old = self.xact.generation;
+            self.xact.restarted(restarts);
+            for p in self.portals.values_mut() {
+                if p.generation == old {
+                    p.generation = self.xact.generation;
+                }
+            }
+            if let Some(c) = self.xact.catalog()? {
+                self.catalog = c;
+            }
+            self.search_path = None;
+        }
         // DDL run by procedural code (PL/pgSQL) changed the catalogs.
         if let Some(c) = self.query.take_changed_catalog() {
             self.xact.set_catalog(self.catalog.clone(), c.clone());
@@ -805,7 +822,13 @@ impl Session {
         if let Some(n) = query::utility::top_level_only(stmt) {
             self.xact.prevent_in_block(n)?;
         }
-        let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx))?;
+        // ProcessUtility's isAtomicContext
+        self.query
+            .nonatomic
+            .set(matches!(stmt, Stmt::Call(_) | Stmt::Do(_)) && self.xact.not_in_block());
+        let r = self.with_query_ctx(|ctx| query::utility::utility(sql, stmt, ctx));
+        self.query.nonatomic.set(false);
+        let r = r?;
         if query::utility::changes_shared_catalogs(stmt) {
             self.xact.shared_catalogs_changed();
         }
