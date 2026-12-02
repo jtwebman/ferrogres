@@ -2455,7 +2455,11 @@ impl Planner<'_, '_> {
                     }
                 }
                 RteKind::Values { lists, .. }
-                    if (lists.iter().flatten()).any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != rti)) =>
+                    if (lists.iter().flatten()).any(|e| {
+                        e.vars()
+                            .iter()
+                            .any(|v| v.varlevelsup == 0 && v.varno != rti)
+                    }) =>
                 {
                     // A rule action's VALUES reading OLD/NEW (LATERAL): the
                     // columns it reads become parameters of the nested loop.

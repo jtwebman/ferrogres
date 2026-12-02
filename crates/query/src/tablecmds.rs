@@ -534,10 +534,7 @@ fn alter_table_rec(
                 T::SetRelOptions | T::ResetRelOptions | T::ColumnDefault
             );
         if (part_cmd && rel.relkind != b'p')
-            || (rel.relkind != b'r'
-                && !partitioned_ok
-                && !view_ok
-                && cmd.subtype != T::ChangeOwner)
+            || (rel.relkind != b'r' && !partitioned_ok && !view_ok && cmd.subtype != T::ChangeOwner)
         {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,

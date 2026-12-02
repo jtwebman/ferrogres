@@ -565,7 +565,9 @@ fn rewrite_rule_action(
             }
         };
         let (late, mut from): (Vec<JoinNode>, Vec<JoinNode>) =
-            std::mem::take(&mut sub.jointree.fromlist).into_iter().partition(|n| lateral(n));
+            std::mem::take(&mut sub.jointree.fromlist)
+                .into_iter()
+                .partition(|n| lateral(n));
         from.extend(late);
         sub.jointree.fromlist = from;
         if !q.cte_list.is_empty() {
@@ -949,6 +951,12 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     }
 }
 
+/// Is reloption item `item` (`name=value`) boolean option `name`, set?
+pub(crate) fn reloption_true(item: &str, name: &str) -> bool {
+    item.split_once('=')
+        .is_some_and(|(n, v)| n == name && crate::utility::guc_bool(v) == Some(true))
+}
+
 /// `error_view_not_updatable`.
 fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> errors::PgError {
     let name = cat.rel(relid).map_or("", |r| &r.relname);
@@ -1102,11 +1110,20 @@ fn rewrite_target_view(
         && let Some(vqual) = &vq.jointree.quals
     {
         let vqual = to_new(vqual);
+        // A security barrier view's quals go first (its securityQuals).
+        // ponytail: kept first by position only; the planner doesn't know
+        // security levels, so it could still reorder them.
+        let barrier = (cat.rel(view).and_then(|r| r.reloptions.as_ref()))
+            .is_some_and(|o| o.iter().any(|x| reloption_true(x, "security_barrier")));
         q.jointree.quals = Some(match q.jointree.quals.take() {
             None => vqual,
             Some(w) => Expr::Bool(BoolExpr {
                 boolop: parser::ast::BoolExprType::And,
-                args: vec![w, vqual],
+                args: if barrier {
+                    vec![vqual, w]
+                } else {
+                    vec![w, vqual]
+                },
                 location: Loc(-1),
             }),
         });

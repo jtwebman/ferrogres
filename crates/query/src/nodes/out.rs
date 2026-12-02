@@ -1344,8 +1344,9 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             // (a VALUES list reading other entries is LATERAL: a rule's)
             let lateral = match &rte.kind {
                 RteKind::TableFunc(tf) => tf.lateral,
-                RteKind::Values { lists, .. } => (lists.iter().flatten())
-                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0)),
+                RteKind::Values { lists, .. } => {
+                    (lists.iter().flatten()).any(|e| e.vars().iter().any(|v| v.varlevelsup == 0))
+                }
                 _ => false,
             };
             w!(

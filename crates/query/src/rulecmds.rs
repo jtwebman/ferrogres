@@ -66,7 +66,11 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 
 /// OLD or NEW of a rule on `relid` (`addRangeTableEntryForRelation` with
 /// that alias, not inherited): the entry and its namespace item.
-pub(crate) fn placeholder(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> (RangeTblEntry, NsItem) {
+pub(crate) fn placeholder(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    rti: usize,
+) -> (RangeTblEntry, NsItem) {
     let name = if rti == OLD_VARNO { "old" } else { "new" };
     let rel = cat.rel(relid).unwrap();
     let attrs = cat.columns(relid);
@@ -316,7 +320,9 @@ fn define_rule(cx: &Cx, ctx: &QueryCtx, s: &ast::RuleStmt) -> Result<CatalogSnap
         }
         // ponytail: stored trees can't hold ON CONFLICT yet.
         if top.on_conflict.is_some() {
-            return Err(crate::analyze::not_supported("ON CONFLICT in a rule action"));
+            return Err(crate::analyze::not_supported(
+                "ON CONFLICT in a rule action",
+            ));
         }
         actions.push(Some(top));
     }

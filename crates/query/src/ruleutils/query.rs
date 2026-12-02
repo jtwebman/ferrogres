@@ -388,7 +388,8 @@ impl<'a, 'b> Dp<'a, 'b> {
         for t in q.target_list.iter().filter(|t| !t.resjunk) {
             self.buf.push_str(sep);
             sep = ", ";
-            let col = (self.io.cat.attribute(relid, t.resno)).map_or(String::new(), |a| a.attname.clone());
+            let col = (self.io.cat.attribute(relid, t.resno))
+                .map_or(String::new(), |a| a.attname.clone());
             self.buf.push_str(&quote(&col));
             self.buf.push_str(" = ");
             self.expr(&t.expr, false);
@@ -1537,9 +1538,7 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
         _ => {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
-                "rule \"%s\" has unsupported event type %d",
-                &rule.rulename,
-                rule.ev_type as i32
+                "rule \"%s\" has unsupported event type %d", &rule.rulename, rule.ev_type as i32
             ));
         }
     });
@@ -1599,7 +1598,11 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
         buf.push('(');
         for a in &actions {
             buf.push_str(&def(&mut d, a));
-            buf.push_str(if pretty.paren || pretty.indent || pretty.schema { ";\n" } else { "; " });
+            buf.push_str(if pretty.paren || pretty.indent || pretty.schema {
+                ";\n"
+            } else {
+                "; "
+            });
         }
         buf.push_str(");");
     } else if let Some(a) = actions.first() {

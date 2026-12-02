@@ -491,7 +491,10 @@ pub(crate) fn create_view(
     }
     let mut made = None;
     let (namespace, persistence) = crate::utility::creation_namespace(cx, ctx, &rv, &mut made)
-        .map_err(|e| cx.pos(e, rv.location))?;
+        .map_err(|e| match e.code {
+            sqlstate::INSUFFICIENT_PRIVILEGE => e,
+            _ => cx.pos(e, rv.location),
+        })?;
     let cat = made.as_ref().unwrap_or(cx.cat);
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = query_references(cat, &q)?;

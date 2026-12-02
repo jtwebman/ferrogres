@@ -2296,7 +2296,11 @@ impl<'a> Estimator<'a> {
             Plan::ModifyTable {
                 returning, wcos, ..
             } => {
-                v.extend(wcos.iter().filter_map(|w| w.qual.as_ref()).map(|e| (e, p, lvl)));
+                v.extend(
+                    wcos.iter()
+                        .filter_map(|w| w.qual.as_ref())
+                        .map(|e| (e, p, lvl)),
+                );
                 own(returning, &mut v);
             }
             _ => {}

@@ -81,11 +81,10 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
             matches!(
                 a.objtype,
                 ObjectType::Table | ObjectType::Matview | ObjectType::View
-            )
-                || (a.objtype == ObjectType::Index
-                    && a.cmds
-                        .iter()
-                        .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
+            ) || (a.objtype == ObjectType::Index
+                && a.cmds
+                    .iter()
+                    .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
         }
         Stmt::Rename(r) => {
             matches!(
