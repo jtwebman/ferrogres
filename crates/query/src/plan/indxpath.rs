@@ -746,7 +746,9 @@ impl Rel<'_, '_> {
                 Some(s) => crate::nodes::read::string_to_list(s)?,
                 None => Vec::new(),
             };
+            // RelationGetIndexExpressions: eval_const_expressions
             for e in &mut exprs {
+                super::fold_consts(cat, e);
                 set_varno(e, self.r.rti);
             }
             let mut pred = match &ind.indpred {

@@ -438,6 +438,19 @@ fn clone_index(
         stmt.isconstraint = true;
         stmt.deferrable = c.condeferrable;
         stmt.initdeferred = c.condeferred;
+        if c.contype == b'x' {
+            stmt.exclude_op_names = (c.conexclop.iter().flatten())
+                .map(|&op| {
+                    let o = cat.oper(op);
+                    vec![
+                        o.and_then(|o| cat.namespace(o.oprnamespace))
+                            .map_or(String::new(), |n| n.nspname.clone()),
+                        o.map_or(String::new(), |o| o.oprname.clone()),
+                    ]
+                })
+                .collect();
+        }
+        stmt.iswithoutoverlaps = c.conperiod;
     }
     let mut exprs = match &ix.indexprs {
         Some(s) => string_to_list(s)?.into_iter(),
@@ -487,6 +500,21 @@ fn clone_index(
         if key {
             elem.collation = get_collation(cat, ix.indcollation[k], keytyp);
             elem.opclass = get_opclass(cat, ix.indclass[k], keytyp, am)?;
+            if let Some(ao) = icols.get(k).and_then(|a| a.attoptions.as_ref()) {
+                elem.opclassopts = ao
+                    .iter()
+                    .map(|o| {
+                        let (n, v) = o.split_once('=').unwrap_or((o, "true"));
+                        ast::DefElem {
+                            defnamespace: None,
+                            defname: n.into(),
+                            arg: Some(ast::Node::String(v.into())),
+                            defaction: ast::DefElemAction::Unspec,
+                            location: -1,
+                        }
+                    })
+                    .collect();
+            }
             let opt = ix.indoption.get(k).copied().unwrap_or(0);
             if opt & INDOPTION_DESC != 0 {
                 elem.ordering = SortByDir::Desc;

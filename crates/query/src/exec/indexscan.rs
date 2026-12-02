@@ -380,6 +380,8 @@ struct GistNode {
     /// `xs_orderbyvals` of the last index tuple.
     last: Vec<Option<f64>>,
     reached_end: bool,
+    /// An index-only scan (`IndexOnlyNext`: no reordering).
+    index_only: bool,
 }
 
 /// `cmp_orderbyvals` (NULLs last).
@@ -405,7 +407,7 @@ fn reorder_cmp(a: &(Vec<Option<f64>>, Row, Tid), b: &(Vec<Option<f64>>, Row, Tid
 }
 
 impl GistNode {
-    fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<GistNode> {
+    fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout, index_only: bool) -> Result<GistNode> {
         let cat = cx.io.cat;
         Ok(GistNode {
             keys: crate::gistutil::GistKeys::new(cx, spec)?,
@@ -419,6 +421,7 @@ impl GistNode {
             reorder: Default::default(),
             last: Vec::new(),
             reached_end: false,
+            index_only,
         })
     }
 
@@ -459,7 +462,13 @@ impl GistNode {
             if hit.recheck && !super::expr::qual_n(&self.recheck, &row, cx, 2)? {
                 continue;
             }
-            if self.orderby.is_empty() {
+            if self.index_only && !self.orderby.is_empty() && hit.recheck_distances {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "lossy distance functions are not supported in index-only scans"
+                ));
+            }
+            if self.orderby.is_empty() || self.index_only {
                 return Ok(Some((row, hit.tid)));
             }
             self.last = self.index_dists(&hit.distances);
@@ -515,6 +524,7 @@ impl<'a> IndexScanNode {
             qual: q,
             index,
             backward,
+            index_only,
             ..
         } = plan
         else {
@@ -533,7 +543,7 @@ impl<'a> IndexScanNode {
                 Some(IndexKeys::new(cx, index, &l)?)
             },
             gist: if is_gist {
-                Some(Box::new(GistNode::new(cx, index, &l)?))
+                Some(Box::new(GistNode::new(cx, index, &l, *index_only)?))
             } else {
                 None
             },

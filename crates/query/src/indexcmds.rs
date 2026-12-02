@@ -954,6 +954,14 @@ fn opclass_options(cx: &Cx, opclass: Oid, defs: &[ast::DefElem]) -> Result<Vec<S
         }
         _ => |_: &str| None,
     };
+    for (i, d) in defs.iter().enumerate() {
+        if kind(&d.defname).is_some() && defs[..i].iter().any(|p| p.defname == d.defname) {
+            return Err(error!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "parameter \"%s\" specified more than once", &d.defname
+            ));
+        }
+    }
     crate::utility::reloptions_for(&[], defs, false, kind)
 }
 
@@ -1428,6 +1436,8 @@ struct Excl {
     /// WITHOUT OVERLAPS: the last key column's name and base `typtype`.
     period: Option<(String, u8)>,
     heap: Oid,
+    /// The key columns' heap-side types (for rechecking operators).
+    vtypes: Vec<Oid>,
 }
 
 /// The layout of a heap row: the table's columns, in order, as range
@@ -1547,7 +1557,16 @@ fn index_info(
             }
         })
         .zip(&bt.atts)
-        .map(|(t, a)| if t == 0 { a.typid } else { t })
+        .enumerate()
+        .map(|(i, (t, a))| match (t, ind.indkey[i]) {
+            // a pseudotype's output is the value's own (e.g. anymultirange
+            // over a column whose index key type is anyrange)
+            (0, k) if k > 0 && cat.typ(a.typid).is_some_and(|t| t.typtype == b'p') => {
+                cat.attribute(heap, k).map_or(a.typid, |h| h.atttypid)
+            }
+            (0, _) => a.typid,
+            (t, _) => t,
+        })
         .collect();
     let schema = cat
         .rel(heap)
@@ -1576,11 +1595,19 @@ fn index_info(
                         .map_or(0, |t| t.typtype),
                 )
             });
+            let mut ex = exprs.iter();
+            let vtypes = (0..nkey)
+                .map(|i| match ind.indkey[i] {
+                    0 => ex.next().map_or(0, |e| e.typ()),
+                    n => cat.attribute(heap, n).map_or(0, |a| a.atttypid),
+                })
+                .collect();
             Excl {
                 ops,
                 strats,
                 period,
                 heap,
+                vtypes,
             }
         });
     Ok(IndexInfo {
@@ -1649,6 +1676,12 @@ pub(crate) fn find_conflict(
     ix: &IndexInfo,
     row: &Row,
 ) -> Result<Option<Tid>> {
+    if ix.excl.is_some() {
+        let Some(values) = ix.values(cx, row)? else {
+            return Ok(None);
+        };
+        return exclusion_conflict(cx, heap, ix, &values, None, Conflict::Report);
+    }
     if !ix.bt.unique {
         return Ok(None);
     }
@@ -1678,7 +1711,7 @@ pub(crate) fn insert_entries(
         }
         if let Some(g) = &ix.gist {
             storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
-            check_exclusion(cx, heap, ix, &values, Some(tid), false)?;
+            exclusion_conflict(cx, heap, ix, &values, Some(tid), Conflict::Error)?;
             continue;
         }
         let dup = || {
@@ -1707,18 +1740,19 @@ pub(crate) fn insert_entries(
 /// fail if a row the dirty snapshot sees conflicts with `values` (the
 /// row at `tid`, if any, is the one being checked). `new_index`: the
 /// errors of `IndexCheckExclusion`.
-fn check_exclusion(
+fn exclusion_conflict(
     cx: &ExecCx,
     heap: RelFileLocator,
     ix: &IndexInfo,
     values: &[Option<Datum>],
     tid: Option<Tid>,
-    new_index: bool,
-) -> Result<()> {
+    mode: Conflict,
+) -> Result<Option<Tid>> {
     use storage::gist::scan::{KeyTest, Mode, ScanKey, search};
     let (Some(ex), Some(g)) = (&ix.excl, &ix.gist) else {
-        return Ok(());
+        return Ok(None);
     };
+    let new_index = mode == Conflict::NewIndex;
     let cat = cx.io.cat;
     let nkey = ex.ops.len();
     if let Some((attname, typtype)) = &ex.period
@@ -1738,7 +1772,7 @@ fn check_exclusion(
         }
     }
     if values[..nkey].iter().any(Option::is_none) {
-        return Ok(());
+        return Ok(None);
     }
     let keys: Vec<ScanKey> = (0..nkey)
         .map(|i| ScanKey {
@@ -1779,13 +1813,7 @@ fn check_exclusion(
                     conflict = false;
                     break;
                 };
-                if !op_holds(
-                    cx,
-                    ex.ops[i],
-                    ix.key_types[i],
-                    e,
-                    values[i].as_ref().unwrap(),
-                )? {
+                if !op_holds(cx, ex.ops[i], ex.vtypes[i], e, values[i].as_ref().unwrap())? {
                     conflict = false;
                     break;
                 }
@@ -1793,6 +1821,9 @@ fn check_exclusion(
             if !conflict {
                 continue;
             }
+        }
+        if mode == Conflict::Report {
+            return Ok(Some(h.tid));
         }
         let new = ix.describe(cx, &values[..ix.key_types.len()]);
         let old = ix.describe(cx, &existing[..ix.key_types.len()]);
@@ -1820,7 +1851,25 @@ fn check_exclusion(
         };
         return Err(ix.constraint_error(e));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// What [`exclusion_conflict`] does on a conflict.
+#[derive(Clone, Copy, PartialEq)]
+enum Conflict {
+    /// Report it (ON CONFLICT arbitration).
+    Report,
+    /// Fail (an insert).
+    Error,
+    /// Fail as `IndexCheckExclusion` does.
+    NewIndex,
+}
+
+impl IndexInfo {
+    /// Can a new row conflict here (`ii_Unique || ii_ExclusionOps`)?
+    pub(crate) fn checks_conflicts(&self) -> bool {
+        self.bt.unique || self.excl.is_some()
+    }
 }
 
 /// `a op b` for an exclusion operator.
@@ -1931,7 +1980,14 @@ pub(crate) fn build_index(
         let heap_loc = cat.locator(c, heap)?;
         for (tid, values) in &live {
             ctx_check_cancel(ctx)?;
-            check_exclusion(&ecx, heap_loc, &info, values, Some(*tid), true)?;
+            exclusion_conflict(
+                &ecx,
+                heap_loc,
+                &info,
+                values,
+                Some(*tid),
+                Conflict::NewIndex,
+            )?;
         }
     }
 

@@ -109,6 +109,18 @@ select count(*) from gp where p <@ box '((0,0),(200,200))' and r && int4range(0,
 reset enable_seqscan;
 drop index gp_pr;
 
+-- expression columns
+create index gp_ec on gp using gist (circle(p, 1), r);
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select id from gp where circle(p, 1) @> circle(point(0, 0), 0.5);
+select count(*) from gp where circle(p, 1) && circle(point(10, 10), 2);
+explain (costs off) select p from gp order by circle(p, 1) <-> point(0, 0) limit 1;
+select p from gp order by circle(p, 1) <-> point(0, 0) limit 1;
+reset enable_seqscan;
+reset enable_bitmapscan;
+drop index gp_ec;
+
 -- polygons and circles
 create table gq (id int4, pg polygon, c circle) with (autovacuum_enabled = off);
 insert into gq select i,

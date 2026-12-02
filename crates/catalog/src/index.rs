@@ -337,7 +337,12 @@ impl CatalogSnapshot {
             x.create_init_fork(loc)?;
         }
         let snap = CatalogSnapshot::new(self.db, rows);
-        if heap.relpersistence == b'u' {
+        // ambuildempty
+        if heap.relpersistence == b'u' && def.am == storage::gist::GIST_AM_OID {
+            storage::gist::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
+            storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' {
             let all = snap.index_allequalimage(ioid);
             storage::heapam::init_block(x.cluster(), loc, storage::Fork::Init, |p| {
                 btree_metapage(p, all)

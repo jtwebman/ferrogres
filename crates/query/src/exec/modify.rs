@@ -722,7 +722,7 @@ fn conflict_target<'p>(
     }
     let arbiters = if plan.arbiters.is_empty() {
         (main.indexes.iter().enumerate())
-            .filter(|(_, ix)| ix.bt.unique)
+            .filter(|(_, ix)| ix.checks_conflicts())
             .map(|(i, _)| i)
             .collect()
     } else {

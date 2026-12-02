@@ -100,4 +100,23 @@ create table temporal_bad (valid_at daterange, constraint temporal_bad_pk primar
 create table temporal_bad (id int4range, valid_at text, constraint temporal_bad_pk primary key (id, valid_at without overlaps));
 create table temporal_bad (id int4, valid_at daterange, constraint temporal_bad_pk primary key (id, valid_at without overlaps));
 create table temporal_bad (id int4range, constraint temporal_bad_pk primary key (id, valid_at without overlaps));
-drop table ex, ex2, ex3, temporal_rng, temporal_rng2, temporal_rng3;
+-- ON CONFLICT DO NOTHING with exclusion arbiters, LIKE INCLUDING ALL
+insert into temporal_rng values ('[1,2)', daterange('2018-01-10', '2018-01-20')) on conflict do nothing;
+insert into temporal_rng values ('[1,2)', daterange('2018-01-10', '2018-01-20')) on conflict on constraint temporal_rng_pk do nothing;
+insert into temporal_rng values ('[1,2)', daterange('2019-01-10', '2019-01-20')) on conflict do nothing;
+insert into temporal_rng values ('[1,2)', daterange('2019-01-10', '2019-01-20')) on conflict on constraint temporal_rng_pk do update set id = '[9,10)';
+insert into ex values (10, '[5,6)') on conflict do nothing;
+select count(*) from temporal_rng;
+create table temporal_rng4 (like temporal_rng including all);
+\d temporal_rng4
+create table ex5 (like ex including all);
+\d ex5
+insert into ex5 values (1, '[1,5)'), (2, '[3,4)');
+create table temporal_mr (id int4range, valid_at datemultirange,
+  constraint temporal_mr_pk primary key (id, valid_at without overlaps));
+insert into temporal_mr values ('[1,2)', '{[2018-01-01,2018-02-01)}');
+insert into temporal_mr values ('[1,2)', '{[2017-01-01,2017-02-01), [2018-01-15,2018-01-16)}');
+insert into temporal_mr values ('[1,2)', '{[2017-01-01,2017-02-01), [2018-03-15,2018-04-16)}');
+insert into temporal_mr values ('[1,2)', '{}');
+select * from temporal_mr order by valid_at;
+drop table ex, ex2, ex3, ex5, temporal_rng, temporal_rng2, temporal_rng3, temporal_rng4, temporal_mr;
