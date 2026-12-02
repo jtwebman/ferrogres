@@ -61,6 +61,7 @@ pub mod gist;
 pub mod heap;
 pub mod heapam;
 mod heapam_xlog;
+pub mod lmgr;
 mod multixact;
 pub mod nbtree;
 pub mod page;

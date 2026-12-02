@@ -32,7 +32,8 @@ pub const HEAP_XMAX_COMMITTED: u16 = 0x0400;
 pub const HEAP_XMAX_INVALID: u16 = 0x0800;
 pub const HEAP_XMAX_IS_MULTI: u16 = 0x1000;
 pub const HEAP_UPDATED: u16 = 0x2000;
-const HEAP_LOCK_MASK: u16 = HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK;
+pub(crate) const HEAP_LOCK_MASK: u16 = HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK;
+pub const HEAP_XMAX_SHR_LOCK: u16 = HEAP_LOCK_MASK;
 pub const HEAP_XMAX_BITS: u16 = HEAP_XMAX_COMMITTED
     | HEAP_XMAX_INVALID
     | HEAP_XMAX_IS_MULTI
@@ -351,7 +352,7 @@ pub(crate) fn xmax_locked_only(infomask: u16) -> bool {
         || infomask & (HEAP_XMAX_IS_MULTI | HEAP_LOCK_MASK) == HEAP_XMAX_EXCL_LOCK
 }
 
-fn multi_unsupported() -> PgError {
+pub(crate) fn multi_unsupported() -> PgError {
     // ponytail: no pg_multixact reader yet; add with multixacts (phase 2).
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -477,13 +478,17 @@ pub enum TmFailure {
     Updated { ctid: Tid, xmax: TransactionId },
     /// Deleted by a committed transaction.
     Deleted { xmax: TransactionId },
-    /// Another running transaction updated or deleted it. Upstream waits
-    /// for it; we have no lock manager yet, so the caller decides.
+    /// A running transaction (maybe this one, as a locker) updated,
+    /// deleted or locked it: wait for `xmax` unless the lock doesn't
+    /// conflict.
     BeingModified { xmax: TransactionId },
+    /// `TM_WouldBlock`: a lock with NOWAIT / SKIP LOCKED isn't free.
+    WouldBlock,
 }
 
 /// `HeapTupleSatisfiesUpdate` for `curcid`: `Ok(Ok(()))` = free to update.
-/// Lock-only xmax counts as free (ponytail: no row locks yet).
+/// A running locker (this transaction included) is `BeingModified`, as in
+/// stock: the caller decides whether its lock conflicts.
 pub fn satisfies_update(
     t: &HeapTuple,
     curcid: CommandId,
@@ -504,6 +509,7 @@ pub fn satisfies_update(
             Err(invisible())
         }
     };
+    let being = || Ok(Err(TmFailure::BeingModified { xmax: t.xmax }));
     if !xmin_committed(m) {
         if xmin_invalid(m) {
             return Err(invisible());
@@ -512,7 +518,23 @@ pub fn satisfies_update(
             if t.cmin(x) >= curcid {
                 return Err(invisible());
             }
-            if m & HEAP_XMAX_INVALID != 0 || xmax_locked_only(m) || !x.is_current(t.xmax) {
+            if m & HEAP_XMAX_INVALID != 0 {
+                return Ok(Ok(()));
+            }
+            if xmax_locked_only(m) {
+                if m & HEAP_XMAX_IS_MULTI != 0 {
+                    return Err(multi_unsupported());
+                }
+                return if c.xid_in_progress(t.xmax) || x.is_current(t.xmax) {
+                    being()
+                } else {
+                    Ok(Ok(()))
+                };
+            }
+            if m & HEAP_XMAX_IS_MULTI != 0 {
+                return Err(multi_unsupported());
+            }
+            if !x.is_current(t.xmax) {
                 return Ok(Ok(()));
             }
             return self_modified(t.cmax(x));
@@ -521,11 +543,8 @@ pub fn satisfies_update(
             return Err(invisible());
         }
     }
-    if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID || xmax_locked_only(m) {
+    if m & HEAP_XMAX_INVALID != 0 || t.xmax == INVALID_XID {
         return Ok(Ok(()));
-    }
-    if m & HEAP_XMAX_IS_MULTI != 0 {
-        return Err(multi_unsupported());
     }
     let gone = || {
         if t.ctid != t.tid {
@@ -538,18 +557,27 @@ pub fn satisfies_update(
         }
     };
     if m & HEAP_XMAX_COMMITTED != 0 {
+        if xmax_locked_only(m) {
+            return Ok(Ok(()));
+        }
         return Ok(Err(gone()));
     }
+    if m & HEAP_XMAX_IS_MULTI != 0 {
+        return Err(multi_unsupported());
+    }
     if x.is_current(t.xmax) {
+        if xmax_locked_only(m) {
+            return being();
+        }
         return self_modified(t.cmax(x));
     }
     if c.xid_in_progress(t.xmax) {
-        return Ok(Err(TmFailure::BeingModified { xmax: t.xmax }));
+        return being();
     }
-    if c.xid_did_commit(t.xmax)? {
-        return Ok(Err(gone()));
+    if !c.xid_did_commit(t.xmax)? || xmax_locked_only(m) {
+        return Ok(Ok(())); // deleter aborted, or a locker that's gone
     }
-    Ok(Ok(())) // deleter aborted
+    Ok(Err(gone()))
 }
 
 /// `HeapTupleSatisfiesVacuum` results.

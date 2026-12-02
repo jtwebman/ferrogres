@@ -572,9 +572,10 @@ pub(crate) fn inner_key(c: &Expr) -> &Expr {
 fn ncols(p: &Plan) -> usize {
     match p {
         Plan::Result { tlist, .. } => tlist.len(),
-        Plan::Sort { child, .. } | Plan::Limit { child, .. } | Plan::Unique { child, .. } => {
-            ncols(child)
-        }
+        Plan::Sort { child, .. }
+        | Plan::Limit { child, .. }
+        | Plan::LockRows { child, .. }
+        | Plan::Unique { child, .. } => ncols(child),
         Plan::Append { children, .. } => children.first().map_or(0, ncols),
         Plan::SetOp { left, .. } => ncols(left),
         Plan::Agg { layout, child, .. } if layout.is_empty() => ncols(child),
@@ -1251,6 +1252,7 @@ impl<'a> Ex<'a> {
                 Plan::Material { .. } => ("Materialize".into(), "Materialize", None, None),
                 Plan::Sort { .. } => ("Sort".into(), "Sort", None, None),
                 Plan::Limit { .. } => ("Limit".into(), "Limit", None, None),
+                Plan::LockRows { .. } => ("LockRows".into(), "LockRows", None, None),
                 Plan::Unique { .. } => ("Unique".into(), "Unique", None, None),
                 Plan::Append { .. } => ("Append".into(), "Append", None, None),
                 Plan::RecursiveUnion { .. } => {
@@ -2830,6 +2832,14 @@ impl<'a> Estimator<'a> {
                 e
             }
             Plan::Material { child, .. } => cp.material(self.est(child, lvl)),
+            // create_lockrows_path
+            Plan::LockRows { child, .. } => {
+                let e = self.est(child, lvl);
+                Est {
+                    total: e.total + cp.cpu_tuple_cost * e.rows,
+                    ..e
+                }
+            }
             Plan::Sort { child, .. } => cp.sort(self.est(child, lvl), bound),
             Plan::Limit {
                 offset,

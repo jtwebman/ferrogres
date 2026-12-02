@@ -1518,6 +1518,27 @@ pub struct Query {
     /// The relations SELECT ... FOR UPDATE/SHARE locks (their
     /// `requiredPerms` has `ACL_SELECT_FOR_UPDATE`), by range table index.
     pub locked: Vec<usize>,
+    /// `rowMarks`: what SELECT ... FOR UPDATE/SHARE locks of the relations
+    /// in this query's own FROM.
+    pub row_marks: Vec<RowMark>,
+}
+
+/// `RowMarkClause`: rows of range table entry `rti` get locked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMark {
+    pub rti: usize,
+    pub strength: parser::ast::LockClauseStrength,
+    pub wait: parser::ast::LockWaitPolicy,
+}
+
+/// A LockRows plan's row mark (`PlanRowMark` + `ExecAuxRowMark`): the
+/// ctid of the row to lock is input column `col`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockMark {
+    pub relid: Oid,
+    pub col: usize,
+    pub strength: parser::ast::LockClauseStrength,
+    pub wait: parser::ast::LockWaitPolicy,
 }
 
 /// `WithCheckOption`: a new row (or for some kinds the existing one) must
@@ -2158,6 +2179,12 @@ pub enum Plan {
         count: Option<Expr>,
         child: Box<Plan>,
     },
+    /// `LockRows` (nodeLockRows.c): lock each row's `marks`, dropping rows
+    /// deleted meanwhile or (SKIP LOCKED) locked.
+    LockRows {
+        marks: Vec<LockMark>,
+        child: Box<Plan>,
+    },
     /// Aggregation (`Agg`, nodeAgg.c). The child's rows are the group key
     /// values (`group.len()` of them, sorted on `group` unless plain) and
     /// then the columns the upper level reads. One output row per group (one
@@ -2375,7 +2402,7 @@ impl Plan {
                 ..
             } if layout.is_empty() && aggs.is_empty() => child.layout(),
             Plan::Agg { layout, .. } => layout.clone(),
-            Plan::Unique { child, .. } => child.layout(),
+            Plan::Unique { child, .. } | Plan::LockRows { child, .. } => child.layout(),
             Plan::WindowAgg { layout, ids, .. } => {
                 let mut l = layout.clone();
                 l.extend(ids.iter().map(|&i| (WINDOW_VARNO, i)));

@@ -70,6 +70,54 @@ pub fn insert(
     check_unique: bool,
     dup: &dyn Fn() -> PgError,
 ) -> Result<()> {
+    insert_wait(x, None, ix, heap, values, htid, check_unique, dup)
+}
+
+/// [`insert`]; an equal key of a transaction still running is waited for
+/// with `w` (then the search starts over, as `_bt_doinsert`), or without
+/// one is an error.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_wait(
+    x: &Transaction,
+    w: Option<&crate::lmgr::Wait>,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    htid: Tid,
+    check_unique: bool,
+    dup: &dyn Fn() -> PgError,
+) -> Result<()> {
+    loop {
+        let Some((xwait, _)) = insert_once(x, ix, heap, values, htid, check_unique, dup)? else {
+            return Ok(());
+        };
+        let Some(w) = w else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
+            ));
+        };
+        // XLTW_InsertIndex names the index and our new heap tuple.
+        let w = crate::lmgr::Wait {
+            rel: &ix.name,
+            ..*w
+        };
+        x.cluster()
+            .xact_wait(xwait, &w, crate::lmgr::Oper::InsertIndex, htid)?;
+    }
+}
+
+/// One `_bt_doinsert` pass: `Some((xid, its heap tid))` when a running
+/// transaction's equal key has to be waited for first.
+fn insert_once(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    htid: Tid,
+    check_unique: bool,
+    dup: &dyn Fn() -> PgError,
+) -> Result<Option<(TransactionId, Tid)>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, htid)?;
     let xid = x.xid()?;
@@ -107,7 +155,9 @@ pub fn insert(
         conflict: None,
     };
     if checkingunique {
-        r.check_unique(&mut st, x, heap, dup)?;
+        if let Some(xwait) = r.check_unique(&mut st, x, heap, dup)? {
+            return Ok(Some((xwait, st.conflict.unwrap_or(htid))));
+        }
         st.key.scantid = Some(htid);
     }
     let newitemoff = r.findinsertloc(&mut st, checkingunique)?;
@@ -121,7 +171,8 @@ pub fn insert(
     } = st;
     r.insertonpg(
         blk, page, None, &stack, itup, itemsz, newitemoff, postingoff, false,
-    )
+    )?;
+    Ok(None)
 }
 
 /// The heap tuple a new entry with `values` would conflict with in a unique
@@ -167,7 +218,12 @@ pub fn find_conflict(
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
     }) {
-        Ok(()) => Ok(None),
+        Ok(None) => Ok(None),
+        // ponytail: stock waits for the inserter and checks again.
+        Ok(Some(_)) => Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
+        )),
         Err(e) => st.conflict.map(Some).ok_or(e),
     }
 }
@@ -395,7 +451,7 @@ impl Rel<'_> {
         x: &Transaction,
         heap: RelFileLocator,
         dup: &dyn Fn() -> PgError,
-    ) -> Result<()> {
+    ) -> Result<Option<TransactionId>> {
         let mut offset = self.binsrch_insert(st)?;
         // The page being looked at: the insertion page, or one to its right.
         let mut nbuf: Option<Page> = None;
@@ -429,12 +485,10 @@ impl Rel<'_> {
                         posting_tid(&curitup, curposti)
                     };
                     if let Some((xmin, xmax)) = self.fetch_dirty(x, heap, htid)? {
-                        if xmin.or(xmax).is_some() {
-                            // Stock waits for that transaction (XactLockTableWait).
-                            return Err(error!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "could not check a unique index against a row a concurrent transaction is changing: waiting for it is not supported yet"
-                            ));
+                        if let Some(xwait) = xmin.or(xmax) {
+                            // The caller waits for it and starts over.
+                            st.conflict = Some(htid);
+                            return Ok(Some(xwait));
                         }
                         // ponytail: no SnapshotSelf recheck of our own new
                         // row (only a trigger could have deleted it).
@@ -477,7 +531,7 @@ impl Rel<'_> {
                 nbuf = Some(np);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// `_bt_stepright`.

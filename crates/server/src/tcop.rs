@@ -522,10 +522,8 @@ impl Session {
     pub fn error(&mut self, out: &mut Vec<u8>, mut e: PgError) {
         self.disarm_timeout();
         if e.code == sqlstate::QUERY_CANCELED && self.flags.timeout.swap(false, Ordering::SeqCst) {
-            e = error!(
-                sqlstate::QUERY_CANCELED,
-                "canceling statement due to statement timeout"
-            );
+            // the context (a lock wait's) stays
+            e.message = errors::Msg::new("canceling statement due to statement timeout");
         }
         self.send_notices(out);
         B::from_error(&e).encode(out);
