@@ -4282,6 +4282,7 @@ fn stock_recovers_our_wal() {
         "desc: CREATE ",
         "desc: TRUNCATE ",
         "desc: FPI ",
+        "desc: LOG rel ",
     ] {
         assert!(dump.contains(rec), "no {rec} record in our WAL");
     }
@@ -4323,6 +4324,10 @@ fn wal_records_match_stock() {
         "insert into h values (1, 'one'), (2, 'two')",
         "-c",
         "select count(*) from t, h",
+        "-c",
+        "create sequence q",
+        "-c",
+        "select nextval('q')",
     ];
     let work = [
         "-c",
@@ -4341,6 +4346,14 @@ fn wal_records_match_stock() {
         "insert into t select g, 'y' from generate_series(12, 800) g",
         "-c",
         "delete from t where a < 5",
+        "-c",
+        "select nextval('q')",
+        "-c",
+        "select nextval('q')",
+        "-c",
+        "select setval('q', 50)",
+        "-c",
+        "select nextval('q')",
     ];
     let mut dumps = Vec::new();
     for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
@@ -4370,6 +4383,7 @@ fn wal_records_match_stock() {
         dumps.push(records);
     }
     assert!(dumps[1].contains("SPLIT_R"), "{}", dumps[1]);
+    assert!(dumps[1].contains("Sequence"), "{}", dumps[1]);
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 

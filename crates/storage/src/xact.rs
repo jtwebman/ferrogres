@@ -450,6 +450,12 @@ impl Transaction {
         self.levels.borrow()[0].xid
     }
 
+    /// `GetTopTransactionId`: the top transaction's xid, assigned on first
+    /// use.
+    pub fn top_xid(&self) -> Result<TransactionId> {
+        self.assign_xid(0)
+    }
+
     /// `GetCurrentTransactionId`: the current (sub)transaction's xid,
     /// assigned on first use.
     pub fn xid(&self) -> Result<TransactionId> {

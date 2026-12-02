@@ -6,16 +6,22 @@
 //! Changes go straight into the shared page, so they are not undone by
 //! an abort (nextval is non-transactional); only the transactional
 //! operations (ALTER SEQUENCE, RESTART) put a whole new file in place.
+//! Every logged change is an `XLOG_SEQ_LOG` record carrying the whole
+//! tuple ([`fill`], [`update`]); nextval logs ahead so most fetches log
+//! nothing.
 
 use crate::heap::{HEAP_XMAX_INVALID, HEAP_XMIN_FROZEN};
 use crate::page;
-use crate::{Attr, Cluster, Fork, RelFileLocator, Result};
+use crate::xlog::{self, Put, Record};
+use crate::{Attr, Cluster, Fork, RelFileLocator, Result, Transaction};
 use errors::{error, sqlstate};
 use types::Datum;
 
 /// `SEQ_MAGIC`.
 pub const SEQ_MAGIC: u32 = 0x1717;
 const FROZEN_XID: u32 = 2;
+/// `XLOG_SEQ_LOG`.
+const XLOG_SEQ_LOG: u8 = 0x00;
 /// Offset of the data in the tuple (`t_hoff`).
 const HOFF: usize = 24;
 
@@ -66,15 +72,107 @@ fn init_page(p: &mut [u8], d: SeqData) {
     page::add_heap_item(p, &tuple(d)).expect("sequence tuple fits");
 }
 
-/// `fill_seq_with_data`: the relation's (empty) files get the page; an
-/// unlogged sequence has it in its init fork too.
-pub fn fill(c: &Cluster, rel: RelFileLocator, unlogged: bool, d: SeqData) -> Result<()> {
+/// `fill_seq_with_data`: the relation's (empty) files get the page, each
+/// logged as `XLOG_SEQ_LOG` (`fill_seq_fork_with_data`); an unlogged
+/// sequence has it in its init fork too (always logged).
+pub fn fill(x: &Transaction, rel: RelFileLocator, unlogged: bool, d: SeqData) -> Result<()> {
+    let c = x.cluster();
     let mut pool = c.buffers.lock();
-    pool.extend(&c.smgr, rel, Fork::Main, |p| init_page(p, d))?;
-    if unlogged {
-        pool.extend(&c.smgr, rel, Fork::Init, |p| init_page(p, d))?;
+    let forks: &[Fork] = if unlogged {
+        &[Fork::Main, Fork::Init]
+    } else {
+        &[Fork::Main]
+    };
+    for &fork in forks {
+        let (blk, p) = pool.extend(&c.smgr, rel, fork, |p| init_page(p, d))?;
+        let tup = tuple_on(&p[..], rel)?;
+        if pool.needs_wal(&c.smgr, rel, fork) {
+            log(x, &mut pool, rel, fork, blk, tup)?;
+        }
     }
     Ok(())
+}
+
+/// The bytes of the tuple on `p`.
+fn tuple_on(p: &[u8], rel: RelFileLocator) -> Result<Vec<u8>> {
+    let at = data_at(p, rel)? - HOFF;
+    Ok(p[at..at + page::item_id(p, 1).len as usize].to_vec())
+}
+
+/// `XLOG_SEQ_LOG` of block 0 (`REGBUF_WILL_INIT`) with `tup`: xl_seq_rec
+/// (the locator), then the tuple. Stamps the page's LSN.
+fn log(
+    x: &Transaction,
+    pool: &mut crate::bufmgr::Pool,
+    rel: RelFileLocator,
+    fork: Fork,
+    blk: u32,
+    tup: Vec<u8>,
+) -> Result<()> {
+    let c = x.cluster();
+    let mut r = Record::new(xlog::RM_SEQ_ID, XLOG_SEQ_LOG, x.xid_if_any().unwrap_or(0));
+    r.block(0, rel, fork, blk, xlog::REGBUF_WILL_INIT);
+    r.main.locator(&rel);
+    r.main.extend_from_slice(&tup);
+    c.buffers.log(pool, &r).map(drop)
+}
+
+/// Write `d` into the data of the tuple at `at`.
+fn put(p: &mut [u8], at: usize, d: SeqData) {
+    p[at..at + 8].copy_from_slice(&d.last_value.to_le_bytes());
+    p[at + 8..at + 16].copy_from_slice(&d.log_cnt.to_le_bytes());
+    p[at + 16] = d.is_called as u8;
+}
+
+/// What a sequence change does to the page: the new tuple, and the tuple
+/// to WAL-log if any (nextval logs the state some fetches ahead).
+pub struct SeqChange {
+    pub data: SeqData,
+    pub log: Option<SeqData>,
+}
+
+/// Change the tuple in place under the buffer lock (sequence.c's
+/// `read_seq_tuple` ... `UnlockReleaseBuffer`). `f` gets the tuple and
+/// whether its last WAL record precedes the latest checkpoint's redo point
+/// (`PageGetLSN(page) <= GetRedoRecPtr()`). If the change is logged and the
+/// relation needs WAL, the top transaction gets an xid first
+/// (`GetTopTransactionId`), so its commit flushes the record.
+pub fn update(
+    x: &Transaction,
+    rel: RelFileLocator,
+    f: impl FnOnce(SeqData, bool) -> Result<SeqChange>,
+) -> Result<()> {
+    let c = x.cluster();
+    let mut pool = c.buffers.lock();
+    let wal = pool.needs_wal(&c.smgr, rel, Fork::Main);
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, 0)?;
+    let at = data_at(&p[..], rel)?;
+    let before_redo =
+        wal && xlog::page_lsn(&p[..]) <= c.buffers.with_wal(false, |w, _| Ok(w.redo))?;
+    let ch = f(data(&p[..], at), before_redo)?;
+    match ch.log.filter(|_| wal) {
+        None => {
+            put(&mut p[..], at, ch.data);
+            pool.skip_wal(rel, Fork::Main, 0);
+        }
+        Some(l) => {
+            x.top_xid()?;
+            put(&mut p[..], at, l);
+            let tup = tuple_on(&p[..], rel)?;
+            put(&mut p[..], at, ch.data);
+            log(x, &mut pool, rel, Fork::Main, 0, tup)?;
+        }
+    }
+    Ok(())
+}
+
+fn data(p: &[u8], at: usize) -> SeqData {
+    let i = |o: usize| i64::from_le_bytes(p[at + o..at + o + 8].try_into().unwrap());
+    SeqData {
+        last_value: i(0),
+        log_cnt: i(8),
+        is_called: p[at + 16] != 0,
+    }
 }
 
 /// Where the data of the tuple on `p` is, after `read_seq_tuple`'s checks.
@@ -100,29 +198,13 @@ pub fn read(c: &Cluster, rel: RelFileLocator) -> Result<SeqData> {
     let mut pool = c.buffers.lock();
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, 0)?;
     let at = data_at(&p[..], rel)?;
-    let i = |o: usize| i64::from_le_bytes(p[at + o..at + o + 8].try_into().unwrap());
-    Ok(SeqData {
-        last_value: i(0),
-        log_cnt: i(8),
-        is_called: p[at + 16] != 0,
-    })
-}
-
-/// Change the tuple in place.
-pub fn write(c: &Cluster, rel: RelFileLocator, d: SeqData) -> Result<()> {
-    let mut pool = c.buffers.lock();
-    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, 0)?;
-    let at = data_at(&p[..], rel)?;
-    p[at..at + 8].copy_from_slice(&d.last_value.to_le_bytes());
-    p[at + 8..at + 16].copy_from_slice(&d.log_cnt.to_le_bytes());
-    p[at + 16] = d.is_called as u8;
-    Ok(())
+    Ok(data(&p[..], at))
 }
 
 /// sequence_xlog.c `seq_redo`: `XLOG_SEQ_LOG` (xl_seq_rec {locator}, then
 /// the tuple) re-inits block 0 with the logged tuple.
 pub fn seq_redo(redo: &mut crate::xlogrecovery::Redo, r: &crate::xlogreader::Rec) -> Result<bool> {
-    if r.op() != 0x00 || r.main.len() < 12 {
+    if r.op() != XLOG_SEQ_LOG || r.main.len() < 12 {
         return Ok(false);
     }
     if let Some(p) = redo.page(r, 0)? {

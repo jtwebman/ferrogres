@@ -6,9 +6,7 @@
 //! The page changes are not transactional (see `storage::sequence`); what
 //! `currval` and `lastval` return lives in the session ([`SeqState`]).
 //!
-//! Not here: WAL (so no extra logged values past a checkpoint, and
-//! `log_cnt` as stock shows it only for the first fetch), hot standby
-//! errors, parallel mode.
+//! Not here: hot standby errors, parallel mode.
 
 use super::funcs::{FnCx, Native, Rows};
 use super::typeio::{self, Env, IoCx, oid};
@@ -175,44 +173,48 @@ pub fn nextval_internal(io: &IoCx, relid: Oid, check_permissions: bool) -> Resul
     let f = s.form(io)?;
     let (incby, maxv, minv, cache, cycle) =
         (f.seqincrement, f.seqmax, f.seqmin, f.seqcache, f.seqcycle);
-    let c = s.env.xact.cluster();
-    let seq = sequence::read(c, s.loc)?;
-    let mut next = seq.last_value;
-    let mut result = next;
-    let mut last = next;
-    let mut fetch = cache;
-    let mut log = seq.log_cnt;
-    let mut rescnt = 0i64;
-    if !seq.is_called {
-        rescnt += 1; // return last_value if not is_called
-        fetch -= 1;
-    }
-    // Force up the fetch count to grab SEQ_LOG_VALS more than needed.
-    // (Stock also does it for the first nextval after a checkpoint.)
-    if log < fetch || !seq.is_called {
-        log = fetch + SEQ_LOG_VALS;
-        fetch = log;
-    }
-    while fetch > 0 {
-        if incby > 0 {
-            if (maxv >= 0 && next > maxv.wrapping_sub(incby))
-                || (maxv < 0 && next.wrapping_add(incby) > maxv)
-            {
-                if rescnt > 0 {
-                    break;
+    let mut result = 0;
+    sequence::update(s.env.xact, s.loc, |seq, before_redo| {
+        let mut next = seq.last_value;
+        result = next;
+        let mut last = next;
+        let mut fetch = cache;
+        let mut log = seq.log_cnt;
+        let mut rescnt = 0i64;
+        let mut logit = false;
+        if !seq.is_called {
+            rescnt += 1; // return last_value if not is_called
+            fetch -= 1;
+        }
+        // Decide whether we should emit a WAL log record: forced to satisfy
+        // local demand for values, or the first nextval after a checkpoint
+        // (replay from the checkpoint must advance past the logged values).
+        if log < fetch || !seq.is_called || before_redo {
+            log = fetch + SEQ_LOG_VALS;
+            fetch = log;
+            logit = true;
+        }
+        while fetch > 0 {
+            if incby > 0 {
+                if (maxv >= 0 && next > maxv.wrapping_sub(incby))
+                    || (maxv < 0 && next.wrapping_add(incby) > maxv)
+                {
+                    if rescnt > 0 {
+                        break;
+                    }
+                    if !cycle {
+                        return Err(error!(
+                            sqlstate::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+                            "nextval: reached maximum value of sequence \"%s\" (%lld)",
+                            &s.name,
+                            maxv
+                        ));
+                    }
+                    next = minv;
+                } else {
+                    next = next.wrapping_add(incby);
                 }
-                if !cycle {
-                    return Err(error!(
-                        sqlstate::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
-                        "nextval: reached maximum value of sequence \"%s\" (%lld)", &s.name, maxv
-                    ));
-                }
-                next = minv;
-            } else {
-                next = next.wrapping_add(incby);
-            }
-        } else {
-            if (minv < 0 && next < minv.wrapping_sub(incby))
+            } else if (minv < 0 && next < minv.wrapping_sub(incby))
                 || (minv >= 0 && next.wrapping_add(incby) < minv)
             {
                 if rescnt > 0 {
@@ -228,36 +230,39 @@ pub fn nextval_internal(io: &IoCx, relid: Oid, check_permissions: bool) -> Resul
             } else {
                 next = next.wrapping_add(incby);
             }
-        }
-        fetch -= 1;
-        if rescnt < cache {
-            log -= 1;
-            rescnt += 1;
-            last = next;
-            if rescnt == 1 {
-                result = next;
+            fetch -= 1;
+            if rescnt < cache {
+                log -= 1;
+                rescnt += 1;
+                last = next;
+                if rescnt == 1 {
+                    result = next;
+                }
             }
         }
-    }
-    log -= fetch; // adjust for any unfetched numbers
-    s.elm(|e| {
-        e.increment = incby;
-        e.last = result;
-        e.cached = last;
-        e.last_valid = true;
-    });
-    {
+        log -= fetch; // adjust for any unfetched numbers
+        s.elm(|e| {
+            e.increment = incby;
+            e.last = result;
+            e.cached = last;
+            e.last_valid = true;
+        });
         s.env.session.seqs.borrow_mut().last_used = Some(relid);
-    }
-    sequence::write(
-        c,
-        s.loc,
-        SeqData {
-            last_value: last,
-            log_cnt: log,
-            is_called: true,
-        },
-    )?;
+        // The record has the state after `log` more fetches, so the next
+        // that many fetches need none (lost in a crash).
+        Ok(sequence::SeqChange {
+            data: SeqData {
+                last_value: last,
+                log_cnt: log,
+                is_called: true,
+            },
+            log: logit.then_some(SeqData {
+                last_value: next,
+                log_cnt: 0,
+                is_called: true,
+            }),
+        })
+    })?;
     Ok(result)
 }
 
@@ -323,15 +328,17 @@ fn set_sequence(cx: &FnCx, relid: Oid, next: i64, iscalled: bool) -> Result<()> 
         }
         e.cached = e.last;
     });
-    sequence::write(
-        s.env.xact.cluster(),
-        s.loc,
-        SeqData {
-            last_value: next,
-            log_cnt: 0,
-            is_called: iscalled,
-        },
-    )
+    let d = SeqData {
+        last_value: next,
+        log_cnt: 0,
+        is_called: iscalled,
+    };
+    sequence::update(s.env.xact, s.loc, |_, _| {
+        Ok(sequence::SeqChange {
+            data: d,
+            log: Some(d),
+        })
+    })
 }
 
 fn setval(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
