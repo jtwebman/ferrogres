@@ -531,6 +531,35 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.keyword("", 0, 0, 0);
             }
             self.buf.push(')');
+            let list = |cols: &[String]| cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            if let Some(sc) = &cte.search_clause {
+                let _ = write!(
+                    self.buf,
+                    " SEARCH {} FIRST BY {} SET {}",
+                    if sc.breadth_first { "BREADTH" } else { "DEPTH" },
+                    list(&sc.col_list),
+                    quote(&sc.seq_column)
+                );
+            }
+            if let Some(cc) = &cte.cycle_clause {
+                let _ = write!(
+                    self.buf,
+                    " CYCLE {} SET {}",
+                    list(&cc.col_list),
+                    quote(&cc.mark_column)
+                );
+                let is_bool = |e: &Expr, v: bool| {
+                    matches!(e, Expr::Const(k) if k.consttype == types::typoid::BOOL
+                        && k.value.as_ref().is_some_and(|d| d.as_bool() == v))
+                };
+                if !(is_bool(&cc.mark_value, true) && is_bool(&cc.mark_default, false)) {
+                    self.buf.push_str(" TO ");
+                    self.expr(&cc.mark_value, false);
+                    self.buf.push_str(" DEFAULT ");
+                    self.expr(&cc.mark_default, false);
+                }
+                let _ = write!(self.buf, " USING {}", quote(&cc.path_column));
+            }
             sep = ", ";
         }
         if self.indent() {

@@ -105,6 +105,7 @@ impl ParseState<'_> {
                     lateral_only: false,
                     lateral_ok: true,
                     returning: Default::default(),
+                    dontexpand: 0,
                 };
                 Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
             }
@@ -293,6 +294,7 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            dontexpand: 0,
         };
         if j.alias.is_some() {
             my_namespace.clear();
@@ -874,29 +876,7 @@ impl ParseState<'_> {
         need_gt: bool,
         location: i32,
     ) -> Result<(Oid, Oid, Oid)> {
-        let cat = self.cx.cat;
-        let ops = cat
-            .default_opclass(t, BTREE_AM_OID)?
-            .and_then(|o| cat.opclass(o))
-            .map(|o| {
-                let get = |s| {
-                    cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
-                        .map_or(0, |a| a.amopopr)
-                };
-                (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
-            })
-            .unwrap_or((0, 0, 0));
-        // typcache.c: equality from the hash opclass if btree has none.
-        let mut ops = ops;
-        if ops.1 == 0
-            && let Some(o) = cat
-                .default_opclass(t, HASH_AM_OID)?
-                .and_then(|o| cat.opclass(o))
-        {
-            ops.1 = cat
-                .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
-                .map_or(0, |a| a.amopopr);
-        }
+        let ops = sort_group_ops(self.cx.cat, t)?;
         if (need_lt && ops.0 == 0) || (need_gt && ops.2 == 0) {
             return Err(self.pos(
                 error!(
@@ -929,6 +909,34 @@ impl ParseState<'_> {
     pub fn ordering_op_properties(&self, op: Oid) -> Option<(Oid, Oid, i16)> {
         ordering_op_properties(self.cx.cat, op)
     }
+}
+
+/// The default btree `<`, `=` and `>` operators of type `t` (0 if none;
+/// equality falls back on the hash opclass, as typcache.c does).
+pub(crate) fn sort_group_ops(cat: &catalog::CatalogSnapshot, t: Oid) -> Result<(Oid, Oid, Oid)> {
+        let ops = cat
+            .default_opclass(t, BTREE_AM_OID)?
+            .and_then(|o| cat.opclass(o))
+            .map(|o| {
+                let get = |s| {
+                    cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
+                        .map_or(0, |a| a.amopopr)
+                };
+                (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
+            })
+            .unwrap_or((0, 0, 0));
+        // typcache.c: equality from the hash opclass if btree has none.
+        let mut ops = ops;
+        if ops.1 == 0
+            && let Some(o) = cat
+                .default_opclass(t, HASH_AM_OID)?
+                .and_then(|o| cat.opclass(o))
+        {
+            ops.1 = cat
+                .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
+                .map_or(0, |a| a.amopopr);
+        }
+    Ok(ops)
 }
 
 /// `setNamespaceLateralState`.
@@ -1254,6 +1262,7 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            dontexpand: 0,
         };
         Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
     }

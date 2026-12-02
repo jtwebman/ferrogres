@@ -446,11 +446,23 @@ pub(crate) fn add_create_table_fks(
     relid: Oid,
     fks: &[ast::Constraint],
 ) -> Result<CatalogSnapshot> {
+    // The session's first temp table makes its temp schema in this very
+    // statement: the search path (for a self-reference) has to see it.
+    let mut sp = cx.sp.clone();
+    if let Some(r) = cat.rel(relid)
+        && r.relpersistence == b't'
+        && !sp.path.contains(&r.relnamespace)
+    {
+        sp.path.insert(0, r.relnamespace);
+        sp.temp = Some(r.relnamespace);
+        sp.temp_creation_pending = false;
+    }
     for c in fks {
         let mut c = c.clone();
         c.skip_validation = true;
         c.initially_valid = c.is_enforced;
-        let inner = cx.with_cat(&cat);
+        let mut inner = cx.with_cat(&cat);
+        inner.sp = &sp;
         cat = add_foreign_key(&inner, ctx, &cat, relid, &c)?.0;
     }
     Ok(cat)

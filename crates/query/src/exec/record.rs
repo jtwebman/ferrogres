@@ -467,3 +467,137 @@ pub fn all_fields(cat: &CatalogSnapshot, d: &Datum, null: bool) -> Result<bool> 
         .filter(|(a, _)| a.typid != 0)
         .all(|(_, v)| v.is_none() == null))
 }
+
+// --- arrays of records (array_eq / array_cmp over record elements) ------
+
+fn rec_elem() -> types::array::Elem {
+    types::array::Elem {
+        typ: catalog::pseudo::RECORD,
+        len: -1,
+        byval: false,
+        align: b'd',
+        delim: b',',
+    }
+}
+
+fn is_record_array(d: &Datum) -> bool {
+    types::array::elemtype(d.as_bytes()) == catalog::pseudo::RECORD
+}
+
+fn record_arrays(a: &Datum, b: &Datum) -> Result<(types::array::Array, types::array::Array)> {
+    let e = rec_elem();
+    Ok((
+        types::array::Array::decode(a.as_bytes(), &e)?,
+        types::array::Array::decode(b.as_bytes(), &e)?,
+    ))
+}
+
+/// `array_eq` over records: same shape and pairwise `record_eq` (two NULLs
+/// are equal).
+fn record_array_eq(a: &Datum, b: &Datum) -> Result<bool> {
+    let (x, y) = record_arrays(a, b)?;
+    if x.dims != y.dims || x.lbounds != y.lbounds {
+        return Ok(false);
+    }
+    for (p, q) in x.items.iter().zip(&y.items) {
+        match (p, q) {
+            (None, None) => {}
+            (Some(p), Some(q)) if compare(p, q, true)? == 0 => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// `array_cmp` over records (`btrecordcmp` per element, NULL last).
+fn record_array_cmp(a: &Datum, b: &Datum) -> Result<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (x, y) = record_arrays(a, b)?;
+    for (p, q) in x.items.iter().zip(&y.items) {
+        let c = match (p, q) {
+            (None, None) => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(p), Some(q)) => compare(p, q, false)?.cmp(&0),
+        };
+        if c != Ordering::Equal {
+            return Ok(c);
+        }
+    }
+    Ok(x.items
+        .len()
+        .cmp(&y.items.len())
+        .then(x.ndim().cmp(&y.ndim()))
+        .then_with(|| x.dims.cmp(&y.dims))
+        .then_with(|| x.lbounds.cmp(&y.lbounds)))
+}
+
+/// The array comparison built-ins, taking arrays of records here and
+/// everything else from the types crate (whose element table has built-in
+/// scalar types only).
+pub fn array_override(prosrc: &str) -> Option<types::Builtin> {
+    macro_rules! ov {
+        ($name:literal, |$a:ident| $rec:expr) => {
+            Some(|$a: &[Datum]| {
+                if is_record_array(&$a[0]) {
+                    $rec
+                } else {
+                    types::builtin($name).expect("array builtin")($a)
+                }
+            })
+        };
+    }
+    match prosrc {
+        "array_eq" => ov!("array_eq", |a| Ok(Datum::from_bool(record_array_eq(&a[0], &a[1])?))),
+        "array_ne" => ov!("array_ne", |a| Ok(Datum::from_bool(!record_array_eq(&a[0], &a[1])?))),
+        "array_lt" => ov!("array_lt", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_lt()))),
+        "array_le" => ov!("array_le", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_le()))),
+        "array_gt" => ov!("array_gt", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_gt()))),
+        "array_ge" => ov!("array_ge", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_ge()))),
+        "hash_array" => ov!("hash_array", |a| Ok(Datum::from_i32(hash_record_array(&a[0])? as i32))),
+        "btarraycmp" => ov!("btarraycmp", |a| Ok(Datum::from_i32(record_array_cmp(&a[0], &a[1])? as i32))),
+        _ => None,
+    }
+}
+
+/// `hash_record`: the fields' hashes combined like `hash_array`.
+pub fn hash_record(d: &Datum) -> Result<u32> {
+    let r = deform_builtin(d)?;
+    let mut result: u32 = 1;
+    for i in 0..r.desc.len() {
+        let t = r.desc[i].typid;
+        if t == 0 {
+            continue;
+        }
+        let eh = match &r.vals[i] {
+            None => 0,
+            Some(v) if r.comp[i] => hash_record(v)?,
+            Some(v) => match types::array::elem_ops(t).and_then(|o| o.hash) {
+                Some(h) => h(std::slice::from_ref(v))?.as_i32() as u32,
+                None => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "could not identify a hash function for type %s",
+                        type_name(t)
+                    ));
+                }
+            },
+        };
+        result = (result << 5).wrapping_sub(result).wrapping_add(eh);
+    }
+    Ok(result)
+}
+
+/// `hash_array` over records.
+fn hash_record_array(a: &Datum) -> Result<u32> {
+    let x = types::array::Array::decode(a.as_bytes(), &rec_elem())?;
+    let mut r: u32 = 1;
+    for it in &x.items {
+        let eh = match it {
+            None => 0,
+            Some(v) => hash_record(v)?,
+        };
+        r = (r << 5).wrapping_sub(r).wrapping_add(eh);
+    }
+    Ok(r)
+}

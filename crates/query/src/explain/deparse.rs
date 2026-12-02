@@ -925,6 +925,34 @@ impl<'a> Ex<'a> {
                     Expr::Row(r) if argt == 2249 => {
                         r.colnames.get(f.fieldnum as usize - 1).cloned()
                     }
+                    // get_name_for_var_field: a WITH query's record column
+                    // names its fields by the ROW() of its non-recursive
+                    // term; ponytail: only SEARCH BREADTH FIRST's
+                    // "*DEPTH*" is known here, not the other fields.
+                    Expr::Var(v) if argt == 2249 => {
+                        let (mut v, mut ctx, mut lvl) = (v.clone(), ctx, lvl);
+                        loop {
+                            match self.resolve(v.varno, v.varattno, ctx, lvl) {
+                                Def::Expr(c) => match &*c.expr {
+                                    Expr::Row(r) => {
+                                        break r.colnames.get(f.fieldnum as usize - 1).cloned();
+                                    }
+                                    Expr::Var(v2) => (v, ctx, lvl) = (v2.clone(), c.ctx, c.lvl),
+                                    _ => break None,
+                                },
+                                Def::Rte(l, n) if f.fieldnum == 1 => {
+                                    break self
+                                        .p
+                                        .levels
+                                        .get(l)
+                                        .and_then(|l| l.rtes.get(n.wrapping_sub(1)))
+                                        .and_then(|r| r.ctename.as_ref())
+                                        .map(|_| "*DEPTH*".to_string());
+                                }
+                                _ => break None,
+                            }
+                        }
+                    }
                     _ => self
                         .cat
                         .typ(argt)

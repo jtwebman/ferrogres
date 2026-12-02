@@ -109,6 +109,7 @@ mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;
 pub(crate) mod rewrite;
+mod searchcycle;
 mod ri_triggers;
 mod rolecmds;
 pub mod rowsecurity;

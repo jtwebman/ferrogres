@@ -1218,6 +1218,33 @@ pub struct CommonTableExpr {
     pub colcollations: Vec<Oid>,
     /// The WITH item's column alias list.
     pub aliascolnames: Vec<String>,
+    pub search_clause: Option<CteSearchClause>,
+    pub cycle_clause: Option<CteCycleClause>,
+}
+
+/// `CTESearchClause`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteSearchClause {
+    pub col_list: Vec<String>,
+    pub breadth_first: bool,
+    pub seq_column: String,
+    pub location: Loc,
+}
+
+/// `CTECycleClause` (the `mark_*` fields as analysis sets them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteCycleClause {
+    pub col_list: Vec<String>,
+    pub mark_column: String,
+    pub mark_value: Expr,
+    pub mark_default: Expr,
+    pub path_column: String,
+    pub location: Loc,
+    pub mark_type: Oid,
+    pub mark_typmod: i32,
+    pub mark_collation: Oid,
+    /// The `<>` operator of the mark type.
+    pub mark_neop: Oid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

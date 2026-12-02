@@ -192,10 +192,12 @@ impl ParseState<'_> {
 
     /// The (name, expr) pairs of an item's live columns.
     pub(super) fn expand_nsitem(ns: &NsItem) -> Vec<(String, Expr)> {
+        let n = ns.columns.len() - ns.dontexpand;
         ns.names
             .colnames
             .iter()
             .zip(&ns.columns)
+            .take(n)
             .filter_map(|(n, c)| Some((n.clone(), c.clone()?)))
             .collect()
     }

@@ -955,10 +955,42 @@ fn cte(s: &mut Out, c: &CommonTableExpr) {
     if let (Some(l), Some(v)) = (s.levels.last_mut(), saved) {
         *l = v;
     }
+    s.push_str(" :search_clause ");
+    match &c.search_clause {
+        None => s.push_str("<>"),
+        Some(sc) => {
+            s.push_str("{CTESEARCHCLAUSE :search_col_list ");
+            strings(s, &sc.col_list);
+            let _ = write!(s, " :search_breadth_first {} :search_seq_column ", b(sc.breadth_first));
+            token(s, &sc.seq_column);
+            let _ = write!(s, " :location {}}}", sc.location.0);
+        }
+    }
+    s.push_str(" :cycle_clause ");
+    match &c.cycle_clause {
+        None => s.push_str("<>"),
+        Some(cc) => {
+            s.push_str("{CTECYCLECLAUSE :cycle_col_list ");
+            strings(s, &cc.col_list);
+            s.push_str(" :cycle_mark_column ");
+            token(s, &cc.mark_column);
+            s.push_str(" :cycle_mark_value ");
+            node(s, &cc.mark_value);
+            s.push_str(" :cycle_mark_default ");
+            node(s, &cc.mark_default);
+            s.push_str(" :cycle_path_column ");
+            token(s, &cc.path_column);
+            let _ = write!(
+                s,
+                " :location {} :cycle_mark_type {} :cycle_mark_typmod {} :cycle_mark_collation {} \
+                 :cycle_mark_neop {}}}",
+                cc.location.0, cc.mark_type, cc.mark_typmod, cc.mark_collation, cc.mark_neop
+            );
+        }
+    }
     let _ = write!(
         s,
-        " :search_clause <> :cycle_clause <> :location -1 :cterecursive {} :cterefcount {} \
-         :ctecolnames ",
+        " :location -1 :cterecursive {} :cterefcount {} :ctecolnames ",
         b(c.recursive),
         c.refcount
     );

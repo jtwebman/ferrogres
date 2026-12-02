@@ -397,6 +397,7 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
                 super::record::compare(&a[0], &a[1], false)? >= 0,
             ))
         }),
+        "hash_record" => Some(|a| Ok(Datum::from_i32(super::record::hash_record(&a[0])? as i32))),
         "btrecordcmp" => Some(|a| {
             Ok(Datum::from_i32(super::record::compare(
                 &a[0], &a[1], false,
@@ -454,7 +455,8 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
     if let Some(n) = super::funcs::regex_native(&p.prosrc) {
         return Ok((Impl::Native(n), p.proisstrict));
     }
-    let f = match (types::builtin_full(&p.prosrc).map(Impl::Full))
+    let f = match (super::record::array_override(&p.prosrc).map(Impl::Builtin))
+        .or_else(|| types::builtin_full(&p.prosrc).map(Impl::Full))
         .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
         .or_else(|| local_builtin(&p.prosrc).map(Impl::Builtin))
         .or_else(|| types::builtin_cx(&p.prosrc).map(Impl::Cx))

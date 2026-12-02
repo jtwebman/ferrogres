@@ -119,6 +119,7 @@ pub(crate) fn placeholder(
         lateral_only: false,
         lateral_ok: true,
         returning: Default::default(),
+        dontexpand: 0,
     };
     (rte, ns)
 }

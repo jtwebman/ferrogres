@@ -737,6 +737,14 @@ fn fire_rir_rules(
     active: &mut Vec<Oid>,
     rls: &mut Rls,
 ) -> Result<()> {
+    // Expand SEARCH and CYCLE (fireRIRrules does it first thing).
+    for c in &mut q.cte_list {
+        if c.search_clause.is_some() || c.cycle_clause.is_some() {
+            *c = crate::searchcycle::rewrite_search_and_cycle(cat, c)?;
+            c.search_clause = None;
+            c.cycle_clause = None;
+        }
+    }
     // A view target left by the rewriter has INSTEAD OF triggers.
     let mut instead = false;
     if q.result_relation > 0
