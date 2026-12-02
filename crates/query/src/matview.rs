@@ -269,7 +269,11 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);
-    let n = cat.columns(relid).iter().filter(|a| !a.attisdropped).count();
+    let n = cat
+        .columns(relid)
+        .iter()
+        .filter(|a| !a.attisdropped)
+        .count();
     let mut rows = Vec::new();
     crate::run_datums(&ecx, &p, &mut |mut r| {
         r.truncate(n);
@@ -335,8 +339,8 @@ fn refresh_concurrently(
                     None => String::new(),
                     Some(d) => crate::exec::typeio::output(&ecx.io, a.atttypid, d)?,
                 };
-                let quote = s.is_empty()
-                    || s.contains(['"', '\\', '(', ')', ',', ' ', '\t', '\n', '\r']);
+                let quote =
+                    s.is_empty() || s.contains(['"', '\\', '(', ')', ',', ' ', '\t', '\n', '\r']);
                 parts.push(if quote {
                     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\"\""))
                 } else {
@@ -378,7 +382,10 @@ fn refresh_concurrently(
     let mut keep = vec![false; old.len()];
     let mut insert = Vec::new();
     for r in &new {
-        match matchable(r).then(|| by_row.get_mut(r).and_then(|v| v.pop())).flatten() {
+        match matchable(r)
+            .then(|| by_row.get_mut(r).and_then(|v| v.pop()))
+            .flatten()
+        {
             Some(i) => keep[i] = true,
             None => insert.push(r),
         }

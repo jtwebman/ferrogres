@@ -728,6 +728,25 @@ fn matview() {
     }
 }
 
+/// `sql/matview_psql.sql` (P1-100: psql's `\\d+` and `\\dm` on
+/// materialized views and the matview.sql cases around them) through psql
+/// on fresh stock and ferrogres folders: identical output.
+#[test]
+fn matview_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "matview_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "matview_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Materialized view"), "stock:\n{a}");
+    assert!(a == b, "matview_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/toast.sql` (P2-6: big values compressed and stored out of line,
 /// updated and deleted; a view with a rule over a page) through `difftest`,
 /// simple protocol, on fresh folders: zero differences.

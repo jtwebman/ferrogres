@@ -98,6 +98,7 @@ mod inherit;
 mod inline;
 mod jsondeparse;
 mod likeclause;
+mod matview;
 pub mod nodes;
 pub mod opcmds;
 pub(crate) mod partcmds;
@@ -118,7 +119,6 @@ pub mod tsearchcmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
-mod matview;
 mod view;
 
 use catalog::{CatalogSnapshot, SearchPath};
