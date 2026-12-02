@@ -184,6 +184,13 @@ pub fn exec_trigger(func: &Function, spi: Spi, t: &TriggerCall) -> Result<Option
     r.map_err(|e| es.annotate(e))
 }
 
+/// `plpgsql_exec_event_trigger`.
+pub fn exec_event_trigger(func: &Function, spi: Spi, event: &str, tag: &str) -> Result<()> {
+    let mut es = Estate::new(func, spi)?;
+    let r = es.run_event_trigger(event, tag);
+    r.map_err(|e| es.annotate(e))
+}
+
 /// `exception_matches_conditions`.
 fn matches_conditions(code: SqlState, conds: &[Condition]) -> bool {
     conds.iter().any(|c| match c {
@@ -462,6 +469,29 @@ impl<'f, 'a> Estate<'f, 'a> {
         };
         self.err_text = Some("during function exit");
         Ok((vec![vec![v]], false))
+    }
+
+    fn run_event_trigger(&mut self, event: &str, tag: &str) -> Result<()> {
+        self.err_text = Some("during initialization of execution state");
+        self.init_datums();
+        for (&dno, s) in self.func.trig_varnos.iter().zip([event, tag]) {
+            if let Val::Scalar { value, .. } = &mut self.vals[dno] {
+                *value = Some(text_datum(s));
+            }
+        }
+        self.err_text = Some("during function entry");
+        self.set_found(false);
+        self.err_text = None;
+        if self.exec_toplevel_block()? != Rc_::Return {
+            self.err_text = None;
+            self.err_stmt = None;
+            return Err(error!(
+                sqlstate::S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
+                "control reached end of trigger procedure without RETURN"
+            ));
+        }
+        self.err_text = Some("during function exit");
+        Ok(())
     }
 
     fn run_trigger(&mut self, t: &TriggerCall) -> Result<Option<Row>> {

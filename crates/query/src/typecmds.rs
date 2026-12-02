@@ -521,13 +521,14 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         let Some(r) = cat.rel(relid) else {
             return relid.to_string();
         };
+        let q = |s: &str| guc::quote_identifier(s, false);
         if cat.relation_is_visible(cx.sp, relid) {
-            r.relname.clone()
+            q(&r.relname)
         } else {
             let nsp = cat
                 .namespace(r.relnamespace)
                 .map_or("", |n| n.nspname.as_str());
-            format!("{nsp}.{}", r.relname)
+            format!("{}.{}", q(nsp), q(&r.relname))
         }
     };
     match class {
@@ -580,6 +581,10 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         catalog::PG_FOREIGN_DATA_WRAPPER
         | catalog::PG_FOREIGN_SERVER
         | catalog::PG_USER_MAPPING => crate::foreigncmds::describe(cx, class, obj),
+        catalog::PG_EVENT_TRIGGER => Msg {
+            id: "event trigger %s",
+            args: args![cat.event_trigger(obj).map_or("", |e| e.evtname.as_str())],
+        },
         catalog::PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj);
             Msg {

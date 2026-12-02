@@ -839,6 +839,9 @@ impl St<'_, '_> {
                 format!("foreign-data wrapper {}", cat.fdw_by_oid(objid)?.fdwname)
             }
             catalog::PG_FOREIGN_SERVER => format!("server {}", cat.server_by_oid(objid)?.srvname),
+            catalog::PG_EVENT_TRIGGER => {
+                format!("event trigger {}", cat.event_trigger(objid)?.evtname)
+            }
             catalog::PG_USER_MAPPING => {
                 let u = cat.user_mapping_by_oid(objid)?;
                 let name = if u.umuser == 0 {
@@ -1314,7 +1317,9 @@ impl St<'_, '_> {
                         b'o',
                         c @ (catalog::PG_FOREIGN_DATA_WRAPPER
                         | catalog::PG_FOREIGN_SERVER
-                        | catalog::PG_USER_MAPPING),
+                        | catalog::PG_USER_MAPPING
+                        | catalog::PG_EVENT_TRIGGER
+                        | catalog::PG_NAMESPACE_RELID),
                     ) => {
                         if !foreign.contains(&(c, d.2, 0)) {
                             foreign.push((c, d.2, 0));
@@ -1351,6 +1356,7 @@ impl St<'_, '_> {
             if self.cat().rel(t).is_some() {
                 let snap = self.cat().drop_table(self.ctx.xact, t)?;
                 self.cur = Some(snap);
+                self.cci()?;
             }
         }
         if !foreign.is_empty() {

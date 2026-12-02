@@ -957,6 +957,7 @@ pub(super) fn prep_persistence(
 pub(super) fn set_persistence(ctx: &QueryCtx, tab: &mut Altered, persistence: u8) -> Result<()> {
     tab.cur = tab.cur.set_persistence(ctx.xact, tab.relid, persistence)?;
     tab.rewrite = true;
+    tab.rewrite_reason |= 1;
     tab.chg_persistence = true;
     Ok(())
 }

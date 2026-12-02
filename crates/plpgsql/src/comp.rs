@@ -12,7 +12,7 @@ use query::spi::FnCall;
 use storage::Oid;
 
 pub const TRIGGER: Oid = 2279;
-const EVENT_TRIGGER: Oid = 3838;
+pub(crate) const EVENT_TRIGGER: Oid = 3838;
 const NAME: Oid = 19;
 const OID: Oid = 26;
 const TEXTARRAY: Oid = 1009;
@@ -332,7 +332,7 @@ fn compile_body(
             rettype = VOID;
             for n in ["tg_event", "tg_tag"] {
                 let dt = c.build_datatype(crate::gram::TEXT, -1, coll)?;
-                c.build_variable(n, 0, dt, true)?;
+                trig_varnos.push(c.build_variable(n, 0, dt, true)?);
             }
         }
     } else {

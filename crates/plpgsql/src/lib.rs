@@ -144,6 +144,32 @@ impl ProcLanguage for Plpgsql {
         Ok(())
     }
 
+    fn call_event_trigger(
+        &self,
+        ctx: &QueryCtx,
+        funcid: Oid,
+        event: &str,
+        tag: &str,
+    ) -> Result<()> {
+        let spi = Spi::from_ctx(ctx);
+        let cat = spi.catalog()?;
+        let p = cat.proc(funcid).ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for function %u", funcid
+            )
+        })?;
+        let call = FnCall {
+            funcid,
+            rettype: comp::EVENT_TRIGGER,
+            inputcollid: 0,
+            argtypes: &[],
+            nonatomic: false,
+        };
+        let func = compiled(&spi, &cat, p, &call, true)?;
+        exec::exec_event_trigger(&func, spi, event, tag)
+    }
+
     fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>> {
         let cat = cx.io.cat;
         let funcid = t.trigger.tgfoid;

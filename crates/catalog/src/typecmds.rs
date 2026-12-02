@@ -965,6 +965,17 @@ impl CatalogSnapshot {
         roots: &[ObjAddr],
         cascade: bool,
     ) -> Result<(DropPlan, Vec<(ObjAddr, ObjAddr)>)> {
+        let deps = self.all_deps(x)?;
+        Ok(Self::find_dependent_objects_in(&deps, roots, cascade))
+    }
+
+    /// [`Self::find_dependent_objects`] over the given pg_depend rows
+    /// (event triggers walk the rows from before the command).
+    pub fn find_dependent_objects_in(
+        deps: &[(ObjAddr, ObjAddr, u8)],
+        roots: &[ObjAddr],
+        cascade: bool,
+    ) -> (DropPlan, Vec<(ObjAddr, ObjAddr)>) {
         struct Walk<'a> {
             deps: &'a [(ObjAddr, ObjAddr, u8)],
             roots: &'a [ObjAddr],
@@ -1029,9 +1040,8 @@ impl CatalogSnapshot {
                 self.done.push((obj, from, kind));
             }
         }
-        let deps = self.all_deps(x)?;
         let mut w = Walk {
-            deps: &deps,
+            deps,
             roots,
             done: Vec::new(),
             stack: Vec::new(),
@@ -1057,7 +1067,7 @@ impl CatalogSnapshot {
                 .filter_map(|p| Some((p.0, p.1?)))
                 .collect()
         };
-        Ok((plan, blocked))
+        (plan, blocked)
     }
 
     /// `performDeletion` of the objects in `plan` that are types, composite
@@ -1066,7 +1076,8 @@ impl CatalogSnapshot {
     pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
         let mut snap = (self.drop_op_objects(x, plan)?.drop_ts_objects(x, plan)?)
             .drop_collation_objects(x, plan)?
-            .drop_foreign_objects(x, plan)?;
+            .drop_foreign_objects(x, plan)?
+            .drop_event_trigger_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1145,6 +1156,7 @@ impl CatalogSnapshot {
                     | crate::PG_FOREIGN_DATA_WRAPPER
                     | crate::PG_FOREIGN_SERVER
                     | crate::PG_USER_MAPPING
+                    | crate::PG_EVENT_TRIGGER
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1177,7 +1189,7 @@ impl CatalogSnapshot {
                     cur = cur.drop_composite_class(x, r)?;
                 } else if cur
                     .rel(r)
-                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S' | b'f'))
+                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S' | b'f' | b'p'))
                 {
                     // (TOAST tables and indexes go with their table)
                     match cur.drop_table(x, r) {

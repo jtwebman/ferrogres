@@ -280,6 +280,20 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
                 Ok((catalog::PG_FOREIGN_SERVER, f.oid, 0))
             }
         }
+        O::EventTrigger => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let e = cat.event_trigger_by_name(n).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "event trigger \"%s\" does not exist",
+                    n.as_str()
+                )
+            })?;
+            not_owner(ctx, e.evtowner, O::EventTrigger, n)?;
+            Ok((catalog::PG_EVENT_TRIGGER, e.oid, 0))
+        }
         O::Schema => {
             let Node::String(n) = &c.object else {
                 return Err(not_supported("this COMMENT target"));

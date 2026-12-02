@@ -304,11 +304,59 @@ fn strip_implicit(e: Expr) -> Expr {
     }
 }
 
-/// `ATColumnChangeRequiresRewrite`.
-fn requires_rewrite(e: &Expr, attnum: i16) -> bool {
+/// `ATColumnChangeRequiresRewrite`: the transform expression keeps the
+/// column's stored form (a plain column, a relabel, or a length or
+/// precision change numeric_support / varchar_support simplify away,
+/// given the column's old typmod).
+// ponytail: no other support functions (the timestamp ones).
+fn requires_rewrite(
+    cat: &CatalogSnapshot,
+    tz: &types::datetime::tz::Tz,
+    e: &Expr,
+    attnum: i16,
+    old: i32,
+) -> bool {
     match e {
         Expr::Var(v) => v.varattno != attnum,
-        Expr::Relabel(r) => requires_rewrite(&r.arg, attnum),
+        Expr::Relabel(r) => requires_rewrite(cat, tz, &r.arg, attnum, old),
+        // TimestampTimestampTzRequiresRewrite
+        Expr::Func(f)
+            if f.args.len() == 1
+                && cat.proc(f.funcid).is_some_and(|p| {
+                    matches!(
+                        p.prosrc.as_str(),
+                        "timestamptz_timestamp" | "timestamp_timestamptz"
+                    )
+                }) =>
+        {
+            tz.fixed_offset() != Some(0) || requires_rewrite(cat, tz, &f.args[0], attnum, old)
+        }
+        Expr::Func(f) if f.args.len() >= 2 => {
+            let (Some(p), Expr::Var(v), Expr::Const(c)) =
+                (cat.proc(f.funcid), &f.args[0], &f.args[1])
+            else {
+                return true;
+            };
+            let Some(new) = c.value.as_ref().map(|d| d.as_i32()) else {
+                return true;
+            };
+            if p.prosupport == 0 || v.varattno != attnum {
+                return true;
+            }
+            let ok = match p.proname.as_str() {
+                // is_valid_numeric_typmod, numeric_typmod_precision/scale
+                "numeric" => {
+                    let valid = |t: i32| t >= 4;
+                    let prec = |t: i32| ((t - 4) >> 16) & 0xffff;
+                    let scale = |t: i32| (((t - 4) & 0x7ff) ^ 0x400) - 0x400;
+                    !valid(new)
+                        || (valid(old) && scale(new) == scale(old) && prec(new) >= prec(old))
+                }
+                "varchar" => new < 0 || (old >= 0 && old <= new),
+                _ => false,
+            };
+            !ok
+        }
         _ => true,
     }
 }
@@ -437,6 +485,8 @@ struct Altered<'a> {
     old: &'a CatalogSnapshot,
     cur: CatalogSnapshot,
     rewrite: bool,
+    /// `AT_REWRITE_*` bits, for the table_rewrite event.
+    rewrite_reason: i32,
     verify_not_null: bool,
     /// New column values for phase 3: (attnum, expression on the old row).
     newvals: Vec<(i16, Expr)>,
@@ -1158,6 +1208,7 @@ fn alter_table_rec(
         old: cat,
         cur: copy(cat),
         rewrite: false,
+        rewrite_reason: 0,
         verify_not_null: false,
         newvals: Vec::new(),
         recurse: stmt.relation.inh,
@@ -1505,6 +1556,7 @@ fn exec_cmd<'a>(
             if let Some(e) = &eff_default {
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
+                    tab.rewrite_reason |= 2;
                     tab.gen_rewrite = true;
                 } else {
                     let r = run_plan(
@@ -1581,6 +1633,7 @@ fn exec_cmd<'a>(
                 )?;
                 if col.generated == b's' {
                     tab.rewrite = true;
+                    tab.rewrite_reason |= 2;
                     tab.gen_rewrite = true;
                     tab.gen_attnums.push(attnum);
                     tab.newvals.push((attnum, c.expr));
@@ -1599,6 +1652,7 @@ fn exec_cmd<'a>(
                 tab.newvals.push((attnum, e));
             } else if let Some(e) = domain_null {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 2;
                 tab.newvals.push((attnum, e));
             }
             if missing.is_none() && not_null {
@@ -1858,6 +1912,7 @@ fn exec_cmd<'a>(
             )?;
             if a.attgenerated == b's' {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 2;
                 tab.gen_rewrite = true;
                 tab.gen_attnums.push(a.attnum);
                 tab.newvals.push((a.attnum, c.expr));
@@ -2108,8 +2163,15 @@ fn exec_cmd<'a>(
                     "cannot alter type of column \"%s\" twice", col
                 ));
             }
-            if requires_rewrite(&transform, attnum) {
+            if requires_rewrite(
+                &tab.cur,
+                &ctx.dt.timezone,
+                &transform,
+                attnum,
+                was.atttypmod,
+            ) {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 4;
             }
             // RememberAllDependentForRebuilding: a generated column using it.
             if let Some(g) = crate::generated::user_of(&tab.cur, relid, attnum) {
@@ -2495,6 +2557,7 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         return Ok(());
     }
     if tab.rewrite {
+        crate::evtrig::table_rewrite(ctx, relid, tab.rewrite_reason)?;
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
             && others_temp(tab.old, ctx, relid)
         {

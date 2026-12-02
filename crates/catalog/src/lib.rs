@@ -36,6 +36,7 @@ mod collation;
 mod constraint;
 mod database;
 mod ddl;
+mod evtrig;
 mod extension;
 mod foreign;
 mod index;
@@ -63,6 +64,7 @@ pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use evtrig::PG_EVENT_TRIGGER;
 pub use extension::PG_EXTENSION;
 pub use foreign::{
     FdwAlter, PG_FOREIGN_DATA_WRAPPER, PG_FOREIGN_SERVER, PG_FOREIGN_TABLE, PG_USER_MAPPING,
@@ -136,6 +138,7 @@ pub struct Rows {
     pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
+    pub event_trigger: Vec<PgEventTrigger>,
     pub fdw: Vec<PgForeignDataWrapper>,
     pub foreign_server: Vec<PgForeignServer>,
     pub user_mapping: Vec<PgUserMapping>,
@@ -355,6 +358,7 @@ impl CatalogSnapshot {
         rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
+        rows.event_trigger = get(c, &s)?;
         rows.fdw = get(c, &s)?;
         rows.foreign_server = get(c, &s)?;
         rows.user_mapping = get(c, &s)?;
