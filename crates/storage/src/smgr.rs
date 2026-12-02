@@ -754,4 +754,59 @@ mod tests {
         };
         assert_eq!(tmp.path(Fork::Init), "base/5/t3_16384_init");
     }
+
+    /// Cached files never outlive their path: a file removed or replaced
+    /// and made again reads as the new one, through any clone.
+    #[test]
+    fn fd_cache_follows_files() {
+        let dir = std::env::temp_dir().join(format!("smgr-fds-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("base/5")).unwrap();
+        let s = Smgr::new(&dir);
+        let other = s.clone();
+        let r = RelFileLocator {
+            spc: DEFAULT_TABLESPACE,
+            db: 5,
+            rel: 16384,
+            backend: None,
+        };
+        let page = |b: u8| [b; BLCKSZ];
+        let read = |s: &Smgr, blk| {
+            let mut p = [0; BLCKSZ];
+            s.read_block(&r, Fork::Main, blk, &mut p).map(|_| p[0])
+        };
+        s.create(&r, Fork::Main).unwrap();
+        s.write_block(&r, Fork::Main, 0, &page(1)).unwrap();
+        assert_eq!(read(&other, 0).unwrap(), 1);
+        // unlink + create: the old file's handle is gone.
+        other.unlink(&r).unwrap();
+        assert!(read(&s, 0).is_err());
+        s.create(&r, Fork::Main).unwrap();
+        other.write_block(&r, Fork::Main, 0, &page(2)).unwrap();
+        assert_eq!(read(&s, 0).unwrap(), 2);
+        // truncate away a later segment, then extend into it again.
+        s.write_block(&r, Fork::Main, RELSEG_SIZE, &page(3))
+            .unwrap();
+        assert_eq!(read(&other, RELSEG_SIZE).unwrap(), 3);
+        other.truncate(&r, Fork::Main, 1).unwrap();
+        assert_eq!(s.nblocks(&r, Fork::Main).unwrap(), 1);
+        s.write_block(&r, Fork::Main, RELSEG_SIZE, &page(4))
+            .unwrap();
+        assert!(dir.join("base/5/16384.1").exists());
+        assert_eq!(read(&other, RELSEG_SIZE).unwrap(), 4);
+        // replace_file (pg_filenode.map) is seen at once.
+        s.write_at("base/5/map", 0, b"old").unwrap();
+        assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"old");
+        s.replace_file("base/5/map.tmp", "base/5/map", b"new")
+            .unwrap();
+        assert_eq!(other.read_file("base/5/map", 3).unwrap(), b"new");
+        // Bounded like max_files_per_process.
+        for i in 0..MAX_FILES + 5 {
+            s.write_at(&format!("base/5/f{i}"), 0, b"x").unwrap();
+        }
+        assert_eq!(s.fds().files.len(), MAX_FILES);
+        // A dropped database directory takes its handles with it.
+        other.remove_dir("base/5").unwrap();
+        assert!(s.fds().files.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

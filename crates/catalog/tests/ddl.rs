@@ -322,6 +322,13 @@ fn create_and_drop_like_stock() {
     x.commit().unwrap();
     assert!(!victim_file.exists());
     assert!(!c.smgr.exists(&tmp_loc, storage::Fork::Main));
+    // Published `cat` while step 1 and 2 committed: merging step 2's
+    // changes rereads what it touched and matches a fresh load.
+    let fresh = CatalogSnapshot::load(&c, "postgres").unwrap();
+    let merged = cat.merge(&c, &cat2, &cat3).unwrap();
+    assert!(merged.rel(victim).is_none() && merged.rel(t_oid).is_some());
+    let n = |s: &CatalogSnapshot| (s.rows.class.len(), s.rows.attribute.len(), s.rows.typ.len());
+    assert_eq!(n(&merged), n(&fresh));
 
     // 3. Aborted create: rows dead, file gone.
     let x = Transaction::start(&c);
