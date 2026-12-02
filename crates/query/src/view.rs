@@ -485,6 +485,7 @@ pub(crate) fn create_view(
             not_null_name: None,
             default: None,
             default_deps: Vec::new(),
+            generated: 0,
             inhcount: 0,
             is_local: true,
         });

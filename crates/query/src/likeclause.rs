@@ -5,12 +5,13 @@
 //! need the new table) and `generateClonedIndexStmt`.
 //!
 //! Defaults are copied straight into the new column (stock adds them with
-//! ALTER TABLE right after the table; the result is the same). Not here:
-//! GENERATED columns and extended statistics (neither exists yet), and
+//! ALTER TABLE right after the table; the result is the same); generation
+//! expressions are stored after the table exists ([`crate::generated`]).
+//! Not here: extended statistics (they don't exist yet), and
 //! STORAGE/COMPRESSION (no column can differ from its type's default yet).
 
 use crate::QueryCtx;
-use crate::analyze::{Cx, not_supported};
+use crate::analyze::Cx;
 use crate::nodes::out::node_to_string;
 use crate::nodes::read::{string_to_list, string_to_node};
 use catalog::{ACL_SELECT, ACL_USAGE, CatalogSnapshot, ColumnDef, NewCheck, PgIndex};
@@ -39,6 +40,8 @@ pub(crate) struct Like {
     col_comments: Vec<(String, String)>,
     /// `(not-null constraint name, comment)`.
     nn_comments: Vec<(String, String)>,
+    /// INCLUDING GENERATED: `(column, source table, source's adbin)`.
+    pub gens: Vec<(String, Oid, String)>,
 }
 
 /// Whether the clause copies identity columns.
@@ -156,6 +159,7 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
         options: opts,
         col_comments: Vec::new(),
         nn_comments: Vec::new(),
+        gens: Vec::new(),
     };
     for a in cat.columns(relid) {
         if a.attisdropped {
@@ -171,13 +175,17 @@ pub(crate) fn transform(cx: &Cx, ctx: &QueryCtx, l: &TableLikeClause) -> Result<
             not_null: nn.is_some(),
             not_null_name: nn.map(|n| n.0.to_string()),
             default_deps: Vec::new(),
+            generated: 0,
             default: None,
             inhcount: 0,
             is_local: true,
         };
         if a.atthasdef && a.attgenerated != 0 {
-            if opts & CREATE_TABLE_LIKE_GENERATED != 0 {
-                return Err(not_supported("LIKE INCLUDING GENERATED"));
+            if opts & CREATE_TABLE_LIKE_GENERATED != 0
+                && let Some(d) = cat.attrdef(relid, a.attnum)
+            {
+                col.generated = a.attgenerated;
+                like.gens.push((a.attname.clone(), relid, d.adbin.clone()));
             }
         } else if a.atthasdef
             && opts & CREATE_TABLE_LIKE_DEFAULTS != 0

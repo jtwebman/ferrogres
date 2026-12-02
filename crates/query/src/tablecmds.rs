@@ -203,10 +203,17 @@ pub(crate) fn scan_table(
     relid: Oid,
     tlist: Vec<Expr>,
 ) -> Result<Vec<Vec<Option<Datum>>>> {
-    let cols = (cat.columns(relid).iter())
+    let mut cols: Vec<i16> = (cat.columns(relid).iter())
         .filter(|a| !a.attisdropped)
         .map(|a| a.attnum)
         .collect();
+    // a generation expression may read tableoid
+    if tlist
+        .iter()
+        .any(|e| e.vars().iter().any(|v| v.varattno == -6))
+    {
+        cols.push(-6);
+    }
     let child = Plan::SeqScan {
         scanrelid: 1,
         relid,
@@ -294,6 +301,16 @@ enum Work<'a> {
         raw: Option<&'a Node>,
     },
     DropNotNull(&'a str),
+    /// ALTER COLUMN SET EXPRESSION.
+    SetExpression {
+        col: &'a str,
+        raw: &'a Node,
+    },
+    /// ALTER COLUMN DROP EXPRESSION.
+    DropExpression {
+        col: &'a str,
+        missing_ok: bool,
+    },
     DropColumn {
         col: &'a str,
         missing_ok: bool,
@@ -376,6 +393,12 @@ struct Altered<'a> {
     verify_fks: Vec<Oid>,
     /// SET LOGGED / UNLOGGED: the rewrite also rebuilds the indexes.
     chg_persistence: bool,
+    /// A stored generated column's new values: the rewrite keeps every
+    /// column's type, so the indexes are just rebuilt.
+    gen_rewrite: bool,
+    /// The stored generated columns among `newvals`: their expressions read
+    /// the new row, so other changed columns are substituted in.
+    gen_attnums: Vec<i16>,
     /// SET TABLESPACE: moved in phase 3.
     new_tablespace: Option<Oid>,
 }
@@ -547,6 +570,8 @@ fn alter_table_rec(
                     cmd.subtype,
                     T::AddColumn
                         | T::ColumnDefault
+                        | T::SetExpression
+                        | T::DropExpression
                         | T::DropColumn
                         | T::DropConstraint
                         | T::ValidateConstraint
@@ -641,6 +666,42 @@ fn alter_table_rec(
                 },
             ),
             T::DropNotNull => (DROP, Work::DropNotNull(col)),
+            T::SetExpression => {
+                let Some(raw) = cmd.def.as_ref() else {
+                    return Err(not_supported("this SET EXPRESSION"));
+                };
+                (3, Work::SetExpression { col, raw })
+            }
+            T::DropExpression => {
+                // ATPrepDropExpression
+                if !stmt.relation.inh && !recursing && !cat.inheritance_children(relid).is_empty() {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "ALTER TABLE / DROP EXPRESSION must be applied to child tables too"
+                    ));
+                }
+                if !recursing {
+                    let Some(a) = cat.attribute_by_name(relid, col) else {
+                        return Err(error!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column \"%s\" of relation \"%s\" does not exist", col, &rel.relname
+                        ));
+                    };
+                    if a.attinhcount > 0 {
+                        return Err(error!(
+                            sqlstate::INVALID_TABLE_DEFINITION,
+                            "cannot drop generation expression from inherited column"
+                        ));
+                    }
+                }
+                (
+                    DROP,
+                    Work::DropExpression {
+                        col,
+                        missing_ok: cmd.missing_ok,
+                    },
+                )
+            }
             T::SetNotNull => (
                 COL_ATTRS,
                 Work::AddNotNull {
@@ -934,6 +995,8 @@ fn alter_table_rec(
         verify: Vec::new(),
         verify_fks: Vec::new(),
         chg_persistence: false,
+        gen_rewrite: false,
+        gen_attnums: Vec::new(),
         new_tablespace,
     };
     // Phase 2 (ATRewriteCatalogs).
@@ -1018,7 +1081,23 @@ fn prep_alter_type(
             def.location,
         ));
     }
+    if att.attgenerated != 0 && given {
+        return Err(ps.pos(
+            error!(
+                sqlstate::INVALID_COLUMN_DEFINITION,
+                "cannot specify USING when altering type of generated column"
+            )
+            .detail(
+                "Column \"%s\" is a generated column.",
+                errors::args![col.to_string()],
+            ),
+            def.location,
+        ));
+    }
     let (typid, typmod) = ps.typename_type_id_and_mod(&def.type_name)?;
+    if att.attgenerated == b'v' {
+        crate::generated::check_virtual_type(cat, col, typid)?;
+    }
     let collation = crate::utility::get_column_def_collation(cx, def, None, typid, true)?;
     let t = cat.typ(typid).unwrap();
     if t.typtype == b'p' {
@@ -1191,6 +1270,7 @@ fn exec_cmd<'a>(
             // a domain's default is what the existing rows get (not stored
             // as the column's default)
             let type_default = match (&default_expr, tab.cur.typ(col.typid)) {
+                _ if col.generated != 0 => None,
                 (None, Some(t)) if t.typdefaultbin.is_some() => {
                     let e =
                         crate::nodes::read::string_to_node(t.typdefaultbin.as_deref().unwrap())?;
@@ -1212,7 +1292,11 @@ fn exec_cmd<'a>(
             let domain_null = {
                 let base = tab.cur.base_type(col.typid);
                 let (nn, cks) = crate::exec::expr::domain_constraints(&tab.cur, col.typid)?;
-                (eff_default.is_none() && base != col.typid && (nn || !cks.is_empty())).then(|| {
+                (col.generated == 0
+                    && eff_default.is_none()
+                    && base != col.typid
+                    && (nn || !cks.is_empty()))
+                .then(|| {
                     pcx.coerce_to_domain(
                         crate::analyze::null_const(base),
                         base,
@@ -1235,6 +1319,7 @@ fn exec_cmd<'a>(
             if let Some(e) = &eff_default {
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
+                    tab.gen_rewrite = true;
                 } else {
                     let r = run_plan(
                         &tab.cur,
@@ -1264,6 +1349,43 @@ fn exec_cmd<'a>(
             let not_null = col.not_null;
             let (attnum, next) = tab.cur.add_column(x, relid, &col, missing.clone())?;
             tab.cur = next;
+            if col.generated != 0
+                && let Some(raw) = crate::generated::raw_expr(def)
+            {
+                // the expression is cooked once the column exists
+                x.command_counter_increment()?;
+                let gcx = Cx {
+                    cat: &tab.cur,
+                    sp: cx.sp,
+                    dt: cx.dt,
+                    sql: cx.sql,
+                    params: None,
+                    warnings: Default::default(),
+                };
+                let c = crate::generated::cook(
+                    &gcx,
+                    relid,
+                    &col.name,
+                    col.typid,
+                    col.typmod,
+                    col.generated,
+                    raw,
+                )
+                .map_err(no_position)?;
+                tab.cur = tab.cur.set_default_gen(
+                    x,
+                    relid,
+                    attnum,
+                    Some((&c.adbin, &c.deps)),
+                    col.generated,
+                )?;
+                if col.generated == b's' {
+                    tab.rewrite = true;
+                    tab.gen_rewrite = true;
+                    tab.gen_attnums.push(attnum);
+                    tab.newvals.push((attnum, c.expr));
+                }
+            }
             for child in children {
                 let cmd = ast::AlterTableCmd {
                     subtype: T::AddColumn,
@@ -1355,6 +1477,27 @@ fn exec_cmd<'a>(
         }
         Work::Default { col, raw } => {
             let attnum = find(&tab.cur, col)?;
+            if let Some(a) = tab.cur.attribute(relid, attnum)
+                && a.attgenerated != 0
+            {
+                let e = error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "column \"%s\" of relation \"%s\" is a generated column", col, &relname
+                );
+                return Err(if raw.is_some() {
+                    e.hint(
+                        "Use %s instead.",
+                        errors::args!["ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION"],
+                    )
+                } else if a.attgenerated == b's' {
+                    e.hint(
+                        "Use %s instead.",
+                        errors::args!["ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION"],
+                    )
+                } else {
+                    e
+                });
+            }
             let new = match raw {
                 Some(raw) => {
                     let a = tab.cur.attribute(relid, attnum).unwrap().clone();
@@ -1386,6 +1529,145 @@ fn exec_cmd<'a>(
                         subtype: T::ColumnDefault,
                         name: Some(col.to_string()),
                         def: raw.cloned(),
+                        ..Default::default()
+                    };
+                    ctx.xact.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
+            }
+        }
+        Work::SetExpression { col, raw } => {
+            let a = tab
+                .cur
+                .attribute_by_name(relid, col)
+                .cloned()
+                .ok_or_else(|| no_column(col))?;
+            if a.attnum <= 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter system column \"%s\"", col
+                ));
+            }
+            if a.attgenerated == 0 {
+                return Err(error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "column \"%s\" of relation \"%s\" is not a generated column", col, &relname
+                ));
+            }
+            let pcx = Cx {
+                cat: &tab.cur,
+                sp: cx.sp,
+                dt: cx.dt,
+                sql: cx.sql,
+                params: None,
+                warnings: Default::default(),
+            };
+            let c = crate::generated::cook(
+                &pcx,
+                relid,
+                col,
+                a.atttypid,
+                a.atttypmod,
+                a.attgenerated,
+                raw,
+            )
+            .map_err(no_position)?;
+            tab.cur = tab.cur.set_default_gen(
+                x,
+                relid,
+                a.attnum,
+                Some((&c.adbin, &c.deps)),
+                a.attgenerated,
+            )?;
+            if a.attgenerated == b's' {
+                tab.rewrite = true;
+                tab.gen_rewrite = true;
+                tab.gen_attnums.push(a.attnum);
+                tab.newvals.push((a.attnum, c.expr));
+            } else if a.attnotnull {
+                tab.verify_not_null = true;
+            }
+            // the CHECK constraints using the column are checked again
+            let again: Vec<_> = tab
+                .cur
+                .constraints_of(relid)
+                .filter(|k| {
+                    k.contype == b'c'
+                        && k.contypid == 0
+                        && k.conkey.as_ref().is_some_and(|ks| ks.contains(&a.attnum))
+                })
+                .filter_map(|k| Some((k.conname.clone(), k.conbin.clone()?)))
+                .collect();
+            for (name, bin) in again {
+                tab.verify.push((relid, name, string_to_node(&bin)?));
+            }
+            // and so are the foreign keys on it
+            for k in tab.cur.constraints_of(relid) {
+                if k.contype == b'f'
+                    && k.conrelid == relid
+                    && k.conkey.as_ref().is_some_and(|ks| ks.contains(&a.attnum))
+                {
+                    tab.verify_fks.push(k.oid);
+                }
+            }
+            if tab.recurse {
+                for child in tab.cur.inheritance_children(relid) {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::SetExpression,
+                        name: Some(col.to_string()),
+                        def: Some(raw.clone()),
+                        ..Default::default()
+                    };
+                    ctx.xact.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
+            }
+        }
+        Work::DropExpression { col, missing_ok } => {
+            let a = tab
+                .cur
+                .attribute_by_name(relid, col)
+                .cloned()
+                .ok_or_else(|| no_column(col))?;
+            if a.attnum <= 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter system column \"%s\"", col
+                ));
+            }
+            if a.attgenerated == b'v' {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns"
+                )
+                .detail(
+                    "Column \"%s\" of relation \"%s\" is a virtual generated column.",
+                    errors::args![col.to_string(), relname.clone()],
+                ));
+            }
+            if a.attgenerated == 0 {
+                if !missing_ok {
+                    return Err(error!(
+                        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "column \"%s\" of relation \"%s\" is not a generated column", col, &relname
+                    ));
+                }
+                notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "column \"%s\" of relation \"%s\" is not a generated column, skipping",
+                    col,
+                    &relname
+                ));
+                return Ok(());
+            }
+            tab.cur = tab.cur.set_default_gen(x, relid, a.attnum, None, 0)?;
+            if tab.recurse {
+                for child in tab.cur.inheritance_children(relid) {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::DropExpression,
+                        name: Some(col.to_string()),
+                        missing_ok,
                         ..Default::default()
                     };
                     ctx.xact.command_counter_increment()?;
@@ -1499,6 +1781,7 @@ fn exec_cmd<'a>(
             // (performDeletion of the column).
             if (tab.cur.triggers(relid).iter())
                 .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
+                || crate::generated::used_by_generated(&tab.cur, relid, a.attnum)
             {
                 let cur = copy(&tab.cur);
                 let ccx = Cx {
@@ -1532,6 +1815,17 @@ fn exec_cmd<'a>(
             if requires_rewrite(&transform, attnum) {
                 tab.rewrite = true;
             }
+            // RememberAllDependentForRebuilding: a generated column using it.
+            if let Some(g) = crate::generated::user_of(&tab.cur, relid, attnum) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter type of a column used by a generated column"
+                )
+                .detail(
+                    "Column \"%s\" is used by generated column \"%s\".",
+                    errors::args![col.to_string(), g],
+                ));
+            }
             // The default, re-coerced to the new type.
             let default = match tab.cur.attrdef(relid, attnum) {
                 Some(d) => {
@@ -1556,12 +1850,21 @@ fn exec_cmd<'a>(
                         -1,
                     )?
                     else {
-                        return Err(error!(
-                            sqlstate::DATATYPE_MISMATCH,
-                            "default for column \"%s\" cannot be cast automatically to type %s",
-                            col,
-                            pcx.format_type(t.typid)
-                        ));
+                        return Err(if now.attgenerated != 0 {
+                            error!(
+                                sqlstate::DATATYPE_MISMATCH,
+                                "generation expression for column \"%s\" cannot be cast automatically to type %s",
+                                col,
+                                pcx.format_type(t.typid)
+                            )
+                        } else {
+                            error!(
+                                sqlstate::DATATYPE_MISMATCH,
+                                "default for column \"%s\" cannot be cast automatically to type %s",
+                                col,
+                                pcx.format_type(t.typid)
+                            )
+                        });
                     };
                     Some(e)
                 }
@@ -1586,7 +1889,7 @@ fn exec_cmd<'a>(
             tab.newvals.push((attnum, transform));
             if let Some(e) = default {
                 x.command_counter_increment()?;
-                let deps = expr_references(&tab.cur, &e)?;
+                let deps = crate::indexcmds::deps_of(&tab.cur, relid, &e)?;
                 let adbin = node_to_string(&e);
                 tab.cur = tab
                     .cur
@@ -1784,7 +2087,10 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
-        if !tab.chg_persistence && tab.old.rel(relid).is_some_and(|r| r.relhasindex) {
+        if !tab.chg_persistence
+            && !tab.gen_rewrite
+            && tab.old.rel(relid).is_some_and(|r| r.relhasindex)
+        {
             return Err(not_supported("rewriting a table with indexes"));
         }
         // The new row: kept columns read from the old row, changed and
@@ -1798,6 +2104,11 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             }
             let i = a.attnum as usize - 1;
             let e = match tab.newvals.iter().rev().find(|v| v.0 == a.attnum) {
+                Some((_, e)) if tab.gen_attnums.contains(&a.attnum) => {
+                    let mut e = e.clone();
+                    subst_new_values(&mut e, tab, a.attnum);
+                    e
+                }
                 Some((_, e)) => e.clone(),
                 None if tab
                     .old
@@ -1820,14 +2131,14 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             let vals: Vec<Option<Datum>> =
                 slots.iter().map(|s| s.and_then(|i| r[i].clone())).collect();
             for (a, v) in atts.iter().zip(&vals) {
-                if a.attnotnull && !a.attisdropped && v.is_none() {
+                if a.attnotnull && !a.attisdropped && a.attgenerated != b'v' && v.is_none() {
                     return Err(null_values(&tab.cur, relid, &a.attname, &tab.relname));
                 }
             }
             heapam::insert(x, st.new, &desc, &vals)?;
         }
         note_new_files(ctx, relid)?;
-        if tab.chg_persistence {
+        if tab.chg_persistence || tab.gen_rewrite {
             // finish_heap_swap's reindex_relation
             x.command_counter_increment()?;
             let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
@@ -1845,7 +2156,11 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             .collect();
         let tlist = cols
             .iter()
-            .map(|a| var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation))
+            .map(|a| {
+                let mut e = var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
+                crate::generated::expand_in_expr(&tab.cur, relid, &mut e);
+                e
+            })
             .collect();
         for r in scan_table(&tab.cur, ctx, relid, tlist)? {
             if let Some(i) = r.iter().position(|v| v.is_none()) {
@@ -1879,6 +2194,32 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         crate::fkeys::validate(ctx, &tab.cur, con)?;
     }
     Ok(())
+}
+
+/// A stored generated column's expression reads the new row: a column
+/// that is added or changed in the same command is replaced by its new
+/// value (`own`: the generated column itself).
+fn subst_new_values(e: &mut Expr, tab: &Altered, own: i16) {
+    if let Expr::Var(v) = e
+        && v.varno == 1
+        && v.varattno != own
+        && !tab.gen_attnums.contains(&v.varattno)
+    {
+        if let Some((_, n)) = tab.newvals.iter().rev().find(|n| n.0 == v.varattno) {
+            *e = n.clone();
+        } else if tab
+            .old
+            .attribute(tab.relid, v.varattno)
+            .is_none_or(|a| a.attisdropped)
+        {
+            // a column added without a default
+            *e = crate::analyze::null_const(v.vartype);
+        }
+        return;
+    }
+    for c in e.children_mut() {
+        subst_new_values(c, tab, own);
+    }
 }
 
 /// The phase 3 NOT NULL failure, with `errtablecol`.
@@ -2422,6 +2763,7 @@ pub(crate) fn create_table_as(
             not_null_name: None,
             default: None,
             default_deps: Vec::new(),
+            generated: 0,
             inhcount: 0,
             is_local: true,
         });

@@ -52,6 +52,7 @@ pub(crate) fn query_rewrite(
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     for (i, (mut q, src)) in list.into_iter().enumerate() {
         fire_rir_rules(cat, sp, &mut q, &mut Vec::new())?;
+        crate::generated::expand_virtual(cat, &mut q);
         crate::inline::inline_query(cat, sp, dt, &mut q)?;
         match src {
             Source::Original => tag = Some(i),
@@ -1158,10 +1159,35 @@ fn rewrite_target_view(
     };
     let mut tl = Vec::new();
     for a in &attrs {
-        let given = assigned
+        let mut given = assigned
             .iter()
             .find(|s| s.0 == a.attnum)
             .map(|s| s.1.clone());
+        // DEFAULT written for a view column without a default of its own:
+        // the base column's default (or generation) applies.
+        let marker = match &given {
+            Some(Expr::NextValue(n)) => n.seqid == 0,
+            // a multi-row VALUES column of nothing but DEFAULTs
+            Some(Expr::Var(v)) => matches!(
+                q.rtable.get(v.varno.wrapping_sub(1)).map(|r| &r.kind),
+                Some(RteKind::Values { lists, .. }) if lists.iter().all(|l| matches!(
+                    l.get(v.varattno as usize - 1),
+                    Some(Expr::NextValue(n)) if n.seqid == 0))
+            ),
+            _ => false,
+        };
+        if marker {
+            // (a generated column stays a marker: its value is computed later)
+            given = Some(if a.attgenerated != 0 {
+                Expr::NextValue(NextValueExpr {
+                    seqid: 0,
+                    type_id: a.atttypid,
+                })
+            } else {
+                cx.column_default_or_domain_null(a)?
+                    .unwrap_or_else(|| crate::analyze::null_const(a.atttypid))
+            });
+        }
         let e = match (q.command_type, given) {
             (cmd, Some(e)) => Some(crate::analyze::identity_assigned(
                 cat,
@@ -1175,6 +1201,7 @@ fn rewrite_target_view(
             (_, None) if a.attisdropped => Some(crate::analyze::null_const(
                 crate::exec::typeio::oid::UNKNOWN,
             )),
+            (_, None) if a.attgenerated == b'v' => Some(crate::analyze::null_const(a.atttypid)),
             (_, None) => Some(crate::analyze::var(
                 new,
                 a.attnum,

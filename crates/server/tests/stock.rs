@@ -3237,3 +3237,65 @@ fn limited_execute_flat() {
             .any(|m| matches!(m, B::DataRow(_)))
     );
 }
+
+/// P1-103: `sql/generated.sql` (STORED and VIRTUAL generated columns: CREATE and
+/// ALTER TABLE, INSERT/UPDATE/COPY/MERGE, inheritance and partitions, LIKE,
+/// triggers, psql `\d`) through psql on fresh stock and ferrogres folders:
+/// identical output.
+#[test]
+fn generated() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "generated.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "generated.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/generated.stock"), &a);
+        let _ = std::fs::write(format!("{d}/generated.ours"), &b);
+    }
+    assert!(a.contains("gtest1"), "stock:\n{a}");
+    assert!(a == b, "generated.sql: {}", first_diff(&a, &b));
+}
+
+/// P1-103: `sql/generated_plain.sql` (core generated-column cases, no psql
+/// commands) through `difftest`, simple and extended protocol, each on fresh
+/// folders: zero differences.
+#[test]
+fn generated_protocols() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/generated_plain.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "generated_plain.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 40, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

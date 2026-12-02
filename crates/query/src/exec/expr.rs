@@ -1163,6 +1163,8 @@ impl ExprState {
                 }
                 f(&vals, io.dt)?
             }
+            // the DEFAULT marker of a view column with no default
+            ExprState::NextValue(0, _) => None,
             ExprState::NextValue(seqid, typid) => {
                 let v = super::seqfuncs::nextval_internal(&cx.io, *seqid, false)?;
                 Some(match *typid {

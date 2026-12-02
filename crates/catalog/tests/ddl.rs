@@ -107,6 +107,7 @@ fn columns(cat: &CatalogSnapshot, table: &str, adbin: &HashMap<i16, String>) -> 
         not_null_name: None,
         default: adbin.get(&attnum).filter(|_| table == "t").cloned(),
         default_deps: Vec::new(),
+        generated: 0,
         inhcount: 0,
         is_local: true,
     };

@@ -472,7 +472,14 @@ pub(crate) fn verify_checks(
         .map(|a| a.attnum)
         .collect();
     let plan = Plan::Result {
-        tlist: quals.iter().map(|q| q.1.clone()).collect(),
+        tlist: quals
+            .iter()
+            .map(|q| {
+                let mut e = q.1.clone();
+                crate::generated::expand_in_expr(cat, relid, &mut e);
+                e
+            })
+            .collect(),
         qual: Vec::new(),
         child: Some(Box::new(Plan::SeqScan {
             scanrelid: 1,

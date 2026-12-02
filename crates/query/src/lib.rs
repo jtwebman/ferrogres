@@ -92,6 +92,7 @@ pub mod explain;
 mod extension;
 mod fkeys;
 pub mod funccmds;
+mod generated;
 mod grantcmds;
 mod indexcmds;
 mod inherit;

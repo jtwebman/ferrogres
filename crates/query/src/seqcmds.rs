@@ -997,7 +997,7 @@ fn transform_column(
             identity: 0,
         });
     }
-    let (mut saw_default, mut saw_identity) = (false, false);
+    let (mut saw_default, mut saw_identity, mut saw_generated) = (false, false, false);
     // serial and identity columns need NOT NULL: a NULL conflicts at its own position
     let (mut saw_nullable, mut need_notnull) = (false, !items.is_empty());
     let conflict = |loc: i32| {
@@ -1021,6 +1021,7 @@ fn transform_column(
                 saw_nullable = true;
             }
             ast::ConstrType::Default => saw_default = true,
+            ast::ConstrType::Generated => saw_generated = true,
             ast::ConstrType::Identity => {
                 let (typid, _) = ps.typename_type_id_and_mod(&col.type_name)?;
                 if saw_identity {
@@ -1062,6 +1063,17 @@ fn transform_column(
                 error!(
                     sqlstate::SYNTAX_ERROR,
                     "both default and identity specified for column \"%s\" of table \"%s\"",
+                    &col.colname,
+                    t.relname
+                ),
+                c.location,
+            ));
+        }
+        if saw_identity && saw_generated {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "both identity and generation expression specified for column \"%s\" of table \"%s\"",
                     &col.colname,
                     t.relname
                 ),
@@ -1171,7 +1183,39 @@ pub(crate) fn create_serial_table(
     for elt in &mut stmt2.table_elts {
         match elt {
             ast::TableElt::ColumnDef(col) => {
+                let has_identity = col
+                    .constraints
+                    .iter()
+                    .any(|k| k.contype == ast::ConstrType::Identity);
                 items.extend(transform_column(&cx0, cat0, &t, col, false)?);
+                // MergeAttributes: an identity column can't override a
+                // parent's generated one.
+                if has_identity {
+                    for p in &stmt.inh_relations {
+                        if let Ok(Some(pid)) = cat0.range_var_get_relid(
+                            cx0.sp,
+                            p.catalogname.as_deref(),
+                            p.schemaname.as_deref(),
+                            &p.relname,
+                            true,
+                        ) && cat0
+                            .attribute_by_name(pid, &col.colname)
+                            .is_some_and(|a| a.attgenerated != 0)
+                        {
+                            ctx.session.notices.borrow_mut().push(report!(
+                                Notice,
+                                sqlstate::SUCCESSFUL_COMPLETION,
+                                "merging column \"%s\" with inherited definition",
+                                &col.colname
+                            ));
+                            return Err(error!(
+                                sqlstate::INVALID_COLUMN_DEFINITION,
+                                "column \"%s\" inherits from generated column but specifies identity",
+                                &col.colname
+                            ));
+                        }
+                    }
+                }
             }
             // LIKE ... INCLUDING IDENTITY: new sequences with the same options
             ast::TableElt::TableLikeClause(l) if crate::likeclause::wants_identity(l) => {

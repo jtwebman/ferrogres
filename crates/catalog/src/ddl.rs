@@ -84,6 +84,9 @@ pub struct ColumnDef {
     /// without duplicates (dependency.c `find_expr_references_walker`);
     /// recorded as normal dependencies unless pinned.
     pub default_deps: Vec<(Oid, Oid, i32)>,
+    /// `attgenerated`: `s` (STORED), `v` (VIRTUAL) or 0; `default` is then the
+    /// generation expression.
+    pub generated: u8,
     /// `attinhcount`: the parents it comes from.
     pub inhcount: i16,
     /// `attislocal`: also defined by the table itself.
@@ -360,6 +363,7 @@ pub(crate) fn system_columns(w: &Writer, rows: &mut crate::Rows, rel: Oid) -> Re
                 storage: b'p',
                 notnull: true,
                 hasdef: false,
+                generated: 0,
                 collation: 0,
                 options: None,
                 islocal: true,
@@ -383,6 +387,7 @@ pub(crate) struct AttRow<'a> {
     pub(crate) storage: u8,
     pub(crate) notnull: bool,
     pub(crate) hasdef: bool,
+    pub(crate) generated: u8,
     pub(crate) collation: Oid,
     pub(crate) options: Option<Datum>,
     pub(crate) islocal: bool,
@@ -406,7 +411,7 @@ pub(crate) fn attribute_vals(relid: Oid, a: &AttRow) -> Vals {
         ("atthasdef", boolean(a.hasdef)),
         ("atthasmissing", boolean(false)),
         ("attidentity", ch(0)),
-        ("attgenerated", ch(0)),
+        ("attgenerated", ch(a.generated)),
         ("attisdropped", boolean(false)),
         ("attislocal", boolean(a.islocal)),
         ("attinhcount", int2(a.inhcount)),
@@ -718,6 +723,7 @@ impl CatalogSnapshot {
                         storage: b'p',
                         notnull: false,
                         hasdef: false,
+                        generated: 0,
                         collation: 0,
                         options: None,
                         islocal: true,
@@ -900,6 +906,7 @@ impl CatalogSnapshot {
                     i as i16 + 1,
                     adbin,
                     deps,
+                    col.generated,
                 ));
             }
         }
@@ -1070,6 +1077,7 @@ impl CatalogSnapshot {
                     storage: a.storage,
                     notnull: notnulls.iter().any(|n| n.1 == i as i16 + 1),
                     hasdef: col.default.is_some(),
+                    generated: col.generated,
                     islocal: col.is_local,
                     inhcount: col.inhcount,
                     collation,
@@ -1112,7 +1120,7 @@ impl CatalogSnapshot {
         }
 
         // pg_attrdef (StoreAttrDefault)
-        for &(def_oid, attnum, adbin, deps) in &attrdefs {
+        for &(def_oid, attnum, adbin, deps, generated) in &attrdefs {
             rows.attrdef.push(w.insert_row(vec![
                 ("oid", oid(def_oid)),
                 ("adrelid", oid(relid)),
@@ -1122,7 +1130,7 @@ impl CatalogSnapshot {
             w.depend(
                 (PG_ATTRDEF, def_oid, 0),
                 (PG_CLASS, relid, attnum as i32),
-                b'a',
+                if generated != 0 { b'i' } else { b'a' },
             )?;
             // recordDependencyOnSingleRelExpr
             for &d in deps {

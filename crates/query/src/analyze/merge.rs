@@ -161,9 +161,6 @@ pub(crate) fn transform_merge_stmt(cx: &Cx, stmt: &ast::MergeStmt) -> Result<Que
                     &target.names.aliasname,
                     &attrs,
                 )?;
-                if let Some(a) = attrs.iter().find(|a| a.attgenerated != 0) {
-                    return Err(modify::default_not_supported(&a.attname));
-                }
                 for (n, e) in set {
                     tl.push(te(e, n, &attrs[n as usize - 1].attname));
                 }

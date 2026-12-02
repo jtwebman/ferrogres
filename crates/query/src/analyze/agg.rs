@@ -366,6 +366,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in index predicates"
             ),
+            ExprKind::GeneratedColumn => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in column generation expressions"
+            ),
             ExprKind::CheckConstraint => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in check constraints"
@@ -438,6 +442,9 @@ fn grouping_msg(m: &'static str) -> &'static str {
         "aggregate functions are not allowed in MERGE WHEN conditions" => {
             "grouping operations are not allowed in MERGE WHEN conditions"
         }
+        "aggregate functions are not allowed in column generation expressions" => {
+            "grouping operations are not allowed in column generation expressions"
+        }
         "aggregate functions are not allowed in transform expressions" => {
             "grouping operations are not allowed in transform expressions"
         }
@@ -507,6 +514,9 @@ impl ParseState<'_> {
             }
             ExprKind::IndexPredicate => {
                 Some("window functions are not allowed in index predicates")
+            }
+            ExprKind::GeneratedColumn => {
+                Some("window functions are not allowed in column generation expressions")
             }
             ExprKind::CheckConstraint => {
                 Some("window functions are not allowed in check constraints")

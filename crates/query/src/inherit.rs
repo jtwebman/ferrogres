@@ -25,6 +25,9 @@ pub(crate) struct Merged {
     pub not_nulls: Vec<(i16, String)>,
     /// The parents' CHECK constraints (`MergeCheckConstraint`).
     pub checks: Vec<InhCheck>,
+    /// Inherited generation expressions `(column, adbin)`, numbered as here;
+    /// stored once the table exists.
+    pub gen_exprs: Vec<(String, String)>,
 }
 
 /// An inherited CHECK constraint, its columns numbered as in the child.
@@ -91,6 +94,7 @@ pub(crate) fn merge_attributes(
             parents,
             not_nulls: Vec::new(),
             checks: Vec::new(),
+            gen_exprs: Vec::new(),
         });
     }
     for (i, c) in columns.iter().enumerate() {
@@ -210,6 +214,12 @@ pub(crate) fn merge_attributes(
                             errors::args![coll_name(cx, prevcoll), coll_name(cx, a.attcollation)],
                         ));
                     }
+                    if prev.generated != a.attgenerated {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "inherited column \"%s\" has a generation conflict", attname
+                        ));
+                    }
                     prev.inhcount += 1;
                     i
                 }
@@ -224,6 +234,7 @@ pub(crate) fn merge_attributes(
                         not_null_name: None,
                         default: None,
                         default_deps: Vec::new(),
+                        generated: a.attgenerated,
                         inhcount: 1,
                         is_local: false,
                     });
@@ -233,6 +244,7 @@ pub(crate) fn merge_attributes(
             };
             map[a.attnum as usize - 1] = at as i16 + 1;
             if a.atthasdef
+                && a.attgenerated == 0
                 && let Some(d) = cat.attrdef(parent, a.attnum)
             {
                 let slot = &mut defaults[at];
@@ -242,6 +254,24 @@ pub(crate) fn merge_attributes(
                     Some(_) => Some(Err(())),
                 };
             }
+        }
+        // Generation expressions, renumbered once the whole map is known.
+        for a in cat.columns(parent) {
+            if a.attisdropped || a.attgenerated == 0 {
+                continue;
+            }
+            let Some(d) = cat.attrdef(parent, a.attnum) else {
+                continue;
+            };
+            let mut e = string_to_node(&d.adbin)?;
+            map_attnos(&mut e, &map);
+            let adbin = node_to_string(&e);
+            let slot = &mut defaults[map[a.attnum as usize - 1] as usize - 1];
+            *slot = match slot.take() {
+                None => Some(Ok(adbin)),
+                Some(Ok(prev)) if same_expr(&prev, &adbin)? => Some(Ok(prev)),
+                Some(_) => Some(Err(())),
+            };
         }
         // The parent's CHECK constraints, renumbered; identically named
         // ones are merged (MergeCheckConstraint).
@@ -299,7 +329,9 @@ pub(crate) fn merge_attributes(
         }
     }
     for (c, d) in inh.iter_mut().zip(&defaults) {
-        if let Some(Ok(adbin)) = d {
+        if let Some(Ok(adbin)) = d
+            && c.generated == 0
+        {
             c.default = Some(adbin.clone());
         }
     }
@@ -361,6 +393,39 @@ pub(crate) fn merge_attributes(
                 errors::args![coll_name(cx, inhcoll), coll_name(cx, newcoll)],
             ));
         }
+        // generated-ness has to match the parent
+        if def.generated != 0 {
+            if new.default.is_some() && new.generated == 0 {
+                return Err(error!(
+                    sqlstate::INVALID_COLUMN_DEFINITION,
+                    "column \"%s\" inherits from generated column but specifies default", attname
+                ));
+            }
+        } else if new.generated != 0 {
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_DEFINITION,
+                "child column \"%s\" specifies generation expression", attname
+            )
+            .hint(
+                "A child table column cannot be generated unless its parent column is.",
+                vec![],
+            ));
+        }
+        if def.generated != 0 && new.generated != 0 && def.generated != new.generated {
+            let kind = |g| if g == b's' { "STORED" } else { "VIRTUAL" };
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_DEFINITION,
+                "column \"%s\" inherits from generated column of different kind", attname
+            )
+            .detail(
+                "Parent column is %s, child column is %s.",
+                errors::args![kind(def.generated), kind(new.generated)],
+            ));
+        }
+        if new.generated != 0 {
+            // its own expression replaces the inherited one
+            defaults[i] = None;
+        }
         def.not_null |= new.not_null;
         if new.default.is_some() {
             def.default = new.default;
@@ -376,6 +441,16 @@ pub(crate) fn merge_attributes(
         ));
     }
     if let Some(i) = defaults.iter().position(|d| matches!(d, Some(Err(())))) {
+        if inh[i].generated != 0 {
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_DEFINITION,
+                "column \"%s\" inherits conflicting generation expressions", &inh[i].name
+            )
+            .hint(
+                "To resolve the conflict, specify a generation expression explicitly.",
+                vec![],
+            ));
+        }
         return Err(error!(
             sqlstate::INVALID_COLUMN_DEFINITION,
             "column \"%s\" inherits conflicting default values", &inh[i].name
@@ -391,11 +466,20 @@ pub(crate) fn merge_attributes(
             c.default_deps = expr_references(cat, &string_to_node(adbin)?)?;
         }
     }
+    let gen_exprs = inh
+        .iter()
+        .zip(&defaults)
+        .filter_map(|(c, d)| match d {
+            Some(Ok(adbin)) if c.generated != 0 => Some((c.name.clone(), adbin.clone())),
+            _ => None,
+        })
+        .collect();
     Ok(Merged {
         columns: inh,
         parents,
         not_nulls,
         checks,
+        gen_exprs,
     })
 }
 
@@ -563,6 +647,30 @@ pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid
             return Err(error!(
                 sqlstate::DATATYPE_MISMATCH,
                 "column \"%s\" in child table \"%s\" must be marked NOT NULL", name, &c.relname
+            ));
+        }
+        // the child column must be generated if and only if the parent's is
+        if pa.attgenerated != 0 && ca.attgenerated == 0 {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table must be a generated column", name
+            ));
+        }
+        if ca.attgenerated != 0 && pa.attgenerated == 0 {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table must not be a generated column", name
+            ));
+        }
+        if pa.attgenerated != 0 && ca.attgenerated != pa.attgenerated {
+            let kind = |g| if g == b's' { "STORED" } else { "VIRTUAL" };
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" inherits from generated column of different kind", name
+            )
+            .detail(
+                "Parent column is %s, child column is %s.",
+                errors::args![kind(pa.attgenerated), kind(ca.attgenerated)],
             ));
         }
     }

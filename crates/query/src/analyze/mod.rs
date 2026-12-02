@@ -526,6 +526,7 @@ pub(crate) enum ExprKind {
     TriggerWhen,
     PartitionBound,
     PartitionExpression,
+    GeneratedColumn,
 }
 
 impl ExprKind {
@@ -557,6 +558,7 @@ impl ExprKind {
             ExprKind::TriggerWhen => "WHEN",
             ExprKind::PartitionBound => "partition bound",
             ExprKind::PartitionExpression => "PARTITION BY",
+            ExprKind::GeneratedColumn => "GENERATED AS",
             ExprKind::AlterColTransform => "transform expression",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
@@ -668,6 +670,10 @@ impl ParseState<'_> {
             ExprKind::IndexPredicate => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in index predicates"
+            ),
+            ExprKind::GeneratedColumn => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in column generation expressions"
             ),
             ExprKind::CheckConstraint => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1477,7 +1483,7 @@ impl ParseState<'_> {
                         .get(i)
                         .and_then(|c| attrs.iter().find(|a| a.attnum == c.1));
                     match a {
-                        Some(a) => self.cx.column_default_or_domain_null(a)?,
+                        Some(a) => self.cx.default_keyword(a)?,
                         None => None,
                     }
                     .unwrap_or_else(|| null_const(UNKNOWN))

@@ -139,6 +139,7 @@ impl CatalogSnapshot {
                     storage: c.storage,
                     notnull: false,
                     hasdef: false,
+                    generated: 0,
                     collation: c.collation,
                     options: None,
                     islocal: true,
