@@ -1459,10 +1459,8 @@ impl AfterQueue {
     /// Queue `events` (a statement's set replaces its earlier one).
     pub(crate) fn push_events(&self, events: Vec<AfterEvent>) {
         let mut all = self.0.borrow_mut();
-        for e in events {
-            all.retain(|x| !x.superseded_by(&e));
-            all.push(e);
-        }
+        all.retain(|x| !events.iter().any(|e| x.superseded_by(e)));
+        all.extend(events);
     }
 
     /// An empty queue over the same transition tables (the events a
@@ -1509,6 +1507,7 @@ impl AfterQueue {
         updated: Option<&[bool]>,
         tids: (Option<storage::Tid>, Option<storage::Tid>),
     ) -> Result<()> {
+        let mut fresh = Vec::new();
         for (i, t) in rt.trigs.iter().enumerate() {
             if !matches(t.row.tgtype, level, AFTER, event)
                 || !rt.enabled(cx, t, event, updated, old, new)?
@@ -1548,10 +1547,9 @@ impl AfterQueue {
                     continue;
                 }
             }
-            let mut events = self.0.borrow_mut();
-            events.retain(|x| !x.superseded_by(&ev));
-            events.push(ev);
+            fresh.push(ev);
         }
+        self.push_events(fresh);
         Ok(())
     }
 
@@ -1575,10 +1573,9 @@ impl AfterQueue {
                     &mut spill,
                 )?;
                 cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
-                for n in std::mem::take(&mut *spill.0.borrow_mut()) {
-                    q.retain(|x| !x.superseded_by(&n));
-                    q.push_back(n);
-                }
+                let new = std::mem::take(&mut *spill.0.borrow_mut());
+                q.retain(|x| !new.iter().any(|n| x.superseded_by(n)));
+                q.extend(new);
                 continue;
             }
             e.rt.call(

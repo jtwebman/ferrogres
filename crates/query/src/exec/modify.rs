@@ -917,7 +917,9 @@ pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let saved = cx.cte_after.replace(Some(after.clone()));
     let out = run_into(cx, plan, &mut after).and_then(|out| {
         // ExecPostprocessPlan: the WITH queries nothing read
-        cx.finish_modify_ctes()?;
+        if std::ptr::eq(plan, cx.root) {
+            cx.finish_modify_ctes()?;
+        }
         Ok(out)
     });
     cx.cte_after.replace(saved);
