@@ -1093,6 +1093,7 @@ impl CatalogSnapshot {
         .drop_event_trigger_objects(x, plan)?
         .drop_default_acl_objects(x, plan)?
         .drop_publication_objects(x, plan)?;
+        x.command_counter_increment()?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
