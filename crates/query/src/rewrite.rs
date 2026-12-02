@@ -216,12 +216,12 @@ fn rewrite_query(
             &mut qual_product,
         )?;
         let had_products = !products.is_empty();
-        if !instead && relkind == b'v' && !view_has_instead_trigger(cat, relid, event) {
+        if !instead && relkind == b'v' && !query_has_instead_trigger(cat, relid, &q) {
             if qual_product.is_some() {
-                return Err(not_updatable(
+                return Err(not_updatable_q(
                     cat,
                     relid,
-                    event,
+                    &q,
                     "Views with conditional DO INSTEAD rules are not automatically updatable.",
                 ));
             }
@@ -753,7 +753,7 @@ fn fire_rir_rules(
             relid,
             ..
         } = q.rtable[q.result_relation - 1].kind
-        && view_has_instead_trigger(cat, relid, q.command_type)
+        && query_has_instead_trigger(cat, relid, q)
     {
         instead_target(cat, q);
         instead = true;
@@ -771,7 +771,10 @@ fn fire_rir_rules(
             } => {
                 let relid = *relid;
                 // a rule action's OLD/NEW that nothing reads any more
-                if i + 1 != q.result_relation && !crate::rulecmds::rte_used(q, i + 1) {
+                if i + 1 != q.result_relation
+                    && i + 1 != q.merge_target()
+                    && !crate::rulecmds::rte_used(q, i + 1)
+                {
                     continue;
                 }
                 if active.contains(&relid) {
@@ -1001,6 +1004,21 @@ fn setop_tlists(cx: &Cx, rtable: &[RangeTblEntry], op: &mut SetOperationStmt) ->
 }
 
 /// `view_has_instead_trigger`.
+/// `view_has_instead_trigger` for `q`: for MERGE, a trigger for every
+/// data-modifying action (true if there are none).
+fn query_has_instead_trigger(cat: &CatalogSnapshot, view: Oid, q: &Query) -> bool {
+    use parser::ast::CmdType as C;
+    if q.command_type != CmdType::Merge {
+        return view_has_instead_trigger(cat, view, q.command_type);
+    }
+    q.merge_action_list.iter().all(|a| match a.command {
+        C::Insert => view_has_instead_trigger(cat, view, CmdType::Insert),
+        C::Update => view_has_instead_trigger(cat, view, CmdType::Update),
+        C::Delete => view_has_instead_trigger(cat, view, CmdType::Delete),
+        _ => true,
+    })
+}
+
 fn view_has_instead_trigger(cat: &CatalogSnapshot, view: Oid, cmd: CmdType) -> bool {
     use parser::ast::{TRIGGER_TYPE_INSTEAD as I, TRIGGER_TYPE_ROW as R};
     let ev = crate::trigger::event_of(cmd);
@@ -1016,6 +1034,27 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
         return;
     }
     let rti = q.result_relation;
+    if q.command_type == CmdType::Merge {
+        // ExecMerge reads the expanded view (merge_target_relation) and
+        // writes through an unexpanded copy; RETURNING reads the new rows.
+        let mut rte = q.rtable[rti - 1].clone();
+        rte.alias = None;
+        q.rtable.push(rte);
+        let new = q.rtable.len();
+        q.merge_target_relation = rti;
+        q.result_relation = new;
+        for t in &mut q.returning_list {
+            map_vars(&mut t.expr, 0, &mut |v, d| {
+                (v.varno == rti && v.varlevelsup == d).then(|| {
+                    Expr::Var(Var {
+                        varno: new,
+                        ..v.clone()
+                    })
+                })
+            });
+        }
+        return;
+    }
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
         unreachable!()
     };
@@ -1109,6 +1148,59 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
     e.detail("%s", vec![errors::Arg::from(why)])
 }
 
+/// [`not_updatable`] for `q`; MERGE names the first action without an
+/// INSTEAD OF trigger (`error_view_not_updatable`).
+fn not_updatable_q(cat: &CatalogSnapshot, relid: Oid, q: &Query, why: &str) -> errors::PgError {
+    use parser::ast::CmdType as C;
+    if q.command_type != CmdType::Merge {
+        return not_updatable(cat, relid, q.command_type, why);
+    }
+    let name = cat.rel(relid).map_or("", |r| &r.relname);
+    for a in &q.merge_action_list {
+        let (cmd, e) = match a.command {
+            C::Insert => (
+                CmdType::Insert,
+                error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot insert into view \"%s\"", name
+                )
+                .hint(
+                    "To enable inserting into the view using MERGE, provide an INSTEAD OF INSERT trigger.",
+                    vec![],
+                ),
+            ),
+            C::Update => (
+                CmdType::Update,
+                error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot update view \"%s\"", name
+                )
+                .hint(
+                    "To enable updating the view using MERGE, provide an INSTEAD OF UPDATE trigger.",
+                    vec![],
+                ),
+            ),
+            C::Delete => (
+                CmdType::Delete,
+                error!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot delete from view \"%s\"", name
+                )
+                .hint(
+                    "To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.",
+                    vec![],
+                ),
+            ),
+            _ => continue,
+        };
+        if !view_has_instead_trigger(cat, relid, cmd) {
+            return e.detail("%s", vec![errors::Arg::from(why)]);
+        }
+    }
+    // only DO NOTHING actions get here via a conditional-rule refusal
+    not_updatable(cat, relid, CmdType::Delete, why)
+}
+
 /// `rewriteTargetView`: an INSERT/UPDATE/DELETE whose target `rti` is an
 /// automatically updatable view now targets the view's base relation
 /// (appended to the range table); the view's columns become the
@@ -1124,8 +1216,14 @@ fn rewrite_target_view(
     };
     let vname = cat.rel(view).map_or("", |r| &r.relname).to_string();
     let vq = view_query(cat, sp, view)?;
-    if let Some(why) = crate::view::not_auto_updatable(&vq, false) {
-        return Err(not_updatable(cat, view, q.command_type, why));
+    use parser::ast::CmdType as C;
+    let merge = q.command_type == CmdType::Merge;
+    let merge_iu = merge
+        && q.merge_action_list
+            .iter()
+            .any(|a| matches!(a.command, C::Insert | C::Update));
+    if let Some(why) = crate::view::not_auto_updatable(&vq, merge_iu) {
+        return Err(not_updatable_q(cat, view, q, why));
     }
     let [JoinNode::Rel(b)] = vq.jointree.fromlist[..] else {
         unreachable!("checked by not_auto_updatable")
@@ -1172,6 +1270,10 @@ fn rewrite_target_view(
             })
             .map(|t| (t.resno, t.expr.clone()))
             .collect(),
+        CmdType::Merge => (q.merge_action_list.iter())
+            .filter(|a| matches!(a.command, C::Insert | C::Update))
+            .flat_map(|a| a.target_list.iter().map(|t| (t.resno, t.expr.clone())))
+            .collect(),
         _ => Vec::new(),
     };
     let conflict_set: Vec<i16> = (q.on_conflict.iter())
@@ -1191,6 +1293,11 @@ fn rewrite_target_view(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "cannot insert into column \"%s\" of view \"%s\"", col, &vname
                 )
+            } else if merge {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot merge into column \"%s\" of view \"%s\"", col, &vname
+                )
             } else {
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1199,6 +1306,31 @@ fn rewrite_target_view(
             }
             .detail("%s", vec![errors::Arg::from(why)]));
         }
+    }
+    // mixing auto-update and trigger-update actions isn't supported
+    if merge
+        && q.merge_action_list.iter().any(|a| {
+            let c = match a.command {
+                C::Insert => CmdType::Insert,
+                C::Update => CmdType::Update,
+                C::Delete => CmdType::Delete,
+                _ => return false,
+            };
+            view_has_instead_trigger(cat, view, c)
+        })
+    {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot merge into view \"%s\"", &vname
+        )
+        .detail(
+            "MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.",
+            vec![],
+        )
+        .hint(
+            "To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers.",
+            vec![],
+        ));
     }
     // The view entry's barrier quals (from views above it) now apply to
     // the base relation.
@@ -1266,7 +1398,7 @@ fn rewrite_target_view(
         .collect();
     // process_matched_tle: two view columns over one base column
     for (i, (a, _)) in assigned.iter().enumerate() {
-        if assigned[..i].iter().any(|(b, _)| b == a) {
+        if !merge && assigned[..i].iter().any(|(b, _)| b == a) {
             let name = cat.attribute(base, *a).map_or("", |a| a.attname.as_str());
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,
@@ -1296,6 +1428,10 @@ fn rewrite_target_view(
         // run first; a plain view's go after the WHERE (AddQual).
         if security_view(cat, view) {
             q.rtable[new - 1].security_quals.insert(0, vqual);
+        } else if merge {
+            // the target's own restriction: rows outside the view don't
+            // exist for the MERGE join (transform_MERGE_to_join)
+            q.rtable[new - 1].security_quals.push(vqual);
         } else {
             q.jointree.quals = Some(match q.jointree.quals.take() {
                 None => vqual,
@@ -1326,8 +1462,51 @@ fn rewrite_target_view(
         resorigcol: 0,
         resjunk: false,
     };
+    if merge {
+        for a in &mut q.merge_action_list {
+            if matches!(a.command, C::Insert | C::Update) {
+                let given: Vec<(i16, Expr)> = (a.target_list.drain(..))
+                    .map(|t| (base_col(t.resno).unwrap_or(t.resno), t.expr))
+                    .collect();
+                for (i, (c, _)) in given.iter().enumerate() {
+                    if given[..i].iter().any(|(b, _)| b == c) {
+                        let name = cat.attribute(base, *c).map_or("", |a| a.attname.as_str());
+                        return Err(error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "multiple assignments to same column \"%s\"", name
+                        ));
+                    }
+                }
+                let insert = a.command == C::Insert;
+                for at in &attrs {
+                    let mut e = given.iter().find(|g| g.0 == at.attnum).map(|g| g.1.clone());
+                    if matches!(&e, Some(Expr::NextValue(n)) if n.seqid == 0) {
+                        e = Some(if at.attgenerated != 0 {
+                            Expr::NextValue(NextValueExpr {
+                                seqid: 0,
+                                type_id: at.atttypid,
+                            })
+                        } else {
+                            cx.column_default_or_domain_null(at)?
+                                .unwrap_or_else(|| crate::analyze::null_const(at.atttypid))
+                        });
+                    }
+                    let e = match e {
+                        Some(e) => {
+                            Some(crate::analyze::identity_assigned(cat, at, insert, a.override_, e)?)
+                        }
+                        None if insert && !at.attisdropped => cx.column_default_or_domain_null(at)?,
+                        None => None,
+                    };
+                    if let Some(e) = e {
+                        a.target_list.push(entry(at, e));
+                    }
+                }
+            }
+        }
+    }
     let mut tl = Vec::new();
-    for a in &attrs {
+    for a in attrs.iter().filter(|_| !merge) {
         let mut given = assigned
             .iter()
             .find(|s| s.0 == a.attnum)
@@ -1383,7 +1562,7 @@ fn rewrite_target_view(
             tl.push(entry(a, e));
         }
     }
-    if q.command_type != CmdType::Insert {
+    if !matches!(q.command_type, CmdType::Insert | CmdType::Merge) {
         let n = tl.len() as i16 + 1;
         tl.push(TargetEntry {
             expr: crate::analyze::var(new, -1, 27, -1, 0),
@@ -1403,7 +1582,7 @@ fn rewrite_target_view(
     // gets the view's quals as a check on the existing row, view option or
     // not (rewriteTargetView: WCO_VIEW_CONFLICT_CHECK, prepended first so a
     // real check option stays at the head).
-    if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
+    if matches!(q.command_type, CmdType::Insert | CmdType::Update) || merge_iu {
         let opt = |o: &str| {
             cat.rel(view)
                 .and_then(|r| r.reloptions.as_ref())

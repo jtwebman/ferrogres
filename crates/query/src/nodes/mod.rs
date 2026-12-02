@@ -1485,6 +1485,10 @@ pub struct Query {
     pub merge_action_list: Vec<MergeAction>,
     /// MERGE's ON condition (the planner makes it the join's).
     pub merge_join_condition: Option<Expr>,
+    /// MERGE into a view with INSTEAD OF triggers: the range table entry
+    /// the join reads (the expanded view); `result_relation` is then an
+    /// unexpanded copy of the view's entry. 0: `result_relation`.
+    pub merge_target_relation: usize,
     /// 1-based indexes of the LATERAL range table entries (read from a
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
@@ -1604,6 +1608,14 @@ pub struct OnConflictPlan {
 }
 
 impl Query {
+    /// MERGE's target in the join (see `merge_target_relation`).
+    pub fn merge_target(&self) -> usize {
+        match self.merge_target_relation {
+            0 => self.result_relation,
+            n => n,
+        }
+    }
+
     pub fn rte(&self, rti: usize) -> &RangeTblEntry {
         &self.rtable[rti - 1]
     }
@@ -1758,6 +1770,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
         Expr::Var(v) => bump(&mut v.varlevelsup),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
         Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),
+        Expr::Returning(r) => bump(&mut r.retlevelsup),
         Expr::SubLink(s) => adjust_query_levels(&mut s.subselect, delta, min + 1),
         _ => {}
     }
@@ -2253,6 +2266,8 @@ pub struct MergePlan {
     /// actions only); `None` with those: the join condition rechecked.
     pub source_present: Option<Expr>,
     pub join_condition: Option<Expr>,
+    /// The range table index of the target the actions' Vars read.
+    pub target_rti: usize,
 }
 
 /// What an index scan reads: the index and its conditions.

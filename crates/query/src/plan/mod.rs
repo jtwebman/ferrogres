@@ -522,6 +522,15 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
             }
             return;
         }
+        // replace_outer_returning: the OLD/NEW row's existence is known
+        // at the level of the RETURNING list
+        Expr::Returning(r) if r.retlevelsup > 0 => {
+            let up = r.retlevelsup;
+            let mut r = e.clone();
+            adjust_levels(&mut r, -(up as i32), 0);
+            *e = g.param_for(up, r);
+            return;
+        }
         // replace_outer_merge_support
         Expr::MergeSupportFunc(_) if g.merge_level.is_some_and(|l| l < g.level()) => {
             let up = g.level() - g.merge_level.unwrap();
@@ -718,6 +727,12 @@ fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
                 walk_expr(e, 0, &mut mark);
             }
         }
+    }
+    // MERGE reads its target whole (the wholerow it fetches)
+    if q.command_type == CmdType::Merge
+        && let Some(u) = used.get_mut(q.merge_target().wrapping_sub(1))
+    {
+        *u = None;
     }
     for (i, rte) in q.rtable.iter_mut().enumerate() {
         let (RteKind::Subquery(sq), Some(used)) = (&mut rte.kind, &used[i]) else {
