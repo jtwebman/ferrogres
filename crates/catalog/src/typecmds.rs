@@ -1093,6 +1093,7 @@ impl CatalogSnapshot {
         .drop_event_trigger_objects(x, plan)?
         .drop_default_acl_objects(x, plan)?
         .drop_publication_objects(x, plan)?;
+        x.command_counter_increment()?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1130,18 +1131,6 @@ impl CatalogSnapshot {
             .collect();
         if !pols.is_empty() {
             snap = snap.drop_policies(x, &pols)?;
-            x.command_counter_increment()?;
-        }
-        // columns first (dependents go before what they depend on)
-        for p in plan
-            .objects
-            .iter()
-            .filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0)
-        {
-            if ids(PG_CLASS).contains(&p.0.1) {
-                continue; // the whole table goes anyway
-            }
-            snap = snap.drop_column(x, p.0.1, p.0.2 as i16)?;
             x.command_counter_increment()?;
         }
         for p in &plan.objects {
@@ -1185,6 +1174,19 @@ impl CatalogSnapshot {
                 ));
             }
         }
+        // foreign keys between tables go before the tables (one on a kept
+        // table is dropped alone)
+        let fks: Vec<Oid> = ids(PG_CONSTRAINT)
+            .into_iter()
+            .filter(|c| {
+                snap.constraint(*c)
+                    .is_some_and(|k| k.contype == b'f' && k.conrelid != k.confrelid)
+            })
+            .collect();
+        for f in fks {
+            snap = snap.drop_constraint(x, f)?;
+            x.command_counter_increment()?;
+        }
         let types = ids(PG_TYPE);
         let procs = ids(PG_PROC);
         let casts = ids(PG_CAST);
@@ -1226,9 +1228,33 @@ impl CatalogSnapshot {
                 x.command_counter_increment()?;
             }
             if left.len() == pending.len() {
-                return Err(last_err.unwrap());
+                // a function with a dropped relation's row type (SETOF view)
+                // goes first (stock deletes dependents before what they use)
+                let mut any = false;
+                for &p in &procs {
+                    if cur.proc(p).is_some() {
+                        cur = cur.drop_proc(x, p)?;
+                        x.command_counter_increment()?;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(last_err.unwrap());
+                }
             }
             pending = left;
+        }
+        // columns (after views that use them)
+        for p in plan
+            .objects
+            .iter()
+            .filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0)
+        {
+            if ids(PG_CLASS).contains(&p.0.1) {
+                continue; // the whole table goes anyway
+            }
+            cur = cur.drop_column(x, p.0.1, p.0.2 as i16)?;
+            x.command_counter_increment()?;
         }
         for &p in &procs {
             if cur.proc(p).is_some() {

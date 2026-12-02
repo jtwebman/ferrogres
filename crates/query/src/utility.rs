@@ -26,7 +26,7 @@ use crate::tablecmds;
 pub use crate::tablecmds::{pre_commit, remove_temp_relations};
 use catalog::CatalogSnapshot;
 use catalog::{ColumnDef, CreateTable};
-use errors::{Arg, Msg, PgError, Result, error, report, sqlstate};
+use errors::{PgError, Result, error, report, sqlstate};
 use parser::ast::{self, ConstrType, Node, ObjectType, OnCommitAction, Stmt, TableElt};
 use storage::Oid;
 
@@ -1556,159 +1556,9 @@ fn drop_table(
         crate::trigger::check_not_in_use(ctx, relid, "DROP TABLE")?;
         relids.push(relid);
     }
-    // findDependentObjects + reportDependentObjects, for the tables that
-    // depend on these (inheritance children).
-    let targets = cat.find_dependent_tables(ctx.xact, &relids)?;
-    let table = |r: Oid| Arg::Msg(crate::typecmds::describe(cx, (1259, r, 0)));
-    // Foreign keys referencing them: those of other tables are reported;
-    // all go before the tables.
-    let doomed: Vec<Oid> = targets.iter().map(|t| t.0).collect();
-    let ext_fks = crate::fkeys::dependent_fks(cat, |f| {
-        doomed.contains(&f.confrelid) && !doomed.contains(&f.conrelid)
-    });
-    let all_fks = crate::fkeys::dependent_fks(cat, |f| {
-        doomed.contains(&f.confrelid) && f.conrelid != f.confrelid
-    });
-    let fk_lines = ext_fks.iter().map(|&f| {
-        let con = Arg::Msg(crate::typecmds::describe(cx, (2606, f, 0)));
-        let pk = cat.constraint(f).map_or(0, |c| c.confrelid);
-        Arg::Msg(match stmt.behavior {
-            ast::DropBehavior::Restrict => Msg {
-                id: "%s depends on %s",
-                args: vec![con, table(pk)],
-            },
-            _ => Msg {
-                id: "drop cascades to %s",
-                args: vec![con],
-            },
-        })
-    });
-    // Rules (and policies) of other tables whose actions use them.
-    let mut rules: Vec<(Oid, Oid)> = Vec::new();
-    let mut pols: Vec<(Oid, Oid)> = Vec::new();
-    for (dep, refd, ty) in cat.all_deps(ctx.xact)? {
-        if dep.0 == catalog::PG_POLICY
-            && refd.0 == 1259
-            && ty == b'n'
-            && doomed.contains(&refd.1)
-            && !pols.iter().any(|r| r.0 == dep.1)
-            && (cat.rows.policy.iter()).any(|p| p.oid == dep.1 && !doomed.contains(&p.polrelid))
-        {
-            pols.push((dep.1, refd.1));
-        }
-        if dep.0 == 2618
-            && refd.0 == 1259
-            && ty == b'n'
-            && doomed.contains(&refd.1)
-            && !rules.iter().any(|r| r.0 == dep.1)
-            && (cat.rows.rewrite.iter()).any(|w| w.oid == dep.1 && !doomed.contains(&w.ev_class))
-        {
-            rules.push((dep.1, refd.1));
-        }
-    }
-    rules.sort_unstable();
-    pols.sort_unstable();
-    let classed = (rules.iter().map(|&(r, t)| (2618, r, t)))
-        .chain(pols.iter().map(|&(p, t)| (catalog::PG_POLICY, p, t)));
-    let rule_lines = classed.map(|(c, r, t)| {
-        let rule = Arg::Msg(crate::typecmds::describe(cx, (c, r, 0)));
-        Arg::Msg(match stmt.behavior {
-            ast::DropBehavior::Restrict => Msg {
-                id: "%s depends on %s",
-                args: vec![rule, table(t)],
-            },
-            _ => Msg {
-                id: "drop cascades to %s",
-                args: vec![rule],
-            },
-        })
-    });
-    let lines: Vec<Arg> = (targets.iter().rev())
-        .filter_map(|&(r, from)| {
-            let from = from?;
-            Some(Arg::Msg(match stmt.behavior {
-                ast::DropBehavior::Restrict => Msg {
-                    id: "%s depends on %s",
-                    args: vec![table(r), table(from)],
-                },
-                _ => Msg {
-                    id: "drop cascades to %s",
-                    args: vec![table(r)],
-                },
-            }))
-        })
-        .chain(rule_lines)
-        .chain(fk_lines)
-        .collect();
-    if let Some(first) = lines.first() {
-        let mut detail = first.clone();
-        for l in &lines[1..] {
-            detail = Arg::Msg(Msg {
-                id: "%s\n%s",
-                args: vec![detail, l.clone()],
-            });
-        }
-        if stmt.behavior == ast::DropBehavior::Restrict {
-            let e = match relids[..] {
-                [r] => error!(
-                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop %s because other objects depend on it",
-                    table(r)
-                ),
-                _ => error!(
-                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop desired object(s) because other objects depend on them"
-                ),
-            };
-            return Err(e.detail("%s", vec![detail]).hint(
-                "Use DROP ... CASCADE to drop the dependent objects too.",
-                vec![],
-            ));
-        }
-        notices.push(if lines.len() == 1 {
-            let Arg::Msg(m) = detail else { unreachable!() };
-            report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "drop cascades to %s",
-                m.args[0].clone()
-            )
-        } else {
-            report!(
-                Notice,
-                sqlstate::SUCCESSFUL_COMPLETION,
-                "drop cascades to %d other objects",
-                lines.len() as i32
-            )
-            .detail("%s", vec![detail])
-        });
-    }
-    let mut snap: Option<CatalogSnapshot> = None;
-    if !rules.is_empty() {
-        let ids: Vec<Oid> = rules.iter().map(|r| r.0).collect();
-        snap = Some(cat.drop_rules(ctx.xact, &ids)?);
-        ctx.xact.command_counter_increment()?;
-    }
-    if !pols.is_empty() {
-        let ids: Vec<Oid> = pols.iter().map(|r| r.0).collect();
-        let cur = snap.as_ref().unwrap_or(cat);
-        snap = Some(cur.drop_policies(ctx.xact, &ids)?);
-        ctx.xact.command_counter_increment()?;
-    }
-    for f in all_fks {
-        let cur = snap.as_ref().unwrap_or(cat);
-        snap = Some(cur.drop_constraint(ctx.xact, f)?);
-        ctx.xact.command_counter_increment()?;
-    }
-    for relid in targets.into_iter().map(|t| t.0) {
-        let cur = snap.as_ref().unwrap_or(cat);
-        // A partition already went with its parent.
-        if cur.rel(relid).is_none() {
-            continue;
-        }
-        let next = cur.drop_table(ctx.xact, relid)?;
-        ctx.xact.command_counter_increment()?;
-        snap = Some(next);
-    }
-    Ok(snap)
+    // performMultipleDeletions: the shared dependency walk reports (or
+    // refuses) what depends on the tables.
+    let roots: Vec<_> = relids.iter().map(|&r| (1259, r, 0)).collect();
+    let cascade = stmt.behavior == ast::DropBehavior::Cascade;
+    crate::typecmds::perform_deletion(cx, ctx, &roots, cascade, notices).map(Some)
 }

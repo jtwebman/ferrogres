@@ -2189,6 +2189,11 @@ fn exec_cmd<'a>(
                 .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
                 || crate::generated::used_by_generated(&tab.cur, relid, a.attnum)
                 || !tab.cur.rows.policy.is_empty()
+                || tab
+                    .cur
+                    .column_dependents(x, relid, a.attnum)?
+                    .iter()
+                    .any(|d| d.0 == 2618)
                 || (tab.cur.rows.publication_rel.iter()).any(|r| r.prrelid == relid)
             {
                 let cur = copy(&tab.cur);

@@ -808,10 +808,16 @@ pub(crate) fn perform_deletion(
             .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, *o))]));
         }
     }
+    // a sub-object (a column) goes unreported with its whole object
+    // (DEPFLAG_SUBOBJECT in reportDependentObjects)
+    let blocked: Vec<_> = blocked
+        .into_iter()
+        .filter(|(o, _)| !(o.2 != 0 && plan.objects.iter().any(|p| p.0 == (o.0, o.1, 0))))
+        .collect();
     if !blocked.is_empty() {
         let first = roots[0];
         let mut detail: Option<Arg> = None;
-        for (dep, refd) in &blocked {
+        for (dep, refd) in blocked.iter().take(100) {
             let line = Arg::Msg(Msg {
                 id: "%s depends on %s",
                 args: vec![Arg::Msg(describe(cx, *dep)), Arg::Msg(describe(cx, *refd))],
@@ -822,6 +828,25 @@ pub(crate) fn perform_deletion(
                     id: "%s\n%s",
                     args: vec![d, line],
                 }),
+            });
+        }
+        if blocked.len() > 100 {
+            let rest = (blocked.len() - 100) as i32;
+            detail = detail.map(|d| {
+                Arg::Msg(Msg {
+                    id: "%s%s",
+                    args: vec![
+                        d,
+                        Arg::Msg(Msg {
+                            id: if rest == 1 {
+                                "\nand %d other object (see server log for list)"
+                            } else {
+                                "\nand %d other objects (see server log for list)"
+                            },
+                            args: vec![Arg::from(rest)],
+                        }),
+                    ],
+                })
             });
         }
         let e = if roots.len() == 1 {
@@ -846,7 +871,13 @@ pub(crate) fn perform_deletion(
     let extra: Vec<Msg> = plan
         .objects
         .iter()
-        .filter(|(o, _, k)| *k == b'n' && !roots.contains(o))
+        // a sub-object (a column) goes unreported with its whole object
+        // (DEPFLAG_SUBOBJECT in reportDependentObjects)
+        .filter(|(o, _, k)| {
+            *k == b'n'
+                && !roots.contains(o)
+                && !(o.2 != 0 && plan.objects.iter().any(|p| p.0 == (o.0, o.1, 0)))
+        })
         .map(|(o, _, _)| describe(cx, *o))
         .collect();
     match extra.len() {
@@ -859,7 +890,8 @@ pub(crate) fn perform_deletion(
         )),
         n => {
             let mut detail: Option<Arg> = None;
-            for m in &extra {
+            // reportDependentObjects: MAX_REPORTED_DEPS lines, then a count
+            for m in extra.iter().take(100) {
                 let line = Arg::Msg(Msg {
                     id: "drop cascades to %s",
                     args: vec![Arg::Msg(m.clone())],
@@ -870,6 +902,25 @@ pub(crate) fn perform_deletion(
                         id: "%s\n%s",
                         args: vec![d, line],
                     }),
+                });
+            }
+            if n > 100 {
+                let rest = (n - 100) as i32;
+                detail = detail.map(|d| {
+                    Arg::Msg(Msg {
+                        id: "%s%s",
+                        args: vec![
+                            d,
+                            Arg::Msg(Msg {
+                                id: if rest == 1 {
+                                    "\nand %d other object (see server log for list)"
+                                } else {
+                                    "\nand %d other objects (see server log for list)"
+                                },
+                                args: vec![Arg::from(rest)],
+                            }),
+                        ],
+                    })
                 });
             }
             notices.push(

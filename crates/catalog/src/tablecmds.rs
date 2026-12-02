@@ -768,7 +768,7 @@ impl CatalogSnapshot {
 
     /// Objects depending on a column other than its default and NOT NULL
     /// constraint, as `(classid, objid, deptype)`.
-    fn column_dependents(
+    pub fn column_dependents(
         &self,
         x: &Transaction,
         relid: Oid,
