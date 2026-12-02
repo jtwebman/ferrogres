@@ -3868,3 +3868,20 @@ fn pubsub_catalog() {
 fn pubsub_psql() {
     psql_file("pubsub_psql.sql", "List of publications");
 }
+
+/// `sql/default_privs.sql` (P1-113: ALTER DEFAULT PRIVILEGES, defaults at CREATE
+/// time, DROP OWNED, dependencies).
+#[test]
+fn default_privs() {
+    difftest_file(
+        "default_privs.sql",
+        include_str!("sql/default_privs.sql"),
+        90,
+    );
+}
+
+/// `sql/default_privs_psql.sql`: `\ddp`.
+#[test]
+fn default_privs_psql() {
+    psql_file("default_privs_psql.sql", "Default access privileges");
+}

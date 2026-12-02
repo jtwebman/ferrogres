@@ -866,6 +866,7 @@ impl CatalogSnapshot {
 /// column)`. Large objects, foreign servers and parameters aren't here.
 pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
     (1259, "oid", None, "relacl"),
+    (826, "oid", None, "defaclacl"),
     (1249, "attrelid", Some("attnum"), "attacl"),
     (2615, "oid", None, "nspacl"),
     (1255, "oid", None, "proacl"),

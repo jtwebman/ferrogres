@@ -86,6 +86,9 @@ impl CatalogSnapshot {
                 .as_deref()
                 .map(|s| Datum::from_bytes(s.as_bytes())),
         );
+        let (typacl, new_acl) =
+            self.new_object_acl(crate::AclKind::Type, b'T', d.owner, d.namespace);
+        set(&mut vals, "typacl", typacl);
         // the shell becomes the type: keep its OID, rebuild its dependencies
         let new: Vals = vals.into_iter().filter(|(k, _)| *k != "oid").collect();
         let row: PgType = self.update_catalog_row(x, PG_TYPE, shell, &new)?;
@@ -101,6 +104,7 @@ impl CatalogSnapshot {
         let me = (PG_TYPE, shell, 0);
         w.depend(me, (PG_NAMESPACE, d.namespace, 0), b'n')?;
         owner_dep(&w, PG_TYPE, shell, d.owner)?;
+        self.record_new_acl(x, &mut rows, PG_TYPE, shell, d.owner, &new_acl)?;
         for p in [
             d.input,
             d.output,

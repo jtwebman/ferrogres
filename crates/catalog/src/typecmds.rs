@@ -186,6 +186,15 @@ impl CatalogSnapshot {
         let dependent = implicit_array || s.typtype == b'm';
         let vals = self.type_row_vals(s, s.oid, !shell);
         let mut vals = vals;
+        let mut new_acl = None;
+        if !shell && !dependent {
+            let (d, a) = self.new_object_acl(crate::AclKind::Type, b'T', s.owner, s.namespace);
+            for (k, v) in vals.iter_mut().filter(|e| e.0 == "typacl") {
+                let _ = k;
+                *v = d.clone();
+            }
+            new_acl = a;
+        }
         if shell {
             // TypeShellMake: a pseudo-type with the shell I/O functions
             for (k, v) in vals.iter_mut() {
@@ -227,6 +236,7 @@ impl CatalogSnapshot {
         };
         let id = row.oid;
         rows.typ.push(row.clone());
+        self.record_new_acl(w.x, rows, PG_TYPE, id, row.typowner, &new_acl)?;
         let me = (PG_TYPE, id, 0);
         if !dependent || row.typtype == b'm' {
             w.depend(me, (PG_NAMESPACE, row.typnamespace, 0), b'n')?;
@@ -1078,6 +1088,7 @@ impl CatalogSnapshot {
             .drop_collation_objects(x, plan)?
             .drop_foreign_objects(x, plan)?
             .drop_event_trigger_objects(x, plan)?
+            .drop_default_acl_objects(x, plan)?
             .drop_publication_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
@@ -1158,6 +1169,7 @@ impl CatalogSnapshot {
                     | crate::PG_FOREIGN_SERVER
                     | crate::PG_USER_MAPPING
                     | crate::PG_EVENT_TRIGGER
+                    | crate::PG_DEFAULT_ACL
                     | crate::PG_PUBLICATION
                     | crate::PG_PUBLICATION_REL
                     | crate::PG_PUBLICATION_NAMESPACE

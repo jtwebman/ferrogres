@@ -112,8 +112,12 @@ impl CatalogSnapshot {
             set(&mut vals, "typdefault", text(dtext));
             set(&mut vals, "typdefaultbin", text(bin));
         }
+        let (typacl, new_acl) =
+            self.new_object_acl(crate::AclKind::Type, b'T', d.owner, d.namespace);
+        set(&mut vals, "typacl", typacl);
         let row = w.insert_row::<PgType>(vals)?;
         rows.typ.push(row.clone());
+        self.record_new_acl(x, &mut rows, PG_TYPE, id, d.owner, &new_acl)?;
         self.domain_deps(&w, &row, &d.default_deps)?;
 
         let align = if base.typalign == b'd' { b'd' } else { b'i' };

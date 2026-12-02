@@ -265,9 +265,12 @@ impl CatalogSnapshot {
         let mut vals = proc_vals(d);
         vals.push(("oid", oid(procoid)));
         vals.push(("proowner", oid(d.owner)));
-        vals.push(("proacl", None));
+        let (proacl, new_acl) =
+            self.new_object_acl(crate::AclKind::Function, b'f', d.owner, d.namespace);
+        vals.push(("proacl", proacl));
         let mut rows = self.rows.clone();
         rows.proc.push(w.insert_row::<PgProc>(vals)?);
+        self.record_new_acl(x, &mut rows, PG_PROC, procoid, d.owner, &new_acl)?;
         for r in proc_deps(d) {
             w.depend_n(procoid, r)?;
         }

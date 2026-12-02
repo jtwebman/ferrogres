@@ -510,6 +510,9 @@ PgEventTrigger = 3466; {
     evtenabled: u8, evttags: Option<Vec<String>>,
 });
 
+catalog_row!(/// `pg_default_acl`; `defaclobjtype` is r, S, f, T, n or L.
+PgDefaultAcl = 826; { oid: Oid, defaclrole: Oid, defaclnamespace: Oid, defaclobjtype: u8 });
+
 catalog_row!(/// `pg_publication`.
 PgPublication = 6104; {
     oid: Oid, pubname: String, pubowner: Oid, puballtables: bool, puballsequences: bool,

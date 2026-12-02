@@ -10,10 +10,10 @@
 
 use crate::ddl::{
     AttRow, ClassRow, PG_ATTRIBUTE, PG_CLASS, PG_DEPEND, PG_NAMESPACE, PG_SHDEPEND, Writer,
-    attribute_vals, boolean, ch, class_vals, int4, oid,
+    attribute_vals, boolean, ch, class_vals, int4, oid, with_col,
 };
 use crate::tablecmds::swap_in;
-use crate::{CatalogSnapshot, PgAttribute};
+use crate::{AclKind, CatalogSnapshot, PgAttribute};
 use errors::{Result, error, sqlstate};
 use storage::sequence::SeqData;
 use storage::{Oid, RelFileLocator, Transaction};
@@ -178,26 +178,33 @@ impl CatalogSnapshot {
         self.create_rel_storage(x, loc, def.persistence)?;
         storage::sequence::fill(c, loc, def.persistence == b'u', def.data)?;
 
-        rows.class.push(w.insert_row(class_vals(&ClassRow {
-            oid: relid,
-            name: relname,
-            namespace: def.namespace,
-            reltype: 0,
-            owner: def.owner,
-            am: 0,
-            pages: 1,
-            tuples: 1.0,
-            toastrelid: 0,
-            hasindex: false,
-            kind: b'S',
-            natts: 3,
-            replident: b'n',
-            frozenxid: 0,
-            minmxid: 0,
-            persistence: def.persistence,
-            options: None,
-            tablespace: 0,
-        }))?);
+        let (relacl, new_acl) =
+            self.new_object_acl(AclKind::Sequence, b'S', def.owner, def.namespace);
+        rows.class.push(w.insert_row(with_col(
+            class_vals(&ClassRow {
+                oid: relid,
+                name: relname,
+                namespace: def.namespace,
+                reltype: 0,
+                owner: def.owner,
+                am: 0,
+                pages: 1,
+                tuples: 1.0,
+                toastrelid: 0,
+                hasindex: false,
+                kind: b'S',
+                natts: 3,
+                replident: b'n',
+                frozenxid: 0,
+                minmxid: 0,
+                persistence: def.persistence,
+                options: None,
+                tablespace: 0,
+            }),
+            "relacl",
+            relacl,
+        ))?);
+        self.record_new_acl(x, &mut rows, 1259, relid, def.owner, &new_acl)?;
         let cols = [
             ("last_value", 20, 8, true, b'd'),
             ("log_cnt", 20, 8, true, b'd'),

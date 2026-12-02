@@ -36,6 +36,7 @@ mod collation;
 mod constraint;
 mod database;
 mod ddl;
+mod defacl;
 mod evtrig;
 mod extension;
 mod foreign;
@@ -65,6 +66,7 @@ pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use defacl::{PG_DEFAULT_ACL, aclitemsort};
 pub use evtrig::PG_EVENT_TRIGGER;
 pub use extension::PG_EXTENSION;
 pub use foreign::{
@@ -144,6 +146,7 @@ pub struct Rows {
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
     pub event_trigger: Vec<PgEventTrigger>,
+    pub default_acl: Vec<PgDefaultAcl>,
     pub publication: Vec<PgPublication>,
     pub publication_rel: Vec<PgPublicationRel>,
     pub publication_namespace: Vec<PgPublicationNamespace>,
@@ -370,6 +373,7 @@ impl CatalogSnapshot {
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
         rows.event_trigger = get(c, &s)?;
+        rows.default_acl = get(c, &s)?;
         rows.publication = get(c, &s)?;
         rows.publication_rel = get(c, &s)?;
         rows.publication_namespace = get(c, &s)?;
