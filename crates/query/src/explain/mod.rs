@@ -437,7 +437,9 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 tlist,
                 qual,
                 child: Some(c),
-            } if qual.iter().all(has_vars) && !projects_append(tlist, qual, c) => {
+            } if (qual.iter().all(has_vars) || matches!(**c, Plan::Agg { .. }))
+                && !projects_append(tlist, qual, c) =>
+            {
                 proj.get_or_insert((&tlist[..], &**c, lvl));
                 quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
                 p = c;

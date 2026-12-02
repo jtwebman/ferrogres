@@ -868,6 +868,7 @@ impl<'a> Reader<'a> {
             "GROUPINGFUNC" => {
                 let args = self.list_field("args", Reader::expr)?;
                 let refs = self.num_list("refs")?;
+                self.fixed("cols", "<>")?;
                 Expr::GroupingFunc(Box::new(GroupingFunc {
                     args,
                     refs,
@@ -1393,6 +1394,36 @@ impl Reader<'_> {
         Ok(t)
     }
 
+    fn grouping_set(&mut self) -> Result<GroupingSet> {
+        use parser::ast::GroupingSetKind as K;
+        self.expect("{")?;
+        self.expect("GROUPINGSET")?;
+        let kind = match self.int("kind")? {
+            0 => K::Empty,
+            1 => K::Simple,
+            2 => K::Rollup,
+            3 => K::Cube,
+            4 => K::Sets,
+            _ => return Err(self.bad()),
+        };
+        let (content, refs) = if kind == K::Simple {
+            (Vec::new(), self.num_list("content")?)
+        } else {
+            (
+                self.list_field("content", Reader::grouping_set)?,
+                Vec::new(),
+            )
+        };
+        let location = self.location()?;
+        self.expect("}")?;
+        Ok(GroupingSet {
+            kind,
+            content,
+            refs,
+            location,
+        })
+    }
+
     fn sort_clause(&mut self) -> Result<SortGroupClause> {
         self.expect("{")?;
         self.expect("SORTGROUPCLAUSE")?;
@@ -1558,8 +1589,8 @@ impl Reader<'_> {
         self.skip_field("returningNewAlias")?;
         q.returning_list = self.list_field("returningList", Reader::target_entry)?;
         q.group_clause = self.list_field("groupClause", Reader::sort_clause)?;
-        self.fixed("groupDistinct", "false")?;
-        self.fixed("groupingSets", "<>")?;
+        q.group_distinct = self.boolean("groupDistinct")?;
+        q.grouping_sets = self.list_field("groupingSets", Reader::grouping_set)?;
         q.having_qual = self.node_field("havingQual")?;
         q.window_clause = self.list_field("windowClause", Reader::window_clause)?;
         q.distinct_clause = self.list_field("distinctClause", Reader::sort_clause)?;

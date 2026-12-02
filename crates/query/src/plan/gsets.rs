@@ -334,6 +334,11 @@ impl super::Planner<'_, '_> {
             .collect();
         let gsets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
             .unwrap_or_default();
+        // Only columns in every set keep their order above the grouping.
+        let common: Vec<u32> = (gc.iter())
+            .map(|g| g.tle_sort_group_ref)
+            .filter(|r| gsets.iter().all(|s| s.contains(r)))
+            .collect();
         let mut d = preprocess(gsets, &unsortable, &unhashable, &q.sort_clause)?;
         // get_number_of_groups
         let est = self.estimator();
@@ -463,8 +468,15 @@ impl super::Planner<'_, '_> {
             out.truncate(1);
         }
         if out.is_empty() {
-            // ponytail: stock plans these too (or errors); we give up.
-            return Err(crate::analyze::not_supported("these grouping sets"));
+            // create_ordinary_grouping_paths found no path
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "could not implement GROUP BY"
+            )
+            .detail(
+                "Some of the datatypes only support hashing, while others only support sorting.",
+                vec![],
+            ));
         }
         // create_groupingsets_plan
         let key = |r: u32| -> Result<SortKey> {
@@ -543,6 +555,7 @@ impl super::Planner<'_, '_> {
                 rollups.len() == 1 && !rollups[0].is_hashed && !rollups[0].clause.is_empty();
             let by = one_sorted.then(|| {
                 (rollups[0].clause.iter())
+                    .take_while(|r| common.contains(r))
                     .map(|&x| gc[col(x)].clone())
                     .collect::<Vec<_>>()
             });

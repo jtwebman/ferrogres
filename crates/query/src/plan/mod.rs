@@ -419,16 +419,14 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     };
     let mut cs = Vec::new();
     conjuncts(h, &mut cs);
-    // With grouping sets, a clause over grouped columns needs their nulled
-    // values (it references the group RTE upstream).
-    let groups: Vec<&Expr> = if q.grouping_sets.is_empty() {
-        Vec::new()
-    } else {
-        q.group_clause
-            .iter()
-            .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
-            .collect()
-    };
+    // With grouping sets, a clause over a column some set nulls needs the
+    // nulled values (a nullable group RTE Var upstream).
+    let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
+        .unwrap_or_default();
+    let groups: Vec<&Expr> = (q.group_clause.iter())
+        .filter(|g| sets.iter().any(|s| !s.contains(&g.tle_sort_group_ref)))
+        .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+        .collect();
     let grouped = |e: &Expr| {
         let mut found = false;
         walk_expr(e, 0, &mut |n, d| {
@@ -450,8 +448,7 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     };
     let mut having = stay;
     // An empty grouping set (or no GROUP BY) still needs the clause.
-    let empty_set = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
-        .is_some_and(|s| s.first().is_some_and(Vec::is_empty));
+    let empty_set = sets.first().is_some_and(Vec::is_empty);
     if q.group_clause.is_empty() || empty_set {
         having.extend(moved.iter().cloned());
     }
