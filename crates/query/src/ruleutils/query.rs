@@ -255,8 +255,20 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.ns.push(ns);
         match q.command_type {
             CmdType::Select => self.select_query_def(q),
-            // ponytail: rule actions other than SELECT aren't deparsed.
-            _ => self.buf.push_str("???"),
+            CmdType::Insert => {
+                self.result_desc = None;
+                self.insert_query_def(q)
+            }
+            CmdType::Update => {
+                self.result_desc = None;
+                self.update_query_def(q)
+            }
+            CmdType::Delete => {
+                self.result_desc = None;
+                self.delete_query_def(q)
+            }
+            // ponytail: MERGE isn't deparsed (no rule action can be one).
+            CmdType::Merge => self.buf.push_str("???"),
         }
         self.ns.pop();
         (
@@ -269,6 +281,146 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.window_clause,
             self.result_desc,
         ) = saved;
+    }
+
+    /// `get_rte_alias` with `use_as` for the target of INSERT/UPDATE/DELETE.
+    fn target_alias(&mut self, q: &Query) {
+        let at = self.buf.len();
+        self.rte_alias(&q.rtable[q.result_relation - 1], q.result_relation);
+        if self.buf.len() > at {
+            self.buf.insert_str(at + 1, "AS ");
+        }
+    }
+
+    /// `get_returning_clause`.
+    fn returning_clause(&mut self, q: &Query) {
+        if q.returning_list.is_empty() {
+            return;
+        }
+        self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        let tl = q.returning_list.clone();
+        self.target_list_def(&tl);
+    }
+
+    /// `get_insert_query_def`.
+    fn insert_query_def(&mut self, q: &Query) {
+        self.with_clause(q);
+        let mut select = None;
+        let mut values = None;
+        for rte in &q.rtable {
+            match &rte.kind {
+                RteKind::Subquery(sq) => select = Some(sq),
+                RteKind::Values { lists, .. } => values = Some(lists),
+                _ => {}
+            }
+        }
+        let RteKind::Relation { relid, .. } = q.rtable[q.result_relation - 1].kind else {
+            return;
+        };
+        if self.indent() {
+            self.indent_level += PRETTYINDENT_STD;
+            self.buf.push(' ');
+        }
+        let name = self.relation_name(relid);
+        let _ = write!(self.buf, "INSERT INTO {name}");
+        self.target_alias(q);
+        self.buf.push(' ');
+        let tl: Vec<&TargetEntry> = q.target_list.iter().filter(|t| !t.resjunk).collect();
+        if !q.target_list.is_empty() {
+            self.buf.push('(');
+        }
+        for (i, t) in tl.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            let col = self
+                .io
+                .cat
+                .attribute(relid, t.resno)
+                .map_or(String::new(), |a| a.attname.clone());
+            self.buf.push_str(&quote(&col));
+        }
+        if !q.target_list.is_empty() {
+            self.buf.push_str(") ");
+        }
+        match q.override_ {
+            parser::ast::OverridingKind::SystemValue => {
+                self.buf.push_str("OVERRIDING SYSTEM VALUE ")
+            }
+            parser::ast::OverridingKind::UserValue => self.buf.push_str("OVERRIDING USER VALUE "),
+            _ => {}
+        }
+        if let Some(sq) = select {
+            self.query_def(sq, None, false, self.indent_level);
+        } else if let Some(lists) = values {
+            self.values_def(lists);
+        } else if !tl.is_empty() {
+            self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+            for (i, t) in tl.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.expr(&t.expr, false);
+            }
+            self.buf.push(')');
+        } else {
+            self.buf.push_str("DEFAULT VALUES");
+        }
+        self.returning_clause(q);
+    }
+
+    /// `get_update_query_def`.
+    fn update_query_def(&mut self, q: &Query) {
+        self.with_clause(q);
+        let RteKind::Relation { relid, inh, .. } = q.rtable[q.result_relation - 1].kind else {
+            return;
+        };
+        if self.indent() {
+            self.buf.push(' ');
+            self.indent_level += PRETTYINDENT_STD;
+        }
+        let only = if inh { "" } else { "ONLY " };
+        let name = self.relation_name(relid);
+        let _ = write!(self.buf, "UPDATE {only}{name}");
+        self.target_alias(q);
+        self.buf.push_str(" SET ");
+        let mut sep = "";
+        for t in q.target_list.iter().filter(|t| !t.resjunk) {
+            self.buf.push_str(sep);
+            sep = ", ";
+            let col = (self.io.cat.attribute(relid, t.resno)).map_or(String::new(), |a| a.attname.clone());
+            self.buf.push_str(&quote(&col));
+            self.buf.push_str(" = ");
+            self.expr(&t.expr, false);
+        }
+        self.clause_from(q, " FROM ");
+        if let Some(w) = &q.jointree.quals {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.expr(w, false);
+        }
+        self.returning_clause(q);
+    }
+
+    /// `get_delete_query_def`.
+    fn delete_query_def(&mut self, q: &Query) {
+        self.with_clause(q);
+        let RteKind::Relation { relid, inh, .. } = q.rtable[q.result_relation - 1].kind else {
+            return;
+        };
+        if self.indent() {
+            self.buf.push(' ');
+            self.indent_level += PRETTYINDENT_STD;
+        }
+        let only = if inh { "" } else { "ONLY " };
+        let name = self.relation_name(relid);
+        let _ = write!(self.buf, "DELETE FROM {only}{name}");
+        self.target_alias(q);
+        self.clause_from(q, " USING ");
+        if let Some(w) = &q.jointree.quals {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.expr(w, false);
+        }
+        self.returning_clause(q);
     }
 
     fn values_def(&mut self, lists: &[Vec<Expr>]) {
@@ -827,6 +979,13 @@ impl<'a, 'b> Dp<'a, 'b> {
     fn clause_from(&mut self, q: &Query, prefix: &str) {
         let mut first = true;
         for item in &q.jointree.fromlist {
+            // not in FROM: the target of UPDATE/DELETE, a rule's OLD
+            if let JoinNode::Rel(r) = item
+                && ((q.command_type != CmdType::Select && *r == q.result_relation)
+                    || crate::nodes::out::rule_placeholder(q, *r))
+            {
+                continue;
+            }
             if first {
                 self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
                 first = false;
@@ -1360,23 +1519,30 @@ pub(crate) fn get_viewdef(
     Ok(Some(d.buf))
 }
 
-/// `pg_get_ruledef_worker` (`make_ruledef`), for SELECT rules without a
-/// qualification.
+/// `pg_get_ruledef_worker` (`make_ruledef`).
 pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Option<String>> {
     let Some(rule) = io.cat.rows.rewrite.iter().find(|r| r.oid == ruleoid) else {
         return Ok(None);
     };
-    let qs = crate::nodes::read::string_to_queries(&rule.ev_action)?;
-    if qs.len() != 1 || rule.ev_type != b'1' || &*rule.ev_qual != "<>" {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "rule \"%s\" has unsupported event type %d", &rule.rulename, rule.ev_type as i32
-        ));
-    }
+    let actions = crate::nodes::read::string_to_rule_actions(&rule.ev_action)?;
     let mut d = Dp::new(io, pretty);
     let mut buf = format!("CREATE RULE {} AS", quote(&rule.rulename));
     buf.push_str(if pretty.indent { "\n    ON " } else { " ON " });
-    buf.push_str("SELECT TO ");
+    buf.push_str(match rule.ev_type {
+        b'1' => "SELECT",
+        b'2' => "UPDATE",
+        b'3' => "INSERT",
+        b'4' => "DELETE",
+        _ => {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "rule \"%s\" has unsupported event type %d",
+                &rule.rulename,
+                rule.ev_type as i32
+            ));
+        }
+    });
+    buf.push_str(" TO ");
     if let Some(r) = io.cat.rel(rule.ev_class) {
         if pretty.schema {
             d.buf.clear();
@@ -1386,13 +1552,59 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
             buf.push_str(&quote_qualified(Some(nsp), &r.relname));
         }
     }
+    // a NOTHING action: just OLD and NEW
+    let mut nothing = crate::analyze::empty_query(CmdType::Select);
+    let first = actions.first().and_then(|a| a.as_ref());
+    if &*rule.ev_qual != "<>" {
+        if pretty.indent {
+            buf.push_str("\n  ");
+        }
+        buf.push_str(" WHERE ");
+        let qual = crate::nodes::read::string_to_node(&rule.ev_qual)?;
+        let q = match first {
+            Some(q) => crate::rulecmds::sub_action(q),
+            None => {
+                for i in [crate::rulecmds::OLD_VARNO, crate::rulecmds::NEW_VARNO] {
+                    let (rte, _) = crate::rulecmds::placeholder(io.cat, rule.ev_class, i);
+                    nothing.rtable.push(rte);
+                }
+                &nothing
+            }
+        };
+        d.buf.clear();
+        let ns = d.query_ns(q);
+        d.varprefix = q.rtable.len() != 1;
+        d.indent_level = PRETTYINDENT_STD;
+        d.ns.push(ns);
+        d.expr(&qual, false);
+        d.ns.pop();
+        buf.push_str(&d.buf);
+        d.indent_level = 0;
+    }
     buf.push_str(" DO ");
     if rule.is_instead {
         buf.push_str("INSTEAD ");
     }
-    d.query_def(&qs[0], Some(view_desc(io.cat, rule.ev_class)), true, 0);
-    buf.push_str(&d.buf);
-    buf.push(';');
+    let desc = (rule.ev_type == b'1').then(|| view_desc(io.cat, rule.ev_class));
+    let def = |d: &mut Dp, a: &Option<Query>| {
+        d.buf.clear();
+        match a {
+            Some(q) => d.query_def(q, desc.clone(), true, 0),
+            None => d.buf.push_str("NOTHING"),
+        }
+        d.buf.clone()
+    };
+    if actions.len() > 1 {
+        buf.push('(');
+        for a in &actions {
+            buf.push_str(&def(&mut d, a));
+            buf.push_str(if pretty.paren || pretty.indent || pretty.schema { ";\n" } else { "; " });
+        }
+        buf.push_str(");");
+    } else if let Some(a) = actions.first() {
+        buf.push_str(&def(&mut d, a));
+        buf.push(';');
+    }
     Ok(Some(buf))
 }
 

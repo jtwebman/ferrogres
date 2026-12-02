@@ -66,7 +66,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 
 /// OLD or NEW of a rule on `relid` (`addRangeTableEntryForRelation` with
 /// that alias, not inherited): the entry and its namespace item.
-fn placeholder(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> (RangeTblEntry, NsItem) {
+pub(crate) fn placeholder(cat: &CatalogSnapshot, relid: Oid, rti: usize) -> (RangeTblEntry, NsItem) {
     let name = if rti == OLD_VARNO { "old" } else { "new" };
     let rel = cat.rel(relid).unwrap();
     let attrs = cat.columns(relid);
