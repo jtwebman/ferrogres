@@ -42,6 +42,7 @@ pub const RM_STANDBY_ID: u8 = 8;
 pub const RM_HEAP2_ID: u8 = 9;
 pub const RM_HEAP_ID: u8 = 10;
 pub const RM_BTREE_ID: u8 = 11;
+pub const RM_SEQ_ID: u8 = 15;
 pub const RM_MAX_BUILTIN_ID: u8 = 21;
 
 /// `RmgrTable[].rm_name` for the built-in resource managers.
