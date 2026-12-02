@@ -893,7 +893,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the permission sections of updatable_views.sql, rules.sql, privileges.sql (view/rule cases) match stock in both protocols.
 
 ### P1-119 rewriting system catalogs (VACUUM FULL / CLUSTER pg_class)
-- status: todo
+- status: doing (agent p1-119)
 - deps: P1-113
 - owns: crates/catalog (relmapper writes), crates/storage (pg_filenode.map), crates/query (cluster.rs)
 - do: VACUUM FULL / CLUSTER / REPACK of system catalogs is a silent no-op today (`ponytail:` in cluster.rs) because rewriting `pg_class` moved it to a new file while every catalog reader kept opening `base/<db>/1259` — upstream vacuum.sql's `VACUUM FULL pg_class` then broke every later regression file (44 → 28). Do it like stock: mapped catalogs get their new relfilenode via `pg_filenode.map` (relmapper.c, written at commit), non-mapped catalogs via pg_class.relfilenode, and all catalog readers (bootstrap descs, TOAST lookups, raw pg_class scans) resolve locations through the map/snapshot.
