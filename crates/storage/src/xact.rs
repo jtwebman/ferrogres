@@ -631,6 +631,20 @@ impl Transaction {
         Ok(())
     }
 
+    /// Whether this (sub)transaction, or a committed child of it, made the
+    /// relation's current files (`rd_createSubid` or
+    /// `rd_newRelfilelocatorSubid` equal to the current subtransaction):
+    /// COPY FREEZE's test.
+    pub fn storage_made_here(&self, rel: RelFileLocator) -> bool {
+        let depth = self.nest_level();
+        self.pending_deletes
+            .borrow()
+            .iter()
+            .any(|(p, at_commit, d)| {
+                !at_commit && *d == depth && matches!(p, Pending::Rel(r) if *r == rel)
+            })
+    }
+
     /// Create the init fork of an unlogged relation (`smgrcreate(...,
     /// INIT_FORKNUM)`); it goes with the relation's other files.
     pub fn create_init_fork(&self, rel: RelFileLocator) -> Result<()> {
