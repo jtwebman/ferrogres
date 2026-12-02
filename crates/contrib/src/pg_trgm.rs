@@ -2,7 +2,7 @@
 //! operators. Assumes the C locale (a word is an ASCII alphanumeric run,
 //! lower-casing is ASCII), which is what the server runs with, and signed
 //! `char` (the reference platform; `GetDefaultCharSignedness()`).
-//! The GiST/GIN support functions are stubs: those AMs don't exist yet.
+//! GIN (`TrgmGin`) and GiST (`TrgmGist`) opclass support are at the end.
 
 use errors::{error, sqlstate};
 use types::{Builtin, Datum, Result};
@@ -548,6 +548,391 @@ impl types::gin::GinOpclass for TrgmGin {
             REGEXP_STRATEGY | REGEXP_ICASE_STRATEGY => true,
             s => return Err(bad_strategy(s)),
         })
+    }
+}
+
+// --- gist_trgm_ops (trgm_gist.c) ---
+
+/// `SIGLEN_DEFAULT`.
+pub const GIST_SIGLEN_DEFAULT: usize = 12;
+const TRGM_ARRKEY: u8 = 0x01;
+const TRGM_SIGNKEY: u8 = 0x02;
+const TRGM_ALLISTRUE: u8 = 0x04;
+const DISTANCE_STRATEGY: u16 = 2;
+const WORD_DISTANCE_STRATEGY: u16 = 8;
+const STRICT_WORD_DISTANCE_STRATEGY: u16 = 10;
+
+/// `gist_trgm_ops` with signatures of `siglen` bytes and the session's
+/// similarity thresholds (in [`GIN_LIMIT_GUCS`] order).
+///
+/// ponytail: regular expressions match every key (rechecked), as with
+/// GIN: trgm_regexp.c's NFA isn't ported.
+pub struct TrgmGist {
+    pub limits: [f64; 3],
+    pub siglen: usize,
+}
+
+/// A decoded `TRGM` key.
+enum GKey {
+    Arr(Vec<Trgm>),
+    Sign(Vec<u8>),
+    AllTrue,
+}
+
+fn gkey(d: &Datum) -> GKey {
+    let b = d.as_bytes();
+    if b[0] & TRGM_ARRKEY != 0 {
+        GKey::Arr(
+            b[1..]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| [c[0] as i8, c[1] as i8, c[2] as i8])
+                .collect(),
+        )
+    } else if b[0] & TRGM_ALLISTRUE != 0 {
+        GKey::AllTrue
+    } else {
+        GKey::Sign(b[1..].to_vec())
+    }
+}
+
+fn gdatum(k: &GKey) -> Datum {
+    let mut v = Vec::new();
+    match k {
+        GKey::Arr(a) => {
+            v.push(TRGM_ARRKEY);
+            for t in a {
+                v.extend(t.iter().map(|&c| c as u8));
+            }
+        }
+        GKey::Sign(s) => {
+            v.push(TRGM_SIGNKEY);
+            v.extend_from_slice(s);
+        }
+        GKey::AllTrue => v.push(TRGM_SIGNKEY | TRGM_ALLISTRUE),
+    }
+    Datum::from_bytes(v)
+}
+
+/// `CPTRGM` into an int32 (little-endian).
+fn cptrgm(t: &Trgm) -> u32 {
+    t[0] as u8 as u32 | (t[1] as u8 as u32) << 8 | (t[2] as u8 as u32) << 16
+}
+
+impl TrgmGist {
+    /// `SIGLENBIT`.
+    fn bits(&self) -> usize {
+        self.siglen * 8 - 1
+    }
+    fn hashval(&self, v: u32) -> usize {
+        v as usize % self.bits()
+    }
+    /// `makesign`.
+    fn makesign(&self, a: &[Trgm]) -> Vec<u8> {
+        let mut s = vec![0u8; self.siglen];
+        let last = self.bits();
+        s[last / 8] |= 1 << (last % 8);
+        for t in a {
+            let h = self.hashval(cptrgm(t));
+            s[h / 8] |= 1 << (h % 8);
+        }
+        s
+    }
+    fn getbit(&self, s: &[u8], t: &Trgm) -> bool {
+        let h = self.hashval(cptrgm(t));
+        s[h / 8] >> (h % 8) & 1 != 0
+    }
+    /// `cnt_sml_sign_common`.
+    fn count_sign(&self, q: &[Trgm], s: &[u8]) -> i32 {
+        q.iter().filter(|t| self.getbit(s, t)).count() as i32
+    }
+    fn cache(&self, k: &GKey) -> Option<Vec<u8>> {
+        match k {
+            GKey::Arr(a) => Some(self.makesign(a)),
+            GKey::AllTrue => None,
+            GKey::Sign(s) => Some(s.clone()),
+        }
+    }
+    /// `hemdistcache`.
+    fn hemdist(&self, a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> i32 {
+        let bits = self.bits() as i32;
+        let pop = |s: &[u8]| s.iter().map(|b| b.count_ones() as i32).sum::<i32>();
+        match (a, b) {
+            (None, None) => 0,
+            (None, Some(s)) | (Some(s), None) => bits - pop(s),
+            (Some(x), Some(y)) => x
+                .iter()
+                .zip(y)
+                .map(|(p, q)| (p ^ q).count_ones() as i32)
+                .sum(),
+        }
+    }
+    fn limit(&self, strategy: u16) -> f64 {
+        match strategy {
+            SIMILARITY_STRATEGY => self.limits[0],
+            WORD_SIMILARITY_STRATEGY => self.limits[1],
+            _ => self.limits[2],
+        }
+    }
+}
+
+/// `cnt_sml` with `inexact`.
+fn cnt_sml_inexact(a: &[Trgm], b: &[Trgm], inexact: bool) -> f32 {
+    if !inexact {
+        return cnt_sml(a, b);
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            _ => {
+                i += 1;
+                j += 1;
+                count += 1;
+            }
+        }
+    }
+    calcsml(count, a.len(), count)
+}
+
+/// `trgm_contained_by`.
+fn contained_by(a: &[Trgm], b: &[Trgm]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Greater => j += 1,
+            _ => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    i == a.len()
+}
+
+impl types::gist::GistOpclass for TrgmGist {
+    fn has_compress(&self) -> bool {
+        true
+    }
+    fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
+        if leaf {
+            return Ok(gdatum(&GKey::Arr(sorted_unique(txt(v)))));
+        }
+        if let GKey::Sign(s) = gkey(v)
+            && s.iter().take(self.siglen).all(|&b| b == 0xff)
+        {
+            return Ok(gdatum(&GKey::AllTrue));
+        }
+        Ok(v.clone())
+    }
+    fn union(&self, keys: &[&Datum]) -> Result<Datum> {
+        let mut base = vec![0u8; self.siglen];
+        for k in keys {
+            match gkey(k) {
+                GKey::AllTrue => return Ok(gdatum(&GKey::AllTrue)),
+                GKey::Sign(s) => {
+                    for (b, x) in base.iter_mut().zip(&s) {
+                        *b |= x;
+                    }
+                }
+                GKey::Arr(a) => {
+                    for t in &a {
+                        let h = self.hashval(cptrgm(t));
+                        base[h / 8] |= 1 << (h % 8);
+                    }
+                }
+            }
+        }
+        Ok(gdatum(&GKey::Sign(base)))
+    }
+    fn penalty(&self, orig: &Datum, new: &Datum) -> Result<f32> {
+        let o = gkey(orig);
+        Ok(match gkey(new) {
+            GKey::Arr(a) => {
+                let sign = self.makesign(&a);
+                match o {
+                    GKey::AllTrue => {
+                        let bits = self.bits() as i32;
+                        let pop: i32 = sign.iter().map(|b| b.count_ones() as i32).sum();
+                        (bits - pop) as f32 / (bits + 1) as f32
+                    }
+                    o => self.hemdist(&Some(sign), &self.cache(&o)) as f32,
+                }
+            }
+            n => self.hemdist(&self.cache(&o), &self.cache(&n)) as f32,
+        })
+    }
+    fn picksplit(&self, keys: &[Datum]) -> Result<types::gist::Split> {
+        let n = keys.len();
+        let mut cache: Vec<Option<Vec<u8>>> = vec![None; n + 1];
+        for j in 1..=n {
+            cache[j] = self.cache(&gkey(&keys[j - 1]));
+        }
+        let (mut s1, mut s2, mut waste) = (0usize, 0usize, -1);
+        for k in 1..n {
+            for j in k + 1..=n {
+                let w = self.hemdist(&cache[j], &cache[k]);
+                if w > waste {
+                    waste = w;
+                    s1 = k;
+                    s2 = j;
+                }
+            }
+        }
+        if s1 == 0 || s2 == 0 {
+            s1 = 1;
+            s2 = 2;
+        }
+        let mut ul = cache[s1].clone();
+        let mut ur = cache[s2].clone();
+        let mut cost: Vec<(u16, i32)> = (1..=n)
+            .map(|j| {
+                let a = self.hemdist(&cache[s1], &cache[j]);
+                let b = self.hemdist(&cache[s2], &cache[j]);
+                (j as u16, (a - b).abs())
+            })
+            .collect();
+        types::tsearch::pg_qsort(&mut cost, &mut |a, b| a.1.cmp(&b.1) as i32);
+        let bits = self.bits() as i32;
+        let pop = |s: &[u8]| s.iter().map(|b| b.count_ones() as i32).sum::<i32>();
+        let size = |u: &Option<Vec<u8>>, c: &Option<Vec<u8>>| match (u, c) {
+            (None, None) => 0,
+            (None, Some(s)) | (Some(s), None) => bits - pop(s),
+            (Some(x), Some(y)) => y
+                .iter()
+                .zip(x)
+                .map(|(p, q)| (p ^ q).count_ones() as i32)
+                .sum(),
+        };
+        let add = |u: &mut Option<Vec<u8>>, c: &Option<Vec<u8>>| match (u.as_mut(), c) {
+            (None, _) => {}
+            (Some(s), None) => s.fill(0xff),
+            (Some(s), Some(x)) => {
+                for (a, b) in s.iter_mut().zip(x) {
+                    *a |= b;
+                }
+            }
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for &(j, _) in &cost {
+            let ju = j as usize;
+            if ju == s1 {
+                left.push(j);
+                continue;
+            } else if ju == s2 {
+                right.push(j);
+                continue;
+            }
+            let a = size(&ul, &cache[ju]);
+            let b = size(&ur, &cache[ju]);
+            let d = left.len() as i32 - right.len() as i32;
+            if (a as f64) < b as f64 + -((d * d * d) as f64) * 0.1 {
+                add(&mut ul, &cache[ju]);
+                left.push(j);
+            } else {
+                add(&mut ur, &cache[ju]);
+                right.push(j);
+            }
+        }
+        let d = |u: Option<Vec<u8>>| gdatum(&u.map_or(GKey::AllTrue, GKey::Sign));
+        Ok(types::gist::Split {
+            left,
+            right,
+            ldatum: d(ul),
+            rdatum: d(ur),
+        })
+    }
+    fn same(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        Ok(match (gkey(a), gkey(b)) {
+            (GKey::AllTrue, GKey::AllTrue) => true,
+            (GKey::AllTrue, _) | (GKey::Sign(_), GKey::AllTrue) => false,
+            (GKey::Sign(x), GKey::Sign(y)) => x[..self.siglen] == y[..self.siglen],
+            (GKey::Arr(x), GKey::Arr(y)) => x == y,
+            _ => false,
+        })
+    }
+    fn consistent(
+        &self,
+        key: &Datum,
+        query: &Datum,
+        strategy: u16,
+        _subtype: u32,
+        leaf: bool,
+    ) -> Result<(bool, bool)> {
+        let k = gkey(key);
+        let q = txt(query);
+        Ok(match strategy {
+            SIMILARITY_STRATEGY | WORD_SIMILARITY_STRATEGY | STRICT_WORD_SIMILARITY_STRATEGY => {
+                let recheck = strategy != SIMILARITY_STRATEGY;
+                let qtrg = sorted_unique(q);
+                let limit = self.limit(strategy);
+                let r = match &k {
+                    GKey::Arr(a) if leaf => cnt_sml_inexact(&qtrg, a, recheck) as f64 >= limit,
+                    GKey::AllTrue => true,
+                    GKey::Sign(s) => {
+                        let len = qtrg.len();
+                        len != 0 && self.count_sign(&qtrg, s) as f64 / len as f64 >= limit
+                    }
+                    GKey::Arr(a) => cnt_sml_inexact(&qtrg, a, recheck) as f64 >= limit,
+                };
+                (r, recheck)
+            }
+            LIKE_STRATEGY | ILIKE_STRATEGY | EQUAL_STRATEGY => {
+                let qtrg = if strategy == EQUAL_STRATEGY {
+                    sorted_unique(q)
+                } else {
+                    wildcard_trgm(q)
+                };
+                let r = match &k {
+                    GKey::Arr(a) => contained_by(&qtrg, a),
+                    GKey::AllTrue => true,
+                    GKey::Sign(s) => qtrg.iter().all(|t| self.getbit(s, t)),
+                };
+                (r, true)
+            }
+            REGEXP_STRATEGY | REGEXP_ICASE_STRATEGY => (true, true),
+            s => return Err(bad_strategy(s)),
+        })
+    }
+    fn has_distance(&self) -> bool {
+        true
+    }
+    fn distance(
+        &self,
+        key: &Datum,
+        query: &Datum,
+        strategy: u16,
+        _subtype: u32,
+        leaf: bool,
+    ) -> Result<(f64, bool)> {
+        let qtrg = sorted_unique(txt(query));
+        match strategy {
+            DISTANCE_STRATEGY | WORD_DISTANCE_STRATEGY | STRICT_WORD_DISTANCE_STRATEGY => {
+                let recheck = strategy != DISTANCE_STRATEGY;
+                let k = gkey(key);
+                let d = match &k {
+                    GKey::Arr(a) if leaf => 1.0 - cnt_sml_inexact(&qtrg, a, recheck) as f64,
+                    GKey::AllTrue => 0.0,
+                    GKey::Sign(s) => {
+                        let len = qtrg.len();
+                        if len == 0 {
+                            -1.0
+                        } else {
+                            1.0 - self.count_sign(&qtrg, s) as f64 / len as f64
+                        }
+                    }
+                    GKey::Arr(a) => 1.0 - cnt_sml_inexact(&qtrg, a, recheck) as f64,
+                };
+                Ok((d, recheck))
+            }
+            s => Err(bad_strategy(s)),
+        }
     }
 }
 

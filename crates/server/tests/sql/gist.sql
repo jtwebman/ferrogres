@@ -191,7 +191,54 @@ reset enable_seqscan;
 reset enable_bitmapscan;
 insert into gt select i, to_tsvector('simple', 'n' || i), 'n1'::tsquery from generate_series(1, 2000) i;
 select count(*) from gt where v @@ 'n15';
+create index gt_v2 on gt using gist (v tsvector_ops (siglen = 16));
+create index gt_v3 on gt using gist (v tsvector_ops (siglen = 0));
+create index gt_v3 on gt using gist (v tsvector_ops (siglen = 2048));
+create index gt_v3 on gt using gist (v tsvector_ops (foo = 1));
+create index gt_v3 on gt using gist (q tsquery_ops (siglen = 1));
+select pg_get_indexdef('gt_v2'::regclass);
+select attname, attoptions from pg_attribute where attrelid = 'gt_v2'::regclass;
+drop index gt_v, gt_q;
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+select count(*) from gt where v @@ 'w5 & x3';
+select id from gt where v @@ 'y1234 | n77' order by id;
+reset enable_seqscan;
+reset enable_bitmapscan;
 drop table gi, gt;
+
+-- pg_trgm's gist_trgm_ops
+create extension pg_trgm;
+create table gw (id int4, t text) with (autovacuum_enabled = off);
+insert into gw select i, 'word' || (i % 300) || ' other' || (i % 17) || ' x' || md5(i::text)
+  from generate_series(1, 3000) i;
+create index gw_t on gw using gist (t gist_trgm_ops);
+vacuum gw;
+explain (costs off) select id from gw where t % 'word12 other3';
+select count(*) from gw where t % 'word12 other3';
+select count(*) from gw where t like '%rd12 oth%';
+select count(*) from gw where t ilike '%RD12 OTH%';
+select count(*) from gw where t = 'word1 other1 xc4ca4238a0b923820dcc509a6f75849b';
+select count(*) from gw where 'word12' <% t;
+select count(*) from gw where 'word12' <<% t;
+select count(*) from gw where t ~ 'word2[0-9] ';
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select id, t <-> 'word77 other7' as d from gw order by t <-> 'word77 other7' limit 5;
+select id, t <-> 'word77 other7' as d from gw order by t <-> 'word77 other7', id limit 5;
+select t <-> 'word77 other7' as d from gw order by t <-> 'word77 other7' limit 5;
+select id from gw where t like '%word299 other%' order by id;
+reset enable_seqscan;
+reset enable_bitmapscan;
+create index gw_t2 on gw using gist (t gist_trgm_ops (siglen = 64));
+select pg_get_indexdef('gw_t2'::regclass);
+drop index gw_t;
+set enable_seqscan = off;
+select count(*) from gw where t % 'word12 other3';
+select count(*) from gw where t like '%rd12 oth%';
+reset enable_seqscan;
+drop table gw;
+drop extension pg_trgm;
 
 -- what GiST can't do, and options
 create unique index on gp using gist (p);

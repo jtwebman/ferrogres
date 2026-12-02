@@ -1463,10 +1463,15 @@ fn get_indexdef_worker(
                     generate_collation_name(cat, io.sp, indcoll)
                 );
             }
-            // get_opclass_name
+            // get_opclass_name (always, with options)
             let opc = idx.indclass[keyno];
+            let attopts = cat
+                .columns(indexrelid)
+                .get(keyno)
+                .and_then(|a| a.attoptions.clone())
+                .filter(|o| !o.is_empty());
             if let Some(oc) = cat.opclass(opc)
-                && cat.default_opclass(keytype, oc.opcmethod)? != Some(opc)
+                && (attopts.is_some() || cat.default_opclass(keytype, oc.opcmethod)? != Some(opc))
             {
                 if oc.opcnamespace == PG_CATALOG_NSP || io.sp.path.contains(&oc.opcnamespace) {
                     let _ = write!(buf, " {}", quote(&oc.opcname));
@@ -1476,6 +1481,9 @@ fn get_indexdef_worker(
                         .map_or("", |n| n.nspname.as_str());
                     let _ = write!(buf, " {}.{}", quote(n), quote(&oc.opcname));
                 }
+            }
+            if let Some(o) = &attopts {
+                let _ = write!(buf, " ({})", flatten_reloptions(o));
             }
             // amcanorder: btree only here
             if am.amname == "btree" {
@@ -1520,9 +1528,8 @@ fn flatten_reloptions(opts: &[String]) -> String {
     opts.iter()
         .map(|o| {
             let (k, v) = o.split_once('=').unwrap_or((o, ""));
-            let simple = !v.is_empty()
-                && v.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+            // get_reloptions: bare only when quote_identifier leaves it
+            let simple = quote(v) == v;
             let mut s = format!("{}=", quote(k));
             if simple {
                 s.push_str(v);

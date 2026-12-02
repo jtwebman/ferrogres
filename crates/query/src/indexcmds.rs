@@ -555,6 +555,7 @@ pub(crate) fn define_index_with(
     // ComputeIndexAttrs
     let mut columns = Vec::new();
     let mut exclop: Vec<Oid> = Vec::new();
+    let mut attoptions: Vec<String> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
     for (i, elem) in all.iter().enumerate() {
         let iskey = i < nkey;
@@ -767,10 +768,11 @@ pub(crate) fn define_index_with(
                 _ => {}
             }
             if !elem.opclassopts.is_empty() {
-                return Err(not_supported("operator class options"));
+                attoptions = opclass_options(cx, opclass, &elem.opclassopts)?;
             }
         }
         // ConstructTupleDescriptor
+        let attoptions = std::mem::take(&mut attoptions);
         let mut col = match &heap_att {
             Some(a) => IndexColumn {
                 attnum,
@@ -785,6 +787,7 @@ pub(crate) fn define_index_with(
                 collation,
                 opclass,
                 option,
+                attoptions: attoptions.clone(),
             },
             None => IndexColumn {
                 attnum: 0,
@@ -799,6 +802,7 @@ pub(crate) fn define_index_with(
                 collation,
                 opclass,
                 option,
+                attoptions,
             },
         };
         // keytype ANYELEMENT of an ANYARRAY opclass: the element type
@@ -910,6 +914,47 @@ pub(crate) fn define_index_with(
     };
     let (snap, _) = create_index_tree(ctx, cat, def, rv.inh)?;
     Ok(Some(snap))
+}
+
+/// `index_opclass_options`: operator class options checked against the
+/// opclass's options proc (support 10), as `attoptions`.
+fn opclass_options(cx: &Cx, opclass: Oid, defs: &[ast::DefElem]) -> Result<Vec<String>> {
+    let cat = cx.cat;
+    let o = cat.opclass(opclass).unwrap();
+    let (f, t) = (o.opcfamily, o.opcintype);
+    let proc = cat
+        .amproc(f, t, t, 10)
+        .and_then(|p| cat.proc(p.amproc))
+        .map(|p| p.prosrc.clone());
+    let Some(proc) = proc else {
+        // generate_opclass_name
+        let name = if o.opcnamespace == catalog::PG_CATALOG_NAMESPACE
+            || cx.sp.path.contains(&o.opcnamespace)
+        {
+            guc::quote_identifier(&o.opcname, false)
+        } else {
+            let n = cat
+                .namespace(o.opcnamespace)
+                .map_or("", |n| n.nspname.as_str());
+            format!(
+                "{}.{}",
+                guc::quote_identifier(n, false),
+                guc::quote_identifier(&o.opcname, false)
+            )
+        };
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "operator class %s has no options", name
+        ));
+    };
+    // gtsvector_options, gtrgm_options: siglen up to GISTMaxIndexKeySize
+    let kind = match proc.as_str() {
+        "gtsvector_options" | "gtrgm_options" => {
+            |n: &str| (n == "siglen").then_some((b'i', 1.0, 2024.0))
+        }
+        _ => |_: &str| None,
+    };
+    crate::utility::reloptions_for(&[], defs, false, kind)
 }
 
 /// ComputeIndexAttrs' exclusion operator of key column `i` (of `nkey`):
@@ -1282,6 +1327,7 @@ fn clone_index(
             collation: if key { pind.indcollation[i] } else { 0 },
             opclass: if key { pind.indclass[i] } else { 0 },
             option: if key { pind.indoption[i] } else { 0 },
+            attoptions: pa.attoptions.clone().unwrap_or_default(),
         });
     }
     let pcon = cat

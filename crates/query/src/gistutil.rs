@@ -77,12 +77,18 @@ pub(crate) fn range_type(cat: &CatalogSnapshot, rng: Oid) -> Result<RangeType> {
 }
 
 /// The support functions of opclass `opclass` on values of type `valtype`
-/// (the heap column's or expression's type).
+/// (the heap column's or expression's type), with the column's opclass
+/// options (`attoptions`).
 pub(crate) fn column_opclass(
     cat: &CatalogSnapshot,
     opclass: Oid,
     valtype: Oid,
+    attoptions: &[String],
+    limits: [f64; 3],
 ) -> Result<Arc<dyn GistOpclass>> {
+    let siglen = attoptions
+        .iter()
+        .find_map(|o| o.strip_prefix("siglen=")?.parse::<usize>().ok());
     let o = cat
         .opclass(opclass)
         .ok_or_else(|| lookup_failed("opclass", opclass))?;
@@ -92,7 +98,21 @@ pub(crate) fn column_opclass(
         .and_then(|p| cat.proc(p.amproc))
         .ok_or_else(|| unsupported(&o.opcname))?;
     let vt = cat.base_type(valtype);
+    if p.probin.as_deref().map(contrib::library_stem) == Some("pg_trgm") {
+        if p.prosrc != "gtrgm_consistent" {
+            return Err(unsupported(&o.opcname));
+        }
+        return Ok(Arc::new(contrib::TrgmGist {
+            limits,
+            siglen: siglen.unwrap_or(contrib::TRGM_GIST_SIGLEN_DEFAULT),
+        }));
+    }
     Ok(match p.prosrc.as_str() {
+        "gtsvector_consistent" | "gtsvector_consistent_oldsig" => {
+            Arc::new(types::gist::TsvectorOps {
+                siglen: siglen.unwrap_or(types::gist::SIGLEN_DEFAULT),
+            })
+        }
         "range_gist_consistent" => Arc::new(RangeOps {
             t: range_type(cat, vt)?,
             multi: false,
@@ -124,11 +144,21 @@ fn value_types(cat: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>> {
         .collect())
 }
 
-/// `initGISTstate`.
+/// `initGISTstate` (pg_trgm's thresholds at their boot values).
 pub(crate) fn gist_index(
     cat: &CatalogSnapshot,
     c: &storage::Cluster,
     index: Oid,
+) -> Result<GistIndex> {
+    gist_index_limits(cat, c, index, crate::ginutil::trgm_limits(None))
+}
+
+/// `initGISTstate` with the session's pg_trgm thresholds.
+fn gist_index_limits(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+    limits: [f64; 3],
 ) -> Result<GistIndex> {
     let rel = cat
         .rel(index)
@@ -139,8 +169,13 @@ pub(crate) fn gist_index(
     let nkey = ind.indnkeyatts as usize;
     let vt = value_types(cat, index)?;
     let mut ops = Vec::with_capacity(nkey);
+    let cols = cat.columns(index);
     for (i, &t) in vt.iter().enumerate() {
-        ops.push(column_opclass(cat, ind.indclass[i], t)?);
+        let opts = cols
+            .get(i)
+            .and_then(|a| a.attoptions.as_deref())
+            .unwrap_or(&[]);
+        ops.push(column_opclass(cat, ind.indclass[i], t, opts, limits)?);
     }
     Ok(GistIndex {
         loc: cat.locator(c, index)?,
@@ -216,7 +251,12 @@ fn amop_of(cat: &CatalogSnapshot, opno: Oid, fam: Oid, purpose: u8) -> Result<(u
 impl GistKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<GistKeys> {
         let cat = cx.io.cat;
-        let ix = gist_index(cat, cx.cluster, spec.indexid)?;
+        let ix = gist_index_limits(
+            cat,
+            cx.cluster,
+            spec.indexid,
+            crate::ginutil::trgm_limits(Some(&cx.io)),
+        )?;
         let ind = cat.index(spec.indexid).unwrap();
         let fam = |col: usize| {
             cat.opclass(ind.indclass[col - 1])

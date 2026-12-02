@@ -42,6 +42,8 @@ pub struct IndexColumn {
     pub opclass: Oid,
     /// `indoption` bits (key columns).
     pub option: i16,
+    /// Operator class options (`attoptions`, `name=value`).
+    pub attoptions: Vec<String>,
 }
 
 /// CREATE INDEX, resolved by the analyzer.
@@ -143,7 +145,11 @@ impl CatalogSnapshot {
                     hasdef: false,
                     generated: 0,
                     collation: c.collation,
-                    options: None,
+                    options: if c.attoptions.is_empty() {
+                        None
+                    } else {
+                        text_array(&c.attoptions)
+                    },
                     islocal: true,
                     inhcount: 0,
                 },

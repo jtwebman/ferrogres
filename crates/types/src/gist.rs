@@ -1,7 +1,8 @@
 //! GiST operator class support functions (consistent, union, compress,
 //! penalty, picksplit, same, distance, fetch, sortsupport) of the
 //! built-in opclasses: box/point/polygon/circle (src/backend/access/gist/
-//! gistproc.c) and range/multirange (utils/adt/rangetypes_gist.c). Their
+//! gistproc.c), range/multirange (utils/adt/rangetypes_gist.c), inet
+//! (network_gist.c), tsvector/tsquery (tsgistidx.c, tsquery_gist.c). Their
 //! C signatures pass `GISTENTRY`/`GIST_SPLITVEC` pointers, so they are a
 //! trait here; `storage::gist` calls them.
 //!
