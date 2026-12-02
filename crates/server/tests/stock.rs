@@ -730,6 +730,44 @@ fn secbarrier() {
     }
 }
 
+/// `sql/onconflict_views.sql` (P1-106: INSERT .. ON CONFLICT through
+/// auto-updatable views checks the existing row against the view's quals;
+/// Describe of EXECUTE) through `difftest`, simple and extended protocol.
+#[test]
+fn onconflict_views() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/onconflict_views.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "onconflict_views.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
 /// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
 /// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through

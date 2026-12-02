@@ -1417,6 +1417,9 @@ pub struct WithCheckOption {
     pub relname: String,
     pub qual: Option<Expr>,
     pub cascaded: bool,
+    /// `WCO_VIEW_CONFLICT_CHECK`: ON CONFLICT DO SELECT/UPDATE's existing
+    /// row must satisfy `qual` (else a plain `WCO_VIEW_CHECK`).
+    pub conflict: bool,
 }
 
 /// One WHEN clause of MERGE (`MergeAction`). `target_list`: UPDATE's
@@ -1511,6 +1514,12 @@ impl Query {
             out.extend(a.target_list.iter().map(|t| &t.expr));
         }
         out.extend(&self.having_qual);
+        if let Some(oc) = &self.on_conflict {
+            out.extend(oc.arbiter_elems.iter().map(|e| &e.expr));
+            out.extend(&oc.arbiter_where);
+            out.extend(oc.set.iter().map(|s| &s.1));
+            out.extend(&oc.where_clause);
+        }
         out.extend(&self.limit_offset);
         out.extend(&self.limit_count);
         for w in &self.window_clause {
@@ -1558,6 +1567,12 @@ impl Query {
             out.extend(a.target_list.iter_mut().map(|t| &mut t.expr));
         }
         out.extend(&mut self.having_qual);
+        if let Some(oc) = &mut self.on_conflict {
+            out.extend(oc.arbiter_elems.iter_mut().map(|e| &mut e.expr));
+            out.extend(&mut oc.arbiter_where);
+            out.extend(oc.set.iter_mut().map(|s| &mut s.1));
+            out.extend(&mut oc.where_clause);
+        }
         out.extend(&mut self.limit_offset);
         out.extend(&mut self.limit_count);
         for w in &mut self.window_clause {

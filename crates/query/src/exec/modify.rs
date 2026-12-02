@@ -529,6 +529,8 @@ struct Conflict<'p> {
     /// The columns SET assigns (UPDATE OF triggers).
     set_cols: Vec<bool>,
     where_clause: Option<ExprState>,
+    /// `WCO_VIEW_CONFLICT_CHECK`s, innermost view first.
+    view_checks: Vec<(String, ExprState)>,
 }
 
 fn conflict_target<'p>(
@@ -536,6 +538,7 @@ fn conflict_target<'p>(
     plan: &'p OnConflictPlan,
     main: &Target,
     rti: usize,
+    wcos: &[crate::nodes::WithCheckOption],
 ) -> Result<Conflict<'p>> {
     let cat = cx.io.cat;
     let attrs = main.attrs;
@@ -571,8 +574,14 @@ fn conflict_target<'p>(
             })
             .collect()
     };
+    let view_checks = (wcos.iter())
+        .filter(|w| w.conflict)
+        .filter_map(|w| Some((w.relname.clone(), w.qual.as_ref()?)))
+        .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
+        .collect::<Result<_>>()?;
     Ok(Conflict {
         plan,
+        view_checks,
         arbiters,
         set: plan
             .set
@@ -590,6 +599,26 @@ fn conflict_target<'p>(
     })
 }
 
+/// `ExecWithCheckOptions(WCO_VIEW_CONFLICT_CHECK)`: the existing row must
+/// be visible through each view the INSERT went through.
+fn conflict_view_check(cx: &ExecCx, c: &Conflict, old: &Row, excluded: &Row) -> Result<()> {
+    if c.view_checks.is_empty() {
+        return Ok(());
+    }
+    let mut both = old.clone();
+    both.extend(excluded.iter().cloned());
+    for (view, e) in &c.view_checks {
+        if !e.eval(&both, cx, None)?.is_some_and(|v| v.as_bool()) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "conflicting row is not visible through view \"%s\"",
+                view.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `ExecOnConflictSelect`: the existing row, if the WHERE condition holds.
 fn select_row(
     cx: &ExecCx,
@@ -604,6 +633,7 @@ fn select_row(
     for (i, v) in old.iter_mut().enumerate().skip(natts) {
         *v = t.attrs[i].missing_value();
     }
+    conflict_view_check(cx, c, &old, excluded)?;
     let mut both = old.clone();
     both.extend(excluded.iter().cloned());
     if let Some(w) = &c.where_clause
@@ -662,6 +692,7 @@ fn on_conflict_update(
     for (i, v) in old.iter_mut().enumerate().skip(natts) {
         *v = t.attrs[i].missing_value();
     }
+    conflict_view_check(cx, c, &old, excluded)?;
     let mut both = old.clone();
     both.extend(excluded.iter().cloned());
     if let Some(w) = &c.where_clause
@@ -846,6 +877,7 @@ pub(crate) fn run_into(
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<_>>()?;
     let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter(|w| !w.conflict)
         .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
         .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;
@@ -878,7 +910,7 @@ pub(crate) fn run_into(
     }
     let conflict = match on_conflict {
         Some(oc) if *operation == CmdType::Insert && !partitioned => {
-            Some(conflict_target(cx, oc, &main, *rti)?)
+            Some(conflict_target(cx, oc, &main, *rti, wcos)?)
         }
         _ => None,
     };
@@ -897,7 +929,7 @@ pub(crate) fn run_into(
             }
             ensure_target(cx, &mut others, *relid, leaf, *operation)?;
             let t = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
-            leaf_conflicts.push((leaf, conflict_target(cx, oc, &t, *rti)?));
+            leaf_conflicts.push((leaf, conflict_target(cx, oc, &t, *rti, wcos)?));
         }
     }
     // fireBSTriggers
@@ -1550,6 +1582,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         .map(|e| compile(cat, e, &layout))
         .collect::<Result<_>>()?;
     let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter(|w| !w.conflict)
         .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
         .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;

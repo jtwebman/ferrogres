@@ -1642,7 +1642,25 @@ impl Session {
         if target == Target::Statement {
             B::ParameterDescription(p.param_types.clone()).encode(out);
         }
-        match &p.result {
+        // UtilityTupleDescriptor of EXECUTE: the prepared statement's own.
+        let result = match p.stmt.as_deref().map(|r| &r.stmt) {
+            Some(Stmt::Execute(e)) => self
+                .query
+                .prepared
+                .borrow()
+                .get(&e.name)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_PSTATEMENT,
+                        "prepared statement \"%s\" does not exist",
+                        e.name.as_str()
+                    )
+                })?
+                .result
+                .clone(),
+            _ => p.result.clone(),
+        };
+        match &result {
             Some(cols) => row_description(cols, &formats).encode(out),
             None => B::NoData.encode(out),
         }
