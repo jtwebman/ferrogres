@@ -32,6 +32,23 @@ select a, length(b) from before_t order by a;
 select f_before() = 'body ' || repeat('of a long function ', 200), f_after();
 select obj_description('before_t'::regclass, 'pg_class'), obj_description('after_t'::regclass, 'pg_class');
 select datname from pg_database where datname in ('postgres', 'template1') order by 1;
+-- inside a transaction block: the transaction sees the new files at once,
+-- a rollback forgets them
+begin;
+cluster pg_class using pg_class_oid_index;
+cluster pg_proc using pg_proc_oid_index;
+create table in_xact (a text);
+insert into in_xact select string_agg(md5(g::text), '') from generate_series(1, 300) g;
+select length(a) from in_xact;
+select relname from pg_class where relname = 'in_xact';
+select f_before() = 'body ' || repeat('of a long function ', 200);
+rollback;
+select relname from pg_class where relname = 'in_xact';
+select f_before() = 'body ' || repeat('of a long function ', 200);
+begin;
+savepoint s;
+cluster pg_class using pg_class_oid_index;
+rollback;
 \i catalog_rewrite_check.sql
 -- a new session
 \c postgres

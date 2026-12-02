@@ -4507,3 +4507,77 @@ fn we_recover_stock_wal() {
     assert!(!got.contains("ERROR"), "{got}");
     assert!(want == got, "{}", first_diff(&want, &got));
 }
+
+/// P1-119: `sql/catalog_rewrite.sql` (VACUUM FULL / CLUSTER of mapped and
+/// non-mapped system catalogs, then DDL and queries in the same and in a
+/// new session) on stock and on two ferrogres folders, which are then
+/// SIGKILLed with `pg_filenode.map` put back as initdb left it: only
+/// replaying our `XLOG_RELMAP_UPDATE` records finds the catalogs' new
+/// files. Stock recovers one folder, we recover the other (then shut down
+/// cleanly and stock opens it without recovery); all see what stock sees.
+#[test]
+fn catalog_rewrite() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let mut ours2 = Server::start(&bin, false, next_tag());
+    let maps = |s: &Server| -> Vec<(PathBuf, Vec<u8>)> {
+        (["global", "base/5"].iter())
+            .map(|d| {
+                let p = s.dir.join("data").join(d).join("pg_filenode.map");
+                let b = std::fs::read(&p).unwrap();
+                (p, b)
+            })
+            .collect()
+    };
+    let initdb_maps = [maps(&ours), maps(&ours2)];
+    let want = stock.psql(&["-f", "catalog_rewrite.sql"]);
+    assert_eq!(want.matches("ERROR").count(), 1, "{want}");
+    for s in [&ours, &ours2] {
+        let got = s.psql(&["-f", "catalog_rewrite.sql"]);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
+    for (old, new) in initdb_maps[0].iter().zip(maps(&ours)) {
+        assert!(old.1 != new.1, "{} unchanged", new.0.display());
+    }
+    // Without stock's warnings about our catalog indexes (and their LINE
+    // and caret lines).
+    let check = |s: &Server| -> String {
+        let mut out = String::new();
+        let mut skipping = false;
+        for l in s.psql(&["-f", "catalog_rewrite_check.sql"]).lines() {
+            skipping = l.contains("despite IgnoreSystemIndexes")
+                || (skipping && (l.starts_with("LINE ") || l.trim() == "^"));
+            if !skipping {
+                out += l;
+                out += "\n";
+            }
+        }
+        out
+    };
+    let want = check(&stock);
+    for (s, m) in [(&mut ours, &initdb_maps[0]), (&mut ours2, &initdb_maps[1])] {
+        let mut child = s.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        for (p, b) in m {
+            std::fs::write(p, b).unwrap();
+        }
+    }
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    restart(&bin, &mut ours2, false);
+    let got = check(&ours2);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut ours2);
+    start_stock_on(&bin, &ours2);
+    let log = std::fs::read_to_string(ours2.dir.join("log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+    let got = check(&ours2);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}

@@ -838,6 +838,9 @@ impl Transaction {
 
     /// `AtEOXact_RelationMap` at commit: write the changed maps, then keep
     /// their new files whatever happens next (`RelationPreserveStorage`).
+    // ponytail: rewritten rows carry our xid (stock's rewriteheap keeps
+    // their xmin), so a crash between the map write and the commit record
+    // leaves the new files' rows invisible; keep tuple headers in rewrites.
     fn write_relmaps(&self, xid: TransactionId) -> Result<()> {
         let mine = self.cluster.take_pending_relmap(xid);
         let mut dbs: Vec<Option<Db>> = Vec::new();
