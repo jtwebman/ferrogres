@@ -3407,3 +3407,34 @@ fn nulled_virtual() {
         );
     }
 }
+
+/// `sql/returning.sql` (upstream's returning.sql: RETURNING, and its OLD and
+/// NEW rows through plain tables, views, rules, triggers and partitions)
+/// through `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn returning() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/returning.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "returning.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

@@ -145,6 +145,8 @@ impl<'a, 'b> Dp<'a, 'b> {
                     _ => None,
                 })
                 .collect(),
+            ret_old: q.returning_old_alias.clone(),
+            ret_new: q.returning_new_alias.clone(),
         }
     }
 
@@ -157,7 +159,12 @@ impl<'a, 'b> Dp<'a, 'b> {
             return None;
         }
         let ns = &self.ns[n - 1 - lev];
-        let refname = ns.names[v.varno - 1].clone();
+        // might be returning old/new column value
+        let refname = match v.varreturningtype {
+            ReturningType::Old => ns.ret_old.clone(),
+            ReturningType::New => ns.ret_new.clone(),
+            ReturningType::Default => ns.names[v.varno - 1].clone(),
+        };
         let attname: Option<String> = match v.varattno {
             0 => None,
             a if a > 0 => Some(
@@ -175,7 +182,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                     .to_string(),
             ),
         };
-        let mut need_prefix = self.varprefix || attname.is_none();
+        let mut need_prefix = self.varprefix
+            || attname.is_none()
+            || v.varreturningtype != ReturningType::Default;
         if self.var_in_order_by
             && !self.in_group_by
             && !need_prefix
@@ -298,6 +307,21 @@ impl<'a, 'b> Dp<'a, 'b> {
             return;
         }
         self.keyword(" RETURNING", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+        // WITH (OLD/NEW) options, if they're not the defaults
+        let mut with = Vec::new();
+        for (what, alias, default) in [
+            ("OLD", &q.returning_old_alias, "old"),
+            ("NEW", &q.returning_new_alias, "new"),
+        ] {
+            if let Some(a) = alias
+                && a != default
+            {
+                with.push(format!("{what} AS {}", quote(a)));
+            }
+        }
+        if !with.is_empty() {
+            let _ = write!(self.buf, " WITH ({})", with.join(", "));
+        }
         let tl = q.returning_list.clone();
         self.target_list_def(&tl);
     }
@@ -1548,8 +1572,8 @@ pub(crate) fn get_ruledef(io: &IoCx, ruleoid: Oid, pretty: Pretty) -> Result<Opt
             d.buf.clear();
             buf.push_str(&d.relation_name(rule.ev_class));
         } else {
-            let nsp = d.nsp_name(r.relnamespace);
-            buf.push_str(&quote_qualified(Some(nsp), &r.relname));
+            let nsp = d.temp_nsp_name(r.relnamespace);
+            buf.push_str(&quote_qualified(Some(&nsp), &r.relname));
         }
     }
     // a NOTHING action: just OLD and NEW

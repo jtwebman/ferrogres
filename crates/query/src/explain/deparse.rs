@@ -381,16 +381,19 @@ impl<'a> Ex<'a> {
         }
     }
 
-    fn var(
-        &self,
-        buf: &mut String,
-        varno: usize,
-        attno: i16,
-        ctx: &'a Plan,
-        lvl: usize,
-        prefix: bool,
-    ) {
-        match self.resolve(varno, attno, ctx, lvl) {
+    fn var(&self, buf: &mut String, v: &Var, ctx: &'a Plan, lvl: usize, prefix: bool) {
+        let (varno, attno) = (v.varno, v.varattno);
+        // RETURNING old.col / new.col: the target's column, by the alias
+        let alias = match v.varreturningtype {
+            ReturningType::Default => None,
+            ReturningType::Old => Some(&self.ret_alias[0]),
+            ReturningType::New => Some(&self.ret_alias[1]),
+        };
+        let def = match alias {
+            Some(_) => Def::Rte(lvl, varno),
+            None => self.resolve(varno, attno, ctx, lvl),
+        };
+        match def {
             // get_variable: a reference to a child's computed output
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
@@ -414,11 +417,14 @@ impl<'a> Ex<'a> {
                     .levels
                     .get(lvl)
                     .and_then(|l| l.rtes.get(varno.wrapping_sub(1)));
-                let refname = self
-                    .names
-                    .get(&(lvl, varno))
-                    .cloned()
-                    .or_else(|| rte.and_then(|r| r.refname.clone()));
+                let refname = match alias {
+                    Some(a) => Some(a.clone()),
+                    None => self
+                        .names
+                        .get(&(lvl, varno))
+                        .cloned()
+                        .or_else(|| rte.and_then(|r| r.refname.clone())),
+                };
                 let attname = match attno {
                     0 => None,
                     a if a < 0 => Some(
@@ -439,7 +445,7 @@ impl<'a> Ex<'a> {
                     ),
                 };
                 if let Some(r) = &refname
-                    && (prefix || attname.is_none())
+                    && (prefix || attname.is_none() || alias.is_some())
                 {
                     buf.push_str(&quote(r));
                     buf.push('.');
@@ -695,7 +701,7 @@ impl<'a> Ex<'a> {
         showimplicit: bool,
     ) {
         match e {
-            Expr::Var(v) => self.var(buf, v.varno, v.varattno, ctx, lvl, prefix),
+            Expr::Var(v) => self.var(buf, v, ctx, lvl, prefix),
             Expr::Const(c) => self.constant(buf, c, 0),
             Expr::Param(p) => {
                 if p.paramkind == ParamKind::Exec
@@ -806,6 +812,7 @@ impl<'a> Ex<'a> {
                     self.coercion(buf, &r.arg, r.resulttype, r.resulttypmod, ctx, lvl, prefix);
                 }
             }
+            Expr::Returning(r) => self.expr(buf, &r.retexpr, ctx, lvl, prefix, showimplicit),
             Expr::Collate(c) => {
                 buf.push('(');
                 self.expr(buf, &c.arg, ctx, lvl, prefix, showimplicit);

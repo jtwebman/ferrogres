@@ -396,6 +396,32 @@ fn replace_vars_from_tlist(
     }
 }
 
+/// What a RETURNING OLD/NEW Var `v` (`d` levels up) becomes when replaced
+/// by `e` (`ReplaceVarFromTargetList`): `e`'s references to `result_rel`
+/// read the same OLD/NEW row, and anything but a plain column of it is NULL
+/// when that row doesn't exist.
+fn with_returning(mut e: Expr, v: &Var, result_rel: usize, d: u32) -> Expr {
+    if v.varreturningtype == ReturningType::Default {
+        return e;
+    }
+    map_vars(&mut e, d, &mut |x, dd| {
+        (x.varno == result_rel && x.varlevelsup == dd).then(|| {
+            Expr::Var(Var {
+                varreturningtype: v.varreturningtype,
+                ..x.clone()
+            })
+        })
+    });
+    if !matches!(&e, Expr::Var(x) if x.varno == result_rel && x.varlevelsup == d) {
+        e = Expr::Returning(Box::new(ReturningExpr {
+            retlevelsup: d,
+            retold: v.varreturningtype == ReturningType::Old,
+            retexpr: e,
+        }));
+    }
+    e
+}
+
 /// `CopyAndAddInvertedQual`: `qual IS NOT TRUE` over `q`'s own target
 /// list (NEW) and target (OLD), ANDed into its WHERE.
 fn add_inverted_qual(q: &mut Query, qual: &Expr, rti: usize) {
@@ -619,6 +645,7 @@ fn rewrite_rule_action(
         }
         *returning = true;
         let mut ret = q.returning_list.clone();
+        let rr = action.result_relation;
         let mut missing = None;
         for t in &mut ret {
             map_vars(&mut t.expr, 0, &mut |v, d| {
@@ -626,7 +653,7 @@ fn rewrite_rule_action(
                     return None;
                 }
                 match action.returning_list.iter().find(|r| r.resno == v.varattno) {
-                    Some(r) => Some(level_copy(&r.expr, d)),
+                    Some(r) => Some(with_returning(level_copy(&r.expr, d), v, rr, d)),
                     None => {
                         missing.get_or_insert(v.varattno);
                         None
@@ -641,6 +668,9 @@ fn rewrite_rule_action(
             ));
         }
         action.returning_list = ret;
+        // the triggering query's names for OLD and NEW
+        action.returning_old_alias = q.returning_old_alias.clone();
+        action.returning_new_alias = q.returning_new_alias.clone();
     }
     complete_target_list(cat, sp, &mut action)?;
     Ok(action)
@@ -1096,7 +1126,7 @@ fn rewrite_target_view(
             return None;
         }
         Some(match exprs.get((v.varattno as usize).wrapping_sub(1)) {
-            Some(e) if v.varattno > 0 => level_copy(e, d),
+            Some(e) if v.varattno > 0 => with_returning(level_copy(e, d), v, new, d),
             _ => Expr::Var(Var {
                 varno: new,
                 ..v.clone()
@@ -1437,6 +1467,7 @@ fn row_templates(cat: &CatalogSnapshot, q: &Query) -> RowTemplates {
             vartypmod,
             varcollid,
             varlevelsup: 0,
+            varreturningtype: Default::default(),
             location: Loc(-1),
         })
     };

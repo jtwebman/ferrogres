@@ -17,7 +17,7 @@
 
 use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, init, typeio};
-use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan};
+use crate::nodes::{CmdType, Expr, OnConflictKind, OnConflictPlan, Plan, ReturningType};
 use crate::trigger::{AfterQueue, BEFORE, DELETE, INSERT, INSTEAD, ROW, RelTriggers, UPDATE};
 use catalog::{PgAttribute, PgClass};
 use errors::{PgError, Result, error, sqlstate};
@@ -172,6 +172,64 @@ pub(crate) fn to_root(map: &[i16], row: &Row) -> Row {
             }
         })
         .collect()
+}
+
+/// The RETURNING list reads OLD or NEW rows.
+fn uses_old_new(returning: &[Expr]) -> bool {
+    let mut found = false;
+    for e in returning {
+        crate::nodes::walk_expr(e, 0, &mut |x, _| {
+            found |= match x {
+                Expr::Var(v) => v.varreturningtype != ReturningType::Default,
+                x => matches!(x, Expr::Returning(_)),
+            };
+            !found
+        });
+    }
+    found
+}
+
+/// A row RETURNING's OLD or NEW reads: columns, tid, tableoid.
+type Side<'a> = Option<(&'a [Option<Datum>], Option<Tid>, storage::Oid)>;
+
+/// RETURNING's OLD and NEW slots, from `ext` on in the row it evaluates
+/// over: OLD's columns, NEW's, then ctid and tableoid of each and whether
+/// each row exists (an absent row reads as NULLs, `ExecGetAllNullSlot`).
+fn push_old_new(r: &mut Row, natts: usize, old: Side, new: Side) {
+    for side in [&old, &new] {
+        match side {
+            Some((row, ..)) => r.extend(row.iter().cloned()),
+            None => r.extend(std::iter::repeat_n(None, natts)),
+        }
+    }
+    for side in [&old, &new] {
+        match side {
+            Some((_, tid, toid)) => {
+                r.push(tid.map(tid_datum));
+                r.push(Some(Datum::from_oid(*toid)));
+            }
+            None => r.extend([None, None]),
+        }
+    }
+    for side in [&old, &new] {
+        r.push(side.map(|_| Datum::from_bool(true)));
+    }
+}
+
+/// The [`Layout`] entries for [`push_old_new`]'s slots.
+fn old_new_layout(layout: &mut Layout, rti: usize, attrs: &[PgAttribute], ext: usize) {
+    use super::expr::{NEW_VARNO, OLD_VARNO};
+    let n = attrs.len();
+    for (k, bit) in [OLD_VARNO, NEW_VARNO].into_iter().enumerate() {
+        for (i, a) in attrs.iter().enumerate() {
+            layout.insert((rti | bit, a.attnum), ext + k * n + i);
+        }
+        layout.insert((rti | bit, -1), ext + 2 * n + 2 * k);
+        layout.insert((rti | bit, -6), ext + 2 * n + 2 * k + 1);
+        layout.insert((rti | bit, 0), ext + 2 * n + 4 + k);
+        // for ReturningExpr, which doesn't know its target
+        layout.insert((bit, 0), ext + 2 * n + 4 + k);
+    }
 }
 
 /// `ExecPartitionCheck`: `row` (in `t`'s columns) fits `t`'s partition
@@ -626,7 +684,7 @@ fn select_row(
     c: &Conflict,
     tup: storage::heap::HeapTuple,
     excluded: &Row,
-) -> Result<Option<(Row, Tid)>> {
+) -> Result<Option<(Row, Tid, Row)>> {
     let natts = tup.natts();
     let tid = tup.tid;
     let mut old = tup.deform(cx.cluster, &t.desc)?;
@@ -641,7 +699,7 @@ fn select_row(
     {
         return Ok(None);
     }
-    Ok(Some((old, tid)))
+    Ok(Some((old.clone(), tid, old)))
 }
 
 /// `ExecOnConflictUpdate`: the row at `tid` conflicts with the proposed
@@ -654,7 +712,7 @@ fn on_conflict_update(
     tid: Tid,
     excluded: &Row,
     after: &mut AfterQueue,
-) -> Result<Option<(Row, Tid)>> {
+) -> Result<Option<(Row, Tid, Row)>> {
     let select = c.plan.action == OnConflictKind::Select;
     let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
         // Not visible to the snapshot: made by this command (a second
@@ -730,7 +788,7 @@ fn on_conflict_update(
             (Some(tid), Some(newtid)),
         )?;
     }
-    Ok(Some((new, newtid)))
+    Ok(Some((new, newtid, old)))
 }
 
 /// Run a `Plan::ModifyTable`: the number of rows written and the
@@ -760,6 +818,11 @@ struct Mt<'c, 'p, 'a> {
     after: &'a mut AfterQueue,
     /// MERGE: a row changed twice is an error, not skipped.
     merge: bool,
+    /// RETURNING reads OLD or NEW rows.
+    want_old: bool,
+    /// The row the last `write` replaced or deleted (in the statement's
+    /// table's columns), its tid and tableoid; for RETURNING's OLD.
+    old: Option<(Row, Tid, storage::Oid)>,
 }
 
 /// MERGE's `%s command cannot affect row a second time`.
@@ -805,6 +868,7 @@ pub(crate) fn run_into(
         on_conflict,
         merge,
         wcos,
+        ..
     } = plan
     else {
         unreachable!("not a ModifyTable")
@@ -860,6 +924,8 @@ pub(crate) fn run_into(
             mine: HashSet::new(),
             after,
             merge: true,
+            want_old: uses_old_new(returning),
+            old: None,
         };
         let key = super::instr::key(plan);
         return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
@@ -872,6 +938,7 @@ pub(crate) fn run_into(
         .collect();
     layout.insert((*rti, -1), attrs.len());
     layout.insert((*rti, -6), attrs.len() + 1);
+    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2);
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -958,6 +1025,8 @@ pub(crate) fn run_into(
         mine: HashSet::new(),
         after,
         merge: false,
+        want_old: uses_old_new(returning),
+        old: None,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -991,8 +1060,16 @@ pub(crate) fn run_into(
             check_options(cx, &checks, attrs, &mut r, tid, toid)?;
         }
         if !ret.is_empty() {
+            let old = mt.old.take();
+            let mut ext = Row::new();
+            if mt.want_old {
+                let new = (*operation != CmdType::Delete).then_some((&r[..], Some(tid), toid));
+                let old = old.as_ref().map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                push_old_new(&mut ext, attrs.len(), old, new);
+            }
             r.push(Some(tid_datum(tid)));
             r.push(Some(Datum::from_oid(toid)));
+            r.extend(ext);
             out.push(
                 ret.iter()
                     .map(|e| e.eval(&r, cx, None))
@@ -1079,6 +1156,8 @@ fn run_merge(
     rl.insert((rti, -1), natts);
     rl.insert((rti, -6), natts + 1);
     rl.insert((0, 0), natts + 2);
+    let input_len = natts + m.cols.len() + usize::from(marker.is_some());
+    old_new_layout(&mut rl, rti, attrs, base + input_len);
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &rl))
@@ -1165,6 +1244,14 @@ fn run_merge(
                 r.push(Some(Datum::from_oid(toid)));
                 r.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
                 r.extend(input.iter().cloned());
+                if mt.want_old {
+                    let old = mt.old.take();
+                    let old = old.as_ref().map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                    let new = (op != CmdType::Delete).then_some((&r[..natts], Some(tid), toid));
+                    let mut ext = Row::new();
+                    push_old_new(&mut ext, natts, old, new);
+                    r.extend(ext);
+                }
                 out.push(
                     ret.iter()
                         .map(|e| e.eval(&r, cx, None))
@@ -1217,6 +1304,7 @@ impl<'c> Mt<'c, '_, '_> {
         let relid = self.relid;
         let event = crate::trigger::event_of(operation);
         let upd = Some(updated);
+        self.old = None;
         // ExecFindPartition: a partition written directly is checked
         // before routing.
         let (tableoid, routed) = match &self.router {
@@ -1291,6 +1379,22 @@ impl<'c> Mt<'c, '_, '_> {
             },
             _ => None,
         };
+        // RETURNING's OLD: the row as it was.
+        if self.want_old
+            && let Some(tid) = old
+        {
+            let Some(o) = (match &oldrow {
+                Some(r) => Some(r.clone()),
+                None => fetch_row(cx, t, tid)?,
+            }) else {
+                return Ok(None);
+            };
+            let o = match &t.map {
+                Some(map) => to_root(map, &o),
+                None => o,
+            };
+            self.old = Some((o, tid, tableoid));
+        }
         // BEFORE triggers see generated columns as NULL
         if operation != CmdType::Delete && trig.is_some() {
             for (v, a) in wrow.iter_mut().zip(t.attrs) {
@@ -1446,8 +1550,12 @@ impl<'c> Mt<'c, '_, '_> {
             }
             if let Some(h) = hit {
                 if c.plan.action != OnConflictKind::Nothing
-                    && let Some((new, ntid)) = on_conflict_update(cx, t, c, h, &wrow, self.after)?
+                    && let Some((new, ntid, oldrow)) =
+                        on_conflict_update(cx, t, c, h, &wrow, self.after)?
                 {
+                    if self.want_old {
+                        self.old = Some((oldrow, h, tableoid));
+                    }
                     return Ok(Some((new, ntid, tableoid)));
                 }
                 return Ok(None);
@@ -1577,6 +1685,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         .collect();
     layout.insert((*rti, -1), n);
     layout.insert((*rti, -6), n + 1);
+    old_new_layout(&mut layout, *rti, attrs, n + 2);
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -1614,9 +1723,15 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             check_options(cx, &checks, attrs, r, (0, 0), *relid)?;
         }
         if !ret.is_empty() {
+            let mut ext = Row::new();
+            fn side(r: &Option<Row>, relid: storage::Oid) -> Side<'_> {
+                r.as_ref().map(|r| (r.as_slice(), None, relid))
+            }
+            push_old_new(&mut ext, n, side(&old, *relid), side(&new, *relid));
             let mut row = new.or(old).unwrap();
             row.push(None);
             row.push(Some(Datum::from_oid(*relid)));
+            row.extend(ext);
             out.push(
                 ret.iter()
                     .map(|e| e.eval(&row, cx, None))

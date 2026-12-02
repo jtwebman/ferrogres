@@ -113,7 +113,7 @@ fn set_collation(e: &mut Expr, c: Oid) {
         Expr::Func(f) => f.funccollid = c,
         Expr::Op(o) => o.opcollid = c,
         Expr::Relabel(r) => r.resultcollid = c,
-        Expr::Collate(_) => {}
+        Expr::Collate(_) | Expr::Returning(_) => {}
         Expr::CoerceViaIO(r) => r.resultcollid = c,
         Expr::ArrayCoerce(r) => r.resultcollid = c,
         Expr::Case(k) => k.casecollid = c,

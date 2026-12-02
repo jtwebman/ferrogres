@@ -104,6 +104,7 @@ impl ParseState<'_> {
                     cols_visible: true,
                     lateral_only: false,
                     lateral_ok: true,
+                    returning: Default::default(),
                 };
                 Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
             }
@@ -291,6 +292,7 @@ impl ParseState<'_> {
             cols_visible: true,
             lateral_only: false,
             lateral_ok: true,
+            returning: Default::default(),
         };
         if j.alias.is_some() {
             my_namespace.clear();
@@ -1251,6 +1253,7 @@ impl ParseState<'_> {
             cols_visible: true,
             lateral_only: false,
             lateral_ok: true,
+            returning: Default::default(),
         };
         Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
     }

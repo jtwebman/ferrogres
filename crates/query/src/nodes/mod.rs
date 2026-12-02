@@ -79,6 +79,9 @@ pub enum Expr {
     SubPlan(Box<SubPlan>),
     /// `MERGE_ACTION()` in MERGE's RETURNING (`MergeSupportFunc`).
     MergeSupportFunc(MergeSupportFunc),
+    /// `ReturningExpr`: a RETURNING OLD/NEW expression (a view column's
+    /// definition); NULL when that row doesn't exist.
+    Returning(Box<ReturningExpr>),
     CurrentOf(Box<CurrentOfExpr>),
     /// `JSON_OBJECT()` and friends (`JsonConstructorExpr`).
     JsonConstructor(Box<JsonConstructorExpr>),
@@ -213,6 +216,15 @@ pub struct FieldSelect {
     pub resultcollid: Oid,
 }
 
+/// `VarReturningType`: which row of the target a RETURNING Var reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReturningType {
+    #[default]
+    Default,
+    Old,
+    New,
+}
+
 /// A column of a range table entry. `varattno` < 0 is a system column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Var {
@@ -224,6 +236,7 @@ pub struct Var {
     pub varcollid: Oid,
     /// Query levels up (0 = this query), for outer references.
     pub varlevelsup: u32,
+    pub varreturningtype: ReturningType,
     pub location: Loc,
 }
 
@@ -494,6 +507,16 @@ pub struct CurrentOfExpr {
     pub args: Vec<Expr>,
 }
 
+/// `ReturningExpr`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReturningExpr {
+    /// Query levels up the RETURNING list it belongs to is.
+    pub retlevelsup: u32,
+    /// OLD (true) or NEW row.
+    pub retold: bool,
+    pub retexpr: Expr,
+}
+
 /// `MergeSupportFunc`: the MERGE action being run, as text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeSupportFunc {
@@ -691,6 +714,7 @@ impl Expr {
             }
             Expr::Relabel(r) => r.resulttype,
             Expr::Collate(c) => c.arg.typ(),
+            Expr::Returning(r) => r.retexpr.typ(),
             Expr::CoerceViaIO(c) => c.resulttype,
             Expr::ArrayCoerce(c) => c.resulttype,
             Expr::Case(c) => c.casetype,
@@ -755,6 +779,7 @@ impl Expr {
             Expr::Relabel(r) => r.resulttypmod,
             Expr::FieldSelect(f) => f.resulttypmod,
             Expr::Collate(c) => c.arg.typmod(),
+            Expr::Returning(r) => r.retexpr.typmod(),
             Expr::ArrayCoerce(c) => c.resulttypmod,
             Expr::SubscriptingRef(r) => r.reftypmod,
             Expr::CaseTest(c) => c.type_mod,
@@ -809,6 +834,7 @@ impl Expr {
             Expr::FieldSelect(f) => f.resultcollid,
             Expr::Relabel(r) => r.resultcollid,
             Expr::Collate(c) => c.coll_oid,
+            Expr::Returning(r) => r.retexpr.collation(),
             Expr::CoerceViaIO(c) => c.resultcollid,
             Expr::ArrayCoerce(c) => c.resultcollid,
             Expr::Case(c) => c.casecollid,
@@ -862,6 +888,7 @@ impl Expr {
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
             Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
             Expr::Collate(c) => leftmost(c.location.0, c.arg.location()),
+            Expr::Returning(r) => r.retexpr.location(),
             Expr::CoerceViaIO(c) => leftmost(c.location.0, c.arg.location()),
             Expr::ArrayCoerce(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Case(c) => c.location.0,
@@ -917,6 +944,7 @@ impl Expr {
             Expr::Bool(b) => b.args.iter().collect(),
             Expr::Relabel(r) => vec![&r.arg],
             Expr::Collate(c) => vec![&c.arg],
+            Expr::Returning(r) => vec![&r.retexpr],
             Expr::CoerceViaIO(c) => vec![&c.arg],
             Expr::ArrayCoerce(c) => vec![&c.arg, &c.elemexpr],
             Expr::Case(c) => {
@@ -989,6 +1017,7 @@ impl Expr {
             Expr::Bool(b) => b.args.iter_mut().collect(),
             Expr::Relabel(r) => vec![&mut r.arg],
             Expr::Collate(c) => vec![&mut c.arg],
+            Expr::Returning(r) => vec![&mut r.retexpr],
             Expr::CoerceViaIO(c) => vec![&mut c.arg],
             Expr::ArrayCoerce(c) => vec![&mut c.arg, &mut c.elemexpr],
             Expr::Case(c) => {
@@ -1383,6 +1412,10 @@ pub struct Query {
     /// RETURNING: expressions over the target relation's columns (Vars
     /// with `varno == result_relation`; system columns `ctid`, `tableoid`).
     pub returning_list: Vec<TargetEntry>,
+    /// The names OLD and NEW go by in RETURNING (`returningOldAlias`,
+    /// `returningNewAlias`).
+    pub returning_old_alias: Option<String>,
+    pub returning_new_alias: Option<String>,
     /// SELECT DISTINCT [ON]: the target entries made distinct.
     pub distinct_clause: Vec<SortGroupClause>,
     pub has_distinct_on: bool,
@@ -2097,6 +2130,9 @@ pub enum Plan {
         merge: Option<Box<MergePlan>>,
         /// The views' check options, over the written row as `rti`.
         wcos: Vec<WithCheckOption>,
+        /// What OLD and NEW are called in `returning` (EXPLAIN).
+        returning_old_alias: Option<String>,
+        returning_new_alias: Option<String>,
     },
 }
 

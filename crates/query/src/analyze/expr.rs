@@ -1075,7 +1075,7 @@ impl ParseState<'_> {
             ));
         };
         // (ROW(...)).f is just the argument.
-        if let Expr::Row(r) = &base
+        if let Some(r) = row_constructor(&base)
             && r.args.len() > i
             && (t == catalog::pseudo::RECORD
                 || r.args.len()
@@ -1123,14 +1123,14 @@ impl ParseState<'_> {
         }
         let relid = cat.typ(cat.base_type(t)).map_or(0, |t| t.typrelid);
         let cols = cat.columns(relid);
-        let whole = matches!(&base, Expr::Row(r) if r.args.len() == cols.len());
+        let whole = row_constructor(&base).is_some_and(|r| r.args.len() == cols.len());
         let mut out = Vec::new();
         for (i, a) in cols.iter().enumerate() {
             if a.attisdropped {
                 continue;
             }
-            let e = match &base {
-                Expr::Row(r) if whole => r.args[i].clone(),
+            let e = match row_constructor(&base) {
+                Some(r) if whole => r.args[i].clone(),
                 _ => Expr::FieldSelect(Box::new(FieldSelect {
                     arg: base.clone(),
                     fieldnum: i as i16 + 1,
@@ -1505,4 +1505,17 @@ pub(crate) fn parse_type_string(
         ));
     }
     Ok((t, typmod))
+}
+
+/// A row constructor, or an OLD/NEW whole-row reference (one in a
+/// `ReturningExpr`, whose columns read as NULL when its row is absent).
+fn row_constructor(e: &Expr) -> Option<&RowExpr> {
+    match e {
+        Expr::Row(r) => Some(r),
+        Expr::Returning(x) => match &x.retexpr {
+            Expr::Row(r) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    }
 }

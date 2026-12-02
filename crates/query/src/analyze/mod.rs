@@ -484,6 +484,8 @@ pub(crate) struct NsItem {
     /// a reference is allowed (`p_lateral_ok`).
     pub lateral_only: bool,
     pub lateral_ok: bool,
+    /// OLD or NEW in RETURNING (`p_returning_type`).
+    pub returning: ReturningType,
 }
 
 /// Where an expression is (`ParseExprKind`): what aggregates (and column
@@ -843,6 +845,8 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         limit_count: None,
         result_relation: 0,
         returning_list: Vec::new(),
+        returning_old_alias: None,
+        returning_new_alias: None,
         distinct_clause: Vec::new(),
         has_distinct_on: false,
         set_operations: None,
@@ -1147,6 +1151,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         cols_visible: true,
         lateral_only: false,
         lateral_ok: true,
+        returning: Default::default(),
     });
     for (i, c) in columns.into_iter().enumerate() {
         q.target_list.push(TargetEntry {
@@ -1344,7 +1349,8 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
             resjunk: false,
         });
     }
-    q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), target_rti)?;
+    let rc = ps.transform_returning(&mut q, stmt.returning_clause.as_ref(), target_rti)?;
+    q.returning_list = rc;
     q.cte_list = ps.take_cte_list();
     q.rtable = std::mem::take(&mut ps.rtable);
     q.jointree = FromExpr {
@@ -1603,6 +1609,7 @@ pub(crate) fn var(
         vartypmod,
         varcollid,
         varlevelsup: 0,
+        varreturningtype: Default::default(),
         location: Loc(-1),
     })
 }

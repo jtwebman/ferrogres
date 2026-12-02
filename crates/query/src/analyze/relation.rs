@@ -154,6 +154,7 @@ impl ParseState<'_> {
             cols_visible: true,
             lateral_only: false,
             lateral_ok: true,
+            returning: Default::default(),
         })
     }
 
@@ -240,7 +241,11 @@ impl ParseState<'_> {
                 unreachable!()
             };
             let a = self.cx.cat.attribute(relid, attnum).unwrap();
-            var(ns.rtindex, attnum, a.atttypid, a.atttypmod, a.attcollation)
+            let mut v = var(ns.rtindex, attnum, a.atttypid, a.atttypmod, a.attcollation);
+            if let Expr::Var(x) = &mut v {
+                x.varreturningtype = ns.returning;
+            }
+            v
         };
         match &mut e {
             Expr::Var(v) => v.location = Loc(location),
@@ -345,6 +350,7 @@ impl ParseState<'_> {
                 let hit = match relid {
                     Some(relid) => {
                         rte.alias.is_none()
+                            && ns.returning == ReturningType::Default
                             && matches!(rte.kind, RteKind::Relation { relid: r, .. } if r == relid)
                     }
                     None => ns.names.aliasname == name,
@@ -632,7 +638,7 @@ impl ParseState<'_> {
             _ => 0,
         };
         let named = reltype != 0;
-        Ok(Expr::Row(RowExpr {
+        let row = Expr::Row(RowExpr {
             args,
             row_typeid: if named {
                 reltype
@@ -642,7 +648,16 @@ impl ParseState<'_> {
             row_format: ast::CoercionForm::ImplicitCast,
             colnames: if named { Vec::new() } else { colnames },
             location: Loc(loc),
-        }))
+        });
+        // `old` / `new`: NULL when that row doesn't exist
+        Ok(match ns.returning {
+            ReturningType::Default => row,
+            r => Expr::Returning(Box::new(ReturningExpr {
+                retlevelsup: up,
+                retold: r == ReturningType::Old,
+                retexpr: row,
+            })),
+        })
     }
 
     /// `transformColumnRef`.

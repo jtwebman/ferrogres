@@ -405,6 +405,7 @@ impl ParseState<'_> {
             cols_visible: true,
             lateral_only: false,
             lateral_ok: true,
+            returning: Default::default(),
         }))
     }
 

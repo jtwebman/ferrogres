@@ -255,20 +255,49 @@ impl ParseState<'_> {
         }
     }
 
-    /// `transformReturningClause`: RETURNING over `ns` (the namespace
-    /// items visible to it), reading the target `rti`.
+    /// `transformReturningClause`: RETURNING over the namespace items
+    /// visible to it, reading the target `rti`; sets `q`'s OLD/NEW aliases.
     pub(crate) fn transform_returning(
         &mut self,
+        q: &mut Query,
         rc: Option<&ast::ReturningClause>,
         rti: usize,
     ) -> Result<Vec<TargetEntry>> {
-        self.transform_returning_kind(rc, rti, super::ExprKind::Returning)
+        self.transform_returning_kind(q, rc, rti, super::ExprKind::Returning)
+    }
+
+    /// `addNSItemForReturning`: the OLD or NEW alias of the target.
+    fn add_nsitem_for_returning(&mut self, rti: usize, alias: &str, which: ReturningType) {
+        let target = (self.namespace.iter())
+            .find(|n| n.rtindex == rti && n.returning == ReturningType::Default)
+            .expect("RETURNING target in the namespace")
+            .clone();
+        let mut names = target.names.clone();
+        names.aliasname = alias.into();
+        let mut columns = target.columns;
+        for c in columns.iter_mut().flatten() {
+            if let Expr::Var(v) = c {
+                v.varreturningtype = which;
+            }
+        }
+        // a table-only item
+        self.namespace.push(super::NsItem {
+            rtindex: rti,
+            names,
+            columns,
+            rel_visible: true,
+            cols_visible: false,
+            lateral_only: false,
+            lateral_ok: true,
+            returning: which,
+        });
     }
 
     /// [`transform_returning`](Self::transform_returning); MERGE's
     /// (`kind` MergeReturning) may read the source's columns too.
     pub(crate) fn transform_returning_kind(
         &mut self,
+        q: &mut Query,
         rc: Option<&ast::ReturningClause>,
         rti: usize,
         kind: super::ExprKind,
@@ -276,7 +305,54 @@ impl ParseState<'_> {
         let Some(rc) = rc else {
             return Ok(Vec::new());
         };
-        let mut list = self.with_kind(kind, |ps| ps.transform_target_list(&rc.exprs))?;
+        let save_nslen = self.namespace.len();
+        for o in &rc.options {
+            let (slot, which, what) = match o.option {
+                ast::ReturningOptionKind::Old => {
+                    (&mut q.returning_old_alias, ReturningType::Old, "OLD")
+                }
+                ast::ReturningOptionKind::New => {
+                    (&mut q.returning_new_alias, ReturningType::New, "NEW")
+                }
+            };
+            if slot.is_some() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "%s cannot be specified multiple times", what
+                    ),
+                    o.location,
+                ));
+            }
+            *slot = Some(o.value.clone());
+            if self.refname_nsitem(None, &o.value, -1)?.is_some() {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::DUPLICATE_ALIAS,
+                        "table name \"%s\" specified more than once", &o.value
+                    ),
+                    o.location,
+                ));
+            }
+            self.add_nsitem_for_returning(rti, &o.value, which);
+        }
+        // "old"/"new" unless masked by existing relations
+        for (name, which) in [("old", ReturningType::Old), ("new", ReturningType::New)] {
+            let slot = match which {
+                ReturningType::Old => &q.returning_old_alias,
+                _ => &q.returning_new_alias,
+            };
+            if slot.is_none() && self.refname_nsitem(None, name, -1)?.is_none() {
+                match which {
+                    ReturningType::Old => q.returning_old_alias = Some(name.into()),
+                    _ => q.returning_new_alias = Some(name.into()),
+                }
+                self.add_nsitem_for_returning(rti, name, which);
+            }
+        }
+        let list = self.with_kind(kind, |ps| ps.transform_target_list(&rc.exprs));
+        self.namespace.truncate(save_nslen);
+        let mut list = list?;
         if list.is_empty() {
             let loc = rc
                 .exprs
@@ -566,7 +642,8 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         Some(q) => Some(q),
         None => ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?,
     };
-    q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), rti)?;
+    let rc = ps.transform_returning(&mut q, stmt.returning_clause.as_ref(), rti)?;
+    q.returning_list = rc;
 
     // transformUpdateTargetList: the expressions first, then the columns.
     let attrs = cx.cat.columns(relid).to_vec();
@@ -611,7 +688,8 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
         Some(q) => Some(q),
         None => ps.transform_where_clause(stmt.where_clause.as_ref(), "WHERE")?,
     };
-    q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), rti)?;
+    let rc = ps.transform_returning(&mut q, stmt.returning_clause.as_ref(), rti)?;
+    q.returning_list = rc;
     let attrs = cx.cat.columns(relid).to_vec();
     if !ps.rule_action {
         q.target_list = whole_row(rti, &attrs, Vec::new());

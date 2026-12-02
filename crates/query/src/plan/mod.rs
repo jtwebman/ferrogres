@@ -925,6 +925,8 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             },
             merge: merge.map(Box::new),
             wcos: q.with_check_options.clone(),
+            returning_old_alias: q.returning_old_alias.clone(),
+            returning_new_alias: q.returning_new_alias.clone(),
         };
     }
     Ok((plan, q.rtable.clone()))
