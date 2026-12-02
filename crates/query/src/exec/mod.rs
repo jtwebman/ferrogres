@@ -19,6 +19,7 @@ mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
 mod tablefunc;
+pub mod fdwfuncs;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;

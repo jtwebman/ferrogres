@@ -781,6 +781,69 @@ fn rowsecurity_psql() {
     assert!(a == b, "rowsecurity_psql.sql: {}", first_diff(&a, &b));
 }
 
+/// The regression suite's `regress` library, built next to the stock
+/// install (`build/pg/src/test/regress/regress.dylib`).
+fn regress_lib(bin: &Path) -> String {
+    let main = bin.join("../../..");
+    main.join("build/pg/src/test/regress/regress")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `sql/foreign_data.sql` (P1-110: upstream's foreign_data.sql without the
+/// psql commands: foreign-data wrappers, servers, user mappings and foreign
+/// tables) through `difftest`, simple and extended protocol, each on fresh
+/// folders: zero differences.
+#[test]
+fn foreign_data() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let text = include_str!("sql/foreign_data.sql").replace("@REGRESSLIB@", &regress_lib(&bin));
+    let script = difftest::split::split(&text);
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "foreign_data.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 500, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/foreign_data_psql.sql` (P1-110: the same script with psql's `\dew`,
+/// `\des`, `\deu`, `\det` and `\d` of foreign tables) through psql on fresh
+/// stock and ferrogres folders: identical output.
+#[test]
+fn foreign_data_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let lib = format!("regresslib={}", regress_lib(&bin));
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let args = ["-a", "-v", lib.as_str(), "-f", "foreign_data_psql.sql"];
+        let a = s.spawn(|| stock.psql(&args));
+        let b = s.spawn(|| ours.psql(&args));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("List of foreign-data wrappers"), "stock:\n{a}");
+    assert!(a == b, "foreign_data_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/onconflict_views.sql` (P1-106: INSERT .. ON CONFLICT through
 /// auto-updatable views checks the existing row against the view's quals;
 /// Describe of EXECUTE) through `difftest`, simple and extended protocol.

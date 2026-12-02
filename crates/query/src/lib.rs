@@ -105,6 +105,7 @@ pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
 pub mod plan;
+mod foreigncmds;
 mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;

@@ -12,6 +12,7 @@ use crate::aclchk::aclcheck_error;
 use crate::analyze::Cx;
 use crate::utility::UtilityResult;
 use catalog::{
+    ACL_USAGE,
     ACL_ALL_RIGHTS_COLUMN, ACL_ALL_RIGHTS_FUNCTION, ACL_ALL_RIGHTS_RELATION, ACL_ALL_RIGHTS_SCHEMA,
     ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_RIGHTS_TYPE, ACL_ID_PUBLIC, Acl, AclKind, AclMode, Behavior,
     CatalogSnapshot, MaskHow, PG_ATTRIBUTE_RELID, PG_CLASS_RELID, PG_DATABASE_RELID,
@@ -258,8 +259,26 @@ fn target_oids(cx: &Cx, g: &GrantStmt) -> Result<Vec<Oid>> {
                 }
             }
             (ObjectType::Tablespace, _) => return Err(not_supported("tablespaces")),
-            (ObjectType::Fdw, _) => return Err(not_supported("foreign-data wrappers")),
-            (ObjectType::ForeignServer, _) => return Err(not_supported("foreign servers")),
+            (ObjectType::Fdw, n) => match cat.fdw_by_name(node_string(n)) {
+                Some(f) => f.oid,
+                None => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "foreign-data wrapper \"%s\" does not exist",
+                        node_string(n)
+                    ));
+                }
+            },
+            (ObjectType::ForeignServer, n) => match cat.server_by_name(node_string(n)) {
+                Some(f) => f.oid,
+                None => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "server \"%s\" does not exist",
+                        node_string(n)
+                    ));
+                }
+            },
             (ObjectType::Largeobject, _) => return Err(not_supported("large objects")),
             (ObjectType::ParameterAcl, _) => return Err(not_supported("parameters")),
             _ => return Err(not_supported("this object")),
@@ -696,6 +715,8 @@ fn class_of(kind: AclKind) -> Oid {
         AclKind::Function => PG_PROC_RELID,
         AclKind::Language => PG_LANGUAGE_RELID,
         AclKind::Type => PG_TYPE_RELID,
+        AclKind::Fdw => catalog::PG_FDW_RELID,
+        AclKind::ForeignServer => catalog::PG_FOREIGN_SERVER_RELID,
         _ => PG_CLASS_RELID,
     }
 }
@@ -711,6 +732,8 @@ fn objtype_of(kind: AclKind) -> ObjectType {
         AclKind::Schema => ObjectType::Schema,
         AclKind::Type => ObjectType::Type,
         AclKind::Tablespace => ObjectType::Tablespace,
+        AclKind::Fdw => ObjectType::Fdw,
+        AclKind::ForeignServer => ObjectType::ForeignServer,
         _ => ObjectType::Table,
     }
 }
@@ -727,6 +750,8 @@ fn object_name(cat: &CatalogSnapshot, classid: Oid, objid: Oid) -> String {
             .iter()
             .find(|l| l.oid == objid)
             .map(|l| l.lanname.clone()),
+        catalog::PG_FDW_RELID => cat.fdw_by_oid(objid).map(|f| f.fdwname.clone()),
+        catalog::PG_FOREIGN_SERVER_RELID => cat.server_by_oid(objid).map(|f| f.srvname.clone()),
         _ => cat.rel(objid).map(|r| r.relname.clone()),
     }
     .unwrap_or_default()
@@ -773,6 +798,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         ObjectType::Procedure => (ACL_ALL_RIGHTS_FUNCTION, "procedure"),
         ObjectType::Routine => (ACL_ALL_RIGHTS_FUNCTION, "routine"),
         ObjectType::Type => (ACL_ALL_RIGHTS_TYPE, "type"),
+        ObjectType::Fdw => (ACL_USAGE, "foreign-data wrapper"),
+        ObjectType::ForeignServer => (ACL_USAGE, "foreign server"),
         _ => return Err(not_supported("this object type")),
     };
     let (mut all_privs, mut privileges) = (false, 0);
@@ -836,6 +863,14 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                     "routine" => error!(
                         sqlstate::INVALID_GRANT_OPERATION,
                         "invalid privilege type %s for routine", pn
+                    ),
+                    "foreign-data wrapper" => error!(
+                        sqlstate::INVALID_GRANT_OPERATION,
+                        "invalid privilege type %s for foreign-data wrapper", pn
+                    ),
+                    "foreign server" => error!(
+                        sqlstate::INVALID_GRANT_OPERATION,
+                        "invalid privilege type %s for foreign server", pn
                     ),
                     _ => error!(
                         sqlstate::INVALID_GRANT_OPERATION,
@@ -921,6 +956,8 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 gr.common(PG_LANGUAGE_RELID, o, catalog::ACL_ALL_RIGHTS_LANGUAGE)?
             }
             ObjectType::Schema => gr.common(PG_NAMESPACE_RELID, o, ACL_ALL_RIGHTS_SCHEMA)?,
+            ObjectType::Fdw => gr.common(catalog::PG_FDW_RELID, o, ACL_USAGE)?,
+            ObjectType::ForeignServer => gr.common(catalog::PG_FOREIGN_SERVER_RELID, o, ACL_USAGE)?,
             _ => unreachable!(),
         }
     }
@@ -963,6 +1000,9 @@ pub(crate) fn revoke_role_from_objects(
             PG_PROC_RELID => gr.common(class, obj, ACL_ALL_RIGHTS_FUNCTION)?,
             PG_LANGUAGE_RELID => gr.common(class, obj, catalog::ACL_ALL_RIGHTS_LANGUAGE)?,
             PG_NAMESPACE_RELID => gr.common(class, obj, ACL_ALL_RIGHTS_SCHEMA)?,
+            catalog::PG_FDW_RELID | catalog::PG_FOREIGN_SERVER_RELID => {
+                gr.common(class, obj, ACL_USAGE)?
+            }
             _ => {}
         }
     }

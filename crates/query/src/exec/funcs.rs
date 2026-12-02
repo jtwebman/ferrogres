@@ -460,6 +460,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))
                 .or_else(|| super::tsfuncs::native(prosrc))
+                .or_else(|| super::fdwfuncs::native(prosrc))
                 .or_else(|| super::jsonfuncs::native(prosrc))
                 .or_else(|| crate::ruleutils::native(prosrc));
         }
