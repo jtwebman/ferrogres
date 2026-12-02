@@ -138,7 +138,10 @@ fn role_list(
 
 /// `transformWhereClause(EXPR_KIND_POLICY)` over the table (range table
 /// index 1), and what the expression uses (`recordDependencyOnExpr`).
-fn cook(cx: &Cx, relid: Oid, raw: &Node) -> Result<(Expr, Vec<(Oid, Oid, i32)>)> {
+/// A cooked policy expression and what it uses.
+type Cooked = (Expr, Vec<(Oid, Oid, i32)>);
+
+fn cook(cx: &Cx, relid: Oid, raw: &Node) -> Result<Cooked> {
     let cat = cx.cat;
     let mut ps = ParseState::new(cx);
     let ns = ps.add_relation(&crate::constraints::rangevar_of(cat, relid))?;
@@ -276,22 +279,21 @@ fn alter_policy(
     }
     // the expressions not given stay, and so do their dependencies
     let mut refs = Vec::new();
-    let mut keep = |new: Option<(Expr, Vec<(Oid, Oid, i32)>)>,
-                    old: &Option<std::sync::Arc<str>>|
-     -> Result<Option<String>> {
-        match (new, old) {
-            (Some((e, r)), _) => {
-                refs.extend(r);
-                Ok(Some(crate::nodes::out::node_to_string_cat(cat, &e)))
+    let mut keep =
+        |new: Option<Cooked>, old: &Option<std::sync::Arc<str>>| -> Result<Option<String>> {
+            match (new, old) {
+                (Some((e, r)), _) => {
+                    refs.extend(r);
+                    Ok(Some(crate::nodes::out::node_to_string_cat(cat, &e)))
+                }
+                (None, Some(s)) => {
+                    let e = crate::nodes::read::string_to_node(s)?;
+                    refs.extend(stored_refs(cat, relid, &e)?);
+                    Ok(Some(s.to_string()))
+                }
+                (None, None) => Ok(None),
             }
-            (None, Some(s)) => {
-                let e = crate::nodes::read::string_to_node(s)?;
-                refs.extend(stored_refs(cat, relid, &e)?);
-                Ok(Some(s.to_string()))
-            }
-            (None, None) => Ok(None),
-        }
-    };
+        };
     let qual = keep(qual, &pol.polqual)?;
     let with_check = keep(with_check, &pol.polwithcheck)?;
     let p = NewPolicy {

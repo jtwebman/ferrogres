@@ -169,12 +169,12 @@ pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> 
 /// Policies of `rel` for command `cmd` that apply to `user`
 /// (`get_policies_for_relation`): (permissive, restrictive), each in name
 /// order.
-fn policies_for<'c>(
-    cat: &'c CatalogSnapshot,
+fn policies_for(
+    cat: &CatalogSnapshot,
     relid: Oid,
     cmd: CmdType,
     user: Oid,
-) -> (Vec<&'c PgPolicy>, Vec<&'c PgPolicy>) {
+) -> (Vec<&PgPolicy>, Vec<&PgPolicy>) {
     let want = match cmd {
         CmdType::Select => b'r',
         CmdType::Insert => b'a',
@@ -452,6 +452,10 @@ fn get_row_security_policies(
     Ok(cx.out)
 }
 
+/// `fireRIRrules` of a policy's sublink query (with the views and tables
+/// being expanded).
+pub(crate) type FireRir<'a> = dyn FnMut(&mut Query, &mut Vec<Oid>, &mut Rls) -> Result<()> + 'a;
+
 /// The row-level security part of `fireRIRrules`: each table's policies
 /// as security quals (before those of security_barrier views) and WITH
 /// CHECK options (before the views' check options). Their sublinks are
@@ -463,7 +467,7 @@ pub(crate) fn apply(
     q: &mut Query,
     active: &mut Vec<Oid>,
     rls: &mut Rls,
-    fire: &mut dyn FnMut(&mut Query, &mut Vec<Oid>, &mut Rls) -> Result<()>,
+    fire: &mut FireRir,
 ) -> Result<()> {
     for rti in 1..=q.rtable.len() {
         let RteKind::Relation {
