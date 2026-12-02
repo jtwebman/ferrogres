@@ -872,7 +872,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `stats_import.sql` and the DDL parts of `stats_ext.sql` match stock.
 
 ### P1-116 MERGE on views
-- status: doing (agent p1-merge-views)
+- status: done (left: single-row VALUES source not constant-folded → plan diffs (also plain-table MERGE), EXPLAIN naming on trigger views, view permission errors at Bind not Execute; nested-view ACL bypass → P1-118)
 - deps: P1-96, P1-74, P1-106, P1-108
 - owns: crates/query (rewrite target view for MERGE, exec merge on views, INSTEAD OF triggers for MERGE)
 - do: MERGE into auto-updatable views (rewriteTargetView for MERGE actions, CHECK OPTION WCOs per action, security_barrier/RLS quals on the target), MERGE into views with INSTEAD OF triggers (each action fires the matching INSTEAD OF INSERT/UPDATE/DELETE trigger, RETURNING via triggers), rule-based views refused like stock (`cannot execute MERGE on relation "%s"` + DETAIL), stock's errors for non-updatable columns/views; EXPLAIN and RETURNING old/new through views. (114 regress errors "MERGE on views is not supported yet".)
@@ -884,6 +884,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/catalog (find_dependent_objects), crates/query (typecmds::perform_deletion reporting)
 - do: DROP SCHEMA/TABLE … CASCADE sometimes lists extra "drop cascades to column …" (and possibly other sub-object) lines that stock folds into their owning object (stock reports only objects not already covered by an owning object being dropped — `reportDependentObjects` with DEPFLAG_SUBOBJECT / object_address_present_add_flags); audit and match stock across the existing DROP tests plus stats objects and policies on columns.
 - done when: DROP … CASCADE NOTICE/DETAIL text matches stock across the suite's cascades.
+
+### P1-118 view permission checks as the view owner (security)
+- status: doing (agent p1-view-acl)
+- deps: P1-74, P1-116
+- owns: crates/query (rewrite: perminfo/checkAsUser per RTE, aclchk at executor start)
+- do: INSERT/UPDATE/DELETE/MERGE (and SELECT) through a view over a view skip the base-table ACL that stock enforces — **privilege bypass**. Port stock's model: each RTE's permission info carries `checkAsUser` (the view owner for relations pulled in by view expansion, unless security_invoker), required perms (SELECT/INSERT/UPDATE/DELETE + column sets) propagate through nested views (`rewriteTargetView` / `ApplyRetrieveRule` / `ExecCheckPermissions`), rule actions run as the rule owner, and the check happens at executor start (Bind in the extended protocol) like stock. Also the P1-74 leftover `checkAsUser` and the "view permission errors come at Execute instead of Bind" difference.
+- done when: the permission sections of updatable_views.sql, rules.sql, privileges.sql (view/rule cases) match stock in both protocols.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -1002,6 +1009,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-116 MERGE on views: auto-updatable (nested) views map actions/join/RETURNING to the base rel, CHECK OPTION per action, plain-view quals as security_quals (rows outside the view are NOT MATCHED), stock's errors; INSTEAD OF views fire per-action row triggers with RETURNING from the trigger, statement triggers in stock order; rule views refused. Fixed `(SELECT old|new)` sublinks in RETURNING for absent rows. `merge_views` stock test + full check_option.sql section 0 diffs. Found nested-view ACL bypass → P1-118.
 - P1-115 slice 1: CREATE/ALTER/DROP STATISTICS (rows/deps identical, COMMENT, DROP OWNED/REASSIGN, pg_describe/identify_object), pg_get_statisticsobjdef*, \d/\d+/\dX; pg_restore/clear_relation_stats, pg_restore/clear_attribute_stats (stock validation WARNINGs, MAINTAIN), pg_clear_extended_stats; anyarray output → pg_stats reads stored stats. `stats_ddl`, `stats_psql`, `stats_import` (upstream minus pg_locks/ANALYZE) 0 diffs. Seen: DROP SCHEMA CASCADE prints extra "drop cascades to column …" lines vs stock (→ P1-117).
 - P4-2 GiST slice 1 (`storage::gist`, `types::gist`): stock page format, sorted build byte-identical to stock (point, int4range, composite), insert build with stock split logic, scans + KNN in stock order; opclasses box/point/polygon/circle/range/multirange/inet/tsvector/tsquery/gist_trgm_ops (siglen); CREATE INDEX USING gist (fillfactor, buffering, INCLUDE), index/bitmap/KNN scans with gistcostestimate; EXCLUDE USING gist and PK/UNIQUE WITHOUT OVERLAPS (catalog rows + conflict checks like stock). Every GiST case in create_index/rangetypes/multirangetypes/inet/tsearch matches. Also: unlogged GIN/GiST init forks, areasel 0.005, pg_get_indexdef option quoting, index exprs folded before matching. `gist` + `exclude` stock tests 0 diffs.
 - P1-114: tid type (I/O, comparisons, bttidcmp, hash, ORDER BY ctid), Tid Scan / Tid Range Scan with stock costs + selectivity, CURRENT OF as TID scan, enable_tidscan; all reg* types (regproc … regdatabase) input/output with stock errors + to_reg*() + to_regtypemod; format_type typmods; pg_*_is_visible; pg_get_function_result/arguments/identity_arguments/functiondef/arg_default/sqlbody → psql \df \df+ \sf match. `tid_reg` (219 stmts) + `functions_psql` tests 0 diffs; regproc.sql matches.
