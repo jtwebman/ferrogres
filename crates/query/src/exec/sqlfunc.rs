@@ -510,9 +510,35 @@ impl SqlFnCall {
         };
         let (rows, tuple) = self.run(vals, cx, false)?;
         if tuple {
-            return Err(crate::analyze::not_supported(
-                "SQL functions returning rows outside FROM",
-            ));
+            // A row result as one composite value.
+            let Some(r) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            let cat = cx.io.cat;
+            let mut it = r.into_iter();
+            if self.rettype != RECORD && cat.typ(self.rettype).is_some_and(|t| t.typrelid != 0) {
+                let desc = super::record::named_desc(cat, self.rettype)?;
+                let vals: Row = desc
+                    .iter()
+                    .map(|a| if a.typid == 0 { None } else { it.next().flatten() })
+                    .collect();
+                let tr = super::record::trailer(cat, &desc);
+                return super::record::form(self.rettype, &desc, &tr, &vals).map(Some);
+            }
+            let p = cat.proc(self.funcid);
+            let cols = p.and_then(|p| result_columns(cat, p, self.rettype));
+            let Some(cols) = cols else {
+                return Err(crate::analyze::not_supported(
+                    "SQL functions returning rows outside FROM",
+                ));
+            };
+            let desc: Vec<storage::Attr> = cols
+                .iter()
+                .map(|c| super::record::attr_of_type(cat, c.map_or(0, |c| c.0)))
+                .collect();
+            let vals: Row = it.collect();
+            let tr = super::record::trailer(cat, &desc);
+            return super::record::form(RECORD, &desc, &tr, &vals).map(Some);
         }
         Ok(rows
             .into_iter()

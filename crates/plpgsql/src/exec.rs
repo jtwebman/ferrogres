@@ -393,10 +393,10 @@ impl<'f, 'a> Estate<'f, 'a> {
             match &mut self.vals[dno] {
                 Val::Scalar { value, .. } => *value = v,
                 Val::Rec(r) => {
-                    if v.is_some() {
-                        return Err(composite_not_supported());
-                    }
-                    if let Some(r) = r {
+                    if let Some(d) = v {
+                        let (cols, row) = self.datum_row(&d)?;
+                        self.move_row(dno, &cols, Some(&row))?;
+                    } else if let Some(r) = r {
                         r.values = None;
                     }
                 }
@@ -743,8 +743,15 @@ impl<'f, 'a> Estate<'f, 'a> {
                 Ok(())
             }
             nodes::Datum::Row(_) | nodes::Datum::Rec(_) => {
-                if v.is_some() {
-                    return Err(composite_not_supported());
+                if let Some(d) = &v {
+                    if typ != RECORD && self.cat.typ(typ).is_none_or(|t| t.typtype != b'c') {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "cannot assign non-composite value to a record variable"
+                        ));
+                    }
+                    let (cols, row) = self.datum_row(d)?;
+                    return self.move_row(target, &cols, Some(&row));
                 }
                 if let nodes::Datum::Rec(r) = &func.datums[target]
                     && r.notnull
@@ -758,6 +765,26 @@ impl<'f, 'a> Estate<'f, 'a> {
                 self.move_row(target, &[], None)
             }
         }
+    }
+
+    /// A composite value's columns and fields (`expanded_record_...` /
+    /// `heap_deform_tuple` of a `HeapTupleHeader` result).
+    fn datum_row(&self, d: &Datum) -> Result<(Vec<SpiColumn>, Row)> {
+        let rec = query::exec::record::deform(&self.cat, d)?;
+        let mut cols = Vec::new();
+        let mut row = Vec::new();
+        for (a, v) in rec.desc.iter().zip(rec.vals) {
+            if a.typid == 0 {
+                continue;
+            }
+            cols.push(SpiColumn {
+                name: a.name.clone(),
+                typ: a.typid,
+                typmod: -1,
+            });
+            row.push(v);
+        }
+        Ok((cols, row))
     }
 
     /// `exec_move_row`: assign a row (columns `cols`, or none: all NULL)
@@ -1746,8 +1773,19 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         if let Some(e) = expr {
             let (v, t, _) = self.eval_expr(e)?;
-            if func.fn_retistuple && v.is_some() {
-                return Err(composite_not_supported());
+            if func.fn_retistuple
+                && let Some(d) = &v
+            {
+                if t != RECORD && self.cat.typ(t).is_none_or(|ty| ty.typtype != b'c') {
+                    return Err(error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "cannot return non-composite value from function returning composite type"
+                    ));
+                }
+                let (cols, row) = self.datum_row(d)?;
+                self.rettuple = Some(self.coerce_row(&cols, row)?);
+                self.rettuple_cols = Some(cols);
+                return Ok(Rc_::Return);
             }
             self.retval = v;
             self.rettype = t;
@@ -1809,10 +1847,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         } else if let Some(e) = expr {
             if func.fn_retistuple {
                 let (v, _, _) = self.eval_expr(e)?;
-                if v.is_some() {
-                    return Err(composite_not_supported());
+                match v {
+                    Some(d) => {
+                        let (cols, row) = self.datum_row(&d)?;
+                        self.coerce_row(&cols, row)?
+                    }
+                    None => vec![None; self.result_cols.as_ref().map_or(0, Vec::len)],
                 }
-                vec![None; self.result_cols.as_ref().map_or(0, Vec::len)]
             } else {
                 let (v, t, m) = self.eval_expr(e)?;
                 vec![self.cast(v, t, m, func.fn_rettype, -1)?]
