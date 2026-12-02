@@ -37,6 +37,7 @@ pub const RM_XACT_ID: u8 = 1;
 pub const RM_SMGR_ID: u8 = 2;
 pub const RM_CLOG_ID: u8 = 3;
 pub const RM_DBASE_ID: u8 = 4;
+pub const RM_MULTIXACT_ID: u8 = 6;
 pub const RM_RELMAP_ID: u8 = 7;
 pub const RM_STANDBY_ID: u8 = 8;
 pub const RM_HEAP2_ID: u8 = 9;
@@ -622,6 +623,15 @@ impl Wal {
         self.insert_simple(smgr, &r)?;
         self.redo = self.prev;
         Ok(self.redo)
+    }
+
+    /// The multixact counters the next checkpoint carries (replayed ones).
+    pub(crate) fn set_multi(&mut self, c: crate::multixact::Counters) {
+        let cp = &mut self.checkpoint;
+        cp[44..48].copy_from_slice(&c.next.to_le_bytes());
+        cp[48..56].copy_from_slice(&c.next_offset.to_le_bytes());
+        cp[64..68].copy_from_slice(&c.oldest.to_le_bytes());
+        cp[68..72].copy_from_slice(&c.oldest_db.to_le_bytes());
     }
 
     /// The checkpoint record and `pg_control` (`CreateCheckPoint` after

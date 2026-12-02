@@ -63,6 +63,7 @@ mod heapam_xlog;
 pub mod nbtree;
 pub mod page;
 pub mod relmap;
+mod multixact;
 pub mod sequence;
 pub mod smgr;
 pub mod subtrans;

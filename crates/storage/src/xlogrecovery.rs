@@ -9,6 +9,7 @@
 //! first, a page whose LSN is at least the record's end is skipped, and
 //! everything is written and fsynced at the end. The resource managers
 //! replayed: XLOG, Transaction, Storage, CLOG, Database (file copy, drop), RelMap,
+//! MultiXact ([`crate::multixact`]), Sequence ([`crate::sequence`]),
 //! Standby (nothing to do outside hot standby), Heap ([`crate::heapam_xlog`])
 //! and Btree ([`crate::nbtree::xlog`]): what we write, and what stock's
 //! plain DML writes. Anything else is an error naming the record.
@@ -47,6 +48,8 @@ pub struct Redo<'a> {
     /// `TransamVariables->nextXid` (full) and `nextOid`.
     pub next_xid: u64,
     pub next_oid: u32,
+    mxact: crate::multixact::Pages,
+    multi: crate::multixact::Counters,
     /// Blocks of the current record restored from their image, and the
     /// pages handed out for it (their LSN is set after the record).
     restored: Vec<u8>,
@@ -64,6 +67,13 @@ impl<'a> Redo<'a> {
             clog: Clog::default(),
             next_xid: control.next_xid,
             next_oid: control.next_oid,
+            mxact: Default::default(),
+            multi: crate::multixact::Counters {
+                next: control.next_multi,
+                next_offset: control.next_multi_offset,
+                oldest: control.oldest_multi,
+                oldest_db: control.oldest_multi_db,
+            },
             restored: Vec::new(),
             handed: Vec::new(),
         }
@@ -236,6 +246,7 @@ impl<'a> Redo<'a> {
         for (rel, fork) in std::mem::take(&mut self.to_sync) {
             self.smgr.sync_rel(&rel, fork)?;
         }
+        self.mxact.flush(self.smgr)?;
         self.clog.flush(self.smgr)
     }
 
@@ -256,20 +267,8 @@ impl<'a> Redo<'a> {
         self.smgr.truncate(&rel, fork, n)
     }
 
-    /// `AdvanceNextFullTransactionIdPastXid`.
     fn advance_xid(&mut self, xid: u32) {
-        let next = self.next_xid as u32;
-        if xid < FIRST_NORMAL_XID || crate::xact::xid_precedes(xid, next) {
-            return;
-        }
-        let mut epoch = self.next_xid >> 32;
-        if xid < next {
-            epoch += 1;
-        }
-        self.next_xid = (epoch << 32 | xid as u64) + 1;
-        while (self.next_xid as u32) < FIRST_NORMAL_XID {
-            self.next_xid += 1;
-        }
+        advance_xid(&mut self.next_xid, xid);
     }
 
     /// Replay one record.
@@ -289,6 +288,12 @@ impl<'a> Redo<'a> {
             xlog::RM_SMGR_ID => self.smgr_redo(r)?,
             xlog::RM_CLOG_ID => self.clog_redo(r),
             xlog::RM_DBASE_ID => self.dbase_redo(r)?,
+            xlog::RM_MULTIXACT_ID => {
+                let next_xid = &mut self.next_xid;
+                crate::multixact::redo(self.smgr, &mut self.mxact, &mut self.multi, r, &mut |x| {
+                    advance_xid(next_xid, x)
+                })?
+            }
             xlog::RM_RELMAP_ID => self.relmap_redo(r)?,
             // standby_redo: only hot standby needs its records.
             xlog::RM_STANDBY_ID => r.op() <= 0x20,
@@ -326,14 +331,28 @@ impl<'a> Redo<'a> {
         match r.op() {
             xlog::XLOG_NEXTOID => self.next_oid = u32_at(&r.main, 0),
             xlog::XLOG_CHECKPOINT_SHUTDOWN => {
-                self.next_xid = u64_at(&r.main, 32);
-                self.next_oid = u32_at(&r.main, 40);
+                let m = &r.main;
+                self.next_xid = u64_at(m, 32);
+                self.next_oid = u32_at(m, 40);
+                self.multi = crate::multixact::Counters {
+                    next: u32_at(m, 44),
+                    next_offset: u64_at(m, 48),
+                    oldest: u32_at(m, 64),
+                    oldest_db: u32_at(m, 68),
+                };
             }
             xlog::XLOG_CHECKPOINT_ONLINE => {
                 // The XID counter is a minimum here; OIDs follow NEXTOID.
-                let x = u64_at(&r.main, 32);
+                let m = &r.main;
+                let x = u64_at(m, 32);
                 if x > self.next_xid {
                     self.next_xid = x;
+                }
+                self.multi.advance(u32_at(m, 44), u64_at(m, 48));
+                // MultiXactAdvanceOldest
+                let oldest = u32_at(m, 64);
+                if (self.multi.oldest.wrapping_sub(oldest) as i32) < 0 {
+                    (self.multi.oldest, self.multi.oldest_db) = (oldest, u32_at(m, 68));
                 }
             }
             xlog::XLOG_FPI | XLOG_FPI_FOR_HINT => {
@@ -574,6 +593,22 @@ impl<'a> Redo<'a> {
 
 const XLOG_FPI_FOR_HINT: u8 = 0xA0;
 
+/// `AdvanceNextFullTransactionIdPastXid`.
+fn advance_xid(next_xid: &mut u64, xid: u32) {
+    let next = *next_xid as u32;
+    if xid < FIRST_NORMAL_XID || crate::xact::xid_precedes(xid, next) {
+        return;
+    }
+    let mut epoch = *next_xid >> 32;
+    if xid < next {
+        epoch += 1;
+    }
+    *next_xid = (epoch << 32 | xid as u64) + 1;
+    while (*next_xid as u32) < FIRST_NORMAL_XID {
+        *next_xid += 1;
+    }
+}
+
 fn io_error(path: &str, e: &std::io::Error) -> PgError {
     let (code, m) = crate::smgr::file_error(e);
     error!(code, "could not remove directory \"%s\": %m", path, m)
@@ -701,5 +736,6 @@ pub fn recover(smgr: &Smgr, log: &mut dyn FnMut(PgError)) -> Result<()> {
     };
     let mut wal = wal.at(smgr, end, last)?;
     let (next_xid, next_oid) = (redo.next_xid, redo.next_oid);
+    wal.set_multi(redo.multi);
     wal.checkpoint(smgr, true, next_xid, next_oid, 0)
 }
