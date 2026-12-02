@@ -746,14 +746,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each case matches stock in a stock test.
 
 ### P1-99 grouped-expression matching (wrong results)
-- status: doing (agent p1-grouped-exprs)
+- status: todo (paused: agent stopped by an API safeguard false positive; 3 unverified commits on branch `worktree-agent-a78c0626b2dad5bac` — RTE_GROUP at parse time, EXPLAIN prefix fix, restored cases; needs checks then merge)
 - deps: P1-37
 - owns: crates/query (analyze agg/grouping, plan)
 - do: rewrite grouped expressions at parse time like stock (`parseCheckAggregates` / `substitute_grouped_columns`, PG18+ `RTE_GROUP` + `GroupingNulling`): (a) nulled grouping-set keys referenced inside a subquery come back un-nulled when the key isn't a plain column (`(select a)` over `full join … using (a,b)`); (b) a subquery that is itself a GROUP BY expression isn't matched where it appears again in the select list; (c) `not not a` is simplified before matching the `not a` key, so HAVING sees the wrong value. **These return wrong results** — prioritise.
 - done when: those groupingsets.sql cases match stock.
 
 ### P1-100 materialized views
-- status: doing (agent p1-matviews)
+- status: done (left: FOR SHARE error, CTE DML message, pg_table_size for \dm+, USING am/TABLESPACE, REFRESH as owner, more ALTER forms)
 - deps: P1-31, P1-53, P2-4a
 - owns: crates/query (matview DDL, REFRESH), crates/catalog (relkind m rows)
 - do: CREATE MATERIALIZED VIEW [IF NOT EXISTS] … AS … [WITH [NO] DATA] (relkind 'm', pg_rewrite `_RETURN` rule + heap storage, rows identical to stock, `matview.c`/`createas.c`), REFRESH MATERIALIZED VIEW [CONCURRENTLY] [WITH [NO] DATA] (concurrently needs a unique index; diff-based refresh like stock), scanning an unpopulated matview errors (`materialized view "%s" has not been populated` + HINT), DROP/ALTER MATERIALIZED VIEW (RENAME, SET SCHEMA, OWNER, indexes on matviews), `pg_matviews` view, psql `\d+`, pg_get_viewdef of matviews, dependencies (DROP TABLE CASCADE drops the matview).
@@ -876,6 +876,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-100 materialized views (`query/matview.rs`): CREATE (relkind m, heap + `_RETURN` rule, WITH [NO] DATA), REFRESH [CONCURRENTLY] (new relfilenode / diff by unique index, stock errors), unpopulated-scan error, DROP/CASCADE, ALTER RENAME/RENAME COLUMN/SET SCHEMA/OWNER, pg_matviews, viewdef, psql \d+/\dm, EXPLAIN [ANALYZE] CREATE MATVIEW/CTAS. `tests/sql/matview.sql` + `matview_psql.sql` 0 diffs (both protocols).
 - P1-64 COPY leftovers: COPY in the extended protocol (Parse/Bind/Execute, no stray ReadyForQuery; difftest sends Sync after copy data), BINARY in/out (stock header/errors; scalars, arrays, OID aliases), streaming COPY TO, FREEZE checks (`Transaction::storage_made_here`), ENCODING (UTF8/SQL_ASCII/LATIN1), JSON via to_json. copy/domain/triggers/fkeys/indexes/numeric_cols/extension_pg_trgm stock tests now run in both protocols.
 - **pg_regress 42/243.**
 - P1-37 slice 2: GROUPING SETS/ROLLUP/CUBE/nested/`()`/GROUP BY DISTINCT, GROUPING() + errors, sorted/mixed/hashed plans by stock's costs (GroupAggregate/MixedAggregate/HashAggregate EXPLAIN lines), stock row order; percentile_cont/disc (+array/interval), mode, hypothetical rank/dense_rank/percent_rank/cume_dist WITHIN GROUP; stored trees + viewdef. Group Key over Sort parenthesized like stock; constant HAVING → Agg `Filter:`. `tests/sql/groupingsets.sql` 0 diffs (simple protocol, ~10% of upstream cut). Three wrong-result cases → P1-99.
