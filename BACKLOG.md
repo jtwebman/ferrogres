@@ -829,7 +829,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: multi-column assignment `UPDATE … SET (a, b) = (SELECT …)` / `= ROW(…)` / `= (x, y)` incl. in ON CONFLICT DO UPDATE and MERGE (MULTIEXPR sublinks, `parse_target.c`/`nodeSubplan.c`); recursive CTE `SEARCH DEPTH|BREADTH FIRST BY … SET col` and `CYCLE … SET … USING …` (rewrite into the recursive query like `rewriteSearchCycle.c`, viewdef deparse); RETURNING of system columns (xmin…); self-referencing FK in CREATE TEMP TABLE fails; unused subquery outputs still executed (`more than one row returned by a subquery`).
 - done when: those cases of update.sql/with.sql match stock.
 
-### P2-12a GIN, slice 1
+### P4-1 GIN, slice 1 (pulled forward from Phase 4)
 - status: doing (agent p2-gin)
 - deps: P2-4a, P1-86
 - owns: crates/storage (new gin module), crates/query (CREATE INDEX USING gin, planner/executor bitmap scans for GIN), crates/contrib (pg_trgm gin support fns)
