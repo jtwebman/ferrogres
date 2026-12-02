@@ -717,7 +717,7 @@ pub fn cidr_set_masklen(b: &[u8], bits: i32) -> Result<Vec<u8>> {
 }
 
 /// `bitncmp`: the first `n` bits, as memcmp's raw value then -1/1.
-fn bitncmp(l: &[u8], r: &[u8], n: i32) -> i32 {
+pub fn bitncmp(l: &[u8], r: &[u8], n: i32) -> i32 {
     let b = n as usize / 8;
     if let Some((&x, &y)) = l[..b].iter().zip(&r[..b]).find(|(x, y)| x != y) {
         return x as i32 - y as i32;
@@ -737,7 +737,7 @@ fn bitncmp(l: &[u8], r: &[u8], n: i32) -> i32 {
 }
 
 /// `bitncommon`: how many leading bits of the first `n` agree.
-fn bitncommon(l: &[u8], r: &[u8], n: i32) -> i32 {
+pub fn bitncommon(l: &[u8], r: &[u8], n: i32) -> i32 {
     let mut nbits = n % 8;
     let mut byte = 0;
     while byte < n as usize / 8 {

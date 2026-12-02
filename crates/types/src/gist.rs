@@ -104,6 +104,11 @@ pub fn opclass(prosrc: &str) -> Option<Box<dyn GistOpclass>> {
         "gist_point_consistent" => Box::new(PointOps),
         "gist_poly_consistent" => Box::new(PolyOps),
         "gist_circle_consistent" => Box::new(CircleOps),
+        "inet_gist_consistent" => Box::new(InetOps),
+        "gtsvector_consistent" | "gtsvector_consistent_oldsig" => Box::new(TsvectorOps {
+            siglen: SIGLEN_DEFAULT,
+        }),
+        "gtsquery_consistent" | "gtsquery_consistent_oldsig" => Box::new(TsqueryOps),
         _ => return None,
     })
 }
@@ -1500,6 +1505,727 @@ impl RangeOps {
             }
             _ => Range::empty().encode(i),
         })
+    }
+}
+
+// --- inet (utils/adt/network_gist.c) ---
+
+/// `GistInetKey` (without its 1-byte varlena header): family, minbits,
+/// commonbits, the address bytes of the family.
+#[derive(Clone, Copy)]
+struct InetKey {
+    family: u8,
+    minbits: u8,
+    commonbits: u8,
+    addr: [u8; 16],
+}
+
+const INETSTRAT_EQ: u16 = 18;
+const INETSTRAT_NE: u16 = 19;
+const INETSTRAT_LT: u16 = 20;
+const INETSTRAT_LE: u16 = 21;
+const INETSTRAT_GT: u16 = 22;
+const INETSTRAT_GE: u16 = 23;
+const INETSTRAT_SUB: u16 = 24;
+const INETSTRAT_SUBEQ: u16 = 25;
+const INETSTRAT_SUP: u16 = 26;
+const INETSTRAT_SUPEQ: u16 = 27;
+
+fn family_maxbits(f: u8) -> i32 {
+    if f == crate::network::PGSQL_AF_INET6 {
+        128
+    } else {
+        32
+    }
+}
+
+impl InetKey {
+    fn from(d: &Datum) -> InetKey {
+        let b = d.as_bytes();
+        let mut addr = [0u8; 16];
+        let n = b.len().saturating_sub(3).min(16);
+        addr[..n].copy_from_slice(&b[3..3 + n]);
+        InetKey {
+            family: b[0],
+            minbits: b[1],
+            commonbits: b[2],
+            addr,
+        }
+    }
+    fn size(&self) -> usize {
+        if self.family == crate::network::PGSQL_AF_INET6 {
+            16
+        } else {
+            4
+        }
+    }
+    fn datum(&self) -> Datum {
+        let mut v = vec![self.family, self.minbits, self.commonbits];
+        v.extend_from_slice(&self.addr[..self.size()]);
+        Datum::from_bytes(v)
+    }
+}
+
+/// `calc_inet_union_params(_indexed)`: (minfamily, maxfamily, minbits,
+/// commonbits).
+fn inet_union_params(keys: &[InetKey]) -> (u8, u8, i32, i32) {
+    let t = &keys[0];
+    let (mut minf, mut maxf) = (t.family, t.family);
+    let mut minbits = t.minbits as i32;
+    let mut commonbits = t.commonbits as i32;
+    for k in &keys[1..] {
+        minf = minf.min(k.family);
+        maxf = maxf.max(k.family);
+        minbits = minbits.min(k.minbits as i32);
+        commonbits = commonbits.min(k.commonbits as i32);
+        if commonbits > 0 {
+            commonbits = crate::network::bitncommon(&t.addr, &k.addr, commonbits);
+        }
+    }
+    if minf != maxf {
+        minbits = 0;
+        commonbits = 0;
+    }
+    (minf, maxf, minbits, commonbits)
+}
+
+/// `build_inet_union_key`.
+fn inet_union_key(family: u8, minbits: i32, commonbits: i32, addr: &[u8; 16]) -> InetKey {
+    let mut k = InetKey {
+        family,
+        minbits: minbits as u8,
+        commonbits: commonbits as u8,
+        addr: [0; 16],
+    };
+    if commonbits > 0 {
+        let n = (commonbits as usize).div_ceil(8);
+        k.addr[..n].copy_from_slice(&addr[..n]);
+    }
+    if commonbits % 8 != 0 {
+        k.addr[commonbits as usize / 8] &= !(0xFFu8 >> (commonbits % 8));
+    }
+    k
+}
+
+fn inet_union_of(keys: &[InetKey]) -> InetKey {
+    let (minf, maxf, minbits, commonbits) = inet_union_params(keys);
+    let f = if minf != maxf { 0 } else { minf };
+    inet_union_key(f, minbits, commonbits, &keys[0].addr)
+}
+
+/// inet_ops.
+struct InetOps;
+
+impl GistOpclass for InetOps {
+    fn has_compress(&self) -> bool {
+        true
+    }
+    fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
+        if !leaf {
+            return Ok(v.clone());
+        }
+        let i = crate::network::Inet::from_bytes(v.as_bytes());
+        Ok(InetKey {
+            family: i.family,
+            minbits: i.bits,
+            commonbits: family_maxbits(i.family) as u8,
+            addr: i.addr,
+        }
+        .datum())
+    }
+    fn union(&self, keys: &[&Datum]) -> Result<Datum> {
+        let k: Vec<InetKey> = keys.iter().map(|d| InetKey::from(d)).collect();
+        Ok(inet_union_of(&k).datum())
+    }
+    fn penalty(&self, orig: &Datum, new: &Datum) -> Result<f32> {
+        let (o, n) = (InetKey::from(orig), InetKey::from(new));
+        Ok(if o.family == n.family {
+            if o.minbits <= n.minbits {
+                let c = crate::network::bitncommon(
+                    &o.addr,
+                    &n.addr,
+                    o.commonbits.min(n.commonbits) as i32,
+                );
+                if c > 0 { 1.0f32 / c as f32 } else { 2.0 }
+            } else {
+                3.0
+            }
+        } else {
+            4.0
+        })
+    }
+    fn picksplit(&self, keys: &[Datum]) -> Result<Split> {
+        let k: Vec<InetKey> = keys.iter().map(InetKey::from).collect();
+        let maxoff = k.len() as u16;
+        let (minf, maxf, _, mut commonbits) = inet_union_params(&k);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        if minf != maxf {
+            for i in 1..=maxoff {
+                if k[i as usize - 1].family != maxf {
+                    left.push(i);
+                } else {
+                    right.push(i);
+                }
+            }
+        } else {
+            let maxbits = family_maxbits(minf);
+            while commonbits < maxbits {
+                let (byte, mask) = (commonbits as usize / 8, 0x80u8 >> (commonbits % 8));
+                left.clear();
+                right.clear();
+                for i in 1..=maxoff {
+                    if k[i as usize - 1].addr[byte] & mask == 0 {
+                        left.push(i);
+                    } else {
+                        right.push(i);
+                    }
+                }
+                if !left.is_empty() && !right.is_empty() {
+                    break;
+                }
+                commonbits += 1;
+            }
+            if commonbits >= maxbits {
+                left = (1..=maxoff / 2).collect();
+                right = (maxoff / 2 + 1..=maxoff).collect();
+            }
+        }
+        let side = |v: &[u16]| {
+            let ks: Vec<InetKey> = v.iter().map(|&i| k[i as usize - 1]).collect();
+            inet_union_of(&ks).datum()
+        };
+        Ok(Split {
+            ldatum: side(&left),
+            rdatum: side(&right),
+            left,
+            right,
+        })
+    }
+    fn same(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        let (l, r) = (InetKey::from(a), InetKey::from(b));
+        Ok(l.family == r.family
+            && l.minbits == r.minbits
+            && l.commonbits == r.commonbits
+            && l.addr[..l.size()] == r.addr[..l.size()])
+    }
+    fn consistent(
+        &self,
+        key: &Datum,
+        query: &Datum,
+        strategy: u16,
+        _subtype: Oid,
+        leaf: bool,
+    ) -> Result<(bool, bool)> {
+        let k = InetKey::from(key);
+        let q = crate::network::Inet::from_bytes(query.as_bytes());
+        let qbits = q.bits as i32;
+        let kmin = k.minbits as i32;
+        let r = (|| {
+            if k.family == 0 {
+                return true;
+            }
+            if k.family != q.family {
+                return match strategy {
+                    INETSTRAT_LT | INETSTRAT_LE => k.family < q.family,
+                    INETSTRAT_GE | INETSTRAT_GT => k.family > q.family,
+                    INETSTRAT_NE => true,
+                    _ => false,
+                };
+            }
+            match strategy {
+                INETSTRAT_SUB if leaf && kmin <= qbits => return false,
+                INETSTRAT_SUBEQ if leaf && kmin < qbits => return false,
+                INETSTRAT_SUPEQ | INETSTRAT_EQ if kmin > qbits => return false,
+                INETSTRAT_SUP if kmin >= qbits => return false,
+                _ => {}
+            }
+            let minbits = (k.commonbits as i32).min(kmin).min(qbits);
+            let order = crate::network::bitncmp(&k.addr, &q.addr, minbits);
+            match strategy {
+                INETSTRAT_SUB | INETSTRAT_SUBEQ | RT_OVERLAP | INETSTRAT_SUPEQ | INETSTRAT_SUP => {
+                    return order == 0;
+                }
+                INETSTRAT_LT | INETSTRAT_LE => {
+                    if order > 0 {
+                        return false;
+                    }
+                    if order < 0 || !leaf {
+                        return true;
+                    }
+                }
+                INETSTRAT_EQ => {
+                    if order != 0 {
+                        return false;
+                    }
+                    if !leaf {
+                        return true;
+                    }
+                }
+                INETSTRAT_GE | INETSTRAT_GT => {
+                    if order < 0 {
+                        return false;
+                    }
+                    if order > 0 || !leaf {
+                        return true;
+                    }
+                }
+                INETSTRAT_NE if order != 0 || !leaf => return true,
+                _ => {}
+            }
+            match strategy {
+                INETSTRAT_LT | INETSTRAT_LE => {
+                    if kmin < qbits {
+                        return true;
+                    }
+                    if kmin > qbits {
+                        return false;
+                    }
+                }
+                INETSTRAT_EQ => {
+                    if kmin != qbits {
+                        return false;
+                    }
+                }
+                INETSTRAT_GE | INETSTRAT_GT => {
+                    if kmin > qbits {
+                        return true;
+                    }
+                    if kmin < qbits {
+                        return false;
+                    }
+                }
+                INETSTRAT_NE if kmin != qbits => return true,
+                _ => {}
+            }
+            let order = crate::network::bitncmp(&k.addr, &q.addr, family_maxbits(k.family));
+            match strategy {
+                INETSTRAT_LT => order < 0,
+                INETSTRAT_LE => order <= 0,
+                INETSTRAT_EQ => order == 0,
+                INETSTRAT_GE => order >= 0,
+                INETSTRAT_GT => order > 0,
+                INETSTRAT_NE => order != 0,
+                _ => false,
+            }
+        })();
+        Ok((r, false))
+    }
+    fn has_fetch(&self) -> bool {
+        true
+    }
+    fn fetch(&self, key: &Datum) -> Result<Datum> {
+        let k = InetKey::from(key);
+        let i = crate::network::Inet {
+            family: k.family,
+            bits: k.minbits,
+            addr: k.addr,
+        };
+        Ok(Datum::from_bytes(i.to_bytes()))
+    }
+}
+
+// --- tsvector_ops (utils/adt/tsgistidx.c) ---
+
+/// `SIGLEN_DEFAULT`.
+pub const SIGLEN_DEFAULT: usize = 31 * 4;
+const ARRKEY: i32 = 0x01;
+const SIGNKEY: i32 = 0x02;
+const ALLISTRUE: i32 = 0x04;
+/// `TOAST_INDEX_TARGET` (`MaxHeapTupleSize / 16`).
+const TOAST_INDEX_TARGET: usize = 8160 / 16;
+
+/// tsvector_ops with signatures of `siglen` bytes.
+pub struct TsvectorOps {
+    pub siglen: usize,
+}
+
+/// A decoded `SignTSVector` (payload: flag, then CRCs or signature).
+enum TsKey {
+    Arr(Vec<i32>),
+    Sign(Vec<u8>),
+    AllTrue,
+}
+
+fn tskey(d: &Datum) -> TsKey {
+    let b = d.as_bytes();
+    let flag = i32::from_le_bytes(b[..4].try_into().unwrap());
+    if flag & ARRKEY != 0 {
+        TsKey::Arr(
+            b[4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect(),
+        )
+    } else if flag & ALLISTRUE != 0 {
+        TsKey::AllTrue
+    } else {
+        TsKey::Sign(b[4..].to_vec())
+    }
+}
+
+fn tsdatum(k: &TsKey) -> Datum {
+    let mut v = Vec::new();
+    match k {
+        TsKey::Arr(a) => {
+            v.extend_from_slice(&ARRKEY.to_le_bytes());
+            for x in a {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        TsKey::Sign(s) => {
+            v.extend_from_slice(&SIGNKEY.to_le_bytes());
+            v.extend_from_slice(s);
+        }
+        TsKey::AllTrue => v.extend_from_slice(&(SIGNKEY | ALLISTRUE).to_le_bytes()),
+    }
+    Datum::from_bytes(v)
+}
+
+fn hashval(v: i32, siglen: usize) -> usize {
+    (v as u32 as usize) % (siglen * 8)
+}
+fn setbit(s: &mut [u8], i: usize) {
+    s[i / 8] |= 1 << (i % 8);
+}
+fn getbit(s: &[u8], i: usize) -> bool {
+    s[i / 8] >> (i % 8) & 1 != 0
+}
+/// `makesign`.
+fn makesign(a: &[i32], siglen: usize) -> Vec<u8> {
+    let mut s = vec![0u8; siglen];
+    for &x in a {
+        setbit(&mut s, hashval(x, siglen));
+    }
+    s
+}
+fn popcount(s: &[u8]) -> i32 {
+    s.iter().map(|b| b.count_ones() as i32).sum()
+}
+fn hemdistsign(a: &[u8], b: &[u8]) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x ^ y).count_ones() as i32)
+        .sum()
+}
+
+/// `CACHESIGN`: a key as a signature (`None`: all true).
+fn cachesign(k: &TsKey, siglen: usize) -> Option<Vec<u8>> {
+    match k {
+        TsKey::Arr(a) => Some(makesign(a, siglen)),
+        TsKey::AllTrue => None,
+        TsKey::Sign(s) => Some(s.clone()),
+    }
+}
+
+fn hemdistcache(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>, siglen: usize) -> i32 {
+    let bits = (siglen * 8) as i32;
+    match (a, b) {
+        (None, None) => 0,
+        (None, Some(s)) | (Some(s), None) => bits - popcount(s),
+        (Some(x), Some(y)) => hemdistsign(x, y),
+    }
+}
+
+/// `WISH_F`.
+fn wish_f(a: usize, b: usize, c: f64) -> f64 {
+    let d = a as i32 - b as i32;
+    -((d * d * d) as f64) * c
+}
+
+impl GistOpclass for TsvectorOps {
+    fn has_compress(&self) -> bool {
+        true
+    }
+    fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
+        if leaf {
+            let tv = crate::tsearch::tsvector::TsVectorRef::new(v.as_bytes());
+            let mut arr: Vec<i32> = (0..tv.size())
+                .map(|i| crate::tsearch::legacy_crc32(tv.lexeme(i)) as i32)
+                .collect();
+            arr.sort_unstable();
+            arr.dedup();
+            // VARSIZE: header, flag, the CRCs
+            if 8 + 4 * arr.len() > TOAST_INDEX_TARGET {
+                return Ok(tsdatum(&TsKey::Sign(makesign(&arr, self.siglen))));
+            }
+            return Ok(tsdatum(&TsKey::Arr(arr)));
+        }
+        if let TsKey::Sign(s) = tskey(v)
+            && s.iter().take(self.siglen).all(|&b| b == 0xff)
+        {
+            return Ok(tsdatum(&TsKey::AllTrue));
+        }
+        Ok(v.clone())
+    }
+    fn union(&self, keys: &[&Datum]) -> Result<Datum> {
+        let mut base = vec![0u8; self.siglen];
+        for k in keys {
+            match tskey(k) {
+                TsKey::AllTrue => return Ok(tsdatum(&TsKey::AllTrue)),
+                TsKey::Sign(s) => {
+                    for (b, x) in base.iter_mut().zip(&s) {
+                        *b |= x;
+                    }
+                }
+                TsKey::Arr(a) => {
+                    for x in a {
+                        setbit(&mut base, hashval(x, self.siglen));
+                    }
+                }
+            }
+        }
+        Ok(tsdatum(&TsKey::Sign(base)))
+    }
+    fn penalty(&self, orig: &Datum, new: &Datum) -> Result<f32> {
+        let bits = self.siglen * 8;
+        let o = tskey(orig);
+        Ok(match tskey(new) {
+            TsKey::Arr(a) => {
+                let sign = makesign(&a, self.siglen);
+                match o {
+                    TsKey::AllTrue => {
+                        (bits as i32 - popcount(&sign)) as f32 / (bits as i32 + 1) as f32
+                    }
+                    TsKey::Sign(s) => hemdistsign(&sign, &s) as f32,
+                    // an array key as the original only happens on leaves
+                    TsKey::Arr(oa) => hemdistsign(&sign, &makesign(&oa, self.siglen)) as f32,
+                }
+            }
+            n => {
+                let (a, b) = (cachesign(&o, self.siglen), cachesign(&n, self.siglen));
+                hemdistcache(&a, &b, self.siglen) as f32
+            }
+        })
+    }
+    fn picksplit(&self, keys: &[Datum]) -> Result<Split> {
+        let siglen = self.siglen;
+        let bits = (siglen * 8) as i32;
+        let n = keys.len();
+        // cache[j] for entry j (1-based); slot 0 unused
+        let mut cache: Vec<Option<Vec<u8>>> = vec![None; n + 1];
+        for j in 1..=n {
+            cache[j] = cachesign(&tskey(&keys[j - 1]), siglen);
+        }
+        let maxoff = n - 1;
+        let (mut seed1, mut seed2, mut waste) = (0usize, 0usize, -1);
+        for k in 1..maxoff {
+            for j in k + 1..=maxoff {
+                let w = hemdistcache(&cache[j], &cache[k], siglen);
+                if w > waste {
+                    waste = w;
+                    seed1 = k;
+                    seed2 = j;
+                }
+            }
+        }
+        if seed1 == 0 || seed2 == 0 {
+            seed1 = 1;
+            seed2 = 2;
+        }
+        let maxoff = n;
+        // union signatures; `None` = all true
+        let mut ul = cache[seed1].clone();
+        let mut ur = cache[seed2].clone();
+        let mut cost: Vec<(u16, i32)> = (1..=maxoff)
+            .map(|j| {
+                let a = hemdistcache(&cache[seed1], &cache[j], siglen);
+                let b = hemdistcache(&cache[seed2], &cache[j], siglen);
+                (j as u16, (a - b).abs())
+            })
+            .collect();
+        qsort(&mut cost, |a, b| a.1.cmp(&b.1) as i32);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let size = |u: &Option<Vec<u8>>, c: &Option<Vec<u8>>| -> i32 {
+            match (u, c) {
+                (None, None) => 0,
+                (None, Some(s)) => bits - popcount(s),
+                (Some(s), None) => bits - popcount(s),
+                (Some(x), Some(y)) => hemdistsign(y, x),
+            }
+        };
+        let add = |u: &mut Option<Vec<u8>>, c: &Option<Vec<u8>>| match (u.as_mut(), c) {
+            (None, _) => {}
+            (Some(s), None) => s.fill(0xff),
+            (Some(s), Some(x)) => {
+                for (a, b) in s.iter_mut().zip(x) {
+                    *a |= b;
+                }
+            }
+        };
+        for &(j, _) in &cost {
+            let j = j as usize;
+            if j == seed1 {
+                left.push(j as u16);
+                continue;
+            } else if j == seed2 {
+                right.push(j as u16);
+                continue;
+            }
+            let a = size(&ul, &cache[j]);
+            let b = size(&ur, &cache[j]);
+            if (a as f64) < b as f64 + wish_f(left.len(), right.len(), 0.1) {
+                add(&mut ul, &cache[j]);
+                left.push(j as u16);
+            } else {
+                add(&mut ur, &cache[j]);
+                right.push(j as u16);
+            }
+        }
+        let d = |u: Option<Vec<u8>>| tsdatum(&u.map_or(TsKey::AllTrue, TsKey::Sign));
+        Ok(Split {
+            left,
+            right,
+            ldatum: d(ul),
+            rdatum: d(ur),
+        })
+    }
+    fn same(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        Ok(match (tskey(a), tskey(b)) {
+            (TsKey::AllTrue, TsKey::AllTrue) => true,
+            (TsKey::AllTrue, _) | (TsKey::Sign(_), TsKey::AllTrue) => false,
+            (TsKey::Sign(x), TsKey::Sign(y)) => x[..self.siglen] == y[..self.siglen],
+            (TsKey::Arr(x), TsKey::Arr(y)) => x == y,
+            _ => false,
+        })
+    }
+    fn consistent(&self, key: &Datum, q: &Datum, _: u16, _: Oid, _: bool) -> Result<(bool, bool)> {
+        use crate::tsearch::exec::{EXEC_PHRASE_NO_POS, Ternary, ts_execute_ternary};
+        let query = crate::tsearch::tsquery::TsQuery::from_bytes(q.as_bytes());
+        if query.size() == 0 {
+            return Ok((false, true));
+        }
+        let k = tskey(key);
+        let r = match &k {
+            TsKey::AllTrue => true,
+            TsKey::Sign(s) => {
+                let sl = s.len();
+                let mut chk =
+                    |_i: usize, o: &crate::tsearch::tsquery::Operand, _d: Option<&mut _>| {
+                        if o.prefix || getbit(s, hashval(o.valcrc, sl)) {
+                            Ternary::Maybe
+                        } else {
+                            Ternary::No
+                        }
+                    };
+                ts_execute_ternary(&query.items, EXEC_PHRASE_NO_POS, &mut chk) != Ternary::No
+            }
+            TsKey::Arr(a) => {
+                let mut chk =
+                    |_i: usize, o: &crate::tsearch::tsquery::Operand, _d: Option<&mut _>| {
+                        if o.prefix || a.binary_search(&o.valcrc).is_ok() {
+                            Ternary::Maybe
+                        } else {
+                            Ternary::No
+                        }
+                    };
+                ts_execute_ternary(&query.items, EXEC_PHRASE_NO_POS, &mut chk) != Ternary::No
+            }
+        };
+        Ok((r, true))
+    }
+}
+
+// --- tsquery_ops (utils/adt/tsquery_gist.c) ---
+
+/// tsquery_ops: 64-bit signatures stored as int8.
+struct TsqueryOps;
+
+fn tq(d: &Datum) -> u64 {
+    d.as_i64() as u64
+}
+
+impl GistOpclass for TsqueryOps {
+    fn has_compress(&self) -> bool {
+        true
+    }
+    fn compress(&self, v: &Datum, leaf: bool) -> Result<Datum> {
+        Ok(if leaf {
+            Datum::from_i64(crate::tsearch::tsquery::tsquery_sign(v.as_bytes()) as i64)
+        } else {
+            v.clone()
+        })
+    }
+    fn union(&self, keys: &[&Datum]) -> Result<Datum> {
+        Ok(Datum::from_i64(
+            keys.iter().fold(0u64, |s, k| s | tq(k)) as i64
+        ))
+    }
+    fn penalty(&self, a: &Datum, b: &Datum) -> Result<f32> {
+        Ok((tq(a) ^ tq(b)).count_ones() as f32)
+    }
+    fn picksplit(&self, keys: &[Datum]) -> Result<Split> {
+        let e = |j: usize| tq(&keys[j - 1]);
+        let hem = |a: u64, b: u64| (a ^ b).count_ones() as i32;
+        let n = keys.len();
+        let maxoff = n - 1;
+        let (mut seed1, mut seed2, mut waste) = (0usize, 0usize, -1);
+        for k in 1..maxoff {
+            for j in k + 1..=maxoff {
+                let w = hem(e(j), e(k));
+                if w > waste {
+                    waste = w;
+                    seed1 = k;
+                    seed2 = j;
+                }
+            }
+        }
+        if seed1 == 0 || seed2 == 0 {
+            seed1 = 1;
+            seed2 = 2;
+        }
+        let (mut dl, mut dr) = (e(seed1), e(seed2));
+        let mut cost: Vec<(u16, i32)> = (1..=n)
+            .map(|j| (j as u16, (hem(e(seed1), e(j)) - hem(e(seed2), e(j))).abs()))
+            .collect();
+        qsort(&mut cost, |a, b| a.1.cmp(&b.1) as i32);
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for &(j, _) in &cost {
+            let ju = j as usize;
+            if ju == seed1 {
+                left.push(j);
+                continue;
+            } else if ju == seed2 {
+                right.push(j);
+                continue;
+            }
+            let (a, b) = (hem(dl, e(ju)), hem(dr, e(ju)));
+            if (a as f64) < b as f64 + wish_f(left.len(), right.len(), 0.05) {
+                dl |= e(ju);
+                left.push(j);
+            } else {
+                dr |= e(ju);
+                right.push(j);
+            }
+        }
+        Ok(Split {
+            left,
+            right,
+            ldatum: Datum::from_i64(dl as i64),
+            rdatum: Datum::from_i64(dr as i64),
+        })
+    }
+    fn same(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        Ok(tq(a) == tq(b))
+    }
+    fn consistent(
+        &self,
+        key: &Datum,
+        q: &Datum,
+        s: u16,
+        _: Oid,
+        leaf: bool,
+    ) -> Result<(bool, bool)> {
+        let k = tq(key);
+        let sq = crate::tsearch::tsquery::tsquery_sign(q.as_bytes());
+        let r = match s {
+            RT_CONTAINS if leaf => k & sq == sq,
+            RT_CONTAINED_BY if leaf => k & sq == k,
+            RT_CONTAINS | RT_CONTAINED_BY => k & sq != 0,
+            _ => false,
+        };
+        Ok((r, true))
     }
 }
 

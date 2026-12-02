@@ -1314,6 +1314,12 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         "areasel" => 0.005,
         "contsel" => 0.001,
         "rangesel" => rangesel(cat, opno, args),
+        // network_selfuncs.c networksel without statistics
+        "networksel" => match restriction_const(args) {
+            Ok((_, c)) if c.value.is_none() => 0.0,
+            _ if opno == 3552 => 0.01,
+            _ => 0.005,
+        },
         "positionsel" => 0.1,
         _ => 0.5,
     }

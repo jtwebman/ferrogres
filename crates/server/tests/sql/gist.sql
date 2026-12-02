@@ -132,6 +132,67 @@ select id, pg <-> point(0, 0) from gq order by pg <-> point(0, 0) limit 5;
 reset enable_seqscan;
 reset enable_bitmapscan;
 
+-- inet_ops
+create table gi (id int4, a inet) with (autovacuum_enabled = off);
+insert into gi select i,
+  case when i % 5 = 0 then ('10.' || (i % 7) || '.' || (i % 256) || '.0/24')::inet
+       when i % 5 = 1 then ('10.' || (i % 7) || '.' || (i % 256) || '.' || (i % 251))::inet
+       when i % 5 = 2 then ('192.168.' || (i % 13) || '.' || (i % 256))::inet
+       when i % 5 = 3 then ('2001:db8:' || to_hex(i % 97) || '::' || to_hex(i))::inet
+       else null end
+  from generate_series(1, 3000) i;
+create index gi_a on gi using gist (a inet_ops);
+vacuum gi;
+explain (costs off) select id from gi where a << '10.1.0.0/16';
+explain select id from gi where a << '10.1.0.0/16';
+select count(*) from gi where a << '10.1.0.0/16';
+select count(*) from gi where a <<= '10.1.0.0/16';
+select count(*) from gi where a >> '10.2.30.7';
+select count(*) from gi where a >>= '10.2.30.0/24';
+select count(*) from gi where a && '192.168.0.0/20';
+select count(*) from gi where a = '192.168.3.200';
+select count(*) from gi where a <> '192.168.3.200';
+select count(*) from gi where a < '10.3.0.0';
+select count(*) from gi where a <= '10.3.0.0';
+select count(*) from gi where a > '192.168.10.0';
+select count(*) from gi where a >= '2001:db8::';
+select count(*) from gi where a << '2001:db8::/32';
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select a from gi where a << '10.1.20.0/24';
+select a from gi where a << '10.1.20.0/24';
+select id, a from gi where a >>= '10.4.4.4' order by id;
+reset enable_seqscan;
+reset enable_bitmapscan;
+
+-- tsvector_ops and tsquery_ops
+create table gt (id int4, v tsvector, q tsquery) with (autovacuum_enabled = off);
+insert into gt select i,
+  to_tsvector('simple', 'w' || (i % 100) || ' x' || (i % 7) || ' y' || i || ' z' || (i % 13)),
+  ('w' || (i % 50) || case when i % 3 = 0 then ' & x' || (i % 7) else '' end)::tsquery
+  from generate_series(1, 3000) i;
+create index gt_v on gt using gist (v);
+create index gt_q on gt using gist (q);
+vacuum gt;
+explain (costs off) select id from gt where v @@ 'w5 & x3';
+select count(*) from gt where v @@ 'w5 & x3';
+select count(*) from gt where v @@ 'w5 | z1';
+select count(*) from gt where v @@ '!w5';
+select count(*) from gt where v @@ 'w1:*';
+select count(*) from gt where v @@ 'y1000';
+select count(*) from gt where q @> 'w5';
+select count(*) from gt where q <@ 'w5 & x2';
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select id from gt where v @@ 'y1234';
+select id from gt where v @@ 'y1234 | y999' order by id;
+select id from gt where q @> 'w7 & x0' order by id;
+reset enable_seqscan;
+reset enable_bitmapscan;
+insert into gt select i, to_tsvector('simple', 'n' || i), 'n1'::tsquery from generate_series(1, 2000) i;
+select count(*) from gt where v @@ 'n15';
+drop table gi, gt;
+
 -- what GiST can't do, and options
 create unique index on gp using gist (p);
 create index on gp using gist (p desc);
