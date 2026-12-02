@@ -136,9 +136,13 @@ copy bn2 from '/tmp/ferrogres_copy_bin.out' (format binary);
 select * from bn2 order by a;
 copy bn2 (a, t) from '/tmp/ferrogres_copy_bin.out' (format binary);
 copy bn2 from stdin (format binary);
+\.
 copy bn from stdin (format binary, delimiter ',');
+\.
 copy bn from stdin (format binary, header);
+\.
 copy bn from stdin (format binary, on_error ignore);
+\.
 create table bn3 (a int);
 copy bn3 from program 'printf x' (format binary);
 copy bn3 from program 'printf "PGCOPY\n\377\r\n\0"' (format binary);
@@ -156,3 +160,69 @@ copy bn3 from program 'printf "PGCOPY\n\377\r\n\0\0\0\0\0\0\0\0\0\001\0\0\0\005\
 copy bn3 from program 'printf "PGCOPY\n\377\r\n\0\0\0\0\0\0\0\0\0\001\0\0\0\004\0\0\0\007\377\377"' (format binary);
 copy bn3 from program 'printf "PGCOPY\n\377\r\n\0\0\0\0\0\0\0\0\0\001\0\0\0\004\0\0\0\007"' (format binary);
 select * from bn3;
+-- streaming COPY TO: rows before the error are sent
+copy (select 10 / (x - 3) from generate_series(1, 5) x) to stdout;
+-- FREEZE
+create table vt (a text);
+begin;
+create table vt2 (a text);
+copy vt2 from stdin csv freeze;
+a
+b
+\.
+select * from vt2;
+commit;
+copy vt from stdin csv freeze;
+a
+\.
+begin;
+truncate vt;
+copy vt from stdin csv freeze;
+x
+y
+\.
+select * from vt;
+commit;
+begin;
+truncate vt;
+savepoint s1;
+copy vt from stdin csv freeze;
+m
+\.
+commit;
+begin;
+insert into vt values ('z');
+savepoint s1;
+truncate vt;
+rollback to savepoint s1;
+copy vt from stdin csv freeze;
+d3
+\.
+commit;
+begin;
+savepoint s1;
+create table vt3 (a text);
+release savepoint s1;
+copy vt3 from stdin csv freeze;
+r
+\.
+select * from vt3;
+commit;
+create table vp (a int) partition by range (a);
+create table vp1 partition of vp for values from (0) to (10);
+begin;
+truncate vp1;
+copy vp1 from stdin freeze;
+1
+\.
+copy vp from stdin freeze;
+1
+\.
+commit;
+select * from vp;
+copy vp from stdin;
+2
+\.
+copy vp to stdout;
+select * from vp1;
+copy vp1 to stdout;

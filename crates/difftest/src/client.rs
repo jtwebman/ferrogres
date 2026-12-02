@@ -180,6 +180,12 @@ impl Client {
     ) -> Result<(), String> {
         let q = sql.as_bytes().to_vec();
         let mut out = Vec::new();
+        let copy = extended
+            && sql
+                .trim_start()
+                .get(..4)
+                .is_some_and(|w| w.eq_ignore_ascii_case("copy"));
+        let mut synced = !copy;
         if extended {
             let empty = Vec::new;
             for m in [
@@ -200,7 +206,10 @@ impl Client {
                     portal: empty(),
                     max_rows: 0,
                 },
-                F::Sync,
+                // A COPY's Sync waits for the data (or the error): a Sync sent
+                // ahead of an error that comes before the data is read would
+                // leave a second ReadyForQuery behind.
+                if copy { F::Flush } else { F::Sync },
             ] {
                 m.encode(&mut out);
             }
@@ -219,11 +228,19 @@ impl Client {
                         F::CopyData(d.to_vec()).encode(&mut out);
                     }
                     F::CopyDone.encode(&mut out);
-                    // The server swallows Syncs sent during COPY; send another.
                     if extended {
                         F::Sync.encode(&mut out);
+                        synced = true;
                     }
                     self.send(&out).map_err(|e| e.to_string())?;
+                }
+                B::ErrorResponse(_) | B::CommandComplete(_) | B::EmptyQueryResponse
+                    if !synced =>
+                {
+                    let mut out = Vec::new();
+                    F::Sync.encode(&mut out);
+                    self.send(&out).map_err(|e| e.to_string())?;
+                    synced = true;
                 }
                 B::CopyBothResponse(_) => {
                     msgs.push(m);

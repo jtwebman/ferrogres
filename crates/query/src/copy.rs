@@ -1580,6 +1580,23 @@ fn copy_from(
     if binary {
         read_bin_header(&mut inp)?;
     }
+    if o.freeze {
+        // CopyFrom's checks. ponytail: rows aren't actually frozen, and
+        // "prior transaction activity" (registered snapshots, open
+        // portals) isn't tested.
+        if partitioned {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot perform COPY FREEZE on a partitioned table"
+            ));
+        }
+        if loc.is_none_or(|l| !ctx.xact.storage_made_here(l)) {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction"
+            ));
+        }
+    }
     let mut processed = 0u64;
     let mut num_errors = 0u64;
     if let Some(rt) = &trigs {
