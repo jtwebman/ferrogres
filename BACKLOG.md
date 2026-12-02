@@ -465,7 +465,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: every built-in pg_proc row with prosqlbody whose features we support can be called through the server (list the rest).
 
 ### P1-59 storage — TOAST lookup speed
-- status: todo
+- status: doing (agent p1-59)
 - deps: P1-56, P2-4
 - owns: crates/storage (toast module)
 - do: fetch chunks via the `(chunk_id, chunk_seq)` btree instead of a seq scan of the TOAST table; a relcache so opening the TOAST rel doesn't scan pg_class per value; compressed slices in `fetch_datum_slice` (pglz/lz4 partial decompression) for substr.
@@ -893,7 +893,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the permission sections of updatable_views.sql, rules.sql, privileges.sql (view/rule cases) match stock in both protocols.
 
 ### P1-119 rewriting system catalogs (VACUUM FULL / CLUSTER pg_class)
-- status: doing (agent p1-119)
+- status: done (gaps in Done log)
 - deps: P1-113
 - owns: crates/catalog (relmapper writes), crates/storage (pg_filenode.map), crates/query (cluster.rs)
 - do: VACUUM FULL / CLUSTER / REPACK of system catalogs is a silent no-op today (`ponytail:` in cluster.rs) because rewriting `pg_class` moved it to a new file while every catalog reader kept opening `base/<db>/1259` — upstream vacuum.sql's `VACUUM FULL pg_class` then broke every later regression file (44 → 28). Do it like stock: mapped catalogs get their new relfilenode via `pg_filenode.map` (relmapper.c, written at commit), non-mapped catalogs via pg_class.relfilenode, and all catalog readers (bootstrap descs, TOAST lookups, raw pg_class scans) resolve locations through the map/snapshot.
@@ -957,7 +957,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: todo
+- status: doing (agent p2-3b)
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
 - do: redo for records stock emits that we don't yet replay (clear error today): dbase CREATE_WAL_LOG, RELMAP, GIN, GiST, sequence, btree page deletion/META_CLEANUP, multixact, 2PC; compressed FPIs (pglz/lz4/zstd as built); FSM updates during redo; invalid-page bookkeeping (xlogutils.c); clog truncate; PARAMETER_CHANGE; a record torn at the end of WAL; CHECKPOINT options. Bound memory: replayed pages go through bufmgr eviction instead of all held until the end (with P2-1).
@@ -1046,6 +1046,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-119 VACUUM FULL/CLUSTER of system catalogs really rewrites them: mapped catalogs via `pg_filenode.map` (relmapper.c: seen by own xact at once, written at commit with `XLOG_RELMAP_UPDATE` before the commit record, discarded on abort, subxact change refused), non-mapped via pg_class.relfilenode, catalog TOAST swapped by content; all catalog readers resolve through the map; RELMAP redo in xlogrecovery. Also: `btoidvectorcmp`; heap.rs writes btree `name` keys up to the NUL (fixed corrupt index tuples for name + varlena keys). Test `catalog_rewrite`. Gaps (ponytail): copied rows get the rewriter's xid (crash between map write and commit leaves catalogs unreadable), TOASTed values get new OIDs (OID counter drifts after VACUUM FULL pg_proc/pg_type), relfrozenxid not updated.
+- Regress 44 → 38 with timeouts in ~100 files: `CatalogSnapshot::load` (under the `Catalogs` mutex) detoasts every TOASTed catalog value with a full TOAST-table scan, so each DDL commit's reload grows as catalogs fill (likely since P1-115's statistics data). Serial runs are fine. Fix = P1-59.
 - P1-67 slice 1 `plan/sublinks.rs` pull_up_sublinks: IN/=ANY → semi join (subquery's tables join directly), EXISTS → semi, NOT EXISTS → anti (stock's legality rules, plain SELECT WHERE only); semi/anti/right-semi/right-anti by nestloop/hash/merge with stock's labels and no-stats costs; unique-ify inner (HashAggregate / Sort+Unique) incl. cross-type IN; exec for all four. `parser::ast::JoinType` gained planner-only variants. 3-way EXISTS "failed to build any 3-way joins" fixed. `tests/sql/sublink_join.sql` ~90 stmts 0 diffs. Plans/row order of other IN/EXISTS queries changed → watch regress.
 - P2-3a crash recovery slice 1: `storage::xlogreader` (headers, CRC, prev-link, cross-page records, end-of-WAL) + `xlogrecovery` redo from the checkpoint's redo point (xlog/FPI, xact incl. subxacts, smgr, clog, dbase file-copy/drop, standby, heap, heap2 prune/freeze/multi-insert, btree insert/split/newroot/dedup/delete/vacuum), page-LSN skip, end-of-recovery checkpoint; `Cluster::startup` used by the server (refuse-to-start gone). `CHECKPOINT` statement added (query). Unknown records fail with stock's "cannot replay WAL record" msg. Tests `we_recover_our_wal`, `we_recover_stock_wal` (+ storage `we_recover_our_crash`/`we_recover_stock_crash`). Gaps → P2-3b.
 - P2-2 WAL slice 1: `storage::xlog` writes stock-format WAL (page/segment headers, CRC-32C, block refs, FPIs with hole compression) for xact/heap/heap2/btree/smgr/clog/nextoid/running-xacts/checkpoint; flush on commit, FPW after each checkpoint, time-driven online + shutdown checkpoints, plain fsync(2). Stock recovers our SIGKILLed folders (`stock_recovers_our_wal`), pg_waldump record types match stock (`wal_records_match_stock`). We don't redo ourselves yet: a folder needing recovery is refused (P2-3). CRC is a bytewise table (ponytail).
