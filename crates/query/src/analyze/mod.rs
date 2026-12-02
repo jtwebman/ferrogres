@@ -456,7 +456,7 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
 
 /// `format_type_with_typemod`: the type with its modifier, e.g.
 /// `character varying(3)`.
-// ponytail: only the char/varchar and numeric modifiers are spelled out.
+// ponytail: interval's fields and arrays of typmod'd types aren't spelled out.
 pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
     match (t, typmod) {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
@@ -472,6 +472,15 @@ pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
                 ((m & 0x7ff) ^ 1024) - 1024
             )
         }
+        // bittypmodout: (n)
+        (1560, m) => format!("bit({m})"),
+        (1562, m) => format!("bit varying({m})"),
+        // timestamptypmodout / timetypmodout: the precision goes before
+        // the "with(out) time zone"
+        (1083, m) => format!("time({m}) without time zone"),
+        (1266, m) => format!("time({m}) with time zone"),
+        (1114, m) => format!("timestamp({m}) without time zone"),
+        (1184, m) => format!("timestamp({m}) with time zone"),
         _ => cx.format_type(t),
     }
 }

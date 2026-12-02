@@ -1458,7 +1458,15 @@ pub(crate) fn parse_type_string(
         return Err(invalid());
     }
     let sql = format!("{PREFIX}{s})");
-    let stmts = parser::raw_parser(&sql, Default::default(), &mut Vec::new()).map_err(unpos)?;
+    let stmts = parser::raw_parser(&sql, Default::default(), &mut Vec::new()).map_err(|e| {
+        // pts_error_callback
+        let mut e = unpos(e);
+        e.context = Some(errors::Msg {
+            id: "invalid type name \"%s\"",
+            args: vec![s.into()],
+        });
+        e
+    })?;
     let tn = match stmts.as_slice() {
         [st] => match &st.stmt {
             ast::Stmt::Select(sel)
@@ -1497,7 +1505,11 @@ pub(crate) fn parse_type_string(
         warnings: Default::default(),
     };
     let ps = ParseState::new(&cx);
-    let (t, typmod) = ps.typename_type_id_and_mod(tn).map_err(unpos)?;
+    // (stock has no pstate here, so no positions)
+    let (t, typmod) = ps.typename_type_id_and_mod(tn).map_err(|mut e| {
+        e.position = None;
+        e
+    })?;
     if !cat.typ(t).is_some_and(|t| t.typisdefined) {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,

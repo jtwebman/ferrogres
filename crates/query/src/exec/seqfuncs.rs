@@ -492,7 +492,12 @@ fn format_type(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
         "???".to_string()
     } else {
         let typmod = a[1].as_ref().map_or(-1, |d| d.as_i32());
-        crate::analyze::format_type_with_typemod(&acx, typid, typmod)
+        if typid == 1560 && typmod < 0 && a[1].is_some() {
+            // bit with a given typmod of -1 is not BIT (= BIT(1)): quoted
+            "\"bit\"".to_string()
+        } else {
+            crate::analyze::format_type_with_typemod(&acx, typid, typmod)
+        }
     };
     Ok(Some(Datum::from_bytes(s.as_bytes())))
 }

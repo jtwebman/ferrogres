@@ -9,6 +9,7 @@ pub mod fdwfuncs;
 pub mod funcs;
 pub(crate) mod hashjoin;
 mod indexscan;
+pub(crate) mod regproc;
 pub(crate) mod tidscan;
 pub mod instr;
 pub mod jsonfuncs;

@@ -26,7 +26,10 @@ pub mod oid {
     pub const ACLITEM: Oid = 1033;
     pub const NUMERIC: Oid = 1700;
     pub const REGPROCEDURE: Oid = 2202;
+    pub const REGOPER: Oid = 2203;
+    pub const REGOPERATOR: Oid = 2204;
     pub const REGCLASS: Oid = 2205;
+    pub const REGDATABASE: Oid = 6490;
     pub const REGROLE: Oid = 4096;
     pub const REGNAMESPACE: Oid = 4089;
     pub const REGCOLLATION: Oid = 4191;
@@ -101,43 +104,9 @@ pub fn input(cx: &IoCx, typ: Oid, s: &str, typmod: i32) -> Result<Datum> {
         return io.input_with(s, typmod, cx.dt);
     }
     match typ {
-        REGCLASS => regclassin(cx, s).map(Datum::from_oid),
-        REGCONFIG | REGDICTIONARY => regtsin(cx, typ, s).map(Datum::from_oid),
-        REGTYPE => regtypein(cx, s).map(Datum::from_oid),
-        REGCOLLATION => {
-            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
-                return types::oidin(s).map(Datum::from_oid);
-            }
-            let n = guc::split_identifier_string(s, b'.')
-                .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
-            crate::indexcmds::collation_oid(cx.cat, cx.sp, &n).map(Datum::from_oid)
-        }
-        REGROLE | REGNAMESPACE => {
-            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
-                return types::oidin(s).map(Datum::from_oid);
-            }
-            let n = guc::split_identifier_string(s, b'.')
-                .filter(|n| n.len() == 1)
-                .ok_or_else(|| error!(sqlstate::INVALID_NAME, "invalid name syntax"))?;
-            if typ == REGROLE {
-                match cx.cat.authid_by_name(&n[0]) {
-                    Some(a) => Ok(Datum::from_oid(a.oid)),
-                    None => Err(error!(
-                        sqlstate::UNDEFINED_OBJECT,
-                        "role \"%s\" does not exist",
-                        n[0].as_str()
-                    )),
-                }
-            } else {
-                match cx.cat.namespace_by_name(&n[0]) {
-                    Some(a) => Ok(Datum::from_oid(a.oid)),
-                    None => Err(error!(
-                        sqlstate::UNDEFINED_SCHEMA,
-                        "schema \"%s\" does not exist",
-                        n[0].as_str()
-                    )),
-                }
-            }
+        REGPROC | REGPROCEDURE | REGOPER | REGOPERATOR | REGCLASS | REGTYPE | REGCOLLATION
+        | REGCONFIG | REGDICTIONARY | REGROLE | REGNAMESPACE | REGDATABASE => {
+            super::regproc::input(cx, typ, s).map(Datum::from_oid)
         }
         // int2vectorin / oidvectorin: space-separated, lower bound 0.
         // ponytail: errors quote the bad number, not the rest of the string.
@@ -195,11 +164,6 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
         // An unknown-type literal passed to an "any" argument (unknownout).
         UNKNOWN => String::from_utf8_lossy(d.as_bytes()).into_owned(),
         XID8 => (d.word()).to_string(),
-        TID => {
-            let b = d.as_bytes();
-            let w = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u32;
-            format!("({},{})", (w(0) << 16) | w(2), w(4))
-        }
         PG_LSN => {
             let v = d.word();
             format!("{:X}/{:08X}", v >> 32, v as u32)
@@ -230,7 +194,10 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
                 }
             }
         },
-        REGPROC | REGPROCEDURE => regprocout(cx, d.as_oid()),
+        REGPROC => regprocout(cx, d.as_oid()),
+        REGPROCEDURE | REGOPER | REGOPERATOR | REGDATABASE => {
+            super::regproc::output(cx, typ, d.as_oid()).unwrap()
+        }
         REGTYPE => match d.as_oid() {
             0 => "-".into(),
             t if cx.cat.typ(t).is_some() => crate::analyze::format_type_be(cx.cat, cx.sp, t),
@@ -328,29 +295,6 @@ fn array_out(cx: &IoCx, elem: Oid, d: &Datum) -> Result<String> {
     types::array::array_out(d.as_bytes(), &e, &mut |v| output(cx, elem, v))
 }
 
-/// `regtypein` (regproc.c): a type OID, or a name as `parseTypeString` reads it.
-fn regtypein(cx: &IoCx, s: &str) -> Result<Oid> {
-    if s == "-" {
-        return Ok(0);
-    }
-    let t = s.trim();
-    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
-        return types::oidin(t);
-    }
-    let tn = parser::raw_parse_type_name(t, Default::default())?;
-    let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
-    match cx
-        .cat
-        .lookup_type_name(cx.sp, &names, !tn.array_bounds.is_empty(), true)?
-    {
-        Some(o) => Ok(o),
-        None => Err(error!(
-            sqlstate::UNDEFINED_OBJECT,
-            "type \"%s\" does not exist", t
-        )),
-    }
-}
-
 /// `regclassin` (regproc.c).
 pub(crate) fn regclassin(cx: &IoCx, s: &str) -> Result<Oid> {
     if s == "-" {
@@ -392,7 +336,7 @@ pub(crate) fn qualified_name_list(s: &str) -> Result<Vec<String>> {
 }
 
 /// `regconfigin` / `regdictionaryin` (regproc.c).
-fn regtsin(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
+pub(super) fn regtsin(cx: &IoCx, typ: Oid, s: &str) -> Result<Oid> {
     if s == "-" {
         return Ok(0);
     }

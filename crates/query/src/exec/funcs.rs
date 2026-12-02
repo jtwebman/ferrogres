@@ -520,6 +520,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::arrayfuncs::native(prosrc))
                 .or_else(|| super::rangefuncs::native(prosrc))
                 .or_else(|| super::seqfuncs::native(prosrc))
+                .or_else(|| super::regproc::native(prosrc))
                 .or_else(|| super::tsfuncs::native(prosrc))
                 .or_else(|| super::fdwfuncs::native(prosrc))
                 .or_else(|| super::pubfuncs::native(prosrc))
@@ -974,7 +975,11 @@ fn input_check(cx: &FnCx, s: &[u8], typname: &[u8]) -> Result<Option<PgError>> {
     let typname = String::from_utf8_lossy(typname);
     let (typ, typmod) = crate::analyze::parse_type_string(cx.io.cat, cx.io.sp, &typname)?;
     let s = String::from_utf8_lossy(s);
-    Ok(typeio::input(cx.io, typ, &s, typmod).err())
+    match typeio::input(cx.io, typ, &s, typmod) {
+        // the reg types raise most of their errors outright
+        Err(e) if super::regproc::is_reg_type(typ) && !super::regproc::is_soft(&e) => Err(e),
+        r => Ok(r.err()),
+    }
 }
 
 /// `pg_input_error_info(value, type)`: (message, detail, hint,
