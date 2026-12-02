@@ -1096,12 +1096,10 @@ impl CatalogSnapshot {
             snap = snap.drop_rules(x, &rules)?;
             x.command_counter_increment()?;
         }
-        // policies other than a dropped table's (RemovePolicyById)
+        // policies first, also dropped tables' (RemovePolicyById): one may
+        // use a view that uses its table
         let pols: Vec<Oid> = (ids(crate::PG_POLICY).into_iter())
-            .filter(|p| {
-                (snap.rows.policy.iter())
-                    .any(|w| w.oid == *p && !ids(PG_CLASS).contains(&w.polrelid))
-            })
+            .filter(|p| snap.rows.policy.iter().any(|w| w.oid == *p))
             .collect();
         if !pols.is_empty() {
             snap = snap.drop_policies(x, &pols)?;

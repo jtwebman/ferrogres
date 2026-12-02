@@ -519,7 +519,10 @@ pub(crate) fn prepare_full(
         params: pp.map(|p| p as &dyn analyze::ParamHooks),
         warnings: Default::default(),
     };
-    let query = analyze::analyze(&cx, &stmt.stmt)?;
+    let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    if let Stmt::Select(s) = &stmt.stmt {
+        query.locked = rowsecurity::locked_rels(&query, &s.locking_clause);
+    }
     if let Some(pp) = pp {
         pp.check(&cx, &query)?;
     }

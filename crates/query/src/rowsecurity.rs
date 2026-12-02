@@ -132,7 +132,8 @@ pub(crate) fn reads_result(q: &Query) -> bool {
         .filter(|t| trivial(t))
         .map(|t| &t.expr as *const Expr)
         .collect();
-    let mut found = false;
+    // ON CONFLICT ON CONSTRAINT reads the constraint's columns
+    let mut found = q.on_conflict.as_ref().is_some_and(|oc| oc.constraint != 0);
     for e in q.exprs() {
         if skip.contains(&(e as *const Expr)) {
             continue;
@@ -148,6 +149,21 @@ pub(crate) fn reads_result(q: &Query) -> bool {
         });
     }
     found
+}
+
+/// The relations of `q`'s FROM that `locking` (FOR UPDATE/SHARE) locks.
+pub(crate) fn locked_rels(q: &Query, locking: &[parser::ast::LockingClause]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for l in locking {
+        for (i, rte) in q.rtable.iter().enumerate() {
+            let named = l.locked_rels.is_empty()
+                || (l.locked_rels.iter()).any(|rv| rv.relname == rte.eref.aliasname);
+            if named && matches!(rte.kind, RteKind::Relation { .. }) && !out.contains(&(i + 1)) {
+                out.push(i + 1);
+            }
+        }
+    }
+    out
 }
 
 /// Policies of `rel` for command `cmd` that apply to `user`
@@ -378,8 +394,11 @@ fn get_row_security_policies(
             ..Added::default()
         },
     };
-    // ponytail: SELECT ... FOR UPDATE/SHARE doesn't add the UPDATE USING
-    // quals (row locks aren't analyzed).
+    // SELECT ... FOR UPDATE/SHARE: the UPDATE USING quals first
+    // (ponytail: only the statement's own FROM relations are marked)
+    if cmd == CmdType::Select && q.locked.contains(&rti) {
+        cx.security_quals(&pols(CmdType::Update))?;
+    }
     let main = pols(cmd);
     if matches!(cmd, CmdType::Select | CmdType::Update | CmdType::Delete) {
         cx.security_quals(&main)?;

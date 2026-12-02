@@ -1422,6 +1422,9 @@ pub struct Query {
     /// What the relations row-level security policies read need, checked
     /// as the policies' table's `checkAsUser` (the rewriter's).
     pub rls_perms: Vec<crate::aclchk::RelPerm>,
+    /// The relations SELECT ... FOR UPDATE/SHARE locks (their
+    /// `requiredPerms` has `ACL_SELECT_FOR_UPDATE`), by range table index.
+    pub locked: Vec<usize>,
 }
 
 /// `WithCheckOption`: a new row (or for some kinds the existing one) must

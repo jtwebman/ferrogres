@@ -462,6 +462,26 @@ pub fn check_insert_cols(
     )
 }
 
+/// COPY TO: SELECT on the relation or on each listed column.
+pub fn check_select_cols(
+    ctx: &QueryCtx,
+    relid: Oid,
+    cols: impl Iterator<Item = i16>,
+) -> Result<()> {
+    check(
+        ctx,
+        &Perms {
+            rels: vec![RelPerm {
+                relid,
+                required: ACL_SELECT,
+                selected: cols.collect(),
+                ..Default::default()
+            }],
+            funcs: Vec::new(),
+        },
+    )
+}
+
 /// `pg_class_aclcheck` of one privilege on a table: the error to raise
 /// if it's denied.
 pub fn check_rel(ctx: &QueryCtx, relid: Oid, mode: u64) -> Result<()> {

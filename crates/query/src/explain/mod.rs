@@ -288,10 +288,11 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let mut ex = Ex::with_params(ctx, &prepared.plan, &opts, params, ext);
     ex.enable = crate::plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc()).enable;
     let (mut exec_ms, mut bytes, mut ser_ms) = (0.0, 0u64, 0.0);
+    // ExecutorStart checks permissions also for a plain EXPLAIN
+    crate::aclchk::check(ctx, &prepared.perms)?;
     if opts.analyze {
         // ExecutorStart..ExecutorFinish: really run the statement.
         let t = std::time::Instant::now();
-        crate::aclchk::check(ctx, &prepared.perms)?;
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.instr = Some(Instrumentation::new(opts.timing));
         if ctas.is_some_and(|c| c.into.skip_data) {
