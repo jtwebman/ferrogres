@@ -723,12 +723,15 @@ pub enum Vis<'a> {
     /// inserter isn't known aborted; xmax is ignored, since the value's
     /// pointer is what decides whether a chunk is still wanted.
     Toast,
+    /// Every normal tuple: the caller checks visibility (a scan that
+    /// outlives its borrows, see [`HeapScan::shared`]).
+    Raw,
 }
 
 /// Sequential scan over a heap's main fork, yielding visible tuples in
 /// physical order. After an `Err` the scan is finished.
 pub struct HeapScan<'a> {
-    cluster: &'a Cluster,
+    cluster: crate::ClusterRef<'a>,
     vis: Vis<'a>,
     rel: RelFileLocator,
     nblocks: u32,
@@ -748,6 +751,10 @@ impl<'a> HeapScan<'a> {
         rel: RelFileLocator,
         vis: Vis<'a>,
     ) -> Result<HeapScan<'a>> {
+        Self::with(crate::ClusterRef::Borrowed(cluster), rel, vis)
+    }
+
+    fn with(cluster: crate::ClusterRef<'a>, rel: RelFileLocator, vis: Vis<'a>) -> Result<Self> {
         let nblocks = cluster
             .buffers
             .lock()
@@ -767,7 +774,7 @@ impl<'a> HeapScan<'a> {
     }
 
     fn load(&mut self, blkno: u32) -> Result<()> {
-        let c = self.cluster;
+        let c = &*self.cluster;
         let ours = c
             .buffers
             .read(&c.smgr, self.rel, Fork::Main, blkno, &mut self.page)?;
@@ -821,7 +828,8 @@ impl<'a> HeapScan<'a> {
             )?;
             t.rel = Some(self.rel);
             let ok = match &self.vis {
-                Vis::Latest => visible(&t, self.cluster)?,
+                Vis::Latest => visible(&t, &self.cluster)?,
+                Vis::Raw => true,
                 Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
                 // matches heapam_visibility.c HeapTupleSatisfiesToast
                 Vis::Toast => {
@@ -833,6 +841,15 @@ impl<'a> HeapScan<'a> {
                 return Ok(Some(t));
             }
         }
+    }
+}
+
+impl HeapScan<'static> {
+    /// A scan returning every normal tuple (no visibility check) that
+    /// owns its hold on the cluster, so it can live across calls (a
+    /// cursor's executor); the caller checks `satisfies_mvcc`.
+    pub fn shared(cluster: std::sync::Arc<Cluster>, rel: RelFileLocator) -> Result<Self> {
+        Self::with(crate::ClusterRef::Shared(cluster), rel, Vis::Raw)
     }
 }
 

@@ -1,0 +1,818 @@
+//! Portals and SQL cursors: DECLARE, FETCH/MOVE and CLOSE
+//! (commands/portalcmds.c), running a portal's query a few rows at a time
+//! (tcop/pquery.c `PortalRunSelect`, `DoPortalRunFetch`) and the cursors'
+//! life with the transaction (utils/mmgr/portalmem.c).
+//!
+//! A [`Portal`] keeps its executor ([`exec::Node`] owns its scans) between
+//! calls; the extended protocol's Execute with a row limit resumes it the
+//! same way FETCH does. Moving backward reads rows kept as they came: a
+//! SCROLL portal keeps every row it read (stock rescans backward, or puts
+//! a Material on top when the plan can't), a NO SCROLL one none. WITH
+//! HOLD cursors run to the end at commit (`PersistHoldablePortal`).
+
+use crate::exec::{self, ExecCx, ExecState, Node, expr::Row};
+use crate::utility::UtilityResult;
+use crate::{Prepared, QueryCtx, Session};
+use errors::{PgError, Result, error, sqlstate};
+use parser::ast::{
+    CURSOR_OPT_ASENSITIVE, CURSOR_OPT_BINARY, CURSOR_OPT_HOLD, CURSOR_OPT_INSENSITIVE,
+    CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL, ClosePortalStmt, DeclareCursorStmt, FETCH_ALL,
+    FetchDirection, FetchStmt, RawStmt, Stmt,
+};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use storage::{Oid, Snapshot, Tid, Transaction};
+use types::Datum;
+
+/// Where rows go: text values and the WARNINGs raised since the last row.
+pub type Sink<'s> = &'s mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>;
+
+/// The table row a scan returned, for `WHERE CURRENT OF`.
+type CurTid = Option<(Oid, Tid)>;
+
+/// A started query whose rows come out a few at a time (`PortalData` of
+/// a `PORTAL_ONE_SELECT` portal).
+pub struct Portal {
+    prepared: Rc<Prepared>,
+    /// The snapshot it runs with (`queryDesc->snapshot`).
+    snapshot: Snapshot,
+    xact_snapshot: bool,
+    /// `CURSOR_OPT_*`, with SCROLL or NO SCROLL decided.
+    pub options: i32,
+    /// The executor, while it may return more rows.
+    node: Option<Node>,
+    state: ExecState,
+    /// Rows read and kept: all of them (SCROLL), or those not returned
+    /// yet (NO SCROLL, after WITH HOLD ran it to the end).
+    store: VecDeque<(Row, CurTid)>,
+    /// Rows before `store[0]`.
+    skip: usize,
+    /// The executor's position: 0 before the first row, k on row k,
+    /// one past the last after running off the end.
+    cur: usize,
+    cur_tid: CurTid,
+    at_start: bool,
+    at_end: bool,
+    /// `portalPos`.
+    pos: u64,
+}
+
+fn no_backward() -> PgError {
+    error!(
+        sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "cursor can only scan forward"
+    )
+    .hint(
+        "Declare it with SCROLL option to enable backward scan.",
+        vec![],
+    )
+}
+
+impl Portal {
+    /// `PortalStart`: check permissions, start the executor with the
+    /// current snapshot. `ext` are the values of `$n`.
+    pub fn start(
+        ctx: &QueryCtx,
+        p: Rc<Prepared>,
+        ext: Vec<Option<Datum>>,
+        options: i32,
+    ) -> Result<Portal> {
+        crate::aclchk::check(ctx, &p.perms)?;
+        let mut state = ExecState::default();
+        let node = {
+            let mut cx = crate::exec_cx(&p, ctx);
+            cx.ext_params = ext;
+            let node = exec::init(&cx, &p.plan.plan)?;
+            cx.swap_state(&mut state);
+            node
+        };
+        Ok(Portal {
+            prepared: p,
+            snapshot: ctx.snapshot.clone(),
+            xact_snapshot: ctx.xact_snapshot,
+            options,
+            node: Some(node),
+            state,
+            store: VecDeque::new(),
+            skip: 0,
+            cur: 0,
+            cur_tid: None,
+            at_start: true,
+            at_end: false,
+            pos: 0,
+        })
+    }
+
+    fn scroll(&self) -> bool {
+        self.options & CURSOR_OPT_SCROLL != 0
+    }
+
+    /// The query's result columns.
+    pub fn columns(&self) -> Option<&[crate::Column]> {
+        self.prepared.columns()
+    }
+
+    /// Whether it ran off the end (`atEnd`).
+    pub fn at_end(&self) -> bool {
+        self.at_end
+    }
+
+    /// Run `f` with an executor context for this portal in `ctx`.
+    fn with_cx<R>(
+        &mut self,
+        ctx: &QueryCtx,
+        f: impl FnOnce(&mut Self, &ExecCx) -> Result<R>,
+    ) -> Result<R> {
+        let p = self.prepared.clone();
+        let snap = self.snapshot.clone();
+        let mut cx = crate::exec_cx(&p, ctx);
+        cx.snapshot = &snap;
+        cx.xact_snapshot = self.xact_snapshot;
+        cx.swap_state(&mut self.state);
+        let r = f(self, &cx);
+        cx.swap_state(&mut self.state);
+        r
+    }
+
+    /// Row `k` (1-based) if kept.
+    fn stored(&self, k: usize) -> Option<(Row, CurTid)> {
+        (k > self.skip)
+            .then(|| self.store.get(k - self.skip - 1).cloned())
+            .flatten()
+    }
+
+    fn forward_row(&mut self, cx: &ExecCx) -> Result<Option<Row>> {
+        let k = self.cur + 1;
+        let kept = if self.scroll() {
+            self.stored(k)
+        } else if k == self.skip + 1 {
+            self.store.pop_front().inspect(|_| self.skip += 1)
+        } else {
+            None
+        };
+        if let Some((r, t)) = kept {
+            self.cur = k;
+            self.cur_tid = t;
+            return Ok(Some(r));
+        }
+        let Some(node) = self.node.as_mut() else {
+            self.cur = self.skip + self.store.len() + 1;
+            self.cur_tid = None;
+            return Ok(None);
+        };
+        cx.check_cancel()?;
+        let r = node.next(cx)?;
+        self.cur = k;
+        let Some(r) = r else {
+            self.node = None;
+            self.cur_tid = None;
+            return Ok(None);
+        };
+        let t = self.node.as_ref().and_then(Node::current_tid);
+        self.cur_tid = t;
+        if self.scroll() {
+            self.store.push_back((r.clone(), t));
+        } else {
+            self.skip += 1;
+        }
+        Ok(Some(r))
+    }
+
+    fn backward_row(&mut self) -> Option<Row> {
+        self.cur = self.cur.saturating_sub(1);
+        let (r, t) = self.stored(self.cur).unzip();
+        self.cur_tid = t.flatten();
+        if r.is_none() {
+            self.cur = 0;
+        }
+        r
+    }
+
+    /// `ExecutorRun` in a direction: up to `count` rows (0 = all) to
+    /// `sink` (none: skip them).
+    fn exec_run(
+        &mut self,
+        ctx: &QueryCtx,
+        forward: bool,
+        count: u64,
+        mut sink: Option<Sink>,
+    ) -> Result<u64> {
+        self.with_cx(ctx, |this, cx| {
+            let p = this.prepared.clone();
+            let cols = p.columns().unwrap_or_default();
+            let mut n = 0;
+            while count == 0 || n < count {
+                let r = if forward {
+                    this.forward_row(cx)?
+                } else {
+                    this.backward_row()
+                };
+                let Some(r) = r else { break };
+                n += 1;
+                if let Some(s) = &mut sink {
+                    let out = crate::output_row(&cx.io, cols, r)?;
+                    let mut notes = p.take_notices();
+                    notes.extend(cx.notices.take());
+                    s(out, notes)?;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    /// `PortalRunSelect`: up to `count` rows (`FETCH_ALL`: all) forward
+    /// or backward; returns how many.
+    pub fn run_select(
+        &mut self,
+        ctx: &QueryCtx,
+        forward: bool,
+        count: i64,
+        sink: Option<Sink>,
+    ) -> Result<u64> {
+        let all = count == FETCH_ALL;
+        let want = if all { 0 } else { count.max(0) as u64 };
+        if forward {
+            if self.at_end || count <= 0 {
+                return Ok(0);
+            }
+            let n = self.exec_run(ctx, true, want, sink)?;
+            if n > 0 {
+                self.at_start = false;
+            }
+            if all || n < want {
+                self.at_end = true;
+            }
+            self.pos += n;
+            Ok(n)
+        } else {
+            if self.options & CURSOR_OPT_NO_SCROLL != 0 {
+                return Err(no_backward());
+            }
+            if self.at_start || count <= 0 {
+                return Ok(0);
+            }
+            let n = self.exec_run(ctx, false, want, sink)?;
+            if n > 0 && self.at_end {
+                self.at_end = false;
+                self.pos += 1;
+            }
+            if all || n < want {
+                self.at_start = true;
+                self.pos = 0;
+            } else {
+                self.pos -= n;
+            }
+            Ok(n)
+        }
+    }
+
+    /// `DoPortalRewind`.
+    fn rewind(&mut self) -> Result<()> {
+        if self.at_start && !self.at_end {
+            return Ok(());
+        }
+        if self.options & CURSOR_OPT_NO_SCROLL != 0 {
+            return Err(no_backward());
+        }
+        self.cur = 0;
+        self.cur_tid = None;
+        self.at_start = true;
+        self.at_end = false;
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// `DoPortalRunFetch`: FETCH (rows to `sink`) or MOVE (`sink` none).
+    pub fn fetch(
+        &mut self,
+        ctx: &QueryCtx,
+        dir: FetchDirection,
+        mut count: i64,
+        sink: Option<Sink>,
+    ) -> Result<u64> {
+        use FetchDirection::*;
+        let mut forward = match dir {
+            Forward | Backward => {
+                let f = dir == Forward;
+                if count < 0 {
+                    count = -count;
+                    !f
+                } else {
+                    f
+                }
+            }
+            Absolute => {
+                if count > 0 {
+                    if (count - 1) as u64 <= self.pos / 2 || self.pos >= i64::MAX as u64 {
+                        self.rewind()?;
+                        if count > 1 {
+                            self.run_select(ctx, true, count - 1, None)?;
+                        }
+                    } else {
+                        let pos = self.pos as i64 + self.at_end as i64;
+                        if count <= pos {
+                            self.run_select(ctx, false, pos - count + 1, None)?;
+                        } else if count > pos + 1 {
+                            self.run_select(ctx, true, count - pos - 1, None)?;
+                        }
+                    }
+                    return self.run_select(ctx, true, 1, sink);
+                } else if count < 0 {
+                    self.run_select(ctx, true, FETCH_ALL, None)?;
+                    if count < -1 {
+                        self.run_select(ctx, false, -count - 1, None)?;
+                    }
+                    return self.run_select(ctx, false, 1, sink);
+                }
+                self.rewind()?;
+                return self.run_select(ctx, true, 0, sink);
+            }
+            Relative => {
+                if count > 0 {
+                    if count > 1 {
+                        self.run_select(ctx, true, count - 1, None)?;
+                    }
+                    return self.run_select(ctx, true, 1, sink);
+                } else if count < 0 {
+                    if count < -1 {
+                        self.run_select(ctx, false, -count - 1, None)?;
+                    }
+                    return self.run_select(ctx, false, 1, sink);
+                }
+                true
+            }
+        };
+        if count == 0 {
+            let on_row = !self.at_start && !self.at_end;
+            if sink.is_none() {
+                return Ok(on_row as u64);
+            }
+            if on_row {
+                // re-fetch the current row: back one, then forward one
+                self.run_select(ctx, false, 1, None)?;
+                count = 1;
+                forward = true;
+            }
+        }
+        if !forward && count == FETCH_ALL && sink.is_none() {
+            let mut n = self.pos;
+            if n > 0 && !self.at_end {
+                n -= 1;
+            }
+            self.rewind()?;
+            return Ok(n);
+        }
+        self.run_select(ctx, forward, count, sink)
+    }
+
+    /// `PersistHoldablePortal`: run the query to its end, keeping the
+    /// rows, so the portal outlives the transaction.
+    fn persist(&mut self, ctx: &QueryCtx) -> Result<()> {
+        if self.node.is_none() {
+            return Ok(());
+        }
+        self.with_cx(ctx, |this, cx| {
+            while let Some(r) = this.node.as_mut().unwrap().next(cx)? {
+                cx.check_cancel()?;
+                this.store.push_back((r, None));
+            }
+            this.node = None;
+            Ok(())
+        })
+    }
+}
+
+/// A SQL cursor: a visible portal with a name.
+pub(crate) struct Cursor {
+    portal: Portal,
+    /// The query string it was declared in (`sourceText`).
+    source: String,
+    /// `creation_time`: the declaring statement's start.
+    created: i64,
+    /// [`Session::xact_gen`] and subtransaction it was declared in.
+    xact_gen: u64,
+    subid: storage::SubTransactionId,
+    /// WITH HOLD, run to its end at commit: no executor any more.
+    held: bool,
+    /// Failed while running (`PORTAL_FAILED`): FETCH refuses it.
+    failed: bool,
+    /// FOR UPDATE/SHARE: the tables it locks, once per reference
+    /// (`es_rowmarks`).
+    locks: Option<Vec<Oid>>,
+}
+
+/// Forget the cursors of ended transactions and rolled-back
+/// subtransactions (`AtCleanup_Portals`, `AtSubCleanup_Portals`), done
+/// lazily on the next look. Held ones stay, failed or not.
+fn prune(session: &Session, x: &Transaction) {
+    let g = session.xact_gen.get();
+    session
+        .cursors
+        .borrow_mut()
+        .retain(|_, c| c.held || c.xact_gen == g && x.subid_live(c.subid));
+}
+
+fn does_not_exist(name: &str) -> PgError {
+    error!(
+        sqlstate::UNDEFINED_CURSOR,
+        "cursor \"%s\" does not exist", name
+    )
+}
+
+fn done(tag: &str) -> UtilityResult {
+    UtilityResult {
+        tag: tag.into(),
+        catalog: None,
+        notices: Vec::new(),
+        rows: None,
+    }
+}
+
+/// Whether [`run`] handles `stmt`.
+pub fn handles(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::DeclareCursor(_) | Stmt::Fetch(_) | Stmt::ClosePortal(_)
+    )
+}
+
+/// DECLARE, FETCH/MOVE (text rows) or CLOSE.
+pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    match stmt {
+        Stmt::DeclareCursor(d) => declare(sql, d, ctx),
+        Stmt::Fetch(f) => fetch(f, ctx).map(|r| r.0),
+        Stmt::ClosePortal(c) => close(c, ctx),
+        _ => unreachable!(),
+    }
+}
+
+/// `ExecSupportsBackwardScan`.
+pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
+    use crate::nodes::Plan::*;
+    match p {
+        Result { child, .. } => child.as_deref().is_some_and(supports_backward),
+        Append { children, .. } => children.iter().all(supports_backward),
+        SubqueryScan { child, .. } | Limit { child, .. } => supports_backward(child),
+        // btree can scan backward
+        SeqScan { .. } | IndexScan { .. } | FunctionScan { .. } | ValuesScan { .. } => true,
+        CteScan { .. } | Material { .. } | Sort { .. } => true,
+        _ => false,
+    }
+}
+
+/// `PerformCursorOpen` (with `transformDeclareCursorStmt`'s checks). The
+/// caller checked the transaction block (`RequireTransactionBlock`).
+pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    let both = |a, b| {
+        error!(
+            sqlstate::INVALID_CURSOR_DEFINITION,
+            "cannot specify both %s and %s", a, b
+        )
+    };
+    let opts = d.options;
+    if opts & CURSOR_OPT_SCROLL != 0 && opts & CURSOR_OPT_NO_SCROLL != 0 {
+        return Err(both("SCROLL", "NO SCROLL"));
+    }
+    if opts & CURSOR_OPT_ASENSITIVE != 0 && opts & CURSOR_OPT_INSENSITIVE != 0 {
+        return Err(both("ASENSITIVE", "INSENSITIVE"));
+    }
+    let raw = RawStmt {
+        stmt: (*d.query).clone(),
+        stmt_location: 0,
+        stmt_len: 0,
+    };
+    let p = crate::prepare(sql, &raw, ctx)?;
+    let locking = match &raw.stmt {
+        Stmt::Select(s) if !s.locking_clause.is_empty() => Some(&s.locking_clause[..]),
+        _ => None,
+    };
+    let lock = locking.map(|l| l[0].strength);
+    if let Some(l) = lock {
+        let lcs = crate::analyze::setop::lcs_as_string(l);
+        if opts & CURSOR_OPT_HOLD != 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DECLARE CURSOR WITH HOLD ... %s is not supported", lcs
+            )
+            .detail("Holdable cursors must be READ ONLY.", vec![]));
+        }
+        if opts & CURSOR_OPT_SCROLL != 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "DECLARE SCROLL CURSOR ... %s is not supported", lcs
+            )
+            .detail("Scrollable cursors must be READ ONLY.", vec![]));
+        }
+        if opts & CURSOR_OPT_INSENSITIVE != 0 {
+            return Err(error!(
+                sqlstate::INVALID_CURSOR_DEFINITION,
+                "DECLARE INSENSITIVE CURSOR ... %s is not valid", lcs
+            )
+            .detail("Insensitive cursors must be READ ONLY.", vec![]));
+        }
+    }
+    if d.portalname.is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_CURSOR_NAME,
+            "invalid cursor name: must not be empty"
+        ));
+    }
+    prune(ctx.session, ctx.xact);
+    if ctx.session.cursors.borrow().contains_key(&d.portalname) {
+        return Err(error!(
+            sqlstate::DUPLICATE_CURSOR,
+            "cursor \"%s\" already exists",
+            d.portalname.as_str()
+        ));
+    }
+    let mut options = opts;
+    if opts & (CURSOR_OPT_SCROLL | CURSOR_OPT_NO_SCROLL) == 0 {
+        options |= if lock.is_none() && supports_backward(&p.plan.plan) {
+            CURSOR_OPT_SCROLL
+        } else {
+            CURSOR_OPT_NO_SCROLL
+        };
+    }
+    let locks = locking.map(|l| locked_rels(&p.query, l));
+    let mut notices = p.take_notices();
+    let portal = Portal::start(ctx, Rc::new(p), Vec::new(), options)?;
+    notices.extend(portal.prepared.take_notices());
+    ctx.session.cursors.borrow_mut().insert(
+        d.portalname.clone(),
+        Cursor {
+            portal,
+            source: sql.into(),
+            created: ctx.dt.stmt_start,
+            xact_gen: ctx.session.xact_gen.get(),
+            subid: ctx.xact.subid(),
+            held: false,
+            failed: false,
+            locks,
+        },
+    );
+    let mut r = done("DECLARE CURSOR");
+    r.notices = notices;
+    Ok(r)
+}
+
+/// The tables FOR UPDATE/SHARE `l` locks in `q`'s FROM list: all of
+/// them, or those named after OF (`transformLockingClause`).
+fn locked_rels(q: &crate::nodes::Query, l: &[parser::ast::LockingClause]) -> Vec<Oid> {
+    let all = l.iter().any(|c| c.locked_rels.is_empty());
+    q.rtable
+        .iter()
+        .filter_map(|r| match r.kind {
+            crate::nodes::RteKind::Relation { relid, .. } => Some((relid, &r.eref.aliasname)),
+            _ => None,
+        })
+        .filter(|(_, n)| {
+            all || l
+                .iter()
+                .any(|c| c.locked_rels.iter().any(|rv| &rv.relname == *n))
+        })
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// Whether a scan of `relid` is reachable through Result, Limit,
+/// SubqueryScan and Append nodes, once (execCurrent.c `search_plan_tree`).
+fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
+    use crate::nodes::Plan::*;
+    match p {
+        SeqScan { relid: r, .. } | IndexScan { relid: r, .. } | BitmapHeapScan { relid: r, .. } => {
+            *r == relid
+        }
+        Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,
+        Result { child: Some(c), .. } => search_plan(c, relid),
+        Limit { child, .. } | SubqueryScan { child, .. } => search_plan(child, relid),
+        _ => false,
+    }
+}
+
+fn tid_of(d: &Datum) -> Tid {
+    let b = d.as_bytes();
+    let hi = u16::from_le_bytes([b[0], b[1]]) as u32;
+    let lo = u16::from_le_bytes([b[2], b[3]]) as u32;
+    ((hi << 16) | lo, u16::from_le_bytes([b[4], b[5]]))
+}
+
+/// `execCurrentOf` (`WHERE CURRENT OF`): arguments cursor name, target
+/// table, the row's ctid and tableoid; true for the row the cursor is on.
+pub(crate) fn current_of(cx: &exec::funcs::FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let arg = |i: usize| a[i].as_ref().unwrap();
+    let name = String::from_utf8_lossy(arg(0).as_bytes()).into_owned();
+    let relid = arg(1).as_oid();
+    let row = (arg(3).as_oid(), tid_of(arg(2)));
+    let env = cx.io.env.ok_or_else(|| does_not_exist(&name))?;
+    prune(env.session, env.xact);
+    let map = env.session.cursors.borrow();
+    let c = map.get(&name).ok_or_else(|| does_not_exist(&name))?;
+    let table = cx.io.cat.rel(relid).map_or("", |r| r.relname.as_str());
+    let n = name.as_str();
+    if c.held {
+        return Err(error!(
+            sqlstate::INVALID_CURSOR_STATE,
+            "cursor \"%s\" is held from a previous transaction", n
+        ));
+    }
+    match &c.locks {
+        Some(l) => match l.iter().filter(|&&r| r == relid).count() {
+            0 => {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cursor \"%s\" does not have a FOR UPDATE/SHARE reference to table \"%s\"",
+                    n,
+                    table
+                ));
+            }
+            1 => {}
+            _ => {
+                return Err(error!(
+                    sqlstate::INVALID_CURSOR_STATE,
+                    "cursor \"%s\" has multiple FOR UPDATE/SHARE references to table \"%s\"",
+                    n,
+                    table
+                ));
+            }
+        },
+        None if !search_plan(&c.portal.prepared.plan.plan, relid) => {
+            return Err(error!(
+                sqlstate::INVALID_CURSOR_STATE,
+                "cursor \"%s\" is not a simply updatable scan of table \"%s\"", n, table
+            ));
+        }
+        None => {}
+    }
+    if c.portal.at_start || c.portal.at_end {
+        return Err(error!(
+            sqlstate::INVALID_CURSOR_STATE,
+            "cursor \"%s\" is not positioned on a row", n
+        ));
+    }
+    // ponytail: the current row of a FOR UPDATE join cursor isn't
+    // tracked (stock reads the row mark's ctid): it matches nothing.
+    let Some((rel, tid)) = c.portal.cur_tid else {
+        return Ok(Some(Datum::from_bool(false)));
+    };
+    let loc = cx.io.cat.locator(env.xact.cluster(), rel)?;
+    let tid = latest_tid(env.xact, loc, tid)?;
+    Ok(Some(Datum::from_bool((rel, tid) == row)))
+}
+
+/// `heap_get_latest_tid`: the newest version of the row at `tid` along
+/// its update chain, skipping versions of rolled-back writes.
+// ponytail: "stands" (ours or committed) instead of the statement
+// snapshot's visibility; enough for the cursor's own transaction.
+fn latest_tid(x: &Transaction, rel: storage::RelFileLocator, mut tid: Tid) -> Result<Tid> {
+    const HEAP_XMAX_LOCK_ONLY: u16 = 0x0080;
+    const HEAP_XMAX_INVALID: u16 = 0x0800;
+    let mut found = tid;
+    let mut prior = None;
+    while let Some(t) = storage::heapam::read_tuple(x.cluster(), rel, tid)? {
+        if prior.is_some_and(|p| p != t.xmin) || !crate::xid_stands(x, t.xmin) {
+            break;
+        }
+        found = tid;
+        if t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_LOCK_ONLY) != 0 || t.ctid == t.tid {
+            break;
+        }
+        prior = Some(t.xmax);
+        tid = t.ctid;
+    }
+    Ok(found)
+}
+
+/// Take cursor `name` out of the session's map while it runs.
+fn take(ctx: &QueryCtx, name: &str) -> Result<Cursor> {
+    prune(ctx.session, ctx.xact);
+    ctx.session
+        .cursors
+        .borrow_mut()
+        .remove(name)
+        .ok_or_else(|| does_not_exist(name))
+}
+
+/// `PerformPortalFetch`: the result and whether the cursor is BINARY.
+pub fn fetch(f: &FetchStmt, ctx: &QueryCtx) -> Result<(UtilityResult, bool)> {
+    let mut c = take(ctx, &f.portalname)?;
+    let put = |c: Cursor| {
+        ctx.session
+            .cursors
+            .borrow_mut()
+            .insert(f.portalname.clone(), c)
+    };
+    if c.failed {
+        put(c);
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "portal \"%s\" cannot be run",
+            f.portalname.as_str()
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut notices = Vec::new();
+    let mut sink = |r, n: Vec<PgError>| {
+        rows.push(r);
+        notices.extend(n);
+        Ok(())
+    };
+    let r = c.portal.fetch(
+        ctx,
+        f.direction,
+        f.how_many,
+        (!f.ismove).then_some(&mut sink as Sink),
+    );
+    c.failed |= r.is_err();
+    let cols = c.portal.columns().map(<[_]>::to_vec);
+    let binary = c.portal.options & CURSOR_OPT_BINARY != 0;
+    put(c);
+    let n = r?;
+    let mut res = done(&format!("{} {n}", if f.ismove { "MOVE" } else { "FETCH" }));
+    res.notices = notices;
+    if !f.ismove {
+        res.rows = cols.map(|c| (c, rows));
+    }
+    Ok((res, binary))
+}
+
+/// FETCH's result columns (`UtilityTupleDescriptor`): the cursor's, none
+/// for MOVE or a cursor that doesn't exist.
+pub fn fetch_columns(f: &FetchStmt, ctx: &QueryCtx) -> Option<Vec<crate::Column>> {
+    if f.ismove {
+        return None;
+    }
+    prune(ctx.session, ctx.xact);
+    let map = ctx.session.cursors.borrow();
+    map.get(&f.portalname)?.portal.columns().map(<[_]>::to_vec)
+}
+
+/// `PerformPortalClose`.
+pub fn close(c: &ClosePortalStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    prune(ctx.session, ctx.xact);
+    let mut map = ctx.session.cursors.borrow_mut();
+    match &c.portalname {
+        None => {
+            map.clear();
+            Ok(done("CLOSE CURSOR ALL"))
+        }
+        Some(n) => {
+            map.remove(n).ok_or_else(|| does_not_exist(n))?;
+            Ok(done("CLOSE CURSOR"))
+        }
+    }
+}
+
+/// Whether a WITH HOLD cursor still needs its rows at commit.
+pub(crate) fn has_unheld(session: &Session) -> bool {
+    session
+        .cursors
+        .borrow()
+        .values()
+        .any(|c| c.portal.options & CURSOR_OPT_HOLD != 0 && !c.held)
+}
+
+/// `PreCommit_Portals`: WITH HOLD cursors keep their rows; others go.
+pub(crate) fn pre_commit(ctx: &QueryCtx) -> Result<()> {
+    prune(ctx.session, ctx.xact);
+    let names: Vec<String> = ctx
+        .session
+        .cursors
+        .borrow()
+        .iter()
+        .filter(|(_, c)| c.portal.options & CURSOR_OPT_HOLD != 0 && !c.held && !c.failed)
+        .map(|(n, _)| n.clone())
+        .collect();
+    for n in names {
+        let mut c = take(ctx, &n)?;
+        let r = c.portal.persist(ctx);
+        c.held = r.is_ok();
+        if r.is_ok() {
+            ctx.session.cursors.borrow_mut().insert(n, c);
+        }
+        r?;
+    }
+    Ok(())
+}
+
+/// `pg_cursor()`: name, statement, is_holdable, is_binary,
+/// is_scrollable, creation_time.
+pub(crate) fn cursors(session: &Session, x: &Transaction) -> exec::funcs::Rows {
+    prune(session, x);
+    let rows: Vec<_> = session
+        .cursors
+        .borrow()
+        .iter()
+        .map(|(n, c)| {
+            let o = c.portal.options;
+            Ok(vec![
+                Some(Datum::from_bytes(n.as_bytes())),
+                Some(Datum::from_bytes(c.source.as_bytes())),
+                Some(Datum::from_bool(o & CURSOR_OPT_HOLD != 0)),
+                Some(Datum::from_bool(o & CURSOR_OPT_BINARY != 0)),
+                Some(Datum::from_bool(o & CURSOR_OPT_SCROLL != 0)),
+                Some(Datum::from_i64(c.created)),
+            ])
+        })
+        .collect();
+    Box::new(rows.into_iter())
+}

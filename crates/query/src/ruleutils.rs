@@ -1029,6 +1029,10 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),
+            Expr::CurrentOf(c) => {
+                self.buf.push_str("CURRENT OF ");
+                self.buf.push_str(&quote(&c.cursor_name));
+            }
             Expr::JsonValueExpr(j) => {
                 self.expr(&j.raw_expr, false);
                 self.buf.push_str(&crate::jsondeparse::format(&j.format));

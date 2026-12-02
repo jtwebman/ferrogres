@@ -43,7 +43,7 @@ struct Key {
 /// An open scan. Iterating gives each matching heap TID with its index
 /// tuple (for index-only scans: [`deform`] it with [`BtIndex::atts`]).
 pub struct BtScan<'a> {
-    c: &'a Cluster,
+    c: crate::ClusterRef<'a>,
     ix: Cow<'a, BtIndex>,
     keys: Vec<Key>,
     backward: bool,
@@ -68,16 +68,26 @@ fn commute(s: u16) -> u16 {
 
 impl<'a> BtScan<'a> {
     pub fn new(c: &'a Cluster, ix: &'a BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
-        Self::with(c, Cow::Borrowed(ix), keys, backward)
+        Self::with(
+            crate::ClusterRef::Borrowed(c),
+            Cow::Borrowed(ix),
+            keys,
+            backward,
+        )
     }
 
     /// [`BtScan::new`] over an index descriptor the scan owns.
     pub fn owned(c: &'a Cluster, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> BtScan<'a> {
-        Self::with(c, Cow::Owned(ix), keys, backward)
+        Self::with(
+            crate::ClusterRef::Borrowed(c),
+            Cow::Owned(ix),
+            keys,
+            backward,
+        )
     }
 
     fn with(
-        c: &'a Cluster,
+        c: crate::ClusterRef<'a>,
         ix: Cow<'a, BtIndex>,
         keys: Vec<ScanKey>,
         backward: bool,
@@ -131,7 +141,7 @@ impl<'a> BtScan<'a> {
     }
 
     fn page(&self, blk: u32) -> Result<Page> {
-        read_page(&self.c.buffers.lock(), self.c, &self.ix, blk)
+        read_page(&self.c.buffers.lock(), &self.c, &self.ix, blk)
     }
 
     /// `_bt_first`: position on the first leaf page and read it.
@@ -204,7 +214,7 @@ impl<'a> BtScan<'a> {
             let mut pool = self.c.buffers.lock();
             let r = Rel {
                 pool: &mut pool,
-                c: self.c,
+                c: &self.c,
                 ix: &self.ix,
             };
             r.search(&key)?
@@ -379,6 +389,14 @@ impl<'a> BtScan<'a> {
             }
             self.steppage()?;
         }
+    }
+}
+
+impl BtScan<'static> {
+    /// [`BtScan::owned`] holding a share of the cluster, so the scan can
+    /// live across calls (a portal's executor).
+    pub fn shared(c: Arc<Cluster>, ix: BtIndex, keys: Vec<ScanKey>, backward: bool) -> Self {
+        Self::with(crate::ClusterRef::Shared(c), Cow::Owned(ix), keys, backward)
     }
 }
 

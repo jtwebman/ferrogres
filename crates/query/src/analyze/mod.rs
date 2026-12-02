@@ -23,7 +23,7 @@ mod coerce;
 pub(crate) mod collate;
 pub(crate) mod cte;
 mod expr;
-mod setop;
+pub(crate) mod setop;
 mod sqljson;
 mod sqljson_func;
 mod sublink;

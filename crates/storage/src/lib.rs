@@ -235,6 +235,24 @@ pub(crate) fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
+/// The cluster a scan reads: borrowed, or shared so the scan can outlive
+/// the borrow (a portal's executor kept between Executes and FETCHes).
+pub enum ClusterRef<'a> {
+    Borrowed(&'a Cluster),
+    Shared(std::sync::Arc<Cluster>),
+}
+
+impl std::ops::Deref for ClusterRef<'_> {
+    type Target = Cluster;
+
+    fn deref(&self) -> &Cluster {
+        match self {
+            ClusterRef::Borrowed(c) => c,
+            ClusterRef::Shared(c) => c,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

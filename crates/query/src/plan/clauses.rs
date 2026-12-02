@@ -397,6 +397,7 @@ impl Ece<'_, '_> {
             | Expr::SqlValueFunction(_)
             | Expr::NextValue(_)
             | Expr::MergeSupportFunc(_)
+            | Expr::CurrentOf(_)
             | Expr::SubPlan(_) => e,
             // eval_const_expressions_mutator T_Param with PARAM_FLAG_CONST
             Expr::Param(p) => match self.bound.and_then(|b| b.get(p.paramid.wrapping_sub(1))) {

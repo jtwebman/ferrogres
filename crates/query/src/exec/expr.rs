@@ -965,6 +965,26 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
         Expr::NextValue(n) => ExprState::NextValue(n.seqid, n.type_id),
+        Expr::CurrentOf(c) => {
+            use super::typeio::oid::TID;
+            use types::typoid::{OID, TEXT};
+            let mut args = vec![
+                ExprState::Const(Some(Datum::from_bytes(c.cursor_name.as_bytes()))),
+                ExprState::Const(Some(Datum::from_oid(c.relid))),
+            ];
+            for a in &c.args {
+                args.push(compile(cat, a, layout)?);
+            }
+            ExprState::Native(Box::new(NativeCall {
+                f: crate::portalcmds::current_of,
+                strict: true,
+                args,
+                argtypes: vec![TEXT, OID, TID, OID],
+                rettype: types::typoid::BOOL,
+                variadic: false,
+                collation: 0,
+            }))
+        }
         // The ModifyTable puts the action's name in the row (key (0, 0)).
         Expr::MergeSupportFunc(_) => ExprState::Slot(*layout.get(&(0, 0)).ok_or_else(|| {
             error!(

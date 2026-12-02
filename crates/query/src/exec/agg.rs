@@ -591,8 +591,8 @@ struct Group {
 }
 
 /// The `Agg` node's run-time state.
-pub struct AggNode<'a> {
-    pub(super) child: Node<'a>,
+pub struct AggNode {
+    pub(super) child: Node,
     /// Group keys (the first input columns); empty for plain or hashed
     /// aggregation.
     pub(super) group: Vec<(SortKey, Builtin)>,
@@ -608,7 +608,7 @@ pub struct AggNode<'a> {
     pub(super) done: bool,
 }
 
-impl<'a> AggNode<'a> {
+impl<'a> AggNode {
     fn new_groups(&self) -> Vec<Group> {
         self.aggs
             .iter()

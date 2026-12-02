@@ -603,6 +603,17 @@ fn node(s: &mut Out, e: &Expr) {
                 p.expr_base_type
             );
         }
+        Expr::CurrentOf(c) => {
+            let cvarno = match c.args.first() {
+                Some(Expr::Var(v)) => v.varno,
+                _ => 0,
+            };
+            w!(
+                "{{CURRENTOFEXPR :cvarno {} :cursor_name {} :cursor_param 0}}",
+                cvarno,
+                c.cursor_name
+            );
+        }
         Expr::MergeSupportFunc(m) => {
             w!(
                 "{{MERGESUPPORTFUNC :msftype {} :msfcollid {} :location {}}}",

@@ -367,7 +367,7 @@ impl IndexKeys {
 }
 
 /// `IndexScanState` (and `IndexOnlyScanState`).
-pub struct IndexScanNode<'a> {
+pub struct IndexScanNode {
     heap: HeapCols,
     keys: IndexKeys,
     backward: bool,
@@ -375,11 +375,13 @@ pub struct IndexScanNode<'a> {
     started: bool,
     sets: std::vec::IntoIter<Vec<ScanKey>>,
     recheck: Vec<usize>,
-    cur: Option<BtScan<'a>>,
+    cur: Option<BtScan<'static>>,
+    /// The heap row returned last.
+    last: Option<storage::Tid>,
 }
 
-impl<'a> IndexScanNode<'a> {
-    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<IndexScanNode<'a>> {
+impl<'a> IndexScanNode {
+    pub fn new(cx: &ExecCx<'a>, plan: &Plan) -> Result<IndexScanNode> {
         let Plan::IndexScan {
             relid,
             cols,
@@ -405,7 +407,12 @@ impl<'a> IndexScanNode<'a> {
             sets: Vec::new().into_iter(),
             recheck: Vec::new(),
             cur: None,
+            last: None,
         })
+    }
+
+    pub fn current_tid(&self) -> Option<(Oid, storage::Tid)> {
+        self.last.map(|t| (self.heap.relid, t))
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
@@ -417,14 +424,15 @@ impl<'a> IndexScanNode<'a> {
             self.recheck = re;
             self.sets = sets.into_iter();
         }
+        self.last = None;
         loop {
             cx.check_cancel()?;
             if self.cur.is_none() {
                 let Some(keys) = self.sets.next() else {
                     return Ok(None);
                 };
-                self.cur = Some(BtScan::owned(
-                    cx.cluster,
+                self.cur = Some(BtScan::shared(
+                    cx.xact.cluster().clone(),
                     self.keys.bt.clone(),
                     keys,
                     self.backward,
@@ -451,6 +459,7 @@ impl<'a> IndexScanNode<'a> {
                 }
             }
             if ok && qual(&self.filter, &row, cx)? {
+                self.last = Some(tid);
                 return Ok(Some(row));
             }
         }
