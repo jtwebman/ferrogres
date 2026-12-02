@@ -2110,8 +2110,9 @@ pub enum Plan {
     },
     /// INSERT, UPDATE or DELETE on `relid`, one row per child row. INSERT:
     /// the child row holds the columns `attnums` (others are NULL).
-    /// UPDATE/DELETE: the child row is the whole new (UPDATE) or old
-    /// (DELETE) row, one value per attribute, then the old row's ctid.
+    /// UPDATE: the child row is the new values of the columns `attnums`,
+    /// then the old row's ctid (DELETE: just the ctid; both read the old
+    /// row by it), `nmarks` ctids and RETURNING's columns of other tables.
     /// `returning` reads the written row as range table entry `rti`.
     ModifyTable {
         operation: CmdType,
@@ -2119,6 +2120,9 @@ pub enum Plan {
         rti: usize,
         attnums: Vec<i16>,
         returning: Vec<Expr>,
+        /// UPDATE/DELETE: how many ctids of the other tables (row marks)
+        /// the child row has, before RETURNING's columns of them.
+        nmarks: usize,
         child: Box<Plan>,
         /// UPDATE/DELETE through an inheritance parent: the member tables
         /// (the parent first); the child row ends with `tableoid` after

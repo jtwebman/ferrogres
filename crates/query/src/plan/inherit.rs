@@ -135,9 +135,7 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
-        for (i, t) in q.target_list.iter_mut().enumerate().skip(at + 1) {
-            t.resno = i as i16 + 1;
-        }
+        super::renumber_junk(&mut q.target_list);
     }
     Ok(out)
 }

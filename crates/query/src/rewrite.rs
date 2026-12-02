@@ -667,16 +667,6 @@ fn rewrite_rule_action(
                 "could not find replacement targetlist entry for attno %d", a as i32
             ));
         }
-        // (a rule's NEW and OLD of columns its action doesn't write end up
-        // as Vars of the original target, which RETURNING can't read yet)
-        if ret.iter().any(|t| {
-            (t.expr.vars().iter()).any(|v| v.varlevelsup == 0 && v.varno != action.result_relation)
-        }) {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "%s is not supported yet", "RETURNING of other tables' columns"
-            ));
-        }
         action.returning_list = ret;
         // the triggering query's names for OLD and NEW
         action.returning_old_alias = q.returning_old_alias.clone();
