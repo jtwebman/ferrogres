@@ -724,6 +724,33 @@ fn toast_writes() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// P1-98: `sql/smallbugs.sql` (TOAST reads in the creating transaction,
+/// bit-string constants, pg_column_*, ProjectSet over Result, cursor and
+/// portal names) through `difftest`: zero differences.
+#[test]
+fn smallbugs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/smallbugs.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "smallbugs.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 15, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/inherit.sql` (table inheritance, P1-61) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
 #[test]

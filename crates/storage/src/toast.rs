@@ -13,7 +13,10 @@
 //! pointer, so readers only ever see plain values. Writes (creating TOAST
 //! values) are P2-6.
 
-use crate::heap::{HEADER_LEN, HEAP_HASNULL, HeapScan, Vis};
+use crate::clog::INVALID_XID;
+use crate::heap::{
+    HEADER_LEN, HEAP_HASNULL, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HeapScan, Vis, xmax_locked_only,
+};
 use crate::smgr::DEFAULT_TABLESPACE;
 use crate::{Cluster, Db, Oid, RelFileLocator, bootstrap};
 use errors::{PgError, Result, error, sqlstate};
@@ -57,12 +60,28 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
         .unwrap()
         + 1;
     let loc = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
-    for t in c.scan(loc)? {
+    // Not `Cluster::scan`: the heap may be created by a transaction still
+    // in progress, whose pg_class row isn't committed. Take rows whose
+    // inserter isn't aborted and whose deleter hasn't committed; the last
+    // such version wins (the newest, if our own xact updated it).
+    // ponytail: no snapshot (the scan can't see the caller's); fine while
+    // nothing rewrites a TOAST table under an open reader.
+    let mut found = None;
+    for t in HeapScan::new(c, loc, Vis::Toast)? {
         let t = t?;
-        let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
-        if v[0].as_ref().map(|d| d.as_oid()) != Some(toastrelid) {
+        let dead = t.xmax != INVALID_XID
+            && t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI) == 0
+            && !xmax_locked_only(t.infomask)
+            && c.xid_did_commit(t.xmax)?;
+        if dead {
             continue;
         }
+        let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
+        if v[0].as_ref().map(|d| d.as_oid()) == Some(toastrelid) {
+            found = Some(v);
+        }
+    }
+    if let Some(v) = found {
         let get = |i: usize| v[i].as_ref().ok_or_else(nested);
         let name = types::nameout(get(name_i)?.as_bytes());
         let shared = get(shared_i)?.as_bool();

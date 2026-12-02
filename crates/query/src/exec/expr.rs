@@ -737,7 +737,18 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 Impl::Cx(f) => ExprState::FuncCx { f, strict, args },
                 Impl::Full(f) => ExprState::FuncFull { f, strict, args },
                 Impl::Native(Native::Scalar(func)) => ExprState::Native(Box::new(NativeCall {
-                    f: func,
+                    // pg_column_size of anything but a column is its in-memory size
+                    f: match (cat.proc(f.funcid), args.first()) {
+                        (Some(p), Some(a))
+                            if p.prosrc == "pg_column_size" && !matches!(a, ExprState::Slot(_)) =>
+                        {
+                            match super::funcs::native("pg_column_size_mem") {
+                                Some(Native::Scalar(m)) => m,
+                                _ => func,
+                            }
+                        }
+                        _ => func,
+                    },
                     strict,
                     args,
                     argtypes,

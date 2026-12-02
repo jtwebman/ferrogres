@@ -1316,7 +1316,15 @@ fn project_set(_cat: &CatalogSnapshot, plan: Plan) -> Result<Plan> {
     if !tlist.iter().any(has_srf) {
         return Ok(Plan::Result { tlist, qual, child });
     }
+    // no FROM: the SRFs run over a one-row empty Result, as in stock
     let mut qual = Some(qual);
+    child = child.or_else(|| {
+        Some(Box::new(Plan::Result {
+            tlist: Vec::new(),
+            qual: qual.take().unwrap_or_default(),
+            child: None,
+        }))
+    });
     let mut varno = PROJSET_VARNO;
     loop {
         let mut found = Vec::new();

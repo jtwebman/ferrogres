@@ -331,9 +331,11 @@ impl ParseState<'_> {
             },
             Some(ast::Value::Boolean(b)) => mk(BOOL, 1, Datum::from_bool(*b)),
             Some(ast::Value::String(s)) => mk(UNKNOWN, -2, Datum::from_bytes(s.as_bytes())),
-            Some(ast::Value::BitString(_)) => {
-                Err(self.pos(not_supported("bit string constants"), c.location))
-            }
+            // matches parse_node.c make_const T_BitString
+            Some(ast::Value::BitString(s)) => match types::varbit::bit_in(s, -1) {
+                Ok(v) => mk(types::typoid::BIT, -1, Datum::from_bytes(v)),
+                Err(e) => Err(self.pos(e, c.location)),
+            },
         }
     }
 

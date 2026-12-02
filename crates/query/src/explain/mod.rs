@@ -445,6 +445,19 @@ fn projects_append(tlist: &[Expr], qual: &[Expr], child: &Plan) -> bool {
             ))
 }
 
+/// A projection over a ProjectSet that computes with its results needs its
+/// own Result node (ProjectSet can't project, `is_projection_capable_path`).
+fn computes_over_srf(tlist: &[Expr], c: &Plan) -> bool {
+    fn over_srf(e: &Expr) -> bool {
+        matches!(e, Expr::Var(v) if v.varno > WINDOW_VARNO && v.varno <= PROJSET_VARNO)
+            || e.children().into_iter().any(over_srf)
+    }
+    matches!(c, Plan::ProjectSet { .. })
+        && tlist
+            .iter()
+            .any(|e| !matches!(e, Expr::Var(_) | Expr::Const(_)) && over_srf(e))
+}
+
 fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
     let raw = p;
     let mut proj = None;
@@ -456,7 +469,10 @@ fn shown(mut p: &Plan, mut lvl: usize) -> Shown<'_> {
                 tlist,
                 qual,
                 child: Some(c),
-            } if qual.iter().all(has_vars) && !projects_append(tlist, qual, c) => {
+            } if qual.iter().all(has_vars)
+                && !projects_append(tlist, qual, c)
+                && !computes_over_srf(tlist, c) =>
+            {
                 proj.get_or_insert((&tlist[..], &**c, lvl));
                 quals.extend(qual.iter().map(|q| (q, &**c, lvl)));
                 p = c;
@@ -1377,7 +1393,7 @@ impl<'a> Ex<'a> {
         let items: Vec<String> = match sh.proj {
             Some((tl, ctx, l)) => tl
                 .iter()
-                .map(|e| self.deparse(e, ctx, l, prefix, false))
+                .map(|e| self.deparse_top(e, ctx, l, prefix))
                 .collect(),
             None if let Plan::Result {
                 tlist,
@@ -1399,7 +1415,13 @@ impl<'a> Ex<'a> {
             }
             None => (0..ncols(sh.p))
                 .filter_map(|i| out_col(sh.p, i, sh.lvl))
-                .map(|c| self.deparse_ref(&c, prefix, false))
+                .map(|c| {
+                    if matches!(sh.p, Plan::ProjectSet { .. }) {
+                        self.deparse_top(&c.expr, c.ctx, c.lvl, prefix)
+                    } else {
+                        self.deparse_ref(&c, prefix, false)
+                    }
+                })
                 .collect(),
         };
         if !items.is_empty() {
