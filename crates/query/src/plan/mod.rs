@@ -341,10 +341,13 @@ fn has_volatile(cat: &CatalogSnapshot, q: &Query) -> bool {
 fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     let cur = g.level();
     for cte in &q.cte_list {
-        if cte.refcount == 0 && !cte.recursive {
+        // a data-modifying item runs once to completion, used or not
+        let dml = cte.query.command_type != CmdType::Select;
+        if cte.refcount == 0 && !cte.recursive && !dml {
             continue;
         }
-        let inline = !cte.recursive
+        let inline = !dml
+            && !cte.recursive
             && (cte.materialized == CteMaterialize::Never
                 || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
             && !has_volatile(g.cat, &cte.query);
@@ -688,12 +691,100 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.grouping_sets.is_empty() {
         q.group_clause = preprocess_groupclause(&q);
     }
-    // DELETE reads the old row only for RETURNING.
-    if q.command_type == CmdType::Delete && q.returning_list.is_empty() {
-        q.target_list.retain(|t| t.resjunk);
-        for (i, t) in q.target_list.iter_mut().enumerate() {
-            t.resno = i as i16 + 1;
+    // preprocess_targetlist: UPDATE computes only the columns it sets and
+    // DELETE none, then the row's identity (the executor fetches the old
+    // row by its ctid), the other tables' ctids (row marks) and the
+    // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
+    // view, which get the old row whole.
+    let mut nmarks = 0;
+    // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
+    if q.command_type == CmdType::Insert
+        && let RteKind::Relation {
+            relid,
+            relkind: b'r' | b'p',
+            ..
+        } = q.rte(q.result_relation).kind
+    {
+        let mut old = std::mem::take(&mut q.target_list);
+        for a in g.cat.columns(relid) {
+            let at = old.iter().position(|t| !t.resjunk && t.resno == a.attnum);
+            q.target_list.push(match at {
+                Some(i) => old.remove(i),
+                None => TargetEntry {
+                    expr: if a.attisdropped {
+                        crate::analyze::null_const(23)
+                    } else {
+                        crate::analyze::null_const(a.atttypid)
+                    },
+                    resno: a.attnum,
+                    resname: Some(a.attname.clone()),
+                    ressortgroupref: 0,
+                    resorigtbl: 0,
+                    resorigcol: 0,
+                    resjunk: false,
+                },
+            });
         }
+        q.target_list.extend(old);
+    }
+    if matches!(q.command_type, CmdType::Update | CmdType::Delete)
+        && matches!(
+            q.rte(q.result_relation).kind,
+            RteKind::Relation {
+                relkind: b'r' | b'p',
+                ..
+            }
+        )
+    {
+        let rti = q.result_relation;
+        let nextra =
+            crate::analyze::returning_extras(rti, q.returning_list.iter().map(|t| &t.expr)).len();
+        let plain = |t: &TargetEntry| {
+            matches!(&t.expr, Expr::Var(v) if v.varno == rti && v.varlevelsup == 0
+                && v.varattno == t.resno && v.location.0 < 0)
+        };
+        let attrs = g.cat.columns(match q.rte(rti).kind {
+            RteKind::Relation { relid, .. } => relid,
+            _ => unreachable!(),
+        });
+        let dead = |t: &TargetEntry| {
+            attrs
+                .iter()
+                .any(|a| a.attnum == t.resno && (a.attisdropped || a.attgenerated == b'v'))
+        };
+        let delete = q.command_type == CmdType::Delete;
+        q.target_list
+            .retain(|t| t.resjunk || !(delete || plain(t) || dead(t)));
+        // the other tables' ctids go before RETURNING's columns
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        let at = q.target_list.len() - nextra;
+        let marks: Vec<TargetEntry> = in_tree
+            .into_iter()
+            .filter(|&r| {
+                r != rti
+                    && matches!(
+                        q.rte(r).kind,
+                        RteKind::Relation { relkind: b'r', relid, inh, .. }
+                            if !(inh && g.cat.rel(relid).is_some_and(|c| c.relhassubclass))
+                    )
+            })
+            .map(|r| TargetEntry {
+                expr: crate::analyze::var(r, -1, crate::exec::typeio::oid::TID, -1, 0),
+                resno: 0,
+                resname: Some("ctid".into()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: true,
+            })
+            .collect();
+        nmarks = marks.len();
+        q.target_list.splice(at..at, marks);
+        renumber_junk(&mut q.target_list);
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
@@ -907,8 +998,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             rti: q.result_relation,
             attnums: match q.command_type {
                 CmdType::Merge => Vec::new(),
-                _ => q.target_list.iter().map(|t| t.resno).collect(),
+                _ => (q.target_list.iter())
+                    .filter(|t| !t.resjunk || q.command_type == CmdType::Insert)
+                    .map(|t| t.resno)
+                    .collect(),
             },
+            nmarks,
             returning: q.returning_list.iter().map(|t| t.expr.clone()).collect(),
             child: Box::new(plan),
             children: p.inh.remove(&q.result_relation).unwrap_or_default(),
@@ -1466,6 +1561,15 @@ fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     Plan::Dummy {
         layout: p.layout(),
         relids: relids.into_iter().collect(),
+    }
+}
+
+/// Junk entries are numbered after the columns the command assigns.
+pub(super) fn renumber_junk(tl: &mut [TargetEntry]) {
+    let mut next = (tl.iter().filter(|t| !t.resjunk).map(|t| t.resno)).fold(0, i16::max);
+    for t in tl.iter_mut().filter(|t| t.resjunk) {
+        next += 1;
+        t.resno = next;
     }
 }
 
@@ -2351,8 +2455,11 @@ impl Planner<'_, '_> {
         // reltarget: every Var use except inside the pushed quals
         let mut count: HashMap<(usize, i16), i64> = HashMap::new();
         for e in q.exprs() {
+            let ret = self.target_returning(e);
             for v in e.vars() {
-                *count.entry((v.varno, v.varattno)).or_default() += 1;
+                if !(ret && v.varno == q.result_relation) {
+                    *count.entry((v.varno, v.varattno)).or_default() += 1;
+                }
             }
         }
         for rte in &q.rtable {
@@ -2445,10 +2552,33 @@ impl Planner<'_, '_> {
         ));
     }
 
+    /// `e` is the RETURNING list of an UPDATE/DELETE on a table: its columns
+    /// of the target come from the row written, not from the scan.
+    fn target_returning(&self, e: &Expr) -> bool {
+        matches!(self.q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                self.q.rte(self.q.result_relation).kind,
+                RteKind::Relation {
+                    relkind: b'r' | b'p',
+                    ..
+                }
+            )
+            && self
+                .q
+                .returning_list
+                .iter()
+                .any(|t| std::ptr::eq(&t.expr, e))
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
-            needed.extend(e.vars().iter().map(|v| (v.varno, v.varattno)));
+            let ret = self.target_returning(e);
+            needed.extend(
+                (e.vars().iter())
+                    .filter(|v| !(ret && v.varno == self.q.result_relation))
+                    .map(|v| (v.varno, v.varattno)),
+            );
         }
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {

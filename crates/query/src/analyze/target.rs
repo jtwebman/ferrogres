@@ -303,7 +303,11 @@ impl ParseState<'_> {
     fn var_origin(&self, v: &Var) -> Option<(storage::Oid, i16)> {
         let ps = self.up(v.varlevelsup);
         let from_tlist = |q: &Query| {
-            let te = q.target_list.iter().find(|t| t.resno == v.varattno)?;
+            let tl = match q.command_type {
+                CmdType::Select => &q.target_list,
+                _ => &q.returning_list,
+            };
+            let te = tl.iter().find(|t| t.resno == v.varattno)?;
             (te.resorigtbl != 0).then_some((te.resorigtbl, te.resorigcol))
         };
         match &ps.rtable[v.varno - 1].kind {

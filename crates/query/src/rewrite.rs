@@ -677,16 +677,6 @@ fn rewrite_rule_action(
                 "could not find replacement targetlist entry for attno %d", a as i32
             ));
         }
-        // (a rule's NEW and OLD of columns its action doesn't write end up
-        // as Vars of the original target, which RETURNING can't read yet)
-        if ret.iter().any(|t| {
-            (t.expr.vars().iter()).any(|v| v.varlevelsup == 0 && v.varno != action.result_relation)
-        }) {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "%s is not supported yet", "RETURNING of other tables' columns"
-            ));
-        }
         action.returning_list = ret;
         // the triggering query's names for OLD and NEW
         action.returning_old_alias = q.returning_old_alias.clone();
@@ -723,9 +713,11 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 .filter(|t| !t.resjunk)
                 .map(|t| (t.resno, t.expr.clone()))
                 .collect();
-            q.target_list = crate::analyze::whole_row(rr, &attrs, set);
+            q.target_list = crate::analyze::whole_row(rr, &attrs, set, &q.returning_list);
         }
-        CmdType::Delete => q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new()),
+        CmdType::Delete => {
+            q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new(), &q.returning_list)
+        }
         _ => {}
     }
     Ok(())

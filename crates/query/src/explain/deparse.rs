@@ -148,6 +148,20 @@ impl<'a> Ex<'a> {
     /// What Var `(varno, attno)` evaluated over `ctx` is.
     fn resolve(&self, varno: usize, attno: i16, ctx: &'a Plan, lvl: usize) -> Def<'a> {
         let a = attno as usize;
+        // The target of UPDATE/DELETE with a single member (setrefs.c
+        // removed the Append): its Vars are the member's.
+        if let Plan::ModifyTable {
+            rti,
+            children,
+            operation: CmdType::Update | CmdType::Delete,
+            ..
+        } = &self.p.plan
+            && *rti == varno
+            && lvl == self.p.levels.len() - 1
+            && let [c] = children.as_slice()
+        {
+            return Def::Rte(lvl, c.rti);
+        }
         if varno == AGG_VARNO {
             if let Some(Plan::Agg {
                 group,

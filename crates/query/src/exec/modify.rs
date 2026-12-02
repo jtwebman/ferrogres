@@ -926,16 +926,18 @@ fn merge_twice() -> PgError {
 
 /// The columns of `attrs` a target list (`Plan::Result` child of UPDATE)
 /// gives new values: `(assigned, named in SET)`.
-fn update_columns(attrs: &[PgAttribute], rti: usize, tlist: &[Expr]) -> (Vec<bool>, Vec<bool>) {
-    let plain = |a: &PgAttribute, e: &Expr, located: bool| {
-        matches!(e, Expr::Var(v)
-            if v.varno == rti && v.varattno == a.attnum && (!located || v.location.0 < 0))
-    };
-    attrs
-        .iter()
-        .zip(tlist)
-        .map(|(a, e)| (!plain(a, e, false), !plain(a, e, true)))
-        .unzip()
+fn update_columns<'e>(
+    attrs: &[PgAttribute],
+    rti: usize,
+    set: impl Iterator<Item = (&'e i16, &'e Expr)>,
+) -> (Vec<bool>, Vec<bool>) {
+    let (mut assigned, mut named) = (vec![false; attrs.len()], vec![false; attrs.len()]);
+    for (&attno, e) in set {
+        let plain = matches!(e, Expr::Var(v) if v.varno == rti && v.varattno == attno);
+        assigned[attno as usize - 1] = !plain;
+        named[attno as usize - 1] = true;
+    }
+    (assigned, named)
 }
 
 /// [`run`], its AFTER trigger events queued to `after` instead of fired.
@@ -950,6 +952,7 @@ pub(crate) fn run_into(
         rti,
         attnums,
         returning,
+        nmarks,
         child,
         children,
         on_conflict,
@@ -973,6 +976,7 @@ pub(crate) fn run_into(
             "cannot execute %s in a read-only transaction", what
         ));
     }
+    cx.start(plan)?;
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
         return run_view(cx, plan);
     }
@@ -1038,7 +1042,15 @@ pub(crate) fn run_into(
         .collect();
     layout.insert((*rti, -1), attrs.len());
     layout.insert((*rti, -6), attrs.len() + 1);
-    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2);
+    // then the FROM/USING tables' columns RETURNING reads
+    let extras = match operation {
+        CmdType::Insert => Vec::new(),
+        _ => crate::analyze::returning_extras(*rti, returning),
+    };
+    for (i, v) in extras.iter().enumerate() {
+        layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
+    }
+    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -1056,7 +1068,9 @@ pub(crate) fn run_into(
             let a: Vec<bool> = attrs.iter().map(|a| attnums.contains(&a.attnum)).collect();
             (a.clone(), a)
         }
-        (CmdType::Update, Plan::Result { tlist, .. }) => update_columns(attrs, *rti, tlist),
+        (CmdType::Update, Plan::Result { tlist, .. }) => {
+            update_columns(attrs, *rti, attnums.iter().zip(tlist))
+        }
         _ => (vec![false; attrs.len()], vec![false; attrs.len()]),
     };
     // A stored generated column counts as updated when a column it uses is
@@ -1064,7 +1078,7 @@ pub(crate) fn run_into(
     if *operation == CmdType::Update {
         let named = updated.clone();
         for (i, a) in attrs.iter().enumerate() {
-            if a.attgenerated == b's'
+            if matches!(a.attgenerated, b's' | b'v')
                 && let Some(d) = cx.io.cat.attrdef(a.attrelid, a.attnum)
                 && let Ok(e) = crate::nodes::read::string_to_node(&d.adbin)
                 && e.vars()
@@ -1133,6 +1147,7 @@ pub(crate) fn run_into(
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
         cx.check_cancel()?;
+        let mut extra_row = Row::new();
         let (row, old, tableoid) = match operation {
             CmdType::Insert => {
                 let mut row: Row = vec![None; attrs.len()];
@@ -1143,12 +1158,28 @@ pub(crate) fn run_into(
             }
             _ => {
                 let mut row = input;
+                extra_row = row.split_off(row.len() - extras.len());
+                row.truncate(row.len() - nmarks);
                 let ctid = row.pop().flatten().expect("ctid");
                 let tableoid = match children.is_empty() {
                     true => *relid,
                     false => row.pop().flatten().expect("tableoid").as_oid(),
                 };
-                (row, Some(tid_of(&ctid)), tableoid)
+                let tid = tid_of(&ctid);
+                // The old row, with the new values over it (UPDATE), or
+                // for RETURNING (DELETE).
+                let row = if *operation == CmdType::Update || !ret.is_empty() {
+                    let Some(mut old) = mt.old_row(tableoid, tid)? else {
+                        continue;
+                    };
+                    for (v, &a) in row.into_iter().zip(attnums) {
+                        old[a as usize - 1] = v;
+                    }
+                    old
+                } else {
+                    row
+                };
+                (row, Some(tid), tableoid)
             }
         };
         let Some((mut r, tid, toid)) =
@@ -1172,6 +1203,7 @@ pub(crate) fn run_into(
             }
             r.push(Some(tid_datum(tid)));
             r.push(Some(Datum::from_oid(toid)));
+            r.extend(extra_row);
             r.extend(ext);
             out.push(
                 ret.iter()
@@ -1401,6 +1433,19 @@ impl<'c> Mt<'c, '_, '_> {
     /// columns, `old` the old row's tid, `tableoid` the table it is in.
     /// The written row (in the statement's table's columns), its tid and
     /// table, or `None` if nothing was written.
+    /// The row at `tid` of the table `tableoid` (the statement's own or one
+    /// of its inheritance children), in the statement's table's columns.
+    fn old_row(&self, tableoid: storage::Oid, tid: Tid) -> Result<Option<Row>> {
+        let t = match self.others.iter().find(|o| o.0 == tableoid) {
+            Some((_, t)) => t,
+            None => &self.main,
+        };
+        Ok(fetch_row(self.cx, t, tid)?.map(|r| match &t.map {
+            Some(map) => to_root(map, &r),
+            None => r,
+        }))
+    }
+
     fn write(
         &mut self,
         operation: CmdType,

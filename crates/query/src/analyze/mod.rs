@@ -35,7 +35,7 @@ mod jsontable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;
-pub(crate) use modify::whole_row;
+pub(crate) use modify::{returning_extras, whole_row};
 mod onconflict;
 mod relation;
 pub(crate) mod target;
@@ -795,7 +795,7 @@ pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {
         Stmt::Insert(i) => transform_insert_stmt(ps, i),
         Stmt::Update(u) => modify::transform_update_stmt(ps, u),
         Stmt::Delete(d) => modify::transform_delete_stmt(ps, d),
-        Stmt::Merge(m) => merge::transform_merge_stmt(cx, m),
+        Stmt::Merge(m) => merge::transform_merge_stmt(ps, m),
         Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
         Stmt::PLAssign(a) => transform_pl_assign_stmt(ParseState::new(cx), a),
         _ => Err(not_supported("this statement")),
