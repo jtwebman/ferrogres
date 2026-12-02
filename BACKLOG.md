@@ -802,7 +802,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `returning.sql` core cases match stock.
 
 ### P1-108 row-level security
-- status: doing (agent p1-rls)
+- status: done (left: NOTICE order during COPY TO / simple-protocol INSERT RETURNING, FOR UPDATE marking beyond own FROM rels + UPDATE privilege, Bind replan on role change, rule actions as rule owner for RLS)
 - deps: P1-51, P1-104
 - owns: crates/query (rewrite RLS quals via securityQuals/WCOs, policy DDL), crates/catalog (pg_policy, relrowsecurity/relforcerowsecurity)
 - do: CREATE/ALTER/DROP POLICY (PERMISSIVE/RESTRICTIVE, FOR ALL/SELECT/INSERT/UPDATE/DELETE, TO roles, USING / WITH CHECK), ALTER TABLE ENABLE/DISABLE/FORCE/NO FORCE ROW LEVEL SECURITY, pg_policy rows identical to stock; applying policies in the rewriter (`rewrite/rowsecurity.c` get_row_security_policies: USING as securityQuals on the RTE at the right security level, WITH CHECK as WCOs incl. ON CONFLICT and MERGE), `row_security` GUC, BYPASSRLS / table owner / FORCE rules, `pg_policies` view, `row_security_active()`, psql `\d` "Policies:" section, policy deps on roles/functions, stock's errors (`new row violates row-level security policy for table "%s"`).
@@ -932,6 +932,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-108 row-level security (`query/rowsecurity.rs`): CREATE/ALTER/DROP POLICY, ENABLE/DISABLE/FORCE RLS, pg_policy/pg_depend/pg_shdepend identical, DROP OWNED/cascades, pg_policies, \d Policies, \dp; USING as security quals (ahead of barrier-view quals), stock policy order, default deny, owner/BYPASSRLS/FORCE, row_security=off error, views as owner unless security_invoker, recursion check; WITH CHECK before constraints (INSERT/UPDATE/ON CONFLICT/MERGE), hidden failing-row/key DETAILs; replan on user/row_security change; row_security_active; COPY rules; EXPLAIN checks perms. Fixed `btnamecmp` (name index lookups found nothing). Drop order now stock's; user quals above all security levels; constant-false restriction → Result/Replaces. `tests/sql/rowsecurity.sql` (upstream, 44 stmts cut) 1287 stmts 0 diffs (both protocols) + `rowsecurity_psql`.
 - P1-107 RETURNING old/new: `old.*`/`new.*`, `WITH (OLD AS o, NEW AS n)`, per-command NULL sides (INSERT/UPDATE/DELETE, ON CONFLICT variants, MERGE actions), through views/rules/INSTEAD OF triggers, generated cols, partitions; `varreturningtype` + `ReturningExpr` in stored trees, ruleutils/EXPLAIN VERBOSE deparse; restored old/new cases in merge.sql/onconflict_views.sql. `tests/sql/returning.sql` 0 diffs (both protocols). EXPLAIN/pg_get_ruledef print `pg_temp` like stock.
 - **pg_regress 43/243.**
 - P1-105: VIRTUAL generated columns read above an outer join that can null them stay unexpanded in the rewriter and are computed at the table scan (`Planner::virtual_scan`), so they go NULL with the row (LEFT/RIGHT/FULL, nested, GROUP BY/rollup, subqueries, CTEs, views; EXPLAIN VERBOSE matches); ALTER TABLE phase 3 on partitioned tables now validates every leaf (ADD CHECK, VALIDATE multi-level), SET NOT NULL / ADD … NOT NULL recurse to children like stock. `tests/sql/nulled_virtual.sql` 0 diffs.
