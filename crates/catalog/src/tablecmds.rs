@@ -1269,6 +1269,11 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
             }
+        } else if index && rel.relam == storage::gist::GIST_AM_OID {
+            storage::gist::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
+            if rel.relpersistence == b'u' {
+                storage::gist::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
+            }
         } else if index {
             build_empty_btree(
                 x.cluster(),

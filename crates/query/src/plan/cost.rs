@@ -1216,6 +1216,37 @@ fn tsmatchsel(args: &[Expr]) -> f64 {
     rec(&q.items, 0)
 }
 
+/// rangetypes_selfuncs.c `rangesel` without statistics.
+fn rangesel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
+    let default = |op: Oid| match op {
+        3888 => 0.01,
+        3890 | 3892 => 0.005,
+        3889 | 3891 => DEFAULT_RANGE_INEQ_SEL,
+        3884..=3887 | 3893..=3896 => DEFAULT_INEQ_SEL,
+        _ => 0.01,
+    };
+    let Ok((var, c)) = restriction_const(args) else {
+        return default(opno);
+    };
+    let Some(v) = &c.value else { return 0.0 };
+    let op = if args[0].vars().is_empty() {
+        cat.oper(opno).map_or(0, |o| o.oprcom)
+    } else {
+        opno
+    };
+    if op == 0 || op == 3889 || op == 3891 || c.consttype != var.typ() {
+        return default(op);
+    }
+    // calc_rangesel with no stats: only an empty constant range is special
+    if types::range::range_flags(v.as_bytes()) & types::range::RANGE_EMPTY == 0 {
+        return default(op);
+    }
+    match op {
+        3888 | 3895 | 3896 | 3893 | 3894 | 3884 | 3892 | 3885 => 0.0,
+        _ => 1.0,
+    }
+}
+
 /// An operator clause by its `oprrest` estimator's no-statistics answer.
 fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
     let rest = cat
@@ -1280,7 +1311,9 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         "arraycontsel" => arraycontsel(cat, opno, args),
         "tsmatchsel" => tsmatchsel(args),
         "matchingsel" => 0.010,
-        "areasel" | "contsel" => 0.001,
+        "areasel" => 0.005,
+        "contsel" => 0.001,
+        "rangesel" => rangesel(cat, opno, args),
         "positionsel" => 0.1,
         _ => 0.5,
     }

@@ -366,10 +366,137 @@ impl IndexKeys {
     }
 }
 
+/// A GiST index scan's state: the hits in scan order, the quals and
+/// ORDER BY expressions over the heap row (`indexqualorig`,
+/// `indexorderbyorig`) and the reorder queue of nodeIndexscan.c
+/// `IndexNextWithReorder`.
+struct GistNode {
+    keys: crate::gistutil::GistKeys,
+    hits: Option<std::vec::IntoIter<storage::gist::scan::Hit>>,
+    recheck: Vec<ExprState>,
+    /// Per ORDER BY: the expression and whether it is float4.
+    orderby: Vec<(ExprState, bool)>,
+    reorder: storage::gist::scan::PairingHeap<(Vec<Option<f64>>, Row, Tid)>,
+    /// `xs_orderbyvals` of the last index tuple.
+    last: Vec<Option<f64>>,
+    reached_end: bool,
+}
+
+/// `cmp_orderbyvals` (NULLs last).
+fn cmp_orderbyvals(a: &[Option<f64>], b: &[Option<f64>]) -> i32 {
+    for (x, y) in a.iter().zip(b) {
+        match (x, y) {
+            (None, Some(_)) => return 1,
+            (Some(_), None) => return -1,
+            (None, None) => return 0,
+            (Some(x), Some(y)) => {
+                let c = types::float8_cmp(*x, *y) as i32;
+                if c != 0 {
+                    return c;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn reorder_cmp(a: &(Vec<Option<f64>>, Row, Tid), b: &(Vec<Option<f64>>, Row, Tid)) -> i32 {
+    cmp_orderbyvals(&b.0, &a.0)
+}
+
+impl GistNode {
+    fn new(cx: &ExecCx, spec: &IndexScanSpec, heap: &Layout) -> Result<GistNode> {
+        let cat = cx.io.cat;
+        Ok(GistNode {
+            keys: crate::gistutil::GistKeys::new(cx, spec)?,
+            hits: None,
+            recheck: (spec.quals.iter())
+                .map(|(_, e)| compile(cat, e, heap))
+                .collect::<Result<_>>()?,
+            orderby: (spec.orderbys.iter())
+                .map(|(_, e)| Ok((compile(cat, e, heap)?, e.typ() == types::typoid::FLOAT4)))
+                .collect::<Result<_>>()?,
+            reorder: Default::default(),
+            last: Vec::new(),
+            reached_end: false,
+        })
+    }
+
+    /// The index's distances as the ORDER BY type has them.
+    fn index_dists(&self, d: &[Option<f64>]) -> Vec<Option<f64>> {
+        d.iter()
+            .zip(&self.orderby)
+            .map(|(v, (_, f4))| v.map(|x| if *f4 { x as f32 as f64 } else { x }))
+            .collect()
+    }
+
+    /// `IndexNext` / `IndexNextWithReorder`.
+    fn next(&mut self, cx: &ExecCx, heap: &HeapCols) -> Result<Option<(Row, Tid)>> {
+        if self.hits.is_none() {
+            let (h, n) = self.keys.hits(cx)?;
+            cx.instr(|i| i.searches += n as f64);
+            self.hits = Some(h.into_iter());
+        }
+        loop {
+            cx.check_cancel()?;
+            let has_top = !self.reorder.is_empty();
+            if has_top {
+                let top = self.reorder.first().unwrap();
+                if self.reached_end || cmp_orderbyvals(&top.0, &self.last) <= 0 {
+                    let (_, row, tid) = self.reorder.remove_first(&mut reorder_cmp).unwrap();
+                    return Ok(Some((row, tid)));
+                }
+            } else if self.reached_end {
+                return Ok(None);
+            }
+            let Some(hit) = self.hits.as_mut().unwrap().next() else {
+                self.reached_end = true;
+                continue;
+            };
+            let Some(row) = heap.fetch(cx, hit.tid)? else {
+                continue;
+            };
+            if hit.recheck && !super::expr::qual_n(&self.recheck, &row, cx, 2)? {
+                continue;
+            }
+            if self.orderby.is_empty() {
+                return Ok(Some((row, hit.tid)));
+            }
+            self.last = self.index_dists(&hit.distances);
+            let (exact, fetched) = if hit.recheck_distances {
+                let mut v = Vec::with_capacity(self.orderby.len());
+                for (e, f4) in &self.orderby {
+                    v.push(
+                        e.eval(&row, cx, None)?
+                            .map(|d| if *f4 { d.as_f32() as f64 } else { d.as_f64() }),
+                    );
+                }
+                let c = cmp_orderbyvals(&v, &self.last);
+                if c < 0 {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "index returned tuples in wrong order"
+                    ));
+                }
+                (c == 0, v)
+            } else {
+                (true, self.last.clone())
+            };
+            let later = has_top && cmp_orderbyvals(&fetched, &self.reorder.first().unwrap().0) > 0;
+            if !exact || later {
+                self.reorder.add((fetched, row, hit.tid), &mut reorder_cmp);
+                continue;
+            }
+            return Ok(Some((row, hit.tid)));
+        }
+    }
+}
+
 /// `IndexScanState` (and `IndexOnlyScanState`).
 pub struct IndexScanNode {
     heap: HeapCols,
-    keys: IndexKeys,
+    keys: Option<IndexKeys>,
+    gist: Option<Box<GistNode>>,
     backward: bool,
     filter: Vec<ExprState>,
     started: bool,
@@ -395,9 +522,21 @@ impl<'a> IndexScanNode {
         };
         let l = layout_of(&plan.layout());
         let cat = cx.io.cat;
+        let is_gist = cat
+            .rel(index.indexid)
+            .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID);
         Ok(IndexScanNode {
             heap: HeapCols::new(cx, *relid, cols)?,
-            keys: IndexKeys::new(cx, index, &l)?,
+            keys: if is_gist {
+                None
+            } else {
+                Some(IndexKeys::new(cx, index, &l)?)
+            },
+            gist: if is_gist {
+                Some(Box::new(GistNode::new(cx, index, &l)?))
+            } else {
+                None
+            },
             backward: *backward,
             filter: q
                 .iter()
@@ -416,10 +555,23 @@ impl<'a> IndexScanNode {
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if let Some(g) = &mut self.gist {
+            self.last = None;
+            loop {
+                let Some((row, tid)) = g.next(cx, &self.heap)? else {
+                    return Ok(None);
+                };
+                if qual(&self.filter, &row, cx)? {
+                    self.last = Some(tid);
+                    return Ok(Some(row));
+                }
+            }
+        }
+        let keys = self.keys.as_ref().unwrap();
         if !self.started {
             self.started = true;
-            let (sets, re) = self.keys.key_sets(cx, self.backward)?;
-            let n = self.keys.searches(cx, sets.len());
+            let (sets, re) = keys.key_sets(cx, self.backward)?;
+            let n = keys.searches(cx, sets.len());
             cx.instr(|i| i.searches += n as f64);
             self.recheck = re;
             self.sets = sets.into_iter();
@@ -433,7 +585,7 @@ impl<'a> IndexScanNode {
                 };
                 self.cur = Some(BtScan::shared(
                     cx.xact.cluster().clone(),
-                    self.keys.bt.clone(),
+                    self.keys.as_ref().unwrap().bt.clone(),
                     keys,
                     self.backward,
                 ));
@@ -448,7 +600,7 @@ impl<'a> IndexScanNode {
             };
             let mut ok = true;
             for &i in &self.recheck {
-                if !self.keys.quals[i]
+                if !self.keys.as_ref().unwrap().quals[i]
                     .recheck
                     .eval(&row, cx, None)?
                     .is_some_and(|d| d.as_bool())
@@ -470,6 +622,7 @@ impl<'a> IndexScanNode {
 enum BitmapTree {
     Index(usize, IndexKeys),
     Gin(usize, crate::ginutil::GinKeys),
+    Gist(usize, crate::gistutil::GistKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -487,6 +640,18 @@ impl BitmapTree {
                 BitmapTree::Gin(
                     super::instr::key(p),
                     crate::ginutil::GinKeys::new(cx, index)?,
+                )
+            }
+            Plan::BitmapIndexScan { index, .. }
+                if cx
+                    .io
+                    .cat
+                    .rel(index.indexid)
+                    .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID) =>
+            {
+                BitmapTree::Gist(
+                    super::instr::key(p),
+                    crate::gistutil::GistKeys::new(cx, index)?,
                 )
             }
             Plan::BitmapIndexScan { index, .. } => {
@@ -528,6 +693,12 @@ impl BitmapTree {
                 let n = g.tids(cx, &mut s)?;
                 (*k, n, s)
             }
+            BitmapTree::Gist(k, g) => {
+                let mut s = BTreeSet::new();
+                let n = g.tids(cx, &mut s)?;
+                (*k, n, s)
+            }
+
             BitmapTree::And(k, cs) => {
                 let mut acc: Option<BTreeSet<Tid>> = None;
                 for c in cs {

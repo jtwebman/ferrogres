@@ -90,6 +90,15 @@ pub(crate) fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
     })
 }
 
+/// GiST reloptions (reloptions.c, `RELOPT_KIND_GIST`).
+pub(crate) fn gist_option(name: &str) -> Option<(u8, f64, f64)> {
+    Some(match name {
+        "fillfactor" => (b'i', 10.0, 100.0),
+        "buffering" => (b'e', 0.0, 0.0),
+        _ => return None,
+    })
+}
+
 /// GIN reloptions (reloptions.c, `RELOPT_KIND_GIN`).
 pub(crate) fn gin_option(name: &str) -> Option<(u8, f64, f64)> {
     Some(match name {
@@ -442,9 +451,18 @@ pub(crate) fn define_index_with(
         ));
     };
     let gin = am_oid == crate::ginutil::GIN_AM_OID;
-    if am != "btree" && !gin {
+    let gist = am_oid == crate::gistutil::GIST_AM_OID;
+    if am != "btree" && !gin && !gist {
         return Err(not_supported(
-            "index access methods other than btree and gin",
+            "index access methods other than btree, gin and gist",
+        ));
+    }
+    if gist && stmt.unique {
+        return Err(PgError::new(
+            errors::Severity::Error,
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "access method \"%s\" does not support unique indexes",
+            errors::args![am],
         ));
     }
     if gin {
@@ -499,7 +517,13 @@ pub(crate) fn define_index_with(
         &[],
         &stmt.options,
         false,
-        if gin { gin_option } else { btree_option },
+        if gin {
+            gin_option
+        } else if gist {
+            gist_option
+        } else {
+            btree_option
+        },
     )?;
     // ComputeIndexAttrs
     let mut columns = Vec::new();
@@ -663,7 +687,7 @@ pub(crate) fn define_index_with(
                 ));
             }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
-            if gin {
+            if gin || gist {
                 let no = |m: &'static str| {
                     let e = PgError::new(
                         errors::Severity::Error,
@@ -1179,6 +1203,8 @@ pub(crate) struct IndexInfo {
     pub bt: BtIndex,
     /// A GIN index's state (`bt` then only names the index).
     pub gin: Option<crate::ginutil::GinInfo>,
+    /// A GiST index's state (`bt` then only names the index).
+    pub gist: Option<storage::gist::GistIndex>,
     /// The index's pg_class OID.
     pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
@@ -1231,7 +1257,30 @@ fn index_info(
     let is_gin = cat
         .rel(index)
         .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID);
-    let (bt, gin) = if is_gin {
+    let gist = if cat
+        .rel(index)
+        .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID)
+    {
+        Some(crate::gistutil::gist_index(cat, c, index)?)
+    } else {
+        None
+    };
+    let (bt, gin) = if let Some(g) = &gist {
+        let bt = BtIndex {
+            loc: g.loc,
+            name: g.name.clone(),
+            heap_name: cat
+                .rel(ind.indrelid)
+                .map_or(String::new(), |r| r.relname.clone()),
+            atts: cat.columns(index).iter().map(|a| a.attr()).collect(),
+            keys: Vec::new(),
+            unique: false,
+            nulls_not_distinct: false,
+            fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
+            deduplicate: true,
+        };
+        (bt, None)
+    } else if is_gin {
         let g = crate::ginutil::gin_info(cat, c, index, crate::ginutil::trgm_limits(None))?;
         let bt = BtIndex {
             loc: g.ix.loc,
@@ -1304,6 +1353,7 @@ fn index_info(
         key_types,
         bt,
         gin,
+        gist,
         schema,
     })
 }
@@ -1383,6 +1433,10 @@ pub(crate) fn insert_entries(
             storage::gin::build::insert(cx.cluster, &g.ix, &e, tid)?;
             continue;
         }
+        if let Some(g) = &ix.gist {
+            storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
+            continue;
+        }
         let dup = || {
             let detail = ix.describe(cx, &values[..ix.bt.keys.len()]);
             let mut e = error!(
@@ -1425,6 +1479,7 @@ pub(crate) fn build_index(
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
     let mut tuples = Vec::new();
     let mut gin_rows = Vec::new();
+    let mut gist_rows = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
         let row = t.deform(c, &desc)?;
@@ -1440,6 +1495,9 @@ pub(crate) fn build_index(
                     tid,
                     entries: crate::ginutil::entries(g, &values)?,
                 }),
+                None if info.gist.is_some() => {
+                    gist_rows.push(storage::gist::build::BuildRow { tid, values })
+                }
                 None => tuples.push(nbtree::build::BuildTuple { tid, values, alive }),
             }
         }
@@ -1458,10 +1516,14 @@ pub(crate) fn build_index(
         };
         info.constraint_error(e)
     };
-    let ntuples = match &info.gin {
-        Some(g) => storage::gin::build::build(c, &g.ix, gin_rows)?,
-        None => nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?,
+    let ntuples = match (&info.gin, &info.gist) {
+        (Some(g), _) => storage::gin::build::build(c, &g.ix, gin_rows)?,
+        (_, Some(g)) => {
+            storage::gist::build::build(c, g, gist_rows, crate::gistutil::options(cat, index))?
+        }
+        _ => nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?,
     };
+
     let autovacuum = ctx
         .guc
         .guc()

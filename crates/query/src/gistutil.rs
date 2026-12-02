@@ -1,0 +1,337 @@
+//! GiST glue between the catalogs, the opclass support functions
+//! (`types::gist`, `contrib`) and `storage::gist`: an index's state
+//! (gist.c `initGISTstate`), its build options, and the scans
+//! (gistscan.c `gistrescan`: scan keys and ORDER BY keys from the plan).
+
+use crate::exec::ExecCx;
+use crate::exec::expr::{ExprState, Layout, compile};
+use crate::nodes::{Expr, IndexScanSpec};
+use catalog::CatalogSnapshot;
+use errors::{Result, error, sqlstate};
+use parser::ast::NullTestType;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use storage::gist::scan::{self, Hit, KeyTest, Mode, OrderBy, ScanKey};
+use storage::gist::{GistIndex, build};
+use storage::{Oid, Tid};
+use types::gist::{GistOpclass, RangeOps, RangeType};
+use types::range::Canonical;
+
+/// `pg_am` OID of gist.
+pub(crate) const GIST_AM_OID: Oid = 783;
+
+fn unsupported(name: &str) -> errors::PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "gist operator class \"%s\" is not supported yet", name
+    )
+}
+
+fn lookup_failed(what: &str, oid: Oid) -> errors::PgError {
+    let _ = what;
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "cache lookup failed for relation %u", oid
+    )
+}
+
+/// The typcache range info of range type `rng`.
+pub(crate) fn range_type(cat: &CatalogSnapshot, rng: Oid) -> Result<RangeType> {
+    let r = cat
+        .range(rng)
+        .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "type %u is not a range type", rng))?;
+    let st = cat
+        .typ(r.rngsubtype)
+        .ok_or_else(|| lookup_failed("type", r.rngsubtype))?;
+    let opc = if r.rngsubopc != 0 {
+        cat.opclass(r.rngsubopc)
+    } else {
+        cat.default_opclass(cat.base_type(r.rngsubtype), crate::analyze::BTREE_AM_OID)?
+            .and_then(|o| cat.opclass(o))
+    };
+    let cmp = opc
+        .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
+        .and_then(|p| cat.builtin(p.amproc))
+        .ok_or_else(|| {
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "GiST indexes on range type %s are not supported yet",
+                cat.typ(rng).map_or(String::new(), |t| t.typname.clone())
+            )
+        })?;
+    Ok(RangeType {
+        typid: rng,
+        elem: crate::exec::typeio::elem_info(cat, r.rngsubtype)?,
+        storage: st.typstorage,
+        canonical: cat
+            .proc(r.rngcanonical)
+            .and_then(|p| Canonical::from_prosrc(&p.prosrc))
+            .unwrap_or(Canonical::None),
+        cmp,
+        // ponytail: a subtype_diff that isn't a built-in counts as none
+        // (penalties and splits differ from stock's, answers don't)
+        subdiff: (r.rngsubdiff != 0)
+            .then(|| cat.builtin(r.rngsubdiff))
+            .flatten(),
+    })
+}
+
+/// The support functions of opclass `opclass` on values of type `valtype`
+/// (the heap column's or expression's type).
+pub(crate) fn column_opclass(
+    cat: &CatalogSnapshot,
+    opclass: Oid,
+    valtype: Oid,
+) -> Result<Arc<dyn GistOpclass>> {
+    let o = cat
+        .opclass(opclass)
+        .ok_or_else(|| lookup_failed("opclass", opclass))?;
+    let (fam, t) = (o.opcfamily, o.opcintype);
+    let p = cat
+        .amproc(fam, t, t, 1)
+        .and_then(|p| cat.proc(p.amproc))
+        .ok_or_else(|| unsupported(&o.opcname))?;
+    let vt = cat.base_type(valtype);
+    Ok(match p.prosrc.as_str() {
+        "range_gist_consistent" => Arc::new(RangeOps {
+            t: range_type(cat, vt)?,
+            multi: false,
+        }),
+        "multirange_gist_consistent" => Arc::new(RangeOps {
+            t: range_type(cat, cat.get_multirange_range(vt))?,
+            multi: true,
+        }),
+        s => Arc::from(types::gist::opclass(s).ok_or_else(|| unsupported(&o.opcname))?),
+    })
+}
+
+/// The heap-side type of each key column of `index` (the column's, or
+/// the expression's).
+fn value_types(cat: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>> {
+    let ind = cat
+        .index(index)
+        .ok_or_else(|| lookup_failed("index", index))?;
+    let exprs = match &ind.indexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let mut ex = exprs.iter();
+    Ok((0..ind.indnkeyatts as usize)
+        .map(|i| match ind.indkey[i] {
+            0 => ex.next().map_or(0, |e| e.typ()),
+            n => cat.attribute(ind.indrelid, n).map_or(0, |a| a.atttypid),
+        })
+        .collect())
+}
+
+/// `initGISTstate`.
+pub(crate) fn gist_index(
+    cat: &CatalogSnapshot,
+    c: &storage::Cluster,
+    index: Oid,
+) -> Result<GistIndex> {
+    let rel = cat
+        .rel(index)
+        .ok_or_else(|| lookup_failed("relation", index))?;
+    let ind = cat
+        .index(index)
+        .ok_or_else(|| lookup_failed("index", index))?;
+    let nkey = ind.indnkeyatts as usize;
+    let vt = value_types(cat, index)?;
+    let mut ops = Vec::with_capacity(nkey);
+    for (i, &t) in vt.iter().enumerate() {
+        ops.push(column_opclass(cat, ind.indclass[i], t)?);
+    }
+    Ok(GistIndex {
+        loc: cat.locator(c, index)?,
+        name: rel.relname.clone(),
+        atts: cat.columns(index).iter().map(|a| a.attr()).collect(),
+        nkey,
+        ops,
+    })
+}
+
+/// The index's `GiSTOptions`.
+pub(crate) fn options(cat: &CatalogSnapshot, index: Oid) -> build::Options {
+    let mut o = build::Options::default();
+    for opt in cat
+        .rel(index)
+        .iter()
+        .flat_map(|r| r.reloptions.iter().flatten())
+    {
+        match opt.split_once('=') {
+            Some(("fillfactor", v)) => o.fillfactor = v.parse().unwrap_or(o.fillfactor),
+            Some(("buffering", v)) => o.buffering_on = v.eq_ignore_ascii_case("on"),
+            _ => {}
+        }
+    }
+    o
+}
+
+/// `gistcanreturn` for 0-based column `col`.
+pub(crate) fn can_return(cat: &CatalogSnapshot, index: Oid, col: usize) -> bool {
+    let Some(ind) = cat.index(index) else {
+        return false;
+    };
+    if col >= ind.indnkeyatts as usize {
+        return true;
+    }
+    let Some(o) = cat.opclass(ind.indclass[col]) else {
+        return false;
+    };
+    let (f, t) = (o.opcfamily, o.opcintype);
+    cat.amproc(f, t, t, 9).is_some() || cat.amproc(f, t, t, 3).is_none()
+}
+
+/// One compiled index condition.
+enum Qual {
+    Op {
+        col: usize,
+        strategy: u16,
+        subtype: Oid,
+        arg: ExprState,
+    },
+    Null(usize, bool),
+}
+
+/// A GiST index's conditions and ORDER BY keys, compiled.
+pub(crate) struct GistKeys {
+    ix: GistIndex,
+    quals: Vec<Qual>,
+    orderbys: Vec<(usize, u16, Oid, ExprState)>,
+}
+
+fn amop_of(cat: &CatalogSnapshot, opno: Oid, fam: Oid, purpose: u8) -> Result<(u16, Oid)> {
+    cat.amops_of(opno)
+        .find(|a| a.amopfamily == fam && a.amoppurpose == purpose)
+        .map(|a| (a.amopstrategy as u16, a.amoprighttype))
+        .ok_or_else(|| {
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "operator %u is not a member of opfamily %u", opno, fam
+            )
+        })
+}
+
+impl GistKeys {
+    pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<GistKeys> {
+        let cat = cx.io.cat;
+        let ix = gist_index(cat, cx.cluster, spec.indexid)?;
+        let ind = cat.index(spec.indexid).unwrap();
+        let fam = |col: usize| {
+            cat.opclass(ind.indclass[col - 1])
+                .map_or(0, |o| o.opcfamily)
+        };
+        let empty = Layout::new();
+        let mut quals = Vec::new();
+        for (col, e) in &spec.quals {
+            quals.push(match e {
+                Expr::Op(o) => {
+                    let (strategy, subtype) = amop_of(cat, o.opno, fam(*col), b's')?;
+                    Qual::Op {
+                        col: *col,
+                        strategy,
+                        subtype,
+                        arg: compile(cat, &o.args[1], &empty)?,
+                    }
+                }
+                Expr::NullTest(n) => Qual::Null(*col, n.nulltesttype == NullTestType::IsNull),
+                _ => {
+                    return Err(error!(
+                        sqlstate::INTERNAL_ERROR,
+                        "unsupported indexqual type: %d", 0
+                    ));
+                }
+            });
+        }
+        let mut orderbys = Vec::new();
+        for (col, e) in &spec.orderbys {
+            let Expr::Op(o) = e else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unsupported indexorderby type: %d", 0
+                ));
+            };
+            let (strategy, subtype) = amop_of(cat, o.opno, fam(*col), b'o')?;
+            orderbys.push((*col, strategy, subtype, compile(cat, &o.args[1], &empty)?));
+        }
+        Ok(GistKeys {
+            ix,
+            quals,
+            orderbys,
+        })
+    }
+
+    /// The scan keys (`None`: a NULL comparison value, nothing matches).
+    fn keys(&self, cx: &ExecCx) -> Result<Option<(Vec<ScanKey>, Vec<OrderBy>)>> {
+        let mut keys = Vec::new();
+        for q in &self.quals {
+            keys.push(match q {
+                Qual::Op {
+                    col,
+                    strategy,
+                    subtype,
+                    arg,
+                } => {
+                    let Some(v) = arg.eval(&[], cx, None)? else {
+                        return Ok(None);
+                    };
+                    ScanKey {
+                        attno: *col,
+                        test: KeyTest::Op {
+                            strategy: *strategy,
+                            subtype: *subtype,
+                            arg: v,
+                        },
+                    }
+                }
+                Qual::Null(col, isnull) => ScanKey {
+                    attno: *col,
+                    test: if *isnull {
+                        KeyTest::IsNull
+                    } else {
+                        KeyTest::IsNotNull
+                    },
+                },
+            });
+        }
+        let mut obs = Vec::new();
+        for (col, strategy, subtype, arg) in &self.orderbys {
+            obs.push(OrderBy {
+                attno: *col,
+                strategy: *strategy,
+                subtype: *subtype,
+                arg: arg.eval(&[], cx, None)?,
+            });
+        }
+        Ok(Some((keys, obs)))
+    }
+
+    /// `gistgetbitmap`: the matching TIDs; returns the index searches.
+    pub fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<usize> {
+        let Some((keys, _)) = self.keys(cx)? else {
+            return Ok(0);
+        };
+        for h in scan::search(cx.cluster, &self.ix, &keys, &[], Mode::Bitmap)? {
+            out.insert(h.tid);
+        }
+        Ok(1)
+    }
+
+    /// `gistgettuple` until the end: the rows in scan order.
+    pub fn hits(&self, cx: &ExecCx) -> Result<(Vec<Hit>, usize)> {
+        let Some((keys, obs)) = self.keys(cx)? else {
+            return Ok((Vec::new(), 0));
+        };
+        Ok((
+            scan::search(
+                cx.cluster,
+                &self.ix,
+                &keys,
+                &obs,
+                Mode::Tuples { want_itup: false },
+            )?,
+            1,
+        ))
+    }
+}

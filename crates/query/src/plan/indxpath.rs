@@ -215,6 +215,10 @@ struct IndexOpt {
     /// A GIN index (bitmap scans only): its metapage counters and each
     /// column's opclass support (for extractQuery).
     gin: Option<GinPlan>,
+    /// A GiST index (unordered, `amcanorderbyop`, NULL tests).
+    gist: bool,
+    /// Per column: `amcanreturn`.
+    canreturn: Vec<bool>,
 }
 
 struct GinPlan {
@@ -259,6 +263,8 @@ struct IndexPath {
     index: usize,
     clauses: Vec<IClause>,
     pathkeys: Vec<PathKey>,
+    /// `indexorderbys` with their 0-based columns.
+    orderbys: Vec<(usize, Expr)>,
     backward: bool,
     only: bool,
     indextotalcost: f64,
@@ -700,15 +706,21 @@ impl Rel<'_, '_> {
             let is_gin = cat
                 .rel(id)
                 .is_some_and(|c| c.relam == crate::ginutil::GIN_AM_OID);
+            let is_gist = cat
+                .rel(id)
+                .is_some_and(|c| c.relam == crate::gistutil::GIST_AM_OID);
             if !ind.indisvalid
                 || cat
                     .rel(id)
-                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin)
+                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin && !is_gist)
             {
                 continue;
             }
-            // Opclasses the storage layer can't compare yet.
-            let bt = if is_gin {
+            // Opclasses the storage layer can't handle yet.
+            if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
+                continue;
+            }
+            let bt = if is_gin || is_gist {
                 None
             } else {
                 let Ok(bt) = cat.btree(env.cluster, id) else {
@@ -758,6 +770,8 @@ impl Rel<'_, '_> {
             };
             let tree_height = match &bt {
                 Some(bt) => storage::nbtree::scan::tree_height(env.cluster, bt)? as f64,
+                // gistcostestimate
+                None if is_gist && pages > 1.0 => (pages.ln() / 100f64.ln()).trunc(),
                 None => 0.0,
             };
             let gin = if is_gin {
@@ -818,6 +832,10 @@ impl Rel<'_, '_> {
                 tree_height,
                 restrict,
                 gin,
+                gist: is_gist,
+                canreturn: (0..ind.indnatts as usize)
+                    .map(|i| !is_gist || crate::gistutil::can_return(cat, id, i))
+                    .collect(),
             });
         }
         Ok(out)
@@ -922,6 +940,10 @@ impl Rel<'_, '_> {
         // GIN: operator clauses only (no amsearcharray, amsearchnulls)
         let gin = ix.gin.is_some();
         if gin && !matches!(clause, Expr::Op(_)) {
+            return None;
+        }
+        // GiST: operators and NULL tests (no amsearcharray)
+        if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
             return None;
         }
         if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
@@ -1106,7 +1128,7 @@ impl Rel<'_, '_> {
     /// `build_index_pathkeys`.
     fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
         let mut out: Vec<PathKey> = Vec::new();
-        if ix.gin.is_some() {
+        if ix.gin.is_some() || ix.gist {
             return out;
         }
         for col in 0..ix.nkeycolumns {
@@ -1169,8 +1191,9 @@ impl Rel<'_, '_> {
         }
         let have: BTreeSet<i16> = ix.keys[..ix.ncolumns]
             .iter()
-            .copied()
-            .filter(|&a| a != 0)
+            .zip(&ix.canreturn)
+            .filter(|&(&a, &ok)| a != 0 && ok)
+            .map(|(&a, _)| a)
             .collect();
         used.is_subset(&have)
     }
@@ -1187,7 +1210,11 @@ impl Rel<'_, '_> {
         let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
         let useful_possible =
             !bitmap && !(self.want.pathkeys.is_empty() && self.want.merge.is_empty());
-        let fwd_keys = if useful_possible {
+        let mut orderbys = Vec::new();
+        let fwd_keys = if useful_possible && ix.gist {
+            orderbys = self.match_pathkeys_to_index(ix);
+            self.want.pathkeys[..orderbys.len()].to_vec()
+        } else if useful_possible {
             self.useful_pathkeys(self.index_pathkeys(ix, false))
         } else {
             Vec::new()
@@ -1195,12 +1222,12 @@ impl Rel<'_, '_> {
         let only = !bitmap && self.check_index_only(ix);
         let mut out = Vec::new();
         if !clauses.is_empty() || !fwd_keys.is_empty() || useful_predicate || only {
-            out.push(self.cost_index(ixno, clauses.clone(), fwd_keys, false, only));
+            out.push(self.cost_index(ixno, clauses.clone(), fwd_keys, orderbys, false, only));
         }
-        if useful_possible {
+        if useful_possible && !ix.gist {
             let back = self.useful_pathkeys(self.index_pathkeys(ix, true));
             if !back.is_empty() {
-                out.push(self.cost_index(ixno, clauses, back, true, only));
+                out.push(self.cost_index(ixno, clauses, back, Vec::new(), true, only));
             }
         }
         out
@@ -1449,6 +1476,7 @@ impl Rel<'_, '_> {
         ixno: usize,
         clauses: Vec<IClause>,
         pathkeys: Vec<PathKey>,
+        orderbys: Vec<(usize, Expr)>,
         backward: bool,
         only: bool,
     ) -> IndexPath {
@@ -1456,6 +1484,8 @@ impl Rel<'_, '_> {
         let cp = &self.cp;
         let (istartup, itotal, isel) = if ix.gin.is_some() {
             self.gincostestimate(ix, &clauses)
+        } else if ix.gist {
+            self.gistcostestimate(ix, &clauses, &orderbys)
         } else {
             self.btcostestimate(ix, &clauses)
         };
@@ -1486,6 +1516,7 @@ impl Rel<'_, '_> {
             index: ixno,
             clauses,
             pathkeys,
+            orderbys,
             backward,
             only,
             indextotalcost: itotal,
@@ -1649,6 +1680,108 @@ impl Rel<'_, '_> {
         startup += d;
         total += num_sa_scans * d;
         (startup, total, isel)
+    }
+
+    /// `gistcostestimate` (`genericcostestimate` with no non-leaf pages,
+    /// and a descent cost by the natural log): (startup, total,
+    /// selectivity).
+    fn gistcostestimate(
+        &self,
+        ix: &IndexOpt,
+        clauses: &[IClause],
+        orderbys: &[(usize, Expr)],
+    ) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let mut sel_quals = self.pred_extra(ix, &quals);
+        sel_quals.extend(quals.iter().copied());
+        let isel = self.selectivity(&sel_quals);
+        let nit = (isel * self.tuples)
+            .round_ties_even()
+            .min(ix.tuples)
+            .max(1.0);
+        let num_pages = if ix.pages > 0.0 && ix.tuples > 1.0 {
+            (nit * ix.pages / ix.tuples).ceil()
+        } else {
+            1.0
+        };
+        let mut total = num_pages * cp.random_page_cost;
+        // index_other_operands_eval_cost of the quals and ORDER BYs
+        let mut arg_cost = 0.0;
+        for q in quals.iter().copied().chain(orderbys.iter().map(|o| &o.1)) {
+            if let Expr::Op(o) = q {
+                let c = self.qual_cost([&o.args[1]]);
+                arg_cost += c.startup + c.per_tuple;
+            }
+        }
+        let op_cost = cp.cpu_operator_cost * (quals.len() + orderbys.len()) as f64;
+        let mut startup = arg_cost;
+        total += arg_cost + nit * (cp.cpu_index_tuple_cost + op_cost);
+        if ix.tuples > 1.0 {
+            let d = ix.tuples.ln().ceil() * cp.cpu_operator_cost;
+            startup += d;
+            total += d;
+        }
+        let d = (ix.tree_height + 1.0) * PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
+        startup += d;
+        total += d;
+        (startup, total, isel)
+    }
+
+    /// `match_pathkeys_to_index`: the leading ORDER BY keys the index can
+    /// produce by its ordering operators, as `indexorderbys`.
+    fn match_pathkeys_to_index(&self, ix: &IndexOpt) -> Vec<(usize, Expr)> {
+        let mut out = Vec::new();
+        for pk in &self.want.pathkeys {
+            if pk.reverse || pk.nulls_first || cost::func_volatility(self.cat, &pk.expr, b'v') {
+                break;
+            }
+            let Some(m) = (0..ix.nkeycolumns)
+                .find_map(|col| self.match_ordering_op(ix, col, &pk.expr, pk.opfamily))
+            else {
+                break;
+            };
+            out.push(m);
+        }
+        out
+    }
+
+    /// `match_clause_to_ordering_op`.
+    fn match_ordering_op(
+        &self,
+        ix: &IndexOpt,
+        col: usize,
+        e: &Expr,
+        pk_family: Oid,
+    ) -> Option<(usize, Expr)> {
+        let Expr::Op(o) = strip(e) else { return None };
+        if o.kind != OpKind::Op || o.args.len() != 2 || !Self::coll_ok(ix, col, o.inputcollid) {
+            return None;
+        }
+        let (l, r) = (&o.args[0], &o.args[1]);
+        let novars = |x: &Expr| x.vars().is_empty() && !cost::func_volatility(self.cat, x, b'v');
+        let (opno, commuted) = if self.matches_col(ix, col, l) && novars(r) {
+            (o.opno, false)
+        } else if self.matches_col(ix, col, r) && novars(l) {
+            (self.cat.oper(o.opno).map_or(0, |op| op.oprcom), true)
+        } else {
+            return None;
+        };
+        let sortfamily = self
+            .cat
+            .amops_of(opno)
+            .find(|a| a.amopfamily == ix.opfamily[col] && a.amoppurpose == b'o')
+            .map(|a| a.amopsortfamily)?;
+        if sortfamily != pk_family {
+            return None;
+        }
+        let mut c = o.clone();
+        if commuted {
+            c.opno = opno;
+            c.opfuncid = self.cat.oper(opno).map_or(0, |op| op.oprcode);
+            c.args = vec![r.clone(), l.clone()];
+        }
+        Some((col, Expr::Op(c)))
     }
 
     /// `gincostestimate`: (startup, total, selectivity) of a GIN bitmap
@@ -2164,6 +2297,11 @@ impl Rel<'_, '_> {
                 .clauses
                 .iter()
                 .flat_map(|c| c.quals.iter().map(|q| (c.col + 1, q.clone())))
+                .collect(),
+            orderbys: ip
+                .orderbys
+                .iter()
+                .map(|(c, e)| (c + 1, e.clone()))
                 .collect(),
         }
     }

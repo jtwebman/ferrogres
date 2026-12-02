@@ -654,6 +654,17 @@ pub(crate) fn reloptions_for(
                     ));
                 }
             }
+            // ponytail: the only enum option so far is GiST's buffering
+            b'e' if !["on", "off", "auto"]
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(value)) =>
+            {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid value for enum option \"%s\": %s", name, value
+                )
+                .detail("Valid values are \"on\", \"off\", and \"auto\".", vec![]));
+            }
             _ => {}
         }
     }

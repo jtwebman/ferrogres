@@ -2249,6 +2249,9 @@ pub struct IndexScanSpec {
     /// column: `indexed_expr op value`, `indexed_expr op ANY (array)`, or
     /// a NULL test (`indexqualorig`; the scan keys come from these).
     pub quals: Vec<(usize, Expr)>,
+    /// GiST: the ORDER BY operators the index orders by (`indexorderbyorig`:
+    /// `indexed_expr op value`), with their columns.
+    pub orderbys: Vec<(usize, Expr)>,
 }
 
 /// The planner's estimates for a scan node (EXPLAIN shows them).
