@@ -1764,6 +1764,22 @@ mod tests {
         assert_eq!(node_to_string(&e), s);
     }
 
+    /// RETURNING old/new: `varreturningtype` and `ReturningExpr` round trip.
+    #[test]
+    fn returning_old_new_round_trip() {
+        let var = |t: u8| {
+            format!(
+                "{{VAR :varno 1 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype {t} :varnosyn 1 :varattnosyn 2 :location -1}}"
+            )
+        };
+        round_trip(&var(1));
+        round_trip(&var(2));
+        round_trip(&format!(
+            "{{RETURNINGEXPR :retlevelsup 0 :retold true :retexpr {}}}",
+            var(1)
+        ));
+    }
+
     #[test]
     fn stock_texts_round_trip() {
         // From a stock 19 cluster (pg_attrdef, pg_constraint).
