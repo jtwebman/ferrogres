@@ -788,11 +788,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases match stock in a stock test.
 
 ### P1-106 ON CONFLICT through views; EXECUTE Describe
-- status: doing (agent p1-onconflict-views)
+- status: done (whole-row `excluded.*` deparse in EXPLAIN, ON CONFLICT DO UPDATE into partitions with other column order, MERGE through views left)
 - deps: P1-74, P1-104
 - owns: crates/query (exec modify ON CONFLICT on view targets), crates/server (tcop Describe of EXECUTE)
 - do: (a) INSERT … ON CONFLICT DO UPDATE through an auto-updatable view updates a conflicting row the view doesn't show — stock errors `new row violates check option…`/`conflicting row is not visible through view`-style checks (`ExecOnConflictUpdate` with the view's WCO/RLS quals); also plain views. **Updates hidden rows**; (b) extended-protocol Describe of `EXECUTE stmt(...)` returns NoData instead of the prepared statement's RowDescription (stock: `UtilityTupleDescriptor`).
 - done when: those cases match stock in a stock test (both protocols).
+
+### P1-107 RETURNING old / new (PG18+)
+- status: todo
+- deps: P1-24, P1-96
+- owns: crates/query (analyze RETURNING, exec modify)
+- do: `RETURNING old.*, new.*` / `RETURNING WITH (OLD AS o, NEW AS n) …` for INSERT/UPDATE/DELETE/MERGE (+ ON CONFLICT, rules/views, triggers' effects), varreturningtype in stored trees, ruleutils deparse, EXPLAIN VERBOSE output. Hit by the MERGE, rules, views and generated-columns agents.
+- done when: `returning.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -911,6 +918,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-106: ON CONFLICT DO UPDATE/DO SELECT through auto-updatable views check the existing row against each view's quals (innermost first) → stock's `conflicting row is not visible through view` (plain/barrier/CHECK OPTION/nested); ON CONFLICT exprs now rewritten to the base table; Describe of EXECUTE returns the prepared statement's RowDescription. `tests/sql/onconflict_views.sql` 100+ stmts 0 diffs (both protocols).
 - P1-104 security_barrier: securityQuals on RTEs for UPDATE/DELETE through barrier views (nested views stack; ready for RLS), `order_qual_clauses` by security level then cost (leakproof + cheap may jump), index quals only if leakproof, leakproof/no-view-column quals pushed into barrier subqueries, volatile varless quals run per row, `contain_leaked_vars`, `RangeTblEntry::security_barrier` in stored trees. `tests/sql/secbarrier.sql` 131 stmts 0 diffs (both protocols, NOTICE output of leaky fns included). Found: ON CONFLICT through views updates hidden rows, EXECUTE Describe NoData → P1-106.
 - P1-103 generated columns: GENERATED ALWAYS AS (…) STORED / VIRTUAL (attgenerated s/v, pg_attrdef + pg_depend identical, \d, pg_get_expr); STORED computed after BEFORE triggers on INSERT/UPDATE/COPY/MERGE/ON CONFLICT; VIRTUAL stored as NULL and expanded in the rewriter (`crate::generated::expand_virtual`, also in CHECK, trigger WHEN, ON CONFLICT, NOT NULL); stock's restriction errors; ADD COLUMN, SET/DROP EXPRESSION, DROP COLUMN deps, ALTER TYPE rules; LIKE INCLUDING GENERATED. `generated` (psql, ~2000 lines of generated_stored+generated_virtual) and `generated_protocols` 0 diffs. Two correctness bugs found → P1-105.
 - P1-74 rules (`query/rulecmds.rs`, rule firing in `rewrite.rs`): CREATE [OR REPLACE]/DROP/ALTER RULE, ENABLE/DISABLE RULE, COMMENT ON RULE (pg_rewrite/pg_depend identical), ALSO/INSTEAD/NOTHING/qualified INSTEAD, multiple actions in order with command-counter increments and stock's command-tag choice, RETURNING in INSTEAD rules, recursion error; pg_get_ruledef/pg_rules/\d+ deparse DML actions; WITH LOCAL/CASCADED CHECK OPTION enforced (nested views, INSTEAD OF triggers); ALTER VIEW SET/RESET; pg_relation_is_updatable counts rules/triggers. INSERT now analyzed upstream's way (target first RTE, `unnamed_subquery`, WITH supported). `tests/sql/rules.sql` (+ upstream rules.sql 1–890) and `check_option.sql` 0 diffs (both protocols). security_barrier ordering gap → P1-104.
