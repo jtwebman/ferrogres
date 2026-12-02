@@ -746,7 +746,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each case matches stock in a stock test.
 
 ### P1-99 grouped-expression matching (wrong results)
-- status: doing (resumed on Sonnet in branch `worktree-agent-a78c0626b2dad5bac`)
+- status: done (VERBOSE GROUPING() arg/column order and single-row VALUES pull-up left)
 - deps: P1-37
 - owns: crates/query (analyze agg/grouping, plan)
 - do: rewrite grouped expressions at parse time like stock (`parseCheckAggregates` / `substitute_grouped_columns`, PG18+ `RTE_GROUP` + `GroupingNulling`): (a) nulled grouping-set keys referenced inside a subquery come back un-nulled when the key isn't a plain column (`(select a)` over `full join … using (a,b)`); (b) a subquery that is itself a GROUP BY expression isn't matched where it appears again in the select list; (c) `not not a` is simplified before matching the `not a` key, so HAVING sees the wrong value. **These return wrong results** — prioritise.
@@ -876,6 +876,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-99 grouped expressions rewritten at parse time like stock 19 (RTE_GROUP: GROUP BY exprs become GROUP Vars, flattened after preprocessing; nulled by grouping sets correctly; stored view trees with RTE_GROUP match stock). Fixed wrong results: nulled keys inside subqueries, a grouped subquery repeated in the select list, `not not a` vs a `not a` key. (First agent stopped by an API safeguard false positive; finished on Sonnet.)
 - P1-100 materialized views (`query/matview.rs`): CREATE (relkind m, heap + `_RETURN` rule, WITH [NO] DATA), REFRESH [CONCURRENTLY] (new relfilenode / diff by unique index, stock errors), unpopulated-scan error, DROP/CASCADE, ALTER RENAME/RENAME COLUMN/SET SCHEMA/OWNER, pg_matviews, viewdef, psql \d+/\dm, EXPLAIN [ANALYZE] CREATE MATVIEW/CTAS. `tests/sql/matview.sql` + `matview_psql.sql` 0 diffs (both protocols).
 - P1-64 COPY leftovers: COPY in the extended protocol (Parse/Bind/Execute, no stray ReadyForQuery; difftest sends Sync after copy data), BINARY in/out (stock header/errors; scalars, arrays, OID aliases), streaming COPY TO, FREEZE checks (`Transaction::storage_made_here`), ENCODING (UTF8/SQL_ASCII/LATIN1), JSON via to_json. copy/domain/triggers/fkeys/indexes/numeric_cols/extension_pg_trgm stock tests now run in both protocols.
 - **pg_regress 42/243.**
