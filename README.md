@@ -9,7 +9,7 @@ same on-disk format, same behaviour, checked against stock Postgres's own test s
 
 ## Status
 
-- Upstream regression suite (`pg_regress`): **42 / 243** files pass
+- Upstream regression suite (`pg_regress`): **43 / 243** files pass
   (`tests/passcount.txt` has the current number).
 - Current phase: **Phase 1, thin slice** — reading and writing a data folder made by
   stock `initdb`, through the wire protocol, with stock psql as the client.
