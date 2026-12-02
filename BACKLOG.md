@@ -788,7 +788,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases match stock in a stock test.
 
 ### P1-106 ON CONFLICT through views; EXECUTE Describe
-- status: todo
+- status: doing (agent p1-onconflict-views)
 - deps: P1-74, P1-104
 - owns: crates/query (exec modify ON CONFLICT on view targets), crates/server (tcop Describe of EXECUTE)
 - do: (a) INSERT … ON CONFLICT DO UPDATE through an auto-updatable view updates a conflicting row the view doesn't show — stock errors `new row violates check option…`/`conflicting row is not visible through view`-style checks (`ExecOnConflictUpdate` with the view's WCO/RLS quals); also plain views. **Updates hidden rows**; (b) extended-protocol Describe of `EXECUTE stmt(...)` returns NoData instead of the prepared statement's RowDescription (stock: `UtilityTupleDescriptor`).
