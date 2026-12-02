@@ -774,7 +774,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `generated_stored.sql` and `generated_virtual.sql` core cases match stock.
 
 ### P1-104 security_barrier views and leakproof ordering (security)
-- status: doing (agent p1-secbarrier)
+- status: done (plain-view pull-up leak semantics wait on P1-67; pushdown into barrier subqueries with GROUP BY/setops/LIMIT/DISTINCT/windows stays above (safe))
 - deps: P1-74
 - owns: crates/query (plan qual ordering, rewrite)
 - do: quals from a security_barrier view (and RLS later) must run before any non-leakproof user qual: stock tags RestrictInfos with `security_level` and only reorders within a level (`order_qual_clauses`, `leakproof` in pg_proc, `contain_leaked_vars`). Today for UPDATE/DELETE through a barrier view the planner can reorder a cheap user function ahead of the view's qual, so the function sees hidden rows. **Leaks data** — do before RLS.
@@ -786,6 +786,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (rewrite/plan for virtual cols, tablecmds ADD CONSTRAINT)
 - do: (a) a VIRTUAL generated column read from the null-extended side of an outer join can return a non-NULL value — stock wraps the expansion so it goes NULL with the row (PHV-like / varnullingrels); **wrong results**; (b) ALTER TABLE ADD CHECK on a partitioned table doesn't verify rows already in its partitions (even for plain columns) — **lets invalid data stand**; recurse validation like stock.
 - done when: those cases match stock in a stock test.
+
+### P1-106 ON CONFLICT through views; EXECUTE Describe
+- status: todo
+- deps: P1-74, P1-104
+- owns: crates/query (exec modify ON CONFLICT on view targets), crates/server (tcop Describe of EXECUTE)
+- do: (a) INSERT … ON CONFLICT DO UPDATE through an auto-updatable view updates a conflicting row the view doesn't show — stock errors `new row violates check option…`/`conflicting row is not visible through view`-style checks (`ExecOnConflictUpdate` with the view's WCO/RLS quals); also plain views. **Updates hidden rows**; (b) extended-protocol Describe of `EXECUTE stmt(...)` returns NoData instead of the prepared statement's RowDescription (stock: `UtilityTupleDescriptor`).
+- done when: those cases match stock in a stock test (both protocols).
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -904,6 +911,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-104 security_barrier: securityQuals on RTEs for UPDATE/DELETE through barrier views (nested views stack; ready for RLS), `order_qual_clauses` by security level then cost (leakproof + cheap may jump), index quals only if leakproof, leakproof/no-view-column quals pushed into barrier subqueries, volatile varless quals run per row, `contain_leaked_vars`, `RangeTblEntry::security_barrier` in stored trees. `tests/sql/secbarrier.sql` 131 stmts 0 diffs (both protocols, NOTICE output of leaky fns included). Found: ON CONFLICT through views updates hidden rows, EXECUTE Describe NoData → P1-106.
 - P1-103 generated columns: GENERATED ALWAYS AS (…) STORED / VIRTUAL (attgenerated s/v, pg_attrdef + pg_depend identical, \d, pg_get_expr); STORED computed after BEFORE triggers on INSERT/UPDATE/COPY/MERGE/ON CONFLICT; VIRTUAL stored as NULL and expanded in the rewriter (`crate::generated::expand_virtual`, also in CHECK, trigger WHEN, ON CONFLICT, NOT NULL); stock's restriction errors; ADD COLUMN, SET/DROP EXPRESSION, DROP COLUMN deps, ALTER TYPE rules; LIKE INCLUDING GENERATED. `generated` (psql, ~2000 lines of generated_stored+generated_virtual) and `generated_protocols` 0 diffs. Two correctness bugs found → P1-105.
 - P1-74 rules (`query/rulecmds.rs`, rule firing in `rewrite.rs`): CREATE [OR REPLACE]/DROP/ALTER RULE, ENABLE/DISABLE RULE, COMMENT ON RULE (pg_rewrite/pg_depend identical), ALSO/INSTEAD/NOTHING/qualified INSTEAD, multiple actions in order with command-counter increments and stock's command-tag choice, RETURNING in INSTEAD rules, recursion error; pg_get_ruledef/pg_rules/\d+ deparse DML actions; WITH LOCAL/CASCADED CHECK OPTION enforced (nested views, INSTEAD OF triggers); ALTER VIEW SET/RESET; pg_relation_is_updatable counts rules/triggers. INSERT now analyzed upstream's way (target first RTE, `unnamed_subquery`, WITH supported). `tests/sql/rules.sql` (+ upstream rules.sql 1–890) and `check_option.sql` 0 diffs (both protocols). security_barrier ordering gap → P1-104.
 - P1-102 ALTER TABLE: ALTER CONSTRAINT (FK ENFORCED/NOT ENFORCED add/drop RI triggers + validate, DEFERRABLE/INITIALLY, CHECK enforceability through inheritance, NOT NULL [NO] INHERIT), REPLICA IDENTITY (all forms), CLUSTER ON / SET WITHOUT CLUSTER, ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION (+index columns), ALTER INDEX SET/RESET and ALTER COLUMN n SET STATISTICS, OF type / NOT OF + typed-table guards, SET LOGGED/UNLOGGED (rewrite), SET TABLESPACE (page copy via smgr), SET ACCESS METHOD heap/DEFAULT. `catalog::create_fk_triggers` split out. `tests/sql/altertable.sql` ~330 stmts 0 diffs (both protocols). Generated columns missing entirely → P1-103.
