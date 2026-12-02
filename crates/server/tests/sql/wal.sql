@@ -1,0 +1,52 @@
+-- P2-2 crash workload: ferrogres runs it and is killed (SIGKILL), stock
+-- replays our WAL; stock also runs it cleanly. wal_check.sql must then
+-- show the same on both.
+create table t (a int primary key, b text, arr int[], p point);
+create index t_b on t (b);
+create index t_arr on t using gin (arr);
+create index t_p on t using gist (p);
+insert into t select g, 'v' || g, array[g % 10, g % 7], point(g % 100, g / 100) from generate_series(1, 4000) g;
+update t set b = b || 'u' where a % 5 = 0;
+delete from t where a % 13 = 0;
+begin;
+insert into t values (100001, 'sp', '{1}', '(1,1)');
+savepoint s;
+insert into t values (100002, 'gone', '{2}', '(2,2)');
+rollback to s;
+savepoint s2;
+insert into t values (100003, 'kept', '{3}', '(3,3)');
+release s2;
+commit;
+begin; insert into t values (100004, 'rolled back', '{4}', '(4,4)'); rollback;
+create table big (id int primary key, v text);
+insert into big select g, repeat(md5(g::text), 300) from generate_series(1, 30) g;
+update big set v = v || 'x' where id % 3 = 0;
+delete from big where id % 10 = 0;
+create table pop (a int, b text);
+insert into pop select g, md5(g::text) from generate_series(1, 2000) g;
+create index pop_b on pop (b);
+alter table pop add column c int default 7;
+update pop set c = 8 where a < 10;
+create unlogged table ul (a int primary key);
+insert into ul select generate_series(1, 100);
+create temp table tt (a int primary key);
+insert into tt select generate_series(1, 100);
+create sequence s;
+select count(nextval('s')) from generate_series(1, 40);
+create table tr (a int);
+insert into tr select generate_series(1, 100);
+truncate tr;
+insert into tr values (5);
+begin; create table tr2 (a int); insert into tr2 values (1); truncate tr2; insert into tr2 values (2); commit;
+create table gone (x int);
+drop table gone;
+begin; create table ab (x int); insert into ab values (1); rollback;
+create database waldb;
+create database walgone;
+drop database walgone;
+\c waldb
+create table indb (x int primary key);
+insert into indb select generate_series(1, 500);
+\c postgres
+begin;
+insert into t values (999999, 'in flight', '{}', '(0,0)');

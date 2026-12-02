@@ -434,7 +434,7 @@ impl Transaction {
 
     /// `GetCurrentTransactionIdIfAny`: the current (sub)transaction's xid.
     pub fn xid_if_any(&self) -> Option<TransactionId> {
-        self.levels.borrow().last().unwrap().xid
+        self.levels.borrow().last().and_then(|l| l.xid)
     }
 
     /// `GetTopTransactionIdIfAny`.
