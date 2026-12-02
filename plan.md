@@ -9,6 +9,7 @@ Done means:
 - **Same on-disk format as Postgres 19.** A stock `postgres` 19 server can open our data folder, and we can open its folder.
 - **Same speed or faster** on pgbench, TPC-H, and the time it takes to run the test suite.
 - **Things C Postgres can't do:** many connections as threads in one process, an embedded library like SQLite, and WASM.
+- **Scale connections without a pooler.** The headline reason to switch: apps connect directly, no PgBouncer/RDS Proxy. Targets (measured in Phase 5, designed for now): 10,000 open connections on one server, idle ones costing ~100 KB or less each; with 1,000 active clients, throughput at least stock + PgBouncer (transaction pooling) on pgbench; connect latency well under stock's fork-per-connection. Design rules: a session is a small state struct, not a thread — idle sessions are parked sockets and worker threads pick up sessions with work (built-in transaction pooling, still blocking I/O, no async runtime); deep recursion runs on a big-stack worker only when needed (today every connection thread reserves 64 MB); catalog/relation/plan caches are shared behind `Arc`, not per session; snapshots and lock checks stay cheap with 10k sessions.
 
 ## Decisions
 
