@@ -560,14 +560,11 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(
-        q("DROP MATERIALIZED VIEW v"),
-        (Some("0A000".into()), Failed)
-    );
+    assert_eq!(q("CREATE PUBLICATION p"), (Some("0A000".into()), Failed));
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
-        q("SET work_mem = '1MB'; DROP MATERIALIZED VIEW v"),
+        q("SET work_mem = '1MB'; CREATE PUBLICATION p"),
         (Some("0A000".into()), Idle)
     );
     // The failed implicit block took the SET with it.
