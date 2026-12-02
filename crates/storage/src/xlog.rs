@@ -12,8 +12,8 @@
 //! `pg_control`) when the tail grows, everything at [`Wal::flush`]. File
 //! I/O goes through [`Smgr`]'s path-based calls, like `pg_control`.
 //!
-//! Redo (our own crash recovery) is P2-3: a folder that needs recovery is
-//! refused, stock recovers it.
+//! Reading it back and replaying it is [`crate::xlogreader`] and
+//! [`crate::xlogrecovery`].
 
 use crate::control::{self, CONTROL_DATA_SIZE, CRC_OFFSET};
 use crate::{BLCKSZ, Fork, Oid, RelFileLocator, Smgr, crc32c_parts, u16_at, u32_at, u64_at};
@@ -21,13 +21,13 @@ use errors::{PgError, Result, error, sqlstate};
 
 pub type Lsn = u64;
 
-const XLOG_BLCKSZ: u64 = 8192;
+pub(crate) const XLOG_BLCKSZ: u64 = 8192;
 const SHORT_PHD: u64 = 24;
 const LONG_PHD: u64 = 40;
 const XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
 const XLP_LONG_HEADER: u16 = 0x0002;
 /// `SizeOfXLogRecord`.
-const RECORD_HEADER: usize = 24;
+pub(crate) const RECORD_HEADER: usize = 24;
 /// Write complete pages out once the in-memory tail is this big.
 const TAIL_LIMIT: usize = 1 << 20;
 
@@ -41,6 +41,33 @@ pub const RM_STANDBY_ID: u8 = 8;
 pub const RM_HEAP2_ID: u8 = 9;
 pub const RM_HEAP_ID: u8 = 10;
 pub const RM_BTREE_ID: u8 = 11;
+pub const RM_MAX_BUILTIN_ID: u8 = 21;
+
+/// `RmgrTable[].rm_name` for the built-in resource managers.
+pub const RMGR_NAMES: [&str; 22] = [
+    "XLOG",
+    "Transaction",
+    "Storage",
+    "CLOG",
+    "Database",
+    "Tablespace",
+    "MultiXact",
+    "RelMap",
+    "Standby",
+    "Heap2",
+    "Heap",
+    "Btree",
+    "Hash",
+    "Gin",
+    "Gist",
+    "Sequence",
+    "SPGist",
+    "BRIN",
+    "CommitTs",
+    "ReplicationOrigin",
+    "Generic",
+    "LogicalMessage",
+];
 
 // pg_control.h
 pub const XLOG_CHECKPOINT_SHUTDOWN: u8 = 0x00;
@@ -77,6 +104,7 @@ const CONTROL_CHECKPOINT_COPY: usize = 40;
 pub const PG_CONTROL_FILE_SIZE: usize = 8192;
 
 pub const DB_SHUTDOWNED: u32 = 1;
+pub const DB_IN_CRASH_RECOVERY: u32 = 4;
 pub const DB_IN_PRODUCTION: u32 = 6;
 
 /// A block reference (`XLogRegisterBuffer` + `XLogRegisterBufData`).
@@ -304,25 +332,7 @@ impl Wal {
     pub fn open(smgr: &Smgr, control: &[u8]) -> Result<Wal> {
         let ckpt = u64_at(control, 32);
         let cp = &control[CONTROL_CHECKPOINT_COPY..CONTROL_CHECKPOINT_COPY + SIZEOF_CHECKPOINT];
-        let mut w = Wal {
-            seg_size: u32_at(control, 240) as u64,
-            tli: u32_at(cp, 8),
-            sysid: u64_at(control, 0),
-            magic: 0,
-            checkpoint: cp.to_vec(),
-            prev: ckpt,
-            redo: u64_at(cp, 0),
-            tail: Vec::new(),
-            tail_start: 0,
-            flushed: 0,
-            unsynced: Vec::new(),
-            ready_seg: None,
-            failed: None,
-            control: control[..CONTROL_DATA_SIZE].to_vec(),
-            writing: false,
-        };
-        let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
-        w.magic = u16_at(&page, 0);
+        let w = Wal::new(smgr, control)?;
         let head = w.read_bytes(smgr, ckpt, RECORD_HEADER)?.0;
         let len = u32_at(&head, 0) as usize;
         if len != RECORD_HEADER + 2 + SIZEOF_CHECKPOINT {
@@ -356,13 +366,49 @@ impl Wal {
                 ckpt as u32
             ));
         }
-        w.tail_start = insert - insert % XLOG_BLCKSZ;
-        if !insert.is_multiple_of(XLOG_BLCKSZ) {
-            let p = w.read_page(smgr, w.tail_start)?;
-            w.tail = p[..(insert - w.tail_start) as usize].to_vec();
-        }
-        w.flushed = insert;
+        w.at(smgr, insert, ckpt)
+    }
+
+    /// The WAL of the folder whose `pg_control` is `control`, not yet
+    /// positioned (see [`Wal::at`]): enough to update `pg_control`.
+    pub(crate) fn new(smgr: &Smgr, control: &[u8]) -> Result<Wal> {
+        let ckpt = u64_at(control, 32);
+        let cp = &control[CONTROL_CHECKPOINT_COPY..CONTROL_CHECKPOINT_COPY + SIZEOF_CHECKPOINT];
+        let mut w = Wal {
+            seg_size: u32_at(control, 240) as u64,
+            tli: u32_at(cp, 8),
+            sysid: u64_at(control, 0),
+            magic: 0,
+            checkpoint: cp.to_vec(),
+            prev: ckpt,
+            redo: u64_at(cp, 0),
+            tail: Vec::new(),
+            tail_start: 0,
+            flushed: 0,
+            unsynced: Vec::new(),
+            ready_seg: None,
+            failed: None,
+            control: control[..CONTROL_DATA_SIZE].to_vec(),
+            writing: false,
+        };
+        let page = w.read_page(smgr, ckpt - ckpt % XLOG_BLCKSZ)?;
+        w.magic = u16_at(&page, 0);
         Ok(w)
+    }
+
+    /// Continue the WAL at byte `insert` (the end of the last record, whose
+    /// start is `prev`). Whatever follows `insert` on its page is zeroed
+    /// when the page is next written.
+    pub(crate) fn at(mut self, smgr: &Smgr, insert: u64, prev: Lsn) -> Result<Wal> {
+        self.prev = prev;
+        self.tail_start = insert - insert % XLOG_BLCKSZ;
+        self.tail.clear();
+        if !insert.is_multiple_of(XLOG_BLCKSZ) {
+            let p = self.read_page(smgr, self.tail_start)?;
+            self.tail = p[..(insert - self.tail_start) as usize].to_vec();
+        }
+        self.flushed = insert;
+        Ok(self)
     }
 
     /// The byte position the next record's bytes go to.
@@ -639,7 +685,7 @@ impl Wal {
 
 /// `xl_crc`: CRC-32C of the data after the header, then the header up to
 /// `xl_crc` (xloginsert.c `XLogRecordAssemble`).
-fn record_crc(rec: &[u8]) -> u32 {
+pub(crate) fn record_crc(rec: &[u8]) -> u32 {
     crc32c_parts(&[&rec[RECORD_HEADER..], &rec[..20]])
 }
 

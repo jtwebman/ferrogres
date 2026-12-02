@@ -203,15 +203,7 @@ fn start() -> Result<(), PgError> {
         e.severity = Severity::Fatal;
         e
     };
-    let cluster = Arc::new(Cluster::open(&data_dir).map_err(fatal)?);
-    // ponytail: no crash recovery of our own yet (P2-3); stock replays the WAL.
-    if cluster.control.state != storage::control::DbState::Shutdowned {
-        return Err(report!(
-            Fatal,
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "database system was not shut down cleanly; start stock postgres once to recover it"
-        ));
-    }
+    let cluster = Arc::new(Cluster::startup(&data_dir, &mut |m| log(&m)).map_err(fatal)?);
     runtime_gucs(&mut guc, &data_dir, &cluster);
     let port = guc.int("port") as u16;
     let template1 = Arc::new(CatalogSnapshot::load(&cluster, "template1").map_err(fatal)?);
