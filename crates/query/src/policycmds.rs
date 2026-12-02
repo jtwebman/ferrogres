@@ -159,7 +159,11 @@ fn cook(cx: &Cx, relid: Oid, raw: &Node) -> Result<Cooked> {
 }
 
 /// What a stored policy expression over `relid` uses.
-fn stored_refs(cat: &CatalogSnapshot, relid: Oid, e: &Expr) -> Result<Vec<(Oid, Oid, i32)>> {
+pub(crate) fn stored_refs(
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    e: &Expr,
+) -> Result<Vec<(Oid, Oid, i32)>> {
     let mut q = crate::analyze::empty_query(crate::nodes::CmdType::Select);
     let rv = crate::constraints::rangevar_of(cat, relid);
     let rel = cat.rel(relid).unwrap();

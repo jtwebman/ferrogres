@@ -41,7 +41,7 @@ macro_rules! scalar {
     )*};
 }
 // u32 covers oid, regproc, xid; u8 is "char".
-scalar!(bool => as_bool, u8 => as_char, i16 => as_i16, i32 => as_i32, u32 => as_oid, f32 => as_f32);
+scalar!(bool => as_bool, u8 => as_char, i16 => as_i16, i32 => as_i32, i64 => as_i64, u32 => as_oid, f32 => as_f32);
 
 /// `name` (NUL-padded to 64 bytes) or `text`.
 impl FromDatum for String {
@@ -502,6 +502,37 @@ PgPolicy = 3256; {
     oid: Oid, polname: String, polrelid: Oid, polcmd: u8, polpermissive: bool,
     polroles: Vec<Oid>, polqual: Option<std::sync::Arc<str>>,
     polwithcheck: Option<std::sync::Arc<str>>,
+});
+
+catalog_row!(/// `pg_publication`.
+PgPublication = 6104; {
+    oid: Oid, pubname: String, pubowner: Oid, puballtables: bool, puballsequences: bool,
+    pubinsert: bool, pubupdate: bool, pubdelete: bool, pubtruncate: bool, pubviaroot: bool,
+    pubgencols: u8,
+});
+
+catalog_row!(/// `pg_publication_rel`; `prqual` is `nodeToString` text, `prattrs` an int2vector.
+PgPublicationRel = 6106; {
+    oid: Oid, prpubid: Oid, prrelid: Oid, prexcept: bool,
+    prqual: Option<std::sync::Arc<str>>, prattrs: Option<Vec<i16>>,
+});
+
+catalog_row!(/// `pg_publication_namespace`.
+PgPublicationNamespace = 6237; { oid: Oid, pnpubid: Oid, pnnspid: Oid });
+
+catalog_row!(/// `pg_subscription` (shared; `subskiplsn` is a pg_lsn).
+PgSubscription = 6100; {
+    oid: Oid, subdbid: Oid, subskiplsn: i64, subname: String, subowner: Oid,
+    subenabled: bool, subbinary: bool, substream: u8, subtwophasestate: u8,
+    subdisableonerr: bool, subpasswordrequired: bool, subrunasowner: bool, subfailover: bool,
+    subretaindeadtuples: bool, submaxretention: i32, subretentionactive: bool, subserver: Oid,
+    subconninfo: Option<String>, subslotname: Option<String>, subsynccommit: String,
+    subwalrcvtimeout: String, subpublications: Vec<String>, suborigin: Option<String>,
+});
+
+catalog_row!(/// `pg_subscription_rel`.
+PgSubscriptionRel = 6102; {
+    srsubid: Oid, srrelid: Oid, srsubstate: u8, srsublsn: Option<i64>,
 });
 
 catalog_row!(/// `pg_foreign_data_wrapper` (`fdwacl` is in `Rows::acls`).

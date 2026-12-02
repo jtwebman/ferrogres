@@ -367,7 +367,7 @@ fn fdw_usage(ctx: &QueryCtx, fdw: Oid, role: Oid) -> bool {
             .object_aclcheck(PG_FDW_RELID, fdw, role, ACL_USAGE)
 }
 
-fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
+pub(crate) fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
     if ctx.superuser || ctx.catalog.member_can_set_role(ctx.role, role) {
         return Ok(());
     }

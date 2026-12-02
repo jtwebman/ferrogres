@@ -1867,13 +1867,6 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         "satisfies_hash_partition" => {
             Scalar(|cx, a| crate::partition::satisfies_hash(cx.io.cat, a))
         }
-        // publicationcmds.c: there are no publications yet.
-        "pg_relation_is_publishable" => Scalar(|cx, a| {
-            Ok(a[0]
-                .as_ref()
-                .and_then(|d| cx.io.cat.rel(d.as_oid()))
-                .map(|_| Datum::from_bool(false)))
-        }),
         // No extended statistics objects can exist yet (no CREATE STATISTICS).
         "pg_get_statisticsobjdef_columns" => Scalar(|_, _| Ok(None)),
         // partitionfuncs.c pg_partition_root.

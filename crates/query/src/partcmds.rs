@@ -608,6 +608,7 @@ pub(crate) fn attach_partition(
             "cannot attach a typed table as partition"
         ));
     }
+    crate::publicationcmds::check_attach_partition(cat, child)?;
     if !cat.inheritance_parents(child).is_empty() {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,

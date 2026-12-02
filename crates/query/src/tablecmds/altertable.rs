@@ -955,6 +955,29 @@ pub(super) fn prep_persistence(
 /// The catalog side of SET LOGGED / SET UNLOGGED; phase 3 rewrites the
 /// table and its indexes into new files of that persistence.
 pub(super) fn set_persistence(ctx: &QueryCtx, tab: &mut Altered, persistence: u8) -> Result<()> {
+    // UNLOGGED tables can neither be published nor be named in an EXCEPT clause
+    if persistence == b'u'
+        && tab
+            .cur
+            .rows
+            .publication_rel
+            .iter()
+            .any(|r| r.prrelid == tab.relid)
+    {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot change table \"%s\" to unlogged because it is referenced by a publication",
+            tab.cur.rel(tab.relid).map_or("", |r| r.relname.as_str())
+        )
+        .detail(
+            "Unlogged relations cannot be published or excluded via an EXCEPT clause.",
+            vec![],
+        )
+        .hint(
+            "Drop the table from the publication, or remove it from the publication's EXCEPT clause, first.",
+            vec![],
+        ));
+    }
     tab.cur = tab.cur.set_persistence(ctx.xact, tab.relid, persistence)?;
     tab.rewrite = true;
     tab.chg_persistence = true;

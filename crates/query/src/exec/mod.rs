@@ -13,6 +13,7 @@ pub mod instr;
 pub mod jsonfuncs;
 mod mergejoin;
 pub mod modify;
+pub mod pubfuncs;
 pub mod rangefuncs;
 pub mod record;
 pub mod seqfuncs;

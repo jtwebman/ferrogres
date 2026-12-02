@@ -110,6 +110,7 @@ pub mod plan;
 mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;
+mod publicationcmds;
 pub(crate) mod rewrite;
 mod ri_triggers;
 mod rolecmds;

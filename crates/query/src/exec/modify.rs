@@ -954,6 +954,31 @@ struct Mt<'c, 'p, 'a> {
     /// The row-level security checks of new rows (and MERGE's of target
     /// rows), over the statement's table's columns.
     rls: Checks<'p>,
+    /// INSERT ... ON CONFLICT DO UPDATE: routed partitions must allow UPDATE.
+    on_conflict_update: bool,
+}
+
+/// `CheckValidResultRel`'s replica identity checks of the commands `relid`
+/// is a result relation of.
+fn check_replica_identity(cx: &ExecCx, relid: storage::Oid, ops: &[CmdType]) -> Result<()> {
+    let cat = cx.io.cat;
+    let Some(rel) = cat.rel(relid) else {
+        return Ok(());
+    };
+    for &op in ops {
+        crate::publicationcmds::check_cmd_replica_identity(cat, rel, op)?;
+    }
+    Ok(())
+}
+
+/// A plan the planner emptied (a constant-false WHERE): no result
+/// relation but the root is initialized.
+fn is_dummy(p: &Plan) -> bool {
+    match p {
+        Plan::Dummy { .. } => true,
+        Plan::Result { child: Some(c), .. } => is_dummy(c),
+        _ => false,
+    }
 }
 
 /// MERGE's `%s command cannot affect row a second time`.
@@ -1032,6 +1057,30 @@ pub(crate) fn run_into(
             Rc::new(target(cx, c.relid, *operation, Some(c.attmap.clone()))?),
         ));
     }
+    let on_conflict_update = on_conflict
+        .as_ref()
+        .is_some_and(|oc| oc.action == OnConflictKind::Update);
+    {
+        let mut ops: Vec<CmdType> = match merge {
+            Some(m) => (m.actions.iter())
+                .filter_map(|a| match a.command {
+                    parser::ast::CmdType::Update => Some(CmdType::Update),
+                    parser::ast::CmdType::Delete => Some(CmdType::Delete),
+                    _ => None,
+                })
+                .collect(),
+            None => vec![*operation],
+        };
+        if on_conflict_update {
+            ops.push(CmdType::Update);
+        }
+        check_replica_identity(cx, *relid, &ops)?;
+        if !is_dummy(child) {
+            for (o, _) in &others {
+                check_replica_identity(cx, *o, &ops)?;
+            }
+        }
+    }
     // Tuple routing (ExecSetupPartitionTupleRouting): INSERT into a
     // partitioned table, or an UPDATE moving rows between its partitions.
     let partitioned = main.rel.relkind == b'p';
@@ -1073,6 +1122,7 @@ pub(crate) fn run_into(
             want_old: uses_old_new(returning),
             old: None,
             rls,
+            on_conflict_update,
         };
         let key = super::instr::key(plan);
         return run_merge(&mut mt, m, returning, child, !children.is_empty(), key);
@@ -1205,6 +1255,7 @@ pub(crate) fn run_into(
         want_old: uses_old_new(returning),
         old: None,
         rls,
+        on_conflict_update,
     };
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -1590,6 +1641,9 @@ impl<'c> Mt<'c, '_, '_> {
                 }
                 let (leaf, lrow) = r.route(cx, &row)?;
                 ensure_target(cx, &mut self.others, relid, leaf, operation)?;
+                if self.on_conflict_update {
+                    check_replica_identity(cx, leaf, &[CmdType::Update])?;
+                }
                 (leaf, Some(lrow))
             }
             _ => (tableoid, None),
