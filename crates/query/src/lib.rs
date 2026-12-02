@@ -130,6 +130,7 @@ mod seqcmds;
 pub mod spi;
 mod statscmds;
 mod statsext;
+mod statsext_import;
 mod statsimport;
 mod subscriptioncmds;
 mod tablecmds;

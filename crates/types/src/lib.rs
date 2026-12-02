@@ -71,6 +71,8 @@ pub mod range;
 pub mod regexp;
 mod strfuncs;
 mod text;
+pub mod pgmcv;
+pub mod pgstats;
 pub mod tid;
 pub mod tsearch;
 pub mod uuid;
@@ -138,6 +140,9 @@ pub mod typoid {
     pub const VARBIT: Oid = 1562;
     pub const UUID: Oid = 2950;
     pub const PG_LSN: Oid = 3220;
+    pub const PG_NDISTINCT: Oid = 3361;
+    pub const PG_DEPENDENCIES: Oid = 3402;
+    pub const PG_MCV_LIST: Oid = 5017;
     pub const TXID_SNAPSHOT: Oid = 2970;
     pub const PG_SNAPSHOT: Oid = 5038;
     pub const OID8: Oid = 6437;
@@ -392,6 +397,24 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
             datetime::date::io::timetz_output,
             |b, m| datetime::date::timetz_recv(b, m).map(|t| t.datum()),
             |d| datetime::date::timetz_send(datetime::TimeTz::from_bytes(d.as_bytes()))
+        ),
+        PG_NDISTINCT => io!(
+            |s, _| pgstats::pg_ndistinct_in(s).map(Datum::from_bytes),
+            |d, _| pgstats::pg_ndistinct_out(d.as_bytes()),
+            |_, _| Err(pgstats::no_input("pg_ndistinct")),
+            |d| d.as_bytes().to_vec()
+        ),
+        PG_DEPENDENCIES => io!(
+            |s, _| pgstats::pg_dependencies_in(s).map(Datum::from_bytes),
+            |d, _| pgstats::pg_dependencies_out(d.as_bytes()),
+            |_, _| Err(pgstats::no_input("pg_dependencies")),
+            |d| d.as_bytes().to_vec()
+        ),
+        PG_MCV_LIST => io!(
+            |_, _| Err(pgstats::no_input("pg_mcv_list")),
+            |d, c| byteaout(d.as_bytes(), c.bytea_output),
+            |_, _| Err(pgstats::no_input("pg_mcv_list")),
+            |d| byteasend(d.as_bytes())
         ),
         TIMESTAMP | TIMESTAMPTZ | INTERVAL => return datetime_io(typ),
         JSON | JSONB | JSONPATH => return json_io(typ),

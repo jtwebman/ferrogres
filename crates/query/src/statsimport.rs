@@ -13,25 +13,25 @@ use std::sync::Arc;
 use storage::Oid;
 use types::Datum;
 
-const TEXT: Oid = 25;
+pub(crate) const TEXT: Oid = 25;
 const INT2: Oid = 21;
-const INT4: Oid = 23;
-const FLOAT4: Oid = 700;
-const FLOAT8: Oid = 701;
-const BOOL: Oid = 16;
+pub(crate) const INT4: Oid = 23;
+pub(crate) const FLOAT4: Oid = 700;
+pub(crate) const FLOAT8: Oid = 701;
+pub(crate) const BOOL: Oid = 16;
 const FLOAT4_ARRAY: Oid = 1021;
 const UNKNOWN: Oid = 705;
-const TSVECTOR: Oid = 3614;
-const DEFAULT_COLLATION: Oid = 100;
-const FLOAT8_LESS_OPERATOR: Oid = 672;
+pub(crate) const TSVECTOR: Oid = 3614;
+pub(crate) const DEFAULT_COLLATION: Oid = 100;
+pub(crate) const FLOAT8_LESS_OPERATOR: Oid = 672;
 
-const STATISTIC_KIND_MCV: i16 = 1;
-const STATISTIC_KIND_HISTOGRAM: i16 = 2;
-const STATISTIC_KIND_CORRELATION: i16 = 3;
-const STATISTIC_KIND_MCELEM: i16 = 4;
-const STATISTIC_KIND_DECHIST: i16 = 5;
-const STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM: i16 = 6;
-const STATISTIC_KIND_BOUNDS_HISTOGRAM: i16 = 7;
+pub(crate) const STATISTIC_KIND_MCV: i16 = 1;
+pub(crate) const STATISTIC_KIND_HISTOGRAM: i16 = 2;
+pub(crate) const STATISTIC_KIND_CORRELATION: i16 = 3;
+pub(crate) const STATISTIC_KIND_MCELEM: i16 = 4;
+pub(crate) const STATISTIC_KIND_DECHIST: i16 = 5;
+pub(crate) const STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM: i16 = 6;
+pub(crate) const STATISTIC_KIND_BOUNDS_HISTOGRAM: i16 = 7;
 
 pub(crate) struct ArgInfo {
     pub name: &'static str,
@@ -384,9 +384,9 @@ const RANGE_EMPTY_FRAC: usize = 16;
 const RANGE_BOUNDS_HISTOGRAM: usize = 17;
 
 /// pg_statistic column positions.
-const STANULLFRAC: usize = 3;
-const STAWIDTH: usize = 4;
-const STADISTINCT: usize = 5;
+pub(crate) const STANULLFRAC: usize = 3;
+pub(crate) const STAWIDTH: usize = 4;
+pub(crate) const STADISTINCT: usize = 5;
 const STAKIND1: usize = 6;
 const STAOP1: usize = 11;
 const STACOLL1: usize = 16;
@@ -493,6 +493,33 @@ fn get_type(c: &Ctx, cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> Result<A
         base,
         eq_opr: eq,
         lt_opr: lt,
+    })
+}
+
+/// `statatt_get_elem_type`: the element type of `base` and its `=` operator.
+pub(crate) fn elem_type_of(cat: &CatalogSnapshot, base: Oid) -> Result<Option<(Oid, Oid)>> {
+    let et = if base == TSVECTOR {
+        TEXT
+    } else {
+        cat.typ(base)
+            .filter(|t| t.typlen == -1 && t.typelem != 0)
+            .map_or(0, |t| t.typelem)
+    };
+    if et == 0 {
+        return Ok(None);
+    }
+    let eq = crate::analyze::sort_group_ops(cat, cat.base_type(et))?.1;
+    Ok((eq != 0).then_some((et, eq)))
+}
+
+/// `statatt_get_range_type`.
+pub(crate) fn range_type_of(cat: &CatalogSnapshot, base: Oid) -> Oid {
+    cat.typ(base).map_or(0, |t| match t.typtype {
+        b'm' => (cat.rows.range.iter())
+            .find(|r| r.rngmultitypid == base)
+            .map_or(0, |r| r.rngtypid),
+        b'r' => base,
+        _ => 0,
     })
 }
 
@@ -604,7 +631,7 @@ pub(crate) fn empty_statistic(relid: Oid, attnum: i16, inherited: bool) -> Tuple
     t
 }
 
-fn float4_array(vals: &[f32]) -> Datum {
+pub(crate) fn float4_array(vals: &[f32]) -> Datum {
     let e: Vec<Datum> = vals.iter().map(|&v| Datum::from_f32(v)).collect();
     catalog::make_array(FLOAT4, 1, &e, 4, b'i')
 }
