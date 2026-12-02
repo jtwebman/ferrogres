@@ -514,7 +514,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `triggers.sql` core cases and the trigger sections of `plpgsql.sql` match stock.
 
 ### P1-66 PL/pgSQL leftovers
-- status: todo
+- status: doing (agent p1-plpgsql-left)
 - deps: P1-55
 - owns: crates/plpgsql, crates/query (SPI), crates/server
 - do: COMMIT/ROLLBACK in procedures and DO (non-atomic SPI), SET/SET LOCAL and other server-side utility (COMMENT…) via SPI, SQL-level FETCH/MOVE on PL/pgSQL cursors, WHERE CURRENT OF, composite values once P1-42 lands, exception blocks with real subtransactions once P2-7 lands.
@@ -746,7 +746,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each case matches stock in a stock test.
 
 ### P1-99 grouped-expression matching (wrong results)
-- status: todo (paused: agent stopped by an API safeguard false positive; 3 unverified commits on branch `worktree-agent-a78c0626b2dad5bac` — RTE_GROUP at parse time, EXPLAIN prefix fix, restored cases; needs checks then merge)
+- status: doing (resumed on Sonnet in branch `worktree-agent-a78c0626b2dad5bac`)
 - deps: P1-37
 - owns: crates/query (analyze agg/grouping, plan)
 - do: rewrite grouped expressions at parse time like stock (`parseCheckAggregates` / `substitute_grouped_columns`, PG18+ `RTE_GROUP` + `GroupingNulling`): (a) nulled grouping-set keys referenced inside a subquery come back un-nulled when the key isn't a plain column (`(select a)` over `full join … using (a,b)`); (b) a subquery that is itself a GROUP BY expression isn't matched where it appears again in the select list; (c) `not not a` is simplified before matching the `not a` key, so HAVING sees the wrong value. **These return wrong results** — prioritise.
