@@ -850,6 +850,17 @@ impl Input<'_> {
         Ok(())
     }
 
+    /// `CopyReadBinaryData`: up to `n` bytes, fewer only at the end of data.
+    fn bin_read(&mut self, n: usize) -> Result<Vec<u8>> {
+        while self.buf.len() - self.pos < n && !self.eof {
+            self.fill()?;
+        }
+        let k = n.min(self.buf.len() - self.pos);
+        let v = self.buf[self.pos..self.pos + k].to_vec();
+        self.pos += k;
+        Ok(v)
+    }
+
     /// The byte `i` past the read position, loading data as needed.
     fn at(&mut self, i: usize) -> Result<Option<u8>> {
         while self.pos + i >= self.buf.len() {
@@ -1248,11 +1259,25 @@ struct Where {
     attname: Option<String>,
     attval: Option<String>,
     line: Option<String>,
+    binary: bool,
 }
 
 impl Where {
     fn context(&self) -> Msg {
         let a = |v: Vec<errors::Arg>| v;
+        if self.binary {
+            // can't usefully display the data
+            return match &self.attname {
+                Some(n) => Msg {
+                    id: "COPY %s, line %llu, column %s",
+                    args: errors::args![self.rel.clone(), self.lineno, n.clone()],
+                },
+                None => Msg {
+                    id: "COPY %s, line %llu",
+                    args: errors::args![self.rel.clone(), self.lineno],
+                },
+            };
+        }
         let (id, args) = match (&self.attname, &self.attval, &self.line) {
             (Some(n), Some(v), _) => (
                 "COPY %s, line %llu, column %s: \"%s\"",
@@ -1414,21 +1439,22 @@ fn copy_from(
             "partitioned tables"
         ));
     }
-    if matches!(o.format, Fmt::Binary | Fmt::Json) {
+    if o.format == Fmt::Json {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "COPY %s is not supported yet",
-            if o.format == Fmt::Binary {
-                "BINARY"
-            } else {
-                "JSON"
-            }
+            "COPY %s is not supported yet", "JSON"
         ));
     }
+    let binary = o.format == Fmt::Binary;
     let attrs = cat.columns(relid);
     let attnums = get_attnums(attrs, &rel.relname, &stmt.attlist)?;
     crate::aclchk::check_insert_cols(ctx, relid, attnums.iter().map(|&i| attrs[i].attnum))?;
     let csv = o.format == Fmt::Csv;
+    if binary {
+        for &i in &attnums {
+            bin_support(cat, attrs[i].atttypid, false)?;
+        }
+    }
     let force_notnull = force_flags(&o.force_notnull, "FORCE_NOT_NULL", attrs, &attnums)?;
     let force_null = force_flags(&o.force_null, "FORCE_NULL", attrs, &attnums)?;
     let convert: Option<Vec<bool>> = match &o.convert_select {
@@ -1532,7 +1558,7 @@ fn copy_from(
     let own_check = crate::partition::partition_check(cat, relid)?;
 
     if stmt.filename.is_none() {
-        fe.copy_in_start(false, attnums.len())?;
+        fe.copy_in_start(binary, attnums.len())?;
     }
     let mut inp = Input {
         src: open_input(stmt, fe)?,
@@ -1549,7 +1575,11 @@ fn copy_from(
         attname: None,
         attval: None,
         line: None,
+        binary,
     };
+    if binary {
+        read_bin_header(&mut inp)?;
+    }
     let mut processed = 0u64;
     let mut num_errors = 0u64;
     if let Some(rt) = &trigs {
@@ -1618,16 +1648,45 @@ fn copy_from(
             wh.attname = None;
             wh.attval = None;
             wh.line = None;
-            let done = inp.read_line(csv, o)?;
+            if binary {
+                // CopyFromBinaryOneRow
+                let c = inp.bin_read(2)?;
+                if c.len() < 2 {
+                    break;
+                }
+                let n = i16::from_be_bytes([c[0], c[1]]);
+                if n == -1 {
+                    if !inp.bin_read(1)?.is_empty() {
+                        return Err(error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "received copy data after EOF marker"
+                        ));
+                    }
+                    break;
+                }
+                if n as usize != attnums.len() || n < 0 {
+                    return Err(error!(
+                        sqlstate::BAD_COPY_FILE_FORMAT,
+                        "row field count is %d, expected %d",
+                        n as i32,
+                        attnums.len()
+                    ));
+                }
+            }
+            let done = !binary && inp.read_line(csv, o)?;
             wh.lineno = inp.lineno;
-            wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
+            if !binary {
+                wh.line = Some(String::from_utf8_lossy(&inp.line).into_owned());
+            }
             if done {
                 inp.drain()?;
                 if inp.line.is_empty() {
                     break;
                 }
             }
-            let fields = if csv {
+            let fields = if binary {
+                Vec::new()
+            } else if csv {
                 attrs_csv(&inp.line, o, attnums.len())?
             } else {
                 attrs_text(&inp.line, o, attnums.len(), false)?
@@ -1645,16 +1704,23 @@ fn copy_from(
             let mut row_erroneous = false;
             for &m in &attnums {
                 let a = &attrs[m];
-                let Some(fld) = fields.next() else {
-                    return Err(error!(
-                        sqlstate::BAD_COPY_FILE_FORMAT,
-                        "missing data for column \"%s\"", &a.attname
-                    ));
+                let fld = if binary {
+                    wh.attname = Some(a.attname.clone());
+                    read_bin_field(&mut inp)?
+                } else {
+                    let Some(fld) = fields.next() else {
+                        return Err(error!(
+                            sqlstate::BAD_COPY_FILE_FORMAT,
+                            "missing data for column \"%s\"", &a.attname
+                        ));
+                    };
+                    fld
                 };
                 if convert.as_ref().is_some_and(|c| !c[m]) {
                     continue;
                 }
                 let mut is_default = false;
+                let mut bin: Option<Vec<u8>> = None;
                 let mut string: Option<String> = match fld {
                     Field::Null => None,
                     Field::Default => {
@@ -1671,6 +1737,10 @@ fn copy_from(
                         is_default = true;
                         Some(String::new())
                     }
+                    Field::Val(v) if binary => {
+                        bin = Some(v);
+                        None
+                    }
                     Field::Val(v) => Some(to_utf8(v)?),
                 };
                 if csv {
@@ -1686,6 +1756,10 @@ fn copy_from(
                     row[m] = defexprs[m].as_ref().unwrap().eval(&[], &ecx, None)?;
                 } else {
                     let r = match &string {
+                        _ if binary => match &bin {
+                            Some(b) => bin_recv_full(&ecx.io, a.atttypid, a.atttypmod, b).map(Some),
+                            None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
+                        },
                         Some(s) => typeio::input(&ecx.io, a.atttypid, s, a.atttypmod).map(Some),
                         None => typeio::input_null(&ecx.io, a.atttypid).map(|_| None),
                     };
@@ -2227,16 +2301,16 @@ fn copy_to(
         (names, r.rows, fq, types)
     };
     let csv = o.format == Fmt::Csv;
-    if o.format == Fmt::Binary {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "COPY %s is not supported yet", "BINARY"
-        ));
+    let binary = o.format == Fmt::Binary;
+    if binary {
+        for &t in &types {
+            bin_support(cat, t, true)?;
+        }
     }
     let json = o.format == Fmt::Json;
     let mut sink = match &stmt.filename {
         None => {
-            fe.copy_out_start(false, if json { 1 } else { names.len() })?;
+            fe.copy_out_start(binary, if json { 1 } else { names.len() })?;
             Sink::Fe(fe)
         }
         Some(f) if stmt.is_program => Sink::Prog(spawn_program(f, true)?),
@@ -2291,9 +2365,33 @@ fn copy_to(
         sink.send(&line)?;
     }
     let mut count = 0u64;
+    // The binary header goes out with the first row (or the trailer).
+    let mut bin_head = binary;
+    let bcx = bare_cx(ctx);
     for r in &rows {
         cancel_check(ctx)?;
         line.clear();
+        if binary {
+            if std::mem::take(&mut bin_head) {
+                line.extend_from_slice(BINARY_SIGNATURE);
+                line.extend_from_slice(&[0; 8]);
+            }
+            line.extend_from_slice(&(r.len() as i16).to_be_bytes());
+            for (v, &t) in r.iter().zip(&types) {
+                match v {
+                    None => line.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(s) => {
+                        let d = typeio::input(&bcx.io, t, s, -1)?;
+                        let b = bin_send(&bcx.io, cat.base_type(t), &d)?;
+                        line.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                        line.extend_from_slice(&b);
+                    }
+                }
+            }
+            sink.send(&line)?;
+            count += 1;
+            continue;
+        }
         if json {
             if o.force_array {
                 line.push(if count == 0 { b' ' } else { b',' });
@@ -2321,6 +2419,15 @@ fn copy_to(
     if json && o.force_array {
         sink.send(b"]\n")?;
     }
+    if binary {
+        line.clear();
+        if bin_head {
+            line.extend_from_slice(BINARY_SIGNATURE);
+            line.extend_from_slice(&[0; 8]);
+        }
+        line.extend_from_slice(&(-1i16).to_be_bytes());
+        sink.send(&line)?;
+    }
     match sink {
         Sink::Fe(fe) => fe.copy_out_end()?,
         Sink::File(mut f) => f.flush().map_err(|e| {
@@ -2345,6 +2452,181 @@ fn copy_to(
         }
     }
     Ok(count)
+}
+
+// --- binary format (copyfromparse.c, copyto.c) -------------------------
+
+const BINARY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+
+fn type_name(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> String {
+    cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone())
+}
+
+/// The element type when `typ` is a true array (`array_in`/`array_out`).
+fn array_elem(cat: &catalog::CatalogSnapshot, typ: storage::Oid) -> Option<storage::Oid> {
+    let t = cat.typ(cat.base_type(typ))?;
+    (t.typelem != 0 && cat.proc(t.typinput).is_some_and(|p| p.prosrc == "array_in"))
+        .then_some(t.typelem)
+}
+
+/// `getTypeBinaryOutputInfo`/`getTypeBinaryInputInfo`: whether `typ` has
+/// the send (`out`) or receive function.
+// ponytail: built-in scalar types, arrays of them and the OID aliases;
+// composites, ranges and enums have no binary I/O here yet.
+fn bin_support(cat: &catalog::CatalogSnapshot, typ: storage::Oid, out: bool) -> Result<()> {
+    if cat.type_io(typ).is_some() || crate::is_alias_type(typ) {
+        return Ok(());
+    }
+    if let Some(e) = array_elem(cat, typ) {
+        return bin_support(cat, e, out);
+    }
+    Err(if out {
+        error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "no binary output function available for type %s",
+            type_name(cat, typ)
+        )
+    } else {
+        error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "no binary input function available for type %s",
+            type_name(cat, typ)
+        )
+    })
+}
+
+/// `typsend` of a value.
+fn bin_send(cx: &IoCx, typ: storage::Oid, d: &types::Datum) -> Result<Vec<u8>> {
+    if let Some(io) = cx.cat.type_io(typ) {
+        return Ok((io.send)(d));
+    }
+    if crate::is_alias_type(typ) {
+        return Ok(d.as_oid().to_be_bytes().to_vec());
+    }
+    let elem = array_elem(cx.cat, typ).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "no binary output function available for type %s",
+            type_name(cx.cat, typ)
+        )
+    })?;
+    let e = typeio::elem_info(cx.cat, elem)?;
+    types::array::array_send(d.as_bytes(), &e, &mut |v| bin_send(cx, elem, v))
+}
+
+/// `typreceive` from `buf`, then the domain's constraints.
+fn bin_recv(cx: &IoCx, typ: storage::Oid, typmod: i32, buf: &mut &[u8]) -> Result<types::Datum> {
+    let d = if let Some(io) = cx.cat.type_io(typ) {
+        (io.recv)(buf, typmod)?
+    } else if crate::is_alias_type(typ) {
+        let Some((b, rest)) = buf.split_first_chunk::<4>() else {
+            return Err(error!(
+                sqlstate::PROTOCOL_VIOLATION,
+                "insufficient data left in message"
+            ));
+        };
+        *buf = rest;
+        types::Datum::from_oid(u32::from_be_bytes(*b))
+    } else {
+        let elem = array_elem(cx.cat, typ).ok_or_else(|| {
+            error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "no binary input function available for type %s",
+                type_name(cx.cat, typ)
+            )
+        })?;
+        let e = typeio::elem_info(cx.cat, elem)?;
+        types::array::array_recv(buf, &e, &mut |b| bin_recv(cx, elem, typmod, b), &|o| {
+            type_name(cx.cat, o)
+        })?
+    };
+    if cx.cat.typ(typ).is_some_and(|t| t.typtype == b'd') {
+        crate::exec::expr::domain_check(cx, typ, Some(d.clone()))?;
+    }
+    Ok(d)
+}
+
+/// `bin_recv` that must use up the field (`incorrect binary data format`).
+fn bin_recv_full(cx: &IoCx, typ: storage::Oid, typmod: i32, b: &[u8]) -> Result<types::Datum> {
+    let mut buf = b;
+    let d = bin_recv(cx, typ, typmod, &mut buf)?;
+    if !buf.is_empty() {
+        return Err(error!(
+            sqlstate::INVALID_BINARY_REPRESENTATION,
+            "incorrect binary data format"
+        ));
+    }
+    Ok(d)
+}
+
+/// `ReceiveCopyBinaryHeader`.
+fn read_bin_header(inp: &mut Input) -> Result<()> {
+    if inp.bin_read(11)? != BINARY_SIGNATURE {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "COPY file signature not recognized"
+        ));
+    }
+    let int32 = |inp: &mut Input| -> Result<Option<i32>> {
+        let b = inp.bin_read(4)?;
+        Ok((b.len() == 4).then(|| i32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+    };
+    let Some(mut flags) = int32(inp)? else {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "invalid COPY file header (missing flags)"
+        ));
+    };
+    if flags & (1 << 16) != 0 {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "invalid COPY file header (WITH OIDS)"
+        ));
+    }
+    flags &= !(1 << 16);
+    if flags >> 16 != 0 {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "unrecognized critical flags in COPY file header"
+        ));
+    }
+    let len = match int32(inp)? {
+        Some(l) if l >= 0 => l as usize,
+        _ => {
+            return Err(error!(
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "invalid COPY file header (missing length)"
+            ));
+        }
+    };
+    if inp.bin_read(len)?.len() != len {
+        return Err(error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "invalid COPY file header (wrong length)"
+        ));
+    }
+    Ok(())
+}
+
+/// `CopyReadBinaryAttribute`'s framing: one field's bytes, `Null` for -1.
+fn read_bin_field(inp: &mut Input) -> Result<Field> {
+    let eof = || error!(sqlstate::BAD_COPY_FILE_FORMAT, "unexpected EOF in COPY data");
+    let b = inp.bin_read(4)?;
+    if b.len() != 4 {
+        return Err(eof());
+    }
+    let n = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    if n == -1 {
+        return Ok(Field::Null);
+    }
+    if n < 0 {
+        return Err(error!(sqlstate::BAD_COPY_FILE_FORMAT, "invalid field size"));
+    }
+    let v = inp.bin_read(n as usize)?;
+    if v.len() != n as usize {
+        return Err(eof());
+    }
+    Ok(Field::Val(v))
 }
 
 fn force_flags_query(sel: &ColSel, names: &[String]) -> Result<Vec<bool>> {
