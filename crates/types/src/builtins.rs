@@ -854,7 +854,23 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "bpcharcmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         // strncmp of NUL-padded names (index keys are cstrings: name_ops' opckeytype)
-        "btnamecmp" => f2!(|x: &[u8], y: &[u8]| memcmp(name_str(x), name_str(y))),
+        // strncmp(x, y, NAMEDATALEN): stops at the first NUL; returns the
+        // differing bytes' difference like macOS libc (an index key may be a
+        // short cstring, a heap value is NUL-padded)
+        "btnamecmp" => f2!(|x: &[u8], y: &[u8]| {
+            let mut r = 0;
+            for i in 0..64 {
+                let (a, b) = (*x.get(i).unwrap_or(&0), *y.get(i).unwrap_or(&0));
+                if a != b {
+                    r = i32::from(a) - i32::from(b);
+                    break;
+                }
+                if a == 0 {
+                    break;
+                }
+            }
+            r
+        }),
         // GIN compare procs (support 1) of jsonb_ops and tsvector_ops
         "gin_compare_jsonb" => f2!(memcmp),
         "gin_cmp_tslexeme" => f2!(|x: &[u8], y: &[u8]| crate::tsearch::ts_compare_string(x, y, false)),
