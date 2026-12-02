@@ -16,30 +16,33 @@ const INT2ARRAY: Oid = 1005;
 const OIDARRAY: Oid = 1028;
 
 impl ParseState<'_> {
+    /// `transformColumnRef` with the parameter hooks' say.
+    pub(super) fn transform_column_ref_hooked(&self, c: &ast::ColumnRef) -> Result<Expr> {
+        let Some(h) = self.cx.params else {
+            return self.transform_column_ref(c);
+        };
+        if let Some(e) = h.pre_column_ref(self.cx, c)? {
+            return Ok(e);
+        }
+        match self.transform_column_ref(c) {
+            Ok(e) => Ok(h.post_column_ref(self.cx, c, Some(&e))?.unwrap_or(e)),
+            Err(e)
+                if matches!(
+                    e.code,
+                    sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
+                ) =>
+            {
+                h.post_column_ref(self.cx, c, None)?.ok_or(e)
+            }
+            r => r,
+        }
+    }
+
     /// `transformExpr`.
     pub fn transform_expr(&mut self, n: &Node) -> Result<Expr> {
         match n {
             Node::AConst(c) => self.make_const(c),
-            Node::ColumnRef(c) => {
-                let Some(h) = self.cx.params else {
-                    return self.transform_column_ref(c);
-                };
-                if let Some(e) = h.pre_column_ref(self.cx, c)? {
-                    return Ok(e);
-                }
-                match self.transform_column_ref(c) {
-                    Ok(e) => Ok(h.post_column_ref(self.cx, c, Some(&e))?.unwrap_or(e)),
-                    Err(e)
-                        if matches!(
-                            e.code,
-                            sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
-                        ) =>
-                    {
-                        h.post_column_ref(self.cx, c, None)?.ok_or(e)
-                    }
-                    r => r,
-                }
-            }
+            Node::ColumnRef(c) => self.transform_column_ref_hooked(c),
             Node::ParamRef(p)
                 if let Some(h) = self.cx.params
                     && let Some(e) = h.param_ref(self.cx, p.number, p.location)? =>

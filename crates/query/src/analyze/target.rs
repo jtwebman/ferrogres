@@ -262,7 +262,18 @@ impl ParseState<'_> {
                         }
                         Ok(with_loc(v))
                     }
-                    None => Err(self.error_missing_rte(schema, rel, c.location)),
+                    None => {
+                        // `x.*` for a variable or composite column `x`
+                        // (a PL/pgSQL record, say): its fields.
+                        let mut plain = c.clone();
+                        plain.fields.pop();
+                        match self.transform_column_ref_hooked(&plain) {
+                            Ok(e) if self.cx.is_complex(e.typ()) => {
+                                self.expand_row_reference(e, c.location)
+                            }
+                            _ => Err(self.error_missing_rte(schema, rel, c.location)),
+                        }
+                    }
                 }
             }
             _ => Err(self.pos(

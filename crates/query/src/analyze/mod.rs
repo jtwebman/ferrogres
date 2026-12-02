@@ -1383,8 +1383,22 @@ impl ParseState<'_> {
         attrs: &[catalog::PgAttribute],
     ) -> Result<Vec<Expr>> {
         let mut out = Vec::new();
-        for (i, n) in l.iter().enumerate() {
+        for n in l {
+            let i = out.len();
             out.push(match n {
+                // `t.*` / `r.*` expand to their fields
+                ast::Node::ColumnRef(c)
+                    if matches!(c.fields.last(), Some(ast::ColumnField::AStar)) =>
+                {
+                    let kind = if single {
+                        ExprKind::ValuesSingle
+                    } else {
+                        ExprKind::Values
+                    };
+                    let v = self.with_kind(kind, |ps| ps.expand_column_ref_star(c))?;
+                    out.extend(v.into_iter().map(|x| x.1));
+                    continue;
+                }
                 ast::Node::SetToDefault(_) => {
                     if let Some(first) = cols.get(i).and_then(|c| c.indirection.first()) {
                         let msg = if matches!(first, ast::IndirectionEl::AIndices(_)) {
@@ -1481,12 +1495,20 @@ impl ParseState<'_> {
 
     /// `transformExpressionList` (no `*` expansion; DEFAULT unsupported).
     pub fn transform_expression_list(&mut self, l: &[ast::Node]) -> Result<Vec<Expr>> {
-        l.iter()
-            .map(|n| match n {
-                ast::Node::SetToDefault(_) => Err(not_supported("DEFAULT in VALUES")),
-                n => self.transform_expr(n),
-            })
-            .collect()
+        let mut out = Vec::new();
+        for n in l {
+            match n {
+                ast::Node::SetToDefault(_) => return Err(not_supported("DEFAULT in VALUES")),
+                // `t.*` / `r.*` expand to their fields
+                ast::Node::ColumnRef(c)
+                    if matches!(c.fields.last(), Some(ast::ColumnField::AStar)) =>
+                {
+                    out.extend(self.expand_column_ref_star(c)?.into_iter().map(|x| x.1));
+                }
+                n => out.push(self.transform_expr(n)?),
+            }
+        }
+        Ok(out)
     }
 
     /// Append to the range table, returning the new rtindex.
