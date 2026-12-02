@@ -914,28 +914,28 @@ impl ParseState<'_> {
 /// The default btree `<`, `=` and `>` operators of type `t` (0 if none;
 /// equality falls back on the hash opclass, as typcache.c does).
 pub(crate) fn sort_group_ops(cat: &catalog::CatalogSnapshot, t: Oid) -> Result<(Oid, Oid, Oid)> {
-        let ops = cat
-            .default_opclass(t, BTREE_AM_OID)?
+    let ops = cat
+        .default_opclass(t, BTREE_AM_OID)?
+        .and_then(|o| cat.opclass(o))
+        .map(|o| {
+            let get = |s| {
+                cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
+                    .map_or(0, |a| a.amopopr)
+            };
+            (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
+        })
+        .unwrap_or((0, 0, 0));
+    // typcache.c: equality from the hash opclass if btree has none.
+    let mut ops = ops;
+    if ops.1 == 0
+        && let Some(o) = cat
+            .default_opclass(t, HASH_AM_OID)?
             .and_then(|o| cat.opclass(o))
-            .map(|o| {
-                let get = |s| {
-                    cat.amop(o.opcfamily, o.opcintype, o.opcintype, s)
-                        .map_or(0, |a| a.amopopr)
-                };
-                (get(BT_LESS), get(BT_EQUAL), get(BT_GREATER))
-            })
-            .unwrap_or((0, 0, 0));
-        // typcache.c: equality from the hash opclass if btree has none.
-        let mut ops = ops;
-        if ops.1 == 0
-            && let Some(o) = cat
-                .default_opclass(t, HASH_AM_OID)?
-                .and_then(|o| cat.opclass(o))
-        {
-            ops.1 = cat
-                .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
-                .map_or(0, |a| a.amopopr);
-        }
+    {
+        ops.1 = cat
+            .amop(o.opcfamily, o.opcintype, o.opcintype, 1)
+            .map_or(0, |a| a.amopopr);
+    }
     Ok(ops)
 }
 

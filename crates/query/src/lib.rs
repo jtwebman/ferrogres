@@ -109,13 +109,13 @@ mod policycmds;
 pub mod portalcmds;
 pub mod preparecmds;
 pub(crate) mod rewrite;
-mod searchcycle;
 mod ri_triggers;
 mod rolecmds;
 pub mod rowsecurity;
 mod rulecmds;
 pub mod ruleutils;
 mod schemacmds;
+mod searchcycle;
 mod seqcmds;
 pub mod spi;
 mod tablecmds;
@@ -551,6 +551,7 @@ pub(crate) fn prepare_full(
         perms.rels.extend(std::mem::take(&mut query.rls_perms));
         rls_used |= query.has_row_security;
         let mut folded = query.clone();
+        plan::prune_subquery_outputs(ctx.catalog, &mut folded);
         let folded_ok = match bound {
             Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
             None => plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded),

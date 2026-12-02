@@ -428,7 +428,12 @@ impl<'a, 'b> Dp<'a, 'b> {
                 && p.paramkind == ParamKind::MultiExpr
                 && let Some(s) = ma.pop()
             {
-                let n = s.subselect.target_list.iter().filter(|t| !t.resjunk).count();
+                let n = s
+                    .subselect
+                    .target_list
+                    .iter()
+                    .filter(|t| !t.resjunk)
+                    .count();
                 cur = Some((s, n));
                 self.buf.push('(');
             }
@@ -531,7 +536,8 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.keyword("", 0, 0, 0);
             }
             self.buf.push(')');
-            let list = |cols: &[String]| cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            let list =
+                |cols: &[String]| cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
             if let Some(sc) = &cte.search_clause {
                 let _ = write!(
                     self.buf,

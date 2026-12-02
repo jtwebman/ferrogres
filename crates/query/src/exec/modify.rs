@@ -1077,7 +1077,11 @@ pub(crate) fn run_into(
     let sys = uses_sys(returning);
     if sys {
         let n = attrs.len();
-        let old_len = if uses_old_new(returning) { 2 * n + 6 } else { 0 };
+        let old_len = if uses_old_new(returning) {
+            2 * n + 6
+        } else {
+            0
+        };
         sys_layout(&mut layout, *rti, n + 2 + extras.len() + old_len);
     }
     let ret: Vec<ExprState> = returning
@@ -1329,7 +1333,11 @@ fn run_merge(
     old_new_layout(&mut rl, rti, attrs, base + input_len);
     let sys = uses_sys(returning);
     if sys {
-        let old_len = if uses_old_new(returning) { 2 * natts + 6 } else { 0 };
+        let old_len = if uses_old_new(returning) {
+            2 * natts + 6
+        } else {
+            0
+        };
         sys_layout(&mut rl, rti, base + input_len + old_len);
     }
     let ret: Vec<ExprState> = returning

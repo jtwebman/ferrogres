@@ -479,21 +479,20 @@ pub(crate) fn returning_extras<'a>(
 }
 
 /// An UPDATE's SET entries as written (a rule action's target list).
-fn set_entries(
-    attrs: &[PgAttribute],
-    set: Vec<(i16, Expr)>,
-    junk: Vec<Expr>,
-) -> Vec<TargetEntry> {
+fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>, junk: Vec<Expr>) -> Vec<TargetEntry> {
     let next = attrs.len() as i16 + 1;
-    let junk = junk.into_iter().zip(next..).map(|(expr, resno)| TargetEntry {
-        expr,
-        resno,
-        resname: None,
-        ressortgroupref: 0,
-        resorigtbl: 0,
-        resorigcol: 0,
-        resjunk: true,
-    });
+    let junk = junk
+        .into_iter()
+        .zip(next..)
+        .map(|(expr, resno)| TargetEntry {
+            expr,
+            resno,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
     set.into_iter()
         .map(|(attnum, expr)| TargetEntry {
             expr,
@@ -685,7 +684,12 @@ impl ParseState<'_> {
                     let Expr::SubLink(mut s) = e else {
                         unreachable!()
                     };
-                    let n = s.subselect.target_list.iter().filter(|t| !t.resjunk).count();
+                    let n = s
+                        .subselect
+                        .target_list
+                        .iter()
+                        .filter(|t| !t.resjunk)
+                        .count();
                     if n != m.ncolumns as usize {
                         return Err(mismatch(self, s.location.0));
                     }

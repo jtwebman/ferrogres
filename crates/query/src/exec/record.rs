@@ -548,14 +548,30 @@ pub fn array_override(prosrc: &str) -> Option<types::Builtin> {
         };
     }
     match prosrc {
-        "array_eq" => ov!("array_eq", |a| Ok(Datum::from_bool(record_array_eq(&a[0], &a[1])?))),
-        "array_ne" => ov!("array_ne", |a| Ok(Datum::from_bool(!record_array_eq(&a[0], &a[1])?))),
-        "array_lt" => ov!("array_lt", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_lt()))),
-        "array_le" => ov!("array_le", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_le()))),
-        "array_gt" => ov!("array_gt", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_gt()))),
-        "array_ge" => ov!("array_ge", |a| Ok(Datum::from_bool(record_array_cmp(&a[0], &a[1])?.is_ge()))),
-        "hash_array" => ov!("hash_array", |a| Ok(Datum::from_i32(hash_record_array(&a[0])? as i32))),
-        "btarraycmp" => ov!("btarraycmp", |a| Ok(Datum::from_i32(record_array_cmp(&a[0], &a[1])? as i32))),
+        "array_eq" => ov!("array_eq", |a| Ok(Datum::from_bool(record_array_eq(
+            &a[0], &a[1]
+        )?))),
+        "array_ne" => ov!("array_ne", |a| Ok(Datum::from_bool(!record_array_eq(
+            &a[0], &a[1]
+        )?))),
+        "array_lt" => ov!("array_lt", |a| Ok(Datum::from_bool(
+            record_array_cmp(&a[0], &a[1])?.is_lt()
+        ))),
+        "array_le" => ov!("array_le", |a| Ok(Datum::from_bool(
+            record_array_cmp(&a[0], &a[1])?.is_le()
+        ))),
+        "array_gt" => ov!("array_gt", |a| Ok(Datum::from_bool(
+            record_array_cmp(&a[0], &a[1])?.is_gt()
+        ))),
+        "array_ge" => ov!("array_ge", |a| Ok(Datum::from_bool(
+            record_array_cmp(&a[0], &a[1])?.is_ge()
+        ))),
+        "hash_array" => ov!("hash_array", |a| Ok(Datum::from_i32(
+            hash_record_array(&a[0])? as i32
+        ))),
+        "btarraycmp" => ov!("btarraycmp", |a| Ok(Datum::from_i32(
+            record_array_cmp(&a[0], &a[1])? as i32
+        ))),
         _ => None,
     }
 }

@@ -1760,9 +1760,7 @@ impl SubPlanState {
             SubLinkType::Exists
             | SubLinkType::Expr
             | SubLinkType::MultiExpr
-            | SubLinkType::Array => {
-                Cached::Value(self.scan(&mut || node.next(cx), row, cx)?)
-            }
+            | SubLinkType::Array => Cached::Value(self.scan(&mut || node.next(cx), row, cx)?),
             _ => {
                 let mut rows = Vec::new();
                 while let Some(r) = node.next(cx)? {

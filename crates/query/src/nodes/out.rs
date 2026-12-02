@@ -961,7 +961,11 @@ fn cte(s: &mut Out, c: &CommonTableExpr) {
         Some(sc) => {
             s.push_str("{CTESEARCHCLAUSE :search_col_list ");
             strings(s, &sc.col_list);
-            let _ = write!(s, " :search_breadth_first {} :search_seq_column ", b(sc.breadth_first));
+            let _ = write!(
+                s,
+                " :search_breadth_first {} :search_seq_column ",
+                b(sc.breadth_first)
+            );
             token(s, &sc.seq_column);
             let _ = write!(s, " :location {}}}", sc.location.0);
         }

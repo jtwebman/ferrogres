@@ -1558,7 +1558,9 @@ impl Reader<'_> {
             self.expect(":cycle_col_list")?;
             let col_list = self.strings()?;
             let mark_column = self.string("cycle_mark_column")?;
-            let mark_value = self.node_field("cycle_mark_value")?.ok_or_else(|| self.bad())?;
+            let mark_value = self
+                .node_field("cycle_mark_value")?
+                .ok_or_else(|| self.bad())?;
             let mark_default = self
                 .node_field("cycle_mark_default")?
                 .ok_or_else(|| self.bad())?;

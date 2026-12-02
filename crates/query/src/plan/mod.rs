@@ -689,8 +689,11 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
 /// output columns nothing reads become NULL, so they aren't computed (and
 /// can't raise errors). Kept: sort/group columns, volatile or set-returning
 /// ones; nothing is done to set operations, DISTINCT and whole-row uses.
-fn remove_unused_subquery_outputs(g: &Glob, q: &mut Query) {
-    let cat = g.cat;
+fn remove_unused_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
+    // (the arms of a set operation are read whole)
+    if q.set_operations.is_some() {
+        return;
+    }
     let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
     let mut mark = |e: &Expr, depth: u32| {
         if let Expr::Var(v) = e
@@ -741,6 +744,23 @@ fn remove_unused_subquery_outputs(g: &Glob, q: &mut Query) {
     }
 }
 
+/// [`remove_unused_subquery_outputs`] over `q` and the queries nested in
+/// it, before constant folding (an unused `1/0` must not raise an error).
+pub(crate) fn prune_subquery_outputs(cat: &CatalogSnapshot, q: &mut Query) {
+    remove_unused_subquery_outputs(cat, q);
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            prune_subquery_outputs(cat, sq);
+        }
+    }
+    for c in &mut q.cte_list {
+        prune_subquery_outputs(cat, &mut c.query);
+    }
+    for e in q.exprs_mut() {
+        crate::rewrite::sublinks_mut(e, &mut |s| prune_subquery_outputs(cat, s));
+    }
+}
+
 /// Plan one level: preprocessing (WITH, outer references, sublinks), then
 /// the set operation or the join tree, then the upper steps.
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
@@ -776,7 +796,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
-    remove_unused_subquery_outputs(g, &mut q);
+    remove_unused_subquery_outputs(g.cat, &mut q);
     if q.command_type == CmdType::Update {
         // read the MULTIEXPR sublinks' columns (setrefs.c)
         let junk: Vec<Expr> = (q.target_list.iter())

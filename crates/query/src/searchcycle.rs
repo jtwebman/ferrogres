@@ -134,9 +134,10 @@ pub(crate) fn rewrite_search_and_cycle(
         ));
     };
     let (rti1, rti2) = (*rti1, *rti2);
-    let (RteKind::Subquery(sq1), RteKind::Subquery(sq2)) =
-        (&ctequery.rtable[rti1 - 1].kind, &ctequery.rtable[rti2 - 1].kind)
-    else {
+    let (RteKind::Subquery(sq1), RteKind::Subquery(sq2)) = (
+        &ctequery.rtable[rti1 - 1].kind,
+        &ctequery.rtable[rti2 - 1].kind,
+    ) else {
         return Err(error!(
             sqlstate::INTERNAL_ERROR,
             "SEARCH or CYCLE on a WITH query without subqueries"
@@ -170,13 +171,16 @@ pub(crate) fn rewrite_search_and_cycle(
     // ---- new left subquery
     let mut inner1 = sq1.clone();
     adjust_query_levels(&mut inner1, 1, 1);
-    let mut newq1 = rel_query(
-        subquery_rte("*TLOCRN*", cte.colnames.clone(), inner1),
-        None,
-    );
+    let mut newq1 = rel_query(subquery_rte("*TLOCRN*", cte.colnames.clone(), inner1), None);
     for i in 0..ncols {
         let mut t = tle(
-            var(1, i as i16 + 1, cte.coltypes[i], cte.coltypmods[i], cte.colcollations[i]),
+            var(
+                1,
+                i as i16 + 1,
+                cte.coltypes[i],
+                cte.coltypmods[i],
+                cte.colcollations[i],
+            ),
             i + 1,
             &cte.colnames[i],
         );
@@ -213,7 +217,9 @@ pub(crate) fn rewrite_search_and_cycle(
     let mut cycle_row = None;
     if let Some(c) = &cycle {
         let n = newq1.target_list.len() + 1;
-        newq1.target_list.push(tle(c.mark_default.clone(), n, &c.mark_column));
+        newq1
+            .target_list
+            .push(tle(c.mark_default.clone(), n, &c.mark_column));
         let row = path_row(&cte, &c.col_list);
         newq1
             .target_list
@@ -247,7 +253,13 @@ pub(crate) fn rewrite_search_and_cycle(
     if let Some(s) = &search {
         let n = inner2.target_list.len() + 1;
         inner2.target_list.push(tle(
-            var(cte_rtindex, sqc_attno as i16, search_seq_type.unwrap(), -1, 0),
+            var(
+                cte_rtindex,
+                sqc_attno as i16,
+                search_seq_type.unwrap(),
+                -1,
+                0,
+            ),
             n,
             &s.seq_column,
         ));
@@ -282,7 +294,13 @@ pub(crate) fn rewrite_search_and_cycle(
             opcollid: 0,
             inputcollid: c.mark_collation,
             args: vec![
-                var(1, cmc_attno as i16, c.mark_type, c.mark_typmod, c.mark_collation),
+                var(
+                    1,
+                    cmc_attno as i16,
+                    c.mark_type,
+                    c.mark_typmod,
+                    c.mark_collation,
+                ),
                 c.mark_value.clone(),
             ],
             location: Loc(-1),
@@ -291,7 +309,13 @@ pub(crate) fn rewrite_search_and_cycle(
     let mut newq2 = rel_query(subquery_rte("*TROCRN*", ewcl.clone(), inner2), quals);
     for i in 0..ncols {
         let mut t = tle(
-            var(1, i as i16 + 1, cte.coltypes[i], cte.coltypmods[i], cte.colcollations[i]),
+            var(
+                1,
+                i as i16 + 1,
+                cte.coltypes[i],
+                cte.coltypmods[i],
+                cte.colcollations[i],
+            ),
             i + 1,
             &cte.colnames[i],
         );
@@ -401,7 +425,13 @@ pub(crate) fn rewrite_search_and_cycle(
     if let Some(c) = &cycle {
         let n = ctequery.target_list.len() + 1;
         ctequery.target_list.push(tle(
-            var(rti1, cmc_attno as i16, c.mark_type, c.mark_typmod, c.mark_collation),
+            var(
+                rti1,
+                cmc_attno as i16,
+                c.mark_type,
+                c.mark_typmod,
+                c.mark_collation,
+            ),
             n,
             &c.mark_column,
         ));

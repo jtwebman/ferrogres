@@ -324,9 +324,13 @@ impl ParseState<'_> {
             Some(n) => self.with_kind(super::ExprKind::CycleMark, |ps| ps.transform_expr(n))?,
             None => bool_const(false),
         };
-        let t = self.cx.select_common_type(&[&value, &default], Some("CYCLE"))?;
+        let t = self
+            .cx
+            .select_common_type(&[&value, &default], Some("CYCLE"))?;
         value = self.cx.coerce_to_common_type(value, t, "CYCLE/SET/TO")?;
-        default = self.cx.coerce_to_common_type(default, t, "CYCLE/SET/DEFAULT")?;
+        default = self
+            .cx
+            .coerce_to_common_type(default, t, "CYCLE/SET/DEFAULT")?;
         // select_common_typmod
         let typmod = if value.typmod() == default.typmod() {
             value.typmod()

@@ -3563,3 +3563,37 @@ fn with_dml() {
         );
     }
 }
+
+/// `sql/multiassign.sql` (P1-111: `UPDATE SET (a, b) = (SELECT ...)` / `ROW(...)`
+/// in UPDATE, ON CONFLICT and MERGE with EXPLAIN and rule deparse, recursive
+/// CTE SEARCH/CYCLE with errors and viewdef, system columns in RETURNING,
+/// a self-referencing FK on the session's first temp table, unused subquery
+/// outputs) through `difftest`, simple and extended protocol: zero
+/// differences.
+#[test]
+fn multiassign() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/multiassign.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "multiassign.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
