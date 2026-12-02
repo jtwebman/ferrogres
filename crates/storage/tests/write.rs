@@ -682,3 +682,139 @@ fn crash_after_checkpoint() {
     assert!(log.contains(&redo), "{log}");
     assert!(control.checkpoint > control.redo);
 }
+
+/// `name|count` lines of our committed rows of `t`, like stock's
+/// `select name, count(*) from t group by name order by name`.
+fn name_counts(c: &Arc<Cluster>, t: &Table) -> String {
+    let x = Transaction::start(c);
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    let i = t.desc.iter().position(|a| a.name == "name").unwrap();
+    for (_, row) in scan(&x, t) {
+        let v = row[i].as_ref().unwrap();
+        *m.entry((types::type_io(25).unwrap().output)(
+            v,
+            &OutputConfig::default(),
+        ))
+        .or_default() += 1;
+    }
+    x.commit().unwrap();
+    m.iter().map(|(k, n)| format!("{k}|{n}\n")).collect()
+}
+
+/// P2-3a: a crash like [`crash_after_checkpoint`]'s, recovered by us: redo
+/// from the checkpoint's redo point; then stock opens the folder as
+/// cleanly shut down and sees the same rows.
+#[test]
+fn we_recover_our_crash() {
+    let Some(s) = Stock::init("redo") else { return };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("insert into t select g, 'stock' from generate_series(1, 500) g");
+    s.psql("vacuum t");
+    let t = describe(&s);
+    s.stop();
+
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let ins = |x: &Transaction, ids: std::ops::RangeInclusive<i32>, name: &str| {
+        for i in ids {
+            let row = t.row(&[Some(&i.to_string()), Some(name)]);
+            heapam::insert(x, t.loc, &t.desc, &row).unwrap();
+        }
+    };
+    let x = Transaction::start(&c);
+    ins(&x, 1001..=1100, "before");
+    x.commit().unwrap();
+    c.checkpoint().unwrap();
+    let x = Transaction::start(&c);
+    ins(&x, 2001..=2050, "after");
+    x.command_counter_increment().unwrap();
+    for (tid, row) in scan(&x, &t) {
+        if id_of(&t, &row) % 10 == 0 {
+            heapam::delete(&x, t.loc, tid).unwrap().unwrap();
+        }
+    }
+    x.commit().unwrap();
+    let x = Transaction::start(&c);
+    ins(&x, 2101..=2110, "aborted");
+    x.abort().unwrap();
+    let x = Transaction::start(&c);
+    for (tid, row) in scan(&x, &t) {
+        if id_of(&t, &row) == 2001 {
+            let row = t.row(&[Some("2001"), Some("updated")]);
+            heapam::update(&x, t.loc, tid, &t.desc, &row)
+                .unwrap()
+                .unwrap();
+        }
+    }
+    x.commit().unwrap();
+    let x = Transaction::start(&c);
+    ins(&x, 3001..=3001, "in flight");
+    std::mem::forget(x);
+    std::mem::forget(c);
+
+    let mut log = Vec::new();
+    let c = Cluster::startup(&s.dir, &mut |m| log.push(m.message.render())).unwrap();
+    let c = Arc::new(c);
+    assert!(
+        log.iter().any(|l| l.starts_with("redo starts at")),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l.starts_with("redo done at")), "{log:?}");
+    assert_eq!(
+        name_counts(&c, &t),
+        "after|44\nbefore|90\nstock|450\nupdated|1\n"
+    );
+    // New writes continue the recovered WAL.
+    let x = Transaction::start(&c);
+    ins(&x, 4001..=4001, "later");
+    x.commit().unwrap();
+    c.shutdown().unwrap();
+    drop(c);
+
+    s.start();
+    assert_eq!(
+        s.psql("select name, count(*) from t group by name order by name"),
+        "after|44\nbefore|90\nlater|1\nstock|450\nupdated|1\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+}
+
+/// P2-3a: stock crashes (immediate stop) after heap writes, committed and
+/// aborted, with a checkpoint in between; we recover the folder.
+#[test]
+fn we_recover_stock_crash() {
+    let Some(s) = Stock::init("stockcrash") else {
+        return;
+    };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("insert into t select g, 'before' from generate_series(1, 300) g");
+    s.psql("checkpoint");
+    s.psql("insert into t select g, 'after' from generate_series(301, 700) g");
+    s.psql("delete from t where id % 10 = 0");
+    s.psql("update t set name = 'updated' where id % 7 = 0");
+    s.psql("begin; insert into t select g, 'aborted' from generate_series(1, 50) g; rollback");
+    let t = describe(&s);
+    run(Command::new(s.bin.join("pg_ctl"))
+        .args(["stop", "-w", "-m", "immediate", "-D"])
+        .arg(&s.dir));
+
+    let mut log = Vec::new();
+    let c = Cluster::startup(&s.dir, &mut |m| log.push(m.message.render())).unwrap();
+    let c = Arc::new(c);
+    assert!(
+        log.iter().any(|l| l.starts_with("redo starts at")),
+        "{log:?}"
+    );
+    let want = "after|308\nbefore|232\nupdated|90\n";
+    assert_eq!(name_counts(&c, &t), want);
+    drop(c);
+    s.start();
+    assert_eq!(
+        s.psql("select name, count(*) from t group by name order by name"),
+        want
+    );
+    let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+}

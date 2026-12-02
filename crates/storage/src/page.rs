@@ -189,6 +189,115 @@ pub fn add_heap_item(page: &mut [u8], item: &[u8]) -> Option<u16> {
     Some(off)
 }
 
+/// `ItemIdSetRedirect` / `ItemIdSetDead` / `ItemIdSetUnused`: line
+/// pointer `n` without storage.
+pub fn set_line_pointer(page: &mut [u8], n: u16, flags: u8, redirect: u16) {
+    set_item_id(
+        page,
+        n,
+        ItemId {
+            off: redirect,
+            flags,
+            len: 0,
+        },
+    );
+}
+
+fn set_free_lines_hint(page: &mut [u8], on: bool) {
+    let f = header(page).flags & !PD_HAS_FREE_LINES;
+    set_flags(page, if on { f | PD_HAS_FREE_LINES } else { f });
+}
+
+/// `PageRepairFragmentation`: tuples packed against `pd_special` in line
+/// pointer order (`compactify_tuples`), unused line pointers at the end
+/// dropped, the free-lines hint set.
+pub fn repair_fragmentation(page: &mut [u8]) {
+    let h = header(page);
+    let old = page.to_vec();
+    let nline = max_offset(page);
+    let mut upper = h.special as usize;
+    let (mut nunused, mut finalused) = (0, 0);
+    for n in 1..=nline {
+        let mut id = item_id(page, n);
+        if id.flags == LP_UNUSED {
+            set_item_id(
+                page,
+                n,
+                ItemId {
+                    off: 0,
+                    flags: LP_UNUSED,
+                    len: 0,
+                },
+            );
+            nunused += 1;
+            continue;
+        }
+        finalused = n;
+        if id.len > 0 {
+            let len = (id.len as usize).next_multiple_of(8);
+            upper -= len;
+            page[upper..upper + len].copy_from_slice(&old[id.off as usize..id.off as usize + len]);
+            id.off = upper as u16;
+            set_item_id(page, n, id);
+        }
+    }
+    put16(page, 14, upper as u16);
+    if finalused != nline {
+        nunused -= nline - finalused;
+        put16(page, 12, h.lower - 4 * (nline - finalused));
+    }
+    set_free_lines_hint(page, nunused > 0);
+}
+
+/// `PageTruncateLinePointerArray`: unused line pointers at the end go
+/// (one always stays).
+pub fn truncate_line_pointers(page: &mut [u8]) {
+    let nline = max_offset(page);
+    let mut end = nline;
+    while end > 1 && item_id(page, end).flags == LP_UNUSED {
+        end -= 1;
+    }
+    let hint = (1..=end).any(|n| item_id(page, n).flags == LP_UNUSED);
+    put16(page, 12, header(page).lower - 4 * (nline - end));
+    set_free_lines_hint(page, hint);
+}
+
+/// `PageAddItem(page, item, size, off, true, true)` (replay): a heap tuple
+/// at line pointer `off`, an unused one or the next new one.
+pub fn add_heap_item_at(page: &mut [u8], item: &[u8], off: u16) -> bool {
+    let h = header(page);
+    let limit = max_offset(page) + 1;
+    if off == 0 || off > limit || off > MAX_HEAP_TUPLES_PER_PAGE {
+        return false;
+    }
+    if off < limit {
+        let id = item_id(page, off);
+        if id.flags != LP_UNUSED || id.len != 0 {
+            return false; // "will not overwrite a used ItemId"
+        }
+    }
+    let lower = if off == limit { h.lower + 4 } else { h.lower };
+    let Some(upper) = (h.upper as usize).checked_sub(item.len().next_multiple_of(8)) else {
+        return false;
+    };
+    if lower as usize > upper {
+        return false;
+    }
+    set_item_id(
+        page,
+        off,
+        ItemId {
+            off: upper as u16,
+            flags: LP_NORMAL,
+            len: item.len() as u16,
+        },
+    );
+    page[upper..upper + item.len()].copy_from_slice(item);
+    put16(page, 12, lower);
+    put16(page, 14, upper as u16);
+    true
+}
+
 /// `PageIsNew`: never initialized (all zeros, or extended but not written).
 pub fn is_new(page: &[u8]) -> bool {
     u16_at(page, 14) == 0

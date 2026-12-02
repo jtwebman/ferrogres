@@ -43,10 +43,11 @@
 //! commit/abort, smgr create/truncate, database create/drop, `CLOG_ZEROPAGE`
 //! and `XLOG_NEXTOID` records. Commits flush the WAL. Modified pages and
 //! `pg_xact` stay in memory until a checkpoint ([`Cluster::checkpoint`],
-//! [`Cluster::shutdown`]) writes them. If the process dies, stock's crash
-//! recovery replays our WAL from the last checkpoint's redo point; we
-//! don't recover ourselves yet (P2-3), so we refuse to write to a folder
-//! that wasn't shut down cleanly.
+//! [`Cluster::shutdown`]) writes them. If the process dies, crash recovery
+//! replays the WAL from the last checkpoint's redo point: ours
+//! ([`Cluster::startup`], [`xlogrecovery`]) or stock's, on our WAL or
+//! stock's. [`Cluster::open`] alone never recovers, and refuses to write to
+//! a folder that wasn't shut down cleanly.
 
 pub mod bootstrap;
 pub mod bufmgr;
@@ -57,6 +58,7 @@ pub mod gin;
 pub mod gist;
 pub mod heap;
 pub mod heapam;
+mod heapam_xlog;
 pub mod nbtree;
 pub mod page;
 pub mod relmap;
@@ -66,6 +68,8 @@ pub mod subtrans;
 pub mod toast;
 pub mod xact;
 pub mod xlog;
+pub mod xlogreader;
+pub mod xlogrecovery;
 
 pub use control::ControlFile;
 pub use errors::{PgError, Result};
@@ -107,6 +111,8 @@ pub struct Cluster {
     pub(crate) clog: clog::Clog,
     pub(crate) subtrans: subtrans::Subtrans,
     pub(crate) transam: xact::Transam,
+    /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
+    pub(crate) checkpointing: std::sync::Mutex<()>,
 }
 
 impl Cluster {
@@ -123,7 +129,16 @@ impl Cluster {
             clog: Default::default(),
             subtrans: Default::default(),
             transam,
+            checkpointing: Default::default(),
         })
+    }
+
+    /// Open a folder to run a server on (`StartupXLOG`): crash recovery
+    /// first if it wasn't shut down cleanly, its LOG messages to `log`.
+    pub fn startup(datadir: impl Into<PathBuf>, log: &mut dyn FnMut(PgError)) -> Result<Cluster> {
+        let datadir = datadir.into();
+        xlogrecovery::recover(&Smgr::new(&datadir), log)?;
+        Cluster::open(datadir)
     }
 
     /// Whether pages carry checksums to verify.

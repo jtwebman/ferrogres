@@ -291,7 +291,7 @@ impl Buffers {
     }
 
     /// Run `f` on the WAL, opening it on first use (the folder must have
-    /// been shut down cleanly: we don't do recovery yet). `begin`: we are
+    /// been shut down cleanly: see [`crate::Cluster::startup`]). `begin`: we are
     /// about to write, so mark `pg_control` "in production" first, which
     /// makes a crash visible to stock (it then replays our WAL).
     pub fn with_wal<R>(
@@ -304,7 +304,7 @@ impl Buffers {
             if !self.shut_down {
                 return Err(error!(
                     sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "database system was not shut down cleanly; start stock postgres once to recover it"
+                    "database system was not shut down cleanly; it needs crash recovery first"
                 ));
             }
             *g = Some(Wal::open(&self.smgr, &self.control)?);

@@ -14,7 +14,9 @@
 //! handed in by the caller in [`BtIndex`]); collations other than "C" are
 //! the caller's problem (the builtins compare bytes).
 //!
-//! Not done (ponytail): WAL, page deletion and VACUUM, LP_DEAD hints
+//! - [`xlog`]: replay of what `insert` logs (nbtxlog.c).
+//!
+//! Not done (ponytail): page deletion and VACUUM, LP_DEAD hints
 //! (never set; LP_DEAD items stock left are dropped by a plain page
 //! rewrite when the page fills), bottom-up deletion (`_bt_bottomupdel_pass`),
 //! finishing incomplete splits after a crash, the free space map (new pages
@@ -27,6 +29,7 @@ pub mod build;
 pub mod insert;
 pub mod scan;
 mod splitloc;
+pub(crate) mod xlog;
 
 use crate::bufmgr::Pool;
 use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, Tid, page, u16_at, u32_at};

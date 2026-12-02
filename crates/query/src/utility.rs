@@ -164,9 +164,10 @@ pub fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str
 /// `CreateCommandName`.
 fn command_name(stmt: &Stmt) -> &'static str {
     match stmt {
-        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
-            crate::vacuum::tag(stmt)
-        }
+        Stmt::Vacuum(_)
+        | Stmt::CreateTableSpace(_)
+        | Stmt::DropTableSpace(_)
+        | Stmt::CheckPoint(_) => crate::vacuum::tag(stmt),
         Stmt::Create(_) => "CREATE TABLE",
         Stmt::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
         Stmt::View(_) => "CREATE VIEW",
@@ -354,9 +355,10 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
         Stmt::Truncate(t) => (tag.to_string(), tablecmds::truncate(&cx, t, ctx, n)?),
-        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) => {
-            (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?)
-        }
+        Stmt::Vacuum(_)
+        | Stmt::CreateTableSpace(_)
+        | Stmt::DropTableSpace(_)
+        | Stmt::CheckPoint(_) => (tag.to_string(), crate::vacuum::run(&cx, stmt, ctx, n)?),
         _ => unreachable!(),
     };
     // Typmod WARNINGs; CREATE TABLE resolves each column type twice

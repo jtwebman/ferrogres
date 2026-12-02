@@ -4221,6 +4221,8 @@ fn restart(bin: &Path, s: &mut Server, stock: bool) {
         assert!(st.status.success());
         return;
     }
+    // A killed server leaves its socket file behind.
+    let _ = std::fs::remove_file(s.socket());
     s.child = Some(
         Command::new(env!("CARGO_BIN_EXE_ferrogres"))
             .arg("-D")
@@ -4362,4 +4364,139 @@ fn wal_records_match_stock() {
     }
     assert!(dumps[1].contains("SPLIT_R"), "{}", dumps[1]);
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// `sql/wal_check.sql` without its amcheck part (stock only).
+fn wal_check_ours() -> String {
+    let all = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql/wal_check.sql"),
+    )
+    .unwrap();
+    let from = all.find("create extension amcheck;").unwrap();
+    let to = all.find("set enable_seqscan").unwrap();
+    format!("{}{}", &all[..from], &all[to..])
+}
+
+/// psql `-f` of `sql` (written next to `s`'s data folder).
+fn psql_sql(s: &Server, name: &str, sql: &str) -> String {
+    let path = s.dir.join(name);
+    std::fs::write(&path, sql).unwrap();
+    s.psql(&["-f", path.to_str().unwrap()])
+}
+
+/// P2-3a: `sql/wal.sql` (with a checkpoint in the middle) on ferrogres,
+/// SIGKILLed; ferrogres restarts, replays its WAL and shows what stock
+/// shows after running it cleanly. Then a clean shutdown, and stock opens
+/// the folder without recovery and agrees, amcheck included.
+#[test]
+fn we_recover_our_wal() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let want = stock.psql(&["-f", "wal.sql"]);
+    let got = ours.psql(&["-f", "wal.sql"]);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    restart(&bin, &mut ours, false);
+    let sql = wal_check_ours();
+    let want = psql_sql(&stock, "c.sql", &sql);
+    let got = psql_sql(&ours, "c.sql", &sql);
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut ours);
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+    let check = |s: &Server| -> String {
+        (s.psql(&["-f", "wal_check.sql"]).lines())
+            .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let (want, got) = (check(&stock), check(&ours));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P2-3a: stock runs heap and btree writes (splits, committed and aborted
+/// transactions, a savepoint) after a checkpoint and is stopped with
+/// `-m immediate`; ferrogres recovers the folder and sees what a clean
+/// stock run sees, then stock opens the folder without recovery, amcheck
+/// included.
+#[test]
+fn we_recover_stock_wal() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let work = [
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        "create index t_b on t (b)",
+        "-c",
+        "insert into t select g, 'v' || g from generate_series(1, 1000) g",
+        "-c",
+        "checkpoint",
+        "-c",
+        "insert into t select g, md5(g::text) from generate_series(1001, 5000) g",
+        "-c",
+        "update t set b = b || 'u' where a % 7 = 0",
+        "-c",
+        "delete from t where a % 11 = 0",
+        "-c",
+        "begin; insert into t values (100001, 'sp'); savepoint s; insert into t values (100002, 'gone'); rollback to s; commit",
+        "-c",
+        "begin; insert into t select g, 'rolled back' from generate_series(200000, 200500) g; rollback",
+    ];
+    for s in [&crashed, &clean] {
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut crashed, false);
+    let check = [
+        "-c",
+        "select count(*), sum(a), sum(length(b)) from t",
+        "-c",
+        "select a, b from t where a < 20 or a > 100000 order by a",
+        "-c",
+        "set enable_seqscan = off",
+        "-c",
+        "select count(*) from t where a between 100 and 3000",
+        "-c",
+        "select count(*) from t where b > 'v39'",
+    ];
+    let (want, got) = (clean.psql(&check), crashed.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut crashed);
+    restart(&bin, &mut crashed, true);
+    let log = std::fs::read_to_string(crashed.dir.join("log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+    let mut check = check.to_vec();
+    check.extend([
+        "-c",
+        "create extension amcheck",
+        "-c",
+        "select bt_index_check('t_pkey', true), bt_index_check('t_b', true)",
+    ]);
+    let (want, got) = (clean.psql(&check), crashed.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
 }

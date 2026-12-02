@@ -210,7 +210,11 @@ pub(crate) fn check_third_page(ix: &BtIndex, leaf: bool, t: &[u8]) -> Result<()>
 
 /// `_bt_swap_posting`: `newitem` takes `oposting`'s place at `postingoff`
 /// and gets its max TID; returns the new posting list tuple.
-fn swap_posting(newitem: &mut [u8], oposting: &[u8], postingoff: usize) -> Result<Vec<u8>> {
+pub(super) fn swap_posting(
+    newitem: &mut [u8],
+    oposting: &[u8],
+    postingoff: usize,
+) -> Result<Vec<u8>> {
     let n = nposting(oposting);
     if !(postingoff > 0 && postingoff < n) {
         return Err(error!(
@@ -1178,7 +1182,7 @@ impl Dedup {
     }
 
     /// `_bt_dedup_finish_pending`: add the pending item to `newpage`.
-    fn finish_pending(&mut self, newpage: &mut [u8]) -> Result<usize> {
+    pub(crate) fn finish_pending(&mut self, newpage: &mut [u8]) -> Result<usize> {
         let off = page::max_offset(newpage) + 1;
         let saving = if self.nitems == 1 {
             let n = tuple_size(&self.base);

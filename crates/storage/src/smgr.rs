@@ -395,6 +395,83 @@ impl Smgr {
         Ok(true)
     }
 
+    /// Make the directory of `rel`'s database (`TablespaceCreateDbspace`
+    /// with `isRedo`: replay may write to a database dropped later on).
+    pub fn create_dir_for(&self, rel: &RelFileLocator) -> Result<()> {
+        let dir = db_path(rel.spc, rel.db);
+        std::fs::create_dir_all(self.root.join(&dir)).map_err(|e| {
+            let (code, m) = file_error(&e);
+            error!(code, "could not create directory \"%s\": %m", &dir, m)
+        })
+    }
+
+    /// After crash recovery: every unlogged relation is reset to its init
+    /// fork (reinit.c `ResetUnloggedRelations`, cleanup then init), and the
+    /// temporary relations of dead sessions go (fd.c `RemovePgTempFiles`).
+    pub fn reset_unlogged(&self) -> Result<()> {
+        use std::fs;
+        let fail = |what: &str, p: &std::path::Path, e: &io::Error| {
+            let (code, m) = file_error(e);
+            error!(
+                code,
+                "could not %s \"%s\": %m",
+                what,
+                p.display().to_string(),
+                m
+            )
+        };
+        let subdirs = |p: PathBuf| -> Vec<PathBuf> {
+            fs::read_dir(p)
+                .map(|d| {
+                    (d.filter_map(|e| e.ok()).map(|e| e.path()))
+                        .filter(|p| p.is_dir())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut dbs = subdirs(self.root.join("base"));
+        for spc in subdirs(self.root.join("pg_tblspc")) {
+            dbs.extend(subdirs(spc.join(TABLESPACE_VERSION_DIRECTORY)));
+        }
+        for db in dbs {
+            let names: Vec<String> = fs::read_dir(&db)
+                .map_err(|e| fail("open directory", &db, &e))?
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect();
+            // "<relfilenode>[_<fork>][.<segno>]" or "t<proc>_<relfilenode>..."
+            let base = |n: &str| n.split(['_', '.']).next().unwrap_or("").to_string();
+            let inits: Vec<String> = (names.iter())
+                .filter(|n| n.ends_with("_init") && base(n).bytes().all(|b| b.is_ascii_digit()))
+                .map(|n| base(n))
+                .collect();
+            for n in &names {
+                let temp = n.starts_with('t')
+                    && n[1..]
+                        .split('_')
+                        .next()
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                let unlogged = inits.contains(&base(n)) && !n.contains("_init");
+                if temp || unlogged {
+                    let p = db.join(n);
+                    fs::remove_file(&p).map_err(|e| fail("remove file", &p, &e))?;
+                }
+            }
+            for rel in inits {
+                for n in names
+                    .iter()
+                    .filter(|n| base(n) == rel && n.contains("_init"))
+                {
+                    let (from, to) = (db.join(n), db.join(n.replacen("_init", "", 1)));
+                    fs::copy(&from, &to).map_err(|e| fail("copy file", &from, &e))?;
+                    File::open(&to)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|e| fail("fsync file", &to, &e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a directory exists (`check_db_file_conflict`).
     pub fn dir_exists(&self, path: &str) -> bool {
         self.root.join(path).is_dir()
