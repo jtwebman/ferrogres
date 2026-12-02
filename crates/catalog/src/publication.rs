@@ -67,6 +67,26 @@ pub struct NewSubscription {
     pub origin: String,
 }
 
+/// `recordDependencyOnOwner` of a subscription (a shared object: dbid 0).
+fn sub_owner_dep(w: &Writer, id: Oid, owner: Oid) -> Result<()> {
+    if owner == BOOTSTRAP_SUPERUSERID {
+        return Ok(());
+    }
+    w.insert(
+        PG_SHDEPEND,
+        vec![
+            ("dbid", oid(0)),
+            ("classid", oid(PG_SUBSCRIPTION)),
+            ("objid", oid(id)),
+            ("objsubid", int4(0)),
+            ("refclassid", oid(PG_AUTHID)),
+            ("refobjid", oid(owner)),
+            ("deptype", ch(b'o')),
+        ],
+    )
+    .map(drop)
+}
+
 fn int2vector(attrs: &[i16]) -> Option<Datum> {
     let e: Vec<Datum> = attrs.iter().map(|&a| Datum::from_i16(a)).collect();
     Some(make_array(21, 0, &e, 2, b's'))
@@ -210,13 +230,24 @@ impl CatalogSnapshot {
             )?;
             swap_in(&mut rows.subscription, new, |r| r.oid);
         }
+        // a subscription is a shared object: its dependencies have no database
+        let dbid = if class == PG_SUBSCRIPTION {
+            0
+        } else {
+            self.db.oid
+        };
         self.delete_where(x, PG_SHDEPEND, 7, |v| {
-            o(v, 0) == self.db.oid
+            o(v, 0) == dbid
                 && o(v, 1) == class
                 && o(v, 2) == id
                 && v[6].as_ref().map(|d| d.as_char()) == Some(b'o')
         })?;
-        owner_dep(&Writer { snap: self, x }, class, id, owner)?;
+        let w = Writer { snap: self, x };
+        if class == PG_SUBSCRIPTION {
+            sub_owner_dep(&w, id, owner)?;
+        } else {
+            owner_dep(&w, class, id, owner)?;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
@@ -313,6 +344,13 @@ impl CatalogSnapshot {
         if pubs.is_empty() && prels.is_empty() && pnsps.is_empty() && subs.is_empty() {
             return Ok(CatalogSnapshot::new(self.db, self.rows.clone()));
         }
+        // (a dropped column's dependents must be gone before the column is)
+        self.delete_where(x, PG_DEPEND, 2, |v| {
+            let (c, i) = (o(v, 0), o(v, 1));
+            (c == PG_PUBLICATION_REL && prels.contains(&i))
+                || (c == PG_PUBLICATION_NAMESPACE && pnsps.contains(&i))
+                || (c == PG_PUBLICATION && pubs.contains(&i))
+        })?;
         self.delete_where(x, PG_PUBLICATION_REL, 1, |v| prels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_PUBLICATION_NAMESPACE, 1, |v| pnsps.contains(&o(v, 0)))?;
         self.delete_where(x, PG_PUBLICATION, 1, |v| pubs.contains(&o(v, 0)))?;
@@ -325,11 +363,12 @@ impl CatalogSnapshot {
         rows.publication.retain(|r| !pubs.contains(&r.oid));
         rows.subscription_rel.retain(|r| !subs.contains(&r.srsubid));
         rows.subscription.retain(|r| !subs.contains(&r.oid));
+        x.command_counter_increment()?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
-    /// `DropSubscription`'s catalog part: the row, its relation states, its
-    /// dependencies and its comment.
+    /// `DropSubscription`'s catalog part: the row, its relation states and
+    /// its dependencies (stock leaves the comment behind).
     pub fn drop_subscription(
         &self,
         x: &Transaction,
@@ -342,10 +381,7 @@ impl CatalogSnapshot {
                 || (o(v, 3) == PG_SUBSCRIPTION && o(v, 4) == id)
         })?;
         self.delete_where(x, PG_SHDEPEND, 3, |v| {
-            o(v, 0) == self.db.oid && o(v, 1) == PG_SUBSCRIPTION && o(v, 2) == id
-        })?;
-        self.delete_where(x, PG_DESCRIPTION, 2, |v| {
-            o(v, 1) == PG_SUBSCRIPTION && o(v, 0) == id
+            o(v, 0) == 0 && o(v, 1) == PG_SUBSCRIPTION && o(v, 2) == id
         })?;
         Ok(snap)
     }
@@ -386,7 +422,7 @@ impl CatalogSnapshot {
             ("subpublications", Some(make_array(25, 1, &pubs, -1, b'i'))),
             ("suborigin", text(&s.origin)),
         ])?;
-        owner_dep(&w, PG_SUBSCRIPTION, id, s.owner)?;
+        sub_owner_dep(&w, id, s.owner)?;
         if s.server != 0 {
             w.depend(
                 (PG_SUBSCRIPTION, id, 0),

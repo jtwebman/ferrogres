@@ -3813,3 +3813,20 @@ fn subscription() {
 fn subscription_psql() {
     psql_file("subscription_psql.sql", "List of subscriptions");
 }
+
+/// `sql/pubsub_catalog.sql` (P1-112: catalog rows, dependencies, ownership,
+/// replica identity checks and cascades of publications and subscriptions).
+#[test]
+fn pubsub_catalog() {
+    difftest_file(
+        "pubsub_catalog.sql",
+        include_str!("sql/pubsub_catalog.sql"),
+        100,
+    );
+}
+
+/// `sql/pubsub_psql.sql`: `\dRp`, `\dRs` and the publication footers of `\d`.
+#[test]
+fn pubsub_psql() {
+    psql_file("pubsub_psql.sql", "List of publications");
+}

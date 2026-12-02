@@ -839,6 +839,12 @@ impl St<'_, '_> {
                 format!("foreign-data wrapper {}", cat.fdw_by_oid(objid)?.fdwname)
             }
             catalog::PG_FOREIGN_SERVER => format!("server {}", cat.server_by_oid(objid)?.srvname),
+            catalog::PG_PUBLICATION => {
+                format!("publication {}", cat.publication_by_oid(objid)?.pubname)
+            }
+            catalog::PG_SUBSCRIPTION => {
+                format!("subscription {}", cat.subscription_by_oid(objid)?.subname)
+            }
             catalog::PG_USER_MAPPING => {
                 let u = cat.user_mapping_by_oid(objid)?;
                 let name = if u.umuser == 0 {
@@ -1314,12 +1320,15 @@ impl St<'_, '_> {
                         b'o',
                         c @ (catalog::PG_FOREIGN_DATA_WRAPPER
                         | catalog::PG_FOREIGN_SERVER
-                        | catalog::PG_USER_MAPPING),
+                        | catalog::PG_USER_MAPPING
+                        | catalog::PG_PUBLICATION),
                     ) => {
                         if !foreign.contains(&(c, d.2, 0)) {
                             foreign.push((c, d.2, 0));
                         }
                     }
+                    // shared objects are not dropped here
+                    (b'o', catalog::PG_SUBSCRIPTION) => {}
                     (b'o', _) => {
                         return Err(error!(
                             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1451,6 +1460,9 @@ impl St<'_, '_> {
                     c @ (catalog::PG_FOREIGN_DATA_WRAPPER | catalog::PG_FOREIGN_SERVER) => self
                         .cat()
                         .foreign_set_owner(self.ctx.xact, c, d.2, newrole)?,
+                    c @ (catalog::PG_PUBLICATION | catalog::PG_SUBSCRIPTION) => self
+                        .cat()
+                        .pubsub_set_owner(self.ctx.xact, c, d.2, newrole)?,
                     1255 => self.cat().alter_proc(
                         self.ctx.xact,
                         d.2,
