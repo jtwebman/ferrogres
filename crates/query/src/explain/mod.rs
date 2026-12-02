@@ -210,18 +210,34 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = &*stmt.query {
         crate::preparecmds::plan_execute(sql, e, ctx)?
     } else {
-        if !crate::handles(&stmt.query) {
+        // EXPLAIN DECLARE: the cursor's plan, with a Materialize on top
+        // if it must scroll and can't scan backward (`standard_planner`).
+        let (query, scroll) = match &*stmt.query {
+            parser::ast::Stmt::DeclareCursor(d) => {
+                (&*d.query, d.options & parser::ast::CURSOR_OPT_SCROLL != 0)
+            }
+            q => (q, false),
+        };
+        if !crate::handles(query) {
             return Err(crate::analyze::not_supported("EXPLAIN of this statement"));
         }
         let raw = RawStmt {
-            stmt: (*stmt.query).clone(),
+            stmt: query.clone(),
             stmt_location: 0,
             stmt_len: 0,
         };
-        (
-            std::rc::Rc::new(crate::prepare(sql, &raw, ctx)?),
-            Vec::new(),
-        )
+        let mut p = crate::prepare(sql, &raw, ctx)?;
+        if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {
+            let child = std::mem::replace(&mut p.plan.plan, Plan::Dummy {
+                layout: Vec::new(),
+                relids: Vec::new(),
+            });
+            p.plan.plan = Plan::Material {
+                child: Box::new(child),
+                for_merge: false,
+            };
+        }
+        (std::rc::Rc::new(p), Vec::new())
     };
     let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = Params::from_guc(&ctx.guc.guc());

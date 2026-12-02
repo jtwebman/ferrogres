@@ -265,6 +265,8 @@ rollback;
 
 -- non-backwards-scan-capable plans with scroll cursors
 begin;
+explain (costs off) declare c1 cursor for select (select 42) as x;
+explain (costs off) declare c1 scroll cursor for select (select 42) as x;
 declare c1 scroll cursor for select (select 42) as x;
 fetch all in c1;
 fetch backward all in c1;
@@ -405,6 +407,10 @@ ROLLBACK;
 BEGIN;
 DECLARE c1 CURSOR FOR SELECT * FROM uctest;
 DELETE FROM uctest WHERE CURRENT OF c1; -- fail, no current row
+ROLLBACK;
+BEGIN;
+EXPLAIN (costs off) DECLARE c1 SCROLL CURSOR FOR SELECT * FROM uctest ORDER BY f1;
+EXPLAIN (costs off) DECLARE c1 SCROLL CURSOR FOR SELECT f1, count(*) FROM uctest GROUP BY f1;
 ROLLBACK;
 -- views
 CREATE TEMP VIEW ucview AS SELECT * FROM uctest;

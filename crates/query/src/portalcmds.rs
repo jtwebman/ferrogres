@@ -447,7 +447,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 }
 
 /// `ExecSupportsBackwardScan`.
-fn supports_backward(p: &crate::nodes::Plan) -> bool {
+pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
     use crate::nodes::Plan::*;
     match p {
         Result { child, .. } => child.as_deref().is_some_and(supports_backward),
