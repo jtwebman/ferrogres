@@ -592,6 +592,34 @@ impl SqlFnCall {
     /// `fmgr_sql`: run every statement; the final one's projected rows
     /// (only the first unless `all`), and whether they are whole rows.
     fn run(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        // SECURITY DEFINER: the body runs as the function's owner
+        // (fmgr_security_definer)
+        let cat = cx.io.cat;
+        if let Some(p) = cat.proc(self.funcid).filter(|p| p.prosecdef)
+            && let Some(mut env) = cx.io.env
+            && env.role != p.proowner
+        {
+            env.role = p.proowner;
+            env.superuser = cat.is_superuser(p.proowner);
+            let io = IoCx {
+                cat,
+                sp: cx.io.sp,
+                cfg: cx.io.cfg,
+                dt: cx.io.dt,
+                env: Some(env),
+            };
+            let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
+            let mut inner = ExecCx::new(cx.cluster, cx.xact, cx.snapshot, io, cx.cancel, &planned);
+            inner.xact_snapshot = cx.xact_snapshot;
+            inner.read_only = cx.read_only;
+            let r = self.run_as(vals, &inner, all);
+            cx.notices.borrow_mut().extend(inner.notices.take());
+            return r;
+        }
+        self.run_as(vals, cx, all)
+    }
+
+    fn run_as(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
         let session = cx.io.env.map(|e| e.session);
         let depth = session.map_or(0, |s| s.sql_depth.get());
         let here = &depth as *const u32 as usize;
