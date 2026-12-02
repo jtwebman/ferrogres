@@ -2976,7 +2976,13 @@ impl Planner<'_, '_> {
                         // to date yet (P2-4c), so catalogs are always seq scanned.
                         Some(env)
                             if *relid >= FIRST_NORMAL_OBJECT_ID
-                                && self.cat.rel(*relid).is_some_and(|r| r.relhasindex) =>
+                                && (self.cat.rel(*relid).is_some_and(|r| r.relhasindex)
+                                    // a TID scan is a path too
+                                    || qual.iter().any(|q| {
+                                        q.vars().iter().any(|v| {
+                                            v.varno == rti && v.varattno == -1 && v.varlevelsup == 0
+                                        })
+                                    })) =>
                         {
                             let want = match self.want.take() {
                                 Some((r, w)) if r == rti => Some(w),

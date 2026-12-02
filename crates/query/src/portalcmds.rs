@@ -461,7 +461,7 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
         Append { children, .. } => children.iter().all(supports_backward),
         SubqueryScan { child, .. } | Limit { child, .. } => supports_backward(child),
         // btree can scan backward
-        SeqScan { .. } | IndexScan { .. } | FunctionScan { .. } | ValuesScan { .. } => true,
+        SeqScan { .. } | IndexScan { .. } | TidScan { .. } | FunctionScan { .. } | ValuesScan { .. } => true,
         CteScan { .. } | Material { .. } | Sort { .. } => true,
         _ => false,
     }
@@ -586,7 +586,10 @@ fn locked_rels(q: &crate::nodes::Query, l: &[parser::ast::LockingClause]) -> Vec
 fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
     use crate::nodes::Plan::*;
     match p {
-        SeqScan { relid: r, .. } | IndexScan { relid: r, .. } | BitmapHeapScan { relid: r, .. } => {
+        SeqScan { relid: r, .. }
+        | IndexScan { relid: r, .. }
+        | BitmapHeapScan { relid: r, .. }
+        | TidScan { relid: r, .. } => {
             *r == relid
         }
         Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,

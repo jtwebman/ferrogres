@@ -9,6 +9,7 @@ pub mod fdwfuncs;
 pub mod funcs;
 pub(crate) mod hashjoin;
 mod indexscan;
+pub(crate) mod tidscan;
 pub mod instr;
 pub mod jsonfuncs;
 mod mergejoin;
@@ -271,6 +272,7 @@ pub enum Node {
     },
     IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
+    TidScan(Box<tidscan::TidNode>),
     Values {
         rows: Vec<Vec<ExprState>>,
         next: usize,
@@ -538,7 +540,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     // ExecOpenScanRelation: RelationIsScannable
     if let Plan::SeqScan { relid, .. }
     | Plan::IndexScan { relid, .. }
-    | Plan::BitmapHeapScan { relid, .. } = plan
+    | Plan::BitmapHeapScan { relid, .. }
+    | Plan::TidScan { relid, .. } = plan
         && let Some(r) = cat.rel(*relid)
         && r.relkind == b'm'
         && !r.relispopulated
@@ -590,6 +593,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::BitmapHeapScan { .. } => {
             Node::BitmapHeapScan(Box::new(indexscan::BitmapHeapNode::new(cx, plan)?))
         }
+        Plan::TidScan { .. } => Node::TidScan(Box::new(tidscan::TidNode::new(cx, plan)?)),
         Plan::BitmapIndexScan { .. } | Plan::BitmapAnd { .. } | Plan::BitmapOr { .. } => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -1098,6 +1102,7 @@ impl<'a> Node {
             },
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
+            Node::TidScan(n) => n.next(cx),
             Node::Values {
                 rows,
                 next,

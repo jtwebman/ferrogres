@@ -790,6 +790,7 @@ impl<'a> Ex<'a> {
             Plan::SeqScan { scanrelid, .. }
             | Plan::IndexScan { scanrelid, .. }
             | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. }
             | Plan::ValuesScan { scanrelid, .. }
             | Plan::FunctionScan { scanrelid, .. }
             | Plan::TableFuncScan { scanrelid, .. }
@@ -866,7 +867,8 @@ impl<'a> Ex<'a> {
         match p {
             Plan::SeqScan { scanrelid, .. }
             | Plan::IndexScan { scanrelid, .. }
-            | Plan::BitmapHeapScan { scanrelid, .. } => (self.p.levels.get(lvl))
+            | Plan::BitmapHeapScan { scanrelid, .. }
+            | Plan::TidScan { scanrelid, .. } => (self.p.levels.get(lvl))
                 .and_then(|l| l.rtes.get(scanrelid - 1))
                 .map_or(&[], |r| &r.security_quals[..]),
             _ => &[],
@@ -1083,6 +1085,9 @@ impl<'a> Ex<'a> {
             }
             | Plan::BitmapHeapScan {
                 scanrelid, relid, ..
+            }
+            | Plan::TidScan {
+                scanrelid, relid, ..
             } => (
                 *scanrelid,
                 self.cat.rel(*relid).map(|r| r.relname.clone()),
@@ -1123,6 +1128,7 @@ impl<'a> Ex<'a> {
             Plan::SeqScan { relid, .. }
             | Plan::IndexScan { relid, .. }
             | Plan::BitmapHeapScan { relid, .. }
+            | Plan::TidScan { relid, .. }
             | Plan::ModifyTable { relid, .. }
                 if self.opts.verbose =>
             {
@@ -1207,6 +1213,8 @@ impl<'a> Ex<'a> {
                 Plan::BitmapHeapScan { .. } => {
                     ("Bitmap Heap Scan".into(), "Bitmap Heap Scan", None, None)
                 }
+                Plan::TidScan { range: false, .. } => ("Tid Scan".into(), "Tid Scan", None, None),
+                Plan::TidScan { .. } => ("Tid Range Scan".into(), "Tid Range Scan", None, None),
                 Plan::BitmapIndexScan { .. } => {
                     ("Bitmap Index Scan".into(), "Bitmap Index Scan", None, None)
                 }
@@ -1394,6 +1402,7 @@ impl<'a> Ex<'a> {
             Plan::SeqScan { .. } => !en.seqscan,
             Plan::IndexScan { .. } => !en.indexscan,
             Plan::BitmapHeapScan { .. } => !en.bitmapscan,
+            Plan::TidScan { .. } => !en.tidscan,
             Plan::Sort { .. } => !en.sort,
             Plan::NestLoop { .. } => !en.nestloop,
             Plan::HashJoin { .. } => !en.hashjoin,
@@ -1897,6 +1906,16 @@ impl<'a> Ex<'a> {
                     self.out.float("Index Searches", None, n, 0);
                 }
             }
+            Plan::TidScan { qual, tidcond, .. } => {
+                let prefix = self.opts.verbose;
+                self.show_qual_sorted("TID Cond", &[(tidcond, p, lvl)], prefix, false);
+                let mut q = own(qual);
+                q.extend(merged);
+                self.show_qual("Filter", &q, prefix);
+                if !q.is_empty() {
+                    self.show_count("Rows Removed by Filter", 1, sh);
+                }
+            }
             Plan::BitmapHeapScan { qual, recheck, .. } => {
                 let prefix = self.opts.verbose;
                 self.show_qual_sorted("Recheck Cond", &own(recheck), prefix, false);
@@ -2305,6 +2324,10 @@ impl<'a> Estimator<'a> {
                 own(recheck, &mut v);
                 own(qual, &mut v);
             }
+            Plan::TidScan { qual, tidcond, .. } => {
+                v.push((tidcond, p, lvl));
+                own(qual, &mut v);
+            }
             Plan::ValuesScan { lists, qual, .. } => {
                 for l in lists {
                     own(l, &mut v);
@@ -2458,6 +2481,7 @@ impl<'a> Estimator<'a> {
             rels.get(&(lvl, v.varno)).map(|r| cost::ColStat {
                 tuples: r.0,
                 unique: cost::has_unique_index(self.cat, r.2, v.varattno),
+                ..Default::default()
             })
         };
         cost::clauselist_selectivity_of(self.cat, quals, &col)
@@ -2547,6 +2571,13 @@ impl<'a> Estimator<'a> {
                 ..
             }
             | Plan::BitmapHeapScan {
+                scanrelid,
+                relid,
+                cols,
+                cost: c,
+                ..
+            }
+            | Plan::TidScan {
                 scanrelid,
                 relid,
                 cols,
@@ -3234,6 +3265,7 @@ impl<'a> Estimator<'a> {
             rel.map(|r| cost::ColStat {
                 tuples: r.0,
                 unique,
+                ..Default::default()
             })
         };
         let (mut nd, isdefault) = match (cost::strip(key), vs.first()) {
