@@ -519,7 +519,23 @@ impl<'a> Redo<'a> {
                         .map_err(|e| io_error(&path, &e))?;
                 }
             }
-            _ => return Ok(false), // CREATE_WAL_LOG
+            0x10 => {
+                // xl_dbase_create_wal_log_rec {db, spc}: the directory and
+                // its PG_VERSION (CreateDirAndVersionFile); the files follow
+                // as their own records.
+                let (db, spc) = (u32_at(m, 0), u32_at(m, 4));
+                let loc = RelFileLocator {
+                    spc,
+                    db,
+                    rel: 0,
+                    backend: None,
+                };
+                self.smgr.create_dir_for(&loc)?;
+                let path = format!("{}/PG_VERSION", crate::smgr::db_path(spc, db));
+                self.smgr
+                    .replace_file(&format!("{path}.tmp"), &path, b"19\n")?;
+            }
+            _ => return Ok(false),
         }
         Ok(true)
     }
