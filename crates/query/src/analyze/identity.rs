@@ -43,6 +43,17 @@ pub(crate) fn next_value(cat: &catalog::CatalogSnapshot, a: &PgAttribute) -> Res
     }))
 }
 
+fn generated_error(a: &PgAttribute) -> PgError {
+    error!(
+        sqlstate::GENERATED_ALWAYS,
+        "cannot insert a non-DEFAULT value into column \"%s\"", &a.attname
+    )
+    .detail(
+        "Column \"%s\" is a generated column.",
+        errors::args![a.attname.clone()],
+    )
+}
+
 fn always_error(a: &PgAttribute) -> PgError {
     error!(
         sqlstate::GENERATED_ALWAYS,
@@ -63,6 +74,29 @@ pub(crate) fn apply_insert(
     attrs: &[PgAttribute],
     ov: OverridingKind,
 ) -> Result<()> {
+    // Only DEFAULT can be inserted into a generated column; its value
+    // is NULL here (computed later, or never for VIRTUAL).
+    for a in attrs
+        .iter()
+        .filter(|a| !a.attisdropped && a.attgenerated != 0)
+    {
+        let Some(i) = q.target_list.iter().position(|t| t.resno == a.attnum) else {
+            continue;
+        };
+        if !default_written(q, &q.target_list[i].expr) {
+            return Err(generated_error(a));
+        }
+        if let Expr::Var(v) = &q.target_list[i].expr
+            && let Some(RteKind::Values { lists, .. }) =
+                q.rtable.get_mut(v.varno - 1).map(|r| &mut r.kind)
+        {
+            let col = v.varattno as usize - 1;
+            for l in lists {
+                l[col] = null_const(a.atttypid);
+            }
+        }
+        q.target_list[i].expr = null_const(a.atttypid);
+    }
     for a in attrs
         .iter()
         .filter(|a| !a.attisdropped && a.attidentity != 0)
@@ -124,6 +158,23 @@ pub(crate) fn assigned(
     ov: OverridingKind,
     e: Expr,
 ) -> Result<Expr> {
+    if a.attgenerated != 0 {
+        if matches!(e, Expr::NextValue(_)) {
+            return Ok(null_const(a.atttypid));
+        }
+        return Err(if insert {
+            generated_error(a)
+        } else {
+            error!(
+                sqlstate::GENERATED_ALWAYS,
+                "column \"%s\" can only be updated to DEFAULT", &a.attname
+            )
+            .detail(
+                "Column \"%s\" is a generated column.",
+                errors::args![a.attname.clone()],
+            )
+        });
+    }
     if a.attidentity == 0 {
         return Ok(e);
     }

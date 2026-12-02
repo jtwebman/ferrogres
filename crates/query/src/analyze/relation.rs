@@ -212,6 +212,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == super::ExprKind::GeneratedColumn && attnum < 0 && attnum != -6 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "cannot use system column \"%s\" in column generation expression", colname
+                ),
+                location,
+            ));
+        }
         let mut e = if attnum > 0 {
             match &ns.columns[attnum as usize - 1] {
                 Some(e) => e.clone(),

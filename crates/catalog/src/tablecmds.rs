@@ -522,6 +522,7 @@ impl CatalogSnapshot {
                 storage: t.typstorage,
                 notnull: col.not_null,
                 hasdef: col.default.is_some(),
+                generated: col.generated,
                 collation,
                 options: with_version(None, version),
                 islocal: col.is_local,
@@ -560,6 +561,7 @@ impl CatalogSnapshot {
                 def_oid,
                 adbin,
                 &col.default_deps,
+                col.generated,
             )?;
         }
         let att = (PG_CLASS, relid, attnum as i32);
@@ -581,6 +583,7 @@ impl CatalogSnapshot {
         def_oid: Oid,
         adbin: &str,
         deps: &[(Oid, Oid, i32)],
+        generated: u8,
     ) -> Result<()> {
         rows.attrdef.push(w.insert_row::<PgAttrdef>(vec![
             ("oid", oid(def_oid)),
@@ -591,7 +594,7 @@ impl CatalogSnapshot {
         w.depend(
             (PG_ATTRDEF, def_oid, 0),
             (PG_CLASS, relid, attnum as i32),
-            b'a',
+            if generated != 0 { b'i' } else { b'a' },
         )?;
         for &d in deps {
             w.depend((PG_ATTRDEF, def_oid, 0), d, b'n')?;
@@ -641,20 +644,40 @@ impl CatalogSnapshot {
         attnum: i16,
         new: Option<(&str, &[Dep])>,
     ) -> Result<CatalogSnapshot> {
+        self.set_default_gen(x, relid, attnum, new, 0)
+    }
+
+    /// [`set_default`](Self::set_default) for a column of generation kind
+    /// `generated` (`s`, `v`, or 0 for none): SET EXPRESSION stores the new
+    /// expression, DROP EXPRESSION (`new` None, 0) clears `attgenerated`.
+    pub fn set_default_gen(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        new: Option<(&str, &[Dep])>,
+        generated: u8,
+    ) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
         let had = self.remove_default(x, &mut rows, relid, attnum)?;
         let w = Writer { snap: self, x };
         if let Some((adbin, deps)) = new {
             let used: HashSet<Oid> = self.rows.attrdef.iter().map(|d| d.oid).collect();
             let def_oid = self.new_oid(x, |o| used.contains(&o))?;
-            self.store_default(&w, &mut rows, relid, attnum, def_oid, adbin, deps)?;
+            self.store_default(
+                &w, &mut rows, relid, attnum, def_oid, adbin, deps, generated,
+            )?;
         }
-        if had || new.is_some() {
+        let was_gen = self.attribute(relid, attnum).map_or(0, |a| a.attgenerated);
+        if had || new.is_some() || was_gen != generated {
             self.update_atts(
                 x,
                 &mut rows,
                 |a| a.attrelid == relid && a.attnum == attnum,
-                |_, e| e.set("atthasdef", boolean(new.is_some())),
+                |_, e| {
+                    e.set("atthasdef", boolean(new.is_some()));
+                    e.set("attgenerated", ch(generated));
+                },
             )?;
         }
         Ok(CatalogSnapshot::new(self.db, rows))

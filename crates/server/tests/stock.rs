@@ -3197,3 +3197,27 @@ fn limited_execute_flat() {
             .any(|m| matches!(m, B::DataRow(_)))
     );
 }
+
+/// P1-103: `sql/generated.sql` (STORED and VIRTUAL generated columns: CREATE and
+/// ALTER TABLE, INSERT/UPDATE/COPY/MERGE, inheritance and partitions, LIKE,
+/// triggers, psql `\d`) through psql on fresh stock and ferrogres folders:
+/// identical output.
+#[test]
+fn generated() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "generated.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "generated.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    if let Ok(d) = std::env::var("FERRO_DUMP_DIR") {
+        let _ = std::fs::write(format!("{d}/generated.stock"), &a);
+        let _ = std::fs::write(format!("{d}/generated.ours"), &b);
+    }
+    assert!(a.contains("gtest1"), "stock:\n{a}");
+    assert!(a == b, "generated.sql: {}", first_diff(&a, &b));
+}

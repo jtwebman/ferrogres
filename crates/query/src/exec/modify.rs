@@ -111,7 +111,8 @@ pub(crate) fn check_constraints(
                     "null conbin for relation \"%s\"", &rel.relname
                 )
             })?;
-            let e = crate::nodes::read::string_to_node(bin)?;
+            let mut e = crate::nodes::read::string_to_node(bin)?;
+            crate::generated::expand_in_expr(cat, rel.oid, &mut e);
             Ok((c.conname.clone(), compile(cat, &e, &layout)?))
         })
         .collect()
@@ -308,6 +309,8 @@ struct Target<'c> {
     desc: Vec<Attr>,
     loc: storage::RelFileLocator,
     checks: Vec<(String, ExprState)>,
+    /// The STORED generated columns: index into the row and expression.
+    gens: Vec<(usize, ExprState)>,
     /// An inheritance child's attnum per parent column; `None` for the
     /// statement's own table.
     map: Option<Vec<i16>>,
@@ -349,6 +352,7 @@ fn target<'c>(
                 backend: None,
             },
             checks: Vec::new(),
+            gens: Vec::new(),
             map,
             indexes: Vec::new(),
             trigs: RelTriggers::load(cx, relid)?,
@@ -366,6 +370,10 @@ fn target<'c>(
             CmdType::Delete => Vec::new(),
             _ => check_constraints(cx, rel, attrs)?,
         },
+        gens: match operation {
+            CmdType::Delete => Vec::new(),
+            _ => stored_generated(cx, relid, attrs)?,
+        },
         map,
         indexes: match operation {
             CmdType::Delete => Vec::new(),
@@ -373,6 +381,42 @@ fn target<'c>(
         },
         trigs: RelTriggers::load(cx, relid)?,
     })
+}
+
+/// The STORED generated columns' expressions, compiled over the new row.
+fn stored_generated(
+    cx: &ExecCx,
+    relid: storage::Oid,
+    attrs: &[PgAttribute],
+) -> Result<Vec<(usize, ExprState)>> {
+    let cat = cx.io.cat;
+    let layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((1, a.attnum), i))
+        .collect();
+    let mut out = Vec::new();
+    for (i, a) in attrs.iter().enumerate() {
+        if a.attgenerated == b's'
+            && let Some(d) = cat.attrdef(relid, a.attnum)
+        {
+            let e = crate::generated::with_collation(
+                crate::nodes::read::string_to_node(&d.adbin)?,
+                a.attcollation,
+            );
+            out.push((i, compile(cat, &e, &layout)?));
+        }
+    }
+    Ok(out)
+}
+
+/// `ExecComputeStoredGenerated`.
+fn compute_stored(cx: &ExecCx, t: &Target, row: &mut Row) -> Result<()> {
+    for (i, e) in &t.gens {
+        let v = e.eval(row, cx, None)?;
+        row[*i] = v;
+    }
+    Ok(())
 }
 
 /// `GetTupleForTrigger`: the row at `tid` as the statement sees it.
@@ -548,6 +592,7 @@ fn on_conflict_update(
     {
         return Ok(None);
     }
+    compute_stored(cx, t, &mut new)?;
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
     let newtid = match heapam::update(cx.xact, t.loc, tid, &t.desc, &new)? {
@@ -1116,6 +1161,16 @@ impl<'c> Mt<'c, '_, '_> {
                 }
             }
         }
+        if operation != CmdType::Delete && !t.gens.is_empty() {
+            compute_stored(cx, t, &mut wrow)?;
+            if let (Some(p), Some(map)) = (&mut prow, &t.map) {
+                for (i, &m) in map.iter().enumerate() {
+                    if m > 0 {
+                        p[i] = wrow[m as usize - 1].clone();
+                    }
+                }
+            }
+        }
         let wrow = wrow;
         // ExecUpdate: a row no longer in its partition moves
         // (ExecCrossPartitionUpdate), unless there's nowhere to move it.
@@ -1177,6 +1232,7 @@ impl<'c> Mt<'c, '_, '_> {
             {
                 return Ok(None);
             }
+            compute_stored(cx, &dt, &mut lrow)?;
             let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
             check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
             check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)

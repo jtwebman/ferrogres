@@ -1,0 +1,417 @@
+//! Generated columns: cooking the generation expression (heap.c
+//! `cookDefault` with `attgenerated`, `check_nested_generated`,
+//! `check_virtual_generated_security`), CREATE TABLE's second step that
+//! stores them once the table exists (`AddRelationNewConstraints`), and the
+//! rewriter's expansion of VIRTUAL columns
+//! (rewriteHandler.c `expand_generated_columns_in_query`).
+//!
+//! STORED columns are computed by the executor (exec/modify.rs,
+//! `ExecComputeStoredGenerated`); VIRTUAL ones are NULL in the heap.
+
+use crate::analyze::{Cx, ExprKind, ParseState};
+use crate::constraints::rangevar_of;
+use crate::nodes::out::node_to_string;
+use crate::nodes::read::string_to_node;
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use errors::{Result, error, sqlstate};
+use parser::ast::{self, ConstrType};
+use storage::Oid;
+
+/// `FirstUnpinnedObjectId`.
+const FIRST_UNPINNED: Oid = 12000;
+
+/// The raw generation expression of a column definition, if it has one.
+pub(crate) fn raw_expr(col: &ast::ColumnDef) -> Option<&ast::Node> {
+    col.constraints
+        .iter()
+        .find(|c| c.contype == ConstrType::Generated)
+        .and_then(|c| c.raw_expr.as_ref())
+}
+
+/// A cooked generation expression.
+pub(crate) struct Cooked {
+    pub adbin: String,
+    pub deps: Vec<(Oid, Oid, i32)>,
+    pub expr: Expr,
+}
+
+/// `cookDefault` for a generated column `colname` of table `relid` (which
+/// `cx.cat` has).
+pub(crate) fn cook(
+    cx: &Cx,
+    relid: Oid,
+    colname: &str,
+    typid: Oid,
+    typmod: i32,
+    kind: u8,
+    raw: &ast::Node,
+) -> Result<Cooked> {
+    let cat = cx.cat;
+    let mut ps = ParseState::new(cx);
+    let ns = ps.add_relation(&rangevar_of(cat, relid))?;
+    ps.namespace.push(ns);
+    let e = ps.with_kind(ExprKind::GeneratedColumn, |ps| ps.transform_expr(raw))?;
+    // check_nested_generated; a whole-row reference arrives as a ROW of
+    // the columns
+    let reltype = cat.rel(relid).map_or(0, |r| r.reltype);
+    let mut whole = None;
+    walk_expr(&e, 0, &mut |n, _| {
+        if let Expr::Row(r) = n
+            && whole.is_none()
+            && r.row_typeid == reltype
+            && r.args
+                .iter()
+                .all(|a| matches!(a, Expr::Var(_) | Expr::Const(_)))
+        {
+            whole = Some(r.location.0);
+        }
+        whole.is_none()
+    });
+    if let Some(loc) = whole {
+        return Err(ps.pos(
+            error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "cannot use whole-row variable in column generation expression"
+            )
+            .detail(
+                "This would cause the generated column to depend on its own value.",
+                vec![],
+            ),
+            loc,
+        ));
+    }
+    for v in e.vars() {
+        if v.varlevelsup == 0
+            && v.varattno > 0
+            && cat
+                .attribute(relid, v.varattno)
+                .is_some_and(|a| a.attgenerated != 0)
+        {
+            let name = cat
+                .attribute(relid, v.varattno)
+                .map_or("", |a| a.attname.as_str())
+                .to_string();
+            return Err(ps.pos(
+                error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "cannot use generated column \"%s\" in column generation expression", name
+                )
+                .detail(
+                    "A generated column cannot reference another generated column.",
+                    vec![],
+                ),
+                v.location.0,
+            ));
+        }
+        if v.varlevelsup == 0 && v.varattno == 0 {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "cannot use whole-row variable in column generation expression"
+                )
+                .detail(
+                    "This would cause the generated column to depend on its own value.",
+                    vec![],
+                ),
+                v.location.0,
+            ));
+        }
+    }
+    // contain_mutable_functions_after_planning
+    let mut planned = e.clone();
+    crate::inline::inline_one(cat, cx.sp, cx.dt, &mut planned)?;
+    if crate::indexcmds::is_mutable(cat, &planned) {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "generation expression is not immutable"
+        ));
+    }
+    if kind == b'v' {
+        virtual_security(&ps, &e)?;
+    }
+    let t = e.typ();
+    let cooked = cx.coerce_to_target_type(
+        e,
+        t,
+        typid,
+        typmod,
+        crate::analyze::CoercionContext::Assignment,
+        ast::CoercionForm::ImplicitCast,
+        -1,
+    )?;
+    let Some(mut expr) = cooked else {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "column \"%s\" is of type %s but default expression is of type %s",
+            colname,
+            cx.format_type(typid),
+            cx.format_type(t)
+        )
+        .hint("You will need to rewrite or cast the expression.", vec![]));
+    };
+    crate::analyze::collate::assign_expr_collations(cat, &mut expr);
+    let deps = crate::indexcmds::deps_of(cat, relid, &expr)?;
+    Ok(Cooked {
+        adbin: node_to_string(&expr),
+        deps,
+        expr,
+    })
+}
+
+/// `check_virtual_generated_security`: built-in functions and types only.
+fn virtual_security(ps: &ParseState, e: &Expr) -> Result<()> {
+    let mut res: Result<()> = Ok(());
+    walk_expr(e, 0, &mut |n, _| {
+        if res.is_err() {
+            return false;
+        }
+        let func = match n {
+            Expr::Func(f) => f.funcid,
+            Expr::Op(o) => o.opfuncid,
+            Expr::ScalarArrayOp(o) => o.opfuncid,
+            _ => 0,
+        };
+        if func >= FIRST_UNPINNED {
+            res = Err(ps.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "generation expression uses user-defined function"
+                )
+                .detail(
+                    "Virtual generated columns that make use of user-defined functions are not yet supported.",
+                    vec![],
+                ),
+                n.location(),
+            ));
+        } else if n.typ() >= FIRST_UNPINNED {
+            res = Err(ps.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "generation expression uses user-defined type"
+                )
+                .detail(
+                    "Virtual generated columns that make use of user-defined types are not yet supported.",
+                    vec![],
+                ),
+                n.location(),
+            ));
+        }
+        true
+    });
+    res
+}
+
+/// `CheckAttributeType`'s extra rules for a VIRTUAL column's type.
+pub(crate) fn check_virtual_type(cat: &CatalogSnapshot, name: &str, typid: Oid) -> Result<()> {
+    if cat.base_type(typid) != typid {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "virtual generated column \"%s\" cannot have a domain type", name
+        ));
+    }
+    if typid >= FIRST_UNPINNED {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "virtual generated column \"%s\" cannot have a user-defined type", name
+        )
+        .detail(
+            "Virtual generated columns that make use of user-defined types are not yet supported.",
+            vec![],
+        ));
+    }
+    Ok(())
+}
+
+/// Store the generation expressions of a freshly created table's columns:
+/// `own` are the columns (name, raw expression) to cook, `copied` those
+/// LIKE copies as `(name, source table, source's adbin)`.
+pub(crate) fn store_new(
+    cx: &Cx,
+    ctx: &crate::QueryCtx,
+    mut snap: CatalogSnapshot,
+    relid: Oid,
+    own: &[(String, &ast::Node)],
+    copied: &[(String, Oid, String)],
+    inherited: &[(String, String)],
+) -> Result<CatalogSnapshot> {
+    let copies = copied
+        .iter()
+        .map(|(n, src, a)| (n, Some(*src), a))
+        .chain(inherited.iter().map(|(n, a)| (n, None, a)));
+    for (name, src, adbin) in copies {
+        let mut e = string_to_node(adbin)?;
+        if let Some(src) = src {
+            remap_by_name(cx.cat, src, &snap, relid, &mut e)?;
+        }
+        let deps = crate::indexcmds::deps_of(&snap, relid, &e)?;
+        let a = snap.attribute_by_name(relid, name).unwrap().clone();
+        snap = snap.set_default_gen(
+            ctx.xact,
+            relid,
+            a.attnum,
+            Some((&node_to_string(&e), &deps)),
+            a.attgenerated,
+        )?;
+        ctx.xact.command_counter_increment()?;
+    }
+    for (name, raw) in own {
+        let a = snap.attribute_by_name(relid, name).unwrap().clone();
+        let pcx = Cx {
+            cat: &snap,
+            sp: cx.sp,
+            sql: cx.sql,
+            params: None,
+            warnings: Default::default(),
+            dt: cx.dt,
+        };
+        let c = cook(
+            &pcx,
+            relid,
+            name,
+            a.atttypid,
+            a.atttypmod,
+            a.attgenerated,
+            raw,
+        )?;
+        snap = snap.set_default_gen(
+            ctx.xact,
+            relid,
+            a.attnum,
+            Some((&c.adbin, &c.deps)),
+            a.attgenerated,
+        )?;
+        ctx.xact.command_counter_increment()?;
+    }
+    Ok(snap)
+}
+
+/// Renumber the Vars of `e` (columns of `from`) to the same-named columns
+/// of `to`.
+fn remap_by_name(
+    from_cat: &CatalogSnapshot,
+    from: Oid,
+    to_cat: &CatalogSnapshot,
+    to: Oid,
+    e: &mut Expr,
+) -> Result<()> {
+    if let Expr::Var(v) = e
+        && v.varattno > 0
+    {
+        let name = from_cat
+            .attribute(from, v.varattno)
+            .map(|a| a.attname.clone())
+            .unwrap_or_default();
+        if let Some(a) = to_cat.attribute_by_name(to, &name) {
+            v.varattno = a.attnum;
+        }
+    }
+    for c in e.children_mut() {
+        remap_by_name(from_cat, from, to_cat, to, c)?;
+    }
+    Ok(())
+}
+
+/// Per range table entry: the VIRTUAL columns' expressions.
+type Virt = Vec<Option<Vec<(i16, Expr)>>>;
+
+fn virt_of(cat: &CatalogSnapshot, q: &Query) -> Virt {
+    q.rtable
+        .iter()
+        .map(|rte| match &rte.kind {
+            RteKind::Relation { relid, .. } => virtual_columns(cat, *relid),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `get_generated_columns(rel, ..., false)`: attnum and expression.
+pub(crate) fn virtual_columns(cat: &CatalogSnapshot, relid: Oid) -> Option<Vec<(i16, Expr)>> {
+    let mut out = Vec::new();
+    for a in cat.columns(relid) {
+        if a.attgenerated == b'v'
+            && !a.attisdropped
+            && let Some(d) = cat.attrdef(relid, a.attnum)
+            && let Ok(e) = string_to_node(&d.adbin)
+        {
+            out.push((a.attnum, with_collation(e, a.attcollation)));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `build_generation_expression`'s COLLATE wrapper.
+pub(crate) fn with_collation(e: Expr, attcollation: Oid) -> Expr {
+    if attcollation != 0 && attcollation != e.collation() {
+        Expr::Collate(CollateExpr {
+            arg: Box::new(e),
+            coll_oid: attcollation,
+            location: Loc(-1),
+        })
+    } else {
+        e
+    }
+}
+
+/// `expand_generated_columns_in_query` over the whole tree of `q`.
+pub(crate) fn expand_virtual(cat: &CatalogSnapshot, q: &mut Query) {
+    if !cat.rows.attribute.iter().any(|a| a.attgenerated == b'v') {
+        return;
+    }
+    expand_query(cat, q, &mut Vec::new());
+}
+
+fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Virt>) {
+    stack.push(virt_of(cat, q));
+    for e in q.exprs_mut() {
+        expand_expr(cat, e, stack);
+    }
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            expand_query(cat, sq, stack);
+        }
+    }
+    for c in &mut q.cte_list {
+        expand_query(cat, &mut c.query, stack);
+    }
+    stack.pop();
+}
+
+fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Virt>) {
+    if let Expr::Var(v) = e
+        && v.varattno > 0
+        && (v.varlevelsup as usize) < stack.len()
+        && let Some(Some(cols)) = stack[stack.len() - 1 - v.varlevelsup as usize].get(v.varno - 1)
+        && let Some((_, t)) = cols.iter().find(|c| c.0 == v.varattno)
+    {
+        let mut r = t.clone();
+        retarget(&mut r, v.varno, v.varlevelsup);
+        *e = r;
+        return;
+    }
+    if let Expr::SubLink(s) = e {
+        expand_query(cat, &mut s.subselect, stack);
+    }
+    for c in e.children_mut() {
+        expand_expr(cat, c, stack);
+    }
+}
+
+fn retarget(e: &mut Expr, varno: usize, levels: u32) {
+    if let Expr::Var(v) = e {
+        v.varno = varno;
+        v.varlevelsup = levels;
+    }
+    for c in e.children_mut() {
+        retarget(c, varno, levels);
+    }
+}
+
+/// `expand_generated_columns_in_expr`: `e` over table `relid` as range
+/// table entry 1.
+pub(crate) fn expand_in_expr(cat: &CatalogSnapshot, relid: Oid, e: &mut Expr) {
+    let Some(cols) = virtual_columns(cat, relid) else {
+        return;
+    };
+    expand_expr(cat, e, &mut vec![vec![Some(cols)]]);
+}

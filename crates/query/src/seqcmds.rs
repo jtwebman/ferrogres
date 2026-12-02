@@ -997,7 +997,7 @@ fn transform_column(
             identity: 0,
         });
     }
-    let (mut saw_default, mut saw_identity) = (false, false);
+    let (mut saw_default, mut saw_identity, mut saw_generated) = (false, false, false);
     // serial and identity columns need NOT NULL: a NULL conflicts at its own position
     let (mut saw_nullable, mut need_notnull) = (false, !items.is_empty());
     let conflict = |loc: i32| {
@@ -1021,6 +1021,7 @@ fn transform_column(
                 saw_nullable = true;
             }
             ast::ConstrType::Default => saw_default = true,
+            ast::ConstrType::Generated => saw_generated = true,
             ast::ConstrType::Identity => {
                 let (typid, _) = ps.typename_type_id_and_mod(&col.type_name)?;
                 if saw_identity {
@@ -1062,6 +1063,17 @@ fn transform_column(
                 error!(
                     sqlstate::SYNTAX_ERROR,
                     "both default and identity specified for column \"%s\" of table \"%s\"",
+                    &col.colname,
+                    t.relname
+                ),
+                c.location,
+            ));
+        }
+        if saw_identity && saw_generated {
+            return Err(cx.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "both identity and generation expression specified for column \"%s\" of table \"%s\"",
                     &col.colname,
                     t.relname
                 ),

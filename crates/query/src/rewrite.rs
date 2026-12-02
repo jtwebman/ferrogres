@@ -24,6 +24,7 @@ pub(crate) fn rewrite(
     q: &mut Query,
 ) -> Result<()> {
     fire_rir_rules(cat, sp, q, &mut Vec::new())?;
+    crate::generated::expand_virtual(cat, q);
     crate::inline::inline_query(cat, sp, dt, q)
 }
 
@@ -497,6 +498,7 @@ fn rewrite_target_view(
             (_, None) if a.attisdropped => Some(crate::analyze::null_const(
                 crate::exec::typeio::oid::UNKNOWN,
             )),
+            (_, None) if a.attgenerated == b'v' => Some(crate::analyze::null_const(a.atttypid)),
             (_, None) => Some(crate::analyze::var(
                 new,
                 a.attnum,

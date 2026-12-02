@@ -218,6 +218,7 @@ impl CatalogSnapshot {
                     storage: b'p',
                     notnull: true,
                     hasdef: false,
+                    generated: 0,
                     collation: 0,
                     options: None,
                     islocal: true,

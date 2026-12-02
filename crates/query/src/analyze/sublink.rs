@@ -69,6 +69,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == ExprKind::GeneratedColumn {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in column generation expression"
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::CheckConstraint {
             return Err(self.pos(
                 error!(

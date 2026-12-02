@@ -19,21 +19,14 @@ use catalog::PgAttribute;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, CoercionForm, Node};
 
-/// Identity and generated columns aren't supported yet.
-pub(super) fn default_not_supported(name: &str) -> errors::PgError {
-    // Our own msgid: stock computes the value.
-    error!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "column \"%s\" is an identity or generated column, which is not supported yet", name
-    )
-}
-
 impl super::Cx<'_> {
     /// `build_column_default` (rewriteHandler.c): column `a`'s default,
     /// coerced to its type, or `None` if it has none.
     pub(crate) fn column_default(&self, a: &PgAttribute) -> Result<Option<Expr>> {
+        // a generated column has no default (its expression is the
+        // generation expression)
         if a.attgenerated != 0 {
-            return Err(default_not_supported(&a.attname));
+            return Ok(None);
         }
         if a.attidentity != 0 {
             return super::identity::next_value(self.cat, a).map(Some);
@@ -74,9 +67,25 @@ impl super::Cx<'_> {
 }
 
 impl super::Cx<'_> {
+    /// The DEFAULT keyword written for column `a`: its default, or for a
+    /// generated column a marker (a `NextValue` of no sequence) that
+    /// `identity::apply_insert` and UPDATE's check recognise.
+    pub(crate) fn default_keyword(&self, a: &PgAttribute) -> Result<Option<Expr>> {
+        if a.attgenerated != 0 {
+            return Ok(Some(Expr::NextValue(NextValueExpr {
+                seqid: 0,
+                type_id: a.atttypid,
+            })));
+        }
+        self.column_default_or_domain_null(a)
+    }
+
     /// `column_default`, or for a domain column with none the NULL the
     /// planner's `expand_insert_targetlist` checks against the domain.
     pub(crate) fn column_default_or_domain_null(&self, a: &PgAttribute) -> Result<Option<Expr>> {
+        if a.attgenerated != 0 {
+            return Ok(None);
+        }
         if let Some(e) = self.column_default(a)? {
             return Ok(Some(e));
         }
@@ -312,6 +321,9 @@ impl ParseState<'_> {
                     null_const(UNKNOWN)
                 } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
                     e.clone()
+                } else if a.attgenerated == b'v' {
+                    // a virtual column stores NULL
+                    null_const(a.atttypid)
                 } else {
                     var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
                 };
@@ -443,9 +455,24 @@ impl ParseState<'_> {
                 }
                 None => self
                     .cx
-                    .column_default_or_domain_null(a)?
+                    .default_keyword(a)?
                     .unwrap_or_else(|| null_const(UNKNOWN)),
             };
+            if a.attgenerated != 0 {
+                // only DEFAULT can be assigned; stored columns are
+                // recomputed and virtual ones hold NULL
+                if matches!(e, Expr::NextValue(_)) {
+                    continue;
+                }
+                return Err(error!(
+                    sqlstate::GENERATED_ALWAYS,
+                    "column \"%s\" can only be updated to DEFAULT", name
+                )
+                .detail(
+                    "Column \"%s\" is a generated column.",
+                    errors::args![name.to_string()],
+                ));
+            }
             let mut base = var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation);
             if let Expr::Var(v) = &mut base {
                 v.location = Loc(t.location);
@@ -529,10 +556,6 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         &target.names.aliasname,
         &attrs,
     )?;
-    if let Some(a) = attrs.iter().find(|a| a.attgenerated != 0) {
-        // Stored generated columns are recomputed on every update.
-        return Err(default_not_supported(&a.attname));
-    }
     q.target_list = ps.whole_row(rti, &attrs, set);
     q.result_relation = rti;
     q.rtable = ps.rtable;
