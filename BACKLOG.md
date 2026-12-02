@@ -500,7 +500,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: test_setup's operator classes and `create_operator.sql` core cases match stock.
 
 ### P1-64 COPY leftovers
-- status: todo
+- status: doing (agent p1-copy-left)
 - deps: P1-40
 - owns: crates/query (copy), crates/server
 - do: COPY BINARY (via typsend/typreceive), FREEZE checks (rel created/truncated in this subxact), ENCODING transcoding, COPY in the extended protocol, streaming COPY TO, partitioned targets, json output for arrays/composites/timestamptz.
@@ -746,7 +746,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each case matches stock in a stock test.
 
 ### P1-99 grouped-expression matching (wrong results)
-- status: todo
+- status: doing (agent p1-grouped-exprs)
 - deps: P1-37
 - owns: crates/query (analyze agg/grouping, plan)
 - do: rewrite grouped expressions at parse time like stock (`parseCheckAggregates` / `substitute_grouped_columns`, PG18+ `RTE_GROUP` + `GroupingNulling`): (a) nulled grouping-set keys referenced inside a subquery come back un-nulled when the key isn't a plain column (`(select a)` over `full join … using (a,b)`); (b) a subquery that is itself a GROUP BY expression isn't matched where it appears again in the select list; (c) `not not a` is simplified before matching the `not a` key, so HAVING sees the wrong value. **These return wrong results** — prioritise.
