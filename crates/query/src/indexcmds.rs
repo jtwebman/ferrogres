@@ -1731,7 +1731,17 @@ pub(crate) fn insert_entries(
             }
             ix.constraint_error(e)
         };
-        nbtree::insert::insert(cx.xact, &ix.bt, heap, &values, tid, ix.bt.unique, &dup)?;
+        let w = cx.wait("");
+        nbtree::insert::insert_wait(
+            cx.xact,
+            Some(&w),
+            &ix.bt,
+            heap,
+            &values,
+            tid,
+            ix.bt.unique,
+            &dup,
+        )?;
     }
     Ok(())
 }

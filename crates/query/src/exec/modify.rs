@@ -454,7 +454,7 @@ fn concurrent(xact_snapshot: bool, update: bool, f: TmFailure) -> PgError {
         ),
         // Our own msgids: stock waits (BeingModified) or rechecks the new
         // version (EvalPlanQual) here.
-        TmFailure::BeingModified { .. } => error!(
+        TmFailure::BeingModified { .. } | TmFailure::WouldBlock => error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "could not change a row that a concurrent transaction is changing: waiting for it is not supported yet"
         ),
@@ -887,7 +887,14 @@ fn on_conflict_update(
     }
     check_not_null(cx, t.rel, t.attrs, &new)?;
     check_checks(cx, t.rel, t.attrs, &t.checks, &new)?;
-    let newtid = match heapam::update(cx.xact, t.loc, tid, &t.desc, &new)? {
+    let newtid = match heapam::update_wait(
+        cx.xact,
+        Some(&cx.wait(&t.rel.relname)),
+        t.loc,
+        tid,
+        &t.desc,
+        &new,
+    )? {
         Ok(n) => n,
         Err(f) => return Err(concurrent(cx.xact_snapshot, true, f)),
     };
@@ -1837,7 +1844,7 @@ impl<'c> Mt<'c, '_, '_> {
             if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
                 self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
             }
-            match heapam::delete(cx.xact, t.loc, otid)? {
+            match heapam::delete_wait(cx.xact, Some(&cx.wait(&t.rel.relname)), t.loc, otid)? {
                 Ok(_) => {}
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
                     if self.merge {
@@ -1971,8 +1978,14 @@ impl<'c> Mt<'c, '_, '_> {
         }
         let done = match (operation, old) {
             (CmdType::Insert, _) => Ok(heapam::insert(cx.xact, t.loc, &t.desc, &wrow)?),
-            (CmdType::Update, Some(tid)) => heapam::update(cx.xact, t.loc, tid, &t.desc, &wrow)?,
-            (_, Some(tid)) => heapam::delete(cx.xact, t.loc, tid)?.map(|_| tid),
+            (CmdType::Update, Some(tid)) => {
+                let w = cx.wait(&t.rel.relname);
+                heapam::update_wait(cx.xact, Some(&w), t.loc, tid, &t.desc, &wrow)?
+            }
+            (_, Some(tid)) => {
+                let w = cx.wait(&t.rel.relname);
+                heapam::delete_wait(cx.xact, Some(&w), t.loc, tid)?.map(|_| tid)
+            }
             _ => unreachable!(),
         };
         let tid = match done {

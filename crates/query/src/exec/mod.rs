@@ -241,6 +241,20 @@ impl ExecCx<'_> {
         std::mem::swap(&mut self.worktables, &mut s.worktables);
     }
 
+    /// How waits for other transactions on rows of `rel` end early: a
+    /// query cancel, `lock_timeout`.
+    pub fn wait<'b>(&'b self, rel: &'b str) -> storage::lmgr::Wait<'b> {
+        let lock_timeout = self
+            .io
+            .env
+            .map_or(0, |e| e.guc.guc().int("lock_timeout").max(0) as u32);
+        storage::lmgr::Wait {
+            cancel: self.cancel,
+            lock_timeout,
+            rel,
+        }
+    }
+
     /// `CHECK_FOR_INTERRUPTS` for a query cancel.
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(AtOrd::Relaxed) {

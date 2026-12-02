@@ -4722,3 +4722,141 @@ fn catalog_rewrite() {
     let got = check(&ours2);
     assert!(want == got, "{}", first_diff(&want, &got));
 }
+
+/// A step of [`lock_steps`]: run `sql` in session `.0` and wait for its
+/// reply; with `Blocks` check it is still waiting after a moment and
+/// collect its reply at the session's next `Await`.
+#[derive(Clone, Copy)]
+enum Lk {
+    Run(&'static str),
+    Blocks(&'static str),
+    Await,
+}
+
+/// Run `steps` over sessions on `srv`, each on its own thread: the
+/// rendered replies, in step order.
+fn lock_steps(srv: &Server, n: usize, steps: &[(usize, Lk)]) -> Vec<String> {
+    use std::sync::mpsc;
+    let mut tx = Vec::new();
+    let mut rx = Vec::new();
+    let mut threads = Vec::new();
+    for _ in 0..n {
+        let (qt, qr) = mpsc::channel::<String>();
+        let (at, ar) = mpsc::channel::<Vec<String>>();
+        let mut s = difftest::Session::connect(config(srv)).unwrap();
+        threads.push(std::thread::spawn(move || {
+            for sql in qr {
+                let o = s.run(&sql, None, false, false);
+                let ordered = difftest::diff::ordered(&sql);
+                if at
+                    .send(difftest::diff::render(&o, ordered, &Default::default()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        tx.push(qt);
+        rx.push(ar);
+    }
+    let mut out = Vec::new();
+    let reply = |i: usize| {
+        rx[i]
+            .recv_timeout(Duration::from_secs(20))
+            .expect("no reply")
+    };
+    for &(i, step) in steps {
+        match step {
+            Lk::Run(sql) => {
+                tx[i].send(sql.into()).unwrap();
+                out.push(format!("{i}: {sql}"));
+                out.extend(reply(i));
+            }
+            Lk::Blocks(sql) => {
+                tx[i].send(sql.into()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                let early = rx[i].try_recv().ok();
+                out.push(format!("{i}: {sql} (blocks: {})", early.is_none()));
+                out.extend(early.unwrap_or_default());
+            }
+            Lk::Await => {
+                out.push(format!("{i}: (done)"));
+                out.extend(reply(i));
+            }
+        }
+    }
+    drop(tx);
+    for t in threads {
+        t.join().unwrap();
+    }
+    out
+}
+
+/// P2-5: an UPDATE/DELETE of a row another transaction changed waits for
+/// it to end, then goes ahead (it rolled back), skips the row (deleted,
+/// READ COMMITTED) or fails (REPEATABLE READ); lock_timeout and
+/// statement_timeout end the wait; a unique index insert waits for the
+/// inserter of an equal key. Same replies as stock.
+#[test]
+fn row_lock_waits() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    use Lk::*;
+    let steps: &[(usize, Lk)] = &[
+        (0, Run("create table lk (id int primary key, v text)")),
+        (0, Run("insert into lk values (1, 'a'), (2, 'b'), (3, 'c')")),
+        (0, Run("begin")),
+        (0, Run("update lk set v = 'a0' where id = 1")),
+        (1, Blocks("update lk set v = 'a1' where id = 1 returning *")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("delete from lk where id = 2")),
+        (1, Blocks("delete from lk where id = 2")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select * from lk order by id")),
+        (0, Run("update lk set v = 'c0' where id = 3")),
+        (1, Run("update lk set v = 'c1' where id = 3")),
+        (1, Run("rollback")),
+        (1, Run("begin isolation level repeatable read")),
+        (1, Run("select * from lk order by id")),
+        (0, Run("begin")),
+        (0, Run("delete from lk where id = 3")),
+        (1, Blocks("update lk set v = 'c2' where id = 3")),
+        (0, Run("commit")),
+        (1, Await),
+        (1, Run("rollback")),
+        (0, Run("begin")),
+        (0, Run("update lk set v = 'a2' where id = 1")),
+        (1, Run("set lock_timeout = '100ms'")),
+        (1, Run("delete from lk where id = 1")),
+        (1, Run("reset lock_timeout")),
+        (1, Run("set statement_timeout = '100ms'")),
+        (1, Run("update lk set v = 'a3' where id = 1")),
+        (1, Run("reset statement_timeout")),
+        (0, Run("commit")),
+        (0, Run("begin")),
+        (0, Run("insert into lk values (5, 'e')")),
+        (1, Blocks("insert into lk values (5, 'f')")),
+        (0, Run("rollback")),
+        (1, Await),
+        (0, Run("begin")),
+        (0, Run("insert into lk values (6, 'g')")),
+        (1, Blocks("insert into lk values (6, 'h')")),
+        (0, Run("commit")),
+        (1, Await),
+        (0, Run("select * from lk order by id")),
+    ];
+    let (stock, ours) = both(&bin);
+    let (a, b) = (lock_steps(&stock, 2, steps), lock_steps(&ours, 2, steps));
+    assert!(
+        a.iter().any(|l| l.contains("blocks: true")),
+        "{}",
+        a.join("\n")
+    );
+    assert!(a == b, "{}", first_diff(&a.join("\n"), &b.join("\n")));
+}

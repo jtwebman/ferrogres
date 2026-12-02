@@ -22,8 +22,9 @@
 //! `PGPROC_MAX_CACHED_SUBXIDS` per transaction in the proc array (then it
 //! overflows and readers look in `pg_subtrans`), snapshots with `subxip`.
 //!
-//! Not here yet: waiting for other transactions (row locks: conflicts come back as `TmFailure`),
-//! xid wraparound limits (`xidStopLimit`), serializable snapshots.
+//! Waiting for other transactions: [`crate::lmgr`].
+//!
+//! Not here yet: xid wraparound limits (`xidStopLimit`), serializable snapshots.
 
 use crate::clog::{FIRST_NORMAL_XID, XidStatus};
 use crate::heap::{self, HeapScan, Vis};
@@ -32,7 +33,7 @@ use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId};
 use errors::{error, sqlstate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 pub type CommandId = u32;
 /// `SubTransactionId`: numbers a transaction's subtransactions (1 = top).
@@ -58,6 +59,9 @@ pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
 #[derive(Debug)]
 pub(crate) struct Transam {
     inner: Mutex<TransamState>,
+    /// Notified when transactions or subtransactions leave the running
+    /// set: what `XactLockTableWait` blocks on.
+    pub(crate) ended: Condvar,
 }
 
 #[derive(Debug)]
@@ -92,6 +96,7 @@ impl Transam {
                 latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
             }),
+            ended: Condvar::new(),
         }
     }
 
@@ -600,6 +605,8 @@ impl Transaction {
             if let Some(proc) = st.running.iter_mut().find(|p| Some(p.xid) == top) {
                 proc.subxids.retain(|s| !xids.contains(s));
             }
+            drop(st);
+            c.transam.ended.notify_all();
         }
         let mut mine = Vec::new();
         self.pending_deletes.borrow_mut().retain(|p| {
@@ -988,6 +995,7 @@ impl Transaction {
                 }
             }
             drop(st);
+            c.transam.ended.notify_all();
             r?;
         }
         for (p, at_commit, _) in self.pending_deletes.take() {

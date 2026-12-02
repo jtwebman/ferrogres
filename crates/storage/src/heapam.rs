@@ -6,19 +6,23 @@
 //! included, as NULL) and checks constraints. Big values are TOASTed on the
 //! way in ([`crate::toast`]). Not done here, all phase 2: HOT (updates always make a new, non-heap-only version), index maintenance
 //! (**don't write to a relation with indexes**: stock's index scans would
-//! miss our rows), the FSM (we try the last page, then extend), row locks
-//! (a conflict comes back as [`TmFailure`] instead of waiting).
+//! miss our rows), the FSM (we try the last page, then extend). Given a
+//! [`Wait`], delete/update wait for a conflicting transaction like stock;
+//! without one the conflict comes back as [`TmFailure::BeingModified`].
 //!
 //! Lock order: the page pool, then the transaction state, then `pg_xact`.
 
-use crate::bufmgr::Pool;
+use crate::bufmgr::{Pool, PoolGuard};
 use crate::heap::{
     self, HEAP_COMBOCID, HEAP_HASEXTERNAL, HEAP_HOT_UPDATED, HEAP_KEYS_UPDATED, HEAP_MOVED,
     HEAP_UPDATED,
 };
 use crate::heap::{
-    HEAP_XMAX_BITS, HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED, HeapTuple, Tid, TmFailure,
+    HEAP_LOCK_MASK, HEAP_XMAX_BITS, HEAP_XMAX_COMMITTED, HEAP_XMAX_EXCL_LOCK, HEAP_XMAX_INVALID,
+    HEAP_XMAX_IS_MULTI, HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY, HEAP_XMAX_SHR_LOCK,
+    HEAP_XMIN_COMMITTED, HeapTuple, Tid, TmFailure,
 };
+use crate::lmgr::{Oper, Wait};
 use crate::page::{self, LP_NORMAL, MAX_HEAP_TUPLE_SIZE, PD_ALL_VISIBLE};
 use crate::xact::{CommandId, Transaction};
 use crate::xlog::{self, Put, Record};
@@ -257,16 +261,102 @@ pub fn insert(
     Ok(at.tid)
 }
 
-/// Mark `t` deleted by us (`compute_new_xmax_infomask` for a plain
-/// update/delete with no live lockers, `HeapTupleHeaderAdjustCmax`).
+/// `LockTupleMode`, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockMode {
+    KeyShare,
+    Share,
+    NoKeyExclusive,
+    Exclusive,
+}
+
+/// `compute_new_xmax_infomask`: the xmax and infomask bits for `add`
+/// (this transaction's current xid) locking (`is_update` false) or
+/// updating/deleting a tuple whose xmax is `xmax` with `infomask`/`infomask2`.
+/// A lock we already hold is kept by taking the stronger of the two.
+fn compute_new_xmax(
+    x: &Transaction,
+    xmax: TransactionId,
+    mut infomask: u16,
+    infomask2: u16,
+    add: TransactionId,
+    mut mode: LockMode,
+    is_update: bool,
+) -> Result<(TransactionId, u16, u16)> {
+    let c = x.cluster();
+    loop {
+        if infomask & HEAP_XMAX_INVALID != 0 {
+            let (mut m, mut m2) = (0, 0);
+            if is_update {
+                if mode == LockMode::Exclusive {
+                    m2 |= HEAP_KEYS_UPDATED;
+                }
+            } else {
+                m |= HEAP_XMAX_LOCK_ONLY
+                    | match mode {
+                        LockMode::KeyShare => HEAP_XMAX_KEYSHR_LOCK,
+                        LockMode::Share => HEAP_XMAX_SHR_LOCK,
+                        _ => HEAP_XMAX_EXCL_LOCK,
+                    };
+                if mode == LockMode::Exclusive {
+                    m2 |= HEAP_KEYS_UPDATED;
+                }
+            }
+            return Ok((add, m, m2));
+        }
+        if infomask & (HEAP_XMAX_IS_MULTI | HEAP_XMAX_COMMITTED) != 0 {
+            return Err(heap::multi_unsupported());
+        }
+        let locked_only = heap::xmax_locked_only(infomask);
+        if x.is_current(xmax) || c.xid_in_progress(xmax) {
+            let old_mode = if !locked_only {
+                if infomask2 & HEAP_KEYS_UPDATED != 0 {
+                    LockMode::Exclusive
+                } else {
+                    LockMode::NoKeyExclusive
+                }
+            } else {
+                match infomask & HEAP_LOCK_MASK {
+                    HEAP_XMAX_KEYSHR_LOCK => LockMode::KeyShare,
+                    HEAP_XMAX_SHR_LOCK => LockMode::Share,
+                    HEAP_XMAX_EXCL_LOCK if infomask2 & HEAP_KEYS_UPDATED != 0 => {
+                        LockMode::Exclusive
+                    }
+                    HEAP_XMAX_EXCL_LOCK => LockMode::NoKeyExclusive,
+                    _ => {
+                        // "LOCK_ONLY found for Xid in progress"
+                        infomask |= HEAP_XMAX_INVALID;
+                        continue;
+                    }
+                }
+            };
+            if xmax == add {
+                mode = mode.max(old_mode);
+                infomask |= HEAP_XMAX_INVALID;
+                continue;
+            }
+            // Another transaction (or subtransaction) keeps its lock:
+            // MultiXactIdCreate.
+            return Err(heap::multi_unsupported());
+        }
+        if !locked_only && c.xid_did_commit(xmax)? {
+            return Err(heap::multi_unsupported());
+        }
+        infomask |= HEAP_XMAX_INVALID;
+    }
+}
+
+/// Mark `t` deleted (`mode` Exclusive) or updated by us
+/// (`compute_new_xmax_infomask`, `HeapTupleHeaderAdjustCmax`).
 fn set_xmax(
     x: &Transaction,
     t: &mut HeapTuple,
     xid: TransactionId,
     cid: CommandId,
-    keys_updated: bool,
+    mode: LockMode,
     ctid: Tid,
-) {
+) -> Result<()> {
+    let (xmax, m, m2) = compute_new_xmax(x, t.xmax, t.infomask, t.infomask2, xid, mode, true)?;
     let ours = t.infomask & HEAP_XMIN_COMMITTED == 0 && x.is_current(t.xmin);
     let (cid, combo) = if ours {
         (x.combo_cid(t.cmin(x), cid), true)
@@ -277,35 +367,87 @@ fn set_xmax(
     if combo {
         t.infomask |= HEAP_COMBOCID;
     }
+    t.infomask |= m;
     t.infomask2 &= !(HEAP_KEYS_UPDATED | HEAP_HOT_UPDATED);
-    if keys_updated {
-        t.infomask2 |= HEAP_KEYS_UPDATED;
-    }
-    t.xmax = xid;
+    t.infomask2 |= m2;
+    t.xmax = xmax;
     t.cid = cid;
     t.ctid = ctid;
+    Ok(())
+}
+
+/// heap_delete's `l1` / heap_update's `l2` loop: the tuple at `tid` with
+/// the pool locked, once nothing that conflicts with `mode` holds it,
+/// waiting (with `w`) for transactions that do.
+fn lock_for_change<'c>(
+    x: &'c Transaction,
+    w: Option<&Wait>,
+    rel: RelFileLocator,
+    tid: Tid,
+    oper: Oper,
+    mode: LockMode,
+) -> Result<Result<(PoolGuard<'c>, HeapTuple), TmFailure>> {
+    let c = x.cluster();
+    let cid = x.command_id(true);
+    loop {
+        let mut pool = c.buffers.lock();
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+        let t = tuple_on(&p[..], tid)?;
+        match heap::satisfies_update(&t, cid, x)? {
+            Ok(()) => return Ok(Ok((pool, t))),
+            Err(TmFailure::BeingModified { xmax }) => {
+                // The only locker is us, or a key-share locker that an
+                // update leaving the key alone doesn't conflict with: go
+                // ahead, keeping the lock (compute_new_xmax_infomask).
+                if x.is_current(xmax)
+                    || (t.infomask & HEAP_LOCK_MASK == HEAP_XMAX_KEYSHR_LOCK
+                        && heap::xmax_locked_only(t.infomask)
+                        && mode != LockMode::Exclusive)
+                {
+                    return Ok(Ok((pool, t)));
+                }
+                let Some(w) = w else {
+                    return Ok(Err(TmFailure::BeingModified { xmax }));
+                };
+                drop(pool);
+                c.xact_wait(xmax, w, oper, tid)?;
+            }
+            Err(f) => return Ok(Err(f)),
+        }
+    }
 }
 
 /// `heap_delete`. `Ok(Err(_))` when someone (maybe this transaction)
 /// already deleted or updated the row; nothing changed then.
 pub fn delete(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<Result<(), TmFailure>> {
+    delete_wait(x, None, rel, tid)
+}
+
+/// [`delete`], waiting with `w` for a transaction changing or locking the
+/// row.
+pub fn delete_wait(
+    x: &Transaction,
+    w: Option<&Wait>,
+    rel: RelFileLocator,
+    tid: Tid,
+) -> Result<Result<(), TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
     let c = x.cluster();
-    let mut pool = c.buffers.lock();
+    let mode = LockMode::Exclusive;
+    let (mut pool, mut t) = match lock_for_change(x, w, rel, tid, Oper::Delete, mode)? {
+        Ok(v) => v,
+        Err(f) => return Ok(Err(f)),
+    };
+    set_xmax(x, &mut t, xid, cid, mode, tid)?;
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-    let mut t = tuple_on(&p[..], tid)?;
-    if let Err(f) = heap::satisfies_update(&t, cid, x)? {
-        return Ok(Err(f));
-    }
-    set_xmax(x, &mut t, xid, cid, true, tid);
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
     let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
     let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_DELETE, xid);
     // xl_heap_delete: xmax, offnum, infobits_set, flags
     (r.main)
-        .u32(xid)
+        .u32(t.xmax)
         .u16(tid.1)
         .u8(infobits(t.infomask, t.infomask2))
         .u8(cleared as u8);
@@ -329,23 +471,35 @@ pub fn update(
     desc: &[Attr],
     values: &[Option<Datum>],
 ) -> Result<Result<Tid, TmFailure>> {
+    update_wait(x, None, rel, tid, desc, values)
+}
+
+/// [`update`], waiting with `w` for a transaction changing or locking the
+/// row.
+pub fn update_wait(
+    x: &Transaction,
+    w: Option<&Wait>,
+    rel: RelFileLocator,
+    tid: Tid,
+    desc: &[Attr],
+    values: &[Option<Datum>],
+) -> Result<Result<Tid, TmFailure>> {
     let xid = x.xid()?;
     let cid = x.command_id(true);
     let newtup = prepare(x, rel, desc, values, xid, cid, HEAP_UPDATED)?;
     let c = x.cluster();
+    let mode = LockMode::NoKeyExclusive;
     let (new_tid, old_ptrs) = {
-        let mut pool = c.buffers.lock();
-        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
-        let mut old = tuple_on(&p[..], tid)?;
-        if let Err(f) = heap::satisfies_update(&old, cid, x)? {
-            return Ok(Err(f));
-        }
+        let (mut pool, mut old) = match lock_for_change(x, w, rel, tid, Oper::Update, mode)? {
+            Ok(v) => v,
+            Err(f) => return Ok(Err(f)),
+        };
         let new_at = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
             Some(t) => t,
             None => put_anywhere(&mut pool, c, rel, &newtup, xid)?,
         };
         let new_tid = new_at.tid;
-        set_xmax(x, &mut old, xid, cid, false, new_tid);
+        set_xmax(x, &mut old, xid, cid, mode, new_tid)?;
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
         store_header(&mut p[..], &old);
         page::set_prunable(&mut p[..], xid);
