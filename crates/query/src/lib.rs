@@ -94,6 +94,7 @@ mod fkeys;
 mod foreigncmds;
 pub mod funccmds;
 mod generated;
+mod ginutil;
 mod grantcmds;
 mod indexcmds;
 mod inherit;

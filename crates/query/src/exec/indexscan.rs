@@ -469,6 +469,7 @@ impl<'a> IndexScanNode {
 /// A bitmap tree (BitmapIndexScan / BitmapAnd / BitmapOr), compiled.
 enum BitmapTree {
     Index(usize, IndexKeys),
+    Gin(usize, crate::ginutil::GinKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -476,6 +477,18 @@ enum BitmapTree {
 impl BitmapTree {
     fn new(cx: &ExecCx, p: &Plan, heap: &Layout) -> Result<BitmapTree> {
         Ok(match p {
+            Plan::BitmapIndexScan { index, .. }
+                if cx
+                    .io
+                    .cat
+                    .rel(index.indexid)
+                    .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID) =>
+            {
+                BitmapTree::Gin(
+                    super::instr::key(p),
+                    crate::ginutil::GinKeys::new(cx, index)?,
+                )
+            }
             Plan::BitmapIndexScan { index, .. } => {
                 BitmapTree::Index(super::instr::key(p), IndexKeys::new(cx, index, heap)?)
             }
@@ -508,6 +521,11 @@ impl BitmapTree {
             BitmapTree::Index(k, i) => {
                 let mut s = BTreeSet::new();
                 let n = i.tids(cx, &mut s)?;
+                (*k, n, s)
+            }
+            BitmapTree::Gin(k, g) => {
+                let mut s = BTreeSet::new();
+                let n = g.tids(cx, &mut s)?;
                 (*k, n, s)
             }
             BitmapTree::And(k, cs) => {

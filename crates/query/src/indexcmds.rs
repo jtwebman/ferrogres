@@ -29,11 +29,12 @@ use storage::nbtree::{self, BtIndex};
 use storage::{Oid, RelFileLocator, Tid};
 use types::Datum;
 
-const BTREE_AM: Oid = 403;
 const PG_CLASS: Oid = 1259;
 const PG_TYPE: Oid = 1247;
 const BOOL: Oid = 16;
 const NAMEDATALEN: usize = 64;
+const ANYELEMENT: Oid = 2283;
+const ANYARRAY: Oid = 2277;
 
 /// Whether [`run`] handles `stmt`.
 pub fn handles(stmt: &Stmt) -> bool {
@@ -85,6 +86,15 @@ pub(crate) fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
         "fillfactor" => (b'i', 10.0, 100.0),
         "deduplicate_items" => (b'b', 0.0, 0.0),
         "vacuum_cleanup_index_scale_factor" => (b'r', 0.0, 1e10),
+        _ => return None,
+    })
+}
+
+/// GIN reloptions (reloptions.c, `RELOPT_KIND_GIN`).
+pub(crate) fn gin_option(name: &str) -> Option<(u8, f64, f64)> {
+    Some(match name {
+        "fastupdate" => (b'b', 0.0, 0.0),
+        "gin_pending_list_limit" => (b'i', 64.0, i32::MAX as f64),
         _ => return None,
     })
 }
@@ -228,11 +238,6 @@ pub(crate) fn collation_oid(
             catalog::encoding_name(enc)
         )
     })
-}
-
-/// `ResolveOpClass`.
-fn resolve_opclass(cx: &Cx, names: &[String], typ: Oid) -> Result<Oid> {
-    resolve_opclass_am(cx, names, typ, BTREE_AM, "btree")
 }
 
 /// `ResolveOpClass` for access method `am` (named `amname`).
@@ -430,14 +435,34 @@ pub(crate) fn define_index_with(
         ),
     };
     let am = stmt.access_method.as_deref().unwrap_or("btree");
-    if cat.am_by_name(am).is_none() {
+    let Some(am_oid) = cat.am_by_name(am).map(|a| a.oid) else {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,
             "access method \"%s\" does not exist", am
         ));
+    };
+    let gin = am_oid == crate::ginutil::GIN_AM_OID;
+    if am != "btree" && !gin {
+        return Err(not_supported(
+            "index access methods other than btree and gin",
+        ));
     }
-    if am != "btree" {
-        return Err(not_supported("index access methods other than btree"));
+    if gin {
+        // DefineIndex: what the AM can't do (amcanunique, amcaninclude)
+        let no = |m: &'static str| {
+            PgError::new(
+                errors::Severity::Error,
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                m,
+                errors::args![am],
+            )
+        };
+        if stmt.unique {
+            return Err(no("access method \"%s\" does not support unique indexes"));
+        }
+        if !stmt.index_including_params.is_empty() {
+            return Err(no("access method \"%s\" does not support included columns"));
+        }
     }
     // transformIndexStmt: the predicate and the expressions, against the
     // table alone.
@@ -470,7 +495,12 @@ pub(crate) fn define_index_with(
         }
         None => None,
     };
-    let options = reloptions_for(&[], &stmt.options, false, btree_option)?;
+    let options = reloptions_for(
+        &[],
+        &stmt.options,
+        false,
+        if gin { gin_option } else { btree_option },
+    )?;
     // ComputeIndexAttrs
     let mut columns = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
@@ -632,7 +662,26 @@ pub(crate) fn define_index_with(
                     loc,
                 ));
             }
-            opclass = resolve_opclass(cx, &elem.opclass, typid)?;
+            opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
+            if gin {
+                let no = |m: &'static str| {
+                    let e = PgError::new(
+                        errors::Severity::Error,
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        m,
+                        errors::args![am],
+                    );
+                    ps.pos(e, loc)
+                };
+                if elem.ordering != SortByDir::Default {
+                    return Err(no("access method \"%s\" does not support ASC/DESC options"));
+                }
+                if elem.nulls_ordering != SortByNulls::Default {
+                    return Err(no(
+                        "access method \"%s\" does not support NULLS FIRST/LAST options",
+                    ));
+                }
+            }
             if elem.ordering == SortByDir::Using {
                 return Err(not_supported("USING in index columns"));
             }
@@ -681,10 +730,17 @@ pub(crate) fn define_index_with(
                 option,
             },
         };
-        if let Some(o) = cat.opclass(opclass)
-            && o.opckeytype != 0
-            && o.opckeytype != col.typid
-            && let Some(kt) = cat.typ(o.opckeytype)
+        // keytype ANYELEMENT of an ANYARRAY opclass: the element type
+        let keytype = cat.opclass(opclass).map_or(0, |o| {
+            if o.opckeytype == ANYELEMENT && o.opcintype == ANYARRAY {
+                cat.element_type(cat.base_type(col.typid))
+            } else {
+                o.opckeytype
+            }
+        });
+        if keytype != 0
+            && keytype != col.typid
+            && let Some(kt) = cat.typ(keytype)
         {
             col.typid = kt.oid;
             col.typmod = -1;
@@ -759,6 +815,7 @@ pub(crate) fn define_index_with(
     let def = CreateIndex {
         name: name.clone(),
         heap: relid,
+        am: am_oid,
         columns,
         nkeyatts: nkey,
         unique: stmt.unique,
@@ -1095,6 +1152,7 @@ fn clone_index(
     Ok(CreateIndex {
         name: name.clone(),
         heap: child,
+        am: prel.relam,
         columns,
         nkeyatts: pind.indnkeyatts as usize,
         unique: pind.indisunique,
@@ -1119,6 +1177,8 @@ fn clone_index(
 /// One index of a table being written (`IndexInfo` + its relation).
 pub(crate) struct IndexInfo {
     pub bt: BtIndex,
+    /// A GIN index's state (`bt` then only names the index).
+    pub gin: Option<crate::ginutil::GinInfo>,
     /// The index's pg_class OID.
     pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
@@ -1168,7 +1228,28 @@ fn index_info(
     layout: &Layout,
 ) -> Result<IndexInfo> {
     let ind = cat.index(index).unwrap();
-    let bt = cat.btree(c, index)?;
+    let is_gin = cat
+        .rel(index)
+        .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID);
+    let (bt, gin) = if is_gin {
+        let g = crate::ginutil::gin_info(cat, c, index, crate::ginutil::trgm_limits(None))?;
+        let bt = BtIndex {
+            loc: g.ix.loc,
+            name: g.ix.name.clone(),
+            heap_name: cat
+                .rel(ind.indrelid)
+                .map_or(String::new(), |r| r.relname.clone()),
+            atts: cat.columns(index).iter().map(|a| a.attr()).collect(),
+            keys: Vec::new(),
+            unique: false,
+            nulls_not_distinct: false,
+            fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
+            deduplicate: true,
+        };
+        (bt, Some(g))
+    } else {
+        (cat.btree(c, index)?, None)
+    };
     let exprs = match &ind.indexprs {
         Some(s) => crate::nodes::read::string_to_list(s)?,
         None => Vec::new(),
@@ -1222,6 +1303,7 @@ fn index_info(
         key_cols: cols.join(", "),
         key_types,
         bt,
+        gin,
         schema,
     })
 }
@@ -1296,6 +1378,11 @@ pub(crate) fn insert_entries(
         let Some(values) = ix.values(cx, row)? else {
             continue;
         };
+        if let Some(g) = &ix.gin {
+            let e = crate::ginutil::entries(g, &values)?;
+            storage::gin::build::insert(cx.cluster, &g.ix, &e, tid)?;
+            continue;
+        }
         let dup = || {
             let detail = ix.describe(cx, &values[..ix.bt.keys.len()]);
             let mut e = error!(
@@ -1337,6 +1424,7 @@ pub(crate) fn build_index(
     let heap_loc = cat.locator(c, heap)?;
     let heap_name = cat.rel(heap).map_or(String::new(), |r| r.relname.clone());
     let mut tuples = Vec::new();
+    let mut gin_rows = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
         let row = t.deform(c, &desc)?;
@@ -1347,7 +1435,13 @@ pub(crate) fn build_index(
             })
             .collect();
         if let Some(values) = info.values(&ecx, &row)? {
-            tuples.push(nbtree::build::BuildTuple { tid, values, alive });
+            match &info.gin {
+                Some(g) => gin_rows.push(storage::gin::build::BuildRow {
+                    tid,
+                    entries: crate::ginutil::entries(g, &values)?,
+                }),
+                None => tuples.push(nbtree::build::BuildTuple { tid, values, alive }),
+            }
         }
         Ok(())
     })?;
@@ -1364,7 +1458,10 @@ pub(crate) fn build_index(
         };
         info.constraint_error(e)
     };
-    let ntuples = nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?;
+    let ntuples = match &info.gin {
+        Some(g) => storage::gin::build::build(c, &g.ix, gin_rows)?,
+        None => nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?,
+    };
     let autovacuum = ctx
         .guc
         .guc()

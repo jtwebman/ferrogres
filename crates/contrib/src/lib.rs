@@ -5,7 +5,10 @@
 mod citext;
 mod pg_trgm;
 
-pub use pg_trgm::{SET_LIMIT_GUC, ThresholdFn, guc_fn as trgm_guc_fn};
+pub use pg_trgm::{
+    GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, SET_LIMIT_GUC, ThresholdFn, TrgmGin,
+    guc_fn as trgm_guc_fn,
+};
 
 use types::Builtin;
 

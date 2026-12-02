@@ -1040,6 +1040,182 @@ fn restriction_var(args: &[Expr]) -> Option<(Option<&Var>, &Expr)> {
     }
 }
 
+/// The constant other side of a restriction clause, if any: `Err` when
+/// there is no single-relation variable side or the other isn't a Const.
+fn restriction_const(args: &[Expr]) -> std::result::Result<(&Expr, &Const), ()> {
+    let [l, r] = args else { return Err(()) };
+    let (var, other) = match (l.vars().is_empty(), r.vars().is_empty()) {
+        (false, true) => (l, r),
+        (true, false) => (r, l),
+        _ => return Err(()),
+    };
+    match strip(other) {
+        Expr::Const(c) => Ok((var, c)),
+        _ => Err(()),
+    }
+}
+
+/// like_support.c `patternsel` for LIKE / ILIKE without statistics:
+/// `like_fixed_prefix` then `like_selectivity` of the rest.
+fn pattern_sel(args: &[Expr], ci: bool, eq: &dyn Fn() -> f64) -> f64 {
+    const FIXED_CHAR_SEL: f64 = 0.20;
+    const ANY_CHAR_SEL: f64 = 0.9;
+    const FULL_WILDCARD_SEL: f64 = 5.0;
+    let Ok((_, c)) = restriction_const(args) else {
+        return DEFAULT_MATCH_SEL;
+    };
+    let Some(v) = &c.value else { return 0.0 };
+    if !matches!(
+        c.consttype,
+        types::typoid::TEXT | types::typoid::BPCHAR | types::typoid::VARCHAR | types::typoid::NAME
+    ) {
+        return DEFAULT_MATCH_SEL;
+    }
+    let p = v.as_bytes();
+    let p = if c.consttype == types::typoid::NAME {
+        &p[..p.iter().position(|&b| b == 0).unwrap_or(p.len())]
+    } else {
+        p
+    };
+    // like_fixed_prefix
+    let mut pos = 0;
+    let mut prefix = 0;
+    while pos < p.len() {
+        if p[pos] == b'%' || p[pos] == b'_' {
+            break;
+        }
+        if p[pos] == b'\\' {
+            pos += 1;
+            if pos >= p.len() {
+                break;
+            }
+        }
+        if ci && p[pos].is_ascii_alphabetic() {
+            break;
+        }
+        prefix += 1;
+        pos += 1;
+    }
+    if pos == p.len() {
+        return eq();
+    }
+    // like_selectivity
+    let rest = &p[pos..];
+    let mut i = rest.iter().take_while(|&&b| b == b'%' || b == b'_').count();
+    let mut sel = 1.0;
+    while i < rest.len() {
+        match rest[i] {
+            b'%' => sel *= FULL_WILDCARD_SEL,
+            b'_' => sel *= ANY_CHAR_SEL,
+            b'\\' => {
+                i += 1;
+                if i >= rest.len() {
+                    break;
+                }
+                sel *= FIXED_CHAR_SEL;
+            }
+            _ => sel *= FIXED_CHAR_SEL,
+        }
+        i += 1;
+    }
+    let sel = f64::min(sel, 1.0);
+    // prefix_selectivity without a histogram
+    let prefixsel = if prefix > 0 { DEFAULT_MATCH_SEL } else { 1.0 };
+    (prefixsel * sel).clamp(0.0, 1.0)
+}
+
+/// array_selfuncs.c `arraycontsel` without statistics.
+fn arraycontsel(cat: &CatalogSnapshot, opno: Oid, args: &[Expr]) -> f64 {
+    const OVERLAP: Oid = 2750;
+    const CONTAINS: Oid = 2751;
+    const CONTAINED: Oid = 2752;
+    const DEFAULT_CONTAIN_SEL: f64 = 0.005;
+    let default = if opno == OVERLAP {
+        0.01
+    } else {
+        DEFAULT_CONTAIN_SEL
+    };
+    let Ok((var, c)) = restriction_const(args) else {
+        return default;
+    };
+    if c.value.is_none() {
+        return 0.0;
+    }
+    let varonleft = std::ptr::eq(var, &args[0]);
+    let op = match opno {
+        CONTAINS if !varonleft => CONTAINED,
+        CONTAINED if !varonleft => CONTAINS,
+        o => o,
+    };
+    let et = cat.element_type(cat.base_type(c.consttype));
+    if et == 0 || et != cat.element_type(cat.base_type(var.typ())) {
+        return default;
+    }
+    let Some(items) = const_array_elems(cat, c) else {
+        return default;
+    };
+    if op == CONTAINS && items.iter().any(Option::is_none) {
+        return 0.0;
+    }
+    if op == CONTAINED {
+        return DEFAULT_CONTAIN_SEL;
+    }
+    let mut distinct: Vec<Datum> = Vec::new();
+    for d in items.into_iter().flatten() {
+        if !distinct.contains(&d) {
+            distinct.push(d);
+        }
+    }
+    // mcelem_array_contain_overlap_selec: Min(DEFAULT_CONTAIN_SEL, minfreq / 2)
+    // in float4
+    let elem = (2.0 * DEFAULT_CONTAIN_SEL as f32 / 2.0) as f64;
+    let mut sel = if op == CONTAINS { 1.0 } else { 0.0 };
+    for _ in &distinct {
+        sel = if op == CONTAINS {
+            sel * elem
+        } else {
+            sel + elem - sel * elem
+        };
+        sel = f64::clamp(sel, 0.0, 1.0);
+    }
+    sel
+}
+
+/// ts_selfuncs.c `tsmatchsel` without statistics.
+fn tsmatchsel(args: &[Expr]) -> f64 {
+    use types::tsearch::tsquery::{Item, OP_AND, OP_NOT, OP_OR, OP_PHRASE, TsQuery};
+    const DEFAULT_TS_MATCH_SEL: f64 = 0.005;
+    let Ok((var, c)) = restriction_const(args) else {
+        return DEFAULT_TS_MATCH_SEL;
+    };
+    let Some(v) = &c.value else { return 0.0 };
+    if c.consttype != types::typoid::TSQUERY || var.typ() != types::typoid::TSVECTOR {
+        return DEFAULT_TS_MATCH_SEL;
+    }
+    let q = TsQuery::from_bytes(v.as_bytes());
+    if q.size() == 0 {
+        return 0.0;
+    }
+    fn rec(items: &[Item], i: usize) -> f64 {
+        let s = match items[i] {
+            Item::Val(o) if o.prefix => DEFAULT_TS_MATCH_SEL * 4.0,
+            Item::Val(_) => DEFAULT_TS_MATCH_SEL,
+            Item::Opr(o) => match o.oper {
+                OP_NOT => 1.0 - rec(items, i + 1),
+                OP_PHRASE | OP_AND => rec(items, i + 1) * rec(items, i + o.left as usize),
+                OP_OR => {
+                    let (s1, s2) = (rec(items, i + 1), rec(items, i + o.left as usize));
+                    s1 + s2 - s1 * s2
+                }
+                _ => 0.0,
+            },
+            Item::Stop => 0.0,
+        };
+        s.clamp(0.0, 1.0)
+    }
+    rec(&q.items, 0)
+}
+
 /// An operator clause by its `oprrest` estimator's no-statistics answer.
 fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
     let rest = cat
@@ -1097,8 +1273,12 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         "eqsel" => eq(),
         "neqsel" => 1.0 - eq(),
         "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel" => DEFAULT_INEQ_SEL,
-        "likesel" | "iclikesel" | "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
-        "nlikesel" | "icnlikesel" | "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
+        "likesel" | "iclikesel" => pattern_sel(args, rest == "iclikesel", &eq),
+        "nlikesel" | "icnlikesel" => 1.0 - pattern_sel(args, rest == "icnlikesel", &eq),
+        "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
+        "regexnesel" | "icregexnesel" => 1.0 - DEFAULT_MATCH_SEL,
+        "arraycontsel" => arraycontsel(cat, opno, args),
+        "tsmatchsel" => tsmatchsel(args),
         "matchingsel" => 0.010,
         "areasel" | "contsel" => 0.001,
         "positionsel" => 0.1,

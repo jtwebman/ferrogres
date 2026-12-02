@@ -6,7 +6,8 @@
 //! `generate_bitmap_or_paths`, `choose_bitmap_and`, `check_index_only`),
 //! util/plancat.c `get_relation_info`, path/costsize.c `cost_index`,
 //! `cost_bitmap_*`, `index_pages_fetched`, utils/adt/selfuncs.c
-//! `btcostestimate` / `genericcostestimate`, path/pathkeys.c,
+//! `btcostestimate` / `genericcostestimate` / `gincostestimate`,
+//! path/pathkeys.c,
 //! util/pathnode.c `add_path`, util/predtest.c (a subset) and
 //! plan/createplan.c `create_indexscan_plan` / `create_bitmap_scan_plan`.
 //!
@@ -211,6 +212,14 @@ struct IndexOpt {
     tree_height: f64,
     /// `indrestrictinfo`.
     restrict: Vec<Expr>,
+    /// A GIN index (bitmap scans only): its metapage counters and each
+    /// column's opclass support (for extractQuery).
+    gin: Option<GinPlan>,
+}
+
+struct GinPlan {
+    stats: storage::gin::Meta,
+    ops: Vec<Option<Box<dyn types::gin::GinOpclass>>>,
 }
 
 impl IndexOpt {
@@ -688,12 +697,24 @@ impl Rel<'_, '_> {
         let mut out = Vec::new();
         for id in ids {
             let Some(ind) = cat.index(id) else { continue };
-            if !ind.indisvalid || cat.rel(id).is_none_or(|c| c.relam != BTREE_AM_OID) {
+            let is_gin = cat
+                .rel(id)
+                .is_some_and(|c| c.relam == crate::ginutil::GIN_AM_OID);
+            if !ind.indisvalid
+                || cat
+                    .rel(id)
+                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin)
+            {
                 continue;
             }
             // Opclasses the storage layer can't compare yet.
-            let Ok(bt) = cat.btree(env.cluster, id) else {
-                continue;
+            let bt = if is_gin {
+                None
+            } else {
+                let Ok(bt) = cat.btree(env.cluster, id) else {
+                    continue;
+                };
+                Some(bt)
             };
             let nkey = ind.indnkeyatts as usize;
             let mut opfamily = Vec::new();
@@ -735,7 +756,37 @@ impl Rel<'_, '_> {
                     self.partial_index_tuples(id, ipages).min(self.tuples),
                 )
             };
-            let tree_height = storage::nbtree::scan::tree_height(env.cluster, &bt)? as f64;
+            let tree_height = match &bt {
+                Some(bt) => storage::nbtree::scan::tree_height(env.cluster, bt)? as f64,
+                None => 0.0,
+            };
+            let gin = if is_gin {
+                let gix = storage::gin::GinIndex {
+                    loc: cat.locator(env.cluster, id)?,
+                    name: cat.rel(id).map_or(String::new(), |r| r.relname.clone()),
+                    keys: Vec::new(),
+                    cmp: Vec::new(),
+                };
+                let cols = cat.columns(id);
+                Some(GinPlan {
+                    stats: storage::gin::stats(env.cluster, &gix)?,
+                    ops: (0..nkey)
+                        .map(|i| {
+                            let kt = cols.get(i).map_or(0, |a| a.atttypid);
+                            crate::ginutil::column_opclass(
+                                cat,
+                                ind.indclass[i],
+                                kt,
+                                crate::ginutil::trgm_limits(None),
+                            )
+                            .ok()
+                            .map(|x| x.0)
+                        })
+                        .collect(),
+                })
+            } else {
+                None
+            };
             let pred_ok = !pred.is_empty() && implied_by_list(cat, &pred, &self.r.quals);
             let restrict = if pred.is_empty() || self.r.is_target {
                 self.r.quals.clone()
@@ -766,6 +817,7 @@ impl Rel<'_, '_> {
                 tuples,
                 tree_height,
                 restrict,
+                gin,
             });
         }
         Ok(out)
@@ -867,6 +919,11 @@ impl Rel<'_, '_> {
     /// `match_clause_to_indexcol`.
     fn match_clause_to_col(&self, ix: &IndexOpt, col: usize, clause: &Expr) -> Option<IClause> {
         let fam = ix.opfamily[col];
+        // GIN: operator clauses only (no amsearcharray, amsearchnulls)
+        let gin = ix.gin.is_some();
+        if gin && !matches!(clause, Expr::Op(_)) {
+            return None;
+        }
         if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
             && let Some(c) = self.match_boolean(ix, col, clause)
         {
@@ -1049,6 +1106,9 @@ impl Rel<'_, '_> {
     /// `build_index_pathkeys`.
     fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
         let mut out: Vec<PathKey> = Vec::new();
+        if ix.gin.is_some() {
+            return out;
+        }
         for col in 0..ix.nkeycolumns {
             let pk = PathKey {
                 expr: strip(&ix.col_expr(self.r.rti, self.cat, self.r.relid, col)).clone(),
@@ -1096,7 +1156,7 @@ impl Rel<'_, '_> {
 
     /// `check_index_only`.
     fn check_index_only(&self, ix: &IndexOpt) -> bool {
-        if !self.en.indexonlyscan {
+        if !self.en.indexonlyscan || ix.gin.is_some() {
             return false;
         }
         let mut used: BTreeSet<i16> = self.r.reltarget.clone();
@@ -1161,6 +1221,10 @@ impl Rel<'_, '_> {
                 let ip = Rc::new(ip);
                 if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
                     bitindexpaths.push(Bitmap::Index(ip.clone()));
+                }
+                // amhasgettuple
+                if ix.gin.is_some() {
+                    continue;
                 }
                 self.add_path(
                     paths,
@@ -1390,7 +1454,11 @@ impl Rel<'_, '_> {
     ) -> IndexPath {
         let ix = &self.indexes[ixno];
         let cp = &self.cp;
-        let (istartup, itotal, isel) = self.btcostestimate(ix, &clauses);
+        let (istartup, itotal, isel) = if ix.gin.is_some() {
+            self.gincostestimate(ix, &clauses)
+        } else {
+            self.btcostestimate(ix, &clauses)
+        };
         let tuples_fetched = clamp_row_est(isel * self.tuples);
         let mut pages_fetched = index_pages_fetched(
             tuples_fetched,
@@ -1580,6 +1648,142 @@ impl Rel<'_, '_> {
         let d = (ix.tree_height + 1.0) * PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
         startup += d;
         total += num_sa_scans * d;
+        (startup, total, isel)
+    }
+
+    /// `gincostestimate`: (startup, total, selectivity) of a GIN bitmap
+    /// index scan.
+    fn gincostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let g = ix.gin.as_ref().unwrap();
+        let st = &g.stats;
+        let mut num_pages = ix.pages;
+        let num_tuples = ix.tuples;
+        let pending = if (st.n_pending_pages as f64) < num_pages {
+            st.n_pending_pages as f64
+        } else {
+            0.0
+        };
+        let (entry_pages, data_pages, mut num_entries);
+        if num_pages > 0.0
+            && st.n_total_pages as f64 <= num_pages
+            && st.n_total_pages as f64 > num_pages / 4.0
+            && st.n_entry_pages > 0
+            && st.n_entries > 0
+        {
+            let scale = num_pages / st.n_total_pages as f64;
+            let e = (st.n_entry_pages as f64 * scale).ceil();
+            let d = (st.n_data_pages as f64 * scale).ceil();
+            num_entries = (st.n_entries as f64 * scale).ceil();
+            entry_pages = e.min(num_pages - pending);
+            data_pages = d.min(num_pages - pending - entry_pages);
+        } else {
+            num_pages = num_pages.max(10.0);
+            entry_pages = ((num_pages - pending) * 0.90).floor();
+            data_pages = num_pages - pending - entry_pages;
+            num_entries = (entry_pages * 100.0).floor();
+        }
+        if num_entries < 1.0 {
+            num_entries = 1.0;
+        }
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let mut sel_quals = self.pred_extra(ix, &quals);
+        sel_quals.extend(quals.iter().copied());
+        let isel = self.selectivity(&sel_quals);
+        // GinQualCounts
+        let n = ix.nkeycolumns;
+        let (mut full, mut normal) = (vec![false; n], vec![false; n]);
+        let (mut partial, mut exact, mut search) = (0.0f64, 0.0f64, 0.0f64);
+        for c in clauses {
+            for q in &c.quals {
+                let Expr::Op(o) = q else { continue };
+                let operand = strip(&o.args[1]);
+                let Expr::Const(k) = operand else {
+                    exact += 1.0;
+                    search += 1.0;
+                    continue;
+                };
+                let Some(v) = &k.value else {
+                    return (0.0, 0.0, 0.0);
+                };
+                let strategy = self
+                    .cat
+                    .amops_of(o.opno)
+                    .find(|a| a.amopfamily == ix.opfamily[c.col])
+                    .map_or(0, |a| a.amopstrategy as u16);
+                let Some(Ok(gq)) = g.ops[c.col]
+                    .as_ref()
+                    .map(|op| op.extract_query(v, strategy))
+                else {
+                    exact += 1.0;
+                    search += 1.0;
+                    continue;
+                };
+                if gq.entries.is_empty() && gq.search_mode == types::gin::SEARCH_MODE_DEFAULT {
+                    return (0.0, 0.0, 0.0);
+                }
+                for i in 0..gq.entries.len() {
+                    if gq.partial.get(i).copied().unwrap_or(false) {
+                        partial += 100.0;
+                    } else {
+                        exact += 1.0;
+                    }
+                    search += 1.0;
+                }
+                match gq.search_mode {
+                    types::gin::SEARCH_MODE_DEFAULT => normal[c.col] = true,
+                    types::gin::SEARCH_MODE_INCLUDE_EMPTY => {
+                        normal[c.col] = true;
+                        exact += 1.0;
+                        search += 1.0;
+                    }
+                    _ => full[c.col] = true,
+                }
+            }
+        }
+        let full_scan = (0..n).any(|i| full[i] && !normal[i]);
+        if full_scan || quals.is_empty() {
+            partial = 0.0;
+            exact = num_entries;
+            search = num_entries;
+        }
+        let pcm = PAGE_CPU_MULTIPLIER * cp.cpu_operator_cost;
+        let mut entry_fetched = pending;
+        entry_fetched += (search * entry_pages.powf(0.15).round_ties_even()).ceil();
+        let partial_scale = (partial / num_entries).min(1.0);
+        entry_fetched += (entry_pages * partial_scale).ceil();
+        let mut data_fetched = (data_pages * partial_scale).ceil();
+        let (mut startup, mut total) = (0.0, 0.0);
+        if num_entries > 1.0 {
+            let descent = (num_entries.ln() / 2f64.ln()).ceil() * cp.cpu_operator_cost;
+            startup += descent * search;
+            total += descent * search;
+        }
+        startup += entry_fetched * pcm;
+        total += entry_fetched * pcm;
+        startup += pcm * data_fetched;
+        startup += (entry_fetched + data_fetched) * cp.random_page_cost;
+        data_fetched = (data_pages * exact / num_entries).ceil();
+        let by_sel = (isel * (num_tuples / (storage::BLCKSZ / 3) as f64)).ceil();
+        if by_sel > data_fetched {
+            data_fetched = by_sel;
+        }
+        startup += pcm * search;
+        total += data_fetched * pcm;
+        total += startup + data_fetched * cp.random_page_cost;
+        // index_other_operands_eval_cost
+        let mut arg_cost = 0.0;
+        for q in &quals {
+            if let Expr::Op(o) = q {
+                let c = self.qual_cost([&o.args[1]]);
+                arg_cost += c.startup + c.per_tuple;
+            }
+        }
+        let op_cost = cp.cpu_operator_cost * quals.len() as f64;
+        startup += arg_cost;
+        total += arg_cost;
+        total += search * op_cost;
+        total += num_tuples * isel * cp.cpu_index_tuple_cost;
         (startup, total, isel)
     }
 

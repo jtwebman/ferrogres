@@ -49,6 +49,8 @@ pub struct IndexColumn {
 pub struct CreateIndex {
     pub name: String,
     pub heap: Oid,
+    /// The access method (`relam`).
+    pub am: Oid,
     pub columns: Vec<IndexColumn>,
     pub nkeyatts: usize,
     pub unique: bool,
@@ -110,7 +112,7 @@ impl CatalogSnapshot {
             namespace: heap.relnamespace,
             reltype: 0,
             owner: heap.relowner,
-            am: BTREE_AM,
+            am: def.am,
             pages: 0,
             tuples: 0.0,
             toastrelid: 0,
