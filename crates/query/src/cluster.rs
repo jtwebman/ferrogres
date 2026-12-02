@@ -4,7 +4,10 @@
 //! The visible rows are copied, in index order for CLUSTER and REPACK USING
 //! INDEX and in heap order otherwise, into a new relfilenode (and a new
 //! TOAST table) by the same catalog machinery as ALTER TABLE's rewrite;
-//! then the indexes are rebuilt.
+//! then the indexes are rebuilt. A system catalog keeps its TOAST table
+//! (new files for it and its index); a mapped one (pg_class, the shared
+//! catalogs...) gets its new file through `pg_filenode.map` at commit
+//! (`CatalogSnapshot::rewrite_table`).
 // ponytail: only what the current snapshot sees is copied (stock keeps
 // recently dead versions for older snapshots); no VERBOSE report (its
 // plan and CPU numbers can't match); everything of a multi-table command
@@ -305,13 +308,6 @@ fn cluster_rel(
     if rel.relkind == b'm' && !rel.relispopulated {
         return Ok(None);
     }
-    // ponytail: system catalogs are never rewritten (stock is silent too).
-    // Mapped catalogs like pg_class need pg_filenode.map updates and every
-    // catalog reader reopening by relfilenode; until then a rewrite of
-    // pg_class left readers on the old file (P1-119).
-    if relid < 16384 {
-        return Ok(None);
-    }
     rebuild_relation(ctx, cat, relid, index).map(Some)
 }
 
@@ -335,10 +331,34 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             .collect())
     };
     let mut rows = Vec::new();
-    if index == 0 {
+    // ponytail: catalog indexes miss our own catalog writes (P2-4c), so a
+    // catalog's rows are sorted on the index's key columns instead.
+    let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
+    if index == 0 || catalog {
         for t in x.scan(loc, &snap)? {
             crate::indexcmds::ctx_check_cancel(ctx)?;
             rows.push(row(&t?)?);
+        }
+        if index != 0 {
+            let bt = cat.btree(c, index)?;
+            let cols = &cat.index(index).unwrap().indkey;
+            let mut err = None;
+            rows.sort_by(|a: &Row, b: &Row| {
+                for (k, &col) in bt.keys.iter().zip(cols) {
+                    let i = col as usize - 1;
+                    match storage::nbtree::sort_cmp(k, a[i].as_ref(), b[i].as_ref()) {
+                        Ok(0) => {}
+                        Ok(r) => return r.cmp(&0),
+                        Err(e) => {
+                            err.get_or_insert(e);
+                        }
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
         }
     } else {
         let bt = cat.btree(c, index)?;

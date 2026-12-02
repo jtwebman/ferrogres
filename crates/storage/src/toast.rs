@@ -64,29 +64,42 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
     // Not `Cluster::scan`: the heap may be created by a transaction still
     // in progress, whose pg_class row isn't committed. Take rows whose
     // inserter isn't aborted and whose deleter hasn't committed; the last
-    // such version wins (the newest, if our own xact updated it).
+    // such version wins (the newest, if our own xact updated it). A
+    // rewrite of pg_class not committed yet has its rows in its new file
+    // only: that comes last.
     // ponytail: no snapshot (the scan can't see the caller's); fine while
     // nothing rewrites a TOAST table under an open reader.
+    let mut locs = vec![loc];
+    for n in c.pending_files_of(Some(db), bootstrap::PG_CLASS) {
+        locs.push(RelFileLocator { rel: n, ..loc });
+    }
     let mut found = None;
-    for t in HeapScan::new(c, loc, Vis::Toast)? {
-        let t = t?;
-        let dead = t.xmax != INVALID_XID
-            && t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI) == 0
-            && !xmax_locked_only(t.infomask)
-            && c.xid_did_commit(t.xmax)?;
-        if dead {
-            continue;
-        }
-        let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
-        if v[0].as_ref().map(|d| d.as_oid()) == Some(toastrelid) {
-            found = Some(v);
+    for l in locs {
+        for t in HeapScan::new(c, l, Vis::Toast)? {
+            let t = t?;
+            let dead = t.xmax != INVALID_XID
+                && t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI) == 0
+                && !xmax_locked_only(t.infomask)
+                && c.xid_did_commit(t.xmax)?;
+            if dead {
+                continue;
+            }
+            let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
+            if v[0].as_ref().map(|d| d.as_oid()) == Some(toastrelid) {
+                found = Some(v);
+            }
         }
     }
     if let Some(v) = found {
         let get = |i: usize| v[i].as_ref().ok_or_else(nested);
         let name = types::nameout(get(name_i)?.as_bytes());
         let shared = get(shared_i)?.as_bool();
-        let mut loc = c.locator(
+        // A heap in a file a transaction mapped is read by that
+        // transaction: its map changes count.
+        let xid = c.pending_relmap_owner(&heap).map_or(0, |o| o.0);
+        let mut loc = locate(
+            c,
+            xid,
             (!shared).then_some(db),
             toastrelid,
             &name,
@@ -102,6 +115,28 @@ fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> 
         sqlstate::INTERNAL_ERROR,
         "could not open relation with OID %u", toastrelid
     ))
+}
+
+/// `Cluster::locator` with transaction `xid`'s own relation map changes
+/// (0: none).
+fn locate(
+    c: &Cluster,
+    xid: crate::TransactionId,
+    db: Option<Db>,
+    relid: Oid,
+    name: &str,
+    filenode: Oid,
+    spc: Oid,
+) -> Result<RelFileLocator> {
+    let node = match filenode {
+        0 => c.pending_relmap(xid, relid).unwrap_or(0),
+        n => n,
+    };
+    c.locator(db, relid, name, node, spc)
+}
+
+fn my_xid(x: &Transaction) -> crate::TransactionId {
+    x.top_xid_if_any().unwrap_or(0)
 }
 
 fn nested() -> PgError {
@@ -344,7 +379,15 @@ fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
         col("reltoastrelid"),
     ];
     let n = idx.into_iter().max().unwrap() + 1;
-    let loc = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
+    let loc = locate(
+        c,
+        my_xid(x),
+        Some(db),
+        bootstrap::PG_CLASS,
+        "pg_class",
+        0,
+        0,
+    )?;
     let snap = x.snapshot();
     let mut rows = Vec::new();
     for t in x.scan(loc, &snap)? {
@@ -365,8 +408,15 @@ fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
     Ok(rows)
 }
 
-fn locator_of(c: &Cluster, db: Db, r: &ClassRow, backend: Option<u32>) -> Result<RelFileLocator> {
-    let mut loc = c.locator(
+fn locator_of(
+    x: &Transaction,
+    db: Db,
+    r: &ClassRow,
+    backend: Option<u32>,
+) -> Result<RelFileLocator> {
+    let mut loc = locate(
+        x.cluster(),
+        my_xid(x),
         (!r.shared).then_some(db),
         r.oid,
         &r.name,
@@ -389,7 +439,7 @@ struct ToastRelAndIndex {
 /// The TOAST table `toast` of `rows` and its index (named
 /// `<toast>_index`, in the same namespace).
 fn toast_and_index(
-    c: &Cluster,
+    x: &Transaction,
     db: Db,
     rows: &[ClassRow],
     toast: &ClassRow,
@@ -416,10 +466,10 @@ fn toast_and_index(
         nulls_first: false,
     };
     Ok(Some(ToastRelAndIndex {
-        toast: locator_of(c, db, toast, backend)?,
+        toast: locator_of(x, db, toast, backend)?,
         toastrelid: toast.oid,
         index: BtIndex {
-            loc: locator_of(c, db, index, backend)?,
+            loc: locator_of(x, db, index, backend)?,
             name: index_name,
             heap_name: toast.name.clone(),
             atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
@@ -453,13 +503,13 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
     let db = db_of(rel);
     let rows = class_rows(x, db)?;
     // Mapped catalogs have relfilenode 0 in pg_class: find them through
-    // the relation map.
-    let mapped = c
-        .relmap((rel.db != 0).then_some(db))?
-        .0
-        .iter()
-        .find(|m| m.1 == rel.rel)
-        .map(|m| m.0);
+    // the relation map (a new file of theirs through our pending change).
+    let mapped = match c.pending_relmap_owner(&rel) {
+        Some((_, relid)) => Some(relid),
+        None => (c.relmap((rel.db != 0).then_some(db))?.0.iter())
+            .find(|m| m.1 == rel.rel)
+            .map(|m| m.0),
+    };
     let Some(heap) = rows.iter().find(|r| match mapped {
         Some(oid) => r.oid == oid && r.filenode == 0,
         None => r.filenode == rel.rel && r.shared == (rel.db == 0),
@@ -469,7 +519,7 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
     let Some(toast) = rows.iter().find(|r| r.oid == heap.toastrelid) else {
         return Ok(None);
     };
-    let Some(t) = toast_and_index(c, db, &rows, toast, rel.backend)? else {
+    let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
         return Ok(None);
     };
 
@@ -479,7 +529,15 @@ fn target(x: &Transaction, rel: RelFileLocator, ncols: usize) -> Result<Option<T
     let acol = |name: &str| adesc.iter().position(|a| a.name == name).unwrap();
     let (rel_i, num_i, comp_i) = (acol("attrelid"), acol("attnum"), acol("attcompression"));
     let n = rel_i.max(num_i).max(comp_i) + 1;
-    let aloc = c.locator(Some(db), bootstrap::PG_ATTRIBUTE, "pg_attribute", 0, 0)?;
+    let aloc = locate(
+        c,
+        my_xid(x),
+        Some(db),
+        bootstrap::PG_ATTRIBUTE,
+        "pg_attribute",
+        0,
+        0,
+    )?;
     let snap = x.snapshot();
     let mut compression = vec![0u8; ncols];
     for tup in x.scan(aloc, &snap)? {
@@ -827,7 +885,7 @@ pub(crate) fn delete_values(x: &Transaction, rel: RelFileLocator, ptrs: &[Extern
         let Some(toast) = rows.iter().find(|r| r.oid == p.toastrelid) else {
             continue;
         };
-        let Some(t) = toast_and_index(c, db, &rows, toast, rel.backend)? else {
+        let Some(t) = toast_and_index(x, db, &rows, toast, rel.backend)? else {
             continue;
         };
         let tids: Vec<Tid> = BtScan::new(c, &t.index, vec![chunk_id_key(p.valueid)], false)

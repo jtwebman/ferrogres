@@ -40,7 +40,8 @@
 //! pool lock goes ([`bufmgr`]): heap insert/update/delete, btree inserts,
 //! splits and new roots with their own records, everything else (GIN,
 //! GiST, sequences, index builds, table copies) as `XLOG_FPI` images; plus
-//! commit/abort, smgr create/truncate, database create/drop, `CLOG_ZEROPAGE`
+//! commit/abort, smgr create/truncate, database create/drop, relation map
+//! updates ([`relmap`]), `CLOG_ZEROPAGE`
 //! and `XLOG_NEXTOID` records. Commits flush the WAL. Modified pages and
 //! `pg_xact` stay in memory until a checkpoint ([`Cluster::checkpoint`],
 //! [`Cluster::shutdown`]) writes them. If the process dies, crash recovery
@@ -113,6 +114,10 @@ pub struct Cluster {
     pub(crate) transam: xact::Transam,
     /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
     pub(crate) checkpointing: std::sync::Mutex<()>,
+    /// Relation map changes of running transactions ([`relmap`]).
+    pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
+    /// One map file writer at a time (`RelationMappingLock`).
+    pub(crate) relmap_write: std::sync::Mutex<()>,
 }
 
 impl Cluster {
@@ -130,6 +135,8 @@ impl Cluster {
             subtrans: Default::default(),
             transam,
             checkpointing: Default::default(),
+            relmap_pending: Default::default(),
+            relmap_write: Default::default(),
         })
     }
 

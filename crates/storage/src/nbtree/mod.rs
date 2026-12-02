@@ -521,7 +521,7 @@ pub(crate) fn call_cmp(k: &KeyCol, a: &Datum, b: &Datum) -> Result<i32> {
 }
 
 /// `ApplySortComparator` for one key column.
-pub(crate) fn sort_cmp(k: &KeyCol, a: Option<&Datum>, b: Option<&Datum>) -> Result<i32> {
+pub fn sort_cmp(k: &KeyCol, a: Option<&Datum>, b: Option<&Datum>) -> Result<i32> {
     Ok(match (a, b) {
         (None, None) => 0,
         (None, Some(_)) => {

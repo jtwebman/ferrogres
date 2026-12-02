@@ -199,6 +199,25 @@ impl Smgr {
         Ok(())
     }
 
+    /// Replace the small file `path` by `buf`, crash-safely: write and
+    /// fsync `tmp`, then `durable_rename` it over `path` (fd.c).
+    pub fn replace_file(&self, tmp: &str, path: &str, buf: &[u8]) -> Result<()> {
+        let f = File::create(self.root.join(tmp)).map_err(|e| open_error(tmp, &e))?;
+        (&f).write_all(buf).map_err(|e| write_error(tmp, &e))?;
+        crate::fsync::fsync_file(&f).map_err(|e| fsync_error(tmp, &e))?;
+        std::fs::rename(self.root.join(tmp), self.root.join(path)).map_err(|e| {
+            let (code, m) = file_error(&e);
+            error!(
+                code,
+                "could not rename file \"%s\" to \"%s\": %m", tmp, path, m
+            )
+        })?;
+        let dir = std::path::Path::new(path)
+            .parent()
+            .map_or("", |d| d.to_str().unwrap_or(""));
+        self.sync(dir)
+    }
+
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
         match File::open(self.root.join(path)) {
