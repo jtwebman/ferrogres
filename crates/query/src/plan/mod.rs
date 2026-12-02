@@ -1333,6 +1333,75 @@ pub(crate) fn securely_promotable(cat: &CatalogSnapshot, sec: &[Expr], e: &Expr)
     security_level(sec, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
+/// `set_subquery_pathlist`'s qual pushdown for a security barrier
+/// subquery `sub` (range table entry `rti`): the quals of `qual` that are
+/// safe to run inside it (`qual_is_pushdown_safe` with `unsafeLeaky`: no
+/// leaky function sees its columns) become its WHERE quals; the others
+/// stay on the Subquery Scan.
+///
+/// ponytail: only barrier subqueries without grouping, set operations,
+/// LIMIT, DISTINCT or window functions; other subqueries keep every qual
+/// above (P1-67).
+fn push_into_barrier(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    sub: &Query,
+    qual: Vec<Expr>,
+) -> (Query, Vec<Expr>) {
+    let mut sub = sub.clone();
+    if sub.set_operations.is_some()
+        || sub.has_aggs
+        || !sub.group_clause.is_empty()
+        || !sub.grouping_sets.is_empty()
+        || sub.having_qual.is_some()
+        || sub.limit_count.is_some()
+        || sub.limit_offset.is_some()
+        || !sub.distinct_clause.is_empty()
+        || sub.has_window_funcs
+    {
+        return (sub, qual);
+    }
+    let col = |a: i16| {
+        (a > 0)
+            .then(|| sub.target_list.get(a as usize - 1))
+            .flatten()
+            .filter(|t| !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v'))
+    };
+    let mut above = Vec::new();
+    for c in qual {
+        let vars = c.vars();
+        let safe = !has_subplan(&c)
+            && !matches!(&c, Expr::SubLink(_))
+            && !has_sublink(&c)
+            && !clauses::contain_leaked_vars(cat, &c)
+            && vars
+                .iter()
+                .all(|v| v.varno == rti && v.varlevelsup == 0 && col(v.varattno).is_some());
+        if !safe {
+            above.push(c);
+            continue;
+        }
+        let mut c = c;
+        crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
+            (d == 0 && v.varno == rti && v.varlevelsup == 0)
+                .then(|| sub.target_list[v.varattno as usize - 1].expr.clone())
+        });
+        sub.jointree.quals = Some(match sub.jointree.quals.take() {
+            None => c,
+            Some(w) => Expr::Bool(BoolExpr {
+                boolop: BoolExprType::And,
+                args: vec![w, c],
+                location: Loc(-1),
+            }),
+        });
+    }
+    (sub, above)
+}
+
+fn has_sublink(e: &Expr) -> bool {
+    matches!(e, Expr::SubLink(_)) || e.children().into_iter().any(has_sublink)
+}
+
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
 fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     match e {
@@ -2591,7 +2660,12 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let (child, pp, level) = plan_child(self.g, sub)?;
+                    let (sub, qual) = if self.q.rte(rti).security_barrier {
+                        push_into_barrier(self.cat, rti, sub, qual)
+                    } else {
+                        ((**sub).clone(), qual)
+                    };
+                    let (child, pp, level) = plan_child(self.g, &sub)?;
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
