@@ -507,7 +507,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` COPY statements (not blocked by other features) match stock.
 
 ### P1-65 triggers (CREATE TRIGGER + PL/pgSQL trigger functions)
-- status: doing (slice 2: transition tables + event triggers, agent p1-triggers2)
+- status: doing (slices 1+2 done; slice 3: event triggers, agent p1-eventtrig; left after: FKs on partitioned tables (P1-89), deferred unique (P1-81), Named Tuplestore Scan EXPLAIN, whole-row WHEN remap on clones)
 - deps: P1-55
 - owns: crates/catalog (pg_trigger), crates/query (trigger firing in ModifyTable, `trigger.c`), crates/plpgsql (trigger entry, NEW/OLD/TG_*)
 - do: CREATE/DROP/ALTER TRIGGER, BEFORE/AFTER/INSTEAD OF, ROW/STATEMENT, WHEN, transition tables, constraint triggers later with FKs; PL/pgSQL trigger functions; event triggers separate. (CREATE TRIGGER ~251 errors across the suite.)
@@ -953,6 +953,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-65 slice 2: transition tables (per-statement capture for INSERT/UPDATE/DELETE/MERGE/ON CONFLICT/COPY incl. partition/child rows mapped to root and cross-partition UPDATE; ENRs visible to PL/pgSQL; stock's inheritance/ATTACH checks), row triggers on partitioned tables cloned to partitions (tgparentid, deps, WHEN/UPDATE OF remap; ATTACH/CREATE … PARTITION OF/DETACH; ENABLE/DISABLE/RENAME recurse), UPDATE OF triggers fire on inheritance/partitioned updates, wCTEs + main statement share one AFTER queue, COPY context on trigger notices. `triggers2` stock test (trigger_transition.sql + trigger_partitioned.sql) 0 diffs.
 - P1-111 multi-column UPDATE SET (a,b) = (SELECT …)/ROW()/(x,y) incl. ON CONFLICT/MERGE/rules/views (MULTIEXPR; EXPLAIN + ruleutils like stock), recursive CTE SEARCH/CYCLE (`query/searchcycle.rs`, stored + viewdef; record[] eq/cmp/hash), RETURNING system columns, self-ref FK on first temp table, unused subquery outputs pruned before folding. `tests/sql/multiassign.sql` 116 stmts 0 diffs.
 - P1-110 foreign data: CREATE/ALTER/DROP FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE (all OPTIONS forms, RENAME, OWNER, partitions/inheritance), postgresql_fdw_validator, GRANT/REVOKE + USAGE checks + has_server/fdw_privilege, DROP/REASSIGN OWNED, COMMENT, pg_user_mappings, information_schema foreign_* (pg_options_to_table), handler-less scans/DML error like stock. Also: ALTER COLUMN TYPE / DROP NOT NULL recurse to children, owned sequences move with SET SCHEMA, planner errors deferred to Bind in extended protocol. Full upstream `foreign_data.sql` matches stock (`foreign_data` + `foreign_data_psql` tests).
 - P1-109 RETURNING other tables' columns in UPDATE … FROM / DELETE … USING (+ rule actions, joinview); stock-shaped UPDATE/DELETE target lists (SET values, ctid, other tables' ctids) and EXPLAIN VERBOSE for single-table/inheritance targets; data-modifying WITH (INSERT/UPDATE/DELETE/MERGE … RETURNING in CTEs, stock errors, run-once even if unreferenced, shared snapshot, UPDATE/DELETE accept WITH; CTE AFTER triggers fire at CTE end — `ponytail:`). `tests/sql/returning_from.sql` 159 + `with_dml.sql` 164 stmts 0 diffs. UPDATE OF triggers on virtual generated cols fire only when a dependency changes.
