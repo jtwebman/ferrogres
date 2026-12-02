@@ -509,6 +509,60 @@ impl Cx<'_> {
     }
 
     /// `make_fn_arguments`: coerce each argument to its declared type.
+    /// `unify_hypothetical_args`: each hypothetical direct argument and its
+    /// aggregated argument coerced to a common type where declared `any`;
+    /// the argument types after.
+    fn unify_hypothetical_args(
+        &self,
+        fargs: &mut [Expr],
+        declared: &[Oid],
+        naggregated: usize,
+    ) -> Result<Vec<Oid>> {
+        let ndirect = fargs.len() - naggregated;
+        let Some(nonhyp) = ndirect.checked_sub(naggregated) else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "incorrect number of arguments to hypothetical-set aggregate"
+            ));
+        };
+        for h in nonhyp..ndirect {
+            let a = ndirect + (h - nonhyp);
+            if declared[h] != declared[a] {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "hypothetical-set aggregate has inconsistent declared argument types"
+                ));
+            }
+            if declared[h] != ANY {
+                continue;
+            }
+            let t = self.select_common_type(&[&fargs[a], &fargs[h]], Some("WITHIN GROUP"))?;
+            // select_common_typmod
+            let typmod = if fargs[a].typ() == t
+                && fargs[h].typ() == t
+                && fargs[a].typmod() == fargs[h].typmod()
+            {
+                fargs[a].typmod()
+            } else {
+                -1
+            };
+            for i in [h, a] {
+                let e = fargs[i].clone();
+                let from = e.typ();
+                fargs[i] = self.coerce_type(
+                    e,
+                    from,
+                    t,
+                    typmod,
+                    CoercionContext::Implicit,
+                    CoercionForm::ImplicitCast,
+                    -1,
+                )?;
+            }
+        }
+        Ok(fargs.iter().map(Expr::typ).collect())
+    }
+
     fn make_fn_arguments(&self, args: &mut [Expr], actual: &[Oid], declared: &[Oid]) -> Result<()> {
         for (i, a) in args.iter_mut().enumerate() {
             if actual[i] != declared[i] {
@@ -908,6 +962,7 @@ impl Cx<'_> {
             }
         }
         let mut aggkind = 0;
+        let mut hyp_actual = None;
         if kind == b'a' {
             let a = self.cat.aggregate(funcid).ok_or_else(|| {
                 error!(
@@ -931,9 +986,78 @@ impl Cx<'_> {
                         nl()
                     )));
                 }
-                return Err(pos(not_supported("ordered-set aggregates")));
-            }
-            if fc.agg_within_group {
+                // The lookup didn't know which arguments are direct ones.
+                let naggregated = fc.agg_order.len();
+                let ndirect = fargs.len() - naggregated;
+                let cat_direct = a.aggnumdirectargs as usize;
+                let wrong = |e: PgError| {
+                    pos(error!(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        "function %s does not exist",
+                        sig()
+                    ))
+                    .hint(e.message.id, e.message.args)
+                };
+                let pronargs = if nvargs > 1 {
+                    fargs.len() - (nvargs - 1)
+                } else {
+                    fargs.len()
+                };
+                let requires = |n: usize, got: usize| {
+                    if n == 1 {
+                        error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "There is an ordered-set aggregate %s, but it requires %d direct argument, not %d.",
+                            nl(),
+                            n as i32,
+                            got as i32
+                        )
+                    } else {
+                        error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "There is an ordered-set aggregate %s, but it requires %d direct arguments, not %d.",
+                            nl(),
+                            n as i32,
+                            got as i32
+                        )
+                    }
+                };
+                if vatype == 0 || cat_direct < pronargs {
+                    if ndirect != cat_direct {
+                        return Err(wrong(requires(cat_direct, ndirect)));
+                    }
+                } else if aggkind == b'h' {
+                    if nvargs != 2 * naggregated {
+                        return Err(wrong(error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "To use the hypothetical-set aggregate %s, the number of hypothetical direct arguments (here %d) must match the number of ordering columns (here %d).",
+                            nl(),
+                            (nvargs - naggregated) as i32,
+                            naggregated as i32
+                        )));
+                    }
+                } else if nvargs <= naggregated {
+                    return Err(wrong(if cat_direct == 1 {
+                        error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "There is an ordered-set aggregate %s, but it requires at least %d direct argument.",
+                            nl(),
+                            cat_direct as i32
+                        )
+                    } else {
+                        error!(
+                            sqlstate::UNDEFINED_FUNCTION,
+                            "There is an ordered-set aggregate %s, but it requires at least %d direct arguments.",
+                            nl(),
+                            cat_direct as i32
+                        )
+                    }));
+                }
+                if aggkind == b'h' {
+                    hyp_actual =
+                        Some(self.unify_hypothetical_args(&mut fargs, &declared, naggregated)?);
+                }
+            } else if fc.agg_within_group {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "%s is not an ordered-set aggregate, so it cannot have WITHIN GROUP",
@@ -949,7 +1073,7 @@ impl Cx<'_> {
         }
         // The defaults' types count for polymorphism; the defaults
         // themselves are added at execution (expand_function_arguments).
-        let mut actual = actual;
+        let mut actual = hyp_actual.unwrap_or(actual);
         if ndargs > 0 {
             let n = fargs.len();
             let mut params: Vec<usize> = match &argnumbers {
@@ -1054,7 +1178,7 @@ impl Cx<'_> {
             })));
         }
         if kind == b'a' {
-            if fargs.is_empty() && !fc.agg_star {
+            if fargs.is_empty() && !fc.agg_star && !fc.agg_within_group {
                 return Err(pos(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "%s(*) must be used to call a parameterless aggregate function",
@@ -1088,6 +1212,7 @@ impl Cx<'_> {
                 .collect();
             return Ok(Expr::Aggref(Box::new(Aggref {
                 aggfnoid: funcid,
+                aggdirectargs: Vec::new(),
                 aggtype: rettype,
                 aggcollid: 0,
                 inputcollid: 0,

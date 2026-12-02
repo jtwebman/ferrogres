@@ -69,6 +69,8 @@ pub enum Expr {
     SqlValueFunction(SqlValueFunction),
     NextValue(NextValueExpr),
     Aggref(Box<Aggref>),
+    /// `GROUPING(...)`.
+    GroupingFunc(Box<GroupingFunc>),
     WindowFunc(Box<WindowFunc>),
     Param(Param),
     /// A subquery in an expression, as analysis leaves it.
@@ -500,6 +502,28 @@ pub struct MergeSupportFunc {
     pub location: Loc,
 }
 
+/// `GROUPING(args)` (`GroupingFunc`): `refs` are the arguments'
+/// sortgrouprefs (set by parseCheckAggregates); an int4 bitmask of the
+/// arguments not grouped in the current grouping set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupingFunc {
+    pub args: Vec<Expr>,
+    pub refs: Vec<u32>,
+    pub agglevelsup: u32,
+    pub location: Loc,
+}
+
+/// An analyzed grouping set (`GroupingSet`): `Simple` sets hold the
+/// sortgrouprefs of their expressions in `refs`, the others nest sets
+/// in `content`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupingSet {
+    pub kind: parser::ast::GroupingSetKind,
+    pub content: Vec<GroupingSet>,
+    pub refs: Vec<u32>,
+    pub location: Loc,
+}
+
 /// `nextval()` of an identity column's sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextValueExpr {
@@ -514,6 +538,8 @@ pub struct NextValueExpr {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aggref {
     pub aggfnoid: Oid,
+    /// An ordered-set aggregate's direct (per-group) arguments.
+    pub aggdirectargs: Vec<Expr>,
     pub aggtype: Oid,
     pub aggcollid: Oid,
     pub inputcollid: Oid,
@@ -681,6 +707,7 @@ impl Expr {
             Expr::SqlValueFunction(f) => f.typ,
             Expr::NextValue(n) => n.type_id,
             Expr::Aggref(a) => a.aggtype,
+            Expr::GroupingFunc(_) => types::typoid::INT4,
             Expr::WindowFunc(w) => w.wintype,
             Expr::Param(p) => p.paramtype,
             Expr::SubLink(s) => s.typ,
@@ -776,6 +803,7 @@ impl Expr {
             | Expr::NullTest(_)
             | Expr::BooleanTest(_)
             | Expr::NextValue(_)
+            | Expr::GroupingFunc(_)
             | Expr::Row(_)
             | Expr::RowCompare(_) => 0,
             Expr::FieldSelect(f) => f.resultcollid,
@@ -851,6 +879,7 @@ impl Expr {
             Expr::CoerceToDomainValue(c) => c.location.0,
             Expr::SqlValueFunction(f) => f.location.0,
             Expr::Aggref(a) => a.location.0,
+            Expr::GroupingFunc(g) => g.location.0,
             Expr::WindowFunc(w) => w.location.0,
             Expr::Param(p) => p.location.0,
             // exprLocation of a SubLink: the leftmost of it and its testexpr.
@@ -916,7 +945,13 @@ impl Expr {
             Expr::NullTest(n) => vec![&n.arg],
             Expr::BooleanTest(n) => vec![&n.arg],
             Expr::CoerceToDomain(c) => vec![&c.arg],
-            Expr::Aggref(a) => a.args.iter().map(|t| &t.expr).chain(&a.aggfilter).collect(),
+            Expr::Aggref(a) => a
+                .aggdirectargs
+                .iter()
+                .chain(a.args.iter().map(|t| &t.expr))
+                .chain(&a.aggfilter)
+                .collect(),
+            Expr::GroupingFunc(g) => g.args.iter().collect(),
             Expr::WindowFunc(w) => w.args.iter().chain(&w.aggfilter).collect(),
             Expr::JsonConstructor(c) => c.args.iter().chain(&c.func).chain(&c.coercion).collect(),
             Expr::JsonValueExpr(j) => [&j.raw_expr].into_iter().chain(&j.formatted_expr).collect(),
@@ -989,12 +1024,13 @@ impl Expr {
             Expr::CoerceToDomain(c) => vec![&mut c.arg],
             Expr::Aggref(a) => {
                 let a = &mut **a;
-                a.args
+                a.aggdirectargs
                     .iter_mut()
-                    .map(|t| &mut t.expr)
+                    .chain(a.args.iter_mut().map(|t| &mut t.expr))
                     .chain(&mut a.aggfilter)
                     .collect()
             }
+            Expr::GroupingFunc(g) => g.args.iter_mut().collect(),
             Expr::WindowFunc(w) => {
                 let w = &mut **w;
                 w.args.iter_mut().chain(&mut w.aggfilter).collect()
@@ -1304,6 +1340,10 @@ pub struct Query {
     pub target_list: Vec<TargetEntry>,
     pub sort_clause: Vec<SortGroupClause>,
     pub group_clause: Vec<SortGroupClause>,
+    /// GROUPING SETS / ROLLUP / CUBE (`groupingSets`, unexpanded).
+    pub grouping_sets: Vec<GroupingSet>,
+    /// GROUP BY DISTINCT.
+    pub group_distinct: bool,
     pub having_qual: Option<Expr>,
     /// The target list or HAVING has aggregate calls.
     pub has_aggs: bool,
@@ -1533,6 +1573,7 @@ pub fn adjust_levels(e: &mut Expr, delta: i32, min: u32) {
     match e {
         Expr::Var(v) => bump(&mut v.varlevelsup),
         Expr::Aggref(a) => bump(&mut a.agglevelsup),
+        Expr::GroupingFunc(g) => bump(&mut g.agglevelsup),
         Expr::SubLink(s) => adjust_query_levels(&mut s.subselect, delta, min + 1),
         _ => {}
     }
@@ -1579,6 +1620,41 @@ pub struct AggHash {
     pub nbuckets: u32,
     /// `hash_planned_partitions` (EXPLAIN's "Planned Partitions").
     pub partitions: i32,
+}
+
+/// The grouping sets of a [`Plan::Agg`] (`Agg.groupingSets` + `chain`):
+/// one rollup per phase, in EXPLAIN order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggSets {
+    pub rollups: Vec<AggRollup>,
+}
+
+/// One rollup: grouping sets that are prefixes of `keys` (sorted ones:
+/// the first sorted rollup reads the sorted input, the next ones sort
+/// it again), or one hashed set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggRollup {
+    /// The group key columns of the input, in this rollup's order.
+    pub keys: Vec<SortKey>,
+    /// Each set's number of leading `keys`, largest first.
+    pub lens: Vec<usize>,
+    pub hashed: Option<AggHash>,
+    /// Sorts its input again (EXPLAIN's Sort Key).
+    pub sort: bool,
+    pub num_groups: f64,
+}
+
+impl AggSets {
+    /// `AGG_HASHED` / `AGG_MIXED` / `AGG_SORTED` / `AGG_PLAIN` of the top node.
+    pub fn strategy(&self) -> &'static str {
+        let r = &self.rollups;
+        match (r[0].hashed.is_some(), r.len()) {
+            (true, n) if r[1..n].iter().all(|x| x.hashed.is_some()) => "Hashed",
+            (true, _) => "Mixed",
+            _ if r[0].lens[0] == 0 => "Plain",
+            _ => "Sorted",
+        }
+    }
 }
 
 /// `varno` of the columns an [`Plan::Agg`] computes: its group keys
@@ -1811,6 +1887,12 @@ pub enum Plan {
         hashed: Option<AggHash>,
         /// Arguments are over the input row (the first columns of `layout`).
         aggs: Vec<Aggref>,
+        /// GROUPING() calls (after the aggregates in the output, as
+        /// `(AGG_VARNO, -1 - i)`): the group key columns of their arguments.
+        grouping: Vec<Vec<usize>>,
+        /// Grouping sets: then `group` is every group key (each set's
+        /// columns not in it come out NULL) and `hashed` is None.
+        sets: Option<Box<AggSets>>,
         layout: Vec<(usize, i16)>,
         child: Box<Plan>,
     },

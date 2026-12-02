@@ -650,7 +650,10 @@ impl Ece<'_, '_> {
                     Expr::CoerceToDomain(d)
                 }
             }
+            // GROUPING()'s arguments are never evaluated.
+            Expr::GroupingFunc(_) => e,
             Expr::Aggref(mut a) => {
+                a.aggdirectargs = self.fold_all(std::mem::take(&mut a.aggdirectargs))?;
                 for t in &mut a.args {
                     self.fold_mut(&mut t.expr)?;
                 }

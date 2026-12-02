@@ -210,6 +210,14 @@ impl Params {
                 c.per_tuple += self.function_cost(cat, s.opfuncid) * n * 0.5;
             }
             Expr::Aggref(_) | Expr::WindowFunc(_) => return,
+            // GROUPING(), or the Agg output column computing one: cost 1.
+            Expr::GroupingFunc(_) => {
+                c.per_tuple += self.cpu_operator_cost;
+                return;
+            }
+            Expr::Var(v) if v.varno == crate::nodes::AGG_VARNO && v.varattno < 0 => {
+                c.per_tuple += self.cpu_operator_cost
+            }
             Expr::CoerceViaIO(io) => {
                 let tin = cat.typ(io.resulttype).map_or(0, |t| t.typinput);
                 let tout = cat.typ(io.arg.typ()).map_or(0, |t| t.typoutput);
@@ -398,8 +406,20 @@ impl Params {
     /// `entrysize` bytes with `ntrans` transition states.
     pub fn hashagg_buckets(&self, entrysize: usize, ngroups: f64, ntrans: usize) -> u32 {
         let (mem_limit, _, _) = self.hash_agg_set_limits(entrysize, ngroups);
+        self.hashagg_buckets_in(entrysize, ngroups, ntrans, mem_limit)
+    }
+
+    /// [`hashagg_buckets`](Self::hashagg_buckets) within `memory` bytes (one
+    /// of several grouping sets' tables).
+    pub fn hashagg_buckets_in(
+        &self,
+        entrysize: usize,
+        ngroups: f64,
+        ntrans: usize,
+        memory: usize,
+    ) -> u32 {
         // hash_choose_num_buckets
-        let n = ngroups.min(mem_limit as f64 / entrysize as f64 / 2.0);
+        let n = ngroups.min(memory as f64 / entrysize as f64 / 2.0);
         if n.is_nan() || n <= 0.0 {
             return 1;
         }

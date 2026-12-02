@@ -433,14 +433,26 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
             self.expr(w, false);
         }
-        if !q.group_clause.is_empty() {
+        if !q.group_clause.is_empty() || !q.grouping_sets.is_empty() {
             self.keyword(" GROUP BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            if q.group_distinct {
+                self.buf.push_str("DISTINCT ");
+            }
             let save = std::mem::replace(&mut self.in_group_by, true);
-            for (i, g) in q.group_clause.iter().enumerate() {
-                if i > 0 {
-                    self.buf.push_str(", ");
+            if q.grouping_sets.is_empty() {
+                for (i, g) in q.group_clause.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.sortgroupclause(g.tle_sort_group_ref, &q.target_list, false);
                 }
-                self.sortgroupclause(g.tle_sort_group_ref, &q.target_list, false);
+            } else {
+                for (i, g) in q.grouping_sets.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.grouping_set(g, &q.target_list, true);
+                }
             }
             self.in_group_by = save;
         }
@@ -585,6 +597,44 @@ impl<'a, 'b> Dp<'a, 'b> {
         if need_paren {
             self.keyword(")", 0, 0, 0);
         }
+    }
+
+    /// `get_rule_groupingset`.
+    fn grouping_set(&mut self, g: &GroupingSet, tlist: &[TargetEntry], omit_parens: bool) {
+        use parser::ast::GroupingSetKind as K;
+        let open = match g.kind {
+            K::Empty => {
+                self.buf.push_str("()");
+                return;
+            }
+            K::Simple => {
+                let parens = !omit_parens || g.refs.len() != 1;
+                if parens {
+                    self.buf.push('(');
+                }
+                for (i, &r) in g.refs.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.sortgroupclause(r, tlist, false);
+                }
+                if parens {
+                    self.buf.push(')');
+                }
+                return;
+            }
+            K::Rollup => "ROLLUP(",
+            K::Cube => "CUBE(",
+            K::Sets => "GROUPING SETS (",
+        };
+        self.buf.push_str(open);
+        for (i, c) in g.content.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.grouping_set(c, tlist, g.kind != K::Sets);
+        }
+        self.buf.push(')');
     }
 
     /// `get_rule_sortgroupclause`; returns the entry's expression.
@@ -986,7 +1036,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                 "DISTINCT "
             }
         );
-        if a.aggstar {
+        if a.aggkind != b'n' {
+            self.list(&a.aggdirectargs);
+            self.buf.push_str(") WITHIN GROUP (ORDER BY ");
+            self.orderby(&a.aggorder, &a.args, false);
+        } else if a.aggstar {
             self.buf.push('*');
         } else {
             for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
@@ -1003,7 +1057,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.expr(&tle.expr, true);
             }
         }
-        if !a.aggorder.is_empty() {
+        if !a.aggorder.is_empty() && a.aggkind == b'n' {
             self.buf.push_str(" ORDER BY ");
             self.orderby(&a.aggorder, &a.args, false);
         }

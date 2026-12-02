@@ -834,7 +834,7 @@ impl<'a> Reader<'a> {
                 let inputcollid = self.oid("inputcollid")?;
                 self.oid("aggtranstype")?;
                 let aggargtypes = self.num_list("aggargtypes")?;
-                self.fixed("aggdirectargs", "<>")?;
+                let aggdirectargs = self.list_field("aggdirectargs", Reader::expr)?;
                 let args = self.list_field("args", Reader::target_entry)?;
                 let aggorder = self.list_field("aggorder", Reader::sort_clause)?;
                 let aggdistinct = self.list_field("aggdistinct", Reader::sort_clause)?;
@@ -849,6 +849,7 @@ impl<'a> Reader<'a> {
                 self.int("aggtransno")?;
                 Expr::Aggref(Box::new(Aggref {
                     aggfnoid,
+                    aggdirectargs,
                     aggtype,
                     aggcollid,
                     inputcollid,
@@ -861,6 +862,17 @@ impl<'a> Reader<'a> {
                     aggkind,
                     aggpresorted,
                     agglevelsup,
+                    location: self.location()?,
+                }))
+            }
+            "GROUPINGFUNC" => {
+                let args = self.list_field("args", Reader::expr)?;
+                let refs = self.num_list("refs")?;
+                self.fixed("cols", "<>")?;
+                Expr::GroupingFunc(Box::new(GroupingFunc {
+                    args,
+                    refs,
+                    agglevelsup: self.num("agglevelsup")?,
                     location: self.location()?,
                 }))
             }
@@ -1382,6 +1394,36 @@ impl Reader<'_> {
         Ok(t)
     }
 
+    fn grouping_set(&mut self) -> Result<GroupingSet> {
+        use parser::ast::GroupingSetKind as K;
+        self.expect("{")?;
+        self.expect("GROUPINGSET")?;
+        let kind = match self.int("kind")? {
+            0 => K::Empty,
+            1 => K::Simple,
+            2 => K::Rollup,
+            3 => K::Cube,
+            4 => K::Sets,
+            _ => return Err(self.bad()),
+        };
+        let (content, refs) = if kind == K::Simple {
+            (Vec::new(), self.num_list("content")?)
+        } else {
+            (
+                self.list_field("content", Reader::grouping_set)?,
+                Vec::new(),
+            )
+        };
+        let location = self.location()?;
+        self.expect("}")?;
+        Ok(GroupingSet {
+            kind,
+            content,
+            refs,
+            location,
+        })
+    }
+
     fn sort_clause(&mut self) -> Result<SortGroupClause> {
         self.expect("{")?;
         self.expect("SORTGROUPCLAUSE")?;
@@ -1547,8 +1589,8 @@ impl Reader<'_> {
         self.skip_field("returningNewAlias")?;
         q.returning_list = self.list_field("returningList", Reader::target_entry)?;
         q.group_clause = self.list_field("groupClause", Reader::sort_clause)?;
-        self.fixed("groupDistinct", "false")?;
-        self.fixed("groupingSets", "<>")?;
+        q.group_distinct = self.boolean("groupDistinct")?;
+        q.grouping_sets = self.list_field("groupingSets", Reader::grouping_set)?;
         q.having_qual = self.node_field("havingQual")?;
         q.window_clause = self.list_field("windowClause", Reader::window_clause)?;
         q.distinct_clause = self.list_field("distinctClause", Reader::sort_clause)?;

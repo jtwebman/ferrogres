@@ -57,6 +57,7 @@
 
 pub(crate) mod clauses;
 pub mod cost;
+mod gsets;
 pub mod indxpath;
 pub(crate) mod inherit;
 mod joinpath;
@@ -404,7 +405,9 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     fn keep(cat: &CatalogSnapshot, e: &Expr) -> bool {
         let volatile = |f: storage::Oid| cat.proc(f).is_some_and(|p| p.provolatile == b'v');
         match e {
-            Expr::Aggref(_) | Expr::SubLink(_) | Expr::SubPlan(_) => return true,
+            Expr::Aggref(_) | Expr::GroupingFunc(_) | Expr::SubLink(_) | Expr::SubPlan(_) => {
+                return true;
+            }
             Expr::Func(f) if volatile(f.funcid) => return true,
             Expr::Op(o) if volatile(o.opfuncid) => return true,
             _ => {}
@@ -416,7 +419,24 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     };
     let mut cs = Vec::new();
     conjuncts(h, &mut cs);
-    let (stay, moved): (Vec<Expr>, Vec<Expr>) = cs.into_iter().partition(|c| keep(cat, c));
+    // With grouping sets, a clause over a column some set nulls needs the
+    // nulled values (a nullable group RTE Var upstream).
+    let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
+        .unwrap_or_default();
+    let groups: Vec<&Expr> = (q.group_clause.iter())
+        .filter(|g| sets.iter().any(|s| !s.contains(&g.tle_sort_group_ref)))
+        .map(|g| &q.target_list[sort_group_col(&q.target_list, g)].expr)
+        .collect();
+    let grouped = |e: &Expr| {
+        let mut found = false;
+        walk_expr(e, 0, &mut |n, d| {
+            found |= d == 0 && groups.contains(&n);
+            !found
+        });
+        found
+    };
+    let (stay, moved): (Vec<Expr>, Vec<Expr>) =
+        cs.into_iter().partition(|c| keep(cat, c) || grouped(c));
     let and = |mut v: Vec<Expr>| match v.len() {
         0 => None,
         1 => v.pop(),
@@ -427,7 +447,9 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
         })),
     };
     let mut having = stay;
-    if q.group_clause.is_empty() {
+    // An empty grouping set (or no GROUP BY) still needs the clause.
+    let empty_set = sets.first().is_some_and(Vec::is_empty);
+    if q.group_clause.is_empty() || empty_set {
         having.extend(moved.iter().cloned());
     }
     if !moved.is_empty() {
@@ -457,6 +479,14 @@ fn replace_correlation(g: &mut Glob, e: &mut Expr) {
             let mut a = Expr::Aggref(a.clone());
             adjust_levels(&mut a, -(up as i32), 0);
             *e = g.param_for(up, a);
+            return;
+        }
+        // replace_outer_grouping
+        Expr::GroupingFunc(f) if f.agglevelsup > 0 => {
+            let up = f.agglevelsup;
+            let mut f = Expr::GroupingFunc(f.clone());
+            adjust_levels(&mut f, -(up as i32), 0);
+            *e = g.param_for(up, f);
             return;
         }
         Expr::SubLink(s) => {
@@ -636,7 +666,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         }
     }
     having_to_where(g.cat, &mut q);
-    q.group_clause = preprocess_groupclause(&q);
+    if q.grouping_sets.is_empty() {
+        q.group_clause = preprocess_groupclause(&q);
+    }
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
@@ -690,7 +722,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     level: None,
                 })),
             },
-            false,
+            Some(Vec::new()),
         )]
     } else {
         p.collect_needed();
@@ -791,7 +823,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             child = Some(dummy(c, relids));
             top_quals.clear();
         }
-        let cands = if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
+        let cands = if q.has_aggs
+            || !q.group_clause.is_empty()
+            || q.having_qual.is_some()
+            || !q.grouping_sets.is_empty()
+        {
             p.agg(child, top_quals)?
         } else {
             vec![(
@@ -800,7 +836,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                     qual: top_quals,
                     child: child.map(Box::new),
                 },
-                false,
+                Some(Vec::new()),
             )]
         };
         let mut out = Vec::new();
@@ -1407,6 +1443,9 @@ fn group_hash_procs(cat: &CatalogSnapshot, eqop: Oid) -> Option<(Oid, Oid)> {
     (runs(hf) && runs(eq)).then_some((hf, eq))
 }
 
+/// The sort clauses a grouping plan returns its rows in (None: unsorted).
+type Sorted = Option<Vec<SortGroupClause>>;
+
 /// A finished plan's costs for choosing among grouping strategies.
 #[derive(Clone, Copy)]
 struct Path {
@@ -1423,6 +1462,10 @@ fn has_pathkeys(mut p: &Plan) -> bool {
     loop {
         p = match p {
             Plan::Sort { .. } => return true,
+            Plan::Agg { sets: Some(s), .. } => {
+                let r = &s.rollups;
+                return r.len() == 1 && r[0].hashed.is_none() && r[0].lens[0] > 0;
+            }
             Plan::Agg { group, hashed, .. } => return hashed.is_none() && !group.is_empty(),
             Plan::SetOp { hashed, .. } => return hashed.is_none(),
             Plan::Limit { child, .. } | Plan::Unique { child, .. } => child,
@@ -1441,6 +1484,17 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
             Plan::Sort { child, .. } => {
                 n += !en.sort as u32;
                 child
+            }
+            Plan::Agg {
+                sets: Some(s),
+                child,
+                ..
+            } => {
+                for r in &s.rollups {
+                    n += (r.hashed.is_some() && !en.hashagg) as u32 + (r.sort && !en.sort) as u32;
+                }
+                n += (matches!(**child, Plan::Sort { .. }) && !en.sort) as u32;
+                return n;
             }
             Plan::Agg {
                 hashed,
@@ -1556,7 +1610,12 @@ fn agg_var(attno: usize, like: &Expr) -> Expr {
 /// and aggregate calls become `Agg` output columns (each distinct
 /// aggregate once, added to `aggs`). Other columns stay Vars (grouped by
 /// functional dependency: the group's first row has them).
-fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
+fn upper_expr(
+    e: &Expr,
+    groups: &[&Expr],
+    aggs: &mut Vec<Aggref>,
+    gfs: &mut Vec<GroupingFunc>,
+) -> Expr {
     if let Some(i) = groups.iter().position(|g| *g == e) {
         return agg_var(i + 1, e);
     }
@@ -1567,9 +1626,16 @@ fn upper_expr(e: &Expr, groups: &[&Expr], aggs: &mut Vec<Aggref>) -> Expr {
         });
         return agg_var(groups.len() + j + 1, e);
     }
+    if let Expr::GroupingFunc(g) = e {
+        let j = gfs.iter().position(|x| x == &**g).unwrap_or_else(|| {
+            gfs.push((**g).clone());
+            gfs.len() - 1
+        });
+        return crate::analyze::var(AGG_VARNO, -1 - j as i16, types::typoid::INT4, -1, 0);
+    }
     let mut out = e.clone();
     for c in out.children_mut() {
-        *c = upper_expr(c, groups, aggs);
+        *c = upper_expr(c, groups, aggs, gfs);
     }
     out
 }
@@ -1678,7 +1744,7 @@ impl Planner<'_, '_> {
     /// The plans of a grouped query up to its projection (see the module
     /// docs): sorted grouping and hashed grouping where each can be done
     /// (`add_paths_to_grouping_rel`), with whether it's the hashed one.
-    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Vec<(Plan, bool)>> {
+    fn agg(&self, child: Option<Plan>, top_quals: Vec<Expr>) -> Result<Vec<(Plan, Sorted)>> {
         let q = self.q;
         let groups: Vec<&Expr> = q
             .group_clause
@@ -1696,7 +1762,7 @@ impl Planner<'_, '_> {
         let mut found = Vec::new();
         let mut computed: Vec<Expr> = Vec::new();
         for e in &upper {
-            computed.push(upper_expr(e, &groups, &mut found));
+            computed.push(upper_expr(e, &groups, &mut found, &mut Vec::new()));
         }
         computed.extend(found.into_iter().map(|a| Expr::Aggref(Box::new(a))));
         let mut vars: Vec<Var> = Vec::new();
@@ -1717,25 +1783,57 @@ impl Planner<'_, '_> {
         let mut input_tlist: Vec<Expr> = groups.iter().map(|&g| g.clone()).collect();
         input_tlist.extend(vars.iter().map(|v| Expr::Var(v.clone())));
         let mut aggs = Vec::new();
+        let mut gfs = Vec::new();
         let tlist: Vec<Expr> = q
             .target_list
             .iter()
-            .map(|t| upper_expr(&t.expr, &groups, &mut aggs))
+            .map(|t| {
+                // A grouped output column is its own group key, even if
+                // another one is equal() (`GROUP BY x AS a, ROLLUP(x AS b)`).
+                match q.group_clause.iter().position(|g| {
+                    t.ressortgroupref > 0 && g.tle_sort_group_ref == t.ressortgroupref
+                }) {
+                    Some(i) => agg_var(i + 1, &t.expr),
+                    None => upper_expr(&t.expr, &groups, &mut aggs, &mut gfs),
+                }
+            })
             .collect();
         let mut qual = Vec::new();
         if let Some(h) = &q.having_qual {
-            conjuncts(upper_expr(h, &groups, &mut aggs), &mut qual);
+            conjuncts(upper_expr(h, &groups, &mut aggs, &mut gfs), &mut qual);
         }
         let k = groups.len();
+        let grouping: Vec<Vec<usize>> = gfs
+            .iter()
+            .map(|g| {
+                g.refs
+                    .iter()
+                    .map(|r| {
+                        (q.group_clause.iter())
+                            .position(|c| c.tle_sort_group_ref == *r)
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            })
+            .collect();
         let mut layout: Vec<(usize, i16)> = (1..=k).map(|i| (AGG_VARNO, i as i16)).collect();
         layout.extend(vars.iter().map(|v| (v.varno, v.varattno)));
         layout.extend((0..aggs.len()).map(|j| (AGG_VARNO, (k + j + 1) as i16)));
+        layout.extend((0..gfs.len()).map(|j| (AGG_VARNO, -1 - j as i16)));
 
         // GROUPING_CAN_USE_SORT / GROUPING_CAN_USE_HASH
         let can_sort = q.group_clause.iter().all(|g| g.sortop != 0);
         let ordered = aggs
             .iter()
             .any(|a| a.aggkind != b'n' || !a.aggorder.is_empty() || !a.aggdistinct.is_empty());
+        if !q.grouping_sets.is_empty() {
+            let input = Plan::Result {
+                tlist: input_tlist,
+                qual: top_quals,
+                child: child.map(Box::new),
+            };
+            return self.agg_sets(input, aggs, grouping, layout, tlist, qual, ordered);
+        }
         let procs: Option<Vec<(Oid, Oid)>> = if k == 0 || ordered {
             None
         } else {
@@ -1844,10 +1942,12 @@ impl Planner<'_, '_> {
                         partitions,
                     }),
                     aggs: aggs.clone(),
+                    grouping: grouping.clone(),
+                    sets: None,
                     layout: layout.clone(),
                     child: Box::new(input.clone()),
                 }),
-                true,
+                None,
             ));
         }
         if can_sort {
@@ -1871,10 +1971,12 @@ impl Planner<'_, '_> {
                         group,
                         hashed: None,
                         aggs,
+                        grouping,
+                        sets: None,
                         layout,
                         child: Box::new(input),
                     }),
-                    false,
+                    Some(q.group_clause.clone()),
                 ),
             );
         }
@@ -1883,13 +1985,13 @@ impl Planner<'_, '_> {
 
     /// The steps above grouping, windows and the projection: DISTINCT
     /// (sorted, and hashed where it can be: `create_final_distinct_paths`),
-    /// ORDER BY, LIMIT. `hashed`: the grouping returns its rows unsorted.
-    fn finish_upper(&self, plan: Plan, hashed: bool) -> Result<Vec<Plan>> {
+    /// ORDER BY, LIMIT. `by`: the order the grouping returns its rows in.
+    fn finish_upper(&self, plan: Plan, by: Sorted) -> Result<Vec<Plan>> {
         let (q, cat) = (self.q, self.cat);
         // The order the rows are in so far (sort clauses), for ORDER BY.
         let mut sorted: Vec<&SortGroupClause> = Vec::new();
-        if q.set_operations.is_none() && !q.has_window_funcs && !hashed {
-            sorted = q.group_clause.iter().collect();
+        if q.set_operations.is_none() && !q.has_window_funcs {
+            sorted = by.iter().flatten().collect();
         }
         let mut cands = Vec::new();
         if q.distinct_clause.is_empty() {
@@ -1994,6 +2096,8 @@ impl Planner<'_, '_> {
                 partitions,
             }),
             aggs: Vec::new(),
+            grouping: Vec::new(),
+            sets: None,
             layout: Vec::new(),
             child: Box::new(child),
         }

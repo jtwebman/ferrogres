@@ -39,6 +39,7 @@ mod onconflict;
 mod relation;
 pub(crate) mod target;
 
+pub(crate) use agg::expand_grouping_sets;
 pub(crate) use clause::ordering_op_properties;
 pub use coerce::CoercionContext;
 pub(crate) use coerce::is_polymorphic;
@@ -801,7 +802,7 @@ fn transform_return_stmt(mut ps: ParseState, r: &ast::ReturnStmt) -> Result<Quer
     };
     collate::try_assign_query_collations(cx, &mut q)?;
     if q.has_aggs {
-        agg::parse_check_aggregates(cx, &q)?;
+        agg::parse_check_aggregates(cx, &mut q)?;
     }
     Ok(q)
 }
@@ -815,6 +816,8 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         target_list: Vec::new(),
         sort_clause: Vec::new(),
         group_clause: Vec::new(),
+        grouping_sets: Vec::new(),
+        group_distinct: false,
         having_qual: None,
         has_aggs: false,
         limit_offset: None,
@@ -1004,10 +1007,9 @@ fn transform_select_stmt(
     let quals = ps.transform_where_clause(s.where_clause.as_ref(), "WHERE")?;
     q.having_qual = ps.transform_where_clause(s.having_clause.as_ref(), "HAVING")?;
     q.sort_clause = ps.transform_sort_clause(&s.sort_clause, &mut q.target_list, false)?;
-    // GROUP BY DISTINCT only matters for grouping sets, which the parser
-    // doesn't have.
-    q.group_clause =
+    (q.group_clause, q.grouping_sets) =
         ps.transform_group_clause(&s.group_clause, &mut q.target_list, &q.sort_clause)?;
+    q.group_distinct = s.group_distinct;
     match &s.distinct_clause {
         None => {}
         Some(d) if d.is_empty() => {
@@ -1033,8 +1035,12 @@ fn transform_select_stmt(
         quals,
     };
     collate::try_assign_query_collations(cx, &mut q)?;
-    if q.has_aggs || !q.group_clause.is_empty() || q.having_qual.is_some() {
-        agg::parse_check_aggregates(cx, &q)?;
+    if q.has_aggs
+        || !q.group_clause.is_empty()
+        || q.having_qual.is_some()
+        || !q.grouping_sets.is_empty()
+    {
+        agg::parse_check_aggregates(cx, &mut q)?;
     }
     Ok(q)
 }

@@ -17,6 +17,30 @@ impl ParseState<'_> {
         mut agg: Aggref,
         fc: &ast::FuncCall,
     ) -> Result<Expr> {
+        if agg.aggkind != b'n' {
+            // An ordered-set aggregate: direct arguments, then one sorted
+            // aggregated argument per WITHIN GROUP key.
+            let mut args = std::mem::take(&mut agg.args);
+            let tail = args.split_off(args.len() - fc.agg_order.len());
+            agg.aggdirectargs = args.into_iter().map(|t| t.expr).collect();
+            let mut tlist: Vec<TargetEntry> = Vec::new();
+            let mut torder = Vec::new();
+            for (i, (t, sb)) in tail.into_iter().zip(&fc.agg_order).enumerate() {
+                tlist.push(TargetEntry {
+                    resno: i as i16 + 1,
+                    ..t
+                });
+                self.add_target_to_sort_list(i, &mut torder, &mut tlist, sb)?;
+            }
+            agg.aggargtypes = (agg.aggdirectargs.iter())
+                .chain(tlist.iter().map(|t| &t.expr))
+                .map(Expr::typ)
+                .collect();
+            agg.args = tlist;
+            agg.aggorder = torder;
+            self.check_agglevels_and_constraints(&mut agg)?;
+            return Ok(Expr::Aggref(Box::new(agg)));
+        }
         let mut tlist = std::mem::take(&mut agg.args);
         let torder = self.transform_sort_clause(&fc.agg_order, &mut tlist, true)?;
         let mut tdistinct = Vec::new();
@@ -89,19 +113,58 @@ impl ParseState<'_> {
     /// no nested aggregates, and only where that level's expression kind
     /// allows them.
     fn check_agglevels_and_constraints(&mut self, agg: &mut Aggref) -> Result<()> {
-        let loc = agg.location.0;
-        let mut min_var: Option<u32> = None;
-        let mut min_agg: Option<u32> = None;
-        // The first set-returning or window function call at this level
-        // (`check_agg_arguments_walker` stops at whichever comes first).
-        let mut srf: Option<(bool, i32)> = None;
         let exprs: Vec<&Expr> = agg
             .args
             .iter()
             .map(|t| &t.expr)
             .chain(&agg.aggfilter)
             .collect();
-        for e in &exprs {
+        agg.agglevelsup = self.check_agglevels(&agg.aggdirectargs, &exprs, agg.location.0, true)?;
+        Ok(())
+    }
+
+    /// `transformGroupingFunc`.
+    pub(super) fn transform_grouping_func(&mut self, g: &ast::GroupingFunc) -> Result<Expr> {
+        if g.args.len() > 31 {
+            return Err(self.pos(
+                error!(
+                    sqlstate::TOO_MANY_ARGUMENTS,
+                    "GROUPING must have fewer than 32 arguments"
+                ),
+                g.location,
+            ));
+        }
+        let kind = self.expr_kind;
+        let args = g
+            .args
+            .iter()
+            .map(|a| self.with_kind(kind, |ps| ps.transform_expr(a)))
+            .collect::<Result<Vec<_>>>()?;
+        let level =
+            self.check_agglevels(&[], &args.iter().collect::<Vec<_>>(), g.location, false)?;
+        Ok(Expr::GroupingFunc(Box::new(GroupingFunc {
+            args,
+            refs: Vec::new(),
+            agglevelsup: level,
+            location: Loc(g.location),
+        })))
+    }
+
+    /// The common part of `check_agglevels_and_constraints` for an
+    /// aggregate (`is_agg`) or GROUPING(): its query level.
+    fn check_agglevels(
+        &mut self,
+        direct: &[Expr],
+        exprs: &[&Expr],
+        loc: i32,
+        is_agg: bool,
+    ) -> Result<u32> {
+        let mut min_var: Option<u32> = None;
+        let mut min_agg: Option<u32> = None;
+        // The first set-returning or window function call at this level
+        // (`check_agg_arguments_walker` stops at whichever comes first).
+        let mut srf: Option<(bool, i32)> = None;
+        for e in exprs {
             walk_expr(e, 0, &mut |n, depth| {
                 match n {
                     Expr::Var(v) if v.varlevelsup >= depth => {
@@ -109,6 +172,10 @@ impl ParseState<'_> {
                         min_var = Some(min_var.map_or(l, |m| m.min(l)));
                     }
                     Expr::Aggref(a) if a.agglevelsup >= depth => {
+                        let l = a.agglevelsup - depth;
+                        min_agg = Some(min_agg.map_or(l, |m| m.min(l)));
+                    }
+                    Expr::GroupingFunc(a) if a.agglevelsup >= depth => {
                         let l = a.agglevelsup - depth;
                         min_agg = Some(min_agg.map_or(l, |m| m.min(l)));
                     }
@@ -155,19 +222,11 @@ impl ParseState<'_> {
             (Some(v), Some(a)) => v.min(a),
         };
         if min_agg == Some(level) {
-            // locate_agg_of_level
-            let mut at = -1;
-            for e in &exprs {
-                walk_expr(e, 0, &mut |n, depth| {
-                    if at < 0
-                        && let Expr::Aggref(a) = n
-                        && a.agglevelsup == level + depth
-                    {
-                        at = a.location.0;
-                    }
-                    at < 0
-                });
-            }
+            let at = exprs
+                .iter()
+                .map(|e| locate_agg_of_level(e, level))
+                .find(|&l| l >= 0)
+                .unwrap_or(-1);
             return Err(self.pos(
                 error!(
                     sqlstate::GROUPING_ERROR,
@@ -177,13 +236,11 @@ impl ParseState<'_> {
             ));
         }
         let mut cte: Option<(u32, String)> = None;
-        for e in &exprs {
+        for e in exprs {
             cte_levels(e, 0, &mut cte);
         }
-        if let Some((l, name)) = cte
-            && l < level
-        {
-            return Err(self.pos(
+        let nested_cte = |name: String| {
+            self.pos(
                 error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "outer-level aggregate cannot use a nested CTE"
@@ -193,12 +250,73 @@ impl ParseState<'_> {
                     errors::args![name],
                 ),
                 loc,
-            ));
+            )
+        };
+        if let Some((l, name)) = cte
+            && l < level
+        {
+            return Err(nested_cte(name));
         }
-        agg.agglevelsup = level;
+        if !direct.is_empty() {
+            // Direct arguments may use Vars of the aggregate's level.
+            // (lowest level, its location)
+            let mut dvar: Option<(u32, i32)> = None;
+            let mut dagg: Option<(u32, i32)> = None;
+            for e in direct {
+                walk_expr(e, 0, &mut |n, depth| {
+                    match n {
+                        Expr::Var(v) if v.varlevelsup >= depth => {
+                            let l = v.varlevelsup - depth;
+                            if dvar.is_none_or(|(m, _)| l < m) {
+                                dvar = Some((l, v.location.0));
+                            }
+                        }
+                        Expr::Aggref(a) if a.agglevelsup >= depth => {
+                            let l = a.agglevelsup - depth;
+                            if dagg.is_none_or(|(m, _)| l < m) {
+                                dagg = Some((l, a.location.0));
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+            }
+            if let Some((l, at)) = dvar
+                && l < level
+            {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::GROUPING_ERROR,
+                        "outer-level aggregate cannot contain a lower-level variable in its direct arguments"
+                    ),
+                    at,
+                ));
+            }
+            if let Some((l, at)) = dagg
+                && l <= level
+            {
+                return Err(self.pos(
+                    error!(
+                        sqlstate::GROUPING_ERROR,
+                        "aggregate function calls cannot be nested"
+                    ),
+                    at,
+                ));
+            }
+            let mut dcte: Option<(u32, String)> = None;
+            for e in direct {
+                cte_levels(e, 0, &mut dcte);
+            }
+            if let Some((l, name)) = dcte
+                && l < level
+            {
+                return Err(nested_cte(name));
+            }
+        }
         let ps = self.up(level);
         ps.has_aggs.set(true);
-        let e = match ps.expr_kind {
+        let mut e = match ps.expr_kind {
             ExprKind::Other
             | ExprKind::SelectTarget
             | ExprKind::Having
@@ -206,7 +324,7 @@ impl ParseState<'_> {
             | ExprKind::DistinctOn
             | ExprKind::WindowPartition
             | ExprKind::WindowOrder => {
-                return Ok(());
+                return Ok(level);
             }
             ExprKind::WindowFrameRange => error!(
                 sqlstate::GROUPING_ERROR,
@@ -270,8 +388,78 @@ impl ParseState<'_> {
                 k.name()
             ),
         };
+        if !is_agg {
+            e.message.id = grouping_msg(e.message.id);
+        }
         Err(self.pos(e, loc))
     }
+}
+
+/// The GROUPING() form of an "aggregate functions are not allowed in ..."
+/// message (parse_agg.c has both).
+fn grouping_msg(m: &'static str) -> &'static str {
+    match m {
+        "aggregate functions are not allowed in window RANGE" => {
+            "grouping operations are not allowed in window RANGE"
+        }
+        "aggregate functions are not allowed in window ROWS" => {
+            "grouping operations are not allowed in window ROWS"
+        }
+        "aggregate functions are not allowed in window GROUPS" => {
+            "grouping operations are not allowed in window GROUPS"
+        }
+        "aggregate functions are not allowed in JOIN conditions" => {
+            "grouping operations are not allowed in JOIN conditions"
+        }
+        "aggregate functions are not allowed in FROM clause of their own query level" => {
+            "grouping operations are not allowed in FROM clause of their own query level"
+        }
+        "aggregate functions are not allowed in DEFAULT expressions" => {
+            "grouping operations are not allowed in DEFAULT expressions"
+        }
+        "aggregate functions are not allowed in index expressions" => {
+            "grouping operations are not allowed in index expressions"
+        }
+        "aggregate functions are not allowed in index predicates" => {
+            "grouping operations are not allowed in index predicates"
+        }
+        "aggregate functions are not allowed in check constraints" => {
+            "grouping operations are not allowed in check constraints"
+        }
+        "aggregate functions are not allowed in partition bound" => {
+            "grouping operations are not allowed in partition bound"
+        }
+        "aggregate functions are not allowed in partition key expressions" => {
+            "grouping operations are not allowed in partition key expressions"
+        }
+        "aggregate functions are not allowed in trigger WHEN conditions" => {
+            "grouping operations are not allowed in trigger WHEN conditions"
+        }
+        "aggregate functions are not allowed in MERGE WHEN conditions" => {
+            "grouping operations are not allowed in MERGE WHEN conditions"
+        }
+        "aggregate functions are not allowed in transform expressions" => {
+            "grouping operations are not allowed in transform expressions"
+        }
+        _ => "grouping operations are not allowed in %s",
+    }
+}
+
+/// `locate_agg_of_level`: where the first aggregate or GROUPING() of
+/// level `level` (relative to `e`) is.
+fn locate_agg_of_level(e: &Expr, level: u32) -> i32 {
+    let mut at = -1;
+    walk_expr(e, 0, &mut |n, depth| {
+        if at < 0 {
+            match n {
+                Expr::Aggref(a) if a.agglevelsup == level + depth => at = a.location.0,
+                Expr::GroupingFunc(g) if g.agglevelsup == level + depth => at = g.location.0,
+                _ => {}
+            }
+        }
+        at < 0
+    });
+    at
 }
 
 impl ParseState<'_> {
@@ -467,8 +655,36 @@ fn cte_levels(e: &Expr, depth: u32, out: &mut Option<(u32, String)>) {
 /// `parseCheckAggregates`: in a grouped query, every column reference
 /// outside an aggregate must be grouped (or functionally dependent on the
 /// GROUP BY columns through a primary key).
-pub(super) fn parse_check_aggregates(cx: &Cx, q: &Query) -> Result<()> {
-    let groups: Vec<&Expr> = q
+pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
+    // The sortgrouprefs in every grouping set (all of them without sets).
+    let mut common: Option<Vec<u32>> = None;
+    if !q.grouping_sets.is_empty() {
+        let Some(gsets) = expand_grouping_sets(&q.grouping_sets, q.group_distinct, Some(4096))
+        else {
+            let loc = if q.group_clause.is_empty() {
+                q.grouping_sets[0].location.0
+            } else {
+                -1
+            };
+            return Err(cx.pos(
+                error!(
+                    sqlstate::STATEMENT_TOO_COMPLEX,
+                    "too many grouping sets present (maximum 4096)"
+                ),
+                loc,
+            ));
+        };
+        let mut c = gsets[0].clone();
+        for s in &gsets[1..] {
+            c.retain(|r| s.contains(r));
+        }
+        // One non-empty set is plain GROUP BY.
+        if gsets.len() == 1 && !q.group_clause.is_empty() {
+            q.grouping_sets.clear();
+        }
+        common = Some(c);
+    }
+    let group_tles: Vec<(u32, Expr)> = q
         .group_clause
         .iter()
         .filter_map(|g| {
@@ -476,21 +692,40 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &Query) -> Result<()> {
                 .iter()
                 .find(|t| t.ressortgroupref == g.tle_sort_group_ref)
         })
-        .map(|t| &t.expr)
+        .map(|t| (t.ressortgroupref, t.expr.clone()))
         .collect();
+    let non_var = group_tles.iter().any(|g| !matches!(g.1, Expr::Var(_)));
+    let mut tlist = std::mem::take(&mut q.target_list);
+    let mut having = q.having_qual.take();
+    let mut r = Ok(());
+    for t in &mut tlist {
+        if r.is_ok() {
+            r = finalize_grouping(cx, &mut t.expr, 0, &group_tles, non_var);
+        }
+    }
+    q.target_list = tlist;
+    r?;
     let mut c = Check {
         cx,
         q,
-        non_var: groups.iter().any(|g| !matches!(g, Expr::Var(_))),
-        groups,
+        non_var,
+        groups: group_tles.iter().map(|g| &g.1).collect(),
+        common: group_tles
+            .iter()
+            .filter(|g| common.as_ref().is_none_or(|c| c.contains(&g.0)))
+            .map(|g| &g.1)
+            .collect(),
         func_grouped: Vec::new(),
+        in_direct: false,
     };
     for t in &q.target_list {
         c.check(&t.expr, 0)?;
     }
-    if let Some(h) = &q.having_qual {
+    if let Some(h) = &mut having {
+        finalize_grouping(cx, h, 0, &group_tles, non_var)?;
         c.check(h, 0)?;
     }
+    q.having_qual = having;
     // Per spec, aggregates can't appear in a recursive term.
     if q.has_aggs
         && q.rtable.iter().any(|r| {
@@ -519,14 +754,187 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &Query) -> Result<()> {
     Ok(())
 }
 
+/// `finalize_grouping_exprs`: each GROUPING() of this level gets the
+/// sortgrouprefs of its arguments, which must be grouping expressions.
+fn finalize_grouping(
+    cx: &Cx,
+    e: &mut Expr,
+    depth: u32,
+    groups: &[(u32, Expr)],
+    non_var: bool,
+) -> Result<()> {
+    match e {
+        Expr::Aggref(a) if a.agglevelsup > depth => return Ok(()),
+        Expr::GroupingFunc(g) if g.agglevelsup == depth => {
+            let mut refs = Vec::new();
+            for a in &g.args {
+                let r = match a {
+                    Expr::Var(v) => {
+                        if v.varlevelsup == depth {
+                            groups.iter().find_map(|(r, ge)| match ge {
+                                Expr::Var(gv)
+                                    if gv.varno == v.varno
+                                        && gv.varattno == v.varattno
+                                        && gv.varlevelsup == 0 =>
+                                {
+                                    Some(*r)
+                                }
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ if non_var => groups.iter().find_map(|(r, ge)| {
+                        let mut ge = ge.clone();
+                        adjust_levels(&mut ge, depth as i32, 0);
+                        (&ge == a).then_some(*r)
+                    }),
+                    _ => None,
+                };
+                let Some(r) = r else {
+                    return Err(cx.pos(
+                        error!(
+                            sqlstate::GROUPING_ERROR,
+                            "arguments to GROUPING must be grouping expressions of the associated query level"
+                        ),
+                        a.location(),
+                    ));
+                };
+                refs.push(r);
+            }
+            g.refs = refs;
+            return Ok(());
+        }
+        Expr::GroupingFunc(g) if g.agglevelsup > depth => return Ok(()),
+        Expr::SubLink(s) => {
+            fn query(
+                cx: &Cx,
+                q: &mut Query,
+                depth: u32,
+                groups: &[(u32, Expr)],
+                non_var: bool,
+            ) -> Result<()> {
+                for e in q.exprs_mut() {
+                    finalize_grouping(cx, e, depth, groups, non_var)?;
+                }
+                for rte in &mut q.rtable {
+                    if let RteKind::Subquery(sq) = &mut rte.kind {
+                        query(cx, sq, depth + 1, groups, non_var)?;
+                    }
+                }
+                Ok(())
+            }
+            query(cx, &mut s.subselect, depth + 1, groups, non_var)?;
+        }
+        _ => {}
+    }
+    for c in e.children_mut() {
+        finalize_grouping(cx, c, depth, groups, non_var)?;
+    }
+    Ok(())
+}
+
+/// `expand_grouping_sets` (parse_agg.c): the flat list of grouping sets
+/// (sortgrouprefs), shortest first; `None` past `limit` sets.
+pub(crate) fn expand_grouping_sets(
+    sets: &[GroupingSet],
+    distinct: bool,
+    limit: Option<usize>,
+) -> Option<Vec<Vec<u32>>> {
+    fn node(gs: &GroupingSet) -> Vec<Vec<u32>> {
+        use parser::ast::GroupingSetKind as K;
+        match gs.kind {
+            K::Empty => vec![Vec::new()],
+            K::Simple => vec![gs.refs.clone()],
+            K::Rollup => {
+                let mut out = Vec::new();
+                for n in (1..=gs.content.len()).rev() {
+                    out.push(
+                        gs.content[..n]
+                            .iter()
+                            .flat_map(|c| c.refs.clone())
+                            .collect(),
+                    );
+                }
+                out.push(Vec::new());
+                out
+            }
+            K::Cube => {
+                let n = gs.content.len();
+                (0..1u32 << n)
+                    .map(|i| {
+                        (0..n)
+                            .filter(|b| i & (1 << b) != 0)
+                            .flat_map(|b| gs.content[b].refs.clone())
+                            .collect()
+                    })
+                    .collect()
+            }
+            K::Sets => gs.content.iter().flat_map(node).collect(),
+        }
+    }
+    fn union(mut a: Vec<u32>, b: &[u32]) -> Vec<u32> {
+        for &x in b {
+            if !a.contains(&x) {
+                a.push(x);
+            }
+        }
+        a
+    }
+    let mut numsets = 1f64;
+    let mut expanded = Vec::new();
+    for gs in sets {
+        let r = node(gs);
+        numsets *= r.len() as f64;
+        if limit.is_some_and(|l| numsets > l as f64) {
+            return None;
+        }
+        expanded.push(r);
+    }
+    let mut result: Vec<Vec<u32>> = expanded
+        .first()?
+        .iter()
+        .map(|s| union(Vec::new(), s))
+        .collect();
+    for p in &expanded[1..] {
+        let mut next = Vec::new();
+        for q in &result {
+            for s in p {
+                next.push(union(q.clone(), s));
+            }
+        }
+        result = next;
+    }
+    let by_len = |a: &Vec<u32>, b: &Vec<u32>| a.len() as i32 - b.len() as i32;
+    if !distinct || result.len() < 2 {
+        types::tsearch::pg_qsort(&mut result, &mut |a, b| by_len(a, b));
+    } else {
+        for s in &mut result {
+            types::tsearch::pg_qsort(s, &mut |a, b| a.cmp(b) as i32);
+        }
+        types::tsearch::pg_qsort(&mut result, &mut |a, b| match by_len(a, b) {
+            0 => a.cmp(b) as i32,
+            d => d,
+        });
+        result.dedup();
+    }
+    Some(result)
+}
+
 struct Check<'a> {
     cx: &'a Cx<'a>,
     q: &'a Query,
     groups: Vec<&'a Expr>,
+    /// The grouping expressions in every grouping set (for functional
+    /// dependencies).
+    common: Vec<&'a Expr>,
     /// Some GROUP BY item isn't a plain column.
     non_var: bool,
     /// Range table entries proven functionally dependent on the grouping.
     func_grouped: Vec<usize>,
+    /// Inside an ordered-set aggregate's direct arguments.
+    in_direct: bool,
 }
 
 impl Check<'_> {
@@ -535,7 +943,18 @@ impl Check<'_> {
     /// `e` is `depth` query levels below the grouped query.
     fn check(&mut self, e: &Expr, depth: u32) -> Result<()> {
         match e {
-            Expr::Aggref(a) if a.agglevelsup >= depth => return Ok(()),
+            Expr::Aggref(a) if a.agglevelsup == depth => {
+                // Direct arguments are evaluated per group.
+                let save = std::mem::replace(&mut self.in_direct, true);
+                let r = a
+                    .aggdirectargs
+                    .iter()
+                    .try_for_each(|d| self.check(d, depth));
+                self.in_direct = save;
+                return r;
+            }
+            Expr::Aggref(a) if a.agglevelsup > depth => return Ok(()),
+            Expr::GroupingFunc(g) if g.agglevelsup >= depth => return Ok(()),
             _ if self.non_var && self.is_group(e, depth) => return Ok(()),
             Expr::Const(_) | Expr::Param(_) => return Ok(()),
             Expr::Var(v) if v.varlevelsup == depth => return self.check_var(v, depth),
@@ -602,12 +1021,20 @@ impl Check<'_> {
             _ => "tableoid",
         };
         let e = if depth == 0 {
-            error!(
+            let e = error!(
                 sqlstate::GROUPING_ERROR,
                 "column \"%s.%s\" must appear in the GROUP BY clause or be used in an aggregate function",
                 &rte.eref.aliasname,
                 attname
-            )
+            );
+            if self.in_direct {
+                e.detail(
+                    "Direct arguments of an ordered-set aggregate must use only grouped columns.",
+                    vec![],
+                )
+            } else {
+                e
+            }
         } else {
             error!(
                 sqlstate::GROUPING_ERROR,
@@ -637,7 +1064,7 @@ impl Check<'_> {
         let keys = pk.conkey.as_deref().unwrap_or_default();
         !keys.is_empty()
             && keys.iter().all(|k| {
-                self.groups
+                self.common
                     .iter()
                     .any(|g| matches!(g, Expr::Var(g) if g.varno == varno && g.varattno == *k))
             })

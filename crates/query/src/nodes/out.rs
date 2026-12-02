@@ -15,6 +15,9 @@ pub(crate) struct Out<'a> {
     cat: Option<&'a catalog::CatalogSnapshot>,
     s: String,
     levels: Vec<Vec<Vec<usize>>>,
+    /// The GROUP entry's columns that grouping sets null: (level index,
+    /// its rtindex, the attnos).
+    gnull: Option<(usize, usize, Vec<i16>)>,
 }
 
 impl std::ops::Deref for Out<'_> {
@@ -234,7 +237,14 @@ fn node(s: &mut Out, e: &Expr) {
                 v.vartypmod,
                 v.varcollid
             );
-            let n: Vec<usize> = s.nulling(v).to_vec();
+            let mut n: Vec<usize> = s.nulling(v).to_vec();
+            if let Some((l, g, cols)) = &s.gnull
+                && s.levels.len().checked_sub(1 + v.varlevelsup as usize) == Some(*l)
+                && v.varno == *g
+                && cols.contains(&v.varattno)
+            {
+                n.push(*g);
+            }
             for j in n {
                 w!(" {j}");
             }
@@ -633,7 +643,9 @@ fn node(s: &mut Out, e: &Expr) {
                 a.inputcollid
             );
             oids(s, 'o', &a.aggargtypes);
-            s.push_str(" :aggdirectargs <> :args ");
+            s.push_str(" :aggdirectargs ");
+            list(s, &a.aggdirectargs, node);
+            s.push_str(" :args ");
             list(s, &a.args, target_entry);
             s.push_str(" :aggorder ");
             list(s, &a.aggorder, sort_clause);
@@ -649,6 +661,13 @@ fn node(s: &mut Out, e: &Expr) {
                 a.aggkind as char,
                 a.agglevelsup
             );
+        }
+        Expr::GroupingFunc(g) => {
+            s.push_str("{GROUPINGFUNC :args ");
+            list(s, &g.args, node);
+            s.push_str(" :refs ");
+            oids(s, 'i', &g.refs);
+            w!(" :cols <> :agglevelsup {} :location -1}}", g.agglevelsup);
         }
         Expr::WindowFunc(wf) => {
             w!(
@@ -1073,7 +1092,7 @@ fn group_vars(e: &mut Expr, groups: &[Expr], grti: usize) {
         });
         return;
     }
-    if matches!(e, Expr::Aggref(_)) {
+    if matches!(e, Expr::Aggref(_) | Expr::GroupingFunc(_)) {
         return;
     }
     for c in e.children_mut() {
@@ -1161,7 +1180,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
 
     // The columns each relation entry reads (markVarForSelectPriv).
     let mut selected: Vec<Vec<i16>> = vec![Vec::new(); q.rtable.len() + 1];
-    walk_query(q, 0, &mut |e, depth| {
+    let mut mark = |e: &Expr, depth: u32| {
         if let Expr::Var(v) = e
             && v.varlevelsup == depth
             && let Some(c) = selected.get_mut(v.varno)
@@ -1169,7 +1188,12 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             c.push(v.varattno);
         }
         true
-    });
+    };
+    walk_query(q, 0, &mut mark);
+    // The grouped expressions, now behind the GROUP entry's Vars.
+    for e in group.iter().flat_map(|g| &g.0) {
+        walk_expr(e, 0, &mut mark);
+    }
     let write = matches!(
         q.command_type,
         CmdType::Insert | CmdType::Update | CmdType::Delete
@@ -1431,6 +1455,16 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     s.push_str(" :quals ");
     opt(s, q.jointree.quals.as_ref());
     s.push_str("} :mergeActionList <> :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ");
+    let sets = crate::analyze::expand_grouping_sets(&q.grouping_sets, q.group_distinct, None)
+        .unwrap_or_default();
+    let nulled: Vec<i16> = (q.group_clause.iter().enumerate())
+        .filter(|(_, g)| sets.iter().any(|s| !s.contains(&g.tle_sort_group_ref)))
+        .map(|(i, _)| i as i16 + 1)
+        .collect();
+    let saved_gnull = std::mem::replace(
+        &mut s.gnull,
+        (!nulled.is_empty()).then(|| (s.levels.len() - 1, grti, nulled)),
+    );
     list(s, &q.target_list, target_entry);
     if q.returning_list.is_empty() {
         s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
@@ -1440,8 +1474,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     }
     s.push_str(" :groupClause ");
     list(s, &q.group_clause, sort_clause);
-    s.push_str(" :groupDistinct false :groupingSets <> :havingQual ");
+    w!(" :groupDistinct {} :groupingSets ", b(q.group_distinct));
+    list(s, &q.grouping_sets, grouping_set);
+    s.push_str(" :havingQual ");
     opt(s, q.having_qual.as_ref());
+    s.gnull = saved_gnull;
     s.push_str(" :windowClause ");
     list(s, &q.window_clause, window_clause);
     s.push_str(" :distinctClause ");
@@ -1459,6 +1496,25 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     }
     s.push_str(" :constraintDeps <> :withCheckOptions <> :stmt_location -1 :stmt_len -1}");
     s.levels.pop();
+}
+
+/// `outGroupingSet`.
+fn grouping_set(s: &mut Out, g: &GroupingSet) {
+    use parser::ast::GroupingSetKind as K;
+    let kind = match g.kind {
+        K::Empty => 0,
+        K::Simple => 1,
+        K::Rollup => 2,
+        K::Cube => 3,
+        K::Sets => 4,
+    };
+    let _ = write!(s, "{{GROUPINGSET :kind {kind} :content ");
+    if g.kind == K::Simple {
+        oids(s, 'i', &g.refs);
+    } else {
+        list(s, &g.content, grouping_set);
+    }
+    s.push_str(" :location -1}");
 }
 
 /// `nodeToString` of a Query of a SQL-standard function body (`RETURN`

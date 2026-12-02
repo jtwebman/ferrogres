@@ -8,7 +8,7 @@ use super::sort::sort_rows;
 use super::tuplehash::{Keys, SimpleHash};
 use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
-use crate::nodes::{Aggref, SortKey};
+use crate::nodes::{AggSets, Aggref, SortKey};
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
@@ -183,8 +183,24 @@ impl ArrayBuild {
     }
 }
 
+/// An ordered-set aggregate's final function (orderedsetaggs.c).
+#[derive(Clone, Copy, PartialEq)]
+enum OrderedSet {
+    PercentileDisc { multi: bool },
+    PercentileCont { multi: bool, interval: bool },
+    Mode,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+}
+
 /// One aggregate call (`AggStatePerTrans` + `AggStatePerAgg`).
 pub struct AggRun {
+    /// An ordered-set aggregate: its kind and direct arguments.
+    ordered_set: Option<(OrderedSet, Vec<ExprState>)>,
+    /// The sorted column's type (ordered-set results).
+    elem: Option<Elem>,
     /// Every argument entry, junk ORDER BY ones too.
     pub(super) args: Vec<ExprState>,
     /// The non-junk arguments come first.
@@ -225,7 +241,43 @@ impl AggRun {
                 "cache lookup failed for aggregate %u", a.aggfnoid
             )
         })?;
+        let ordered_set = if agg.aggkind == b'n' {
+            None
+        } else {
+            let kind = match proc_src(cat, agg.aggfinalfn) {
+                "percentile_disc_final" => OrderedSet::PercentileDisc { multi: false },
+                "percentile_disc_multi_final" => OrderedSet::PercentileDisc { multi: true },
+                "percentile_cont_float8_final" => OrderedSet::PercentileCont {
+                    multi: false,
+                    interval: false,
+                },
+                "percentile_cont_interval_final" => OrderedSet::PercentileCont {
+                    multi: false,
+                    interval: true,
+                },
+                "percentile_cont_float8_multi_final" => OrderedSet::PercentileCont {
+                    multi: true,
+                    interval: false,
+                },
+                "percentile_cont_interval_multi_final" => OrderedSet::PercentileCont {
+                    multi: true,
+                    interval: true,
+                },
+                "mode_final" => OrderedSet::Mode,
+                "hypothetical_rank_final" => OrderedSet::Rank,
+                "hypothetical_dense_rank_final" => OrderedSet::DenseRank,
+                "hypothetical_percent_rank_final" => OrderedSet::PercentRank,
+                "hypothetical_cume_dist_final" => OrderedSet::CumeDist,
+                _ => return Err(not_implemented(cat, agg.aggfinalfn)),
+            };
+            let direct = (a.aggdirectargs.iter())
+                .map(|e| compile(cat, e, layout))
+                .collect::<Result<_>>()?;
+            Some((kind, direct))
+        };
         let trans = match proc_src(cat, agg.aggtransfn) {
+            // The rows are kept and sorted (ordered_set_transition[_multi]).
+            _ if ordered_set.is_some() => Trans::IntSum,
             "int2_sum" | "int4_sum" => Trans::IntSum,
             "int2_avg_accum" | "int4_avg_accum" => Trans::IntAvg,
             "numeric_avg_accum" | "int8_avg_accum" => Trans::Numeric { x2: false },
@@ -276,6 +328,7 @@ impl AggRun {
             }
         };
         let fin = match (agg.aggfinalfn, proc_src(cat, agg.aggfinalfn)) {
+            _ if ordered_set.is_some() => Final::None,
             (0, _) => Final::None,
             (_, "numeric_sum" | "numeric_poly_sum") => Final::NumSum,
             (_, "numeric_avg" | "numeric_poly_avg") => Final::NumAvg,
@@ -363,7 +416,20 @@ impl AggRun {
                 Ok((k, f))
             })
             .collect::<Result<_>>()?;
+        let elem = match &ordered_set {
+            Some((
+                OrderedSet::PercentileDisc { multi: true }
+                | OrderedSet::PercentileCont { multi: true, .. },
+                _,
+            )) => Some(super::typeio::elem_info(
+                cat,
+                a.aggargtypes[a.aggdirectargs.len()],
+            )?),
+            _ => None,
+        };
         Ok(AggRun {
+            ordered_set,
+            elem,
             args: a
                 .args
                 .iter()
@@ -521,6 +587,190 @@ impl AggRun {
         Ok(())
     }
 
+    /// An ordered-set aggregate's final function over the group's
+    /// argument rows, sorted (`rows`), with its direct arguments `direct`.
+    fn finish_ordered_set(
+        &self,
+        kind: OrderedSet,
+        rows: Vec<Row>,
+        direct: &[Option<Datum>],
+    ) -> Result<Option<Datum>> {
+        let out_of_range = |p: f64| {
+            error!(
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                "percentile value %g is not between 0 and 1", p
+            )
+        };
+        let bad = |p: f64| !(0.0..=1.0).contains(&p);
+        match kind {
+            OrderedSet::Rank
+            | OrderedSet::DenseRank
+            | OrderedSet::PercentRank
+            | OrderedSet::CumeDist => {
+                // hypothetical_rank_common: the hypothetical row sorts before
+                // its peers (after them for cume_dist).
+                let h: Row = direct[direct.len() - self.nargs..].to_vec();
+                let n = rows.len() as i64;
+                let mut before = Vec::new();
+                for r in rows {
+                    let o = compare(&self.order, &r, &h)?;
+                    if o == Ordering::Less || (o == Ordering::Equal && kind == OrderedSet::CumeDist)
+                    {
+                        before.push(r);
+                    }
+                }
+                let rank = before.len() as i64 + 1;
+                Ok(Some(match kind {
+                    OrderedSet::Rank => Datum::from_i64(rank),
+                    OrderedSet::PercentRank => Datum::from_f64(if n == 0 {
+                        0.0
+                    } else {
+                        (rank - 1) as f64 / n as f64
+                    }),
+                    OrderedSet::CumeDist => Datum::from_f64(rank as f64 / (n + 1) as f64),
+                    _ => {
+                        // minus the duplicates among the rows before
+                        let before = sort_rows(before, &self.order)?;
+                        let mut dups = 0;
+                        for w in before.windows(2) {
+                            if compare(&self.order, &w[0], &w[1])? == Ordering::Equal {
+                                dups += 1;
+                            }
+                        }
+                        Datum::from_i64(rank - dups)
+                    }
+                }))
+            }
+            _ => {
+                // ordered_set_transition: NULL inputs are left out.
+                let vals: Vec<Datum> = rows.into_iter().filter_map(|r| r[0].clone()).collect();
+                let n = vals.len();
+                let at = |i: usize| vals[i].clone();
+                let lerp = |lo: Datum, hi: Datum, p: f64, interval: bool| -> Result<Datum> {
+                    if !interval {
+                        let (l, h) = (lo.as_f64(), hi.as_f64());
+                        return Ok(Datum::from_f64(l + p * (h - l)));
+                    }
+                    use types::datetime::Interval;
+                    use types::datetime::timestamp::{interval_mi, interval_mul, interval_pl};
+                    let (l, h) = (
+                        Interval::from_bytes(lo.as_bytes()),
+                        Interval::from_bytes(hi.as_bytes()),
+                    );
+                    Ok(interval_pl(interval_mul(interval_mi(h, l)?, p)?, l)?.datum())
+                };
+                match kind {
+                    OrderedSet::Mode => {
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        let one = |v: &Datum| -> Row { vec![Some(v.clone())] };
+                        let (mut mode, mut mode_freq) = (0, 0);
+                        let (mut last, mut freq) = (0, 0);
+                        for i in 0..n {
+                            if freq > 0
+                                && compare(&self.order, &one(&vals[i]), &one(&vals[last]))?
+                                    == Ordering::Equal
+                            {
+                                freq += 1;
+                            } else {
+                                last = i;
+                                freq = 1;
+                            }
+                            if freq > mode_freq {
+                                mode = last;
+                                mode_freq = freq;
+                            }
+                        }
+                        Ok(Some(at(mode)))
+                    }
+                    OrderedSet::PercentileDisc { multi: false }
+                    | OrderedSet::PercentileCont { multi: false, .. } => {
+                        let Some(p) = &direct[0] else {
+                            return Ok(None);
+                        };
+                        let p = p.as_f64();
+                        if bad(p) {
+                            return Err(out_of_range(p));
+                        }
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        if let OrderedSet::PercentileCont { interval, .. } = kind {
+                            let x = p * (n - 1) as f64;
+                            let (first, second) = (x.floor() as usize, x.ceil() as usize);
+                            if first == second {
+                                return Ok(Some(at(first)));
+                            }
+                            return Ok(Some(lerp(
+                                at(first),
+                                at(second),
+                                x - first as f64,
+                                interval,
+                            )?));
+                        }
+                        let row = (p * n as f64).ceil() as usize;
+                        Ok(Some(at(row.max(1) - 1)))
+                    }
+                    OrderedSet::PercentileDisc { multi: true }
+                    | OrderedSet::PercentileCont { multi: true, .. } => {
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        let Some(param) = &direct[0] else {
+                            return Ok(None);
+                        };
+                        let f8 = types::array::Elem {
+                            typ: typoid::FLOAT8,
+                            len: 8,
+                            byval: true,
+                            align: b'd',
+                            delim: b',',
+                        };
+                        let pa = Array::decode(param.as_bytes(), &f8)?;
+                        let elem = self.elem.as_ref().unwrap();
+                        let mut items = Vec::with_capacity(pa.items.len());
+                        for p in &pa.items {
+                            let Some(p) = p else {
+                                items.push(None);
+                                continue;
+                            };
+                            let p = p.as_f64();
+                            if bad(p) {
+                                return Err(out_of_range(p));
+                            }
+                            items.push(Some(match kind {
+                                OrderedSet::PercentileCont { interval, .. } => {
+                                    let x = p * (n - 1) as f64;
+                                    let (first, second) = (x.floor() as usize, x.ceil() as usize);
+                                    if second > first {
+                                        lerp(at(first), at(second), x - x.floor(), interval)?
+                                    } else {
+                                        at(first)
+                                    }
+                                }
+                                _ => at(((p * n as f64).ceil() as usize).max(1) - 1),
+                            }));
+                        }
+                        if items.is_empty() {
+                            return Ok(Some(Array::empty(elem.typ).build(elem)?));
+                        }
+                        Ok(Some(
+                            Array {
+                                elemtype: elem.typ,
+                                dims: pa.dims,
+                                lbounds: pa.lbounds,
+                                items,
+                            }
+                            .build(elem)?,
+                        ))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     /// `finalize_aggregate`.
     pub(super) fn finish(&self, st: State) -> Result<Option<Datum>> {
         let bytes = |r: Option<Vec<u8>>| r.map(Datum::from_bytes);
@@ -574,6 +824,28 @@ impl AggRun {
     }
 }
 
+/// Subexpressions of `e` equal to group key `keys[i]` become a reference
+/// to that input column (`(AGG_VARNO, i + 1)` in the Agg's input layout).
+pub(super) fn group_refs(e: &mut crate::nodes::Expr, keys: &[crate::nodes::Expr]) {
+    use crate::nodes::Expr;
+    if let Some(i) = keys.iter().position(|k| k == e) {
+        *e = crate::analyze::var(
+            crate::nodes::AGG_VARNO,
+            i as i16 + 1,
+            e.typ(),
+            e.typmod(),
+            e.collation(),
+        );
+        return;
+    }
+    if matches!(e, Expr::Aggref(_) | Expr::SubLink(_) | Expr::SubPlan(_)) {
+        return;
+    }
+    for c in e.children_mut() {
+        group_refs(c, keys);
+    }
+}
+
 fn not_implemented(cat: &CatalogSnapshot, f: Oid) -> errors::PgError {
     let name = cat.proc(f).map_or("?", |p| p.proname.as_str());
     error!(
@@ -590,6 +862,51 @@ struct Group {
     rows: Vec<Row>,
 }
 
+type SortKeys = Vec<(SortKey, Builtin)>;
+
+/// Grouping sets at run time (nodeAgg.c phases): the sorted rollups in
+/// order (each after the first sorts the input again), then the hashed
+/// sets (filled from the input while the first phase reads it).
+pub struct SetsRun {
+    /// Per sorted rollup: its keys and each set's number of leading keys.
+    sorted: Vec<(SortKeys, Vec<usize>)>,
+    /// Per hashed set: its keys, initial table size and key columns.
+    hashed: Vec<(Keys, u32, Vec<usize>)>,
+    /// The number of group key columns (the first input columns).
+    ngroup: usize,
+}
+
+impl SetsRun {
+    pub(super) fn new(cat: &CatalogSnapshot, s: &AggSets, ngroup: usize) -> Result<SetsRun> {
+        let f = |p| Ok(function(cat, p)?.0);
+        let mut run = SetsRun {
+            sorted: Vec::new(),
+            hashed: Vec::new(),
+            ngroup,
+        };
+        for r in &s.rollups {
+            match &r.hashed {
+                Some(h) => run.hashed.push((
+                    Keys(
+                        (r.keys.iter().zip(&h.procs))
+                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .collect::<Result<_>>()?,
+                    ),
+                    h.nbuckets,
+                    r.keys.iter().map(|k| k.col).collect(),
+                )),
+                None => run.sorted.push((
+                    (r.keys.iter())
+                        .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
+                        .collect::<Result<_>>()?,
+                    r.lens.clone(),
+                )),
+            }
+        }
+        Ok(run)
+    }
+}
+
 /// The `Agg` node's run-time state.
 pub struct AggNode {
     pub(super) child: Node,
@@ -598,6 +915,9 @@ pub struct AggNode {
     pub(super) group: Vec<(SortKey, Builtin)>,
     /// Hashed aggregation: the keys and the initial table size.
     pub(super) hash: Option<(Keys, u32)>,
+    /// GROUPING() calls: their arguments' group key columns.
+    pub(super) grouping: Vec<Vec<usize>>,
+    pub(super) sets: Option<SetsRun>,
     /// Hashed aggregation's result rows, last first.
     pub(super) out: Option<Vec<Row>>,
     pub(super) aggs: Vec<AggRun>,
@@ -654,10 +974,126 @@ impl<'a> AggNode {
         Ok(())
     }
 
+    /// `prepare_projection_slot` + `finalize_aggregates`: `out` (the
+    /// group's first row, its group key columns not in grouping set `set`
+    /// NULL), the aggregates' results, then the GROUPING() values.
+    fn finish_set(
+        &self,
+        cx: &ExecCx<'a>,
+        mut out: Row,
+        groups: Vec<Group>,
+        set: &[usize],
+    ) -> Result<Row> {
+        let ngroup = self.sets.as_ref().map_or(0, |s| s.ngroup);
+        for (c, v) in out.iter_mut().enumerate().take(ngroup) {
+            if !set.contains(&c) {
+                *v = None;
+            }
+        }
+        let mut out = self.finish(cx, out, groups)?;
+        for g in &self.grouping {
+            let v = g.iter().fold(0, |v, c| (v << 1) | !set.contains(c) as i32);
+            out.push(Some(Datum::from_i32(v)));
+        }
+        Ok(out)
+    }
+
+    /// `finalize_aggregates` without grouping sets.
+    fn finish_all(&self, cx: &ExecCx<'a>, out: Row, groups: Vec<Group>) -> Result<Row> {
+        let mut out = self.finish(cx, out, groups)?;
+        out.extend(self.grouping.iter().map(|_| Some(Datum::from_i32(0))));
+        Ok(out)
+    }
+
+    /// `agg_retrieve_direct` over every phase, then the hashed sets
+    /// (`agg_retrieve_hash_table`): all output rows in stock's order.
+    fn run_sets(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        while let Some(r) = self.child.next(cx)? {
+            cx.check_cancel()?;
+            rows.push(r);
+        }
+        let s = self.sets.as_ref().unwrap();
+        let mut out = Vec::new();
+        let mut hashed_out = Vec::new();
+        for (keys, nbuckets, cols) in &s.hashed {
+            let mut table = SimpleHash::new(*nbuckets);
+            let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
+            for r in &rows {
+                let h = keys.hash(r)?;
+                let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, r))?;
+                if !found {
+                    groups.push((r.clone(), self.new_groups()));
+                }
+                self.advance(&mut groups[g].1, r, cx)?;
+            }
+            for g in table.order() {
+                let (first, states) = std::mem::take(&mut groups[g]);
+                hashed_out.push(self.finish_set(cx, first, states, cols)?);
+            }
+        }
+        for (phase, (keys, lens)) in s.sorted.iter().enumerate() {
+            if phase > 0 {
+                rows = sort_rows(rows, keys)?;
+            }
+            let cols =
+                |i: usize| -> Vec<usize> { keys[..lens[i]].iter().map(|k| k.0.col).collect() };
+            if rows.is_empty() {
+                for _ in lens.iter().filter(|&&l| l == 0) {
+                    out.push(self.finish_set(
+                        cx,
+                        vec![None; self.width],
+                        self.new_groups(),
+                        &[],
+                    )?);
+                }
+                continue;
+            }
+            let mut states: Vec<Vec<Group>> = lens.iter().map(|_| self.new_groups()).collect();
+            let mut first = rows[0].clone();
+            for (n, r) in rows.iter().enumerate() {
+                cx.check_cancel()?;
+                if n > 0 && lens[0] > 0 && compare(&keys[..lens[0]], &first, r)? != Ordering::Equal
+                {
+                    // The sets whose group ends here, finest first.
+                    for i in 0..lens.len() {
+                        if i > 0
+                            && (lens[i] == 0
+                                || compare(&keys[..lens[i]], &first, r)? == Ordering::Equal)
+                        {
+                            break;
+                        }
+                        let st = std::mem::replace(&mut states[i], self.new_groups());
+                        out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+                    }
+                    first = r.clone();
+                }
+                for st in &mut states {
+                    self.advance(st, r, cx)?;
+                }
+            }
+            for (i, st) in states.into_iter().enumerate() {
+                out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+            }
+        }
+        out.extend(hashed_out);
+        Ok(out)
+    }
+
     /// `finalize_aggregates`: `out` (the group's first row) and then the
     /// aggregates' results.
     fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
         for (a, g) in self.aggs.iter().zip(groups) {
+            if let Some((kind, direct)) = &a.ordered_set {
+                let d: Row = direct
+                    .iter()
+                    .map(|e| e.eval(&out, cx, None))
+                    .collect::<Result<_>>()?;
+                let rows = sort_rows(g.rows, &a.order)?;
+                let v = a.finish_ordered_set(*kind, rows, &d)?;
+                out.push(v);
+                continue;
+            }
             let mut state = g.state.unwrap();
             if !a.order.is_empty() && !a.presorted {
                 // process_ordered_aggregate_{single,multi}
@@ -703,12 +1139,20 @@ impl<'a> AggNode {
         let mut out = Vec::with_capacity(groups.len());
         for g in table.order().into_iter().rev() {
             let (first, states) = std::mem::take(&mut groups[g]);
-            out.push(self.finish(cx, first, states)?);
+            out.push(self.finish_all(cx, first, states)?);
         }
         Ok(out)
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.sets.is_some() {
+            if self.out.is_none() {
+                let mut rows = self.run_sets(cx)?;
+                rows.reverse();
+                self.out = Some(rows);
+            }
+            return Ok(self.out.as_mut().unwrap().pop());
+        }
         if self.hash.is_some() {
             if self.out.is_none() {
                 self.out = Some(self.fill_hash_table(cx)?);
@@ -754,6 +1198,6 @@ impl<'a> AggNode {
             self.done = true;
         }
         let out = first.unwrap_or_else(|| vec![None; self.width]);
-        Ok(Some(self.finish(cx, out, groups)?))
+        Ok(Some(self.finish_all(cx, out, groups)?))
     }
 }
