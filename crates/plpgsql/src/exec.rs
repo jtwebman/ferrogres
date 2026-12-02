@@ -116,6 +116,10 @@ struct Estate<'f, 'a> {
     atomic: bool,
     /// The error being passed up gets no SQL statement context line.
     skip_spi_ctx: bool,
+    /// The error that ends the cursor loop running now, once the rows
+    /// fetched before it are done; a COMMIT or ROLLBACK in the loop body
+    /// runs the cursor to its end, so it raises the error.
+    pending_err: Option<PgError>,
     /// How many FOR loops over a DML statement's RETURNING rows run.
     dml_loops: u32,
 }
@@ -149,6 +153,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             dyn_params: Vec::new(),
             atomic,
             skip_spi_ctx: false,
+            pending_err: None,
             dml_loops: 0,
         })
     }
@@ -420,6 +425,19 @@ impl<'f, 'a> Estate<'f, 'a> {
             let _ = set;
             let tuple = func.fn_retistuple;
             return Ok((std::mem::take(&mut self.tuple_rows), tuple));
+        }
+        if func.fn_retistuple && self.result_cols.is_none() {
+            // RECORD with no declared columns: the value carries its own.
+            let cols = self.rettuple_cols.take().unwrap_or_default();
+            let v = match self.rettuple.take() {
+                Some(row) => self.form_record(&RecVal {
+                    typid: RECORD,
+                    cols: Rc::new(cols),
+                    values: Some(row),
+                })?,
+                None => None,
+            };
+            return Ok((vec![vec![v]], false));
         }
         if func.fn_retistuple {
             let n = self.result_cols.as_ref().map_or(0, Vec::len);
@@ -744,7 +762,8 @@ impl<'f, 'a> Estate<'f, 'a> {
             }
             nodes::Datum::Row(_) | nodes::Datum::Rec(_) => {
                 if let Some(d) = &v {
-                    if typ != RECORD && self.cat.typ(typ).is_none_or(|t| t.typtype != b'c') {
+                    let base = self.cat.base_type(typ);
+                    if base != RECORD && self.cat.typ(base).is_none_or(|t| t.typtype != b'c') {
                         return Err(error!(
                             sqlstate::DATATYPE_MISMATCH,
                             "cannot assign non-composite value to a record variable"
@@ -1163,7 +1182,10 @@ impl<'f, 'a> Estate<'f, 'a> {
                 query,
                 body,
             } => {
-                let (r, _) = self.run_expr(*query, 0)?;
+                self.spi.partial.set(!self.atomic);
+                let r = self.run_expr(*query, 0);
+                self.spi.partial.set(false);
+                let (r, _) = r?;
                 if r.kind != SpiKind::Select && r.columns.is_empty() {
                     let q = &self.func.exprs[*query].query;
                     return Err(error!(
@@ -1185,7 +1207,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 }
                 let dml = r.kind != SpiKind::Select;
                 self.dml_loops += u32::from(dml);
-                let rc = self.for_query(label.as_deref(), *var, r.columns, r.rows, body);
+                let rc = self.for_query(label.as_deref(), *var, r.columns, r.rows, r.error, body);
                 self.dml_loops -= u32::from(dml);
                 rc?
             }
@@ -1197,7 +1219,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 body,
             } => {
                 let r = self.dynamic(*query, params, 0, false)?;
-                self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
+                self.for_query(label.as_deref(), *var, r.columns, r.rows, None, body)?
             }
             StmtKind::ForC {
                 label,
@@ -1209,7 +1231,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                 let name = self.open_cursor(*curvar, *argquery, None, None, &[], 0)?;
                 let portal = with_state(self.spi.session(), |st| st.portals.remove(&name));
                 let p = portal.expect("opened");
-                let rc = self.for_query(label.as_deref(), *var, p.columns, p.rows, body);
+                let rc = self.for_query(label.as_deref(), *var, p.columns, p.rows, None, body);
                 // The loop closes the cursor; a bound unnamed cursor's
                 // variable goes back to NULL.
                 if let Val::Scalar { value, .. } = &mut self.vals[*curvar]
@@ -1373,7 +1395,10 @@ impl<'f, 'a> Estate<'f, 'a> {
                 )
             });
         }
-        // HoldPinnedPortals
+        // HoldPinnedPortals: the cursor runs to its end first.
+        if let Some(e) = self.pending_err.take() {
+            return Err(e);
+        }
         if self.dml_loops > 0 {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -1625,20 +1650,38 @@ impl<'f, 'a> Estate<'f, 'a> {
         var: Dno,
         cols: Vec<SpiColumn>,
         rows: Vec<Row>,
+        err: Option<PgError>,
         body: &'f [Stmt],
     ) -> Result<Rc_> {
+        // A non-atomic loop fetches one row at a time, so the rows
+        // before the error all run.
         let found = !rows.is_empty();
         let mut rc = Rc_::Ok;
         if rows.is_empty() {
             self.move_row(var, &cols, None)?;
         }
+        let saved = std::mem::replace(&mut self.pending_err, err.clone());
+        let mut broke = false;
         for r in &rows {
-            self.move_row(var, &cols, Some(r))?;
-            let x = self.exec_stmts(body)?;
+            let x = self
+                .move_row(var, &cols, Some(r))
+                .and_then(|()| self.exec_stmts(body));
+            let x = match x {
+                Ok(x) => x,
+                Err(e) => {
+                    self.pending_err = saved;
+                    return Err(e);
+                }
+            };
             if let Some(x) = self.loop_rc(x, label) {
                 rc = x;
+                broke = true;
                 break;
             }
+        }
+        self.pending_err = saved;
+        if let (Some(e), false) = (err, broke) {
+            return Err(e);
         }
         self.set_found(found);
         Ok(rc)
@@ -1776,7 +1819,8 @@ impl<'f, 'a> Estate<'f, 'a> {
             if func.fn_retistuple
                 && let Some(d) = &v
             {
-                if t != RECORD && self.cat.typ(t).is_none_or(|ty| ty.typtype != b'c') {
+                let bt = self.cat.base_type(t);
+                if bt != RECORD && self.cat.typ(bt).is_none_or(|ty| ty.typtype != b'c') {
                     return Err(error!(
                         sqlstate::DATATYPE_MISMATCH,
                         "cannot return non-composite value from function returning composite type"
@@ -2170,6 +2214,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                 too_many
             };
             self.assign_into(target, strict, level, true, &r, Some(id))?;
+        } else if r.kind == SpiKind::Utility && !r.columns.is_empty() {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "query has no destination for result data"
+            ));
         } else if r.kind == SpiKind::Select {
             return Err(error!(
                 sqlstate::SYNTAX_ERROR,

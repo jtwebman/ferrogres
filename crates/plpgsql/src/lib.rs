@@ -10,10 +10,13 @@
 //! Trigger functions run through [`ProcLanguage::call_trigger`]
 //! ([`exec::exec_trigger`]), compiled once per function and table.
 //!
-//! Not here yet: transition tables (REFERENCING), event triggers, COMMIT and
-//! ROLLBACK in procedures, composite values crossing into SQL (whole-row
-//! variables as query parameters, `RETURN` of a row expression). Exception
-//! blocks run in a subtransaction ([`query::spi::Spi::begin_subxact`]).
+//! COMMIT and ROLLBACK work in procedures and DO blocks called from the top
+//! level outside a transaction block ([`query::spi::Spi::end_transaction`]).
+//! Exception blocks run in a subtransaction
+//! ([`query::spi::Spi::begin_subxact`]).
+//!
+//! Not here yet: transition tables (REFERENCING), event triggers, nested
+//! record field assignment, procedures with SET clauses staying atomic.
 
 pub mod comp;
 pub mod exec;

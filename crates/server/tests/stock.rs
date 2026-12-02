@@ -1319,6 +1319,37 @@ fn plpgsql() {
     }
 }
 
+/// `sql/plpgsql_xact.sql` (P1-66: COMMIT/ROLLBACK in procedures and DO, SET
+/// through SPI, composite values) through `difftest`, simple and extended
+/// protocol: zero differences.
+#[test]
+fn plpgsql_xact() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/plpgsql_xact.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "plpgsql_xact.sql", &opts, &mut out)
+            .unwrap();
+        assert!(sum.statements > 60, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// The pg_proc and pg_depend rows our CREATE FUNCTION writes, read back by
 /// stock from our folder, equal stock's own (prosqlbody included).
 #[test]

@@ -181,6 +181,9 @@ pub struct SpiResult {
     pub rows: Vec<Row>,
     /// Rows returned or affected.
     pub processed: u64,
+    /// With [`Spi::partial`]: the error that stopped the query after
+    /// `rows` (a cursor would have returned those first).
+    pub error: Option<PgError>,
 }
 
 /// An open internal subtransaction ([`Spi::begin_subxact`]).
@@ -213,6 +216,9 @@ pub struct Spi<'a> {
     /// A snapshot was taken in this transaction (`FirstSnapshotSet`);
     /// false after a procedure's COMMIT until its next query.
     snapshot_set: Cell<bool>,
+    /// A query that fails midway gives the rows before the error and
+    /// the error (for a FOR loop over a cursor).
+    pub partial: Cell<bool>,
 }
 
 impl<'a> Spi<'a> {
@@ -232,6 +238,7 @@ impl<'a> Spi<'a> {
             fresh: Cell::new(false),
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
+            partial: Cell::new(false),
         })
     }
 
@@ -255,6 +262,7 @@ impl<'a> Spi<'a> {
             fresh: Cell::new(false),
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
+            partial: Cell::new(false),
         })
     }
 
@@ -282,6 +290,7 @@ impl<'a> Spi<'a> {
             fresh: Cell::new(false),
             nonatomic: Cell::new(false),
             snapshot_set: Cell::new(true),
+            partial: Cell::new(false),
         }
     }
 
@@ -584,6 +593,7 @@ impl<'a> Spi<'a> {
             columns: Vec::new(),
             rows: Vec::new(),
             processed: 0,
+            error: None,
         }))
     }
 
@@ -619,6 +629,7 @@ impl<'a> Spi<'a> {
                     processed: rows.len() as u64,
                     columns,
                     rows,
+                    error: None,
                 });
             }
         };
@@ -653,16 +664,27 @@ impl<'a> Spi<'a> {
             CmdType::Delete => SpiKind::Delete,
             CmdType::Merge => SpiKind::Merge,
         };
+        let mut error = None;
         let (processed, rows) = if let Plan::ModifyTable { .. } = planned.plan {
             exec::modify::run(&cx, &planned.plan)?
         } else {
             let mut node = exec::init(&cx, &planned.plan)?;
             let mut rows = Vec::new();
-            while let Some(r) = node.next(&cx)? {
-                cx.check_cancel()?;
-                rows.push(r);
-                if limit > 0 && rows.len() as u64 >= limit {
-                    break;
+            loop {
+                match node.next(&cx) {
+                    Ok(Some(r)) => {
+                        cx.check_cancel()?;
+                        rows.push(r);
+                        if limit > 0 && rows.len() as u64 >= limit {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) if self.partial.get() => {
+                        error = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             (rows.len() as u64, rows)
@@ -687,6 +709,7 @@ impl<'a> Spi<'a> {
             columns,
             rows,
             processed,
+            error,
         })
     }
 
@@ -735,6 +758,7 @@ impl<'a> Spi<'a> {
                     columns: Vec::new(),
                     rows: Vec::new(),
                     processed: 0,
+                    error: None,
                 });
             }
             Stmt::VariableShow(v) => {
@@ -757,10 +781,11 @@ impl<'a> Spi<'a> {
                     })
                     .collect::<Vec<Row>>();
                 return Ok(SpiResult {
-                    kind: SpiKind::Select,
+                    kind: SpiKind::Utility,
                     processed: rows.len() as u64,
                     columns,
                     rows,
+                    error: None,
                 });
             }
             _ => {}
@@ -817,6 +842,7 @@ impl<'a> Spi<'a> {
                 processed: rows.len() as u64,
                 columns,
                 rows,
+                error: None,
             });
         }
         Ok(SpiResult {
@@ -824,6 +850,7 @@ impl<'a> Spi<'a> {
             columns: Vec::new(),
             rows: Vec::new(),
             processed: 0,
+            error: None,
         })
     }
 

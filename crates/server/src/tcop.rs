@@ -792,7 +792,14 @@ impl Session {
         // Procedural code ended transactions: catch up.
         let restarts = self.query.xact_restarts.take();
         if restarts > 0 {
+            // The running portal carries on in the new transaction.
+            let old = self.xact.generation;
             self.xact.restarted(restarts);
+            for p in self.portals.values_mut() {
+                if p.generation == old {
+                    p.generation = self.xact.generation;
+                }
+            }
             if let Some(c) = self.xact.catalog()? {
                 self.catalog = c;
             }

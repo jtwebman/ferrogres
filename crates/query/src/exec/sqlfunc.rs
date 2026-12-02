@@ -516,14 +516,21 @@ impl SqlFnCall {
             };
             let cat = cx.io.cat;
             let mut it = r.into_iter();
-            if self.rettype != RECORD && cat.typ(self.rettype).is_some_and(|t| t.typrelid != 0) {
-                let desc = super::record::named_desc(cat, self.rettype)?;
+            let base = cat.base_type(self.rettype);
+            if base != RECORD && cat.typ(base).is_some_and(|t| t.typrelid != 0) {
+                let desc = super::record::named_desc(cat, base)?;
                 let vals: Row = desc
                     .iter()
-                    .map(|a| if a.typid == 0 { None } else { it.next().flatten() })
+                    .map(|a| {
+                        if a.typid == 0 {
+                            None
+                        } else {
+                            it.next().flatten()
+                        }
+                    })
                     .collect();
                 let tr = super::record::trailer(cat, &desc);
-                return super::record::form(self.rettype, &desc, &tr, &vals).map(Some);
+                return super::record::form(base, &desc, &tr, &vals).map(Some);
             }
             let p = cat.proc(self.funcid);
             let cols = p.and_then(|p| result_columns(cat, p, self.rettype));
@@ -551,7 +558,30 @@ impl SqlFnCall {
         let Some(vals) = self.arg_values(row, cx, None)? else {
             return Ok(Vec::new());
         };
-        Ok(self.run(vals, cx, true)?.0)
+        let (rows, tuple) = self.run(vals, cx, true)?;
+        // A RECORD function without declared columns returns each row as
+        // one record value: its fields are the row.
+        let cat = cx.io.cat;
+        let undeclared = self.rettype == RECORD
+            && !tuple
+            && cat
+                .proc(self.funcid)
+                .is_some_and(|p| result_columns(cat, p, RECORD).is_none())
+            && cat
+                .proc(self.funcid)
+                .is_some_and(|p| p.prolang != catalog::SQL_LANGUAGE_ID);
+        if !undeclared {
+            return Ok(rows);
+        }
+        rows.into_iter()
+            .map(|r| match r.into_iter().next().flatten() {
+                Some(d) => Ok(super::record::deform(cat, &d)?
+                    .vals
+                    .into_iter()
+                    .collect::<Row>()),
+                None => Ok(Vec::new()),
+            })
+            .collect()
     }
 
     /// `fmgr_sql`: run every statement; the final one's projected rows

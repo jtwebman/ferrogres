@@ -242,7 +242,7 @@ pub fn show(ctx: &QueryCtx, name: &str) -> Result<(Vec<String>, Vec<Vec<String>>
         let rows = g
             .show_all()
             .into_iter()
-            .map(|(n, v, d)| vec![n.into(), v.into(), d.into()])
+            .map(|(n, v, d)| vec![n.into(), v, d.into()])
             .collect();
         return Ok((
             vec!["name".into(), "setting".into(), "description".into()],
