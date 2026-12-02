@@ -226,3 +226,17 @@ copy vp from stdin;
 copy vp to stdout;
 select * from vp1;
 copy vp1 to stdout;
+-- ENCODING
+create table en (a text);
+copy en from program 'printf "caf\351\n"' (encoding 'latin1');
+copy en from program 'printf "caf\303\251\n"' (encoding 'utf8');
+copy en from program 'printf "\344\n"' (encoding 'iso-8859-1');
+copy en from stdin (encoding 'nonesuch');
+\.
+copy en from stdin (encoding 'latin1', encoding 'utf8');
+\.
+select a, length(a) from en order by 1;
+copy en to program 'od -c' (encoding 'latin1');
+copy en to stdout (encoding 'utf8');
+copy en to program 'od -c' (encoding 'sql_ascii');
+copy (select 'a' || chr(8364)) to program 'od -c' (encoding 'latin1');

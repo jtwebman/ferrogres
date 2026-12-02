@@ -79,6 +79,8 @@ struct Opts {
     force_null: ColSel,
     convert_select: ColSel,
     encoding: Option<String>,
+    /// The file is LATIN1 (the one encoding transcoded besides UTF8).
+    latin1: bool,
     force_array: bool,
     on_error: OnError,
     /// 0 = silent, 1 = default, 2 = verbose
@@ -179,6 +181,7 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         force_null: ColSel::None,
         convert_select: ColSel::None,
         encoding: None,
+        latin1: false,
         force_array: false,
         on_error: OnError::Stop,
         log_verbosity: 1,
@@ -257,7 +260,30 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                 if o.encoding.is_some() {
                     return Err(conflicting(d));
                 }
-                o.encoding = Some(def_string(d)?);
+                let name = def_string(d)?;
+                // PG_UTF8, PG_SQL_ASCII, PG_LATIN1: what convert_from/to do.
+                match catalog::encoding_by_name(&name) {
+                    e if e < 0 => {
+                        return Err(pos(
+                            error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "argument to option \"%s\" must be a valid encoding name",
+                                "encoding"
+                            ),
+                            d,
+                        ));
+                    }
+                    0 | 6 => {}
+                    8 => o.latin1 = true,
+                    e => {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "COPY encoding %s is not supported yet",
+                            catalog::encoding_name(e)
+                        ));
+                    }
+                }
+                o.encoding = Some(name);
             }
             "force_array" => {
                 if force_array_set {
@@ -831,6 +857,7 @@ struct Input<'a> {
     /// The current line without its terminator.
     line: Vec<u8>,
     lineno: u64,
+    latin1: bool,
 }
 
 impl Input<'_> {
@@ -839,6 +866,7 @@ impl Input<'_> {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
+        let start = self.buf.len();
         match &mut self.src {
             Src::Fe(fe) => match fe.copy_in_read()? {
                 Some(d) => self.buf.extend_from_slice(&d),
@@ -846,6 +874,12 @@ impl Input<'_> {
             },
             Src::File(f) => read_chunk(f, &mut self.buf, &mut self.eof)?,
             Src::Prog(c) => read_chunk(c.stdout.as_mut().unwrap(), &mut self.buf, &mut self.eof)?,
+        }
+        if self.latin1 {
+            // LATIN1 to UTF8 (latin12utf8)
+            let tail = self.buf.split_off(start);
+            let s: String = tail.iter().map(|&b| b as char).collect();
+            self.buf.extend_from_slice(s.as_bytes());
         }
         Ok(())
     }
@@ -1568,6 +1602,7 @@ fn copy_from(
         eol: Eol::Unknown,
         line: Vec::new(),
         lineno: 0,
+        latin1: o.latin1 && !binary,
     };
     let mut wh = Where {
         rel: rel.relname.clone(),
@@ -2374,6 +2409,9 @@ fn copy_to(
             }
         }
         line.push(b'\n');
+        if o.latin1 {
+            to_latin1(&mut line)?;
+        }
         sink.send(&line)?;
     }
     let mut count = 0u64;
@@ -2410,6 +2448,9 @@ fn copy_to(
             }
             json_row(&names, &types, r, &mut line);
             line.push(b'\n');
+            if o.latin1 {
+                to_latin1(&mut line)?;
+            }
             sink.send(&line)?;
             count += 1;
             return Ok(());
@@ -2425,6 +2466,9 @@ fn copy_to(
             }
         }
         line.push(b'\n');
+        if o.latin1 {
+            to_latin1(&mut line)?;
+        }
         sink.send(&line)?;
         count += 1;
         Ok(())
@@ -2643,6 +2687,37 @@ fn read_bin_field(inp: &mut Input) -> Result<Field> {
         return Err(eof());
     }
     Ok(Field::Val(v))
+}
+
+/// UTF8 to LATIN1 for a line of COPY TO output (utf82latin1).
+fn to_latin1(line: &mut Vec<u8>) -> Result<()> {
+    if line.is_ascii() {
+        return Ok(());
+    }
+    let s = String::from_utf8_lossy(line).into_owned();
+    let mut out = Vec::with_capacity(line.len());
+    for c in s.chars() {
+        match u8::try_from(c as u32) {
+            Ok(b) => out.push(b),
+            Err(_) => {
+                let mut buf = [0; 4];
+                let hex: Vec<String> = c
+                    .encode_utf8(&mut buf)
+                    .bytes()
+                    .map(|b| format!("0x{b:02x}"))
+                    .collect();
+                return Err(error!(
+                    sqlstate::UNTRANSLATABLE_CHARACTER,
+                    "character with byte sequence %s in encoding \"%s\" has no equivalent in encoding \"%s\"",
+                    hex.join(" "),
+                    "UTF8",
+                    "LATIN1"
+                ));
+            }
+        }
+    }
+    *line = out;
+    Ok(())
 }
 
 fn force_flags_query(sel: &ColSel, names: &[String]) -> Result<Vec<bool>> {
