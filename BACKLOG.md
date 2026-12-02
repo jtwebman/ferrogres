@@ -668,7 +668,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `uuid.sql` matches stock (random values aside: monotonicity/version/timestamp checks).
 
 ### P1-88 portals resume a live executor
-- status: doing (agent p1-cursors)
+- status: done (left: PL/pgSQL refcursors shared with SQL FETCH, FOR UPDATE row locks (P2-5), DECLARE in SQL fns, CURRENT OF $n, binary FETCH of reg* types)
 - deps: P1-26
 - owns: crates/query (exec), crates/server (tcop portals)
 - do: SQL cursors DECLARE [BINARY] [ASENSITIVE|INSENSITIVE] [NO] SCROLL CURSOR [WITH|WITHOUT HOLD] FOR …, FETCH/MOVE (all directions, counts, FORWARD/BACKWARD ALL, ABSOLUTE/RELATIVE), CLOSE [ALL], WHERE CURRENT OF, `pg_cursors`, cursors closed/marked failed on subxact abort (P2-7), WITH HOLD materialized at commit; extended-protocol Execute with a row limit and cursors (DECLARE/FETCH/MOVE/CLOSE, WITH HOLD) keep a live executor instead of buffering the whole result (needs an owned/self-contained plan state); binary path for limited Execute via `alias_send`.
@@ -737,6 +737,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query, crates/server
 - do: `unnest()` of a composite-type array crashes the server (found by P1-54) — fix and make sure no query input can panic a connection thread (catch_unwind at the connection boundary returning an internal error, like stock's elog(ERROR), if not already); extended-protocol Describe of EXPLAIN returns NoData instead of a "QUERY PLAN" RowDescription (several agents had to run tests simple-only); window-clause deparse parens in EXPLAIN (`PARTITION BY ((i.i % 2))` vs stock); aggregate ORDER BY not shown in EXPLAIN VERBOSE; `FROM (VALUES …) t(a)` should plan as a Values Scan, not a subquery scan.
 - done when: those cases match stock and the affected stock tests can run in both protocols.
+
+### P1-98 small bugs found along the way
+- status: doing (agent p1-smallbugs)
+- deps: —
+- owns: crates/query, crates/storage (toast lookup), crates/server
+- do: TOAST reads of a table created in the same uncommitted transaction fail with "could not open relation with OID" (toast lookup sees only committed catalog rows — use the session's catalog snapshot); bit-string constants `B'1010'`/`X'1F'` in the analyzer (~89 regress errors); `pg_column_size`, `pg_column_compression`, `pg_column_toast_chunk_id`; EXPLAIN of `SELECT generate_series(…)` missing the `->  Result` under ProjectSet; protocol portals and SQL cursors share one name space like stock (Bind sees a SQL cursor's name, CLOSE ALL closes protocol portals); binary FETCH / binary results of reg* types via `alias_send` everywhere.
+- done when: each case matches stock in a stock test.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -855,6 +862,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-88 SQL cursors + live portals: executor nodes own their state (no borrows; storage `ClusterRef`, shared Heap/Bt scans, MVCC check in query) so portals keep a live executor — limited Execute streams/resumes (memory flat over 1e8 rows); DECLARE (all options), FETCH/MOVE (stock's fetch logic), CLOSE [ALL], pg_cursors, BINARY, WITH HOLD materialized at commit, cursors dropped on xact end / savepoint rollback (`Session.xact_gen`), WHERE CURRENT OF (inheritance, scroll, newest version), EXPLAIN DECLARE. `tests/sql/portals.sql` 0 diffs.
 - First pgbench comparison (2026-12-01, scale 1, 15 s runs, same machine, 2 agents compiling — rough): tpcb c1 stock 7,040 / ferro 240 tps; tpcb c8 4,878 / 167; select-only c1 45,130 / 30,195; select-only c8 177,510 / 77,803. Ferro TPC-B degrades during a run (739 tps over 5 s → 240 over 15 s): no HOT/pruning/VACUUM, so dead versions pile up on the hot rows (P2-9, P2-4e), and one global buffer lock (P2-1) stops write scaling. Ferro writes no WAL/fsync yet, so the real gap is larger. Reads are 0.4–0.7× stock.
 - P1-54 JSON_TABLE (`analyze/jsontable.rs`, `exec/tablefunc.rs`, `RteKind::TableFunc`, `Plan::TableFuncScan`): all column kinds, NESTED with stock's outer/sibling-union semantics, ON ERROR/EMPTY, LATERAL, EXPLAIN Table Function Scan (+VERBOSE call), stored TABLEFUNC trees, viewdef deparse. `tests/sql/sqljson_jsontable.sql` 0 diffs (both protocols).
 - P2-7 slice 1 subtransactions: lazy subxids (parent first), pg_subtrans pages in stock format, 64-subxid cache + overflow, snapshots with subxip/overflow, pg_xact tree status at commit/abort, own released/rolled-back subxacts in visibility; SAVEPOINT/RELEASE/ROLLBACK TO undo heap writes, catalog snapshot, SET LOCAL, transaction_read_only; PL/pgSQL exception blocks are subtransactions (old "cannot catch…" error gone); deferred trigger events/SET CONSTRAINTS dropped on rollback. Oracle: stock reads right rows after mixed RELEASE/ROLLBACK TO + shutdown. `tests/sql/subxact.sql` ~800 lines 0 diffs.
