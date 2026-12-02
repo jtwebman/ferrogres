@@ -513,6 +513,34 @@ impl Params {
         tuples: f64,
         rows: f64,
     ) -> (Est, f64) {
+        self.hashjoin_ex(
+            outer,
+            inner,
+            nclauses,
+            bucketsize,
+            hash_qc,
+            other_qc,
+            tuples,
+            rows,
+            SemiCost::default(),
+        )
+    }
+
+    /// [`Params::hashjoin`] with the semi/anti/unique-inner cases of
+    /// `final_cost_hashjoin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hashjoin_ex(
+        &self,
+        outer: Est,
+        inner: Est,
+        nclauses: usize,
+        bucketsize: &dyn Fn(f64) -> f64,
+        hash_qc: QualCost,
+        other_qc: QualCost,
+        tuples: f64,
+        rows: f64,
+        sc: SemiCost,
+    ) -> (Est, f64) {
         let n = nclauses as f64;
         let mut startup = outer.startup + inner.total;
         let mut run = outer.total - outer.startup;
@@ -529,13 +557,36 @@ impl Params {
             startup += self.seq_page_cost * ip;
             run += self.seq_page_cost * (ip + 2.0 * op);
         }
-        let bucket = bucketsize(nbuckets * nbatch);
-        // no statistics: the most common value's frequency is unknown (1.0)
-        if relation_byte_size(clamp_row_est(inner.rows), inner.width) > self.hash_mem() {
+        let virtualbuckets = nbuckets * nbatch;
+        // a unique-ified inner side hashes well (RELATION_WAS_MADE_UNIQUE)
+        let (bucket, mcvfreq) = if sc.unique_inner_rel {
+            (1.0 / virtualbuckets, 1.0 / inner.rows)
+        } else {
+            // no statistics: the most common value's frequency is unknown (1.0)
+            (bucketsize(virtualbuckets), 1.0)
+        };
+        if relation_byte_size(clamp_row_est(inner.rows * mcvfreq), inner.width) > self.hash_mem() {
             startup += DISABLE_COST;
         }
         startup += hash_qc.startup;
-        run += hash_qc.per_tuple * outer.rows * clamp_row_est(inner.rows * bucket) * 0.5;
+        let tuples = if let Some((frac, count)) = sc.factors {
+            let matched = (outer.rows * frac).round_ties_even();
+            let scan_frac = 2.0 / (count + 1.0);
+            run +=
+                hash_qc.per_tuple * matched * clamp_row_est(inner.rows * bucket * scan_frac) * 0.5;
+            run += hash_qc.per_tuple
+                * (outer.rows - matched)
+                * clamp_row_est(inner.rows / virtualbuckets)
+                * 0.05;
+            if sc.anti {
+                outer.rows - matched
+            } else {
+                matched
+            }
+        } else {
+            run += hash_qc.per_tuple * outer.rows * clamp_row_est(inner.rows * bucket) * 0.5;
+            tuples
+        };
         startup += other_qc.startup;
         run += (self.cpu_tuple_cost + other_qc.per_tuple) * tuples;
         (
@@ -567,13 +618,33 @@ impl Params {
         tuples: f64,
         rows: f64,
     ) -> (Est, Est, bool) {
+        self.mergejoin_ex(outer, inner, merge_qc, other_qc, tuples, rows, false)
+    }
+
+    /// [`Params::mergejoin`]; `no_rescan`: no inner rows are fetched again
+    /// (`skip_mark_restore`, or a unique-ified outer side).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mergejoin_ex(
+        &self,
+        outer: Est,
+        inner: Est,
+        merge_qc: QualCost,
+        other_qc: QualCost,
+        tuples: f64,
+        rows: f64,
+        no_rescan: bool,
+    ) -> (Est, Est, bool) {
         let inner_path_rows = if inner.rows <= 0.0 { 1.0 } else { inner.rows };
         let outer_rows = clamp_row_est(if outer.rows <= 0.0 { 1.0 } else { outer.rows });
         let inner_rows = clamp_row_est(inner_path_rows);
         let mut startup = outer.startup + inner.startup;
         let run = outer.total - outer.startup;
         let inner_run = inner.total - inner.startup;
-        let rescanned = (tuples - inner_path_rows).max(0.0);
+        let rescanned = if no_rescan {
+            0.0
+        } else {
+            (tuples - inner_path_rows).max(0.0)
+        };
         let ratio = 1.0 + rescanned / inner_rows;
         let bare_inner = inner_run * ratio;
         let mat_inner = inner_run + self.cpu_operator_cost * inner_rows * ratio;
@@ -604,17 +675,57 @@ impl Params {
         rows: f64,
         qc: QualCost,
     ) -> Est {
+        self.nestloop_ex(outer, inner, rescan, rows, qc, None)
+    }
+
+    /// [`Params::nestloop`]; `factors`: a semi or anti join's (or one
+    /// with a unique inner side) (`outer_match_frac`, `match_count`), the
+    /// inner scan stopping at the first match (no inner index scans on
+    /// the join quals: `has_indexed_join_quals` is false).
+    pub fn nestloop_ex(
+        &self,
+        outer: Est,
+        inner: Est,
+        rescan: (f64, f64),
+        rows: f64,
+        qc: QualCost,
+        factors: Option<(f64, f64)>,
+    ) -> Est {
         let orows = outer.rows.max(1.0);
+        let irows = inner.rows.max(1.0);
         let mut run = outer.total - outer.startup;
         if orows > 1.0 {
             run += (orows - 1.0) * rescan.0;
         }
-        run += inner.total - inner.startup;
-        if orows > 1.0 {
-            run += (orows - 1.0) * (rescan.1 - rescan.0);
-        }
+        let inner_run = inner.total - inner.startup;
+        let inner_rescan_run = rescan.1 - rescan.0;
+        let ntuples = if let Some((frac, count)) = factors {
+            let mut matched = (orows * frac).round_ties_even();
+            let mut unmatched = orows - matched;
+            let scan_frac = 2.0 / (count + 1.0);
+            let ntuples = matched * irows * scan_frac + unmatched * irows;
+            run += inner_run;
+            if unmatched >= 1.0 {
+                unmatched -= 1.0;
+            } else {
+                matched -= 1.0;
+            }
+            if matched > 0.0 {
+                run += matched * inner_rescan_run * scan_frac;
+            }
+            if unmatched > 0.0 {
+                run += unmatched * inner_rescan_run;
+            }
+            ntuples
+        } else {
+            run += inner_run;
+            if orows > 1.0 {
+                run += (orows - 1.0) * inner_rescan_run;
+            }
+            orows * irows
+        };
         let startup = outer.startup + inner.startup + qc.startup;
-        run += (self.cpu_tuple_cost + qc.per_tuple) * orows * inner.rows.max(1.0);
+        run += (self.cpu_tuple_cost + qc.per_tuple) * ntuples;
         Est {
             startup,
             total: startup + run,
@@ -654,6 +765,17 @@ impl Params {
         }
         e
     }
+}
+
+/// The semi/anti/unique-inner cases of a hash join's cost.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SemiCost {
+    /// `SemiAntiJoinFactors` (`outer_match_frac`, `match_count`) of a
+    /// SEMI or ANTI join or one with a unique inner side.
+    pub factors: Option<(f64, f64)>,
+    pub anti: bool,
+    /// The inner side is a unique-ified semi join RHS.
+    pub unique_inner_rel: bool,
 }
 
 /// What running a path again costs (`cost_rescan`'s cases).
@@ -1374,6 +1496,109 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         "positionsel" => 0.1,
         _ => 0.5,
     }
+}
+
+/// `clauselist_selectivity` with `JOIN_SEMI`/`JOIN_ANTI` (the same) and no
+/// statistics: the fraction of outer rows with a match. `inner` says
+/// which Vars are the join's inner (RHS) side, `rel_rows` a Var's base
+/// relation rows after its restrictions, `inner_rows` the RHS rows.
+pub fn semi_selectivity(
+    cat: &CatalogSnapshot,
+    es: &[&Expr],
+    col: ColInfo,
+    inner: &dyn Fn(&Var) -> bool,
+    rel_rows: &dyn Fn(&Var) -> Option<f64>,
+    inner_rows: f64,
+) -> f64 {
+    es.iter()
+        .map(|e| semi_clause_selectivity(cat, e, col, inner, rel_rows, inner_rows))
+        .product()
+}
+
+/// `eqjoinsel` → `eqjoinsel_semi` (selfuncs.c) and `neqjoinsel`'s semi
+/// case without statistics; other clauses as for an inner join.
+fn semi_clause_selectivity(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    col: ColInfo,
+    inner: &dyn Fn(&Var) -> bool,
+    rel_rows: &dyn Fn(&Var) -> Option<f64>,
+    inner_rows: f64,
+) -> f64 {
+    let normal = || clause_selectivity(cat, e, col);
+    let Expr::Op(o) = e else { return normal() };
+    if o.kind != OpKind::Op || o.args.len() != 2 {
+        return normal();
+    }
+    let rest = cat
+        .oper(o.opno)
+        .and_then(|op| cat.proc(op.oprrest))
+        .map_or("", |p| p.proname.as_str());
+    let side_of = |a: &Expr| {
+        let vs = a.vars();
+        if vs.is_empty() {
+            None
+        } else if vs.iter().all(|v| inner(v)) {
+            Some(true)
+        } else if vs.iter().all(|v| !inner(v)) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let (l, r) = (side_of(&o.args[0]), side_of(&o.args[1]));
+    let (outer_arg, inner_arg) = match (l, r) {
+        (Some(false), Some(true)) => (&o.args[0], &o.args[1]),
+        (Some(true), Some(false)) => (&o.args[1], &o.args[0]),
+        _ => return normal(),
+    };
+    match rest {
+        "neqsel" => return 1.0,
+        "eqsel" => {}
+        _ => return normal(),
+    }
+    // get_variable_numdistinct of a side, and its base relation's rows
+    let nd = |a: &Expr| -> (f64, bool, Option<f64>) {
+        let vs = a.vars();
+        let one = vs.iter().all(|v| v.varno == vs[0].varno);
+        let rows = if one { rel_rows(vs[0]) } else { None };
+        let (n, d) = match strip(a) {
+            Expr::Var(v) => numdistinct_ex(v, col(v)),
+            _ => {
+                let fake = Var {
+                    varattno: 1,
+                    vartype: a.typ(),
+                    ..vs[0].clone()
+                };
+                let st = col(vs[0]).filter(|_| one);
+                numdistinct_ex(&fake, st.map(|s| ColStat { unique: false, ..s }))
+            }
+        };
+        (n, d, rows)
+    };
+    let (nd1, d1, _) = nd(outer_arg);
+    let (mut nd2, mut d2, rows2) = nd(inner_arg);
+    let selec_inner = normal();
+    if let Some(r) = rows2
+        && nd2 >= r
+    {
+        nd2 = r;
+        d2 = false;
+    }
+    if nd2 >= inner_rows {
+        nd2 = inner_rows;
+        d2 = false;
+    }
+    let selec = if !d1 && !d2 {
+        if nd1 <= nd2 || nd2 < 0.0 {
+            1.0
+        } else {
+            nd2 / nd1
+        }
+    } else {
+        0.5
+    };
+    selec.min(inner_rows * selec_inner)
 }
 
 /// A column's relation: (key, tuples, rows after its restrictions, the

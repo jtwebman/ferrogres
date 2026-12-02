@@ -15,7 +15,11 @@
 //! that has all its relations. An outer join is one item: its two sides
 //! are join problems of their own, an ON conjunct on its nullable side
 //! alone filters that side, and a WHERE conjunct that can't go below it
-//! filters its result.
+//! filters its result. A semi or anti join (a pulled-up sublink) joins
+//! its LHS into the problem and is an item for its RHS, which joins only
+//! a relation holding its `min_lefthand`, or, for a semi join made unique
+//! (`create_unique_paths`: HashAggregate or Sort + Unique), any relation
+//! by an inner join.
 //!
 //! A relation keeps the paths `add_path` keeps (cheapest, and the ones
 //! whose sort order a merge join or ORDER BY can use). Pathkeys stand on
@@ -26,8 +30,11 @@
 //! ponytail: outer joins are never reordered with other joins, there are
 //! no equivalence classes for clauses (no implied `a = c` from `a = b and
 //! b = c`, no constants propagated through `=`), no parameterized (inner
-//! index scan) or memoized nested loops, no unique-inner or semi/anti
-//! join costing, no incremental sort, ORDER BY's order is used only
+//! index scan) or memoized nested loops, no `innerrel_is_unique`, no
+//! `have_join_order_restriction` (a clauseless join a semi or anti join
+//! needs is tried only when a level has no other join), nested loop join
+//! filters keep a clause's written order (stock rebuilds equivalence
+//! class clauses outer = inner), no incremental sort, ORDER BY's order is used only
 //! without LIMIT, and problems of more than eight items (or with LATERAL
 //! references) keep the FROM order of nested loops.
 
@@ -56,6 +63,20 @@ const FUZZ: f64 = 1.01;
 enum Item {
     Rel(usize),
     Outer(Box<OuterJoin>),
+    /// A semi or anti join's RHS (pulled-up sublinks): joined only to
+    /// relations having all of `lhs`.
+    Semi(Box<SemiJoin>),
+}
+
+/// `SpecialJoinInfo` of a semi or anti join whose LHS is the rest of the
+/// problem.
+struct SemiJoin {
+    jointype: JoinType,
+    right: Problem,
+    /// The join quals (indexes into the clauses).
+    on: Vec<usize>,
+    /// `min_lefthand`.
+    lhs: BTreeSet<usize>,
 }
 
 struct OuterJoin {
@@ -98,6 +119,7 @@ fn item_rels(it: &Item, out: &mut BTreeSet<usize>) {
             problem_rels(&o.left, out);
             problem_rels(&o.right, out);
         }
+        Item::Semi(s) => problem_rels(&s.right, out),
     }
 }
 
@@ -133,6 +155,43 @@ impl Build {
     fn flatten(&mut self, n: &JoinNode, p: &mut Problem, pool: &mut Vec<Expr>) {
         match n {
             JoinNode::Rel(r) => p.items.push(Item::Rel(*r)),
+            JoinNode::Join(j) if matches!(j.jointype, JoinType::Semi | JoinType::Anti) => {
+                // the LHS joins this problem; quals of one side alone go
+                // below the join (an anti join keeps its LHS ones)
+                self.flatten(&j.larg, p, pool);
+                let mut lrels = BTreeSet::new();
+                rels_of(&j.larg, &mut lrels);
+                let mut rrels = BTreeSet::new();
+                rels_of(&j.rarg, &mut rrels);
+                let (mut rpool, mut on) = (Vec::new(), Vec::new());
+                let mut lhs = BTreeSet::new();
+                let mut qs = Vec::new();
+                if let Some(q) = j.quals.clone() {
+                    conjuncts(q, &mut qs);
+                }
+                for c in qs {
+                    let r = varnos(&c);
+                    lhs.extend(r.intersection(&lrels).copied());
+                    if !r.is_empty() && r.is_subset(&rrels) {
+                        rpool.push(c);
+                    } else if j.jointype == JoinType::Semi && !r.is_empty() && r.is_disjoint(&rrels)
+                    {
+                        pool.push(c);
+                    } else {
+                        on.push(self.add(c));
+                    }
+                }
+                if lhs.is_empty() {
+                    lhs = lrels;
+                }
+                let right = self.problem(&[&j.rarg], rpool);
+                p.items.push(Item::Semi(Box::new(SemiJoin {
+                    jointype: j.jointype,
+                    right,
+                    on,
+                    lhs,
+                })));
+            }
             JoinNode::Join(j) if j.jointype == JoinType::Inner => {
                 self.flatten(&j.larg, p, pool);
                 self.flatten(&j.rarg, p, pool);
@@ -214,6 +273,7 @@ impl Build {
                     }
                 }
             }
+            Item::Semi(sj) => self.distribute(&mut sj.right, c),
         }
     }
 }
@@ -226,6 +286,7 @@ fn collect_rels(p: &Problem, out: &mut Vec<usize>) {
                 collect_rels(&o.left, out);
                 collect_rels(&o.right, out);
             }
+            Item::Semi(s) => collect_rels(&s.right, out),
         }
     }
 }
@@ -334,6 +395,15 @@ enum Shape {
     },
     /// Proven empty (a constant FALSE inner join clause).
     Dummy(Rc<Shape>, BTreeSet<usize>),
+    /// A semi join RHS made unique on `keys` (each with its btree
+    /// opfamily): a hashed Agg, else a Unique over the child (sorted on
+    /// `sort` first if given).
+    Unique {
+        child: Rc<Shape>,
+        keys: Vec<(Var, Oid)>,
+        sort: Option<Vec<Pk>>,
+        hash: Option<AggHash>,
+    },
 }
 
 #[derive(Clone)]
@@ -493,6 +563,8 @@ struct JoinSides<'p> {
     quals: &'p [usize],
     filter: &'p [usize],
     rows: f64,
+    /// `SemiAntiJoinFactors` (semi, anti and unique-inner joins).
+    factors: Option<(f64, f64)>,
 }
 
 struct Solver<'s, 'a> {
@@ -690,7 +762,10 @@ impl<'a> Solver<'_, 'a> {
 
     /// `build_join_pathkeys`.
     fn join_pathkeys(&self, s: &JoinSides, outer: &[Pk]) -> Vec<Pk> {
-        if matches!(s.jointype, JoinType::Full | JoinType::Right) {
+        if matches!(
+            s.jointype,
+            JoinType::Full | JoinType::Right | JoinType::RightAnti
+        ) {
             return Vec::new();
         }
         let keys = outer
@@ -733,7 +808,10 @@ impl<'a> Solver<'_, 'a> {
             };
             out.push((c, left));
         }
-        let allowed = !(matches!(s.jointype, JoinType::Right | JoinType::Full) && nonmergeable);
+        let allowed = !(matches!(
+            s.jointype,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti
+        ) && nonmergeable);
         (out, allowed)
     }
 
@@ -930,17 +1008,24 @@ impl<'a> Solver<'_, 'a> {
             .map(|&q| &self.clauses[q])
             .chain(self.exprs(s.filter))
             .collect();
-        let (bare, matest, mat_cheaper) = self.est.mergejoin_est(oe, ie, &mc, &others, s.rows, LVL);
+        // skip_mark_restore: stopping at the first match, all quals merge
+        // clauses
+        let skip_mark = s.factors.is_some() && others.is_empty();
+        let no_rescan = skip_mark || s.jointype == JoinType::UniqueOuter;
+        let (bare, matest, mat_cheaper) = self
+            .est
+            .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, LVL);
         // final_cost_mergejoin's choices (PGS_MERGEJOIN_PLAIN/_MATERIALIZE)
         let plain_ok = self.en.mergejoin;
         let mat_ok = self.en.mergejoin && self.en.material;
         // (cheaper or needed; a presorted inner side that can't restore;
         // an inner sort that would spill)
-        let mat = (mat_ok && (mat_cheaper || !plain_ok))
-            || (inner_sort.is_none() && !self.supports_mark(i))
-            || (mat_ok
-                && inner_sort.is_some()
-                && cost::relation_byte_size(i.est.rows, i.est.width) > cp.work_mem * 1024.0);
+        let mat = !skip_mark
+            && ((mat_ok && (mat_cheaper || !plain_ok))
+                || (inner_sort.is_none() && !self.supports_mark(i))
+                || (mat_ok
+                    && inner_sort.is_some()
+                    && cost::relation_byte_size(i.est.rows, i.est.width) > cp.work_mem * 1024.0));
         disabled += if mat { !mat_ok } else { !plain_ok } as u32;
         // create_mergejoin_plan: each clause's sort order
         let okeys = outer_sort.as_deref().unwrap_or(&o.pathkeys);
@@ -1072,7 +1157,10 @@ impl<'a> Solver<'_, 'a> {
     /// The paths of one join direction (`add_paths_to_joinrel`).
     fn add_paths(&self, list: &mut Vec<Path>, s: &JoinSides) {
         let cp = self.est.cp;
-        let (mcs, merge_allowed) = if self.en.mergejoin || s.jointype == JoinType::Full {
+        // (no merge join or nested loop does RIGHT SEMI)
+        let (mcs, merge_allowed) = if s.jointype == JoinType::RightSemi {
+            (Vec::new(), false)
+        } else if self.en.mergejoin || s.jointype == JoinType::Full {
             self.merge_clauses(s)
         } else {
             (Vec::new(), true)
@@ -1081,7 +1169,10 @@ impl<'a> Solver<'_, 'a> {
         if merge_allowed {
             self.sort_inner_and_outer(list, s, &mcs);
             // match_unsorted_outer (no nested loop can do RIGHT or FULL)
-            let nest_ok = matches!(s.jointype, JoinType::Inner | JoinType::Left);
+            let nest_ok = !matches!(
+                s.jointype,
+                JoinType::Right | JoinType::Full | JoinType::RightAnti | JoinType::RightSemi
+            );
             let all: Vec<&'a Expr> = self
                 .exprs(s.quals)
                 .into_iter()
@@ -1094,7 +1185,7 @@ impl<'a> Solver<'_, 'a> {
             for o in s.outer {
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 if nest_ok {
-                    let e = cp.nestloop(o.est, ci.est, self.rescan(&ci), s.rows, qc);
+                    let e = cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), s.rows, qc, s.factors);
                     let p = self.join_path(
                         s,
                         Method::Nest,
@@ -1107,12 +1198,13 @@ impl<'a> Solver<'_, 'a> {
                     );
                     add_path(list, p);
                     if let Some(m) = matpath {
-                        let e = cp.nestloop(
+                        let e = cp.nestloop_ex(
                             o.est,
                             m,
                             cp.rescan_of(Rescan::Materialized, m),
                             s.rows,
                             qc,
+                            s.factors,
                         );
                         let p = self.join_path(
                             s,
@@ -1150,11 +1242,19 @@ impl<'a> Solver<'_, 'a> {
                     .collect();
                 let (so, to) = (cheapest_of(s.outer, true), cheapest_of(s.outer, false));
                 let outers = if so == to { vec![so] } else { vec![so, to] };
+                let sc = cost::SemiCost {
+                    factors: s.factors,
+                    anti: s.jointype == JoinType::Anti,
+                    unique_inner_rel: matches!(
+                        s.jointype,
+                        JoinType::UniqueInner | JoinType::UniqueInnerPartial
+                    ),
+                };
                 for k in outers {
                     let o = &s.outer[k];
                     let (e, batches) = self
                         .est
-                        .hashjoin_est(o.est, ci.est, &hc, &others, &keys, s.rows, LVL);
+                        .hashjoin_est(o.est, ci.est, &hc, &others, &keys, s.rows, sc, LVL);
                     let p = self.join_path(
                         s,
                         Method::Hash { batches },
@@ -1197,6 +1297,7 @@ impl<'a> Solver<'_, 'a> {
                 })
                 .collect(),
             Item::Outer(o) => self.outer_join(o)?,
+            Item::Semi(sj) => self.solve(&sj.right)?,
         };
         Ok((paths, rels))
     }
@@ -1231,6 +1332,8 @@ impl<'a> Solver<'_, 'a> {
             cb.est.rows,
             &self.exprs(&oj.on),
             &self.exprs(&oj.filter),
+            &BTreeSet::new(),
+            0.0,
             LVL,
         );
         let jrels: BTreeSet<usize> = arels.union(&brels).copied().collect();
@@ -1254,6 +1357,7 @@ impl<'a> Solver<'_, 'a> {
                 quals: &oj.on,
                 filter: &oj.filter,
                 rows,
+                factors: None,
             };
             self.add_paths(&mut list, &s);
         }
@@ -1357,21 +1461,34 @@ impl<'a> Solver<'_, 'a> {
             });
         }
         // the items each clause reads
+        let item_mask = |r: &BTreeSet<usize>| {
+            (0..rels.len())
+                .filter(|&k| !rels[k].relids.is_disjoint(r))
+                .fold(0, |m, k| m | 1 << k)
+        };
         let masks: Vec<(usize, u32)> = p
             .clauses
             .iter()
-            .map(|&c| {
-                let r = varnos(&self.clauses[c]);
-                let m = (0..rels.len())
-                    .filter(|&k| !rels[k].relids.is_disjoint(&r))
-                    .fold(0, |m, k| m | 1 << k);
-                (c, m)
+            .map(|&c| (c, item_mask(&varnos(&self.clauses[c]))))
+            .collect();
+        // the semi and anti joins: item, join, items of min_lefthand; their
+        // quals count as join clauses for choosing pairs to join
+        let semis: Vec<(usize, &SemiJoin, u32)> = (p.items.iter().enumerate())
+            .filter_map(|(k, it)| match it {
+                Item::Semi(sj) => Some((k, &**sj, item_mask(&sj.lhs))),
+                _ => None,
             })
             .collect();
+        let mut pairing = masks.clone();
+        for &(k, sj, _) in &semis {
+            for &c in &sj.on {
+                pairing.push((c, item_mask(&varnos(&self.clauses[c])) | 1 << k));
+            }
+        }
         let n = rels.len();
-        let has_joininfo = |m: u32| masks.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0);
+        let has_joininfo = |m: u32| pairing.iter().any(|&(_, cm)| cm & m != 0 && cm & !m != 0);
         let relevant = |a: u32, b: u32| {
-            masks
+            pairing
                 .iter()
                 .any(|&(_, cm)| cm & a != 0 && cm & !a != 0 && cm & b != 0)
         };
@@ -1421,20 +1538,47 @@ impl<'a> Solver<'_, 'a> {
                     }
                 }
             }
-            if pairs.is_empty() {
-                for &old in &levels[level - 1] {
-                    for &o in &levels[1] {
+            for (r1, r2) in pairs {
+                self.make_join_rel(
+                    &mut rels,
+                    &mut by_mask,
+                    &mut levels[level],
+                    &pairing,
+                    &semis,
+                    r1,
+                    r2,
+                );
+            }
+            // nothing legal: clauseless joins of the last level and
+            // single items
+            // ponytail: no have_join_order_restriction, so a needed
+            // clauseless join is found only when the level is empty
+            if levels[level].is_empty() {
+                for i in 0..levels[level - 1].len() {
+                    for o in 0..levels[1].len() {
+                        let (old, o) = (levels[level - 1][i], levels[1][o]);
                         if rels[old].mask & rels[o].mask == 0 {
-                            pairs.push((old, o));
+                            self.make_join_rel(
+                                &mut rels,
+                                &mut by_mask,
+                                &mut levels[level],
+                                &pairing,
+                                &semis,
+                                old,
+                                o,
+                            );
                         }
                     }
                 }
             }
-            for (r1, r2) in pairs {
-                self.make_join_rel(&mut rels, &mut by_mask, &mut levels[level], &masks, r1, r2);
-            }
         }
-        let top = &rels[by_mask[&((1u32 << n) - 1)]];
+        let Some(&top) = by_mask.get(&((1u32 << n) - 1)) else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "failed to build any %d-way joins", n as i32
+            ));
+        };
+        let top = &rels[top];
         let mut paths = top.paths.clone();
         if !p.consts.is_empty() {
             let mut relids = BTreeSet::new();
@@ -1477,18 +1621,48 @@ impl<'a> Solver<'_, 'a> {
         Ok(paths)
     }
 
-    /// `make_join_rel` of `r1` and `r2`.
+    /// `make_join_rel` of `r1` and `r2` (`join_is_legal`: a semi or anti
+    /// join's RHS joins only relations having its `min_lefthand`, or, made
+    /// unique, any relation). `masks`: the items each clause reads (a semi
+    /// or anti join's quals with its RHS item).
+    #[allow(clippy::too_many_arguments)]
     fn make_join_rel(
         &self,
         rels: &mut Vec<JoinRel>,
         by_mask: &mut HashMap<u32, usize>,
         level: &mut Vec<usize>,
         masks: &[(usize, u32)],
+        semis: &[(usize, &SemiJoin, u32)],
         r1: usize,
         r2: usize,
     ) {
         let (m1, m2) = (rels[r1].mask, rels[r2].mask);
         let m = m1 | m2;
+        // the semi join this pair does: (LHS, RHS, join, LHS complete)
+        let mut special = None;
+        for &(k, sj, lhs) in semis {
+            for (a, b) in [(r1, r2), (r2, r1)] {
+                if rels[b].mask == 1 << k {
+                    let full = rels[a].mask & lhs == lhs;
+                    // a semi join's RHS made unique joins anything; once
+                    // joined so, the semi join is done (plain inner joins)
+                    if !full && sj.jointype != JoinType::Semi {
+                        return;
+                    }
+                    special = Some((a, b, sj, full));
+                }
+            }
+        }
+        let unique = match special {
+            Some((_, b, sj, full)) => {
+                let u = self.unique_paths(&rels[b], sj);
+                if u.is_none() && !full {
+                    return;
+                }
+                u
+            }
+            None => None,
+        };
         let restrict: Vec<usize> = masks
             .iter()
             .filter(|&&(_, cm)| cm & !m == 0 && cm & !m1 != 0 && cm & !m2 != 0)
@@ -1497,11 +1671,23 @@ impl<'a> Solver<'_, 'a> {
         let j = match by_mask.get(&m) {
             Some(&j) => j,
             None => {
-                let rows = clamp_row_est(
-                    rels[r1].rows
-                        * rels[r2].rows
-                        * self.est.selectivity(&self.exprs(&restrict), LVL),
-                );
+                let rows = match special {
+                    Some((a, b, sj, _)) => self.est.join_rows(
+                        sj.jointype,
+                        rels[a].rows,
+                        rels[b].rows,
+                        &self.exprs(&restrict),
+                        &[],
+                        &rels[b].relids,
+                        rels[b].rows,
+                        LVL,
+                    ),
+                    None => clamp_row_est(
+                        rels[r1].rows
+                            * rels[r2].rows
+                            * self.est.selectivity(&self.exprs(&restrict), LVL),
+                    ),
+                };
                 let relids = rels[r1].relids.union(&rels[r2].relids).copied().collect();
                 rels.push(JoinRel {
                     mask: m,
@@ -1516,21 +1702,229 @@ impl<'a> Solver<'_, 'a> {
         };
         let rows = rels[j].rows;
         let mut list = std::mem::take(&mut rels[j].paths);
-        for (a, b) in [(r1, r2), (r2, r1)] {
+        let Some((a, b, sj, full)) = special else {
+            for (a, b) in [(r1, r2), (r2, r1)] {
+                let s = JoinSides {
+                    jointype: JoinType::Inner,
+                    outer: &rels[a].paths,
+                    orels: &rels[a].relids,
+                    inner: &rels[b].paths,
+                    irels: &rels[b].relids,
+                    jrels: &rels[j].relids,
+                    quals: &restrict,
+                    filter: &[],
+                    rows,
+                    factors: None,
+                };
+                self.add_paths(&mut list, &s);
+            }
+            rels[j].paths = list;
+            return;
+        };
+        // populate_joinrel_with_paths: SEMI / RIGHT SEMI, then the
+        // unique-ified RHS inner joined both ways; ANTI / RIGHT ANTI
+        let quals = self.exprs(&restrict);
+        let rhs = &rels[b].relids;
+        let rhs_rows = rels[b].rows;
+        let right = match sj.jointype {
+            JoinType::Semi => JoinType::RightSemi,
+            _ => JoinType::RightAnti,
+        };
+        let mut sides = Vec::new();
+        if full {
+            sides.push((sj.jointype, &rels[a], &rels[b].paths[..], rhs, false));
+            sides.push((right, &rels[a], &rels[b].paths[..], rhs, true));
+        }
+        if let Some(u) = &unique {
+            let inner = match full {
+                true => JoinType::UniqueInner,
+                false => JoinType::UniqueInnerPartial,
+            };
+            sides.push((inner, &rels[a], &u.0[..], rhs, false));
+            sides.push((JoinType::UniqueOuter, &rels[a], &u.0[..], rhs, true));
+        }
+        for (jointype, other, paths, prels, swap) in sides {
+            let inner_rows = if jointype == JoinType::UniqueInner {
+                unique.as_ref().map_or(rhs_rows, |u| u.1)
+            } else {
+                rhs_rows
+            };
+            let factors =
+                self.est
+                    .join_factors(jointype, &quals, &[], rhs, rhs_rows, inner_rows, LVL);
+            let (outer, orels, inner, irels) = if swap {
+                (paths, prels, &other.paths[..], &other.relids)
+            } else {
+                (&other.paths[..], &other.relids, paths, prels)
+            };
             let s = JoinSides {
-                jointype: JoinType::Inner,
-                outer: &rels[a].paths,
-                orels: &rels[a].relids,
-                inner: &rels[b].paths,
-                irels: &rels[b].relids,
+                jointype,
+                outer,
+                orels,
+                inner,
+                irels,
                 jrels: &rels[j].relids,
                 quals: &restrict,
                 filter: &[],
                 rows,
+                factors,
             };
             self.add_paths(&mut list, &s);
         }
         rels[j].paths = list;
+    }
+
+    /// `create_unique_paths` of a semi join's RHS (`compute_semijoin_info`
+    /// first: its quals must be equalities of an RHS column and an LHS
+    /// expression): sorted (`Unique`) and hashed paths, and their rows.
+    /// ponytail: only plain RHS columns (no projected expressions).
+    fn unique_paths(&self, x: &JoinRel, sj: &SemiJoin) -> Option<(Vec<Path>, f64)> {
+        if sj.jointype != JoinType::Semi {
+            return None;
+        }
+        let cat = self.est.cat;
+        // (RHS column, btree family, hash and equality functions)
+        type Key = (Var, Option<Oid>, Option<(Oid, Oid)>);
+        let mut keys: Vec<Key> = Vec::new();
+        let (mut all_btree, mut all_hash) = (true, self.en.hashagg);
+        for &c in &sj.on {
+            let e = &self.clauses[c];
+            let r = varnos(e);
+            if r.is_disjoint(&x.relids) || r.is_subset(&x.relids) {
+                if func_volatility(cat, e, b'v') {
+                    return None;
+                }
+                continue;
+            }
+            let Expr::Op(o) = e else { return None };
+            if o.args.len() != 2 {
+                return None;
+            }
+            let (l, rr) = (varnos(&o.args[0]), varnos(&o.args[1]));
+            let op = cat.oper(o.opno)?;
+            let (rhs_arg, rtype) =
+                if !rr.is_empty() && rr.is_subset(&x.relids) && l.is_disjoint(&x.relids) {
+                    (&o.args[1], op.oprright)
+                } else if !l.is_empty() && l.is_subset(&x.relids) && rr.is_disjoint(&x.relids) {
+                    (&o.args[0], op.oprleft)
+                } else {
+                    return None;
+                };
+            let Expr::Var(v) = cost::strip(rhs_arg) else {
+                return None;
+            };
+            let family = self.mclause[c].map(|m| m.family);
+            all_btree &= family.is_some();
+            // matches planner.c create_unique_paths: a cross-type IN
+            // operator groups by its hash family's equality of the RHS type
+            // (get_compatible_hash_operators)
+            let eqop = match op.oprleft == op.oprright {
+                true => Some(o.opno),
+                false => cat
+                    .amops_of(o.opno)
+                    .filter(|a| a.amopmethod == HASH_AM_OID && a.amopstrategy == 1)
+                    .find_map(|a| cat.amop(a.amopfamily, rtype, rtype, 1))
+                    .map(|a| a.amopopr),
+            };
+            let procs = eqop
+                .filter(|_| self.hashop[c])
+                .and_then(|eq| super::group_hash_procs(cat, eq));
+            all_hash &= procs.is_some();
+            if !(all_btree || all_hash) {
+                return None;
+            }
+            keys.push((v.clone(), family, procs));
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let key_exprs: Vec<Expr> = keys.iter().map(|k| Expr::Var(k.0.clone())).collect();
+        let key_refs: Vec<&Expr> = key_exprs.iter().collect();
+        let ci = cheapest_of(&x.paths, false);
+        let mut list = Vec::new();
+        let mut rows = 0.0;
+        if all_btree {
+            let sort_pks: Vec<Pk> = keys
+                .iter()
+                .map(|(v, f, _)| {
+                    let family = f.expect("btree");
+                    let m = self.members.find(&Expr::Var(v.clone()));
+                    Pk {
+                        vars: m.map_or(Vec::new(), |m| self.closure(&[m], Some(&x.relids), family)),
+                        opfamily: family,
+                        reverse: false,
+                        nulls_first: false,
+                    }
+                })
+                .collect();
+            if sort_pks.iter().all(|pk| !pk.vars.is_empty()) {
+                let fams: Vec<(Var, Oid)> = keys
+                    .iter()
+                    .map(|(v, f, _)| (v.clone(), f.expect("btree")))
+                    .collect();
+                for (k, p) in x.paths.iter().enumerate() {
+                    let sorted = contained_in(&sort_pks, &p.pathkeys);
+                    if !sorted && k != ci {
+                        continue;
+                    }
+                    let (input, disabled, pathkeys) = if sorted {
+                        (p.est, p.disabled, p.pathkeys.clone())
+                    } else {
+                        (
+                            self.est.cp.sort(p.est, None),
+                            p.disabled + !self.en.sort as u32,
+                            sort_pks.clone(),
+                        )
+                    };
+                    let est = self.est.unique_est(input, &key_refs, false, LVL);
+                    rows = est.rows;
+                    add_path(
+                        &mut list,
+                        Path {
+                            disabled,
+                            est,
+                            pathkeys,
+                            shape: Rc::new(Shape::Unique {
+                                child: p.shape.clone(),
+                                keys: fams.clone(),
+                                sort: (!sorted).then(|| sort_pks.clone()),
+                                hash: None,
+                            }),
+                        },
+                    );
+                }
+            }
+        }
+        if all_hash {
+            let p = &x.paths[ci];
+            let est = self.est.unique_est(p.est, &key_refs, true, LVL);
+            rows = est.rows;
+            let cp = self.est.cp;
+            let entry = self.est.hash_entry_size(&[], p.est.width);
+            let hash = AggHash {
+                procs: keys.iter().map(|k| k.2.expect("hashable")).collect(),
+                nbuckets: cp.hashagg_buckets(entry, est.rows, 0),
+                partitions: cp.hash_agg_set_limits(entry, est.rows).2,
+            };
+            add_path(
+                &mut list,
+                Path {
+                    disabled: p.disabled,
+                    est,
+                    pathkeys: Vec::new(),
+                    shape: Rc::new(Shape::Unique {
+                        child: p.shape.clone(),
+                        keys: keys
+                            .iter()
+                            .map(|(v, f, _)| (v.clone(), f.unwrap_or(0)))
+                            .collect(),
+                        sort: None,
+                        hash: Some(hash),
+                    }),
+                },
+            );
+        }
+        (!list.is_empty()).then_some((list, rows))
     }
 }
 
@@ -1735,10 +2129,23 @@ impl Planner<'_, '_> {
 fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
     inner.extend(&p.clauses);
     for it in &p.items {
-        if let Item::Outer(o) = it {
-            join_clauses(&o.left, inner, on);
-            join_clauses(&o.right, inner, on);
-            on.extend(&o.on);
+        match it {
+            Item::Outer(o) => {
+                join_clauses(&o.left, inner, on);
+                join_clauses(&o.right, inner, on);
+                on.extend(&o.on);
+            }
+            // a semi join's quals make equivalence classes, an anti join's
+            // don't
+            Item::Semi(sj) => {
+                join_clauses(&sj.right, inner, on);
+                if sj.jointype == JoinType::Semi {
+                    inner.extend(&sj.on);
+                } else {
+                    on.extend(&sj.on);
+                }
+            }
+            Item::Rel(_) => {}
         }
     }
 }
@@ -1747,6 +2154,7 @@ fn join_clauses(p: &Problem, inner: &mut Vec<usize>, on: &mut Vec<usize>) {
 const BTREE_AM_OID: Oid = 403;
 const BT_EQUAL: i16 = 3;
 const BTORDER_PROC: i16 = 1;
+const HASH_AM_OID: Oid = 405;
 
 /// A clause a merge join can use (`check_mergejoinable`): `a = b` by an
 /// operator in a btree opfamily whose comparison functions we can run,
@@ -1889,6 +2297,61 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
+            Shape::Unique {
+                child,
+                keys,
+                sort,
+                hash,
+            } => {
+                let child = self.build(child);
+                let layout = child.layout();
+                let col = |v: &Var| {
+                    (layout.iter())
+                        .position(|l| *l == (v.varno, v.varattno))
+                        .expect("a unique-ified column")
+                };
+                match hash {
+                    Some(h) => Plan::Agg {
+                        group: keys
+                            .iter()
+                            .map(|(v, _)| SortKey {
+                                col: col(v),
+                                cmp_proc: 0,
+                                reverse: false,
+                                nulls_first: false,
+                            })
+                            .collect(),
+                        hashed: Some(h.clone()),
+                        aggs: Vec::new(),
+                        grouping: Vec::new(),
+                        sets: None,
+                        layout: Vec::new(),
+                        child: Box::new(child),
+                    },
+                    None => {
+                        let ukeys = keys
+                            .iter()
+                            .map(|(v, family)| SortKey {
+                                col: col(v),
+                                cmp_proc: self
+                                    .cat
+                                    .amproc(*family, v.vartype, v.vartype, BTORDER_PROC)
+                                    .map_or(0, |p| p.amproc),
+                                reverse: false,
+                                nulls_first: false,
+                            })
+                            .collect();
+                        let child = match sort {
+                            Some(k) => self.sort(child, k),
+                            None => child,
+                        };
+                        Plan::Unique {
+                            keys: ukeys,
+                            child: Box::new(child),
+                        }
+                    }
+                }
+            }
             Shape::Join {
                 method,
                 jointype,

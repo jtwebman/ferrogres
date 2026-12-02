@@ -62,6 +62,7 @@ pub struct MergeJoin {
     clauses: Vec<Clause>,
     joinqual: Vec<ExprState>,
     qual: Vec<ExprState>,
+    jointype: JoinType,
     fill_outer: bool,
     fill_inner: bool,
     outer_width: usize,
@@ -151,8 +152,12 @@ impl<'a> MergeJoin {
             clauses,
             joinqual: quals(joinqual)?,
             qual: quals(qual)?,
-            fill_outer: matches!(jointype, JoinType::Left | JoinType::Full),
-            fill_inner: matches!(jointype, JoinType::Right | JoinType::Full),
+            jointype: *jointype,
+            fill_outer: matches!(jointype, JoinType::Left | JoinType::Full | JoinType::Anti),
+            fill_inner: matches!(
+                jointype,
+                JoinType::Right | JoinType::Full | JoinType::RightAnti
+            ),
             outer_width: outer.layout().len(),
             inner_width: inner.layout().len(),
             state: State::InitializeOuter,
@@ -346,6 +351,16 @@ impl<'a> MergeJoin {
                     if qual_n(&self.joinqual, &row, cx, 1)? {
                         self.matched_outer = true;
                         self.matched_inner = true;
+                        // matches nodeMergejoin.c ExecMergeJoin EXEC_MJ_JOINTUPLES
+                        match self.jointype {
+                            JoinType::Anti => {
+                                self.state = State::NextOuter;
+                                continue;
+                            }
+                            JoinType::Semi => self.state = State::NextOuter,
+                            JoinType::RightAnti => continue,
+                            _ => {}
+                        }
                         if qual_n(&self.qual, &row, cx, 2)? {
                             return Ok(Some(row));
                         }

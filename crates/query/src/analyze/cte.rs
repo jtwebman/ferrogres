@@ -1170,6 +1170,8 @@ impl RawVisitor for RecWalk<'_, '_> {
             Left => (saved, outer),
             Full => (outer, outer),
             Right => (outer, saved),
+            Semi | Anti | RightSemi | RightAnti | UniqueOuter | UniqueInner
+            | UniqueInnerPartial => unreachable!("planner-only join type"),
         };
         self.ctx = l;
         walk_table_ref(&j.larg, self)?;

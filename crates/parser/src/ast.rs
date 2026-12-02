@@ -635,6 +635,19 @@ pub enum JoinType {
     Left,
     Full,
     Right,
+    /// Planner-only (pulled-up sublinks): EXISTS / IN, NOT EXISTS, and
+    /// their mirror images with the sides swapped.
+    Semi,
+    Anti,
+    RightSemi,
+    RightAnti,
+    /// An inner join whose outer (inner) side is a semi join's RHS made
+    /// unique (`JOIN_UNIQUE_OUTER`/`JOIN_UNIQUE_INNER`); planner-only.
+    UniqueOuter,
+    UniqueInner,
+    /// `JOIN_UNIQUE_INNER` with only part of the semi join's LHS outside,
+    /// so not `inner_unique`; planner-only.
+    UniqueInnerPartial,
 }
 
 #[derive(Clone, Debug, PartialEq)]

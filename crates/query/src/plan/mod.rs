@@ -41,9 +41,9 @@
 //! the sorted and hashed finished plans is kept like stock's `add_path`
 //! would (`Planner::cheapest_plan`). ponytail: finished plans are
 //! compared as wholes, not path by path per upper relation; no presorted
-//! input for grouping, no Merge Append. Sublinks in WHERE are never
-//! turned into joins (pull_up_sublinks) and subplans are never hashed:
-//! same answers, different speed.
+//! input for grouping, no Merge Append. Subplans are never hashed: same
+//! answers, different speed. IN / EXISTS / NOT EXISTS conjuncts of WHERE
+//! become semi and anti joins (the `sublinks` module, pull_up_sublinks).
 //!
 //! A plain table's scan is chosen by cost among a Seq Scan and its btree
 //! index paths (`indxpath`), including ORDER BY / LIMIT through index
@@ -63,6 +63,7 @@ pub(crate) mod inherit;
 mod joinpath;
 mod merge;
 pub(crate) mod partprune;
+mod sublinks;
 
 use inherit::expand_inherited_tables;
 use joinpath::LVL;
@@ -787,6 +788,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     let recursive = g.recursive.take();
     let mut q = q.clone();
     plan_ctes(g, &q)?;
+    if g.env.is_some() {
+        sublinks::pull_up_sublinks(g.cat, &mut q);
+    }
     // Inline the WITH items that are copied in.
     for rte in &mut q.rtable {
         if let RteKind::Cte {

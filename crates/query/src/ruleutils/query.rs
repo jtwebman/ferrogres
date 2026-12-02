@@ -1209,6 +1209,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                     parser::ast::JoinType::Left => " LEFT JOIN ",
                     parser::ast::JoinType::Full => " FULL JOIN ",
                     parser::ast::JoinType::Right => " RIGHT JOIN ",
+                    _ => unreachable!("planner-only join type"),
                 };
                 self.keyword(kw, -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_JOIN);
                 if need_paren_on_right {
