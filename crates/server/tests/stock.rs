@@ -3767,3 +3767,104 @@ fn multiassign() {
         );
     }
 }
+
+/// Runs `file` through `difftest` (simple and extended protocol, fresh
+/// folders): zero differences.
+fn difftest_file(file: &str, text: &str, min_statements: usize) {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let text = text.replace("@REGRESSLIB@", &regress_lib(&bin));
+    let script = difftest::split::split(&text);
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, file, &opts, &mut out).unwrap();
+        assert!(sum.statements > min_statements, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// Runs `file` through psql on fresh stock and ferrogres folders: identical
+/// output (`needle` must appear in stock's).
+fn psql_file(file: &str, needle: &str) {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let lib = format!("regresslib={}", regress_lib(&bin));
+    let (stock, ours) = both(&bin);
+    let args = ["-a", "-v", lib.as_str(), "-f", file];
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&args));
+        let b = s.spawn(|| ours.psql(&args));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains(needle), "stock:\n{a}");
+    if a != b {
+        // keep both outputs for diffing
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/scratch");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{file}.stock")), &a);
+        let _ = std::fs::write(dir.join(format!("{file}.ours")), &b);
+    }
+    assert!(a == b, "{file}: {}", first_diff(&a, &b));
+}
+
+/// `sql/publication.sql` (P1-112: upstream's publication.sql without the
+/// psql commands) through `difftest`, both protocols.
+#[test]
+fn publication() {
+    difftest_file("publication.sql", include_str!("sql/publication.sql"), 300);
+}
+
+/// `sql/publication_psql.sql` (the same with `\dRp`, `\d`, ...) through psql.
+#[test]
+fn publication_psql() {
+    psql_file("publication_psql.sql", "List of publications");
+}
+
+/// `sql/subscription.sql` (P1-112) through `difftest`, both protocols.
+#[test]
+fn subscription() {
+    difftest_file(
+        "subscription.sql",
+        include_str!("sql/subscription.sql"),
+        100,
+    );
+}
+
+/// `sql/subscription_psql.sql` through psql (`\dRs`).
+#[test]
+fn subscription_psql() {
+    psql_file("subscription_psql.sql", "List of subscriptions");
+}
+
+/// `sql/pubsub_catalog.sql` (P1-112: catalog rows, dependencies, ownership,
+/// replica identity checks and cascades of publications and subscriptions).
+#[test]
+fn pubsub_catalog() {
+    difftest_file(
+        "pubsub_catalog.sql",
+        include_str!("sql/pubsub_catalog.sql"),
+        100,
+    );
+}
+
+/// `sql/pubsub_psql.sql`: `\dRp`, `\dRs` and the publication footers of `\d`.
+#[test]
+fn pubsub_psql() {
+    psql_file("pubsub_psql.sql", "List of publications");
+}

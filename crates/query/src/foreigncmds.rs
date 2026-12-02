@@ -323,7 +323,7 @@ fn names_of(n: &Option<Node>) -> Vec<String> {
 }
 
 /// `MappingUserName`.
-fn mapping_user_name(cat: &CatalogSnapshot, user: Oid) -> String {
+pub(crate) fn mapping_user_name(cat: &CatalogSnapshot, user: Oid) -> String {
     if user == 0 {
         "public".into()
     } else {
@@ -367,7 +367,7 @@ fn fdw_usage(ctx: &QueryCtx, fdw: Oid, role: Oid) -> bool {
             .object_aclcheck(PG_FDW_RELID, fdw, role, ACL_USAGE)
 }
 
-fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
+pub(crate) fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
     if ctx.superuser || ctx.catalog.member_can_set_role(ctx.role, role) {
         return Ok(());
     }

@@ -1077,7 +1077,8 @@ impl CatalogSnapshot {
         let mut snap = (self.drop_op_objects(x, plan)?.drop_ts_objects(x, plan)?)
             .drop_collation_objects(x, plan)?
             .drop_foreign_objects(x, plan)?
-            .drop_event_trigger_objects(x, plan)?;
+            .drop_event_trigger_objects(x, plan)?
+            .drop_publication_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1157,6 +1158,10 @@ impl CatalogSnapshot {
                     | crate::PG_FOREIGN_SERVER
                     | crate::PG_USER_MAPPING
                     | crate::PG_EVENT_TRIGGER
+                    | crate::PG_PUBLICATION
+                    | crate::PG_PUBLICATION_REL
+                    | crate::PG_PUBLICATION_NAMESPACE
+                    | crate::PG_SUBSCRIPTION
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,

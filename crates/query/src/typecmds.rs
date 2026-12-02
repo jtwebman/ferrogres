@@ -585,6 +585,16 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
             id: "event trigger %s",
             args: args![cat.event_trigger(obj).map_or("", |e| e.evtname.as_str())],
         },
+        catalog::PG_PUBLICATION
+        | catalog::PG_PUBLICATION_REL
+        | catalog::PG_PUBLICATION_NAMESPACE => crate::publicationcmds::describe(cx, class, obj),
+        catalog::PG_SUBSCRIPTION => Msg {
+            id: "subscription %s",
+            args: args![
+                cat.subscription_by_oid(obj)
+                    .map_or("", |s| s.subname.as_str())
+            ],
+        },
         catalog::PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj);
             Msg {

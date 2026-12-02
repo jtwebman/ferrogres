@@ -828,7 +828,7 @@ impl Session {
     fn run_utility(&mut self, sql: &str, stmt: &Stmt) -> Result<Done, PgError> {
         // VACUUM, CREATE/DROP TABLESPACE: PreventInTransactionBlock
         // (tiny hook here: the block state lives in the session).
-        if let Some(n) = query::utility::top_level_only(stmt) {
+        if let Some(n) = query::utility::top_level_only(stmt, &self.catalog) {
             self.xact.prevent_in_block(n)?;
         }
         // ProcessUtility's isAtomicContext

@@ -45,6 +45,7 @@ mod opcmds;
 mod partition;
 mod policy;
 mod proc_ddl;
+mod publication;
 mod roles;
 mod rows;
 mod schema;
@@ -77,6 +78,10 @@ pub use opcmds::{
 pub use partition::PartitionKeyDef;
 pub use policy::{NewPolicy, PG_POLICY};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
+pub use publication::{
+    NewSubscription, PG_PUBLICATION, PG_PUBLICATION_NAMESPACE, PG_PUBLICATION_REL, PG_SUBSCRIPTION,
+    PG_SUBSCRIPTION_REL, PubFlags, SubEd,
+};
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
 pub use schema::object_is_pinned;
@@ -139,6 +144,12 @@ pub struct Rows {
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
     pub event_trigger: Vec<PgEventTrigger>,
+    pub publication: Vec<PgPublication>,
+    pub publication_rel: Vec<PgPublicationRel>,
+    pub publication_namespace: Vec<PgPublicationNamespace>,
+    /// This database's subscriptions (pg_subscription is shared).
+    pub subscription: Vec<PgSubscription>,
+    pub subscription_rel: Vec<PgSubscriptionRel>,
     pub fdw: Vec<PgForeignDataWrapper>,
     pub foreign_server: Vec<PgForeignServer>,
     pub user_mapping: Vec<PgUserMapping>,
@@ -359,6 +370,12 @@ impl CatalogSnapshot {
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
         rows.event_trigger = get(c, &s)?;
+        rows.publication = get(c, &s)?;
+        rows.publication_rel = get(c, &s)?;
+        rows.publication_namespace = get(c, &s)?;
+        rows.subscription = get(c, &s)?;
+        rows.subscription.retain(|s| s.subdbid == db.oid);
+        rows.subscription_rel = get(c, &s)?;
         rows.fdw = get(c, &s)?;
         rows.foreign_server = get(c, &s)?;
         rows.user_mapping = get(c, &s)?;

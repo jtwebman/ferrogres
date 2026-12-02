@@ -294,6 +294,34 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, e.evtowner, O::EventTrigger, n)?;
             Ok((catalog::PG_EVENT_TRIGGER, e.oid, 0))
         }
+        O::Publication => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let p = cat.publication_by_name(n).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "publication \"%s\" does not exist",
+                    n.as_str()
+                )
+            })?;
+            not_owner(ctx, p.pubowner, O::Publication, n)?;
+            Ok((catalog::PG_PUBLICATION, p.oid, 0))
+        }
+        O::Subscription => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            let p = cat.subscription_by_name(n).ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "subscription \"%s\" does not exist",
+                    n.as_str()
+                )
+            })?;
+            not_owner(ctx, p.subowner, O::Subscription, n)?;
+            Ok((catalog::PG_SUBSCRIPTION, p.oid, 0))
+        }
         O::Schema => {
             let Node::String(n) = &c.object else {
                 return Err(not_supported("this COMMENT target"));

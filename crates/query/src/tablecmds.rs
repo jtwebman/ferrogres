@@ -1885,6 +1885,20 @@ fn exec_cmd<'a>(
                     "column \"%s\" of relation \"%s\" is not a generated column", col, &relname
                 ));
             }
+            // a change of expression could inject expressions a row filter
+            // doesn't allow
+            if a.attgenerated == b'v'
+                && !crate::publicationcmds::relation_publications(&tab.cur, relid, false).is_empty()
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables that are part of a publication"
+                )
+                .detail(
+                    "Column \"%s\" of relation \"%s\" is a virtual generated column.",
+                    errors::args![col.to_string(), relname.clone()],
+                ));
+            }
             let pcx = Cx {
                 cat: &tab.cur,
                 sp: cx.sp,
@@ -2132,6 +2146,7 @@ fn exec_cmd<'a>(
                 .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
                 || crate::generated::used_by_generated(&tab.cur, relid, a.attnum)
                 || !tab.cur.rows.policy.is_empty()
+                || (tab.cur.rows.publication_rel.iter()).any(|r| r.prrelid == relid)
             {
                 let cur = copy(&tab.cur);
                 let ccx = Cx {
@@ -2172,6 +2187,16 @@ fn exec_cmd<'a>(
             ) {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 4;
+            }
+            if let Some(d) = crate::publicationcmds::where_clause_user(&tab.cur, relid, attnum) {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter type of a column used by a publication WHERE clause"
+                )
+                .detail(
+                    "%s depends on column \"%s\".",
+                    errors::args![d, col.to_string()],
+                ));
             }
             // RememberAllDependentForRebuilding: a generated column using it.
             if let Some(g) = crate::generated::user_of(&tab.cur, relid, attnum) {
