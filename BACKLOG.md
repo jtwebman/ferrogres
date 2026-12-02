@@ -871,6 +871,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: CREATE STATISTICS [IF NOT EXISTS] name [(ndistinct, dependencies, mcv)] ON cols|exprs FROM t, ALTER STATISTICS (SET STATISTICS, RENAME, OWNER, SET SCHEMA), DROP STATISTICS — pg_statistic_ext rows/deps identical, stock's errors; psql `\dX` and `\d` "Statistics objects:" footer; `pg_restore_relation_stats`, `pg_clear_relation_stats`, `pg_restore_attribute_stats`, `pg_clear_attribute_stats`, `pg_restore_extended_stats`, `pg_clear_extended_stats` (PG18/19 `statistics/stat_utils.c`, `relation_stats.c`, `attribute_stats.c`, `extended_stats_funcs`) writing pg_class/pg_statistic/pg_statistic_ext_data exactly like stock incl. their WARNING-based validation; `pg_stats`, `pg_stats_ext`, `pg_stats_ext_exprs` views reading them; I/O for pg_ndistinct/pg_dependencies/pg_mcv_list (`pg_mcv_list_items`). Real ANALYZE collection stays in P2-9. (~280 regress errors: restore fns ~130, pg_dependencies/pg_ndistinct input ~100, CREATE STATISTICS 30.)
 - done when: `stats_import.sql` and the DDL parts of `stats_ext.sql` match stock.
 
+### P1-116 MERGE on views
+- status: doing (agent p1-merge-views)
+- deps: P1-96, P1-74, P1-106, P1-108
+- owns: crates/query (rewrite target view for MERGE, exec merge on views, INSTEAD OF triggers for MERGE)
+- do: MERGE into auto-updatable views (rewriteTargetView for MERGE actions, CHECK OPTION WCOs per action, security_barrier/RLS quals on the target), MERGE into views with INSTEAD OF triggers (each action fires the matching INSTEAD OF INSERT/UPDATE/DELETE trigger, RETURNING via triggers), rule-based views refused like stock (`cannot execute MERGE on relation "%s"` + DETAIL), stock's errors for non-updatable columns/views; EXPLAIN and RETURNING old/new through views. (114 regress errors "MERGE on views is not supported yet".)
+- done when: the MERGE sections of updatable_views.sql, merge.sql and triggers.sql match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
