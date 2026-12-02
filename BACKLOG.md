@@ -879,7 +879,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the MERGE sections of updatable_views.sql, merge.sql and triggers.sql match stock.
 
 ### P1-117 DROP … CASCADE notice lists match stock
-- status: doing (agent p1-cascade)
+- status: done (server-log full list past 100 objects, extension-member and event-trigger cascade probes left; find_dependent_tables may be dead code)
 - deps: P1-78
 - owns: crates/catalog (find_dependent_objects), crates/query (typecmds::perform_deletion reporting)
 - do: **bug:** `DROP SCHEMA … CASCADE` where a function returns `SETOF <view>` fails with "cannot drop view … because other objects depend on it" (the dependency walk misses or mis-orders that dep); DROP SCHEMA/TABLE … CASCADE sometimes lists extra "drop cascades to column …" (and possibly other sub-object) lines that stock folds into their owning object (stock reports only objects not already covered by an owning object being dropped — `reportDependentObjects` with DEPFLAG_SUBOBJECT / object_address_present_add_flags); audit and match stock across the existing DROP tests plus stats objects and policies on columns.
@@ -922,7 +922,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 Test for the phase: data folders swap both ways with stock.
 
 - P2-1 Buffer manager: shared buffers with clock-sweep eviction, pins, content locks, background writer; replaces the P1-9 page cache in `storage::bufmgr` (one global lock today).
-- P2-2 WAL: same record format as stock (`xlogrecord.h`, rmgrs heap/heap2/xact/smgr/btree/…), WAL insert, flush on commit, full-page writes; replaces the shutdown-only checkpoint record from P1-9.
+### P2-2 WAL, slice 1
+- status: doing (agent p2-wal)
+- deps: P1-9, P2-4a, P2-7
+- owns: crates/storage (new wal/xlog module, heapam/nbtree/xact/smgr WAL emission, checkpoint)
+- do: WAL in stock's exact format (`access/xlogrecord.h`, `xlog_internal.h` page/segment headers, CRC-32C, `XLogRecordBlockHeader`s, full-page images with hole compression, `XLogInsert` / `XLogFlush` semantics, segment files `pg_wal/0000000100000000000000NN`, 16 MB default): records for xact (commit/abort incl. subxacts), heap/heap2 (insert/delete/update/hot_update/multi_insert/visible/prune as we emit them), btree (insert/split/newroot/meta), smgr create/truncate, standby running-xacts at checkpoint, checkpoint records + pg_control updates; flush on commit (`synchronous_commit` on), full-page writes after each checkpoint. Replaces P1-9's shutdown-only checkpoint record. Recovery (redo) is P2-3, but write an oracle test now: after our server runs a workload and is killed (no clean shutdown), stock's postgres starts on the folder, replays OUR WAL and sees exactly the committed data; and `pg_waldump` (from build/pg-install) decodes our WAL without errors and shows the same record types stock would emit for the same statements.
+- done when: stock recovers our crashed folders correctly (heap + btree + xacts) and pg_waldump reads our WAL; check.sh green.
+
+- (old note) P2-2 WAL: same record format as stock (`xlogrecord.h`, rmgrs heap/heap2/xact/smgr/btree/…), WAL insert, flush on commit, full-page writes; replaces the shutdown-only checkpoint record from P1-9.
 - P2-3 Checkpoints and crash recovery (redo of our and stock's WAL); kill -9 tests.
 - P2-4 btree — split:
 
@@ -1009,6 +1016,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-117 DROP CASCADE: SETOF-view functions dropped before their relation (DROP SCHEMA CASCADE no longer fails), sub-objects not reported when their owner is dropped (notice + "other objects depend" detail), 100-line DETAIL cap with "and N other objects", composite types record their schema dep, DROP COLUMN CASCADE via perform_deletion, DROP TABLE/VIEW/MATVIEW/FOREIGN TABLE through the shared walk, FKs dropped before tables. `tests/sql/cascade.sql` 0 diffs (both protocols).
 - P1-115 slice 2: pg_ndistinct/pg_dependencies JSON I/O, pg_mcv_list (stock byte formats; input refused like stock), pg_restore_extended_stats writes ndistinct/dependencies/MCV/exprs, pg_mcv_list_items, pg_stats_ext[_exprs] (stock views); import holds the relation open (reentrancy errors like stock); soft input errors → WARNINGs; jsonb in record compare; LIKE INCLUDING STATISTICS; ALTER COLUMN TYPE re-creates statistics objects. `stats_import.sql` ≈ upstream (~2,630 lines, ANALYZE/pg_locks/partition blocks cut) 0 diffs.
 - P1-116 MERGE on views: auto-updatable (nested) views map actions/join/RETURNING to the base rel, CHECK OPTION per action, plain-view quals as security_quals (rows outside the view are NOT MATCHED), stock's errors; INSTEAD OF views fire per-action row triggers with RETURNING from the trigger, statement triggers in stock order; rule views refused. Fixed `(SELECT old|new)` sublinks in RETURNING for absent rows. `merge_views` stock test + full check_option.sql section 0 diffs. Found nested-view ACL bypass → P1-118.
 - P1-115 slice 1: CREATE/ALTER/DROP STATISTICS (rows/deps identical, COMMENT, DROP OWNED/REASSIGN, pg_describe/identify_object), pg_get_statisticsobjdef*, \d/\d+/\dX; pg_restore/clear_relation_stats, pg_restore/clear_attribute_stats (stock validation WARNINGs, MAINTAIN), pg_clear_extended_stats; anyarray output → pg_stats reads stored stats. `stats_ddl`, `stats_psql`, `stats_import` (upstream minus pg_locks/ANALYZE) 0 diffs. Seen: DROP SCHEMA CASCADE prints extra "drop cascades to column …" lines vs stock (→ P1-117).
