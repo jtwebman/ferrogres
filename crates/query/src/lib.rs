@@ -111,6 +111,7 @@ pub mod preparecmds;
 pub(crate) mod rewrite;
 mod ri_triggers;
 mod rolecmds;
+pub mod rowsecurity;
 mod rulecmds;
 pub mod ruleutils;
 mod schemacmds;
@@ -516,7 +517,9 @@ pub(crate) fn prepare_full(
     let warnings = cx.take_warnings();
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
     let orig_cmd = query.command_type;
-    let (queries, tag) = rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, query)?;
+    let rls = rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
+    let (queries, tag) =
+        rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     let mut plan_error = None;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {

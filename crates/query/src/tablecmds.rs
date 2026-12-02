@@ -2823,7 +2823,8 @@ pub(crate) fn create_table_as(
         p.query.clone()
     } else {
         let mut q = analyze_query(cx, query)?;
-        crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, &mut q)?;
+        let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
+        crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, Some(rls), &mut q)?;
         q
     };
     // CreateTableAsRelExists

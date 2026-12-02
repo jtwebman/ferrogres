@@ -13,6 +13,7 @@
 use crate::analyze::Cx;
 use crate::nodes::read::{level_copy, map_query_vars, map_vars};
 use crate::nodes::*;
+use crate::rowsecurity::{Rls, RlsEnv};
 use crate::rulecmds::{NEW_VARNO, OLD_VARNO};
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{Result, error, sqlstate};
@@ -24,10 +25,11 @@ pub(crate) fn rewrite(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
+    rls: Option<RlsEnv>,
     q: &mut Query,
 ) -> Result<()> {
     let orig = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
-    let (mut qs, tag) = query_rewrite(cat, sp, dt, orig)?;
+    let (mut qs, tag) = query_rewrite(cat, sp, dt, rls, orig)?;
     if qs.len() != 1 || tag != Some(0) {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -40,18 +42,22 @@ pub(crate) fn rewrite(
 
 /// `QueryRewrite`: the queries to run for `q`, in order, and which of
 /// them sets the command tag (none: the tag is `q`'s command with no
-/// rows).
+/// rows). `rls`: the user and `row_security` setting row-level security
+/// policies are applied for (`None`: none are).
 pub(crate) fn query_rewrite(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
+    rls: Option<RlsEnv>,
     q: Query,
 ) -> Result<(Vec<Query>, Option<usize>)> {
     let orig_cmd = q.command_type;
     let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new())?;
     let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
     for (i, (mut q, src)) in list.into_iter().enumerate() {
-        fire_rir_rules(cat, sp, &mut q, &mut Vec::new())?;
+        let mut r = Rls::new(rls);
+        fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
+        q.has_row_security = r.used;
         crate::generated::expand_virtual(cat, &mut q);
         crate::inline::inline_query(cat, sp, dt, &mut q)?;
         match src {
@@ -178,6 +184,9 @@ fn rewrite_query(
             msg,
             vec![],
         ));
+    }
+    if q.result_relation > 0 && q.result_select.is_none() {
+        q.result_select = Some(crate::rowsecurity::reads_result(&q));
     }
     let event = q.command_type;
     let has_ctes = !q.cte_list.is_empty();
@@ -688,6 +697,7 @@ fn fire_rir_rules(
     sp: &SearchPath,
     q: &mut Query,
     active: &mut Vec<Oid>,
+    rls: &mut Rls,
 ) -> Result<()> {
     // A view target left by the rewriter has INSTEAD OF triggers.
     let mut instead = false;
@@ -707,7 +717,7 @@ fn fire_rir_rules(
             continue;
         }
         match &mut q.rtable[i].kind {
-            RteKind::Subquery(sq) => fire_rir_rules(cat, sp, sq, active)?,
+            RteKind::Subquery(sq) => fire_rir_rules(cat, sp, sq, active, rls)?,
             RteKind::Relation {
                 relid,
                 relkind: b'v',
@@ -727,7 +737,12 @@ fn fire_rir_rules(
                 }
                 let mut view = view_query(cat, sp, relid)?;
                 active.push(relid);
-                let r = fire_rir_rules(cat, sp, &mut view, active);
+                // the view's relations are checked as its owner
+                // (setRuleCheckAsUser when the relcache loads the rule)
+                let outer = rls.check_as;
+                rls.check_as = view_check_as(cat, relid);
+                let r = fire_rir_rules(cat, sp, &mut view, active, rls);
+                rls.check_as = outer;
                 active.pop();
                 r?;
                 q.rtable[i].kind = RteKind::Subquery(Box::new(view));
@@ -737,22 +752,74 @@ fn fire_rir_rules(
         }
     }
     for c in &mut q.cte_list {
-        fire_rir_rules(cat, sp, &mut c.query, active)?;
+        fire_rir_rules(cat, sp, &mut c.query, active, rls)?;
     }
     // fireRIRonSubLink
     let mut res = Ok(());
     for e in q.exprs_mut() {
         sublinks_mut(e, &mut |s| {
             if res.is_ok() {
-                res = fire_rir_rules(cat, sp, s, active);
+                res = fire_rir_rules(cat, sp, s, active, rls);
             }
         });
     }
+    res?;
+    crate::rowsecurity::apply(cat, sp, q, active, rls, &mut |s, active, rls| {
+        fire_rir_rules(cat, sp, s, active, rls)
+    })
+}
+
+/// The `checkAsUser` of the relations a view reads: its owner, unless it
+/// is `security_invoker` (0: the current user).
+fn view_check_as(cat: &CatalogSnapshot, view: Oid) -> Oid {
+    let Some(r) = cat.rel(view) else { return 0 };
+    let invoker = (r.reloptions.as_ref())
+        .is_some_and(|o| o.iter().any(|x| reloption_true(x, "security_invoker")));
+    if invoker { 0 } else { r.relowner }
+}
+
+/// A stored expression over relation `relid` (range table index 1, a
+/// policy's) made ready like a stored query ([`view_query`]): whole-row
+/// Vars expanded, sublinks completed.
+pub(crate) fn complete_rel_expr(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    relid: Oid,
+    e: &mut Expr,
+) -> Result<()> {
+    let mut q = crate::analyze::empty_query(CmdType::Select);
+    let Some(rel) = cat.rel(relid) else {
+        return Ok(());
+    };
+    q.rtable.push(RangeTblEntry::new(
+        RteKind::Relation {
+            relid,
+            relkind: rel.relkind,
+            inh: false,
+        },
+        None,
+        Alias {
+            aliasname: rel.relname.clone(),
+            colnames: Vec::new(),
+        },
+    ));
+    let mut stack = vec![row_templates(cat, &q)];
+    expand_expr(cat, e, &mut stack);
+    let cx = Cx {
+        cat,
+        sp,
+        sql: "",
+        dt: crate::exec::typeio::default_dt(),
+        params: None,
+        warnings: Default::default(),
+    };
+    let mut res = Ok(());
+    complete_expr(&cx, e, &mut res);
     res
 }
 
 /// Call `f` on the subquery of each SubLink in `e` (not below them).
-fn sublinks_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Query)) {
+pub(crate) fn sublinks_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Query)) {
     if let Expr::SubLink(s) = e {
         f(&mut s.subselect);
     }
@@ -1284,6 +1351,7 @@ fn rewrite_target_view(
     }
     q.target_list = tl;
     q.result_relation = new;
+    q.result_check_as = view_check_as(cat, view);
     // WITH CHECK OPTION (this view's, or a CASCADED one of a view above),
     // checked innermost first. INSERT ... ON CONFLICT DO SELECT/UPDATE also
     // gets the view's quals as a check on the existing row, view option or
@@ -1311,10 +1379,11 @@ fn rewrite_target_view(
                 q.with_check_options.insert(
                     0,
                     WithCheckOption {
+                        kind: WcoKind::ViewConflictCheck,
                         relname: vname.clone(),
+                        polname: None,
                         qual: vqual.clone(),
                         cascaded: false,
-                        conflict: true,
                     },
                 );
             }
@@ -1322,10 +1391,11 @@ fn rewrite_target_view(
                 q.with_check_options.insert(
                     0,
                     WithCheckOption {
+                        kind: WcoKind::ViewCheck,
                         relname: vname.clone(),
+                        polname: None,
                         qual: vqual,
                         cascaded,
-                        conflict: false,
                     },
                 );
             }

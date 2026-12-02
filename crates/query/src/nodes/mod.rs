@@ -1405,21 +1405,52 @@ pub struct Query {
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
     /// The views' WITH CHECK OPTIONs an INSERT/UPDATE through them must
-    /// keep, innermost first (`withCheckOptions`; made by the rewriter).
+    /// keep, innermost first, after the row-level security checks
+    /// (`withCheckOptions`; made by the rewriter).
     pub with_check_options: Vec<WithCheckOption>,
+    /// Row-level security was considered: a plan depends on the user and
+    /// `row_security` (`hasRowSecurity`; set by the rewriter).
+    pub has_row_security: bool,
+    /// The result relation's `checkAsUser` (0: the current user): the
+    /// owner of the view an INSERT/UPDATE/DELETE went through, unless it is
+    /// `security_invoker`. Set by the rewriter.
+    pub result_check_as: Oid,
+    /// The statement reads the result relation's columns (its
+    /// `requiredPerms` has `ACL_SELECT`), noted by the rewriter before a
+    /// view target is replaced by its base relation.
+    pub result_select: Option<bool>,
 }
 
-/// `WithCheckOption` (`WCO_VIEW_CHECK`): a new row must satisfy `qual`
-/// (over the result relation; `None`: a CASCADED option on a view
-/// without a WHERE clause).
+/// `WithCheckOption`: a new row (or for some kinds the existing one) must
+/// satisfy `qual` (over the result relation; `None`: a CASCADED option on
+/// a view without a WHERE clause).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WithCheckOption {
+    pub kind: WcoKind,
+    /// The view or table.
     pub relname: String,
+    /// A restrictive row-level security policy's name.
+    pub polname: Option<String>,
     pub qual: Option<Expr>,
     pub cascaded: bool,
-    /// `WCO_VIEW_CONFLICT_CHECK`: ON CONFLICT DO SELECT/UPDATE's existing
-    /// row must satisfy `qual` (else a plain `WCO_VIEW_CHECK`).
-    pub conflict: bool,
+}
+
+/// `WCOKind`: when a [`WithCheckOption`] is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WcoKind {
+    /// A view's WITH CHECK OPTION on the written row.
+    ViewCheck,
+    /// RLS WITH CHECK of INSERT / UPDATE on the new row.
+    RlsInsertCheck,
+    RlsUpdateCheck,
+    /// RLS USING of ON CONFLICT DO SELECT/UPDATE on the existing row.
+    RlsConflictCheck,
+    /// RLS USING of MERGE's UPDATE / DELETE actions on the target row.
+    RlsMergeUpdateCheck,
+    RlsMergeDeleteCheck,
+    /// ON CONFLICT DO SELECT/UPDATE's existing row must be visible through
+    /// each view the INSERT went through.
+    ViewConflictCheck,
 }
 
 /// One WHEN clause of MERGE (`MergeAction`). `target_list`: UPDATE's
