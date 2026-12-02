@@ -235,14 +235,6 @@ pub(crate) fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crc32c_check_value() {
-        assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
-    }
-}
-
 /// The cluster a scan reads: borrowed, or shared so the scan can outlive
 /// the borrow (a portal's executor kept between Executes and FETCHes).
 pub enum ClusterRef<'a> {
@@ -258,5 +250,13 @@ impl std::ops::Deref for ClusterRef<'_> {
             ClusterRef::Borrowed(c) => c,
             ClusterRef::Shared(c) => c,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crc32c_check_value() {
+        assert_eq!(super::crc32c(b"123456789"), 0xE306_9283);
     }
 }
