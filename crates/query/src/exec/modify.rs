@@ -195,6 +195,14 @@ pub(crate) fn to_root(map: &[i16], row: &Row) -> Row {
         .collect()
 }
 
+/// A row of `t` in the statement's table's columns.
+fn in_main(t: &Target, row: &Row) -> Row {
+    match &t.map {
+        Some(map) => to_root(map, row),
+        None => row.clone(),
+    }
+}
+
 /// The RETURNING list reads OLD or NEW rows.
 fn uses_old_new(returning: &[Expr]) -> bool {
     let mut found = false;
@@ -814,6 +822,7 @@ fn on_conflict_update(
     tid: Tid,
     excluded: &Row,
     after: &mut AfterQueue,
+    main: &Target,
 ) -> Result<Option<(Row, Tid, Row)>> {
     let select = c.plan.action == OnConflictKind::Select;
     let Some(tup) = cx.xact.fetch(t.loc, tid, cx.snapshot)? else {
@@ -895,6 +904,9 @@ fn on_conflict_update(
             (Some(tid), Some(newtid)),
         )?;
     }
+    if let Some(m) = &main.trigs {
+        after.capture(m, UPDATE, Some(&in_main(t, &old)), Some(&in_main(t, &new)));
+    }
     Ok(Some((new, newtid, old)))
 }
 
@@ -902,7 +914,16 @@ fn on_conflict_update(
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let mut after = AfterQueue::default();
-    let out = run_into(cx, plan, &mut after)?;
+    let saved = cx.cte_after.replace(Some(after.clone()));
+    let out = run_into(cx, plan, &mut after).and_then(|out| {
+        // ExecPostprocessPlan: the WITH queries nothing read
+        if std::ptr::eq(plan, cx.root) {
+            cx.finish_modify_ctes()?;
+        }
+        Ok(out)
+    });
+    cx.cte_after.replace(saved);
+    let out = out?;
     after.fire(cx)?;
     Ok(out)
 }
@@ -999,7 +1020,6 @@ pub(crate) fn run_into(
             "cannot execute %s in a read-only transaction", what
         ));
     }
-    cx.start(plan)?;
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
         return run_view(cx, plan);
     }
@@ -1104,6 +1124,15 @@ pub(crate) fn run_into(
         (CmdType::Update, Plan::Result { tlist, .. }) => {
             update_columns(attrs, *rti, attnums.iter().zip(tlist))
         }
+        // (an inheritance tree's rows come through an Append of the
+        // children's projections: the SET columns are still named)
+        (CmdType::Update, _) => {
+            let mut named = vec![false; attrs.len()];
+            for &a in attnums {
+                named[a as usize - 1] = true;
+            }
+            (vec![false; attrs.len()], named)
+        }
         _ => (vec![false; attrs.len()], vec![false; attrs.len()]),
     };
     // A stored generated column counts as updated when a column it uses is
@@ -1151,6 +1180,7 @@ pub(crate) fn run_into(
     let upd = Some(&updated[..]);
     let set_cols = conflict
         .as_ref()
+        .or(leaf_conflicts.first().map(|l| &l.1))
         .filter(|c| c.plan.action == OnConflictKind::Update)
         .map(|c| c.set_cols.clone());
     if let Some(rt) = &main.trigs {
@@ -1569,6 +1599,22 @@ impl<'c> Mt<'c, '_, '_> {
             None => main.clone(),
         };
         let t: &Target = &tt;
+        // the updated columns, as the child's attribute numbers
+        // (ExecGetUpdatedCols)
+        let leaf_updated: Vec<bool>;
+        let upd = match &t.map {
+            Some(map) if operation == CmdType::Update => {
+                let mut v = vec![false; t.attrs.len()];
+                for (i, &m) in map.iter().enumerate() {
+                    if m > 0 && updated.get(i) == Some(&true) {
+                        v[m as usize - 1] = true;
+                    }
+                }
+                leaf_updated = v;
+                Some(&leaf_updated[..])
+            }
+            _ => upd,
+        };
         if operation != CmdType::Delete {
             for ((a, v), &new) in attrs.iter().zip(&row).zip(assigned) {
                 if new
@@ -1618,11 +1664,17 @@ impl<'c> Mt<'c, '_, '_> {
         };
         // Row triggers see the old row (GetTupleForTrigger).
         let trig = t.trigs.as_ref();
-        let oldrow = match (trig, old) {
-            (Some(rt), Some(tid)) if rt.has_row(event) => match fetch_row(cx, t, tid)? {
-                Some(r) => Some(r),
-                None => return Ok(None),
-            },
+        let capturing = main
+            .trigs
+            .as_ref()
+            .is_some_and(|m| m.wants_transition(event));
+        let oldrow = match old {
+            Some(tid) if capturing || trig.is_some_and(|rt| rt.has_row(event)) => {
+                match fetch_row(cx, t, tid)? {
+                    Some(r) => Some(r),
+                    None => return Ok(None),
+                }
+            }
             _ => None,
         };
         // RETURNING's OLD: the row as it was.
@@ -1708,6 +1760,9 @@ impl<'c> Mt<'c, '_, '_> {
                 }
             }
             let old_full = fetch_row(cx, t, otid)?;
+            if let (Some(m), Some(o)) = (&main.trigs, &old_full) {
+                self.after.capture(m, UPDATE, Some(&in_main(t, o)), None);
+            }
             match heapam::delete(cx.xact, t.loc, otid)? {
                 Ok(_) => {}
                 Err(TmFailure::SelfModified { .. }) if self.mine.contains(&(t.rel.oid, otid)) => {
@@ -1747,6 +1802,9 @@ impl<'c> Mt<'c, '_, '_> {
             }
             compute_stored(cx, &dt, &mut lrow)?;
             let rr = to_root(dt.map.as_deref().unwrap_or(&[]), &lrow);
+            if let Some(m) = &main.trigs {
+                self.after.capture(m, UPDATE, None, Some(&rr));
+            }
             check_not_null(cx, dt.rel, dt.attrs, &lrow).map_err(|e| in_root(cx, e, attrs, &rr))?;
             check_checks(cx, dt.rel, dt.attrs, &dt.checks, &lrow)
                 .map_err(|e| in_root(cx, e, attrs, &rr))?;
@@ -1809,7 +1867,7 @@ impl<'c> Mt<'c, '_, '_> {
             if let Some(h) = hit {
                 if c.plan.action != OnConflictKind::Nothing
                     && let Some((new, ntid, oldrow)) =
-                        on_conflict_update(cx, t, c, h, &wrow, self.after)?
+                        on_conflict_update(cx, t, c, h, &wrow, self.after, &main)?
                 {
                     if self.want_old {
                         self.old = Some((oldrow, h, tableoid));
@@ -1885,6 +1943,11 @@ impl<'c> Mt<'c, '_, '_> {
                 upd,
                 (old, new_tid),
             )?;
+        }
+        if let Some(m) = main.trigs.as_ref().filter(|_| capturing) {
+            let new = (operation != CmdType::Delete).then(|| in_main(t, &wrow));
+            let old = oldrow.as_ref().map(|o| in_main(t, o));
+            self.after.capture(m, event, old.as_ref(), new.as_ref());
         }
         Ok(Some((prow.unwrap_or(wrow), tid, tableoid)))
     }

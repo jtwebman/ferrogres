@@ -39,7 +39,10 @@ impl ParseState<'_> {
             TableRef::RangeVar(rv) => {
                 let ns = match self.cte_reference(rv)? {
                     Some(ns) => ns,
-                    None => self.add_relation(rv)?,
+                    None => match self.enr_reference(rv) {
+                        Some(ns) => ns,
+                        None => self.add_relation(rv)?,
+                    },
                 };
                 Ok((JoinNode::Rel(ns.rtindex), ns.clone(), vec![ns]))
             }

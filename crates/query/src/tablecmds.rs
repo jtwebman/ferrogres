@@ -2413,8 +2413,15 @@ fn exec_cmd<'a>(
             fires,
             skip_system,
         } => {
-            tab.cur =
-                crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
+            tab.cur = crate::trigger::enable_disable(
+                ctx,
+                &tab.cur,
+                relid,
+                name,
+                fires,
+                skip_system,
+                tab.recurse,
+            )?;
         }
         Work::AlterConstraint(c) => altertable::alter_constraint(ctx, tab, c)?,
         Work::ReplicaIdentity(r) => altertable::replica_identity(ctx, tab, r)?,

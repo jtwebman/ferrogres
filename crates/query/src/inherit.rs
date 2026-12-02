@@ -609,6 +609,20 @@ pub(crate) fn add_inherit(
             "relation \"%s\" would be inherited from more than once", &p.relname
         ));
     }
+    // (FindTriggerIncompatibleWithInheritance)
+    if let Some(t) = crate::trigger::incompatible_with_inheritance(cat, child) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "trigger \"%s\" prevents table \"%s\" from becoming an inheritance child",
+            t,
+            &c.relname
+        )
+        .detail(
+            "ROW triggers with transition tables are not supported in inheritance hierarchies.",
+            vec![],
+        ));
+    }
+
     merge_into_existing(cat, child, parent)?;
     cat.add_inheritance(ctx.xact, child, parent)
 }

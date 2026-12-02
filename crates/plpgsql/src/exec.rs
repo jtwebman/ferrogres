@@ -38,7 +38,13 @@ pub struct CachedPlan {
     pub simple: bool,
     /// The datums it reads, with the types they had when it was planned.
     pub params: Vec<(Dno, Oid)>,
+    /// The transition tables it was planned against.
+    pub enrs: Vec<EnrCols>,
 }
+
+/// A transition table visible to a trigger function: its name and
+/// (column name, type, typmod) list.
+pub type EnrCols = (String, Vec<(String, Oid, i32)>);
 
 /// An open cursor's rows (a materialized portal).
 #[derive(Debug)]
@@ -122,6 +128,8 @@ struct Estate<'f, 'a> {
     pending_err: Option<PgError>,
     /// How many FOR loops over a DML statement's RETURNING rows run.
     dml_loops: u32,
+    /// `SPI_register_trigger_data`: the trigger's transition tables.
+    enrs: Vec<EnrCols>,
 }
 
 impl<'f, 'a> Estate<'f, 'a> {
@@ -155,6 +163,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             skip_spi_ctx: false,
             pending_err: None,
             dml_loops: 0,
+            enrs: Vec::new(),
         })
     }
 }
@@ -462,6 +471,13 @@ impl<'f, 'a> Estate<'f, 'a> {
         self.init_datums();
         let ev = t.event;
         let row_level = ev & ROW != 0;
+        for n in [&t.trigger.tgoldtable, &t.trigger.tgnewtable]
+            .into_iter()
+            .flatten()
+        {
+            let cols = t.cols.iter().map(|c| (c.name.clone(), c.typ, c.typmod));
+            self.enrs.push((n.clone(), cols.collect()));
+        }
         let cols = Rc::new(t.cols.to_vec());
         let rec = |values: Option<Row>| {
             Val::Rec(Some(RecVal {
@@ -913,6 +929,7 @@ impl<'f, 'a> Estate<'f, 'a> {
         let cached = e.plan.borrow().clone();
         if let Some(p) = cached {
             let fresh = Arc::ptr_eq(&p.plan.catalog, &self.cat)
+                && p.enrs == self.enrs
                 && p.params
                     .iter()
                     .all(|&(d, t)| self.datum_type_info(d).map(|x| x.0).unwrap_or(0) == t);
@@ -939,6 +956,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             plan,
             simple,
             params,
+            enrs: self.enrs.clone(),
         });
         *e.plan.borrow_mut() = Some(p.clone());
         Ok(p)
@@ -2836,6 +2854,11 @@ fn name_list(cref: &ast::ColumnRef) -> String {
 }
 
 impl ParamHooks for Hooks<'_, '_, '_> {
+    fn enr(&self, name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        let e = self.es.enrs.iter().find(|e| e.0 == name)?;
+        Some(e.1.clone())
+    }
+
     fn pre_column_ref(&self, cx: &Cx, cref: &ast::ColumnRef) -> Result<Option<qn::Expr>> {
         if self.es.func.resolve_option == Resolve::Variable {
             return self.resolve(cx, cref, false);

@@ -3174,6 +3174,36 @@ impl Planner<'_, '_> {
                     qual,
                     child: None,
                 },
+                RteKind::Enr {
+                    name,
+                    coltypes,
+                    coltypmods,
+                } => {
+                    // (a FunctionScan whose call is the table's name:
+                    // exec::FromCall::Enr)
+                    let call = Expr::Const(crate::nodes::Const {
+                        consttype: 25,
+                        consttypmod: -1,
+                        constcollid: 0,
+                        constlen: -1,
+                        value: Some(types::Datum::from_bytes(name.clone().into_bytes())),
+                        location: Loc(-1),
+                    });
+                    let names = &self.q.rte(rti).eref.colnames;
+                    Plan::FunctionScan {
+                        scanrelid: rti,
+                        functions: vec![crate::nodes::RangeTblFunction {
+                            funcexpr: call,
+                            colcount: coltypes.len(),
+                            coldefs: (0..coltypes.len())
+                                .map(|i| (names[i].clone(), coltypes[i], coltypmods[i]))
+                                .collect(),
+                        }],
+                        ordinality: false,
+                        qual,
+                        child: None,
+                    }
+                }
                 RteKind::Join { .. } | RteKind::Group { .. } => {
                     unreachable!("join or group RTE in a scan position")
                 }

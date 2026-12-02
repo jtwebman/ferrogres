@@ -814,6 +814,24 @@ impl<'a> Spi<'a> {
         let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
         let r = self.with_ctx(|ctx| crate::utility::utility(sql, &raw.stmt, ctx));
         self.session().nonatomic.set(nonatomic);
+        // A transition table named in a persistent object: statements
+        // analyzed here can't see it, which stock reports specially.
+        let r = r.map_err(|e| {
+            let name = match &e.message.args[..] {
+                [errors::Arg::Str(n)]
+                    if e.code == sqlstate::UNDEFINED_TABLE
+                        && e.message.id == "relation \"%s\" does not exist"
+                        && self.session().enr(n).is_some() =>
+                {
+                    n.clone()
+                }
+                _ => return e,
+            };
+            error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "transition table \"%s\" cannot be referenced in a persistent object", name
+            )
+        });
         let r = r?;
         self.session().notices.borrow_mut().extend(r.notices);
         if let Some(c) = r.catalog {
