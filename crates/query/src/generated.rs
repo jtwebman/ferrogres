@@ -204,11 +204,19 @@ fn virtual_security(ps: &ParseState, e: &Expr) -> Result<()> {
 
 /// `CheckAttributeType`'s extra rules for a VIRTUAL column's type.
 pub(crate) fn check_virtual_type(cat: &CatalogSnapshot, name: &str, typid: Oid) -> Result<()> {
-    if cat.base_type(typid) != typid {
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "virtual generated column \"%s\" cannot have a domain type", name
-        ));
+    // CheckAttributeType: domains, also inside arrays and ranges
+    let mut t = typid;
+    while t != 0 {
+        if cat.typ(t).is_some_and(|x| x.typtype == b'd') {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "virtual generated column \"%s\" cannot have a domain type", name
+            ));
+        }
+        t = match cat.element_type(t) {
+            0 => cat.range(t).map_or(0, |r| r.rngsubtype),
+            e => e,
+        };
     }
     if typid >= FIRST_UNPINNED {
         return Err(error!(
@@ -366,6 +374,16 @@ fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Virt>) {
     for e in q.exprs_mut() {
         expand_expr(cat, e, stack);
     }
+    if let Some(oc) = &mut q.on_conflict {
+        for e in oc
+            .set
+            .iter_mut()
+            .map(|s| &mut s.1)
+            .chain(&mut oc.where_clause)
+        {
+            expand_expr(cat, e, stack);
+        }
+    }
     for rte in &mut q.rtable {
         if let RteKind::Subquery(sq) = &mut rte.kind {
             expand_query(cat, sq, stack);
@@ -410,8 +428,35 @@ fn retarget(e: &mut Expr, varno: usize, levels: u32) {
 /// `expand_generated_columns_in_expr`: `e` over table `relid` as range
 /// table entry 1.
 pub(crate) fn expand_in_expr(cat: &CatalogSnapshot, relid: Oid, e: &mut Expr) {
+    expand_in_expr_at(cat, relid, e, 1);
+}
+
+/// [`expand_in_expr`] for the table as range table entry `rt_index`.
+pub(crate) fn expand_in_expr_at(cat: &CatalogSnapshot, relid: Oid, e: &mut Expr, rt_index: usize) {
     let Some(cols) = virtual_columns(cat, relid) else {
         return;
     };
-    expand_expr(cat, e, &mut vec![vec![Some(cols)]]);
+    let mut level: Virt = vec![None; rt_index - 1];
+    level.push(Some(cols));
+    expand_expr(cat, e, &mut vec![level]);
+}
+
+/// Whether some generated column of `relid` uses column `attnum`.
+pub(crate) fn used_by_generated(cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> bool {
+    user_of(cat, relid, attnum).is_some()
+}
+
+/// The name of a generated column of `relid` that uses column `attnum`.
+pub(crate) fn user_of(cat: &CatalogSnapshot, relid: Oid, attnum: i16) -> Option<String> {
+    cat.columns(relid)
+        .iter()
+        .find(|a| {
+            a.attgenerated != 0
+                && a.attnum != attnum
+                && cat
+                    .attrdef(relid, a.attnum)
+                    .and_then(|d| string_to_node(&d.adbin).ok())
+                    .is_some_and(|e| e.vars().iter().any(|v| v.varattno == attnum))
+        })
+        .map(|a| a.attname.clone())
 }

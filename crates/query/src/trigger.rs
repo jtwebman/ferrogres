@@ -459,6 +459,36 @@ fn cook_when(cx: &Cx, relid: Oid, raw: &Node, tgtype: i16) -> Result<crate::node
     let mut e = cx.coerce_to_boolean(e, "WHEN")?;
     assign_expr_collations(cat, &mut e);
     let row = tgtype & ROW != 0;
+    // A whole-row reference to NEW arrives as a ROW of its columns.
+    if tgtype & BEFORE != 0 && cat.columns(relid).iter().any(|a| a.attgenerated != 0) {
+        let reltype = cat.rel(relid).map_or(0, |r| r.reltype);
+        let mut at = None;
+        crate::nodes::walk_expr(&e, 0, &mut |n, _| {
+            if let crate::nodes::Expr::Row(r) = n
+                && at.is_none()
+                && r.row_typeid == reltype
+                && r.args
+                    .iter()
+                    .any(|a| matches!(a, crate::nodes::Expr::Var(v) if v.varno == 2))
+            {
+                at = Some(r.location.0);
+            }
+            at.is_none()
+        });
+        if let Some(loc) = at {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "BEFORE trigger's WHEN condition cannot reference NEW generated columns"
+                )
+                .detail(
+                    "A whole-row reference is used and the table contains generated columns.",
+                    vec![],
+                ),
+                loc,
+            ));
+        }
+    }
     for v in e.vars() {
         let m = match v.varno {
             1 if !row => Some("statement trigger's WHEN condition cannot reference column values"),
@@ -764,11 +794,13 @@ impl RelTriggers {
         let mut trigs = Vec::new();
         for t in rows {
             let when = match &t.tgqual {
-                Some(q) => Some(compile(
-                    cat,
-                    &crate::nodes::read::string_to_node(q)?,
-                    &layout,
-                )),
+                Some(q) => {
+                    let mut e = crate::nodes::read::string_to_node(q)?;
+                    // OLD and NEW are range table entries 1 and 2
+                    crate::generated::expand_in_expr_at(cat, rel.oid, &mut e, 1);
+                    crate::generated::expand_in_expr_at(cat, rel.oid, &mut e, 2);
+                    Some(compile(cat, &e, &layout))
+                }
                 None => None,
             };
             trigs.push(Trig {

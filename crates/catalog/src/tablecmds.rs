@@ -644,7 +644,8 @@ impl CatalogSnapshot {
         attnum: i16,
         new: Option<(&str, &[Dep])>,
     ) -> Result<CatalogSnapshot> {
-        self.set_default_gen(x, relid, attnum, new, 0)
+        let g = self.attribute(relid, attnum).map_or(0, |a| a.attgenerated);
+        self.set_default_gen(x, relid, attnum, new, if new.is_some() { g } else { 0 })
     }
 
     /// [`set_default`](Self::set_default) for a column of generation kind

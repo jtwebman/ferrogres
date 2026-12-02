@@ -194,6 +194,27 @@ fn compute_partition_attrs(
                 while let Expr::Collate(c) = e {
                     e = *c.arg;
                 }
+                // Stored generated columns are computed after the routing;
+                // virtual ones are refused too.
+                if let Some(a) = e
+                    .vars()
+                    .iter()
+                    .filter(|v| v.varattno > 0)
+                    .filter_map(|v| cat.attribute(relid, v.varattno))
+                    .find(|a| a.attgenerated != 0)
+                {
+                    return Err(ps.pos(
+                        error!(
+                            sqlstate::INVALID_OBJECT_DEFINITION,
+                            "cannot use generated column in partition key"
+                        )
+                        .detail(
+                            "Column \"%s\" is a generated column.",
+                            errors::args![a.attname.clone()],
+                        ),
+                        p.location,
+                    ));
+                }
                 if e.vars().iter().any(|v| v.varattno < 0) {
                     return Err(error!(
                         sqlstate::INVALID_OBJECT_DEFINITION,

@@ -74,6 +74,7 @@ fn row_description(cx: &ExecCx, attrs: &[PgAttribute], row: &Row) -> Result<Stri
     let mut vals = Vec::new();
     for (a, v) in attrs.iter().zip(row).filter(|(a, _)| !a.attisdropped) {
         let s = match v {
+            _ if a.attgenerated == b'v' => "virtual".to_string(),
             None => "null".to_string(),
             Some(d) => typeio::output(&cx.io, a.atttypid, d)?,
         };
@@ -217,7 +218,14 @@ pub(crate) fn check_not_null(
     row: &Row,
 ) -> Result<()> {
     for (a, v) in attrs.iter().zip(row) {
-        if a.attnotnull && !a.attisdropped && v.is_none() {
+        if a.attnotnull
+            && !a.attisdropped
+            && if a.attgenerated == b'v' {
+                virtual_value(cx, rel.oid, attrs, row, a)?.is_none()
+            } else {
+                v.is_none()
+            }
+        {
             let mut e = error!(
                 sqlstate::NOT_NULL_VIOLATION,
                 "null value in column \"%s\" of relation \"%s\" violates not-null constraint",
@@ -240,6 +248,31 @@ pub(crate) fn check_not_null(
         }
     }
     Ok(())
+}
+
+/// A VIRTUAL generated column's value in `row`, computed (the heap holds
+/// NULL). ponytail: compiled per row; only NOT NULL virtual columns get here.
+fn virtual_value(
+    cx: &ExecCx,
+    relid: storage::Oid,
+    attrs: &[PgAttribute],
+    row: &Row,
+    a: &PgAttribute,
+) -> Result<Option<Datum>> {
+    let cat = cx.io.cat;
+    let Some(d) = cat.attrdef(relid, a.attnum) else {
+        return Ok(None);
+    };
+    let layout: Layout = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((1, a.attnum), i))
+        .collect();
+    let e = crate::generated::with_collation(
+        crate::nodes::read::string_to_node(&d.adbin)?,
+        a.attcollation,
+    );
+    compile(cat, &e, &layout)?.eval(row, cx, None)
 }
 
 /// A value as error details show it: at most 64 bytes, then `...`.
@@ -384,17 +417,19 @@ fn target<'c>(
 }
 
 /// The STORED generated columns' expressions, compiled over the new row.
-fn stored_generated(
+pub(crate) fn stored_generated(
     cx: &ExecCx,
     relid: storage::Oid,
     attrs: &[PgAttribute],
 ) -> Result<Vec<(usize, ExprState)>> {
     let cat = cx.io.cat;
-    let layout: Layout = attrs
+    let mut layout: Layout = attrs
         .iter()
         .enumerate()
         .map(|(i, a)| ((1, a.attnum), i))
         .collect();
+    // tableoid, which the expression may read (computed over the row + it)
+    layout.insert((1, -6), attrs.len());
     let mut out = Vec::new();
     for (i, a) in attrs.iter().enumerate() {
         if a.attgenerated == b's'
@@ -412,9 +447,30 @@ fn stored_generated(
 
 /// `ExecComputeStoredGenerated`.
 fn compute_stored(cx: &ExecCx, t: &Target, row: &mut Row) -> Result<()> {
-    for (i, e) in &t.gens {
-        let v = e.eval(row, cx, None)?;
-        row[*i] = v;
+    compute_generated(cx, t.rel, t.attrs, &t.gens, row)
+}
+
+/// [`compute_stored`] for any table: `gens` from [`stored_generated`].
+pub(crate) fn compute_generated(
+    cx: &ExecCx,
+    rel: &PgClass,
+    attrs: &[PgAttribute],
+    gens: &[(usize, ExprState)],
+    row: &mut Row,
+) -> Result<()> {
+    // a trigger's change to a VIRTUAL column doesn't stick
+    for (v, a) in row.iter_mut().zip(attrs) {
+        if a.attgenerated == b'v' {
+            *v = None;
+        }
+    }
+    if gens.is_empty() {
+        return Ok(());
+    }
+    let mut ext = row.clone();
+    ext.push(Some(Datum::from_oid(rel.oid)));
+    for (i, e) in gens {
+        row[*i] = e.eval(&ext, cx, None)?;
     }
     Ok(())
 }
@@ -1148,6 +1204,14 @@ impl<'c> Mt<'c, '_, '_> {
             },
             _ => None,
         };
+        // BEFORE triggers see generated columns as NULL
+        if operation != CmdType::Delete && trig.is_some() {
+            for (v, a) in wrow.iter_mut().zip(t.attrs) {
+                if a.attgenerated != 0 {
+                    *v = None;
+                }
+            }
+        }
         if let Some(rt) = trig {
             let new = (operation != CmdType::Delete).then_some(&mut wrow);
             if !rt.before_row(cx, BEFORE, event, oldrow.as_ref(), new, upd)? {
@@ -1161,7 +1225,7 @@ impl<'c> Mt<'c, '_, '_> {
                 }
             }
         }
-        if operation != CmdType::Delete && !t.gens.is_empty() {
+        if operation != CmdType::Delete && t.attrs.iter().any(|a| a.attgenerated != 0) {
             compute_stored(cx, t, &mut wrow)?;
             if let (Some(p), Some(map)) = (&mut prow, &t.map) {
                 for (i, &m) in map.iter().enumerate() {

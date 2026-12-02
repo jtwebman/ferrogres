@@ -938,6 +938,7 @@ pub(crate) fn create_relation(
             ));
         }
     }
+    let mut part_gens: Vec<(String, &ast::Node)> = Vec::new();
     for o in part_opts {
         let Some(c) = m.columns.iter_mut().find(|c| c.name == o.colname) else {
             return Err(error!(
@@ -948,7 +949,44 @@ pub(crate) fn create_relation(
         for k in &o.constraints {
             match k.contype {
                 ConstrType::NotNull => c.not_null = true,
+                ConstrType::Generated => {
+                    // same rules as MergeChildAttribute: generated-ness
+                    // has to match the parent's
+                    if c.generated == 0 {
+                        return Err(error!(
+                            sqlstate::INVALID_COLUMN_DEFINITION,
+                            "child column \"%s\" specifies generation expression", &c.name
+                        )
+                        .hint(
+                            "A child table column cannot be generated unless its parent column is.",
+                            vec![],
+                        ));
+                    }
+                    if k.generated_kind != c.generated {
+                        let kind = |g| if g == b's' { "STORED" } else { "VIRTUAL" };
+                        return Err(error!(
+                            sqlstate::INVALID_COLUMN_DEFINITION,
+                            "column \"%s\" inherits from generated column of different kind",
+                            &c.name
+                        )
+                        .detail(
+                            "Parent column is %s, child column is %s.",
+                            errors::args![kind(c.generated), kind(k.generated_kind)],
+                        ));
+                    }
+                    if let Some(raw) = &k.raw_expr {
+                        part_gens.push((c.name.clone(), raw));
+                        m.gen_exprs.retain(|g| g.0 != c.name);
+                    }
+                }
                 ConstrType::Default => {
+                    if c.generated != 0 {
+                        return Err(error!(
+                            sqlstate::INVALID_COLUMN_DEFINITION,
+                            "column \"%s\" inherits from generated column but specifies default",
+                            &c.name
+                        ));
+                    }
                     if let Some(raw) = &k.raw_expr {
                         let d = cook_default(&mut ps, raw, &c.name, c.typid, c.typmod)?;
                         c.default_deps = match &d {
@@ -994,7 +1032,7 @@ pub(crate) fn create_relation(
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
     // The generation expressions need the table to exist.
-    let own_gen: Vec<(String, &ast::Node)> = stmt
+    let mut own_gen: Vec<(String, &ast::Node)> = stmt
         .table_elts
         .iter()
         .filter_map(|e| match e {
@@ -1004,6 +1042,7 @@ pub(crate) fn create_relation(
             _ => None,
         })
         .collect();
+    own_gen.extend(part_gens);
     let copied_gen: Vec<_> = likes.iter().flat_map(|l| l.gens.iter().cloned()).collect();
     if !own_gen.is_empty() || !copied_gen.is_empty() || !inh_gens.is_empty() {
         ctx.xact.command_counter_increment()?;

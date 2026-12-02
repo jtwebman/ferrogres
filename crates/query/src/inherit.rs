@@ -649,6 +649,30 @@ pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid
                 "column \"%s\" in child table \"%s\" must be marked NOT NULL", name, &c.relname
             ));
         }
+        // the child column must be generated if and only if the parent's is
+        if pa.attgenerated != 0 && ca.attgenerated == 0 {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table must be a generated column", name
+            ));
+        }
+        if ca.attgenerated != 0 && pa.attgenerated == 0 {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" in child table must not be a generated column", name
+            ));
+        }
+        if pa.attgenerated != 0 && ca.attgenerated != pa.attgenerated {
+            let kind = |g| if g == b's' { "STORED" } else { "VIRTUAL" };
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "column \"%s\" inherits from generated column of different kind", name
+            )
+            .detail(
+                "Parent column is %s, child column is %s.",
+                errors::args![kind(pa.attgenerated), kind(ca.attgenerated)],
+            ));
+        }
     }
     // MergeConstraintsIntoExisting: CHECK constraints by name
     let mut pchecks: Vec<_> = cat

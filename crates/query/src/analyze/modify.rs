@@ -77,7 +77,15 @@ impl super::Cx<'_> {
                 type_id: a.atttypid,
             })));
         }
-        self.column_default_or_domain_null(a)
+        let d = self.column_default_or_domain_null(a)?;
+        // a view column with no default: the base column's applies
+        if d.is_none() && self.cat.rel(a.attrelid).is_some_and(|r| r.relkind == b'v') {
+            return Ok(Some(Expr::NextValue(NextValueExpr {
+                seqid: 0,
+                type_id: a.atttypid,
+            })));
+        }
+        Ok(d)
     }
 
     /// `column_default`, or for a domain column with none the NULL the

@@ -1572,6 +1572,11 @@ fn copy_from(
     }
     let ecx = bare_cx(ctx);
     let checks = modify_checks(&ecx, rel, attrs)?;
+    let gens = if view || partitioned {
+        Vec::new()
+    } else {
+        modify::stored_generated(&ecx, relid, attrs)?
+    };
     let desc: Vec<Attr> = attrs.iter().map(PgAttribute::attr).collect();
     let (loc, indexes) = match view || partitioned {
         true => (None, Vec::new()),
@@ -1893,6 +1898,7 @@ fn copy_from(
                 {
                     continue;
                 }
+                modify::compute_generated(&ecx, l.rel, l.attrs, &l.gens, &mut lrow)?;
                 let rr = modify::to_root(&l.map, &lrow);
                 let shown = |e| modify::in_root(&ecx, e, attrs, &rr);
                 modify::check_not_null(&ecx, l.rel, l.attrs, &lrow).map_err(shown)?;
@@ -1918,6 +1924,7 @@ fn copy_from(
                 continue;
             }
             let loc = loc.unwrap();
+            modify::compute_generated(&ecx, rel, attrs, &gens, &mut row)?;
             modify::check_not_null(&ecx, rel, attrs, &row)?;
             modify::check_checks(&ecx, rel, attrs, &checks, &row)?;
             if let Some(c) = &own_check
@@ -2057,6 +2064,7 @@ struct LeafRel<'c> {
     desc: Vec<Attr>,
     loc: storage::RelFileLocator,
     checks: Vec<(String, ExprState)>,
+    gens: Vec<(usize, ExprState)>,
     indexes: Vec<crate::indexcmds::IndexInfo>,
     trigs: Option<std::rc::Rc<crate::trigger::RelTriggers>>,
     /// Per root column: this partition's attnum.
@@ -2075,6 +2083,7 @@ impl<'c> LeafRel<'c> {
             desc: attrs.iter().map(PgAttribute::attr).collect(),
             loc: cat.locator(cx.cluster, relid)?,
             checks: modify::check_constraints(cx, rel, attrs)?,
+            gens: modify::stored_generated(cx, relid, attrs)?,
             indexes: crate::indexcmds::open_indexes(cat, cx.cluster, relid)?,
             trigs: crate::trigger::RelTriggers::load(cx, relid)?,
             map: crate::plan::inherit::translation(cat, root, relid)?,

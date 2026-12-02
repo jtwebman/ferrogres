@@ -549,10 +549,22 @@ pub(crate) fn define_index_with(
             ));
         }
         if heap_att.as_ref().is_some_and(|a| a.attgenerated == b'v') {
-            return Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "indexes on virtual generated columns are not supported"
-            ));
+            return Err(if stmt.primary {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "primary keys on virtual generated columns are not supported"
+                )
+            } else if stmt.isconstraint {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "unique constraints on virtual generated columns are not supported"
+                )
+            } else {
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "indexes on virtual generated columns are not supported"
+                )
+            });
         }
         let ty = cat.typ(typid).unwrap();
         let (mut opclass, mut option) = (0, 0i16);
