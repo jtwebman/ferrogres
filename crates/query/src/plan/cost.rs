@@ -716,6 +716,8 @@ pub struct ColStat {
     pub tuples: f64,
     /// A unique single-column index covers it (`has_unique_index`).
     pub unique: bool,
+    /// The relation's page count, 0 if not known (only ctid ranges use it).
+    pub pages: f64,
 }
 
 /// `None`: not a plain table column.
@@ -960,14 +962,19 @@ pub fn clauselist_selectivity_of(cat: &CatalogSnapshot, es: &[&Expr], col: ColIn
         }
         s1 *= s2;
     }
-    for (_, lo, hi) in ranges {
+    for (var, lo, hi) in ranges {
         s1 *= match (lo, hi) {
             (Some(lo), Some(hi)) if hi == DEFAULT_INEQ_SEL || lo == DEFAULT_INEQ_SEL => {
                 DEFAULT_RANGE_INEQ_SEL
             }
             (Some(lo), Some(hi)) => {
-                // + nulltestsel(IS NULL), DEFAULT_UNK_SEL without statistics
-                let s2 = hi + lo - 1.0 + DEFAULT_UNK_SEL;
+                // + nulltestsel(IS NULL): DEFAULT_UNK_SEL without
+                // statistics, 0 for a system column
+                let unk = match strip(var) {
+                    Expr::Var(v) if v.varattno < 0 => 0.0,
+                    _ => DEFAULT_UNK_SEL,
+                };
+                let s2 = hi + lo - 1.0 + unk;
                 if s2 > 0.0 {
                     s2
                 } else if s2 < -0.01 {
@@ -1216,6 +1223,48 @@ fn tsmatchsel(args: &[Expr]) -> f64 {
     rec(&q.items, 0)
 }
 
+/// `scalarineqsel` without statistics on `ctid < const` and friends: the
+/// constant's position in the table (selfuncs.c).
+fn tid_ineq_sel(rest: &str, args: &[Expr], col: ColInfo) -> Option<f64> {
+    let [l, r] = args else { return None };
+    let (v, c, var_left) = match (strip(l), strip(r)) {
+        (Expr::Var(v), Expr::Const(c)) => (v, c, true),
+        (Expr::Const(c), Expr::Var(v)) => (v, c, false),
+        _ => return None,
+    };
+    if v.varattno != -1 || c.consttype != types::typoid::TID {
+        return None;
+    }
+    let st = col(v).filter(|s| s.pages > 0.0)?;
+    let (blk, off) = types::tid::tid_parts(c.value.as_ref()?.as_bytes());
+    // the caller commutes the clause so the variable is on the left
+    let (mut isgt, iseq) = match rest {
+        "scalarltsel" => (false, false),
+        "scalarlesel" => (false, true),
+        "scalargtsel" => (true, false),
+        _ => (true, true),
+    };
+    if !var_left {
+        isgt = !isgt;
+    }
+    let mut block = blk as f64;
+    let mut density = st.tuples / (st.pages - 0.5);
+    if block >= st.pages - 1.0 {
+        density *= 0.5;
+    }
+    if density > 0.0 {
+        block += (off as f64 / density).min(1.0);
+    }
+    let mut selec = block / (st.pages - 0.5);
+    if iseq == isgt && st.tuples >= 1.0 {
+        selec -= 1.0 / st.tuples;
+    }
+    if isgt {
+        selec = 1.0 - selec;
+    }
+    Some(selec.clamp(0.0, 1.0))
+}
+
 /// An operator clause by its `oprrest` estimator's no-statistics answer.
 fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo) -> f64 {
     let rest = cat
@@ -1272,7 +1321,9 @@ fn op_selectivity(cat: &CatalogSnapshot, opno: Oid, args: &[Expr], col: ColInfo)
         }
         "eqsel" => eq(),
         "neqsel" => 1.0 - eq(),
-        "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel" => DEFAULT_INEQ_SEL,
+        "scalarltsel" | "scalarlesel" | "scalargtsel" | "scalargesel" => {
+            tid_ineq_sel(rest, args, col).unwrap_or(DEFAULT_INEQ_SEL)
+        }
         "likesel" | "iclikesel" => pattern_sel(args, rest == "iclikesel", &eq),
         "nlikesel" | "icnlikesel" => 1.0 - pattern_sel(args, rest == "icnlikesel", &eq),
         "regexeqsel" | "icregexeqsel" | "prefixsel" => DEFAULT_MATCH_SEL,
@@ -1317,6 +1368,7 @@ pub fn num_groups(exprs: &[&Expr], input_rows: f64, rel: RelInfo) -> f64 {
             info.map(|i| ColStat {
                 tuples: i.1,
                 unique: i.3,
+                ..Default::default()
             }),
         );
         let key = info.map(|i| i.0);

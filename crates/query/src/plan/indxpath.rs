@@ -51,6 +51,7 @@ pub struct Enable {
     pub indexscan: bool,
     pub indexonlyscan: bool,
     pub bitmapscan: bool,
+    pub tidscan: bool,
     pub sort: bool,
     pub nestloop: bool,
     pub hashjoin: bool,
@@ -78,6 +79,7 @@ impl Default for Enable {
             indexscan: true,
             indexonlyscan: true,
             bitmapscan: true,
+            tidscan: true,
             sort: true,
             nestloop: true,
             hashjoin: true,
@@ -108,6 +110,7 @@ impl<'a> Env<'a> {
                 indexscan: g.bool("enable_indexscan"),
                 indexonlyscan: g.bool("enable_indexonlyscan"),
                 bitmapscan: g.bool("enable_bitmapscan"),
+                tidscan: g.bool("enable_tidscan"),
                 sort: g.bool("enable_sort"),
                 nestloop: g.bool("enable_nestloop"),
                 hashjoin: g.bool("enable_hashjoin"),
@@ -282,6 +285,8 @@ enum Kind {
     Seq,
     Index(Rc<IndexPath>),
     Bitmap(Bitmap),
+    /// A TID scan: its quals (OR'ed, or AND'ed with `range`).
+    Tid(Vec<Expr>, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -389,6 +394,7 @@ fn rel_paths<T>(
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
     rel.index_paths(&mut paths);
+    rel.tid_paths(&mut paths);
     Ok(f(&rel, paths))
 }
 
@@ -670,6 +676,7 @@ impl Rel<'_, '_> {
     fn col_stat(&self, v: &Var) -> Option<ColStat> {
         (v.varno == self.r.rti && v.varlevelsup == 0).then(|| ColStat {
             tuples: self.tuples,
+            pages: self.pages,
             unique: self.indexes.iter().any(|i| {
                 i.unique
                     && i.nkeycolumns == 1
@@ -871,6 +878,168 @@ impl Rel<'_, '_> {
 
     fn add_path(&self, list: &mut Vec<Path>, p: Path) {
         add_path(list, p, self.consider_startup);
+    }
+
+    // --- TID scans (tidpath.c) ---
+
+    fn is_ctid(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Var(v) if v.varno == self.r.rti && v.varattno == -1
+            && v.varlevelsup == 0 && v.vartype == types::typoid::TID)
+    }
+
+    /// `IsBinaryTidClause`: the operator, if `ctid op pseudoconstant` (or
+    /// the commuted form).
+    fn binary_tid_clause(&self, q: &Expr) -> Option<Oid> {
+        let Expr::Op(o) = q else { return None };
+        if o.kind != OpKind::Op || o.args.len() != 2 {
+            return None;
+        }
+        let (l, r) = (&o.args[0], &o.args[1]);
+        ((self.is_ctid(l) && self.other_ok(r)) || (self.is_ctid(r) && self.other_ok(l)))
+            .then_some(o.opno)
+    }
+
+    /// `IsTidEqualClause` or `IsTidEqualAnyClause`.
+    fn tid_equal_or_any(&self, q: &Expr) -> bool {
+        match q {
+            Expr::ScalarArrayOp(s) => {
+                s.opno == crate::exec::tidscan::TID_EQ
+                    && s.use_or
+                    && self.is_ctid(&s.args[0])
+                    && self.other_ok(&s.args[1])
+            }
+            _ => self.binary_tid_clause(q) == Some(crate::exec::tidscan::TID_EQ),
+        }
+    }
+
+    /// `TidQualFromRestrictInfoList`.
+    fn tid_quals_from(&self, rlist: &[&Expr]) -> Vec<Expr> {
+        let mut tidclause: Option<&Expr> = None;
+        let mut orlist: Vec<Expr> = Vec::new();
+        for &q in rlist {
+            if let Expr::Bool(b) = q
+                && b.boolop == BoolExprType::Or
+            {
+                let mut rlst: Vec<Expr> = Vec::new();
+                for arm in &b.args {
+                    let sub: Vec<Expr> = match arm {
+                        Expr::Bool(a) if a.boolop == BoolExprType::And => {
+                            self.tid_quals_from(&a.args.iter().collect::<Vec<_>>())
+                        }
+                        _ if self.promotable(arm) && self.tid_equal_or_any(arm) => {
+                            vec![arm.clone()]
+                        }
+                        _ => Vec::new(),
+                    };
+                    if sub.is_empty() {
+                        rlst.clear();
+                        break;
+                    }
+                    rlst.extend(sub);
+                }
+                if !rlst.is_empty() && (orlist.is_empty() || rlst.len() < orlist.len()) {
+                    orlist = rlst;
+                }
+            } else if self.promotable(q) && self.tid_equal_or_any(q) && tidclause.is_none() {
+                tidclause = Some(q);
+            }
+        }
+        match tidclause {
+            Some(q) => vec![q.clone()],
+            None => orlist,
+        }
+    }
+
+    /// `create_tidscan_paths` (unparameterized paths).
+    /// `create_tidscan_paths`; a `WHERE CURRENT OF` TID scan replaces the
+    /// other paths.
+    fn tid_paths(&self, paths: &mut Vec<Path>) {
+        use crate::exec::tidscan::{TID_GE, TID_GT, TID_LE, TID_LT};
+        let quals: Vec<&Expr> = self.r.quals.iter().collect();
+        let cur = quals.iter().find(|q| {
+            matches!(q, Expr::CurrentOf(c) if c.args.first().is_some_and(|a| self.is_ctid(a)))
+                && self.promotable(q)
+        });
+        if !self.en.tidscan && cur.is_none() {
+            return;
+        }
+        // WHERE CURRENT OF: the TID scan is the only path that works
+        if cur.is_some() {
+            paths.clear();
+        }
+        let tidquals = match cur {
+            Some(q) => vec![(*q).clone()],
+            None => self.tid_quals_from(&quals),
+        };
+        let (cp, rows) = (&self.cp, self.rows);
+        let all = self.qual_cost(&self.r.quals);
+        if !tidquals.is_empty() {
+            // cost_tidscan
+            let ntuples: f64 = tidquals
+                .iter()
+                .map(|q| match q {
+                    Expr::ScalarArrayOp(s) => cost::estimate_array_length(&s.args[1]),
+                    _ => 1.0,
+                })
+                .sum();
+            let tc = self.qual_cost(&tidquals);
+            let startup = all.startup + tc.per_tuple;
+            let cpu_per_tuple = cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
+            let total = startup + cp.random_page_cost * ntuples + cpu_per_tuple * ntuples;
+            self.add_path(
+                paths,
+                Path {
+                    kind: Kind::Tid(tidquals, false),
+                    startup,
+                    total,
+                    rows,
+                    disabled: 0,
+                    pathkeys: Vec::new(),
+                    tag: 0,
+                },
+            );
+            if cur.is_some() {
+                return;
+            }
+        }
+        // TidRangeQualFromRestrictInfoList
+        let rangequals: Vec<Expr> = self
+            .r
+            .quals
+            .iter()
+            .filter(|q| {
+                matches!(
+                    self.binary_tid_clause(q),
+                    Some(TID_LT | TID_LE | TID_GT | TID_GE)
+                )
+            })
+            .cloned()
+            .collect();
+        if !rangequals.is_empty() {
+            // cost_tidrangescan
+            let sel = self.selectivity(&rangequals.iter().collect::<Vec<_>>());
+            let pages = (sel * self.pages).ceil().max(1.0);
+            let ntuples = sel * self.tuples;
+            let tc = self.qual_cost(&rangequals);
+            let startup = all.startup + tc.per_tuple;
+            let cpu_per_tuple = cp.cpu_tuple_cost + all.per_tuple - tc.per_tuple;
+            let total = startup
+                + cpu_per_tuple * ntuples
+                + cp.random_page_cost
+                + cp.seq_page_cost * (pages - 1.0);
+            self.add_path(
+                paths,
+                Path {
+                    kind: Kind::Tid(rangequals, true),
+                    startup,
+                    total,
+                    rows,
+                    disabled: 0,
+                    pathkeys: Vec::new(),
+                    tag: 0,
+                },
+            );
+        }
     }
 
     // --- clause matching ---
@@ -2127,6 +2296,46 @@ impl Rel<'_, '_> {
                     index: Box::new(self.spec(ip)),
                     backward: ip.backward,
                     index_only: ip.only,
+                    cost: Self::cost_of(p, self.tuples),
+                }
+            }
+            Kind::Tid(tq, range) => {
+                // create_tidscan_plan: a lone qual is dropped from the
+                // filter, an OR'ed list only as the whole OR clause
+                let cond = if tq.len() == 1 {
+                    tq[0].clone()
+                } else {
+                    Expr::Bool(crate::nodes::BoolExpr {
+                        boolop: if *range {
+                            BoolExprType::And
+                        } else {
+                            BoolExprType::Or
+                        },
+                        args: tq.clone(),
+                        location: crate::nodes::Loc(-1),
+                    })
+                };
+                let qual: Vec<Expr> = r
+                    .quals
+                    .iter()
+                    .filter(|q| {
+                        if *range {
+                            !tq.contains(q)
+                        } else if tq.len() == 1 {
+                            **q != tq[0]
+                        } else {
+                            **q != cond
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                Plan::TidScan {
+                    scanrelid: r.rti,
+                    relid: r.relid,
+                    cols: r.cols.clone(),
+                    qual: super::order_qual_clauses(self.cat, qual, r.security, r.qual_level),
+                    tidcond: cond,
+                    range: *range,
                     cost: Self::cost_of(p, self.tuples),
                 }
             }

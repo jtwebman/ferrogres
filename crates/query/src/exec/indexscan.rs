@@ -49,8 +49,12 @@ impl HeapCols {
         })
     }
 
+    pub(super) fn relid(&self) -> Oid {
+        self.relid
+    }
+
     /// The row at `tid`, if visible to the statement's snapshot.
-    fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
+    pub(super) fn fetch(&self, cx: &ExecCx, tid: Tid) -> Result<Option<Row>> {
         let Some(t) = cx.xact.fetch(self.loc, tid, cx.snapshot)? else {
             return Ok(None);
         };

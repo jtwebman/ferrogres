@@ -16,11 +16,13 @@ pub mod modify;
 pub mod pubfuncs;
 pub mod rangefuncs;
 pub mod record;
+pub(crate) mod regproc;
 pub mod seqfuncs;
 mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
 mod tablefunc;
+pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;
@@ -271,6 +273,7 @@ pub enum Node {
     },
     IndexScan(Box<indexscan::IndexScanNode>),
     BitmapHeapScan(Box<indexscan::BitmapHeapNode>),
+    TidScan(Box<tidscan::TidNode>),
     Values {
         rows: Vec<Vec<ExprState>>,
         next: usize,
@@ -538,7 +541,8 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     // ExecOpenScanRelation: RelationIsScannable
     if let Plan::SeqScan { relid, .. }
     | Plan::IndexScan { relid, .. }
-    | Plan::BitmapHeapScan { relid, .. } = plan
+    | Plan::BitmapHeapScan { relid, .. }
+    | Plan::TidScan { relid, .. } = plan
         && let Some(r) = cat.rel(*relid)
         && r.relkind == b'm'
         && !r.relispopulated
@@ -590,6 +594,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
         Plan::BitmapHeapScan { .. } => {
             Node::BitmapHeapScan(Box::new(indexscan::BitmapHeapNode::new(cx, plan)?))
         }
+        Plan::TidScan { .. } => Node::TidScan(Box::new(tidscan::TidNode::new(cx, plan)?)),
         Plan::BitmapIndexScan { .. } | Plan::BitmapAnd { .. } | Plan::BitmapOr { .. } => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -1019,6 +1024,7 @@ impl<'a> Node {
         match self {
             Node::SeqScan { relid, last, .. } => last.map(|t| (*relid, t)),
             Node::IndexScan(n) => n.current_tid(),
+            Node::TidScan(n) => n.current_tid(),
             Node::Result { child: Some(c), .. } => c.current_tid(),
             Node::Limit { child, .. } | Node::Subquery { child, .. } => child.current_tid(),
             Node::Append { children, cur } => children.get(*cur)?.current_tid(),
@@ -1098,6 +1104,7 @@ impl<'a> Node {
             },
             Node::IndexScan(n) => n.next(cx),
             Node::BitmapHeapScan(n) => n.next(cx),
+            Node::TidScan(n) => n.next(cx),
             Node::Values {
                 rows,
                 next,

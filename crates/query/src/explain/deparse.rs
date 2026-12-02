@@ -92,6 +92,7 @@ fn scanrelid(p: &Plan) -> Option<usize> {
         Plan::SeqScan { scanrelid, .. }
         | Plan::IndexScan { scanrelid, .. }
         | Plan::BitmapHeapScan { scanrelid, .. }
+        | Plan::TidScan { scanrelid, .. }
         | Plan::ValuesScan { scanrelid, .. }
         | Plan::SubqueryScan { scanrelid, .. }
         | Plan::CteScan { scanrelid, .. }

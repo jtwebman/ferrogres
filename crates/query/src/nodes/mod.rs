@@ -1975,6 +1975,20 @@ pub enum Plan {
         bitmap: Box<Plan>,
         cost: ScanCost,
     },
+    /// The rows of `relid` at the TIDs `tidcond` gives (nodeTidscan.c: an
+    /// OR of `ctid = X` and `ctid = ANY (array)`), or, with `range`, in the
+    /// TID range its AND of `ctid < X` etc. says (nodeTidrangescan.c); a
+    /// lone qual stands for itself. `qual` is the rest. Output as
+    /// [`Plan::SeqScan`].
+    TidScan {
+        scanrelid: usize,
+        relid: Oid,
+        cols: Vec<i16>,
+        qual: Vec<Expr>,
+        tidcond: Expr,
+        range: bool,
+        cost: ScanCost,
+    },
     /// The TIDs of `index` entries matching its quals (nodeBitmapIndexscan.c).
     BitmapIndexScan {
         scanrelid: usize,
@@ -2300,6 +2314,9 @@ impl Plan {
                 scanrelid, cols, ..
             }
             | Plan::BitmapHeapScan {
+                scanrelid, cols, ..
+            }
+            | Plan::TidScan {
                 scanrelid, cols, ..
             } => cols.iter().map(|&a| (*scanrelid, a)).collect(),
             Plan::ValuesScan {

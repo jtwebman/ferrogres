@@ -342,7 +342,13 @@ impl<'a> Cx<'a> {
     /// `parser_errposition`: point an error at byte offset `loc` (if known
     /// and the error has no position yet, like the errposition callback).
     pub fn pos(&self, e: PgError, loc: i32) -> PgError {
-        if loc >= 0 && e.position.is_none() {
+        // (a type name that failed to parse, read by regtypein: the callback's
+        // position replaces the scanner's)
+        let reparse = e
+            .context
+            .as_ref()
+            .is_some_and(|c| c.id.starts_with("invalid type name"));
+        if loc >= 0 && (e.position.is_none() || reparse) {
             let p = parser::char_position(self.sql, loc as usize);
             e.position(p)
         } else {
@@ -456,7 +462,7 @@ pub fn format_type_be(cat: &CatalogSnapshot, sp: &SearchPath, typ: Oid) -> Strin
 
 /// `format_type_with_typemod`: the type with its modifier, e.g.
 /// `character varying(3)`.
-// ponytail: only the char/varchar and numeric modifiers are spelled out.
+// ponytail: interval's fields and arrays of typmod'd types aren't spelled out.
 pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
     match (t, typmod) {
         (typoid::BPCHAR, m) if m < 0 => "bpchar".into(),
@@ -472,6 +478,15 @@ pub fn format_type_with_typemod(cx: &Cx, t: Oid, typmod: i32) -> String {
                 ((m & 0x7ff) ^ 1024) - 1024
             )
         }
+        // bittypmodout: (n)
+        (1560, m) => format!("bit({m})"),
+        (1562, m) => format!("bit varying({m})"),
+        // timestamptypmodout / timetypmodout: the precision goes before
+        // the "with(out) time zone"
+        (1083, m) => format!("time({m}) without time zone"),
+        (1266, m) => format!("time({m}) with time zone"),
+        (1114, m) => format!("timestamp({m}) without time zone"),
+        (1184, m) => format!("timestamp({m}) with time zone"),
         _ => cx.format_type(t),
     }
 }

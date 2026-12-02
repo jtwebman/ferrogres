@@ -948,6 +948,17 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         cmp!(u64, u64, |x: u64, y: u64| x.cmp(&y); "oid8eq" "oid8ne" "oid8lt" "oid8le" "oid8gt" "oid8ge" "btoid8cmp");
         reg!(f1; pg_snapshot_xmin pg_snapshot_xmax);
         reg!(f2; pg_visible_in_snapshot);
+        // tid
+        cmp!(B, B, tid::tidcmp; "tideq" "tidne" "tidlt" "tidle" "tidgt" "tidge" "bttidcmp");
+        add! {
+            "tidlarger" => f2!(|x: B, y: B| if tid::tidcmp(x, y).is_ge() { x.to_vec() } else { y.to_vec() }),
+            "tidsmaller" => f2!(|x: B, y: B| if tid::tidcmp(x, y).is_le() { x.to_vec() } else { y.to_vec() }),
+            "hashtid" => f1!(|x: B| hashfn::hash_bytes(x) as i32),
+            "hashtidextended" => f2!(|x: B, s: i64| hashfn::hash_bytes_extended(x, s as u64) as i64),
+            "tidsend" => f1!(tid::tidsend),
+            "tid_block" => f1!(|x: B| tid::tid_parts(x).0 as i64),
+            "tid_offset" => f1!(|x: B| tid::tid_parts(x).1 as i32),
+        }
         // pg_lsn
         cmp!(u64, u64, |x: u64, y: u64| x.cmp(&y); "pg_lsn_eq" "pg_lsn_ne" "pg_lsn_lt" "pg_lsn_le" "pg_lsn_gt" "pg_lsn_ge" "pg_lsn_cmp");
         add! {

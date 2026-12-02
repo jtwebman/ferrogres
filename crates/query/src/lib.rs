@@ -954,6 +954,10 @@ pub fn alias_send(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<Option<Vec<u8>
         typ,
         REGPROC
             | REGPROCEDURE
+            | REGOPER
+            | REGOPERATOR
+            | REGCOLLATION
+            | REGDATABASE
             | REGCLASS
             | REGROLE
             | REGNAMESPACE
@@ -974,6 +978,10 @@ pub fn is_alias_type(typ: Oid) -> bool {
         typ,
         REGPROC
             | REGPROCEDURE
+            | REGOPER
+            | REGOPERATOR
+            | REGCOLLATION
+            | REGDATABASE
             | REGCLASS
             | REGROLE
             | REGNAMESPACE

@@ -461,7 +461,11 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
         Append { children, .. } => children.iter().all(supports_backward),
         SubqueryScan { child, .. } | Limit { child, .. } => supports_backward(child),
         // btree can scan backward
-        SeqScan { .. } | IndexScan { .. } | FunctionScan { .. } | ValuesScan { .. } => true,
+        SeqScan { .. }
+        | IndexScan { .. }
+        | TidScan { .. }
+        | FunctionScan { .. }
+        | ValuesScan { .. } => true,
         CteScan { .. } | Material { .. } | Sort { .. } => true,
         _ => false,
     }
@@ -586,9 +590,10 @@ fn locked_rels(q: &crate::nodes::Query, l: &[parser::ast::LockingClause]) -> Vec
 fn search_plan(p: &crate::nodes::Plan, relid: Oid) -> bool {
     use crate::nodes::Plan::*;
     match p {
-        SeqScan { relid: r, .. } | IndexScan { relid: r, .. } | BitmapHeapScan { relid: r, .. } => {
-            *r == relid
-        }
+        SeqScan { relid: r, .. }
+        | IndexScan { relid: r, .. }
+        | BitmapHeapScan { relid: r, .. }
+        | TidScan { relid: r, .. } => *r == relid,
         Append { children, .. } => children.iter().filter(|c| search_plan(c, relid)).count() == 1,
         Result { child: Some(c), .. } => search_plan(c, relid),
         Limit { child, .. } | SubqueryScan { child, .. } => search_plan(child, relid),
@@ -608,14 +613,24 @@ fn tid_of(d: &Datum) -> Tid {
 pub(crate) fn current_of(cx: &exec::funcs::FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let arg = |i: usize| a[i].as_ref().unwrap();
     let name = String::from_utf8_lossy(arg(0).as_bytes()).into_owned();
-    let relid = arg(1).as_oid();
     let row = (arg(3).as_oid(), tid_of(arg(2)));
-    let env = cx.io.env.ok_or_else(|| does_not_exist(&name))?;
+    let cur = current_of_tid(cx.io, &name, arg(1).as_oid())?;
+    Ok(Some(Datum::from_bool(cur == Some(row))))
+}
+
+/// The row of table `relid` cursor `name` is on (`execCurrentOf`'s tid), if
+/// the cursor is a simple scan of it, or `None` for no usable row.
+pub(crate) fn current_of_tid(
+    io: &exec::typeio::IoCx,
+    name: &str,
+    relid: Oid,
+) -> Result<Option<(Oid, Tid)>> {
+    let env = io.env.ok_or_else(|| does_not_exist(name))?;
     prune(env.session, env.xact);
     let map = env.session.cursors.borrow();
-    let c = map.get(&name).ok_or_else(|| does_not_exist(&name))?;
-    let table = cx.io.cat.rel(relid).map_or("", |r| r.relname.as_str());
-    let n = name.as_str();
+    let c = map.get(name).ok_or_else(|| does_not_exist(name))?;
+    let table = io.cat.rel(relid).map_or("", |r| r.relname.as_str());
+    let n = name;
     if c.held {
         return Err(error!(
             sqlstate::INVALID_CURSOR_STATE,
@@ -659,11 +674,11 @@ pub(crate) fn current_of(cx: &exec::funcs::FnCx, a: &[Option<Datum>]) -> Result<
     // ponytail: the current row of a FOR UPDATE join cursor isn't
     // tracked (stock reads the row mark's ctid): it matches nothing.
     let Some((rel, tid)) = c.portal.cur_tid else {
-        return Ok(Some(Datum::from_bool(false)));
+        return Ok(None);
     };
-    let loc = cx.io.cat.locator(env.xact.cluster(), rel)?;
+    let loc = io.cat.locator(env.xact.cluster(), rel)?;
     let tid = latest_tid(env.xact, loc, tid)?;
-    Ok(Some(Datum::from_bool((rel, tid) == row)))
+    Ok(Some((rel, tid)))
 }
 
 /// `heap_get_latest_tid`: the newest version of the row at `tid` along

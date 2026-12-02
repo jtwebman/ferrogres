@@ -225,7 +225,7 @@ impl<'a, 'b> Dp<'a, 'b> {
     }
 
     /// `get_query_def`: `result_desc` are the view's column names.
-    fn query_def(
+    pub(super) fn query_def(
         &mut self,
         q: &Query,
         result_desc: Option<Vec<String>>,

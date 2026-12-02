@@ -70,6 +70,7 @@ pub mod range;
 pub mod regexp;
 mod strfuncs;
 mod text;
+pub mod tid;
 pub mod tsearch;
 pub mod uuid;
 pub mod varbit;
@@ -123,6 +124,7 @@ pub mod typoid {
     pub const INTERVAL: Oid = 1186;
     pub const TIMETZ: Oid = 1266;
     pub const NUMERIC: Oid = 1700;
+    pub const TID: Oid = 27;
     pub const XID: Oid = 28;
     pub const CID: Oid = 29;
     pub const XID8: Oid = 5069;
@@ -394,8 +396,8 @@ pub fn type_io(typ: Oid) -> Option<TypeIo> {
         JSON | JSONB | JSONPATH => return json_io(typ),
         TSVECTOR | TSQUERY => return tsearch_io(typ),
         POINT | LSEG | PATH | BOX | POLYGON | LINE | CIRCLE => return geo_io(typ),
-        XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID | MACADDR
-        | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
+        TID | XID | CID | XID8 | OID8 | MONEY | PG_LSN | TXID_SNAPSHOT | PG_SNAPSHOT | UUID
+        | MACADDR | MACADDR8 | INET | CIDR | BIT | VARBIT => return small_io(typ),
         _ => return None,
     })
 }
@@ -579,6 +581,12 @@ fn small_io(typ: Oid) -> Option<TypeIo> {
             |d, _| d.word().to_string(),
             |b, _| xid::u64recv(b).map(Datum::ByVal),
             u64send
+        ),
+        TID => byref!(
+            |s, _| tid::tidin(s),
+            tid::tidout,
+            |b, _| tid::tidrecv(b),
+            tid::tidsend
         ),
         MONEY => io!(
             |s, _| cash::cash_in(s).map(Datum::from_i64),
