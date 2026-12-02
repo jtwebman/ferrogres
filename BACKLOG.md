@@ -795,7 +795,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases match stock in a stock test (both protocols).
 
 ### P1-107 RETURNING old / new (PG18+)
-- status: doing (agent p1-returning)
+- status: done (RETURNING of other tables' columns → P1-109; EXPLAIN VERBOSE UPDATE/DELETE shape; ReturningExpr nulling in subqueries)
 - deps: P1-24, P1-96
 - owns: crates/query (analyze RETURNING, exec modify)
 - do: `RETURNING old.*, new.*` / `RETURNING WITH (OLD AS o, NEW AS n) …` for INSERT/UPDATE/DELETE/MERGE (+ ON CONFLICT, rules/views, triggers' effects), varreturningtype in stored trees, ruleutils deparse, EXPLAIN VERBOSE output. Hit by the MERGE, rules, views and generated-columns agents.
@@ -807,6 +807,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (rewrite RLS quals via securityQuals/WCOs, policy DDL), crates/catalog (pg_policy, relrowsecurity/relforcerowsecurity)
 - do: CREATE/ALTER/DROP POLICY (PERMISSIVE/RESTRICTIVE, FOR ALL/SELECT/INSERT/UPDATE/DELETE, TO roles, USING / WITH CHECK), ALTER TABLE ENABLE/DISABLE/FORCE/NO FORCE ROW LEVEL SECURITY, pg_policy rows identical to stock; applying policies in the rewriter (`rewrite/rowsecurity.c` get_row_security_policies: USING as securityQuals on the RTE at the right security level, WITH CHECK as WCOs incl. ON CONFLICT and MERGE), `row_security` GUC, BYPASSRLS / table owner / FORCE rules, `pg_policies` view, `row_security_active()`, psql `\d` "Policies:" section, policy deps on roles/functions, stock's errors (`new row violates row-level security policy for table "%s"`).
 - done when: `rowsecurity.sql` core cases match stock (~190 regress errors are CREATE POLICY / ENABLE ROW LEVEL SECURITY).
+
+### P1-109 RETURNING other tables' columns; data-modifying WITH
+- status: todo
+- deps: P1-107, P1-43
+- owns: crates/query (analyze RETURNING, exec modify, plan)
+- do: RETURNING of columns from FROM/USING tables in UPDATE … FROM and DELETE … USING (and rule actions returning NEW/OLD columns they don't write); EXPLAIN VERBOSE of UPDATE/DELETE like stock (target-table lines, junk columns); folds in P1-43's data-modifying WITH (INSERT/UPDATE/DELETE/MERGE in CTEs with RETURNING feeding the outer query, snapshot rules) if it fits.
+- done when: those cases in returning.sql/update.sql/delete.sql/with.sql match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -925,6 +932,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-107 RETURNING old/new: `old.*`/`new.*`, `WITH (OLD AS o, NEW AS n)`, per-command NULL sides (INSERT/UPDATE/DELETE, ON CONFLICT variants, MERGE actions), through views/rules/INSTEAD OF triggers, generated cols, partitions; `varreturningtype` + `ReturningExpr` in stored trees, ruleutils/EXPLAIN VERBOSE deparse; restored old/new cases in merge.sql/onconflict_views.sql. `tests/sql/returning.sql` 0 diffs (both protocols). EXPLAIN/pg_get_ruledef print `pg_temp` like stock.
 - **pg_regress 43/243.**
 - P1-105: VIRTUAL generated columns read above an outer join that can null them stay unexpanded in the rewriter and are computed at the table scan (`Planner::virtual_scan`), so they go NULL with the row (LEFT/RIGHT/FULL, nested, GROUP BY/rollup, subqueries, CTEs, views; EXPLAIN VERBOSE matches); ALTER TABLE phase 3 on partitioned tables now validates every leaf (ADD CHECK, VALIDATE multi-level), SET NOT NULL / ADD … NOT NULL recurse to children like stock. `tests/sql/nulled_virtual.sql` 0 diffs.
 - P1-106: ON CONFLICT DO UPDATE/DO SELECT through auto-updatable views check the existing row against each view's quals (innermost first) → stock's `conflicting row is not visible through view` (plain/barrier/CHECK OPTION/nested); ON CONFLICT exprs now rewritten to the base table; Describe of EXECUTE returns the prepared statement's RowDescription. `tests/sql/onconflict_views.sql` 100+ stmts 0 diffs (both protocols).
