@@ -254,8 +254,9 @@ fn node(s: &mut Out, e: &Expr) {
                 w!(" {j}");
             }
             w!(
-                ") :varlevelsup {} :varreturningtype 0 :varnosyn {} :varattnosyn {} :location -1}}",
+                ") :varlevelsup {} :varreturningtype {} :varnosyn {} :varattnosyn {} :location -1}}",
                 v.varlevelsup,
+                v.varreturningtype as u8,
                 v.varno,
                 v.varattno
             );
@@ -354,6 +355,15 @@ fn node(s: &mut Out, e: &Expr) {
                 r.resultcollid,
                 r.relabelformat as i32
             );
+        }
+        Expr::Returning(r) => {
+            w!(
+                "{{RETURNINGEXPR :retlevelsup {} :retold {} :retexpr ",
+                r.retlevelsup,
+                b(r.retold)
+            );
+            node(s, &r.retexpr);
+            s.push('}');
         }
         Expr::Collate(c) => {
             s.push_str("{COLLATEEXPR :arg ");
@@ -1432,7 +1442,20 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     if q.returning_list.is_empty() {
         s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
     } else {
-        s.push_str(" :override 0 :onConflict <> :returningOldAlias old :returningNewAlias new :returningList ");
+        for (f, a) in [
+            (
+                " :override 0 :onConflict <> :returningOldAlias ",
+                &q.returning_old_alias,
+            ),
+            (" :returningNewAlias ", &q.returning_new_alias),
+        ] {
+            s.push_str(f);
+            match a {
+                Some(a) => token(s, a),
+                None => s.push_str("<>"),
+            }
+        }
+        s.push_str(" :returningList ");
         list(s, &q.returning_list, target_entry);
     }
     s.push_str(" :groupClause ");

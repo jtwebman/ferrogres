@@ -363,7 +363,11 @@ impl<'a> Reader<'a> {
                 // Nulling relids and the syntactic referent: not kept.
                 self.skip_field("varnullingrels")?;
                 let varlevelsup = self.num("varlevelsup")?;
-                self.fixed("varreturningtype", "0")?;
+                let varreturningtype = match self.num::<u8>("varreturningtype")? {
+                    0 => ReturningType::Default,
+                    1 => ReturningType::Old,
+                    _ => ReturningType::New,
+                };
                 self.int("varnosyn")?;
                 self.int("varattnosyn")?;
                 Expr::Var(Var {
@@ -373,6 +377,7 @@ impl<'a> Reader<'a> {
                     vartypmod,
                     varcollid,
                     varlevelsup,
+                    varreturningtype,
                     location: self.location()?,
                 })
             }
@@ -467,6 +472,11 @@ impl<'a> Reader<'a> {
                 relabelformat: self.coercion_form("relabelformat")?,
                 location: self.location()?,
             }),
+            "RETURNINGEXPR" => Expr::Returning(Box::new(ReturningExpr {
+                retlevelsup: self.num("retlevelsup")?,
+                retold: self.boolean("retold")?,
+                retexpr: *self.expr_field("retexpr")?,
+            })),
             "COLLATEEXPR" => Expr::Collate(CollateExpr {
                 arg: self.expr_field("arg")?,
                 coll_oid: self.oid("collOid")?,
@@ -1621,8 +1631,8 @@ impl Reader<'_> {
         q.target_list = self.list_field("targetList", Reader::target_entry)?;
         self.fixed("override", "0")?;
         self.fixed("onConflict", "<>")?;
-        self.skip_field("returningOldAlias")?;
-        self.skip_field("returningNewAlias")?;
+        q.returning_old_alias = self.opt_string("returningOldAlias")?;
+        q.returning_new_alias = self.opt_string("returningNewAlias")?;
         q.returning_list = self.list_field("returningList", Reader::target_entry)?;
         q.group_clause = self.list_field("groupClause", Reader::sort_clause)?;
         q.group_distinct = self.boolean("groupDistinct")?;
@@ -1752,6 +1762,22 @@ mod tests {
     fn round_trip(s: &str) {
         let e = string_to_node(s).unwrap_or_else(|e| panic!("{s}: {}", e.message.render()));
         assert_eq!(node_to_string(&e), s);
+    }
+
+    /// RETURNING old/new: `varreturningtype` and `ReturningExpr` round trip.
+    #[test]
+    fn returning_old_new_round_trip() {
+        let var = |t: u8| {
+            format!(
+                "{{VAR :varno 1 :varattno 2 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype {t} :varnosyn 1 :varattnosyn 2 :location -1}}"
+            )
+        };
+        round_trip(&var(1));
+        round_trip(&var(2));
+        round_trip(&format!(
+            "{{RETURNINGEXPR :retlevelsup 0 :retold true :retexpr {}}}",
+            var(1)
+        ));
     }
 
     #[test]

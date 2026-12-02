@@ -429,6 +429,13 @@ impl Prepared {
         self.columns.as_deref()
     }
 
+    /// No statement of the rules sets the tag, but one has RETURNING rows:
+    /// stock sends them (with a row description) only to a simple Query;
+    /// Describe says NoData and Execute sends no rows (PORTAL_MULTI_QUERY).
+    pub fn rows_simple_only(&self) -> bool {
+        self.rules.skip_main.is_some() && self.columns.is_some()
+    }
+
     /// INSERT, UPDATE or DELETE: stock runs these to completion before
     /// sending any RETURNING rows (`PORTAL_ONE_RETURNING`), so a failure
     /// comes before the row description.
@@ -553,7 +560,12 @@ pub(crate) fn prepare_full(
     };
     let none = rules.skip_main.is_some();
     let tl = match query.command_type {
-        _ if none => None,
+        // no statement sets the tag, but a rule's RETURNING rows still go
+        // to the client (PortalRunMulti sends every statement's rows)
+        _ if none => (rules.before.iter().chain(&rules.after))
+            .map(|r| &r.0)
+            .find(|q| !q.returning_list.is_empty())
+            .map(|q| &q.returning_list),
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
         _ => None,
@@ -568,8 +580,9 @@ pub(crate) fn prepare_full(
                     .base_type_and_typmod(t.expr.typ(), t.expr.typmod());
                 Column {
                     name: t.resname.clone().unwrap_or_default(),
-                    table_oid: t.resorigtbl,
-                    column: t.resorigcol,
+                    // (a rule's rows have no column origins)
+                    table_oid: if none { 0 } else { t.resorigtbl },
+                    column: if none { 0 } else { t.resorigcol },
                     type_oid: typ,
                     type_size: ctx.catalog.typ(typ).map_or(-1, |t| t.typlen),
                     type_modifier: typmod,
@@ -711,6 +724,7 @@ pub fn execute_params(
     let mut snap = ctx.snapshot.clone();
     let mut started = false;
     let mut pending = Vec::new();
+    let mut rule_rows = Vec::new();
     for (q, planned) in &p.rules.before {
         pending.extend(run_rule_stmt(
             ctx,
@@ -719,6 +733,7 @@ pub fn execute_params(
             &mut started,
             q,
             planned,
+            &mut rule_rows,
         )?);
     }
     if let Some(cmd) = p.rules.skip_main {
@@ -730,7 +745,13 @@ pub fn execute_params(
                 &mut started,
                 q,
                 planned,
+                &mut rule_rows,
             )?);
+        }
+        let cols = p.columns.as_deref().unwrap_or_default();
+        let io = io_cx(ctx);
+        for r in rule_rows {
+            sink(output_row(&io, cols, r)?, p.notices.take())?;
         }
         let tag = match cmd {
             CmdType::Insert => "INSERT 0 0".to_string(),
@@ -772,6 +793,7 @@ pub fn execute_params(
                 &mut started,
                 q,
                 planned,
+                &mut Vec::new(),
             )?);
         }
         let io = io_cx(ctx);
@@ -823,6 +845,7 @@ fn run_rule_stmt(
     started: &mut bool,
     q: &Query,
     planned: &plan::Planned,
+    rows: &mut Vec<exec::expr::Row>,
 ) -> Result<Vec<PgError>> {
     if std::mem::replace(started, true) {
         ctx.xact.command_counter_increment()?;
@@ -840,7 +863,7 @@ fn run_rule_stmt(
     cx.read_only = ctx.read_only;
     cx.ext_params = ext.to_vec();
     if let nodes::Plan::ModifyTable { .. } = planned.plan {
-        exec::modify::run(&cx, &planned.plan)?;
+        rows.extend(exec::modify::run(&cx, &planned.plan)?.1);
     } else if q.command_type == CmdType::Select {
         let mut node = exec::init(&cx, &planned.plan)?;
         while node.next(&cx)?.is_some() {

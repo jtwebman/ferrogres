@@ -413,16 +413,20 @@ impl Session {
     /// produces it (printtup.c `printtup`; pqcomm.c flushes when its 8kB
     /// buffer fills). A failed send stops the statement.
     /// `desc`: the RowDescription still to send before the first row.
+    #[allow(clippy::too_many_arguments)]
     fn stream_plan(
         &mut self,
         p: &query::Prepared,
         ext: &[Option<types::Datum>],
         formats: &[i16],
         desc: bool,
+        extended: bool,
         out: &mut Vec<u8>,
         io: &mut dyn ClientIo,
     ) -> Result<(Done, usize), PgError> {
-        self.stream_rows(p, formats, desc, out, io, &mut |ctx, sink| {
+        // (see `Prepared::rows_simple_only`)
+        let skip_rows = extended && p.rows_simple_only();
+        self.stream_rows(p, formats, desc, skip_rows, out, io, &mut |ctx, sink| {
             query::execute_params(p, ctx, ext, sink)
         })
     }
@@ -430,12 +434,13 @@ impl Session {
     /// [`Self::stream_plan`] of the rows `run` hands its sink (a fresh
     /// run, or a resumed portal's next rows); `run` returns the command
     /// tag and the WARNINGs not sent yet.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn stream_rows(
         &mut self,
         p: &query::Prepared,
         formats: &[i16],
         desc: bool,
+        skip_rows: bool,
         out: &mut Vec<u8>,
         io: &mut dyn ClientIo,
         run: &mut dyn FnMut(
@@ -463,6 +468,9 @@ impl Session {
                         row_description(c, formats).encode(out);
                     }
                     desc = false;
+                }
+                if skip_rows {
+                    return Ok(());
                 }
                 let mut row: Row = row.into_iter().map(|v| v.map(String::into_bytes)).collect();
                 if formats.contains(&1) {
@@ -644,7 +652,8 @@ impl Session {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }
-                self.stream_plan(&p, &[], &[], !described, out, io)?.0
+                self.stream_plan(&p, &[], &[], !described, false, out, io)?
+                    .0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {
@@ -1456,7 +1465,10 @@ impl Session {
                 })?;
                 param_types = types;
                 self.notices.extend(p.take_notices());
-                result = p.columns().map(<[Column]>::to_vec);
+                result = p
+                    .columns()
+                    .filter(|_| !p.rows_simple_only())
+                    .map(<[Column]>::to_vec);
                 plan = Some(Rc::new(p));
             } else if query::utility::handles_utility(&raw.stmt) {
                 // CREATE TABLE AS analyzes its query at Parse.
@@ -1716,7 +1728,7 @@ impl Session {
                 // SELECTs with a row limit went to execute_live; INSERT ...
                 // RETURNING runs to completion first (PORTAL_ONE_RETURNING).
                 Some(p) if max_rows <= 0 => {
-                    let (d, n) = self.stream_plan(p, &ext, &formats, false, out, io)?;
+                    let (d, n) = self.stream_plan(p, &ext, &formats, false, true, out, io)?;
                     streamed = Some(n);
                     d
                 }
@@ -1830,7 +1842,7 @@ impl Session {
         } else {
             max_rows as i64
         };
-        let r = self.stream_rows(p, formats, false, out, io, &mut |ctx, sink| {
+        let r = self.stream_rows(p, formats, false, false, out, io, &mut |ctx, sink| {
             let n = live.run_select(ctx, true, count, Some(sink))?;
             Ok((format!("SELECT {n}"), Vec::new()))
         });

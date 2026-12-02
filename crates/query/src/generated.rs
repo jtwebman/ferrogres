@@ -455,6 +455,16 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Level>) {
         }
         let mut r = t.clone();
         retarget(&mut r, v.varno, v.varlevelsup);
+        // RETURNING old.v / new.v: the expression reads the same row, and
+        // is NULL when that row doesn't exist
+        if v.varreturningtype != ReturningType::Default {
+            set_returning(&mut r, v.varreturningtype);
+            r = Expr::Returning(Box::new(ReturningExpr {
+                retlevelsup: v.varlevelsup,
+                retold: v.varreturningtype == ReturningType::Old,
+                retexpr: r,
+            }));
+        }
         *e = r;
         return;
     }
@@ -463,6 +473,15 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Level>) {
     }
     for c in e.children_mut() {
         expand_expr(cat, c, stack);
+    }
+}
+
+fn set_returning(e: &mut Expr, rt: ReturningType) {
+    if let Expr::Var(v) = e {
+        v.varreturningtype = rt;
+    }
+    for c in e.children_mut() {
+        set_returning(c, rt);
     }
 }
 

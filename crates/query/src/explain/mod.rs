@@ -632,6 +632,8 @@ pub(crate) struct Ex<'a> {
     /// Unique alias of each scanned range table entry, by (level, rti)
     /// (`select_rtable_names_for_explain`).
     names: HashMap<(usize, usize), String>,
+    /// What OLD and NEW print as (the ModifyTable's own names).
+    ret_alias: [String; 2],
     rtable_size: usize,
     /// What a PARAM_EXEC Param prints as (`find_param_referent`).
     params: RefCell<HashMap<usize, String>>,
@@ -696,6 +698,15 @@ impl<'a> Ex<'a> {
             enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
+            ret_alias: match &p.plan {
+                Plan::ModifyTable {
+                    returning_aliases, ..
+                } => [
+                    returning_aliases[0].clone().unwrap_or_else(|| "old".into()),
+                    returning_aliases[1].clone().unwrap_or_else(|| "new".into()),
+                ],
+                _ => ["old".into(), "new".into()],
+            },
             // ExplainPrintPlan: the first GROUP entry doesn't count.
             rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum::<usize>()
                 - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
@@ -1105,7 +1116,11 @@ impl<'a> Ex<'a> {
                 self.cat
                     .rel(*relid)
                     .and_then(|r| self.cat.namespace(r.relnamespace))
-                    .map(|n| n.nspname.clone())
+                    // get_namespace_name_or_temp
+                    .map(|n| match n.nspname.starts_with("pg_temp_") {
+                        true => "pg_temp".to_string(),
+                        false => n.nspname.clone(),
+                    })
             }
             Plan::FunctionScan { functions, .. } if self.opts.verbose && objectname.is_some() => {
                 match &functions[0].funcexpr {
@@ -1513,6 +1528,19 @@ impl<'a> Ex<'a> {
                 .iter()
                 .map(|e| self.deparse_top(e, ctx, l, prefix))
                 .collect(),
+            // the RETURNING list
+            None if let Plan::ModifyTable {
+                returning,
+                operation,
+                ..
+            } = sh.p =>
+            {
+                // (stock names the table of an INSERT's columns always)
+                let prefix = prefix || *operation == CmdType::Insert;
+                (returning.iter())
+                    .map(|e| self.deparse_top(e, sh.p, sh.lvl, prefix))
+                    .collect()
+            }
             None if let Plan::Result {
                 tlist,
                 child: Some(c),

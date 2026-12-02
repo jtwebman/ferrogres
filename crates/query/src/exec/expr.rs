@@ -103,6 +103,9 @@ pub enum ExprState {
     NullTest(Box<ExprState>, bool),
     /// `IS [NOT] NULL` on a composite: (arg, is_null).
     RowNullTest(Box<ExprState>, bool),
+    /// NULL when the RETURNING OLD/NEW row at this slot is absent, else
+    /// the expression (a whole-row reference to it).
+    IfPresent(usize, Box<ExprState>),
     /// `ROW(...)`: the type and its column layout.
     Row {
         typid: Oid,
@@ -331,6 +334,21 @@ pub enum Impl {
 
 /// Where each `(varno, attno)` sits in the input row.
 pub type Layout = HashMap<(usize, i16), usize>;
+
+/// Layout keys of RETURNING's OLD and NEW rows: the target's `varno` with
+/// one of these bits set; `varattno` 0 is whether the row exists.
+pub const OLD_VARNO: usize = 1 << 40;
+pub const NEW_VARNO: usize = 1 << 41;
+
+/// The layout key of a Var (`varreturningtype` picks the OLD/NEW row).
+pub fn var_key(v: &Var) -> (usize, i16) {
+    let bit = match v.varreturningtype {
+        ReturningType::Default => 0,
+        ReturningType::Old => OLD_VARNO,
+        ReturningType::New => NEW_VARNO,
+    };
+    (v.varno | bit, v.varattno)
+}
 
 pub fn layout_of(cols: &[(usize, i16)]) -> Layout {
     cols.iter().enumerate().map(|(i, &k)| (k, i)).collect()
@@ -719,7 +737,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
     let c = |e: &Expr| compile(cat, e, layout);
     let all = |l: &[Expr]| l.iter().map(c).collect::<Result<Vec<_>>>();
     Ok(match e {
-        Expr::Var(v) => ExprState::Slot(*layout.get(&(v.varno, v.varattno)).ok_or_else(|| {
+        Expr::Var(v) => ExprState::Slot(*layout.get(&var_key(v)).ok_or_else(|| {
             error!(
                 sqlstate::INTERNAL_ERROR,
                 "variable not found in subplan target list"
@@ -902,6 +920,14 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
         })),
         Expr::Relabel(r) => c(&r.arg)?,
         Expr::Collate(r) => c(&r.arg)?,
+        // NULL when the RETURNING OLD/NEW row doesn't exist
+        Expr::Returning(r) => {
+            let bit = if r.retold { OLD_VARNO } else { NEW_VARNO };
+            match layout.get(&(bit, 0)) {
+                Some(&m) => ExprState::IfPresent(m, Box::new(c(&r.retexpr)?)),
+                None => c(&r.retexpr)?,
+            }
+        }
         Expr::CoerceViaIO(io) => ExprState::CoerceViaIO {
             arg: Box::new(c(&io.arg)?),
             from: io.arg.typ(),
@@ -1399,6 +1425,10 @@ impl ExprState {
                 }
                 best
             }
+            ExprState::IfPresent(m, a) => match row[*m] {
+                None => None,
+                Some(_) => ev(a)?,
+            },
             ExprState::RowNullTest(a, is_null) => Some(Datum::from_bool(match ev(a)? {
                 None => *is_null,
                 Some(d) => super::record::all_fields(io.cat, &d, *is_null)?,

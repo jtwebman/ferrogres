@@ -528,6 +528,10 @@ impl Ece<'_, '_> {
                     r.location,
                 )
             }
+            Expr::Returning(mut r) => {
+                r.retexpr = self.fold(r.retexpr)?;
+                Expr::Returning(r)
+            }
             Expr::Collate(c) => {
                 let a = self.fold(*c.arg)?;
                 let (t, m) = (a.typ(), a.typmod());
@@ -868,6 +872,7 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Relabel(_)
         | Expr::Collate(_)
+        | Expr::Returning(_)
         | Expr::Case(_)
         | Expr::CaseTest(_)
         | Expr::Row(_)

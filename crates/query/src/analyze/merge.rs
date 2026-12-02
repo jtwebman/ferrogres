@@ -95,11 +95,13 @@ pub(crate) fn transform_merge_stmt(cx: &Cx, stmt: &ast::MergeStmt) -> Result<Que
     })?;
     collate::assign_expr_collations(cx.cat, &mut cond);
     q.merge_join_condition = Some(cond);
-    q.returning_list = ps.transform_returning_kind(
+    let rc = ps.transform_returning_kind(
+        &mut q,
         stmt.returning_clause.as_ref(),
         rti,
         ExprKind::MergeReturning,
     )?;
+    q.returning_list = rc;
 
     for w in &stmt.merge_when_clauses {
         // setNamespaceForMergeWhen

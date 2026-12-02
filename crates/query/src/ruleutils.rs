@@ -73,6 +73,9 @@ struct Ns {
     ctes: Vec<String>,
     /// The subquery of each subquery entry (to resolve record fields).
     subq: Vec<Option<Query>>,
+    /// What OLD and NEW are called in the query's RETURNING.
+    ret_old: Option<String>,
+    ret_new: Option<String>,
 }
 
 /// `deparse_context`: the namespaces `ns` are innermost last
@@ -131,6 +134,8 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
         }],
         ctes: Vec::new(),
         subq: Vec::new(),
+        ret_old: None,
+        ret_new: None,
     }
 }
 
@@ -856,6 +861,21 @@ impl<'a, 'b> Dp<'a, 'b> {
                     self.coercion(&c.arg, c.resulttype, c.resulttypmod, e);
                 }
             }
+            // `old.*` / `new.*`: a row of all the target's columns
+            Expr::Returning(r)
+                if let Expr::Row(row) = &r.retexpr
+                    && let Some(Expr::Var(v)) = row.args.first()
+                    && v.varreturningtype != ReturningType::Default
+                    && row.args.iter().all(|a| matches!(a, Expr::Var(w) if w.varno == v.varno && w.varlevelsup == v.varlevelsup)) =>
+            {
+                let v = Var {
+                    varattno: 0,
+                    vartype: row.row_typeid,
+                    ..v.clone()
+                };
+                self.variable(&v, false);
+            }
+            Expr::Returning(r) => self.expr(&r.retexpr, showimplicit),
             Expr::Collate(c) => {
                 self.open();
                 self.expr_paren(&c.arg, showimplicit, e);
