@@ -116,9 +116,7 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
                 names.push(a);
             }
             id.schema = nsp(r.relnamespace);
-            if sub == 0 {
-                id.name = Some(r.relname.clone());
-            }
+            id.name = Some(r.relname.clone());
             id.identity = ident;
             id.names = names;
         }
@@ -276,7 +274,11 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
                 }
                 PG_TS_DICT => {
                     let r = cat.rows.ts_dict.iter().find(|r| r.oid == obj)?;
-                    ("text search dictionary", r.dictnamespace, r.dictname.clone())
+                    (
+                        "text search dictionary",
+                        r.dictnamespace,
+                        r.dictname.clone(),
+                    )
                 }
                 PG_TS_TEMPLATE => {
                     let r = cat.rows.ts_template.iter().find(|r| r.oid == obj)?;
@@ -284,7 +286,11 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
                 }
                 _ => {
                     let r = cat.rows.ts_config.iter().find(|r| r.oid == obj)?;
-                    ("text search configuration", r.cfgnamespace, r.cfgname.clone())
+                    (
+                        "text search configuration",
+                        r.cfgnamespace,
+                        r.cfgname.clone(),
+                    )
                 }
             };
             id.type_desc = desc.into();
@@ -381,13 +387,43 @@ pub(crate) fn object_namespace(cat: &CatalogSnapshot, a: ObjAddr) -> Option<Oid>
         PG_OPERATOR => cat.oper(a.1).map(|o| o.oprnamespace),
         PG_OPCLASS => cat.opclass(a.1).map(|o| o.opcnamespace),
         PG_OPFAMILY => cat.opfamily(a.1).map(|o| o.opfnamespace),
-        PG_TS_PARSER => cat.rows.ts_parser.iter().find(|r| r.oid == a.1).map(|r| r.prsnamespace),
-        PG_TS_DICT => cat.rows.ts_dict.iter().find(|r| r.oid == a.1).map(|r| r.dictnamespace),
-        PG_TS_TEMPLATE => cat.rows.ts_template.iter().find(|r| r.oid == a.1).map(|r| r.tmplnamespace),
-        PG_TS_CONFIG => cat.rows.ts_config.iter().find(|r| r.oid == a.1).map(|r| r.cfgnamespace),
-        PG_ATTRDEF => cat.rows.attrdef.iter().find(|d| d.oid == a.1).and_then(|d| rel(d.adrelid)),
+        PG_TS_PARSER => cat
+            .rows
+            .ts_parser
+            .iter()
+            .find(|r| r.oid == a.1)
+            .map(|r| r.prsnamespace),
+        PG_TS_DICT => cat
+            .rows
+            .ts_dict
+            .iter()
+            .find(|r| r.oid == a.1)
+            .map(|r| r.dictnamespace),
+        PG_TS_TEMPLATE => cat
+            .rows
+            .ts_template
+            .iter()
+            .find(|r| r.oid == a.1)
+            .map(|r| r.tmplnamespace),
+        PG_TS_CONFIG => cat
+            .rows
+            .ts_config
+            .iter()
+            .find(|r| r.oid == a.1)
+            .map(|r| r.cfgnamespace),
+        PG_ATTRDEF => cat
+            .rows
+            .attrdef
+            .iter()
+            .find(|d| d.oid == a.1)
+            .and_then(|d| rel(d.adrelid)),
         PG_TRIGGER => cat.trigger(a.1).and_then(|t| rel(t.tgrelid)),
-        PG_POLICY => cat.rows.policy.iter().find(|p| p.oid == a.1).and_then(|p| rel(p.polrelid)),
+        PG_POLICY => cat
+            .rows
+            .policy
+            .iter()
+            .find(|p| p.oid == a.1)
+            .and_then(|p| rel(p.polrelid)),
         _ => None,
     }
 }

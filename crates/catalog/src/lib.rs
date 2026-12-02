@@ -36,8 +36,8 @@ mod collation;
 mod constraint;
 mod database;
 mod ddl;
-mod extension;
 mod evtrig;
+mod extension;
 mod foreign;
 mod index;
 mod namespace;
@@ -64,6 +64,7 @@ pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
+pub use evtrig::PG_EVENT_TRIGGER;
 pub use extension::PG_EXTENSION;
 pub use foreign::{
     FdwAlter, PG_FOREIGN_DATA_WRAPPER, PG_FOREIGN_SERVER, PG_FOREIGN_TABLE, PG_USER_MAPPING,
@@ -74,7 +75,6 @@ pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
 pub use partition::PartitionKeyDef;
-pub use evtrig::PG_EVENT_TRIGGER;
 pub use policy::{NewPolicy, PG_POLICY};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};

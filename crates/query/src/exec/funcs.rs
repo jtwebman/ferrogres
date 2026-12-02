@@ -327,12 +327,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
             let rows = crate::evtrig::dropped_objects(cx.env()?.session)?;
             Ok(Box::new(rows.into_iter().map(Ok)))
         }),
-        "pg_event_trigger_table_rewrite_oid" => Scalar(|cx, _| {
-            Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, false)?))
-        }),
-        "pg_event_trigger_table_rewrite_reason" => Scalar(|cx, _| {
-            Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, true)?))
-        }),
+        "pg_event_trigger_table_rewrite_oid" => {
+            Scalar(|cx, _| Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, false)?)))
+        }
+        "pg_event_trigger_table_rewrite_reason" => {
+            Scalar(|cx, _| Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, true)?)))
+        }
         "pg_my_temp_schema" => Scalar(|cx, _| {
             let t = cx.env()?.session.temp.get();
             Ok(Some(Datum::from_oid(t.map_or(0, |t| t.nsp))))

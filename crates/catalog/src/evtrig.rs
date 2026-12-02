@@ -79,8 +79,11 @@ impl CatalogSnapshot {
 
     /// `AlterEventTriggerOwner_internal`: the owner and its dependency.
     pub fn evt_set_owner(&self, x: &Transaction, id: Oid, owner: Oid) -> Result<CatalogSnapshot> {
-        let new = self
-            .update::<PgEventTrigger>(x, |r| r.oid == id, |_, e| e.set("evtowner", oid(owner)))?;
+        let new = self.update::<PgEventTrigger>(
+            x,
+            |r| r.oid == id,
+            |_, e| e.set("evtowner", oid(owner)),
+        )?;
         let mut rows = self.rows.clone();
         swap_in(&mut rows.event_trigger, new, |r| r.oid);
         self.delete_where(x, PG_SHDEPEND, 7, |v| {

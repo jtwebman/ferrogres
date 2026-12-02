@@ -48,13 +48,8 @@ pub trait ProcLanguage: std::fmt::Debug {
     fn call_trigger(&self, cx: &ExecCx, t: &TriggerCall) -> Result<Option<Row>>;
     /// Call event trigger function `funcid` (`EventTriggerInvoke`) for
     /// `event` (`TG_EVENT`) and command `tag` (`TG_TAG`).
-    fn call_event_trigger(
-        &self,
-        ctx: &QueryCtx,
-        funcid: Oid,
-        event: &str,
-        tag: &str,
-    ) -> Result<()>;
+    fn call_event_trigger(&self, ctx: &QueryCtx, funcid: Oid, event: &str, tag: &str)
+    -> Result<()>;
 }
 
 /// A trigger call (`TriggerData`). `event` has the `TRIGGER_TYPE_*` bits

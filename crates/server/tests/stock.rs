@@ -2747,8 +2747,15 @@ fn event_triggers() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum = difftest::compare(&mut a, &mut b, &script, "event_trigger.sql", &opts, &mut out)
-            .unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "event_trigger.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(
             sum.differ,
             0,

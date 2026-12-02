@@ -173,9 +173,7 @@ fn create_command_tag(stmt: &Stmt) -> Option<String> {
         Stmt::AlterObjectDepends(a) if supports_type(a.object_type) => {
             with("ALTER", a.object_type)?
         }
-        Stmt::AlterObjectSchema(a) if supports_type(a.object_type) => {
-            with("ALTER", a.object_type)?
-        }
+        Stmt::AlterObjectSchema(a) if supports_type(a.object_type) => with("ALTER", a.object_type)?,
         Stmt::AlterOwner(a) if supports_type(a.object_type) => with("ALTER", a.object_type)?,
         Stmt::AlterTableMoveAll(a) if supports_type(a.objtype) => with("ALTER", a.objtype)?,
         Stmt::AlterTable(a) if supports_type(a.objtype) => with("ALTER", a.objtype)?,
@@ -186,19 +184,15 @@ fn create_command_tag(stmt: &Stmt) -> Option<String> {
         }
         Stmt::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".into(),
         Stmt::Define(d) => with("CREATE", d.kind)?,
-        Stmt::CompositeType(_) | Stmt::CreateEnum(_) | Stmt::CreateRange(_) => {
-            "CREATE TYPE".into()
-        }
+        Stmt::CompositeType(_) | Stmt::CreateEnum(_) | Stmt::CreateRange(_) => "CREATE TYPE".into(),
         Stmt::AlterEnum(_) | Stmt::AlterType(_) => "ALTER TYPE".into(),
         Stmt::View(_) => "CREATE VIEW".into(),
-        Stmt::CreateFunction(f) => {
-            if f.is_procedure {
-                "CREATE PROCEDURE"
-            } else {
-                "CREATE FUNCTION"
-            }
-            .into()
+        Stmt::CreateFunction(f) => if f.is_procedure {
+            "CREATE PROCEDURE"
+        } else {
+            "CREATE FUNCTION"
         }
+        .into(),
         Stmt::CreateDomain(_) => "CREATE DOMAIN".into(),
         Stmt::Index(_) => "CREATE INDEX".into(),
         Stmt::Rule(_) => "CREATE RULE".into(),
@@ -614,16 +608,22 @@ fn invoke(
             _ => Arc::new(cat.clone_snapshot()),
         }
     };
-    let saved = (s.catalog.borrow_mut().replace(mine.clone()), s.catalog_changed.replace(false));
+    let saved = (
+        s.catalog.borrow_mut().replace(mine.clone()),
+        s.catalog_changed.replace(false),
+    );
     let was_sub = set_subcommand(s, false);
     let run = || -> Result<()> {
         for (i, &f) in funcs.iter().enumerate() {
             if i > 0 {
                 ctx.xact.command_counter_increment()?;
             }
-            let p = cat
-                .proc(f)
-                .ok_or_else(|| error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for function %u", f))?;
+            let p = cat.proc(f).ok_or_else(|| {
+                error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for function %u", f
+                )
+            })?;
             let Some(pl) = crate::spi::language_handler(cat, Some(s), p.prolang) else {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -662,9 +662,8 @@ pub(crate) fn process(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityR
     let tag = event_tag(stmt).unwrap();
     let sub = s.evt.borrow().subcommand;
     let pre = ctx.catalog;
-    let track = exists(pre, "sql_drop")
-        || exists(pre, "table_rewrite")
-        || exists(pre, "ddl_command_end");
+    let track =
+        exists(pre, "sql_drop") || exists(pre, "table_rewrite") || exists(pre, "ddl_command_end");
     if !sub && track {
         s.evt.borrow_mut().frames.push(Frame {
             tag: tag.clone(),
@@ -747,7 +746,12 @@ pub(crate) fn process(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityR
     if !sub && have_frame {
         // sql_drop, then ddl_command_end, with the catalogs as they are now
         let mut cur: Option<CatalogSnapshot> = r.catalog.take();
-        let has_drops = s.evt.borrow().frames.last().is_some_and(|f| !f.dropped.is_empty());
+        let has_drops = s
+            .evt
+            .borrow()
+            .frames
+            .last()
+            .is_some_and(|f| !f.dropped.is_empty());
         if has_drops {
             let base: &CatalogSnapshot = cur.as_ref().unwrap_or(pre);
             let funcs = matching(ctx, base, "sql_drop", &tag);
@@ -839,7 +843,11 @@ fn all_objects(cat: &CatalogSnapshot) -> HashSet<ObjAddr> {
     s.extend(r.collation.iter().map(|t| (PG_COLLATION, t.oid, 0)));
     s.extend(r.extension.iter().map(|t| (PG_EXTENSION, t.oid, 0)));
     s.extend(r.fdw.iter().map(|t| (PG_FOREIGN_DATA_WRAPPER, t.oid, 0)));
-    s.extend(r.foreign_server.iter().map(|t| (PG_FOREIGN_SERVER, t.oid, 0)));
+    s.extend(
+        r.foreign_server
+            .iter()
+            .map(|t| (PG_FOREIGN_SERVER, t.oid, 0)),
+    );
     s.extend(r.user_mapping.iter().map(|t| (PG_USER_MAPPING, t.oid, 0)));
     s.extend(r.ts_parser.iter().map(|t| (PG_TS_PARSER, t.oid, 0)));
     s.extend(r.ts_dict.iter().map(|t| (PG_TS_DICT, t.oid, 0)));
@@ -869,7 +877,11 @@ fn dropped(
         return Vec::new();
     }
     // the columns of dropped tables go with them
-    let rels: HashSet<Oid> = gone.iter().filter(|g| g.0 == 1259 && g.2 == 0).map(|g| g.1).collect();
+    let rels: HashSet<Oid> = gone
+        .iter()
+        .filter(|g| g.0 == 1259 && g.2 == 0)
+        .map(|g| g.1)
+        .collect();
     gone.retain(|g| !(g.0 == 1259 && g.2 != 0 && rels.contains(&g.1)));
     // a relation is in its schema (normal), as pg_depend should say
     let mut deps = deps.to_vec();
@@ -878,7 +890,9 @@ fn dropped(
         .map(|d| d.0.1)
         .collect();
     for c in &pre.rows.class {
-        if !have.contains(&c.oid) && matches!(c.relkind, b'r' | b'p' | b'v' | b'm' | b'S' | b'f' | b'c') {
+        if !have.contains(&c.oid)
+            && matches!(c.relkind, b'r' | b'p' | b'v' | b'm' | b'S' | b'f' | b'c')
+        {
             deps.push(((1259, c.oid, 0), (2615, c.relnamespace, 0), b'n'));
         }
     }
@@ -905,9 +919,11 @@ fn dropped(
         .iter()
         .copied()
         .filter(|&g| {
-            !deps
-                .iter()
-                .any(|d| d.0 == g && d.1 != g && (is_gone(d.1) || (d.1.2 != 0 && goneset.contains(&(d.1.0, d.1.1, 0)))))
+            !deps.iter().any(|d| {
+                d.0 == g
+                    && d.1 != g
+                    && (is_gone(d.1) || (d.1.2 != 0 && goneset.contains(&(d.1.0, d.1.1, 0))))
+            })
         })
         .collect();
     // a whole table's column entry never roots, nor do a table's row type
@@ -965,21 +981,37 @@ fn describe_dropped(
     let mut ident = identify(pre, temp, addr)?;
     // a default, trigger or policy is in its table's schema
     let nsp_of = object_namespace(pre, addr);
-    if matches!(addr.0, PG_ATTRDEF | catalog::PG_TRIGGER | catalog::PG_POLICY) {
-        ident.schema = nsp_of.and_then(|n| pre.namespace(n)).map(|n| n.nspname.clone());
+    if matches!(
+        addr.0,
+        PG_ATTRDEF | catalog::PG_TRIGGER | catalog::PG_POLICY
+    ) {
+        ident.schema = nsp_of
+            .and_then(|n| pre.namespace(n))
+            .map(|n| n.nspname.clone());
+        ident.name = None;
+    }
+    // a column has no name of its own
+    if addr.2 != 0 {
         ident.name = None;
     }
     let mut istemp = false;
     if addr.0 == catalog::PG_NAMESPACE_RELID {
         istemp = temp == Some(addr.1);
-        if !istemp && pre.namespace(addr.1).is_some_and(|n| n.nspname.starts_with("pg_temp_")) {
+        if !istemp
+            && pre
+                .namespace(addr.1)
+                .is_some_and(|n| n.nspname.starts_with("pg_temp_"))
+        {
             return None;
         }
     } else if let Some(n) = nsp_of {
         if temp == Some(n) {
             istemp = true;
             ident.schema = Some("pg_temp".into());
-        } else if pre.namespace(n).is_some_and(|x| x.nspname.starts_with("pg_temp_")) {
+        } else if pre
+            .namespace(n)
+            .is_some_and(|x| x.nspname.starts_with("pg_temp_"))
+        {
             return None;
         }
     }
@@ -1298,7 +1330,10 @@ fn text(s: &str) -> Option<types::Datum> {
 }
 
 fn text_array(v: &[String]) -> Option<types::Datum> {
-    let e: Vec<types::Datum> = v.iter().map(|s| types::Datum::from_bytes(types::textin(s))).collect();
+    let e: Vec<types::Datum> = v
+        .iter()
+        .map(|s| types::Datum::from_bytes(types::textin(s)))
+        .collect();
     Some(catalog::make_array(25, 1, &e, -1, b'i'))
 }
 
@@ -1308,7 +1343,10 @@ type Row = Vec<Option<types::Datum>>;
 pub(crate) fn ddl_commands(s: &crate::Session) -> Result<Vec<Row>> {
     let e = s.evt.borrow();
     let Some(f) = e.frames.last() else {
-        return Err(not_in("pg_event_trigger_ddl_commands()", "ddl_command_end"));
+        return Err(error!(
+            sqlstate::E_R_I_E_EVENT_TRIGGER_PROTOCOL_VIOLATED,
+            "%s can only be called in an event trigger function", "pg_event_trigger_ddl_commands()"
+        ));
     };
     Ok(f.cmds
         .iter()

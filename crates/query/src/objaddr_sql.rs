@@ -26,7 +26,11 @@ fn items(d: &Option<Datum>) -> Vec<String> {
     catalog::array_elems(d.as_bytes(), -1, b'i')
         .unwrap_or_default()
         .into_iter()
-        .map(|e| e.map_or(String::new(), |e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        .map(|e| {
+            e.map_or(String::new(), |e| {
+                String::from_utf8_lossy(e.as_bytes()).into_owned()
+            })
+        })
         .collect()
 }
 
@@ -60,7 +64,11 @@ pub(crate) fn pg_identify_object_as_address(
         return vec![None; 3];
     };
     match identify(cat, temp, (c.as_oid(), o.as_oid(), s.as_i32())) {
-        Some(i) => vec![text(&i.type_desc), text_array(&i.names), text_array(&i.args)],
+        Some(i) => vec![
+            text(&i.type_desc),
+            text_array(&i.names),
+            text_array(&i.args),
+        ],
         None => vec![None; 3],
     }
 }
@@ -110,8 +118,13 @@ pub(crate) fn pg_get_object_address(
     match ty.as_str() {
         "table" | "index" | "sequence" | "view" | "materialized view" | "foreign table"
         | "composite type" => addr(PG_CLASS_RELID, relation(&nr)?, 0),
-        "table column" | "index column" | "sequence column" | "view column"
-        | "materialized view column" | "foreign table column" | "composite type column" => {
+        "table column"
+        | "index column"
+        | "sequence column"
+        | "view column"
+        | "materialized view column"
+        | "foreign table column"
+        | "composite type column" => {
             let Some((col, rel)) = nr.split_last() else {
                 return Err(missing("column", &names));
             };

@@ -323,7 +323,10 @@ fn requires_rewrite(
         Expr::Func(f)
             if f.args.len() == 1
                 && cat.proc(f.funcid).is_some_and(|p| {
-                    matches!(p.prosrc.as_str(), "timestamptz_timestamp" | "timestamp_timestamptz")
+                    matches!(
+                        p.prosrc.as_str(),
+                        "timestamptz_timestamp" | "timestamp_timestamptz"
+                    )
                 }) =>
         {
             tz.fixed_offset() != Some(0) || requires_rewrite(cat, tz, &f.args[0], attnum, old)
@@ -2160,7 +2163,13 @@ fn exec_cmd<'a>(
                     "cannot alter type of column \"%s\" twice", col
                 ));
             }
-            if requires_rewrite(&tab.cur, &ctx.dt.timezone, &transform, attnum, was.atttypmod) {
+            if requires_rewrite(
+                &tab.cur,
+                &ctx.dt.timezone,
+                &transform,
+                attnum,
+                was.atttypmod,
+            ) {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 4;
             }

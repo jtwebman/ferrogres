@@ -603,3 +603,73 @@ DROP POLICY pguc ON event_trigger_test;
 CREATE POLICY pguc ON event_trigger_test USING (FALSE);
 SET event_triggers = 'off';
 DROP POLICY pguc ON event_trigger_test;
+
+-- extras (not in upstream's event_trigger.sql)
+create function evt_noop() returns event_trigger language plpgsql as $$
+begin raise notice 'evt % %', tg_event, tg_tag; end $$;
+create event trigger evt_all on ddl_command_start execute function evt_noop();
+create event trigger evt_end on ddl_command_end
+  when tag in ('CREATE TABLE', 'ALTER TABLE', 'CREATE INDEX', 'DROP TABLE')
+  execute function evt_noop();
+create table et1 (a int primary key, b text);
+alter table et1 add column c int;
+alter table et1 rename to et2;
+create index et2_c on et2 (c);
+drop index et2_c;
+create or replace function evt_fail() returns event_trigger language plpgsql as $$
+begin raise exception 'no % allowed', tg_tag; end $$;
+create event trigger evt_fail on ddl_command_start when tag in ('CREATE SEQUENCE')
+  execute function evt_fail();
+create sequence et_seq;
+select count(*) from pg_class where relname = 'et_seq';
+begin;
+create table et3 (a int);
+rollback;
+select count(*) from pg_class where relname = 'et3';
+set event_triggers = off;
+create table et4 (a int);
+reset event_triggers;
+alter event trigger evt_fail enable always;
+alter event trigger evt_all disable;
+select evtname, evtenabled, evttags from pg_event_trigger order by 1;
+drop event trigger evt_all;
+drop event trigger evt_end;
+drop event trigger evt_fail;
+drop table et4;
+create event trigger evt_cat on sql_drop when tag in ('DROP TABLE')
+  execute function evt_noop();
+select evtname, evtevent, evtowner::regrole, evtfoid::regproc, evtenabled, evttags
+  from pg_event_trigger;
+select pg_describe_object('pg_event_trigger'::regclass, oid, 0) from pg_event_trigger;
+select deptype, refclassid::regclass from pg_depend
+  where classid = 'pg_event_trigger'::regclass;
+select deptype, refclassid::regclass from pg_shdepend
+  where classid = 'pg_event_trigger'::regclass;
+create event trigger evt_login on login execute function evt_noop();
+create event trigger evt_bad on sql_drop when tag in ('DROP TABLE') execute function nosuch();
+create event trigger evt_bad on table_rewrite when tag in ('DROP TABLE') execute function evt_noop();
+create event trigger evt_bad on login when tag in ('CREATE TABLE') execute function evt_noop();
+alter event trigger nosuch disable;
+comment on event trigger evt_cat is 'hello';
+select obj_description(oid, 'pg_event_trigger') from pg_event_trigger where evtname = 'evt_cat';
+select * from pg_identify_object('pg_class'::regclass, 'et2'::regclass::oid, 0);
+select * from pg_identify_object_as_address('pg_class'::regclass, 'et2'::regclass::oid, 1);
+select * from pg_identify_object('pg_class'::regclass, 'et2'::regclass::oid, 2);
+select classid::regclass, objid = 'et2'::regclass::oid, objsubid
+  from pg_get_object_address('table', '{public,et2}', '{}');
+select classid::regclass, objid = 'et2'::regclass::oid, objsubid
+  from pg_get_object_address('table column', '{public,et2,b}', '{}');
+select * from pg_get_object_address('schema', '{public}', '{}');
+select * from pg_identify_object('pg_constraint'::regclass,
+  (select oid from pg_constraint where conname = 'et1_pkey'), 0);
+select * from pg_identify_object('pg_proc'::regclass,
+  (select oid from pg_proc where proname = 'evt_noop'), 0);
+select * from pg_identify_object_as_address('pg_proc'::regclass,
+  (select oid from pg_proc where proname = 'evt_noop'), 0);
+select * from pg_identify_object('pg_type'::regclass, 'int4'::regtype::oid, 0);
+select pg_event_trigger_dropped_objects();
+select * from pg_event_trigger_ddl_commands();
+drop function evt_noop();
+drop function evt_noop() cascade;
+select count(*) from pg_event_trigger;
+drop table et2;
