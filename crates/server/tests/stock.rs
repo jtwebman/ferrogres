@@ -4429,6 +4429,133 @@ fn we_recover_our_wal() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// P2-3b: like [`we_recover_stock_wal`], with the records of the other
+/// rmgrs stock's plain workloads write: `wal_compression = pglz` full-page
+/// images, CREATE DATABASE (WAL_LOG strategy), sequences, VACUUM deleting
+/// btree pages (half-dead, unlink, META_CLEANUP), and FOR SHARE from two
+/// transactions (a multixact).
+#[test]
+fn we_recover_stock_rmgrs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let work = [
+        "-c",
+        "alter system set wal_compression = pglz",
+        "-c",
+        "select pg_reload_conf()",
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        "insert into t select g, 'v' || g from generate_series(1, 1000) g",
+        "-c",
+        "checkpoint",
+        "-c",
+        "create database d2",
+        "-c",
+        "create sequence s",
+        "-c",
+        "select nextval('s') from generate_series(1, 50) offset 49",
+        "-c",
+        "create sequence s2 cache 5",
+        "-c",
+        "select nextval('s2')",
+        "-c",
+        "alter sequence s restart with 1000",
+        "-c",
+        "select setval('s2', 77)",
+        "-c",
+        "create table v (a int primary key)",
+        "-c",
+        "insert into v select generate_series(1, 20000)",
+        "-c",
+        "delete from v where a > 100",
+        "-c",
+        "vacuum v",
+        "-c",
+        "insert into t select g, md5(g::text) from generate_series(1001, 5000) g",
+    ];
+    for s in [&crashed, &clean] {
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        // Two lockers of the same rows: a multixact xmax.
+        std::thread::scope(|sc| {
+            let a = sc.spawn(|| {
+                s.psql(&[
+                    "-c",
+                    "begin; select * from t where a < 3 for share; select pg_sleep(1); commit",
+                ])
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let b = s.psql(&["-c", "begin; select * from t where a < 3 for share; commit"]);
+            let a = a.join().unwrap();
+            assert!(!a.contains("ERROR") && !b.contains("ERROR"), "{a}{b}");
+        });
+    }
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut crashed, false);
+    let check = [
+        "-c",
+        "select count(*), sum(a), sum(length(b)) from t",
+        "-c",
+        "select count(*), sum(a) from v",
+        "-c",
+        "select last_value, is_called from s",
+        "-c",
+        "select last_value, is_called from s2",
+        "-c",
+        "select a, xmax <> '0' as locked from t where a < 4 order by a",
+        "-c",
+        "set enable_seqscan = off",
+        "-c",
+        "select count(*) from v where a > 50",
+        "-c",
+        "\\c d2",
+        "-c",
+        "select count(*) from pg_class",
+    ];
+    let (want, got) = (clean.psql(&check), crashed.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut crashed);
+    restart(&bin, &mut crashed, true);
+    let log = std::fs::read_to_string(crashed.dir.join("log")).unwrap();
+    assert!(!log.contains("redo starts at"), "{log}");
+    let mut check = check.to_vec();
+    check.splice(
+        0..0,
+        [
+            "-c",
+            "create extension amcheck",
+            "-c",
+            "select bt_index_check('t_pkey', true), bt_index_check('v_pkey', true)",
+            "-c",
+            "select m.mode from t, pg_get_multixact_members(t.xmax) m where a = 1",
+            "-c",
+            "checkpoint",
+            "-c",
+            "select next_multixact_id, next_multi_offset from pg_control_checkpoint()",
+            "-c",
+            "select nextval('s'), nextval('s2')",
+        ],
+    );
+    let (want, got) = (clean.psql(&check), crashed.psql(&check));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P2-3a: stock runs heap and btree writes (splits, committed and aborted
 /// transactions, a savepoint) after a checkpoint and is stopped with
 /// `-m immediate`; ferrogres recovers the folder and sees what a clean
