@@ -909,6 +909,7 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     let new = q.rtable.len();
     // RETURNING reads the row the trigger returned, as the view's.
     let returning = std::mem::take(&mut q.returning_list);
+    let wcos = std::mem::take(&mut q.with_check_options);
     map_query_vars(q, 0, &mut |v, d| {
         (v.varno == rti && v.varlevelsup == d).then(|| {
             Expr::Var(Var {
@@ -918,6 +919,7 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
         })
     });
     q.returning_list = returning;
+    q.with_check_options = wcos;
     fn retarget(n: &mut JoinNode, from: usize, to: usize) {
         match n {
             JoinNode::Rel(r) if *r == from => *r = to,
@@ -1173,6 +1175,32 @@ fn rewrite_target_view(
     }
     q.target_list = tl;
     q.result_relation = new;
+    // WITH CHECK OPTION (this view's, or a CASCADED one of a view above),
+    // checked innermost first.
+    if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
+        let opt = |o: &str| {
+            cat.rel(view)
+                .and_then(|r| r.reloptions.as_ref())
+                .is_some_and(|ro| ro.iter().any(|x| x.eq_ignore_ascii_case(o)))
+        };
+        let mut cascaded = opt("check_option=cascaded");
+        let mut has_wco = cascaded || opt("check_option=local");
+        if q.with_check_options.first().is_some_and(|w| w.cascaded) {
+            has_wco = true;
+            cascaded = true;
+        }
+        let vqual = vq.jointree.quals.as_ref().map(to_new);
+        if has_wco && (cascaded || vqual.is_some()) {
+            q.with_check_options.insert(
+                0,
+                WithCheckOption {
+                    relname: vname.clone(),
+                    qual: vqual,
+                    cascaded,
+                },
+            );
+        }
+    }
     // The view's own entry stays (Vars no longer point at it) but isn't
     // read any more.
     q.rtable[rti - 1].kind = RteKind::Values {

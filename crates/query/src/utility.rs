@@ -78,7 +78,10 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
             ObjectType::Table | ObjectType::View | ObjectType::Matview
         ),
         Stmt::AlterTable(a) => {
-            matches!(a.objtype, ObjectType::Table | ObjectType::Matview)
+            matches!(
+                a.objtype,
+                ObjectType::Table | ObjectType::Matview | ObjectType::View
+            )
                 || (a.objtype == ObjectType::Index
                     && a.cmds
                         .iter()
@@ -151,6 +154,7 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::RefreshMatView(_) => "REFRESH MATERIALIZED VIEW",
         Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => "CREATE MATERIALIZED VIEW",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Matview => "ALTER MATERIALIZED VIEW",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::View => "ALTER VIEW",
         Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Matview => {
             "ALTER MATERIALIZED VIEW"
         }

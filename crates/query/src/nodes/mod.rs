@@ -1383,6 +1383,19 @@ pub struct Query {
     /// 1-based indexes of the LATERAL range table entries (read from a
     /// stored tree, for the deparser; analysis doesn't track it yet).
     pub lateral: Vec<usize>,
+    /// The views' WITH CHECK OPTIONs an INSERT/UPDATE through them must
+    /// keep, innermost first (`withCheckOptions`; made by the rewriter).
+    pub with_check_options: Vec<WithCheckOption>,
+}
+
+/// `WithCheckOption` (`WCO_VIEW_CHECK`): a new row must satisfy `qual`
+/// (over the result relation; `None`: a CASCADED option on a view
+/// without a WHERE clause).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WithCheckOption {
+    pub relname: String,
+    pub qual: Option<Expr>,
+    pub cascaded: bool,
 }
 
 /// One WHEN clause of MERGE (`MergeAction`). `target_list`: UPDATE's
@@ -1470,6 +1483,7 @@ impl Query {
             join(n, &mut out);
         }
         out.extend(&self.jointree.quals);
+        out.extend(self.with_check_options.iter().flat_map(|w| &w.qual));
         out.extend(&self.merge_join_condition);
         for a in &self.merge_action_list {
             out.extend(&a.qual);
@@ -1515,6 +1529,7 @@ impl Query {
             join(n, &mut out);
         }
         out.extend(&mut self.jointree.quals);
+        out.extend(self.with_check_options.iter_mut().flat_map(|w| &mut w.qual));
         out.extend(&mut self.merge_join_condition);
         for a in &mut self.merge_action_list {
             out.extend(&mut a.qual);
@@ -2042,6 +2057,8 @@ pub enum Plan {
         on_conflict: Option<Box<OnConflictPlan>>,
         /// MERGE (`operation` Merge).
         merge: Option<Box<MergePlan>>,
+        /// The views' check options, over the written row as `rti`.
+        wcos: Vec<WithCheckOption>,
     },
 }
 

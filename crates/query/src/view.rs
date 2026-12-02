@@ -56,6 +56,36 @@ fn view_options(defs: &[ast::DefElem]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// ALTER VIEW ... SET/RESET (...) (`ATExecSetRelOptions` for a view): the
+/// new `reloptions` from the old ones `have`.
+pub(crate) fn alter_view_options(
+    cx: &Cx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    have: &[String],
+    defs: &[ast::DefElem],
+    reset: bool,
+) -> Result<Vec<String>> {
+    if !reset {
+        view_options(defs)?;
+    }
+    let opts = crate::utility::reloptions_for(have, defs, reset, |n| {
+        matches!(n, "security_barrier" | "security_invoker" | "check_option")
+            .then_some((b's', 0.0, 0.0))
+    })?;
+    if opts.iter().any(|o| o.starts_with("check_option=")) {
+        let vq = crate::rewrite::view_query(cat, cx.sp, relid)?;
+        if let Some(why) = not_auto_updatable(&vq, true) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "WITH CHECK OPTION is supported only on automatically updatable views"
+            )
+            .hint("%s", vec![Arg::from(why)]));
+        }
+    }
+    Ok(opts)
+}
+
 /// `view_query_is_auto_updatable`: why the view can't be updated
 /// automatically, `None` if it can.
 pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static str> {

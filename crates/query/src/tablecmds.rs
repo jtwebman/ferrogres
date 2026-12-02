@@ -527,8 +527,17 @@ fn alter_table_rec(
                     && matches!(&cmd.def, Some(Node::Constraint(c))
                         if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
                             && c.indexname.is_none())));
+        // ATSimplePermissions: what views take.
+        let view_ok = rel.relkind == b'v'
+            && matches!(
+                cmd.subtype,
+                T::SetRelOptions | T::ResetRelOptions | T::ColumnDefault
+            );
         if (part_cmd && rel.relkind != b'p')
-            || (rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner)
+            || (rel.relkind != b'r'
+                && !partitioned_ok
+                && !view_ok
+                && cmd.subtype != T::ChangeOwner)
         {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1477,7 +1486,11 @@ fn exec_cmd<'a>(
         }
         Work::Options { defs, reset } => {
             let have = tab.cur.reloptions(x, relid)?;
-            let opts = reloptions(&have, &defs, reset)?;
+            let opts = if tab.cur.rel(relid).is_some_and(|r| r.relkind == b'v') {
+                crate::view::alter_view_options(cx, &tab.cur, relid, &have, &defs, reset)?
+            } else {
+                reloptions(&have, &defs, reset)?
+            };
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
         }
         Work::AddCheck(c) => {

@@ -847,6 +847,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         merge_action_list: Vec::new(),
         merge_join_condition: None,
         lateral: Vec::new(),
+        with_check_options: Vec::new(),
     }
 }
 
