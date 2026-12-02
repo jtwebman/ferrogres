@@ -1500,7 +1500,10 @@ impl<'a> NestLoop {
 
     fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         let right_side = matches!(self.jointype, JoinType::Right | JoinType::Full);
-        let left_side = matches!(self.jointype, JoinType::Left | JoinType::Full);
+        let left_side = matches!(
+            self.jointype,
+            JoinType::Left | JoinType::Full | JoinType::Anti
+        );
         loop {
             if self.tail.is_some()
                 && let Some(mut n) = self.lazy.take()
@@ -1567,6 +1570,13 @@ impl<'a> NestLoop {
                 if qual_n(&self.joinqual, &row, cx, 1)? {
                     self.cur_matched = true;
                     self.inner_matched[j] = true;
+                    // matches nodeNestloop.c ExecNestLoop: anti joins drop a
+                    // matched outer row, semi joins stop at the first match.
+                    match self.jointype {
+                        JoinType::Anti => break,
+                        JoinType::Semi => self.pos = self.inner.len(),
+                        _ => {}
+                    }
                     if qual_n(&self.qual, &row, cx, 2)? {
                         return Ok(Some(row));
                     }

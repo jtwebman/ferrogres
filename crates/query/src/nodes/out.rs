@@ -1120,6 +1120,11 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
                 JoinType::Left => 1,
                 JoinType::Full => 2,
                 JoinType::Right => 3,
+                JoinType::Semi => 4,
+                JoinType::Anti => 5,
+                JoinType::RightSemi => 6,
+                JoinType::RightAnti => 7,
+                JoinType::UniqueOuter | JoinType::UniqueInner | JoinType::UniqueInnerPartial => 0,
             };
             let _ = write!(s, "{{JOINEXPR :jointype {jt} :isNatural false :larg ");
             join_node(s, &j.larg, q, at);
@@ -1298,6 +1303,13 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                         JoinType::Left => 1,
                         JoinType::Full => 2,
                         JoinType::Right => 3,
+                        JoinType::Semi => 4,
+                        JoinType::Anti => 5,
+                        JoinType::RightSemi => 6,
+                        JoinType::RightAnti => 7,
+                        JoinType::UniqueOuter
+                        | JoinType::UniqueInner
+                        | JoinType::UniqueInnerPartial => 0,
                     };
                     // The join's inputs: its join tree node's children.
                     fn find(n: &JoinNode, rti: usize) -> Option<&JoinTree> {

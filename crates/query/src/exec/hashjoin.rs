@@ -154,7 +154,10 @@ impl<'a> HashJoin {
 
     /// `MultiExecHash`: read the inner side into the table.
     fn build(&mut self, mut inner: Node, cx: &ExecCx<'a>) -> Result<()> {
-        let keep_nulls = matches!(self.jointype, JoinType::Right | JoinType::Full);
+        let keep_nulls = matches!(
+            self.jointype,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti
+        );
         while let Some(r) = inner.next(cx)? {
             cx.check_cancel()?;
             match hash_value(&self.inner_keys, &r, cx)? {
@@ -181,8 +184,14 @@ impl<'a> HashJoin {
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
-        let fill_inner = matches!(self.jointype, JoinType::Right | JoinType::Full);
-        let fill_outer = matches!(self.jointype, JoinType::Left | JoinType::Full);
+        let fill_inner = matches!(
+            self.jointype,
+            JoinType::Right | JoinType::Full | JoinType::RightAnti
+        );
+        let fill_outer = matches!(
+            self.jointype,
+            JoinType::Left | JoinType::Full | JoinType::Anti
+        );
         if let Some(inner) = self.inner.take() {
             self.build(inner, cx)?;
             // An empty inner side: nothing to join unless outer rows are
@@ -224,7 +233,18 @@ impl<'a> HashJoin {
                 row.extend(self.rows[j].iter().cloned());
                 if qual_n(&self.hashclauses, &row, cx, 0)? && qual_n(&self.joinqual, &row, cx, 1)? {
                     *matched = true;
-                    self.matched[j] = true;
+                    // matches nodeHashjoin.c ExecHashJoinImpl HJ_SCAN_BUCKET
+                    let seen = std::mem::replace(&mut self.matched[j], true);
+                    match self.jointype {
+                        JoinType::RightSemi if seen => continue,
+                        JoinType::Anti => {
+                            cands.clear();
+                            continue;
+                        }
+                        JoinType::RightAnti => continue,
+                        JoinType::Semi => cands.clear(),
+                        _ => {}
+                    }
                     if qual_n(&self.qual, &row, cx, 2)? {
                         return Ok(Some(row));
                     }

@@ -1,0 +1,429 @@
+//! Sublinks in WHERE as joins (prepjointree.c `pull_up_sublinks`,
+//! subselect.c `convert_ANY_sublink_to_join` /
+//! `convert_EXISTS_sublink_to_join` / `simplify_EXISTS_query`, and
+//! prepjointree.c `pull_up_simple_subquery` for the IN subqueries they
+//! make): a top-level WHERE conjunct `EXISTS (...)` or `x IN (...)`
+//! (`= ANY`) becomes a semi join of the FROM list and the subquery, `NOT
+//! EXISTS (...)` an anti join. The joins stack on top of the FROM list in
+//! the order the conjuncts come; the join search reorders them.
+//!
+//! ponytail: only a plain SELECT's WHERE (not JOIN/ON quals, not
+//! UPDATE/DELETE), no `NOT IN` (PG 19 proves non-nullness first), no
+//! VALUES-to-array conversion (`x IN (VALUES ...)` of constants stays a
+//! subplan), and a subquery is flattened only if it is the IN's own and
+//! simple; a correlated IN subquery that isn't simple stays a subplan.
+
+use super::cost::func_volatility;
+use super::{conjuncts, rels_of, simple_values};
+use crate::nodes::read::map_query_vars;
+use crate::nodes::*;
+use catalog::CatalogSnapshot;
+use parser::ast::{BoolExprType, JoinType};
+use std::collections::BTreeSet;
+
+/// `pull_up_sublinks` on `q`'s WHERE.
+pub(super) fn pull_up_sublinks(cat: &CatalogSnapshot, q: &mut Query) {
+    if q.command_type != CmdType::Select
+        || q.set_operations.is_some()
+        || q.jointree.fromlist.is_empty()
+    {
+        return;
+    }
+    let Some(w) = q.jointree.quals.take() else {
+        return;
+    };
+    let mut available = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        rels_of(n, &mut available);
+        join_rtis(n, &mut available);
+    }
+    let mut cs = Vec::new();
+    conjuncts(w, &mut cs);
+    let mut kept = Vec::new();
+    let mut joins: Vec<(JoinTree, Option<usize>)> = Vec::new();
+    for c in cs {
+        let made = match &c {
+            Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
+                convert_exists(cat, q, s, false, &available).map(|j| (j, None))
+            }
+            Expr::SubLink(s) if s.sub_link_type == SubLinkType::Any => {
+                convert_any(cat, q, s, &available).map(|(j, rti)| (j, Some(rti)))
+            }
+            Expr::Bool(b) if b.boolop == BoolExprType::Not => match &b.args[0] {
+                Expr::SubLink(s) if s.sub_link_type == SubLinkType::Exists => {
+                    convert_exists(cat, q, s, true, &available).map(|j| (j, None))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match made {
+            Some(j) => joins.push(j),
+            None => kept.push(c),
+        }
+    }
+    if joins.is_empty() {
+        q.jointree.quals = Some(and_of(kept));
+        return;
+    }
+    // j->larg = *jtlink1; *jtlink1 = j: each join on top of the last
+    let mut top = from_node(std::mem::take(&mut q.jointree.fromlist));
+    let mut anys = Vec::new();
+    for (mut j, any) in joins {
+        j.larg = top;
+        anys.extend(any);
+        top = JoinNode::Join(Box::new(j));
+    }
+    q.jointree.fromlist = vec![top];
+    q.jointree.quals = (!kept.is_empty()).then(|| and_of(kept));
+    // pull_up_subqueries, in join tree order
+    for rti in anys {
+        pull_up_simple_subquery(cat, q, rti);
+    }
+}
+
+/// The join range table entries under `n`.
+fn join_rtis(n: &JoinNode, out: &mut BTreeSet<usize>) {
+    if let JoinNode::Join(j) = n {
+        if j.rtindex > 0 {
+            out.insert(j.rtindex);
+        }
+        join_rtis(&j.larg, out);
+        join_rtis(&j.rarg, out);
+    }
+}
+
+fn and_of(mut v: Vec<Expr>) -> Expr {
+    if v.len() == 1 {
+        return v.pop().unwrap();
+    }
+    Expr::Bool(BoolExpr {
+        boolop: BoolExprType::And,
+        args: v,
+        location: Loc(-1),
+    })
+}
+
+/// A FROM list as one join tree node (inner joins of its items).
+fn from_node(list: Vec<JoinNode>) -> JoinNode {
+    let mut it = list.into_iter();
+    let first = it.next().expect("a nonempty FROM list");
+    it.fold(first, |l, r| {
+        JoinNode::Join(Box::new(JoinTree {
+            jointype: JoinType::Inner,
+            larg: l,
+            rarg: r,
+            quals: None,
+            rtindex: 0,
+        }))
+    })
+}
+
+/// The rtindexes of `q`'s level the Vars of level `level` (relative to
+/// `e`) in `e` read.
+fn level_varnos(e: &Expr, level: u32) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    walk_expr(e, 0, &mut |e, d| {
+        if let Expr::Var(v) = e
+            && v.varlevelsup == d + level
+        {
+            out.insert(v.varno);
+        }
+        true
+    });
+    out
+}
+
+/// [`level_varnos`] over a query.
+fn query_level_varnos(q: &Query, level: u32) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    walk_query(q, 0, &mut |e, d| {
+        if let Expr::Var(v) = e
+            && v.varlevelsup == d + level
+        {
+            out.insert(v.varno);
+        }
+        true
+    });
+    out
+}
+
+/// `simplify_EXISTS_query`: drop what can't change whether rows come
+/// back; false if the target list can't be dropped.
+fn simplify_exists(q: &mut Query) -> bool {
+    if q.command_type != CmdType::Select
+        || q.set_operations.is_some()
+        || q.has_aggs
+        || !q.grouping_sets.is_empty()
+        || q.has_window_funcs
+        || q.target_list.iter().any(|t| super::has_srf(&t.expr))
+        || q.having_qual.is_some()
+        || q.limit_offset.is_some()
+        || !q.locked.is_empty()
+        // ponytail: the GROUP entry isn't turned into a RESULT one
+        || q.group_rte().is_some()
+    {
+        return false;
+    }
+    if let Some(l) = &q.limit_count {
+        // a constant positive (or NULL) LIMIT doesn't matter
+        match super::cost::const_count(l) {
+            Some(Some(n)) if n <= 0.0 => return false,
+            Some(_) => q.limit_count = None,
+            None => return false,
+        }
+    }
+    q.target_list.clear();
+    q.group_clause.clear();
+    q.window_clause.clear();
+    q.distinct_clause.clear();
+    q.sort_clause.clear();
+    q.has_distinct_on = false;
+    true
+}
+
+/// Moves `sub`'s range table to the end of `q`'s: its Vars renumbered
+/// (`OffsetVarNodes`) and its outer references one level closer
+/// (`IncrementVarSublevelsUp(-1, 1)`). The offset.
+fn merge_level(q: &mut Query, sub: &mut Query) -> usize {
+    let off = q.rtable.len();
+    map_query_vars(sub, 0, &mut |v, d| {
+        (v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: v.varno + off,
+                ..v.clone()
+            })
+        })
+    });
+    for n in &mut sub.jointree.fromlist {
+        offset_node(n, off);
+    }
+    adjust_query_levels(sub, -1, 1);
+    q.rtable.append(&mut sub.rtable);
+    off
+}
+
+fn offset_node(n: &mut JoinNode, off: usize) {
+    match n {
+        JoinNode::Rel(r) => *r += off,
+        JoinNode::Join(j) => {
+            if j.rtindex > 0 {
+                j.rtindex += off;
+            }
+            offset_node(&mut j.larg, off);
+            offset_node(&mut j.rarg, off);
+        }
+    }
+}
+
+/// `add_antijoin_rte`: a join entry with no columns for the anti join.
+fn add_antijoin_rte(q: &mut Query) -> usize {
+    q.rtable.push(RangeTblEntry::new(
+        RteKind::Join {
+            jointype: JoinType::Anti,
+            aliasvars: Vec::new(),
+        },
+        None,
+        Alias {
+            aliasname: "*ANTI*".into(),
+            colnames: Vec::new(),
+        },
+    ));
+    q.rtable.len()
+}
+
+/// `convert_EXISTS_sublink_to_join` (`under_not`: NOT EXISTS, an anti
+/// join); `larg` is left for the caller.
+fn convert_exists(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    s: &SubLink,
+    under_not: bool,
+    available: &BTreeSet<usize>,
+) -> Option<JoinTree> {
+    let mut sub = (*s.subselect).clone();
+    if !sub.cte_list.is_empty() || !simplify_exists(&mut sub) {
+        return None;
+    }
+    let w = sub.jointree.quals.take()?;
+    // the rest must not read this level; the WHERE must
+    if !query_level_varnos(&sub, 1).is_empty() {
+        return None;
+    }
+    let upper = level_varnos(&w, 1);
+    if upper.is_empty() || !upper.is_subset(available) || func_volatility(cat, &w, b'v') {
+        return None;
+    }
+    // ponytail: no RESULT entry for an empty FROM (replace_empty_jointree)
+    if sub.jointree.fromlist.is_empty() {
+        return None;
+    }
+    sub.jointree.quals = Some(w);
+    merge_level(q, &mut sub);
+    let quals = sub.jointree.quals.take();
+    let rtindex = if under_not { add_antijoin_rte(q) } else { 0 };
+    Some(JoinTree {
+        jointype: if under_not {
+            JoinType::Anti
+        } else {
+            JoinType::Semi
+        },
+        larg: JoinNode::Rel(0),
+        rarg: from_node(std::mem::take(&mut sub.jointree.fromlist)),
+        quals,
+        rtindex,
+    })
+}
+
+/// `convert_ANY_sublink_to_join` (never under NOT): the subquery becomes
+/// a range table entry; the join and that entry's rtindex.
+fn convert_any(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    s: &SubLink,
+    available: &BTreeSet<usize>,
+) -> Option<(JoinTree, usize)> {
+    let sub = &s.subselect;
+    if !query_level_varnos(sub, 1).is_subset(available) {
+        return None;
+    }
+    let test = s.testexpr.as_ref()?;
+    let upper = level_varnos(test, 0);
+    if upper.is_empty() || !upper.is_subset(available) || func_volatility(cat, test, b'v') {
+        return None;
+    }
+    // ponytail: convert_VALUES_to_ANY would make it `= ANY (array)`
+    if simple_values(sub).is_some() {
+        return None;
+    }
+    let outs: Vec<&TargetEntry> = sub.target_list.iter().filter(|t| !t.resjunk).collect();
+    let rti = q.rtable.len() + 1;
+    // ponytail: a correlated subquery that won't be flattened stays a
+    // subplan (no LATERAL subquery scans in the join search)
+    if !query_level_varnos(sub, 1).is_empty() && !is_simple(cat, sub) {
+        return None;
+    }
+    let mut quals = test.clone();
+    sublink_params_to_vars(&mut quals, &|id| {
+        let t = outs.iter().find(|t| t.resno as usize == id)?;
+        Some(crate::analyze::var(
+            rti,
+            t.resno,
+            t.expr.typ(),
+            t.expr.typmod(),
+            t.expr.collation(),
+        ))
+    });
+    let colnames = outs
+        .iter()
+        .map(|t| t.resname.clone().unwrap_or_default())
+        .collect();
+    q.rtable.push(RangeTblEntry::new(
+        RteKind::Subquery(sub.clone()),
+        None,
+        Alias {
+            aliasname: "unnamed_subquery".into(),
+            colnames,
+        },
+    ));
+    Some((
+        JoinTree {
+            jointype: JoinType::Semi,
+            larg: JoinNode::Rel(0),
+            rarg: JoinNode::Rel(rti),
+            quals: Some(quals),
+            rtindex: 0,
+        },
+        rti,
+    ))
+}
+
+/// `convert_testexpr`: the sublink's output Params become `f`'s Vars.
+fn sublink_params_to_vars(e: &mut Expr, f: &dyn Fn(usize) -> Option<Expr>) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::Sublink
+        && let Some(v) = f(p.paramid)
+    {
+        *e = v;
+        return;
+    }
+    for c in e.children_mut() {
+        sublink_params_to_vars(c, f);
+    }
+}
+
+/// `is_simple_subquery` (no security barrier or LATERAL restrictions to
+/// check here: not under an outer join).
+fn is_simple(cat: &CatalogSnapshot, sub: &Query) -> bool {
+    sub.command_type == CmdType::Select
+        && sub.set_operations.is_none()
+        && !sub.has_aggs
+        && !sub.has_window_funcs
+        && !sub.target_list.iter().any(|t| super::has_srf(&t.expr))
+        && sub.group_clause.is_empty()
+        && sub.grouping_sets.is_empty()
+        && sub.having_qual.is_none()
+        && sub.sort_clause.is_empty()
+        && sub.distinct_clause.is_empty()
+        && sub.limit_offset.is_none()
+        && sub.limit_count.is_none()
+        && sub.locked.is_empty()
+        && sub.cte_list.is_empty()
+        // ponytail: no RESULT entry for an empty FROM
+        && !sub.jointree.fromlist.is_empty()
+        && !sub
+            .target_list
+            .iter()
+            .any(|t| func_volatility(cat, &t.expr, b'v'))
+}
+
+/// `pull_up_simple_subquery` of the IN subquery at `rti` (the right side
+/// of a semi join made above), if simple: its relations join the level,
+/// its WHERE goes before the join's quals, its outputs replace the
+/// join quals' Vars of it. Like stock, the dead entry stays in the range
+/// table (emptied).
+fn pull_up_simple_subquery(cat: &CatalogSnapshot, q: &mut Query, rti: usize) {
+    let RteKind::Subquery(sub) = &q.rtable[rti - 1].kind else {
+        return;
+    };
+    if !is_simple(cat, sub) {
+        return;
+    }
+    let mut sub = (**sub).clone();
+    if let RteKind::Subquery(dead) = &mut q.rtable[rti - 1].kind {
+        dead.rtable.clear();
+        dead.jointree = FromExpr::default();
+        dead.target_list.clear();
+    }
+    merge_level(q, &mut sub);
+    let tlist = std::mem::take(&mut sub.target_list);
+    let rarg = from_node(std::mem::take(&mut sub.jointree.fromlist));
+    let Some(j) = find_semi(&mut q.jointree.fromlist[0], rti) else {
+        return;
+    };
+    j.rarg = rarg;
+    let mut quals = Vec::new();
+    if let Some(w) = sub.jointree.quals.take() {
+        conjuncts(w, &mut quals);
+    }
+    if let Some(t) = j.quals.take() {
+        let mut t = t;
+        crate::nodes::read::map_vars(&mut t, 0, &mut |v, d| {
+            (v.varno == rti && v.varlevelsup == d).then(|| {
+                let te = tlist.iter().find(|t| t.resno == v.varattno)?;
+                Some(crate::nodes::read::level_copy(&te.expr, d))
+            })?
+        });
+        conjuncts(t, &mut quals);
+    }
+    j.quals = (!quals.is_empty()).then(|| and_of(quals));
+}
+
+/// The semi join whose right side is `rti`.
+fn find_semi(n: &mut JoinNode, rti: usize) -> Option<&mut JoinTree> {
+    let JoinNode::Join(j) = n else { return None };
+    if j.jointype == JoinType::Semi && j.rarg == JoinNode::Rel(rti) {
+        return Some(j);
+    }
+    find_semi(&mut j.larg, rti)
+}

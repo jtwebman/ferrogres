@@ -28,7 +28,7 @@ fn source_marker(q: &mut Query, n: &JoinNode) -> Option<Expr> {
         JoinNode::Join(j) => match j.jointype {
             JoinType::Inner | JoinType::Left => source_marker(q, &j.larg),
             JoinType::Right => source_marker(q, &j.rarg),
-            JoinType::Full => None,
+            _ => None,
         },
         &JoinNode::Rel(r) => match &mut q.rtable[r - 1].kind {
             RteKind::Relation { .. } => Some(var(r, -1, TID, -1, 0)),

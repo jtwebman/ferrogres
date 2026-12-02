@@ -351,7 +351,7 @@ impl ParseState<'_> {
             JoinType::Inner if !matches!(l, Expr::Var(_)) && matches!(r, Expr::Var(_)) => r,
             JoinType::Inner | JoinType::Left => l,
             JoinType::Right => r,
-            JoinType::Full => {
+            _ => {
                 let mut e = Expr::Coalesce(CoalesceExpr {
                     coalescetype: outtype,
                     coalescecollid: 0,

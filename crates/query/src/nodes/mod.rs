@@ -2366,7 +2366,16 @@ impl Plan {
             Plan::Hash { child } | Plan::Material { child, .. } | Plan::Sort { child, .. } => {
                 child.layout()
             }
+            // a hashed DISTINCT returns its input's columns (a semi join's
+            // unique-ified RHS: a scan's)
+            Plan::Agg {
+                layout,
+                aggs,
+                child,
+                ..
+            } if layout.is_empty() && aggs.is_empty() => child.layout(),
             Plan::Agg { layout, .. } => layout.clone(),
+            Plan::Unique { child, .. } => child.layout(),
             Plan::WindowAgg { layout, ids, .. } => {
                 let mut l = layout.clone();
                 l.extend(ids.iter().map(|&i| (WINDOW_VARNO, i)));

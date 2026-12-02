@@ -4132,6 +4132,13 @@ fn lock() {
     difftest_file("lock.sql", include_str!("sql/lock.sql"), 100);
 }
 
+/// `sql/sublink_join.sql` (P1-67: IN / EXISTS / NOT EXISTS pulled up into
+/// semi and anti joins, unique-ified inner sides).
+#[test]
+fn sublink_join() {
+    difftest_file("sublink_join.sql", include_str!("sql/sublink_join.sql"), 50);
+}
+
 /// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
 /// toast tables, indisclustered, permissions, expression indexes, errors).
 #[test]
