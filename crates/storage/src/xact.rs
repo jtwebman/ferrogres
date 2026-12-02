@@ -132,7 +132,8 @@ impl Cluster {
         }
         if st.oid_count == 0 {
             let next = st.next_oid.wrapping_add(VAR_OID_PREFETCH);
-            self.buffers.with_wal(true, |w, smgr| w.put_next_oid(smgr, next))?;
+            self.buffers
+                .with_wal(true, |w, smgr| w.put_next_oid(smgr, next))?;
             st.oid_count = VAR_OID_PREFETCH;
         }
         let oid = st.next_oid;
@@ -228,7 +229,8 @@ impl Cluster {
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
-        self.buffers.with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
+        self.buffers
+            .with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
         self.buffers.flush(&self.smgr, self.checksums())?;
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
@@ -252,7 +254,10 @@ impl Cluster {
             .u32(next)
             .u32(oldest)
             .u32(st.latest_completed);
-        for x in xids.iter().chain(if overflow { &[][..] } else { &subxids[..] }) {
+        for x in xids
+            .iter()
+            .chain(if overflow { &[][..] } else { &subxids[..] })
+        {
             r.main.u32(*x);
         }
         let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
@@ -273,7 +278,9 @@ impl Cluster {
         if !self.buffers.wal_open() {
             return None;
         }
-        self.buffers.with_wal(false, |w, _| Ok(w.control.clone())).ok()
+        self.buffers
+            .with_wal(false, |w, _| Ok(w.control.clone()))
+            .ok()
     }
 }
 
@@ -832,7 +839,11 @@ impl Transaction {
             xlog::XLR_SPECIAL_REL_UPDATE,
             self.xid_if_any().unwrap_or(0),
         );
-        r.main.u32(dst.oid).u32(dst.tablespace).u32(src.oid).u32(src.tablespace);
+        r.main
+            .u32(dst.oid)
+            .u32(dst.tablespace)
+            .u32(src.oid)
+            .u32(src.tablespace);
         c.log(&r, true)?;
         Ok(())
     }

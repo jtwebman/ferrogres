@@ -856,7 +856,12 @@ impl Rel<'_> {
 
     /// Insert an `RM_BTREE_ID` record; `blocks` (id, block, flags, data)
     /// in id order.
-    pub fn log(&mut self, info: u8, main: Vec<u8>, blocks: Vec<(u8, u32, u8, Vec<u8>)>) -> Result<()> {
+    pub fn log(
+        &mut self,
+        info: u8,
+        main: Vec<u8>,
+        blocks: Vec<(u8, u32, u8, Vec<u8>)>,
+    ) -> Result<()> {
         let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, info, self.xid);
         r.main = main;
         for (id, blk, flags, data) in blocks {

@@ -114,7 +114,14 @@ impl Record {
     }
 
     /// `XLogRegisterBuffer`; returns the block's data to append to.
-    pub fn block(&mut self, id: u8, rel: RelFileLocator, fork: Fork, blk: u32, flags: u8) -> &mut Vec<u8> {
+    pub fn block(
+        &mut self,
+        id: u8,
+        rel: RelFileLocator,
+        fork: Fork,
+        blk: u32,
+        flags: u8,
+    ) -> &mut Vec<u8> {
         self.blocks.push(BlockRef {
             id,
             rel,
@@ -173,7 +180,8 @@ pub fn set_page_lsn(p: &mut [u8], lsn: Lsn) {
 /// The hole of a standard page (`pd_lower`..`pd_upper`), if it has one.
 pub fn page_hole(p: &[u8]) -> Option<(usize, usize)> {
     let (lower, upper) = (u16_at(p, 12) as usize, u16_at(p, 14) as usize);
-    (lower >= crate::page::HEADER_SIZE && upper > lower && upper <= BLCKSZ).then_some((lower, upper))
+    (lower >= crate::page::HEADER_SIZE && upper > lower && upper <= BLCKSZ)
+        .then_some((lower, upper))
 }
 
 /// `XLogRecordAssemble`: the record's bytes, header first (`xl_prev` and
@@ -337,7 +345,8 @@ impl Wal {
                 .map(|p| u16_at(&p, 0) == w.magic && u64_at(&p, 8) == insert)
                 .unwrap_or(false)
         } else {
-            w.read_bytes(smgr, insert, 4).map(|b| u32_at(&b.0, 0) != 0)?
+            w.read_bytes(smgr, insert, 4)
+                .map(|b| u32_at(&b.0, 0) != 0)?
         };
         if after {
             return Err(error!(
@@ -453,9 +462,16 @@ impl Wal {
                 }
                 let rem = if done > 0 { rec.len() - done } else { 0 };
                 let t = &mut self.tail;
-                t.u16(self.magic).u16(info).u32(self.tli).u64(pos).u32(rem as u32).u32(0);
+                t.u16(self.magic)
+                    .u16(info)
+                    .u32(self.tli)
+                    .u64(pos)
+                    .u32(rem as u32)
+                    .u32(0);
                 if long {
-                    t.u64(self.sysid).u32(self.seg_size as u32).u32(XLOG_BLCKSZ as u32);
+                    t.u64(self.sysid)
+                        .u32(self.seg_size as u32)
+                        .u32(XLOG_BLCKSZ as u32);
                 }
             }
             let room = (XLOG_BLCKSZ - self.insert_pos() % XLOG_BLCKSZ) as usize;
@@ -660,7 +676,8 @@ mod tests {
         // short main data.
         let mut r = Record::new(RM_HEAP_ID, 0, 750);
         r.main.u16(1).u8(0);
-        r.block(0, loc(), Fork::Main, 0, REGBUF_STANDARD).extend_from_slice(&[1, 2, 3]);
+        r.block(0, loc(), Fork::Main, 0, REGBUF_STANDARD)
+            .extend_from_slice(&[1, 2, 3]);
         let mut page = vec![0u8; BLCKSZ];
         crate::page::init(&mut page, 0);
         set_page_lsn(&mut page, 100);

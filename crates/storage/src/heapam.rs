@@ -124,7 +124,10 @@ fn clear_all_visible(
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
     if map_blk < pool.nblocks(&c.smgr, rel, Fork::Vm)? {
         let vm = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
-        let (b, mask) = (&mut vm[page::HEADER_SIZE + rest as usize / 4], 3 << ((rest % 4) * 2));
+        let (b, mask) = (
+            &mut vm[page::HEADER_SIZE + rest as usize / 4],
+            3 << ((rest % 4) * 2),
+        );
         if *b & mask != 0 {
             *b &= !mask;
             return Ok((true, Some(map_blk)));

@@ -1079,7 +1079,12 @@ impl Rel<'_> {
             vec![
                 (0, rootblk, REGBUF_WILL_INIT, tuple_area(&root[..])),
                 (1, lblk, REGBUF_STANDARD | lforce, Vec::new()),
-                (2, BTREE_METAPAGE, REGBUF_WILL_INIT | REGBUF_STANDARD, xlmeta(&mp[..])),
+                (
+                    2,
+                    BTREE_METAPAGE,
+                    REGBUF_WILL_INIT | REGBUF_STANDARD,
+                    xlmeta(&mp[..]),
+                ),
             ],
         )
     }

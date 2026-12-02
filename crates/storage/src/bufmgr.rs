@@ -382,7 +382,8 @@ impl Buffers {
                     // only if it holds nothing.
                     let std = xlog::page_hole(&p[..])
                         .is_some_and(|(lo, up)| p[lo..up].iter().all(|&b| b == 0));
-                    let flags = xlog::REGBUF_FORCE_IMAGE | if std { xlog::REGBUF_STANDARD } else { 0 };
+                    let flags =
+                        xlog::REGBUF_FORCE_IMAGE | if std { xlog::REGBUF_STANDARD } else { 0 };
                     rec.block(i as u8, t.0, t.1, t.2, flags);
                 }
                 self.log(pool, &rec)?;

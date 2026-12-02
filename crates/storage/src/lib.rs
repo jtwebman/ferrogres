@@ -3,8 +3,8 @@
 //!
 //! Writes (P1-9): heap insert/update/delete ([`heapam`]), transactions and
 //! snapshots ([`xact`]), `pg_xact` writes ([`clog`]), a stand-in page cache
-//! ([`bufmgr`]), and a clean shutdown stock accepts ([`Cluster::shutdown`],
-//! [`xlog`]). No WAL: see "Crash safety" below.
+//! ([`bufmgr`]), WAL ([`xlog`]) and checkpoints ([`Cluster::checkpoint`],
+//! [`Cluster::shutdown`]): see "Crash safety" below.
 //!
 //! # Reading a relation
 //!
@@ -34,22 +34,19 @@
 //! every value inline (no TOAST, P2-6), up to `MaxHeapTupleSize`. Writers
 //! don't maintain indexes, the FSM, or hint bits.
 //!
-//! # Crash safety (none yet)
+//! # Crash safety: WAL
 //!
-//! Nothing is WAL-logged. Modified pages and `pg_xact` stay in memory until
-//! `Cluster::shutdown`, which writes them, appends a shutdown checkpoint
-//! record and marks `pg_control` "shut down". If the process dies before:
-//! - `pg_control` says "in production" (set at our first write), so stock
-//!   runs crash recovery from the last checkpoint, which replays nothing of
-//!   ours; everything since then is lost, and since our pages never go to
-//!   disk between checkpoints there are no torn pages either;
-//! - but stock's `nextXid`/`nextOid` come from that checkpoint too, which is
-//!   fine only because none of our rows reached disk;
-//! - relation files we created (empty) or unlinked (DROP TABLE commits
-//!   unlink right away) stay that way: orphan files, or a catalog row whose
-//!   file is gone. A crash *during* `shutdown` (pages written, checkpoint
-//!   not yet) leaves rows whose xids stock will hand out again: treat that
-//!   folder as corrupt.
+//! Every change is WAL-logged in stock's format ([`xlog`]) before the page
+//! pool lock goes ([`bufmgr`]): heap insert/update/delete, btree inserts,
+//! splits and new roots with their own records, everything else (GIN,
+//! GiST, sequences, index builds, table copies) as `XLOG_FPI` images; plus
+//! commit/abort, smgr create/truncate, database create/drop, `CLOG_ZEROPAGE`
+//! and `XLOG_NEXTOID` records. Commits flush the WAL. Modified pages and
+//! `pg_xact` stay in memory until a checkpoint ([`Cluster::checkpoint`],
+//! [`Cluster::shutdown`]) writes them. If the process dies, stock's crash
+//! recovery replays our WAL from the last checkpoint's redo point; we
+//! don't recover ourselves yet (P2-3), so we refuse to write to a folder
+//! that wasn't shut down cleanly.
 
 pub mod bootstrap;
 pub mod bufmgr;

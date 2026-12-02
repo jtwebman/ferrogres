@@ -674,7 +674,11 @@ fn crash_after_checkpoint() {
         "after|45\nbefore|90\nstock|450\n"
     );
     let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
-    let redo = format!("redo starts at {:X}/{:08X}", control.redo >> 32, control.redo as u32);
+    let redo = format!(
+        "redo starts at {:X}/{:08X}",
+        control.redo >> 32,
+        control.redo as u32
+    );
     assert!(log.contains(&redo), "{log}");
     assert!(control.checkpoint > control.redo);
 }
