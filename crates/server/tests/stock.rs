@@ -697,6 +697,39 @@ fn views() {
     }
 }
 
+/// `sql/secbarrier.sql` (P1-104: security_barrier views: their quals run
+/// before user quals that aren't leakproof in SELECT, UPDATE and DELETE,
+/// nested barrier views, leakproof quals pushed down and used as index
+/// conditions; leaky functions RAISE NOTICE only rows the view shows)
+/// through `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn secbarrier() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/secbarrier.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "secbarrier.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 120, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
 /// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
 /// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through
