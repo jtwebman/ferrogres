@@ -570,7 +570,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `select * from pg_views` and `pg_get_viewdef` over every system view match stock.
 
 ### P1-74 views leftovers and rules
-- status: todo
+- status: doing (agent p1-rules)
 - deps: P1-31, P1-51
 - owns: crates/query (rewrite, view), crates/catalog
 - do: WITH [LOCAL|CASCADED] CHECK OPTION enforcement, security_barrier/security_invoker, permission checks on base tables as the view owner (`checkAsUser`), DROP view-with-dependents DETAIL, CREATE RULE + rule firing (DO INSTEAD/ALSO, pg_settings update rule), keep USING/NATURAL/LATERAL/CTE-alias info in the analyzer so `ev_action` matches stock there.
