@@ -473,7 +473,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-121 parallel-session throughput: smgr file handles, Catalogs mutex
-- status: todo
+- status: doing (agent p1-121)
 - deps: P1-59
 - owns: crates/storage (smgr), crates/server (Catalogs), crates/catalog (snapshot load)
 - do: after P1-59 a 20-connection DDL-heavy group still takes ~95 s per test: `smgr::read_block` opens/closes the file per block (~7 opens per TOAST value) — keep a per-relation fd cache like md.c's `MdfdVec` (closed on unlink/truncate/drop, bounded like `max_files_per_process`); and every DDL commit makes the next session reload the whole `CatalogSnapshot` under the global `Catalogs` mutex while others wait — build the new snapshot outside the lock (or reload incrementally per catalog). Correctness work in the sense that the regress suite's parallel groups time out without it.
@@ -1015,7 +1015,7 @@ Test for the phase: data folders swap both ways with stock.
 - owns: crates/storage (nbtree, heapam), crates/query (tablecmds), fuzz/
 - do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
-- P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates. **Today FOR SHARE/FOR UPDATE take no row lock at all** (no LockRows node, no heap_lock_tuple, no XLOG_HEAP_LOCK, no waits). Includes multixacts from P2-2b: `compute_new_xmax_infomask`, `MultiXactIdCreate/Expand` writing pg_multixact pages + `XLOG_MULTIXACT_CREATE_ID` (reuse `storage::multixact` page code), checkpoint counters, `MultiXactIdGetUpdateXid` in visibility/UPDATE/DELETE. Also `pg_get_sequence_data` page_lsn is still 0.
+- P2-5 (slice 1 doing, agent p2-5: row locks — LockRows, heap_lock_tuple, XLOG_HEAP_LOCK, waits on xids, multixacts) Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates. **Today FOR SHARE/FOR UPDATE take no row lock at all** (no LockRows node, no heap_lock_tuple, no XLOG_HEAP_LOCK, no waits). Includes multixacts from P2-2b: `compute_new_xmax_infomask`, `MultiXactIdCreate/Expand` writing pg_multixact pages + `XLOG_MULTIXACT_CREATE_ID` (reuse `storage::multixact` page code), checkpoint counters, `MultiXactIdGetUpdateXid` in visibility/UPDATE/DELETE. Also `pg_get_sequence_data` page_lsn is still 0.
 ### P2-6 TOAST writes
 - status: done (leftovers → P2-6b)
 - deps: P1-56
