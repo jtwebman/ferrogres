@@ -39,7 +39,8 @@
 //! Every change is WAL-logged in stock's format ([`xlog`]) before the page
 //! pool lock goes ([`bufmgr`]): heap insert/update/delete, btree inserts,
 //! splits and new roots with their own records, everything else (GIN,
-//! GiST, sequences, index builds, table copies) as `XLOG_FPI` images; plus
+//! GiST, index builds, table copies) as `XLOG_FPI` images; sequences as
+//! `XLOG_SEQ_LOG` ([`sequence`]); plus
 //! commit/abort, smgr create/truncate, database create/drop, relation map
 //! updates ([`relmap`]), `CLOG_ZEROPAGE`
 //! and `XLOG_NEXTOID` records. Commits flush the WAL. Modified pages and

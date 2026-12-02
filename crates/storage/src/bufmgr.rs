@@ -127,6 +127,12 @@ impl Pool {
         Ok(p)
     }
 
+    /// `MarkBufferDirty` without a record: the change to a block made under
+    /// the current guard is not to be logged (nextval's unlogged fetches).
+    pub fn skip_wal(&mut self, rel: RelFileLocator, fork: Fork, blk: u32) {
+        self.touched.remove(&(rel, fork, blk));
+    }
+
     /// Whether a block was changed under the current guard and not logged
     /// since.
     pub fn has_unlogged(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {

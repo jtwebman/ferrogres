@@ -161,7 +161,6 @@ impl CatalogSnapshot {
                 "relation \"%s\" already exists", relname
             ));
         }
-        let c = x.cluster();
         let w = Writer { snap: self, x };
         let mut rows = self.rows.clone();
         x.xid()?;
@@ -176,7 +175,7 @@ impl CatalogSnapshot {
             backend,
         };
         self.create_rel_storage(x, loc, def.persistence)?;
-        storage::sequence::fill(c, loc, def.persistence == b'u', def.data)?;
+        storage::sequence::fill(x, loc, def.persistence == b'u', def.data)?;
 
         let (relacl, new_acl) =
             self.new_object_acl(AclKind::Sequence, b'S', def.owner, def.namespace);
@@ -284,7 +283,7 @@ impl CatalogSnapshot {
                 e.set("relminmxid", oid(0));
             })?;
             let unlogged = self.rel_row(relid)?.relpersistence == b'u';
-            storage::sequence::fill(x.cluster(), new.new, unlogged, d)?;
+            storage::sequence::fill(x, new.new, unlogged, d)?;
             snap = Some(CatalogSnapshot::new(self.db, rows));
         }
         let desc = self.tuple_desc(PG_SEQUENCE);
@@ -319,7 +318,7 @@ impl CatalogSnapshot {
             ..old
         };
         self.create_rel_storage(x, new, persistence)?;
-        storage::sequence::fill(c, new, persistence == b'u', data)?;
+        storage::sequence::fill(x, new, persistence == b'u', data)?;
         x.drop_storage(old);
         self.update_class(x, &mut rows, relid, |_, e| {
             e.set("relfilenode", oid(new_rel));

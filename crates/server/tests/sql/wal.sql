@@ -18,7 +18,11 @@ insert into t values (100003, 'kept', '{3}', '(3,3)');
 release s2;
 commit;
 begin; insert into t values (100004, 'rolled back', '{4}', '(4,4)'); rollback;
+create sequence s0;
+select nextval('s0');
 checkpoint;
+-- first nextval after a checkpoint logs again (page LSN before the redo point)
+select nextval('s0');
 create table big (id int primary key, v text);
 insert into big select g, repeat(md5(g::text), 300) from generate_series(1, 30) g;
 update big set v = v || 'x' where id % 3 = 0;
@@ -34,6 +38,16 @@ create temp table tt (a int primary key);
 insert into tt select generate_series(1, 100);
 create sequence s;
 select count(nextval('s')) from generate_series(1, 40);
+create sequence s3 cache 10;
+select nextval('s3');
+select nextval('s3');
+create sequence s4;
+select setval('s4', 500);
+select nextval('s4');
+create sequence s5 start 7;
+select nextval('s5');
+alter sequence s5 restart with 300;
+select nextval('s5');
 create table tr (a int);
 insert into tr select generate_series(1, 100);
 truncate tr;
@@ -49,5 +63,9 @@ drop database walgone;
 create table indb (x int primary key);
 insert into indb select generate_series(1, 500);
 \c postgres
+-- the last commits: only nextval's own (its xid) makes the record durable
+create sequence s6;
+select nextval('s6');
+select nextval('s6');
 begin;
 insert into t values (999999, 'in flight', '{}', '(0,0)');

@@ -2,7 +2,8 @@ select count(*), sum(a), sum(length(b)) from t;
 select a, b from t where a < 20 or a > 100000 order by a;
 select count(*), sum(length(v)), sum(id) from big;
 select count(*), sum(a), sum(c) from pop;
-select nextval('s');
+-- never a value handed out before the crash
+select nextval('s') > 40, nextval('s0') > 2, nextval('s3') > 2, nextval('s4') > 501, nextval('s5') > 300, nextval('s6') > 2;
 select * from tr;
 select * from tr2;
 select relname from pg_class where relname in ('t', 'gone', 'ab', 'ul') order by 1;
