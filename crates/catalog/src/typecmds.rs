@@ -1161,7 +1161,7 @@ impl CatalogSnapshot {
                     cur = cur.drop_composite_class(x, r)?;
                 } else if cur
                     .rel(r)
-                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'S'))
+                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S'))
                 {
                     // (TOAST tables and indexes go with their table)
                     match cur.drop_table(x, r) {

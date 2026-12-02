@@ -500,7 +500,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: test_setup's operator classes and `create_operator.sql` core cases match stock.
 
 ### P1-64 COPY leftovers
-- status: doing (agent p1-copy-left)
+- status: done (left: real tuple freezing + prior-activity check, encodings beyond UTF8/ASCII/LATIN1, binary I/O for composites/ranges/enums)
 - deps: P1-40
 - owns: crates/query (copy), crates/server
 - do: COPY BINARY (via typsend/typreceive), FREEZE checks (rel created/truncated in this subxact), ENCODING transcoding, COPY in the extended protocol, streaming COPY TO, partitioned targets, json output for arrays/composites/timestamptz.
@@ -514,7 +514,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `triggers.sql` core cases and the trigger sections of `plpgsql.sql` match stock.
 
 ### P1-66 PL/pgSQL leftovers
-- status: todo
+- status: doing (agent p1-plpgsql-left)
 - deps: P1-55
 - owns: crates/plpgsql, crates/query (SPI), crates/server
 - do: COMMIT/ROLLBACK in procedures and DO (non-atomic SPI), SET/SET LOCAL and other server-side utility (COMMENT…) via SPI, SQL-level FETCH/MOVE on PL/pgSQL cursors, WHERE CURRENT OF, composite values once P1-42 lands, exception blocks with real subtransactions once P2-7 lands.
@@ -636,7 +636,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - status: todo
 - deps: P1-25
 - owns: crates/query (plan/clauses.rs, explain)
-- do: `textregexeq_support`/`regexp_fixed_prefix` + LIKE prefix → index range conds; evaluate SQL functions before inlining where stock does (CONTEXT `SQL function "substring" statement 1`); fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
+- do: planning errors of grouping-set queries come at Parse not Bind in the extended protocol (fold via prepare_for_bind there too); `textregexeq_support`/`regexp_fixed_prefix` + LIKE prefix → index range conds; evaluate SQL functions before inlining where stock does (CONTEXT `SQL function "substring" statement 1`); fold constants in plans built outside `prepare` (SQL function bodies, SPI/PL/pgSQL, CREATE TABLE AS); `expr_is_nonnullable` simplifications (IS NULL / IS DISTINCT FROM / COALESCE on NOT NULL cols); prosupport simplification + `simplify_aggref`; empty-plan propagation through joins; HAVING false shows `Aggregate` + `Filter: false` like stock; fold FieldSelect of a constant record; EXPLAIN's Describe in the extended protocol (RowDescription "QUERY PLAN").
 - done when: constfold-related explain blocks in the suite match.
 
 ### P1-84 join planning leftovers
@@ -746,11 +746,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: each case matches stock in a stock test.
 
 ### P1-99 grouped-expression matching (wrong results)
-- status: doing (agent p1-grouped-exprs)
+- status: doing (resumed on Sonnet in branch `worktree-agent-a78c0626b2dad5bac`)
 - deps: P1-37
 - owns: crates/query (analyze agg/grouping, plan)
 - do: rewrite grouped expressions at parse time like stock (`parseCheckAggregates` / `substitute_grouped_columns`, PG18+ `RTE_GROUP` + `GroupingNulling`): (a) nulled grouping-set keys referenced inside a subquery come back un-nulled when the key isn't a plain column (`(select a)` over `full join … using (a,b)`); (b) a subquery that is itself a GROUP BY expression isn't matched where it appears again in the select list; (c) `not not a` is simplified before matching the `not a` key, so HAVING sees the wrong value. **These return wrong results** — prioritise.
 - done when: those groupingsets.sql cases match stock.
+
+### P1-100 materialized views
+- status: done (left: FOR SHARE error, CTE DML message, pg_table_size for \dm+, USING am/TABLESPACE, REFRESH as owner, more ALTER forms)
+- deps: P1-31, P1-53, P2-4a
+- owns: crates/query (matview DDL, REFRESH), crates/catalog (relkind m rows)
+- do: CREATE MATERIALIZED VIEW [IF NOT EXISTS] … AS … [WITH [NO] DATA] (relkind 'm', pg_rewrite `_RETURN` rule + heap storage, rows identical to stock, `matview.c`/`createas.c`), REFRESH MATERIALIZED VIEW [CONCURRENTLY] [WITH [NO] DATA] (concurrently needs a unique index; diff-based refresh like stock), scanning an unpopulated matview errors (`materialized view "%s" has not been populated` + HINT), DROP/ALTER MATERIALIZED VIEW (RENAME, SET SCHEMA, OWNER, indexes on matviews), `pg_matviews` view, psql `\d+`, pg_get_viewdef of matviews, dependencies (DROP TABLE CASCADE drops the matview).
+- done when: `matview.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -869,6 +876,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-100 materialized views (`query/matview.rs`): CREATE (relkind m, heap + `_RETURN` rule, WITH [NO] DATA), REFRESH [CONCURRENTLY] (new relfilenode / diff by unique index, stock errors), unpopulated-scan error, DROP/CASCADE, ALTER RENAME/RENAME COLUMN/SET SCHEMA/OWNER, pg_matviews, viewdef, psql \d+/\dm, EXPLAIN [ANALYZE] CREATE MATVIEW/CTAS. `tests/sql/matview.sql` + `matview_psql.sql` 0 diffs (both protocols).
+- P1-64 COPY leftovers: COPY in the extended protocol (Parse/Bind/Execute, no stray ReadyForQuery; difftest sends Sync after copy data), BINARY in/out (stock header/errors; scalars, arrays, OID aliases), streaming COPY TO, FREEZE checks (`Transaction::storage_made_here`), ENCODING (UTF8/SQL_ASCII/LATIN1), JSON via to_json. copy/domain/triggers/fkeys/indexes/numeric_cols/extension_pg_trgm stock tests now run in both protocols.
 - **pg_regress 42/243.**
 - P1-37 slice 2: GROUPING SETS/ROLLUP/CUBE/nested/`()`/GROUP BY DISTINCT, GROUPING() + errors, sorted/mixed/hashed plans by stock's costs (GroupAggregate/MixedAggregate/HashAggregate EXPLAIN lines), stock row order; percentile_cont/disc (+array/interval), mode, hypothetical rank/dense_rank/percent_rank/cume_dist WITHIN GROUP; stored trees + viewdef. Group Key over Sort parenthesized like stock; constant HAVING → Agg `Filter:`. `tests/sql/groupingsets.sql` 0 diffs (simple protocol, ~10% of upstream cut). Three wrong-result cases → P1-99.
 - P1-98: TOAST reads in the creating xact (pg_class lookup sees in-progress rows), bit-string constants B''/X'' (bit_in), pg_column_size/pg_column_compression (stored size recomputed — approximate), ProjectSet → Result like stock, one portal name space for protocol portals + SQL cursors, reg* binary output everywhere (`alias_send(ctx, typ, text)`). `tests/sql/smallbugs.sql`, `portal_names` test.

@@ -70,21 +70,32 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
 fn handles_table_utility(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
-        Stmt::CreateTableAs(c) => c.objtype == ObjectType::Table,
-        Stmt::Drop(d) => matches!(d.remove_type, ObjectType::Table | ObjectType::View),
+        Stmt::CreateTableAs(c) => matches!(c.objtype, ObjectType::Table | ObjectType::Matview),
+        Stmt::RefreshMatView(_) => true,
+        Stmt::Drop(d) => matches!(
+            d.remove_type,
+            ObjectType::Table | ObjectType::View | ObjectType::Matview
+        ),
         Stmt::AlterTable(a) => {
-            a.objtype == ObjectType::Table
+            matches!(a.objtype, ObjectType::Table | ObjectType::Matview)
                 || (a.objtype == ObjectType::Index
                     && a.cmds
                         .iter()
                         .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
         }
         Stmt::Rename(r) => {
-            matches!(r.rename_type, ObjectType::Table | ObjectType::View)
-                || (r.rename_type == ObjectType::Column
-                    && matches!(r.relation_type, ObjectType::Table | ObjectType::View))
+            matches!(
+                r.rename_type,
+                ObjectType::Table | ObjectType::View | ObjectType::Matview
+            ) || (r.rename_type == ObjectType::Column
+                && matches!(
+                    r.relation_type,
+                    ObjectType::Table | ObjectType::View | ObjectType::Matview
+                ))
         }
-        Stmt::AlterObjectSchema(a) => a.object_type == ObjectType::Table,
+        Stmt::AlterObjectSchema(a) => {
+            matches!(a.object_type, ObjectType::Table | ObjectType::Matview)
+        }
         Stmt::Select(_) => tablecmds::select_into(stmt).is_some(),
         _ => false,
     }
@@ -135,6 +146,20 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::Create(_) => "CREATE TABLE",
         Stmt::View(_) => "CREATE VIEW",
         Stmt::Drop(d) if d.remove_type == ObjectType::View => "DROP VIEW",
+        Stmt::Drop(d) if d.remove_type == ObjectType::Matview => "DROP MATERIALIZED VIEW",
+        Stmt::RefreshMatView(_) => "REFRESH MATERIALIZED VIEW",
+        Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => "CREATE MATERIALIZED VIEW",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::Matview => "ALTER MATERIALIZED VIEW",
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Matview => {
+            "ALTER MATERIALIZED VIEW"
+        }
+        Stmt::Rename(r)
+            if r.rename_type == ObjectType::Matview
+                || (r.rename_type == ObjectType::Column
+                    && r.relation_type == ObjectType::Matview) =>
+        {
+            "ALTER MATERIALIZED VIEW"
+        }
         Stmt::Drop(_) => "DROP TABLE",
         Stmt::Rename(r)
             if r.rename_type == ObjectType::View
@@ -234,6 +259,10 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         Stmt::Create(c) => (tag.to_string(), create_table(&cx, c, ctx, n)?),
         Stmt::View(v) => (tag.to_string(), crate::view::create_view(&cx, v, ctx, n)?),
         Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
+        Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => {
+            crate::matview::create(&cx, c, ctx, n)?
+        }
+        Stmt::RefreshMatView(r) => (tag.to_string(), crate::matview::refresh(&cx, r, ctx, n)?),
         Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
         Stmt::AlterTable(a) if a.objtype == ObjectType::Index => (
             tag.to_string(),
@@ -1164,6 +1193,7 @@ fn drop_table(
 ) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let view = stmt.remove_type == ObjectType::View;
+    let mview = stmt.remove_type == ObjectType::Matview;
     let mut relids = Vec::new();
     for obj in &stmt.objects {
         // DROP TABLE objects are name lists (List of String).
@@ -1202,6 +1232,12 @@ fn drop_table(
                         "schema \"%s\" does not exist", s
                     ));
                 }
+                _ if stmt.missing_ok && mview => notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "materialized view \"%s\" does not exist, skipping",
+                    relname
+                )),
                 _ if stmt.missing_ok && view => notices.push(report!(
                     Notice,
                     sqlstate::SUCCESSFUL_COMPLETION,
@@ -1214,6 +1250,12 @@ fn drop_table(
                     "table \"%s\" does not exist, skipping",
                     relname
                 )),
+                _ if mview => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "materialized view \"%s\" does not exist", relname
+                    ));
+                }
                 _ if view => {
                     return Err(error!(
                         sqlstate::UNDEFINED_TABLE,
@@ -1238,7 +1280,17 @@ fn drop_table(
             }
             return Err(e);
         }
-        if !view && rel.relkind != b'r' && rel.relkind != b'p' {
+        if mview && rel.relkind != b'm' {
+            let mut e = error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a materialized view", relname
+            );
+            if let Some(h) = wrong_kind_hint(rel.relkind) {
+                e = e.hint(h, vec![]);
+            }
+            return Err(e);
+        }
+        if !view && !mview && rel.relkind != b'r' && rel.relkind != b'p' {
             let mut e = error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"%s\" is not a table", relname
@@ -1249,7 +1301,12 @@ fn drop_table(
             return Err(e);
         }
         if !crate::aclchk::owns(ctx, rel.relowner) {
-            return Err(if view {
+            return Err(if mview {
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "must be owner of materialized view %s", relname
+                )
+            } else if view {
                 error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "must be owner of view %s", relname

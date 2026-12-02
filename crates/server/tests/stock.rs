@@ -697,6 +697,56 @@ fn views() {
     }
 }
 
+/// `sql/matview.sql` (P1-100: upstream's matview.sql core cases, CREATE /
+/// REFRESH [CONCURRENTLY] / DROP / ALTER MATERIALIZED VIEW, catalog rows)
+/// through `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn matview() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/matview.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "matview.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/matview_psql.sql` (P1-100: psql's `\\d+` and `\\dm` on
+/// materialized views and the matview.sql cases around them) through psql
+/// on fresh stock and ferrogres folders: identical output.
+#[test]
+fn matview_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "matview_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "matview_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Materialized view"), "stock:\n{a}");
+    assert!(a == b, "matview_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/toast.sql` (P2-6: big values compressed and stored out of line,
 /// updated and deleted; a view with a rule over a page) through `difftest`,
 /// simple protocol, on fresh folders: zero differences.
@@ -781,8 +831,8 @@ fn inherit() {
     }
 }
 
-/// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple protocol: zero
-/// differences.
+/// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple and extended
+/// protocol: zero differences.
 #[test]
 fn copy() {
     let Some(bin) = bindir() else {
@@ -790,21 +840,24 @@ fn copy() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/copy.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "copy.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 40, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "copy.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 40, "{sum:?}");
+    }
 }
 
 /// `sql/vacuum.sql` (VACUUM, ANALYZE, tablespaces, P1-60) through
@@ -864,7 +917,7 @@ fn aggregates() {
 }
 
 /// `sql/numeric_cols.sql` (numeric columns, P1-27) through `difftest`,
-/// simple protocol (out-of-range literals fail at Parse here, at Execute in
+/// simple and extended protocol (out-of-range literals fail at Parse here, at Execute in
 /// stock, until constant folding moves to the planner): zero differences.
 #[test]
 fn numeric_cols() {
@@ -873,21 +926,25 @@ fn numeric_cols() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/numeric_cols.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "numeric_cols.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 60, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "numeric_cols.sql", &opts, &mut out)
+            .unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 60, "{sum:?}");
+    }
 }
 
 /// `sql/datetime.sql` (P1-38: date/time types under DateStyle,
@@ -1045,8 +1102,7 @@ fn typecmds() {
 }
 
 /// `sql/domain.sql` (P1-91: CREATE/ALTER/DROP DOMAIN and domain constraint
-/// enforcement, COPY into domains) through `difftest`, simple protocol (COPY
-/// FROM STDIN needs it): zero differences.
+/// enforcement, COPY into domains) through `difftest`, simple and extended protocol: zero differences.
 #[test]
 fn domain() {
     let Some(bin) = bindir() else {
@@ -1054,21 +1110,25 @@ fn domain() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/domain.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "domain.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 250, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "domain.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 250, "{sum:?}");
+    }
 }
 
 /// `sql/uuid.sql` (P1-87: uuidv4/uuidv7 with the session's monotonic clock,
@@ -1737,7 +1797,7 @@ fn opcmds() {
 }
 
 /// `sql/indexes.sql` (P2-4a: CREATE/DROP INDEX, REINDEX, index upkeep on
-/// writes, unique violations) through `difftest`, simple protocol: zero
+/// writes, unique violations) through `difftest`, simple and extended protocol: zero
 /// differences.
 #[test]
 fn indexes() {
@@ -1746,21 +1806,25 @@ fn indexes() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/indexes.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "indexes.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 75, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "indexes.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 75, "{sum:?}");
+    }
 }
 
 /// `sql/constraints.sql` (P1-30: CHECK, PRIMARY KEY and UNIQUE constraints,
@@ -2337,8 +2401,7 @@ fn json_exec() {
 
 /// `sql/triggers.sql` (P1-65 slice 1: trigger DDL, firing in INSERT,
 /// UPDATE, DELETE, COPY and TRUNCATE, INSTEAD OF on views, PL/pgSQL
-/// trigger functions) through `difftest`, simple protocol (COPY isn't
-/// there in the extended one yet): zero differences.
+/// trigger functions) through `difftest`, simple and extended protocol: zero differences.
 #[test]
 fn triggers() {
     let Some(bin) = bindir() else {
@@ -2346,21 +2409,25 @@ fn triggers() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/triggers.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "triggers.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 150, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "triggers.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 150, "{sum:?}");
+    }
 }
 
 /// `sql/tsdicts.sql` (P1-57 slice 2: upstream tsdicts.sql plus text search
@@ -2445,7 +2512,7 @@ fn stops_on_disconnect() {
 
 /// `sql/fkeys.sql` (P2-4c: FOREIGN KEY constraints, their catalog rows
 /// and RI triggers, ON DELETE/UPDATE actions, deferred checks and SET
-/// CONSTRAINTS) through `difftest`, simple protocol: zero differences.
+/// CONSTRAINTS) through `difftest`, simple and extended protocol: zero differences.
 #[test]
 fn fkeys() {
     let Some(bin) = bindir() else {
@@ -2453,21 +2520,24 @@ fn fkeys() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/fkeys.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "fkeys.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 200, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "fkeys.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 200, "{sum:?}");
+    }
 }
 
 /// `sql/extension.sql` (P1-85: CREATE/ALTER/DROP EXTENSION, membership,
@@ -2512,21 +2582,25 @@ fn extension_pg_trgm() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/pg_trgm.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "pg_trgm.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 100, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "pg_trgm.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 100, "{sum:?}");
+    }
 }
 
 /// P1-93: `sql/prepare.sql` (SQL PREPARE / EXECUTE / DEALLOCATE,

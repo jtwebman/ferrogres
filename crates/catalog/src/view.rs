@@ -20,7 +20,7 @@ impl CatalogSnapshot {
         action: &str,
         refs: &[(Oid, Oid, i32)],
     ) -> Result<(Oid, CatalogSnapshot)> {
-        let (relid, mut rows) = self.create_relation(x, def, b'v')?;
+        let (relid, mut rows) = self.create_relation(x, def, def.kind)?;
         let w = Writer { snap: self, x };
         let rule = self.new_oid(x, |o| self.rows.rewrite.iter().any(|r| r.oid == o))?;
         rows.rewrite.push(w.insert_row::<PgRewrite>(vec![
@@ -69,6 +69,22 @@ impl CatalogSnapshot {
         for &r in refs {
             w.depend((PG_REWRITE, rule, 0), r, b'n')?;
         }
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+}
+
+impl CatalogSnapshot {
+    /// `SetMatViewPopulatedState`.
+    pub fn set_matview_populated(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        populated: bool,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| {
+            e.set("relispopulated", boolean(populated))
+        })?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 }
