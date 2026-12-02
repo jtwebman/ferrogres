@@ -914,11 +914,14 @@ fn on_conflict_update(
 /// RETURNING rows.
 pub fn run(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let mut after = AfterQueue::default();
-    let saved = cx.cte_after.replace(Some(after.share()));
-    let out = run_into(cx, plan, &mut after);
-    let ctes = cx.cte_after.replace(saved);
+    let saved = cx.cte_after.replace(Some(after.clone()));
+    let out = run_into(cx, plan, &mut after).and_then(|out| {
+        // ExecPostprocessPlan: the WITH queries nothing read
+        cx.finish_modify_ctes()?;
+        Ok(out)
+    });
+    cx.cte_after.replace(saved);
     let out = out?;
-    after.append(ctes.unwrap_or_default());
     after.fire(cx)?;
     Ok(out)
 }
@@ -1015,7 +1018,6 @@ pub(crate) fn run_into(
             "cannot execute %s in a read-only transaction", what
         ));
     }
-    cx.start(plan)?;
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
         return run_view(cx, plan);
     }
@@ -1119,6 +1121,15 @@ pub(crate) fn run_into(
         }
         (CmdType::Update, Plan::Result { tlist, .. }) => {
             update_columns(attrs, *rti, attnums.iter().zip(tlist))
+        }
+        // (an inheritance tree's rows come through an Append of the
+        // children's projections: the SET columns are still named)
+        (CmdType::Update, _) => {
+            let mut named = vec![false; attrs.len()];
+            for &a in attnums {
+                named[a as usize - 1] = true;
+            }
+            (vec![false; attrs.len()], named)
         }
         _ => (vec![false; attrs.len()], vec![false; attrs.len()]),
     };
@@ -1586,6 +1597,22 @@ impl<'c> Mt<'c, '_, '_> {
             None => main.clone(),
         };
         let t: &Target = &tt;
+        // the updated columns, as the child's attribute numbers
+        // (ExecGetUpdatedCols)
+        let leaf_updated: Vec<bool>;
+        let upd = match &t.map {
+            Some(map) if operation == CmdType::Update => {
+                let mut v = vec![false; t.attrs.len()];
+                for (i, &m) in map.iter().enumerate() {
+                    if m > 0 && updated.get(i) == Some(&true) {
+                        v[m as usize - 1] = true;
+                    }
+                }
+                leaf_updated = v;
+                Some(&leaf_updated[..])
+            }
+            _ => upd,
+        };
         if operation != CmdType::Delete {
             for ((a, v), &new) in attrs.iter().zip(&row).zip(assigned) {
                 if new

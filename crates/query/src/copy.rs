@@ -1297,6 +1297,22 @@ struct Where {
     binary: bool,
 }
 
+/// The notices a trigger raised (from `from` on) while COPY processed a
+/// row carry its context line too.
+fn tag_notices(session: &crate::Session, from: usize, wh: &Where) {
+    let mut n = session.notices.borrow_mut();
+    for e in n.iter_mut().skip(from) {
+        let copy = errors::Arg::Msg(wh.context());
+        e.context = Some(match e.context.take() {
+            Some(c) => Msg {
+                id: "%s\n%s",
+                args: vec![errors::Arg::Msg(c), copy],
+            },
+            None => wh.context(),
+        });
+    }
+}
+
 impl Where {
     fn context(&self) -> Msg {
         let a = |v: Vec<errors::Arg>| v;
@@ -1894,11 +1910,17 @@ fn copy_from(
                 }
             }
             if let Some(rt) = &trigs {
-                if !rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut row), None)? {
+                let n0 = ctx.session.notices.borrow().len();
+                let r = rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut row), None);
+                tag_notices(ctx.session, n0, &wh);
+                if !r? {
                     continue;
                 }
                 if view {
-                    rt.before_row(&ecx, INSTEAD, INSERT, None, Some(&mut row), None)?;
+                    let n0 = ctx.session.notices.borrow().len();
+                    let r = rt.before_row(&ecx, INSTEAD, INSERT, None, Some(&mut row), None);
+                    tag_notices(ctx.session, n0, &wh);
+                    r?;
                     processed += 1;
                     continue;
                 }
@@ -1909,10 +1931,13 @@ fn copy_from(
                     leaves.push((leaf, LeafRel::open(&ecx, relid, leaf)?));
                 }
                 let l = &leaves.iter().find(|l| l.0 == leaf).unwrap().1;
-                if let Some(rt) = &l.trigs
-                    && !rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut lrow), None)?
-                {
-                    continue;
+                if let Some(rt) = &l.trigs {
+                    let n0 = ctx.session.notices.borrow().len();
+                    let r = rt.before_row(&ecx, BEFORE, INSERT, None, Some(&mut lrow), None);
+                    tag_notices(ctx.session, n0, &wh);
+                    if !r? {
+                        continue;
+                    }
                 }
                 modify::compute_generated(&ecx, l.rel, l.attrs, &l.gens, &mut lrow)?;
                 let rr = modify::to_root(&l.map, &lrow);

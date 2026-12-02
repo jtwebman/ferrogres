@@ -21,7 +21,7 @@ use crate::exec::expr::{ExprState, Layout, Row, compile};
 use crate::spi::{SpiColumn, TriggerCall};
 use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, FuncOpts, NewTrigger, PG_TRIGGER, PgClass, PgTrigger};
-use errors::{PgError, Result, error, sqlstate};
+use errors::{Arg, PgError, Result, error, sqlstate};
 use parser::ast::{self, DropBehavior, Node, ObjectType, Stmt};
 use std::rc::Rc;
 use storage::Oid;
@@ -182,9 +182,6 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
     if constrrelid != 0 {
         crate::aclchk::check_rel(ctx, constrrelid, catalog::ACL_TRIGGER)?;
     }
-    if s.row && rel.relkind == b'p' {
-        return Err(not_supported("row triggers on partitioned tables"));
-    }
     let tgtype = if s.row { ROW } else { 0 } | s.timing | s.events;
     if tgtype & ROW != 0 && tgtype & TRUNCATE != 0 {
         return Err(error!(
@@ -302,7 +299,7 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             i16::MAX as i32
         ));
     }
-    let (_, snap) = cat.create_trigger(
+    let (trig, mut snap) = cat.create_trigger(
         ctx.xact,
         &NewTrigger {
             relid,
@@ -323,6 +320,129 @@ fn create_trigger(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateTrigStmt) -> Result<Ca
             ..Default::default()
         },
     )?;
+    if s.row && rel.relkind == b'p' {
+        let row = snap.trigger(trig).unwrap().clone();
+        snap = clone_to_partitions(ctx, snap, relid, &row, s.replace)?;
+    }
+    Ok(snap)
+}
+
+/// The partition-recursion part of `CreateTriggerFiringOn` and
+/// `CloneRowTriggersToPartition`: a copy of ROW trigger `t` of partitioned
+/// table `parent` on each of its partitions (recursively).
+fn clone_to_partitions(
+    ctx: &QueryCtx,
+    mut snap: CatalogSnapshot,
+    parent: Oid,
+    t: &PgTrigger,
+    replace: bool,
+) -> Result<CatalogSnapshot> {
+    for part in snap.inheritance_children(parent) {
+        snap = clone_to_partition(ctx, snap, parent, t, part, replace)?;
+    }
+    Ok(snap)
+}
+
+fn clone_to_partition(
+    ctx: &QueryCtx,
+    snap: CatalogSnapshot,
+    parent: Oid,
+    t: &PgTrigger,
+    part: Oid,
+    replace: bool,
+) -> Result<CatalogSnapshot> {
+    let map = crate::plan::inherit::translation(&snap, parent, part)?;
+    // The WHEN condition over the partition's columns.
+    let (qual, qual_deps) = match &t.tgqual {
+        Some(q) => {
+            let mut e = crate::nodes::read::string_to_node(q)?;
+            crate::nodes::read::map_vars(&mut e, 0, &mut |v, depth| {
+                let m = *map.get(v.varattno.checked_sub(1)? as usize)?;
+                (depth == 0 && v.varattno > 0 && m != v.varattno).then(|| {
+                    crate::nodes::Expr::Var(crate::nodes::Var {
+                        varattno: m,
+                        ..v.clone()
+                    })
+                })
+            });
+            let deps = crate::indexcmds::deps_of(&snap, part, &e)?
+                .into_iter()
+                .filter(|d| !(d.0 == PG_CLASS && d.1 == part && d.2 == 0))
+                .collect();
+            (Some(crate::nodes::out::node_to_string(&e)), deps)
+        }
+        None => (None, Vec::new()),
+    };
+    // UPDATE OF columns, by name
+    let attrs = (t.tgattr.iter())
+        .filter_map(|&a| {
+            let name = &snap.columns(parent).get(a as usize - 1)?.attname;
+            let c = snap.columns(part).iter().find(|c| &c.attname == name)?;
+            Some(c.attnum)
+        })
+        .collect();
+    let replace = match snap
+        .triggers(part)
+        .into_iter()
+        .find(|x| x.tgname == t.tgname)
+    {
+        Some(old) if replace => Some(old.oid),
+        Some(_) => {
+            return Err(err(
+                sqlstate::DUPLICATE_OBJECT,
+                "trigger \"%s\" for relation \"%s\" already exists",
+                errors::args![
+                    t.tgname.as_str(),
+                    snap.rel(part).map_or("", |r| r.relname.as_str())
+                ],
+            ));
+        }
+        None => None,
+    };
+    let (trig, mut snap) = snap.create_trigger(
+        ctx.xact,
+        &NewTrigger {
+            relid: part,
+            name: t.tgname.clone(),
+            funcoid: t.tgfoid,
+            tgtype: t.tgtype,
+            constrrelid: t.tgconstrrelid,
+            isconstraint: t.tgconstraint != 0,
+            deferrable: t.tgdeferrable,
+            initdeferred: t.tginitdeferred,
+            args: t.args(),
+            attrs,
+            qual,
+            qual_deps,
+            replace,
+            parent: t.oid,
+            enabled: t.tgenabled,
+            ..Default::default()
+        },
+    )?;
+    if snap.rel(part).is_some_and(|r| r.relkind == b'p') {
+        let row = snap.trigger(trig).unwrap().clone();
+        snap = clone_to_partitions(ctx, snap, part, &row, replace.is_some())?;
+    }
+    Ok(snap)
+}
+
+/// `CloneRowTriggersToPartition`: ATTACH PARTITION copies the parent's
+/// user ROW triggers (the foreign keys' internal ones are cloned with the
+/// constraints).
+pub(crate) fn clone_row_triggers(
+    ctx: &QueryCtx,
+    mut snap: CatalogSnapshot,
+    parent: Oid,
+    part: Oid,
+) -> Result<CatalogSnapshot> {
+    let rows: Vec<PgTrigger> = (snap.triggers(parent).into_iter())
+        .filter(|t| t.tgtype & ROW != 0 && !t.tgisinternal)
+        .cloned()
+        .collect();
+    for t in rows {
+        snap = clone_to_partition(ctx, snap, parent, &t, part, false)?;
+    }
     Ok(snap)
 }
 
@@ -641,6 +761,18 @@ fn drop_triggers(
                 &rel.relname,
             ));
         }
+        // a partition's copy goes with its parent trigger only
+        // (DEPENDENCY_PARTITION_PRI)
+        if t.tgparentid != 0 {
+            let m = |o: Oid| Arg::Msg(crate::typecmds::describe(cx, (PG_TRIGGER, o, 0)));
+            return Err(error!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop %s because %s requires it",
+                m(t.oid),
+                m(t.tgparentid)
+            )
+            .hint("You can drop %s instead.", vec![m(t.tgparentid)]));
+        }
         roots.push((PG_TRIGGER, t.oid, 0));
     }
     if roots.is_empty() {
@@ -688,6 +820,19 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
             rel.relname.as_str()
         ));
     };
+    if t.tgparentid != 0 {
+        let parent = cat.partition_parent(relid).unwrap_or(0);
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot rename trigger \"%s\" on table \"%s\"",
+            sub,
+            rel.relname.as_str()
+        )
+        .hint(
+            "Rename the trigger on the partitioned table \"%s\" instead.",
+            errors::args![cat.rel(parent).map_or("", |r| r.relname.as_str())],
+        ));
+    }
     if t.tgname == r.newname {
         return Ok(CatalogSnapshot::new(cat.db, cat.rows.clone()));
     }
@@ -699,7 +844,22 @@ fn rename_trigger(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<Catalo
             rel.relname.as_str()
         ));
     }
-    cat.rename_trigger(ctx.xact, t.oid, &r.newname)
+    let mut snap = cat.rename_trigger(ctx.xact, t.oid, &r.newname)?;
+    // a partitioned table's partitions: the copies (matched by tgparentid)
+    let mut todo = vec![(relid, t.oid)];
+    while let Some((rel, trig)) = todo.pop() {
+        for part in cat.inheritance_children(rel) {
+            if let Some(c) = cat
+                .triggers(part)
+                .into_iter()
+                .find(|c| c.tgparentid == trig)
+            {
+                snap = snap.rename_trigger(ctx.xact, c.oid, &r.newname)?;
+                todo.push((part, c.oid));
+            }
+        }
+    }
+    Ok(snap)
 }
 
 /// ALTER TABLE ENABLE/DISABLE TRIGGER (`EnableDisableTrigger`): `name`,
@@ -711,6 +871,7 @@ pub(crate) fn enable_disable(
     name: Option<&str>,
     fires: u8,
     skip_system: bool,
+    recurse: bool,
 ) -> Result<CatalogSnapshot> {
     let mut hit = Vec::new();
     for t in cat.triggers(relid) {
@@ -730,6 +891,19 @@ pub(crate) fn enable_disable(
             }
         }
         hit.push(t.oid);
+    }
+    // ROW triggers of a partitioned table: their copies on the partitions
+    // too (matched by tgparentid)
+    let mut i = 0;
+    while i < hit.len() {
+        let t = cat.trigger(hit[i]).unwrap();
+        if recurse && t.tgtype & ROW != 0 && cat.rel(t.tgrelid).is_some_and(|r| r.relkind == b'p') {
+            for part in cat.inheritance_children(t.tgrelid) {
+                let copies = cat.triggers(part).into_iter();
+                hit.extend(copies.filter(|c| c.tgparentid == t.oid).map(|c| c.oid));
+            }
+        }
+        i += 1;
     }
     if let Some(n) = name
         && hit.is_empty()
@@ -779,6 +953,9 @@ pub(crate) struct RelTriggers {
     keep: Vec<usize>,
     cols: Vec<SpiColumn>,
     trigs: Vec<Trig>,
+    /// A partition's constraint, for what its inherited BEFORE ROW
+    /// triggers change (`ExecBRInsertTriggers`).
+    part_check: Option<ExprState>,
 }
 
 impl RelTriggers {
@@ -828,12 +1005,17 @@ impl RelTriggers {
                 typmod: attrs[i].atttypmod,
             })
             .collect();
+        let part_check = match rel.relispartition && trigs.iter().any(|t| t.row.tgparentid != 0) {
+            true => crate::partition::partition_check(cat, relid).ok().flatten(),
+            false => None,
+        };
         Ok(Some(Rc::new(RelTriggers {
             rel,
             natts,
             keep,
             cols,
             trigs,
+            part_check,
         })))
     }
 
@@ -1058,6 +1240,30 @@ impl RelTriggers {
                 None => return Ok(false),
                 Some(r) => {
                     if let Some(n) = &mut new {
+                        // After a partition's row goes through a trigger
+                        // it must still fit the partition.
+                        if timing == BEFORE
+                            && event == INSERT
+                            && t.row.tgparentid != 0
+                            && **n != r
+                            && let Some(pc) = &self.part_check
+                            && !pc.eval(&r, cx, None)?.is_none_or(|v| v.as_bool())
+                        {
+                            let cat = cx.io.cat;
+                            return Err(error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported"
+                            )
+                            .detail(
+                                "Before executing trigger \"%s\", the row was to be in partition \"%s.%s\".",
+                                errors::args![
+                                    t.row.tgname.as_str(),
+                                    cat.namespace(self.rel.relnamespace)
+                                        .map_or("", |n| n.nspname.as_str()),
+                                    self.rel.relname.as_str()
+                                ],
+                            ));
+                        }
                         **n = r;
                         // a trigger's change to a generated column doesn't
                         // reach the next one
@@ -1214,15 +1420,17 @@ pub(crate) struct TransTables {
 
 /// The AFTER trigger events of one statement, fired when it ends
 /// (`AfterTriggerEndQuery`), in the order they were queued.
-#[derive(Default)]
-pub(crate) struct AfterQueue(Vec<AfterEvent>, Trans);
+/// A handle: clones share the queue (a WITH query's ModifyTable queues
+/// into the statement's).
+#[derive(Default, Clone)]
+pub(crate) struct AfterQueue(Rc<std::cell::RefCell<Vec<AfterEvent>>>, Trans);
 
 /// A statement's transition tables, by (table, event).
 type Trans = Rc<std::cell::RefCell<Vec<((Oid, i16), Rc<TransTables>)>>>;
 
 impl AfterQueue {
     /// The transition tables of `rel`'s `event` rows.
-    fn trans_for(&mut self, rel: Oid, event: i16) -> Rc<TransTables> {
+    fn trans_for(&self, rel: Oid, event: i16) -> Rc<TransTables> {
         let key = (rel, event & (INSERT | UPDATE | DELETE));
         let mut all = self.1.borrow_mut();
         if let Some(t) = all.iter().find(|t| t.0 == key && !t.1.closed.get()) {
@@ -1233,18 +1441,34 @@ impl AfterQueue {
         t
     }
 
+    /// The statement-level events, taken out of the queue.
+    pub(crate) fn take_statement_events(&self) -> Vec<AfterEvent> {
+        let mut all = self.0.borrow_mut();
+        let (stmt, row) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|e| e.event & ROW == 0);
+        *all = row;
+        stmt
+    }
+
+    /// All the events, taken out of the queue.
+    pub(crate) fn take_events(&self) -> Vec<AfterEvent> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+
+    /// Queue `events` (a statement's set replaces its earlier one).
+    pub(crate) fn push_events(&self, events: Vec<AfterEvent>) {
+        let mut all = self.0.borrow_mut();
+        for e in events {
+            all.retain(|x| !x.superseded_by(&e));
+            all.push(e);
+        }
+    }
+
     /// An empty queue over the same transition tables (the events a
     /// cascaded statement or a WITH query queues, for the same query).
     pub(crate) fn share(&self) -> AfterQueue {
-        AfterQueue(Vec::new(), self.1.clone())
-    }
-
-    /// Queue `other`'s events after these (the same query's).
-    pub(crate) fn append(&mut self, other: AfterQueue) {
-        for e in other.0 {
-            self.0.retain(|x| !x.superseded_by(&e));
-            self.0.push(e);
-        }
+        AfterQueue(Default::default(), self.1.clone())
     }
 
     /// The transition-table half of `AfterTriggerSaveEvent`: keep a row
@@ -1324,8 +1548,9 @@ impl AfterQueue {
                     continue;
                 }
             }
-            self.0.retain(|x| !x.superseded_by(&ev));
-            self.0.push(ev);
+            let mut events = self.0.borrow_mut();
+            events.retain(|x| !x.superseded_by(&ev));
+            events.push(ev);
         }
         Ok(())
     }
@@ -1334,11 +1559,12 @@ impl AfterQueue {
     /// triggers' statements queued, until none are left.
     pub(crate) fn fire(self, cx: &ExecCx) -> Result<()> {
         let trans = self.1;
-        let mut q: std::collections::VecDeque<AfterEvent> = self.0.into();
+        let mut q: std::collections::VecDeque<AfterEvent> =
+            std::mem::take(&mut *self.0.borrow_mut()).into();
         while let Some(e) = q.pop_front() {
             let t = &e.rt.trigs[e.trig];
             if let Some(f) = t.ri {
-                let mut spill = AfterQueue(Vec::new(), trans.clone());
+                let mut spill = AfterQueue(Default::default(), trans.clone());
                 let t0 = std::time::Instant::now();
                 crate::ri_triggers::fire(
                     cx,
@@ -1349,7 +1575,7 @@ impl AfterQueue {
                     &mut spill,
                 )?;
                 cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
-                for n in spill.0 {
+                for n in std::mem::take(&mut *spill.0.borrow_mut()) {
                     q.retain(|x| !x.superseded_by(&n));
                     q.push_back(n);
                 }
@@ -1391,7 +1617,7 @@ pub(crate) fn fire_deferred(cx: &ExecCx, all: bool) -> Result<()> {
         // ROLLBACK TO catches it they are due again (stock un-marks the
         // events fired in the failed subtransaction).
         let back: Vec<AfterEvent> = due.clone();
-        if let Err(e) = AfterQueue(due, Trans::default()).fire(cx) {
+        if let Err(e) = AfterQueue(Rc::new(due.into()), Trans::default()).fire(cx) {
             let mut d = deferred_state(env.session, cx.xact);
             let rest = std::mem::replace(&mut d.events, back);
             d.events.extend(rest);

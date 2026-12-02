@@ -77,6 +77,9 @@ pub struct CteState {
     node: Option<Node>,
     rows: Vec<Row>,
     done: bool,
+    /// A data-modifying WITH query's statement-level AFTER events, queued
+    /// once its reader is done with it.
+    pending: Vec<crate::trigger::AfterEvent>,
 }
 
 impl<'a> ExecCx<'a> {
@@ -125,18 +128,46 @@ impl<'a> ExecCx<'a> {
         }
         // (a WITH query of a SELECT, or one nested in another, fires its
         // AFTER triggers when it is done)
-        let queue = self.cte_after.borrow_mut().take();
-        let (_, rows) = match queue {
-            Some(mut q) => {
-                let r = modify::run_into(self, &self.cte_plans[id], &mut q);
-                *self.cte_after.borrow_mut() = Some(q);
-                r?
+        let queue = self.cte_after.borrow().clone();
+        let (rows, pending) = match queue {
+            Some(main) => {
+                // its row events queue now, its statement events when
+                // its reader has all the rows
+                let mut q = main.share();
+                let (_, rows) = modify::run_into(self, &self.cte_plans[id], &mut q)?;
+                let stmt = q.take_statement_events();
+                main.push_events(q.take_events());
+                (rows, stmt)
             }
-            None => modify::run(self, &self.cte_plans[id])?,
+            None => (modify::run(self, &self.cte_plans[id])?.1, Vec::new()),
         };
         let mut st = self.ctes[id].borrow_mut();
         st.rows = rows;
+        st.pending = pending;
         st.done = true;
+        Ok(())
+    }
+
+    /// Queue the statement-level AFTER events data-modifying WITH query
+    /// `id` has held back.
+    fn flush_cte_events(&self, id: usize) {
+        let pending = std::mem::take(&mut self.ctes[id].borrow_mut().pending);
+        if !pending.is_empty()
+            && let Some(q) = self.cte_after.borrow().as_ref()
+        {
+            q.push_events(pending);
+        }
+    }
+
+    /// The data-modifying WITH items nothing read, run after the
+    /// statement's own rows (`ExecPostprocessPlan`).
+    pub(crate) fn finish_modify_ctes(&self) -> Result<()> {
+        for (id, p) in self.cte_plans.iter().enumerate() {
+            if let Plan::ModifyTable { .. } = p {
+                self.run_modify_cte(id)?;
+                self.flush_cte_events(id);
+            }
+        }
         Ok(())
     }
 
@@ -161,6 +192,8 @@ impl<'a> ExecCx<'a> {
                 return Ok(Some(r.clone()));
             }
             if st.done {
+                drop(st);
+                self.flush_cte_events(id);
                 return Ok(None);
             }
             if let Plan::ModifyTable { .. } = &self.cte_plans[id] {

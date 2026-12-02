@@ -47,6 +47,11 @@ pub struct NewTrigger {
     pub internal_for: Oid,
     /// `tgconstrindid` (the index a foreign key uses).
     pub constrindid: Oid,
+    /// A partition's copy of this partitioned table's trigger
+    /// (`tgparentid`, with the PARTITION dependencies).
+    pub parent: Oid,
+    /// `tgenabled` (0: 'O').
+    pub enabled: u8,
 }
 
 impl CatalogSnapshot {
@@ -105,11 +110,14 @@ impl CatalogSnapshot {
         rows.trigger.push(w.insert_row::<PgTrigger>(vec![
             ("oid", oid(trig)),
             ("tgrelid", oid(t.relid)),
-            ("tgparentid", oid(0)),
+            ("tgparentid", oid(t.parent)),
             ("tgname", name(&tgname)),
             ("tgfoid", oid(t.funcoid)),
             ("tgtype", int2(t.tgtype)),
-            ("tgenabled", ch(b'O')),
+            (
+                "tgenabled",
+                ch(if t.enabled == 0 { b'O' } else { t.enabled }),
+            ),
             ("tgisinternal", boolean(internal)),
             ("tgconstrrelid", oid(t.constrrelid)),
             ("tgconstrindid", oid(t.constrindid)),
@@ -148,6 +156,10 @@ impl CatalogSnapshot {
             if con != 0 {
                 w.depend((PG_CONSTRAINT, con, 0), me, b'i')?;
             }
+            if t.parent != 0 {
+                w.depend(me, (PG_TRIGGER, t.parent, 0), b'P')?;
+                w.depend(me, (PG_CLASS, t.relid, 0), b'S')?;
+            }
         }
         for &a in &t.attrs {
             w.depend(me, (PG_CLASS, t.relid, a as i32), b'n')?;
@@ -171,6 +183,27 @@ impl CatalogSnapshot {
         let new =
             self.update::<PgTrigger>(x, |r| r.oid == trig, |_, e| e.set("tgname", name(newname)))?;
         swap_in(&mut rows.trigger, new, |r| r.oid);
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `TriggerSetParentTrigger(.., InvalidOid, ..)` (DETACH PARTITION): the
+    /// partition's copies `trigs` are its own triggers again.
+    pub fn detach_triggers(&self, x: &Transaction, trigs: &[Oid]) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        let new = self.update::<PgTrigger>(
+            x,
+            |r| trigs.contains(&r.oid),
+            |_, e| e.set("tgparentid", oid(0)),
+        )?;
+        swap_in(&mut rows.trigger, new, |r| r.oid);
+        let o = |v: &[Option<Datum>], i: usize| v[i].as_ref().map_or(0, |d| d.as_oid());
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            o(v, 0) == PG_TRIGGER
+                && trigs.contains(&o(v, 1))
+                && v[6]
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.as_char(), b'P' | b'S'))
+        })?;
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

@@ -2695,10 +2695,16 @@ fn triggers2() {
         eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
         return;
     };
-    let scripts = [(
-        "trigger_transition.sql",
-        include_str!("sql/trigger_transition.sql"),
-    )];
+    let scripts = [
+        (
+            "trigger_transition.sql",
+            include_str!("sql/trigger_transition.sql"),
+        ),
+        (
+            "trigger_partitioned.sql",
+            include_str!("sql/trigger_partitioned.sql"),
+        ),
+    ];
     for (name, text) in scripts {
         let script = difftest::split::split(text);
         for extended in [false, true] {

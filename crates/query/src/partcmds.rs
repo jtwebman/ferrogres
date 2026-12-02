@@ -102,6 +102,7 @@ pub(crate) fn define_partitioning(
             }
             snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
         }
+        snap = crate::trigger::clone_row_triggers(ctx, snap, parent, relid)?;
     }
     Ok(snap)
 }
@@ -715,6 +716,7 @@ pub(crate) fn attach_partition(
     for i in idxs {
         snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
     }
+    snap = crate::trigger::clone_row_triggers(ctx, snap, parent, child)?;
     // The new partition's rows must fit (QueuePartitionConstraintValidation),
     // and the default partition's must not now belong here.
     let bound_qual = part::qual_from_bound(&snap, parent, &key, &spec)?;
@@ -777,6 +779,22 @@ pub(crate) fn detach_partition(
         .collect();
     for i in attached {
         snap = snap.detach_index(x, i)?;
+        x.command_counter_increment()?;
+    }
+    // The triggers copied from the parent's go (DropClonedTriggersFromPartition).
+    let copies: Vec<Oid> = (cat.triggers(child).into_iter())
+        .filter(|t| t.tgparentid != 0 && t.tgconstrrelid == 0)
+        .map(|t| t.oid)
+        .collect();
+    if !copies.is_empty() {
+        snap = snap.detach_triggers(x, &copies)?;
+        x.command_counter_increment()?;
+        let roots: Vec<_> = copies
+            .iter()
+            .map(|&t| (catalog::PG_TRIGGER, t, 0))
+            .collect();
+        let sub = sub_cx(cx, &snap);
+        snap = crate::typecmds::perform_deletion(&sub, ctx, &roots, false, &mut Vec::new())?;
         x.command_counter_increment()?;
     }
     Ok(snap)
