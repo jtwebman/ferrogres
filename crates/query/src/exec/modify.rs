@@ -816,7 +816,7 @@ pub(crate) fn run_into(
     // Columns given new values, whose Datums must be in storage format,
     // and the columns UPDATE's SET names (for UPDATE OF triggers): those
     // the analyzer filled in as plain copies have no location.
-    let (assigned, updated): (Vec<bool>, Vec<bool>) = match (operation, &**child) {
+    let (assigned, mut updated): (Vec<bool>, Vec<bool>) = match (operation, &**child) {
         (CmdType::Insert, _) => {
             let a: Vec<bool> = attrs.iter().map(|a| attnums.contains(&a.attnum)).collect();
             (a.clone(), a)
@@ -824,6 +824,22 @@ pub(crate) fn run_into(
         (CmdType::Update, Plan::Result { tlist, .. }) => update_columns(attrs, *rti, tlist),
         _ => (vec![false; attrs.len()], vec![false; attrs.len()]),
     };
+    // A stored generated column counts as updated when a column it uses is
+    // (ExecGetExtraUpdatedCols), so UPDATE OF triggers on it fire.
+    if *operation == CmdType::Update {
+        let named = updated.clone();
+        for (i, a) in attrs.iter().enumerate() {
+            if a.attgenerated == b's'
+                && let Some(d) = cx.io.cat.attrdef(a.attrelid, a.attnum)
+                && let Ok(e) = crate::nodes::read::string_to_node(&d.adbin)
+                && e.vars()
+                    .iter()
+                    .any(|v| v.varattno > 0 && named.get(v.varattno as usize - 1) == Some(&true))
+            {
+                updated[i] = true;
+            }
+        }
+    }
     let conflict = match on_conflict {
         Some(oc) if *operation == CmdType::Insert && !partitioned => {
             Some(conflict_target(cx, oc, &main, *rti)?)

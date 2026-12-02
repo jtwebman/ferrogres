@@ -1202,7 +1202,7 @@ pub(crate) fn create_serial_table(
                             .attribute_by_name(pid, &col.colname)
                             .is_some_and(|a| a.attgenerated != 0)
                         {
-                            notices.push(report!(
+                            ctx.session.notices.borrow_mut().push(report!(
                                 Notice,
                                 sqlstate::SUCCESSFUL_COMPLETION,
                                 "merging column \"%s\" with inherited definition",

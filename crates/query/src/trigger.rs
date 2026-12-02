@@ -1025,6 +1025,18 @@ impl RelTriggers {
                 Some(r) => {
                     if let Some(n) = &mut new {
                         **n = r;
+                        // a trigger's change to a generated column doesn't
+                        // reach the next one
+                        if timing == BEFORE {
+                            for (v, a) in n.iter_mut().zip(cx.io.cat.columns(self.rel.oid)) {
+                                // (stored ones only keep it on INSERT)
+                                if a.attgenerated == b'v'
+                                    || (a.attgenerated != 0 && event == UPDATE)
+                                {
+                                    *v = None;
+                                }
+                            }
+                        }
                     }
                 }
             }
