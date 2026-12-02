@@ -811,12 +811,12 @@ pub(super) fn prep_access_method(
     ctx: &QueryCtx,
     rel: &catalog::PgClass,
     amname: Option<&str>,
-) -> Result<()> {
+) -> Result<Oid> {
     let cat = cx.cat;
     let default;
     let name = match amname {
         Some(n) => n,
-        None if rel.relkind == b'p' => return Ok(()),
+        None if rel.relkind == b'p' => return Ok(0),
         None => {
             default = ctx
                 .guc
@@ -838,10 +838,10 @@ pub(super) fn prep_access_method(
             "access method \"%s\" is not of type %s", &am.amname, "TABLE"
         ));
     }
-    if rel.relam != am.oid {
+    if rel.relam != am.oid && rel.relkind != b'p' {
         return Err(not_supported("changing the access method of a relation"));
     }
-    Ok(())
+    Ok(am.oid)
 }
 
 /// `ATPrepSetTableSpace`: the tablespace (0: the database's default).
@@ -922,7 +922,7 @@ pub(super) fn prep_persistence(
             continue;
         }
         let Some(o) = cat.rel(other) else { continue };
-        if (o.relpersistence == b'p') != to_logged {
+        if (o.relpersistence == b'p') == to_logged {
             continue;
         }
         let mut e = if to_logged {

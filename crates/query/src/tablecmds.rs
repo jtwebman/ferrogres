@@ -343,6 +343,8 @@ enum Work<'a> {
     ClusterOn(Option<&'a str>),
     AddOf(&'a ast::TypeName),
     DropOf,
+    /// A partitioned table's `relam` (catalog only).
+    SetAccessMethod(Oid),
     /// SET LOGGED (`b'p'`) or SET UNLOGGED (`b'u'`).
     SetPersistence(u8),
     Nothing,
@@ -587,6 +589,12 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ADD COLUMN"));
                 };
+                if rel.reloftype != 0 && !recursing {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot add column to typed table"
+                    ));
+                }
                 if rel.relispartition && !recursing {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
@@ -687,6 +695,12 @@ fn alter_table_rec(
                 },
             ),
             T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
+            T::DropColumn if rel.reloftype != 0 && !recursing => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot drop column from typed table"
+                ));
+            }
             T::DropColumn => (
                 DROP,
                 Work::DropColumn {
@@ -699,6 +713,13 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ALTER COLUMN TYPE"));
                 };
+                if rel.reloftype != 0 && !recursing {
+                    let e = error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot alter column type of typed table"
+                    );
+                    return Err(ps.pos(e, def.location));
+                }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
                 if !recursing
                     && cat
@@ -809,8 +830,12 @@ fn alter_table_rec(
                 }
             }
             T::SetAccessMethod => {
-                altertable::prep_access_method(cx, ctx, &rel, cmd.name.as_deref())?;
-                (MISC, Work::Nothing)
+                let am = altertable::prep_access_method(cx, ctx, &rel, cmd.name.as_deref())?;
+                if rel.relam == am {
+                    (MISC, Work::Nothing)
+                } else {
+                    (MISC, Work::SetAccessMethod(am))
+                }
             }
             T::SetTableSpace => {
                 let spc = altertable::prep_tablespace(cx, ctx, col)?;
@@ -1689,6 +1714,9 @@ fn exec_cmd<'a>(
         Work::ClusterOn(n) => altertable::cluster_on(ctx, tab, n)?,
         Work::AddOf(t) => altertable::add_of(cx, ctx, tab, t)?,
         Work::DropOf => altertable::drop_of(ctx, tab)?,
+        Work::SetAccessMethod(am) => {
+            tab.cur = tab.cur.set_relam(ctx.xact, relid, am)?;
+        }
         Work::SetPersistence(p) => altertable::set_persistence(ctx, tab, p)?,
         Work::Nothing => {}
         Work::ValidateConstraint(name) => {
@@ -1967,6 +1995,12 @@ fn rename_att(
     expected_parents: i16,
 ) -> Result<CatalogSnapshot> {
     let rel = cat.rel(relid).unwrap();
+    if rel.reloftype != 0 && expected_parents == 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot rename column of typed table"
+        ));
+    }
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rel.relname));
     }

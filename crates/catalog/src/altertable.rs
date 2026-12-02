@@ -157,6 +157,14 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
+    /// `relam` of a relation without storage (ATExecSetAccessMethodNoStorage;
+    /// the access methods we have are pinned, so no dependency changes).
+    pub fn set_relam(&self, x: &Transaction, relid: Oid, am: Oid) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| e.set("relam", oid(am)))?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// `reloftype` of a table (OF type / NOT OF): the dependency on the
     /// composite type comes or goes with it.
     pub fn set_reloftype(&self, x: &Transaction, relid: Oid, typ: Oid) -> Result<CatalogSnapshot> {
