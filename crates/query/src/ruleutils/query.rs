@@ -182,9 +182,8 @@ impl<'a, 'b> Dp<'a, 'b> {
                     .to_string(),
             ),
         };
-        let mut need_prefix = self.varprefix
-            || attname.is_none()
-            || v.varreturningtype != ReturningType::Default;
+        let mut need_prefix =
+            self.varprefix || attname.is_none() || v.varreturningtype != ReturningType::Default;
         if self.var_in_order_by
             && !self.in_group_by
             && !need_prefix

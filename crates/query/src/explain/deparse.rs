@@ -812,6 +812,18 @@ impl<'a> Ex<'a> {
                     self.coercion(buf, &r.arg, r.resulttype, r.resulttypmod, ctx, lvl, prefix);
                 }
             }
+            // `old.*` / `new.*`
+            Expr::Returning(r)
+                if let Expr::Row(row) = &r.retexpr
+                    && let Some(Expr::Var(v)) = row.args.first()
+                    && v.varreturningtype != ReturningType::Default =>
+            {
+                let v = Var {
+                    varattno: 0,
+                    ..v.clone()
+                };
+                self.var(buf, &v, ctx, lvl, prefix);
+            }
             Expr::Returning(r) => self.expr(buf, &r.retexpr, ctx, lvl, prefix, showimplicit),
             Expr::Collate(c) => {
                 buf.push('(');

@@ -363,7 +363,7 @@ fn node(s: &mut Out, e: &Expr) {
                 b(r.retold)
             );
             node(s, &r.retexpr);
-            s.push_str("}");
+            s.push('}');
         }
         Expr::Collate(c) => {
             s.push_str("{COLLATEEXPR :arg ");
@@ -1443,7 +1443,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
     } else {
         for (f, a) in [
-            (" :override 0 :onConflict <> :returningOldAlias ", &q.returning_old_alias),
+            (
+                " :override 0 :onConflict <> :returningOldAlias ",
+                &q.returning_old_alias,
+            ),
             (" :returningNewAlias ", &q.returning_new_alias),
         ] {
             s.push_str(f);

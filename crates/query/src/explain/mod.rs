@@ -700,12 +700,10 @@ impl<'a> Ex<'a> {
             names: HashMap::new(),
             ret_alias: match &p.plan {
                 Plan::ModifyTable {
-                    returning_old_alias,
-                    returning_new_alias,
-                    ..
+                    returning_aliases, ..
                 } => [
-                    returning_old_alias.clone().unwrap_or_else(|| "old".into()),
-                    returning_new_alias.clone().unwrap_or_else(|| "new".into()),
+                    returning_aliases[0].clone().unwrap_or_else(|| "old".into()),
+                    returning_aliases[1].clone().unwrap_or_else(|| "new".into()),
                 ],
                 _ => ["old".into(), "new".into()],
             },
@@ -1531,8 +1529,14 @@ impl<'a> Ex<'a> {
                 .map(|e| self.deparse_top(e, ctx, l, prefix))
                 .collect(),
             // the RETURNING list
-            None if let Plan::ModifyTable { returning, .. } = sh.p => {
-                let prefix = prefix || self.opts.verbose;
+            None if let Plan::ModifyTable {
+                returning,
+                operation,
+                ..
+            } = sh.p =>
+            {
+                // (stock names the table of an INSERT's columns always)
+                let prefix = prefix || *operation == CmdType::Insert;
                 (returning.iter())
                     .map(|e| self.deparse_top(e, sh.p, sh.lvl, prefix))
                     .collect()

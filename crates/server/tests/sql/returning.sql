@@ -501,3 +501,40 @@ UPDATE prep_v2 SET b = 'w' RETURNING old.ub, new.ub, old.*, new.*;
 DROP VIEW prep_v2;
 DROP VIEW prep_v;
 DROP TABLE prep;
+
+-- rules and views stacked: OLD and NEW through each level
+CREATE TABLE rb (a int PRIMARY KEY, b text);
+CREATE VIEW rb1 AS SELECT b AS bb, a AS aa FROM rb;
+CREATE VIEW rb2 AS SELECT aa AS aaa, bb AS bbb, upper(bb) AS ub FROM rb1;
+CREATE RULE rb1_ins AS ON INSERT TO rb1
+  DO INSTEAD INSERT INTO rb VALUES (NEW.aa, NEW.bb) RETURNING b, a;
+CREATE RULE rb1_upd AS ON UPDATE TO rb1
+  DO INSTEAD UPDATE rb SET b = NEW.bb WHERE a = OLD.aa RETURNING b, a;
+CREATE RULE rb1_del AS ON DELETE TO rb1
+  DO INSTEAD DELETE FROM rb WHERE a = OLD.aa RETURNING b, a;
+INSERT INTO rb2 (aaa, bbb) VALUES (3, 'Row 3') RETURNING old.*, new.*, old, new;
+UPDATE rb2 SET bbb = 'R3' WHERE aaa = 3 RETURNING old.*, new.*;
+UPDATE rb2 SET bbb = 'Row three' WHERE aaa = 3 RETURNING old.*, new.*, old.ub, new.bbb;
+DELETE FROM rb2 WHERE aaa = 3 RETURNING old.*, new.*, old.ub IS NULL, new IS NULL;
+SELECT * FROM rb2;
+DROP RULE rb1_upd ON rb1;
+CREATE RULE rb1_upd AS ON UPDATE TO rb1
+  DO INSTEAD UPDATE rb SET b = NEW.bb WHERE a = OLD.aa RETURNING b || '!', a;
+INSERT INTO rb VALUES (4, 'four');
+UPDATE rb1 SET bb = 'IV' WHERE aa = 4 RETURNING old.*, new.*, old.bb || new.bb;
+DROP VIEW rb2;
+DROP VIEW rb1;
+DROP TABLE rb;
+
+-- rule actions' own NEW in RETURNING (ON UPDATE/DELETE rules returning NEW or
+-- OLD columns they don't write need RETURNING of other tables' columns)
+CREATE TABLE rr (a int PRIMARY KEY, b text);
+CREATE VIEW rrv AS SELECT a, b FROM rr;
+CREATE RULE rrv_i AS ON INSERT TO rrv DO INSTEAD
+  INSERT INTO rr VALUES (NEW.a, NEW.b) RETURNING NEW.*;
+INSERT INTO rrv VALUES (1, 'x') RETURNING *;
+INSERT INTO rrv VALUES (2, 'y') RETURNING old.*, new.*;
+UPDATE rrv SET b = 'z' WHERE a = 1 RETURNING old.*, new.*;
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename LIKE 'rrv_%' ORDER BY rulename;
+DROP VIEW rrv;
+DROP TABLE rr;

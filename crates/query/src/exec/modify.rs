@@ -1064,7 +1064,9 @@ pub(crate) fn run_into(
             let mut ext = Row::new();
             if mt.want_old {
                 let new = (*operation != CmdType::Delete).then_some((&r[..], Some(tid), toid));
-                let old = old.as_ref().map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                let old = old
+                    .as_ref()
+                    .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
                 push_old_new(&mut ext, attrs.len(), old, new);
             }
             r.push(Some(tid_datum(tid)));
@@ -1246,7 +1248,9 @@ fn run_merge(
                 r.extend(input.iter().cloned());
                 if mt.want_old {
                     let old = mt.old.take();
-                    let old = old.as_ref().map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
+                    let old = old
+                        .as_ref()
+                        .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
                     let new = (op != CmdType::Delete).then_some((&r[..natts], Some(tid), toid));
                     let mut ext = Row::new();
                     push_old_new(&mut ext, natts, old, new);

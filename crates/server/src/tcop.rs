@@ -413,6 +413,7 @@ impl Session {
     /// produces it (printtup.c `printtup`; pqcomm.c flushes when its 8kB
     /// buffer fills). A failed send stops the statement.
     /// `desc`: the RowDescription still to send before the first row.
+    #[allow(clippy::too_many_arguments)]
     fn stream_plan(
         &mut self,
         p: &query::Prepared,
@@ -433,7 +434,7 @@ impl Session {
     /// [`Self::stream_plan`] of the rows `run` hands its sink (a fresh
     /// run, or a resumed portal's next rows); `run` returns the command
     /// tag and the WARNINGs not sent yet.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn stream_rows(
         &mut self,
         p: &query::Prepared,
@@ -651,7 +652,8 @@ impl Session {
                     row_description(cols, &[]).encode(out);
                     described = true;
                 }
-                self.stream_plan(&p, &[], &[], !described, false, out, io)?.0
+                self.stream_plan(&p, &[], &[], !described, false, out, io)?
+                    .0
             } else if let Stmt::Copy(c) = &raw.stmt {
                 self.copy_stmt(sql, c, out, io)?
             } else {

@@ -12,9 +12,9 @@ INSERT INTO rw_view15 (a) VALUES (3) ON CONFLICT (a) DO UPDATE set upper = 'blar
 SELECT * FROM rw_view15;
 INSERT INTO rw_view15 (a) VALUES (3)
   ON CONFLICT (a) DO UPDATE SET a = excluded.a WHERE excluded.upper = 'UNSPECIFIED'
-  RETURNING *;
+  RETURNING old, new;
 INSERT INTO rw_view15 (a) VALUES (3)
-  ON CONFLICT (a) DO SELECT WHERE excluded.upper = 'UNSPECIFIED' RETURNING *;
+  ON CONFLICT (a) DO SELECT WHERE excluded.upper = 'UNSPECIFIED' RETURNING old, new;
 
 SELECT * FROM rw_view15;
 DROP VIEW rw_view15;

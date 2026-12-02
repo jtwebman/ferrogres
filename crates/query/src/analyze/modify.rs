@@ -371,7 +371,10 @@ impl ParseState<'_> {
         self.resolve_target_list_unknowns(&mut list)?;
         for te in &list {
             if let Some(v) = (te.expr.vars().into_iter())
-                .find(|v| v.varno != rti && kind != super::ExprKind::MergeReturning)
+                // (a rule action's OLD and NEW are replaced when it fires)
+                .find(|v| {
+                    v.varno != rti && kind != super::ExprKind::MergeReturning && !self.rule_action
+                })
             {
                 return Err(self.pos(
                     not_supported("RETURNING of other tables' columns"),

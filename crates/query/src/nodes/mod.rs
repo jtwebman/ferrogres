@@ -2131,8 +2131,7 @@ pub enum Plan {
         /// The views' check options, over the written row as `rti`.
         wcos: Vec<WithCheckOption>,
         /// What OLD and NEW are called in `returning` (EXPLAIN).
-        returning_old_alias: Option<String>,
-        returning_new_alias: Option<String>,
+        returning_aliases: Box<[Option<String>; 2]>,
     },
 }
 

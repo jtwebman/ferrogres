@@ -569,7 +569,7 @@ fn validate_domain(
                     vartypmod: -1,
                     varcollid: 0,
                     varlevelsup: 0,
-            varreturningtype: Default::default(),
+                    varreturningtype: Default::default(),
                     location: Loc(-1),
                 };
                 match &expr {
