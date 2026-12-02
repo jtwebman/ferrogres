@@ -855,6 +855,9 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         // strncmp of NUL-padded names (index keys are cstrings: name_ops' opckeytype)
         "btnamecmp" => f2!(|x: &[u8], y: &[u8]| memcmp(name_str(x), name_str(y))),
+        // GIN compare procs (support 1) of jsonb_ops and tsvector_ops
+        "gin_compare_jsonb" => f2!(memcmp),
+        "gin_cmp_tslexeme" => f2!(|x: &[u8], y: &[u8]| crate::tsearch::ts_compare_string(x, y, false)),
     }
 
     // geometric types: geo_ops.c (geo.rs); prosrc = Rust name. The

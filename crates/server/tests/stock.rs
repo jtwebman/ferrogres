@@ -2272,6 +2272,33 @@ fn indexscan() {
     assert!(sum.statements > 120, "{sum:?}");
 }
 
+/// `sql/gin.sql` (P4-1: GIN indexes for array_ops, jsonb_ops,
+/// jsonb_path_ops, tsvector_ops and gin_trgm_ops; plans with and without
+/// costs, and results) through `difftest`: zero differences.
+#[test]
+fn gin() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/gin.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "gin.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 100, "{sum:?}");
+}
+
 /// `sql/hashjoin.sql` (P1-26 slice 1: joins chosen by cost among nested
 /// loops and hash joins; plans with and without costs, and results)
 /// through `difftest`, simple protocol: zero differences.

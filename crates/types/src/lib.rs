@@ -52,6 +52,7 @@ mod float;
 mod floatmath;
 pub mod formatting;
 pub mod geo;
+pub mod gin;
 pub mod hashfn;
 mod int;
 pub mod json;

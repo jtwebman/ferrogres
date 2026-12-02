@@ -376,8 +376,197 @@ pub fn guc_fn(symbol: &str) -> Option<(&'static str, f64, ThresholdFn)> {
 /// `set_limit`'s GUC and boot value.
 pub const SET_LIMIT_GUC: (&str, f64) = ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY);
 
+// --- GIN support (trgm_gin.c) ---
+
+const SIMILARITY_STRATEGY: u16 = 1;
+const LIKE_STRATEGY: u16 = 3;
+const ILIKE_STRATEGY: u16 = 4;
+const REGEXP_STRATEGY: u16 = 5;
+const REGEXP_ICASE_STRATEGY: u16 = 6;
+const WORD_SIMILARITY_STRATEGY: u16 = 7;
+const STRICT_WORD_SIMILARITY_STRATEGY: u16 = 9;
+const EQUAL_STRATEGY: u16 = 11;
+
+/// `trgm2int`.
+fn trgm2int(t: &Trgm) -> i32 {
+    ((t[0] as u8 as u32) << 16 | (t[1] as u8 as u32) << 8 | t[2] as u8 as u32) as i32
+}
+
+fn is_wildcard(b: u8) -> bool {
+    b == b'_' || b == b'%'
+}
+
+/// `get_wildcard_part`: the next blank-padded word of a LIKE pattern (no
+/// padding next to a wildcard) and where to go on from.
+fn wildcard_part(s: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let (mut leading, mut trailing, mut esc) = (false, false, false);
+    let mut b = start;
+    while b < s.len() {
+        let clen = mblen(&s[b..]);
+        if esc {
+            if is_word(s[b]) {
+                break;
+            }
+            esc = false;
+            leading = false;
+        } else if s[b] == b'\\' {
+            esc = true;
+        } else if is_wildcard(s[b]) {
+            leading = true;
+        } else if is_word(s[b]) {
+            break;
+        } else {
+            leading = false;
+        }
+        b += clen;
+    }
+    if b >= s.len() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if !leading {
+        buf.extend_from_slice(&[b' '; LPADDING]);
+    }
+    let mut e = b;
+    while e < s.len() {
+        let clen = mblen(&s[e..]);
+        if esc {
+            if is_word(s[e]) {
+                buf.extend_from_slice(&s[e..e + clen]);
+            } else {
+                e -= 1;
+                break;
+            }
+            esc = false;
+        } else if s[e] == b'\\' {
+            esc = true;
+        } else if is_wildcard(s[e]) {
+            trailing = true;
+            break;
+        } else if is_word(s[e]) {
+            buf.extend_from_slice(&s[e..e + clen]);
+        } else {
+            break;
+        }
+        e += clen;
+    }
+    if !trailing {
+        buf.push(b' ');
+    }
+    Some((buf, e))
+}
+
+/// `generate_wildcard_trgm`: the trigrams every match of a LIKE pattern
+/// has, sorted and unique.
+fn wildcard_trgm(s: &[u8]) -> Vec<Trgm> {
+    let mut out = Vec::new();
+    if s.len() + LPADDING + 1 < 3 || s.is_empty() {
+        return out;
+    }
+    let mut at = 0;
+    while let Some((word, next)) = wildcard_part(s, at) {
+        make_trigrams(&mut out, &word.to_ascii_lowercase());
+        at = next;
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `gin_trgm_ops`, with the session's similarity thresholds
+/// (in [`GIN_LIMIT_GUCS`] order).
+///
+/// ponytail: regular expressions (`~`, `~*`) extract no trigrams and scan
+/// the whole index (trgm_regexp.c's NFA isn't ported); results are right.
+pub struct TrgmGin {
+    pub limits: [f64; 3],
+}
+
+/// pg_trgm's threshold GUCs and boot values, in [`TrgmGin::limits`] order.
+pub const GIN_LIMIT_GUCS: [(&str, f64); 3] = [
+    ("pg_trgm.similarity_threshold", DEFAULT_SIMILARITY),
+    ("pg_trgm.word_similarity_threshold", DEFAULT_WORD_SIMILARITY),
+    (
+        "pg_trgm.strict_word_similarity_threshold",
+        DEFAULT_STRICT_WORD_SIMILARITY,
+    ),
+];
+
+fn int_entries(t: &[Trgm]) -> Vec<Option<Datum>> {
+    t.iter()
+        .map(|t| Some(Datum::from_i32(trgm2int(t))))
+        .collect()
+}
+
+fn bad_strategy(s: u16) -> errors::PgError {
+    error!(
+        sqlstate::INTERNAL_ERROR,
+        "unrecognized strategy number: %d", s as i32
+    )
+}
+
+impl types::gin::GinOpclass for TrgmGin {
+    fn extract_value(&self, v: &Datum) -> Result<Vec<Option<Datum>>> {
+        Ok(int_entries(&sorted_unique(txt(v))))
+    }
+    fn extract_query(&self, q: &Datum, strategy: u16) -> Result<types::gin::GinQuery> {
+        use types::gin::{GinQuery, SEARCH_MODE_ALL, SEARCH_MODE_DEFAULT};
+        let trg = match strategy {
+            SIMILARITY_STRATEGY
+            | WORD_SIMILARITY_STRATEGY
+            | STRICT_WORD_SIMILARITY_STRATEGY
+            | EQUAL_STRATEGY => sorted_unique(txt(q)),
+            LIKE_STRATEGY | ILIKE_STRATEGY => wildcard_trgm(txt(q)),
+            REGEXP_STRATEGY | REGEXP_ICASE_STRATEGY => Vec::new(),
+            s => return Err(bad_strategy(s)),
+        };
+        let entries = int_entries(&trg);
+        Ok(GinQuery {
+            partial: vec![false; entries.len()],
+            search_mode: if entries.is_empty() {
+                SEARCH_MODE_ALL
+            } else {
+                SEARCH_MODE_DEFAULT
+            },
+            entries,
+            extra: Box::new(()),
+        })
+    }
+    fn consistent(&self, _q: &types::gin::GinQuery, strategy: u16, check: &[bool]) -> Result<bool> {
+        let n = check.len();
+        Ok(match strategy {
+            SIMILARITY_STRATEGY | WORD_SIMILARITY_STRATEGY | STRICT_WORD_SIMILARITY_STRATEGY => {
+                let limit = match strategy {
+                    SIMILARITY_STRATEGY => self.limits[0],
+                    WORD_SIMILARITY_STRATEGY => self.limits[1],
+                    _ => self.limits[2],
+                };
+                let ntrue = check.iter().filter(|&&c| c).count();
+                n != 0 && (ntrue as f32 / n as f32) as f64 >= limit
+            }
+            LIKE_STRATEGY | ILIKE_STRATEGY | EQUAL_STRATEGY => check.iter().all(|&c| c),
+            REGEXP_STRATEGY | REGEXP_ICASE_STRATEGY => true,
+            s => return Err(bad_strategy(s)),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wildcard() {
+        let show = |s: &str| -> Vec<String> {
+            wildcard_trgm(s.as_bytes())
+                .iter()
+                .map(|t| t.iter().map(|&c| c as u8 as char).collect())
+                .collect()
+        };
+        assert_eq!(show("%foo%"), ["foo"]);
+        assert_eq!(show("foo%"), ["  f", " fo", "foo"]);
+        assert!(show("%ab%").is_empty());
+        assert_eq!(show("%Foo_bar"), ["ar ", "bar", "foo"]);
+    }
+
     use super::*;
 
     fn t(s: &str) -> Datum {

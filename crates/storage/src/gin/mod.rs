@@ -44,6 +44,8 @@ pub const GIN_LIST_FULLROW: u16 = 1 << 5;
 pub const GIN_INCOMPLETE_SPLIT: u16 = 1 << 6;
 pub const GIN_COMPRESSED: u16 = 1 << 7;
 
+/// `pg_am` OID of gin.
+pub const GIN_AM_OID: u32 = 2742;
 pub const GIN_METAPAGE_BLKNO: u32 = 0;
 pub const GIN_ROOT_BLKNO: u32 = 1;
 pub const INVALID_BLOCK: u32 = u32::MAX;

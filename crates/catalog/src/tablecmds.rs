@@ -1264,7 +1264,12 @@ impl CatalogSnapshot {
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
         let index = rel.relkind == b'i';
-        if index {
+        if index && rel.relam == storage::gin::GIN_AM_OID {
+            storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
+            if rel.relpersistence == b'u' {
+                storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
+            }
+        } else if index {
             build_empty_btree(
                 x.cluster(),
                 new,

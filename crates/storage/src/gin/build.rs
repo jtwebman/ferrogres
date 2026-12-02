@@ -64,13 +64,21 @@ pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
         ix,
         stats: Some(Meta::default()),
     };
-    let meta = rel.alloc()?;
-    let root = rel.alloc()?;
+    // A new file, or one a new relfilenode started with a metapage in
+    // (REINDEX, TRUNCATE): overwrite blocks it has.
+    let have = rel.pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     let mut p = new_page();
-    init_metapage(&mut p[..]);
-    rel.write(meta, &p[..])?;
-    init_page(&mut p[..], GIN_LEAF);
-    rel.write(root, &p[..])?;
+    for blk in [GIN_METAPAGE_BLKNO, GIN_ROOT_BLKNO] {
+        if blk == GIN_METAPAGE_BLKNO {
+            init_metapage(&mut p[..]);
+        } else {
+            init_page(&mut p[..], GIN_LEAF);
+        }
+        if blk >= have {
+            rel.alloc()?;
+        }
+        rel.write(blk, &p[..])?;
+    }
     if let Some(s) = rel.stats.as_mut() {
         s.n_entry_pages = 1;
     }
@@ -118,6 +126,25 @@ pub fn build(c: &Cluster, ix: &GinIndex, rows: Vec<BuildRow>) -> Result<f64> {
     write_meta(&mut mp[..], &m);
     rel.write(GIN_METAPAGE_BLKNO, &mp[..])?;
     Ok(nentries)
+}
+
+/// An empty index in `fork` of `loc` (what `ginbuild` makes of an empty
+/// table; `ginbuildempty` for the init fork).
+pub fn build_empty(c: &Cluster, loc: RelFileLocator, fork: Fork) -> Result<()> {
+    let mut pool = c.buffers.lock();
+    let mut p = new_page();
+    init_metapage(&mut p[..]);
+    if fork == Fork::Main {
+        let mut m = read_meta(&p[..]);
+        m.n_total_pages = 2;
+        m.n_entry_pages = 1;
+        write_meta(&mut p[..], &m);
+    }
+    let meta = p.clone();
+    pool.extend(&c.smgr, loc, fork, |d| d.copy_from_slice(&meta[..]))?;
+    init_page(&mut p[..], GIN_LEAF);
+    pool.extend(&c.smgr, loc, fork, |d| d.copy_from_slice(&p[..]))?;
+    Ok(())
 }
 
 /// `gininsert` (as with `fastupdate = off`): index heap row `tid`.

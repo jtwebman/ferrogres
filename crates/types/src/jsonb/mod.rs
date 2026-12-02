@@ -896,7 +896,8 @@ pub fn scalar_eq(a: &Jv, b: &Jv) -> bool {
     }
 }
 
-fn hash_scalar(v: &Jv, hash: &mut u32) {
+/// `JsonbHashScalarValue`.
+pub fn hash_scalar(v: &Jv, hash: &mut u32) {
     let tmp = match v {
         Jv::Null => 0x01,
         Jv::String(s) => hashfn::hash_bytes(s.as_bytes()),
