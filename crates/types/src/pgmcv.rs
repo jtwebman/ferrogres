@@ -61,7 +61,7 @@ pub fn mcv_serialize(
     let ndims = list.types.len();
     let mut uniq: Vec<Vec<Datum>> = Vec::new();
     let mut dims = Vec::new(); // (nvalues, nbytes, nbytes_aligned)
-    for d in 0..ndims {
+    for (d, ti) in info.iter().enumerate().take(ndims) {
         let mut vals: Vec<Datum> = list
             .items
             .iter()
@@ -87,7 +87,7 @@ pub fn mcv_serialize(
             }
             out.push(v);
         }
-        let ti = info[d];
+        let ti = *ti;
         let (mut nbytes, mut aligned) = (0usize, 0usize);
         for v in &out {
             if ti.typbyval {
@@ -199,7 +199,10 @@ pub fn mcv_deserialize(b: &[u8]) -> Result<McvList> {
         ));
     }
     if nitems == 0 {
-        return Err(internal("invalid zero-length item array in MCVList", vec![]));
+        return Err(internal(
+            "invalid zero-length item array in MCVList",
+            vec![],
+        ));
     } else if nitems > MCVLIST_MAX_ITEMS {
         return Err(internal(
             "invalid length (%u) item array in MCVList",

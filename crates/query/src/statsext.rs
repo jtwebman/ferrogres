@@ -30,11 +30,9 @@ type Args = Vec<Option<Datum>>;
 
 pub(crate) fn native(prosrc: &str) -> Option<Native> {
     Some(match prosrc {
-        "pg_restore_extended_stats" => {
-            Native::Scalar(|cx, a| {
+        "pg_restore_extended_stats" => Native::Scalar(|cx, a| {
             restore(cx, a, EXT_ARGS, crate::statsext_import::extended_update)
-        })
-        }
+        }),
         "pg_clear_extended_stats" => Native::Scalar(clear_extended),
         "pg_stats_ext_mcvlist_items" => Native::Set(crate::statsext_import::mcvlist_items),
         _ => return None,
@@ -119,4 +117,3 @@ fn clear_extended(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     }
     Ok(Some(Datum::ByVal(0)))
 }
-

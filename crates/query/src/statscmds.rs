@@ -274,6 +274,20 @@ fn create_statistics(
     s: &ast::CreateStatsStmt,
     notices: &mut Vec<PgError>,
 ) -> Result<Option<CatalogSnapshot>> {
+    create_statistics_as(cx, ctx, s, notices, None, None)
+}
+
+/// [`create_statistics`] with the statement's expressions already
+/// transformed (`transformed`: a LIKE clause's clone) and/or a given owner
+/// (a rebuild after ALTER COLUMN TYPE).
+pub(crate) fn create_statistics_as(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::CreateStatsStmt,
+    notices: &mut Vec<PgError>,
+    cooked_in: Option<Vec<Option<Expr>>>,
+    owner: Option<Oid>,
+) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     if s.relations.len() != 1 {
         return Err(error!(
@@ -302,8 +316,9 @@ fn create_statistics(
     let nsi = ps.add_relation(&crate::constraints::rangevar_of(cat, relid))?;
     ps.namespace.push(nsi);
     let mut elems: Vec<(&ast::StatsElem, Option<Expr>)> = Vec::new();
-    for e in &s.exprs {
+    for (i, e) in s.exprs.iter().enumerate() {
         let cooked = match &e.expr {
+            _ if cooked_in.is_some() => cooked_in.as_ref().unwrap()[i].clone(),
             Some(raw) => {
                 let mut x = ps.with_kind(ExprKind::StatsExpression, |ps| ps.transform_expr(raw))?;
                 try_assign_expr_collations(cx, &mut x)?;
@@ -534,14 +549,96 @@ fn create_statistics(
         relid,
         name,
         namespace,
-        owner: ctx.role,
+        owner: owner.unwrap_or(ctx.role),
         keys: attnums,
         kinds,
         exprs: (!stxexprs.is_empty()).then(|| crate::nodes::out::list_to_string(&stxexprs)),
         expr_refs: expr_refs(cat, relid, &stxexprs)?,
     };
-    let (_, snap) = made.as_ref().unwrap_or(cat).store_statext(ctx.xact, &n)?;
+    let (id, snap) = made.as_ref().unwrap_or(cat).store_statext(ctx.xact, &n)?;
+    if let Some(c) = &s.stxcomment {
+        snap.set_comment(ctx.xact, PG_STATISTIC_EXT, id, 0, Some(c))?;
+    }
     Ok(Some(snap))
+}
+
+/// A statistics object `ALTER COLUMN TYPE` has to rebuild
+/// (`changedStatisticsOids`/`Defs`/`Owners`).
+#[derive(Clone)]
+pub(crate) struct Rebuild {
+    pub oid: Oid,
+    pub def: String,
+    pub owner: Oid,
+    pub comment: Option<String>,
+}
+
+/// `RememberStatisticsForRebuilding` for every statistics object of
+/// `relid` that uses column `attnum`: their definitions, taken before the
+/// column's type changes.
+pub(crate) fn remember_for_rebuild(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    attnum: i16,
+    known: &mut Vec<Rebuild>,
+) -> Result<()> {
+    for st in cat.statexts_of(relid) {
+        if known.iter().any(|k| k.oid == st.oid) {
+            continue;
+        }
+        let uses = st.stxkeys.contains(&attnum)
+            || match &st.stxexprs {
+                Some(e) => crate::nodes::read::string_to_list(e)?.iter().any(|e| {
+                    e.vars()
+                        .iter()
+                        .any(|v| v.varattno == attnum || v.varattno == 0)
+                }),
+                None => false,
+            };
+        if !uses {
+            continue;
+        }
+        let io = crate::tablecmds::ddl_io(cat, ctx);
+        let def = crate::ruleutils::get_statisticsobjdef(&io, st.oid, false)?.unwrap_or_default();
+        known.push(Rebuild {
+            oid: st.oid,
+            def,
+            owner: st.stxowner,
+            comment: cat.get_comment(ctx.xact, PG_STATISTIC_EXT, st.oid, 0)?,
+        });
+    }
+    Ok(())
+}
+
+/// The drop half of `ATPostAlterTypeCleanup` for statistics objects.
+pub(crate) fn drop_for_rebuild(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    items: &[Rebuild],
+    notices: &mut Vec<PgError>,
+) -> Result<CatalogSnapshot> {
+    let roots: Vec<_> = items.iter().map(|r| (PG_STATISTIC_EXT, r.oid, 0)).collect();
+    crate::typecmds::perform_deletion(cx, ctx, &roots, false, notices)
+}
+
+/// `ATPostAlterTypeParse` and `ATExecAddStatistics`: run the remembered
+/// definition again, as its original owner, keeping its comment.
+pub(crate) fn recreate(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    r: &Rebuild,
+    notices: &mut Vec<PgError>,
+) -> Result<Option<CatalogSnapshot>> {
+    let raws = parser::raw_parser(&r.def, Default::default(), &mut Vec::new())?;
+    let Some(Stmt::CreateStats(s)) = raws.into_iter().next().map(|r| r.stmt) else {
+        return Err(error!(
+            sqlstate::INTERNAL_ERROR,
+            "unexpected statement type"
+        ));
+    };
+    let mut s = s;
+    s.stxcomment = r.comment.clone();
+    create_statistics_as(cx, ctx, &s, notices, None, Some(r.owner))
 }
 
 /// `AlterStatistics`.

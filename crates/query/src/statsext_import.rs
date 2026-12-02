@@ -91,14 +91,15 @@ pub(crate) fn extended_update(c: &Ctx, a: &Args) -> Result<bool> {
     };
     let numexprs = exprs.len();
     let numattnums = st.stxkeys.len();
-    let unsupported = |id: &'static str, args: Vec<Arg>| {
-        c.warn(
+    let unsupported =
+        |id: &'static str, args: Vec<Arg>| {
+            c.warn(
             PgError::new(Severity::Warning, sqlstate::INVALID_PARAMETER_VALUE, id, args).hint(
                 "Extended statistics object \"%s.%s\" does not support statistics of this type.",
                 args![nspname.as_str(), stxname.as_str()],
             ),
         );
-    };
+        };
     if has_nd && !enabled(b'd') {
         unsupported("cannot specify parameter \"%s\"", args![EXT_ARGS[5].name]);
         has_nd = false;
@@ -207,7 +208,13 @@ pub(crate) fn extended_update(c: &Ctx, a: &Args) -> Result<bool> {
         }
     }
     if has_expr {
-        match import_expressions(c, &cat, numexprs, &atts[numattnums..], a[EXPRS].as_ref().unwrap())? {
+        match import_expressions(
+            c,
+            &cat,
+            numexprs,
+            &atts[numattnums..],
+            a[EXPRS].as_ref().unwrap(),
+        )? {
             Some(d) => set[3] = Some(Some(d)),
             None => success = false,
         }
@@ -258,7 +265,10 @@ fn check_mcvlist_array(c: &Ctx, arr: &Array, argindex: usize, ndims: usize, len:
         return false;
     }
     if arr.items.iter().any(|i| i.is_none()) {
-        c.warning_inval("could not parse array \"%s\": NULL value found", args![name]);
+        c.warning_inval(
+            "could not parse array \"%s\": NULL value found",
+            args![name],
+        );
         return false;
     }
     if arr.dims[0] as usize != len {
@@ -340,7 +350,10 @@ fn import_mcv(
     let mut cmps = Vec::new();
     for &(typid, _, _) in atts {
         let t = cat.typ(typid).ok_or_else(|| {
-            error!(sqlstate::INTERNAL_ERROR, "cache lookup failed for type %u", typid)
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "cache lookup failed for type %u", typid
+            )
         })?;
         info.push(McvTypeInfo {
             typlen: t.typlen as i32,
@@ -654,20 +667,41 @@ fn import_pg_statistic(
             );
             return Ok(None);
         }
-        set_slot(&mut t, STATISTIC_KIND_MCV, eq, typcoll, Some(nums), Some(vals))?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_MCV,
+            eq,
+            typcoll,
+            Some(nums),
+            Some(vals),
+        )?;
     }
     if val[N_HIST].is_some() {
         let Some(vals) = arr(N_HIST, typid, typmod, false)? else {
             return Ok(None);
         };
-        set_slot(&mut t, STATISTIC_KIND_HISTOGRAM, lt, typcoll, None, Some(vals))?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_HISTOGRAM,
+            lt,
+            typcoll,
+            None,
+            Some(vals),
+        )?;
     }
     if val[N_CORR].is_some() {
         let Some(d) = scalar(N_CORR, &f4)? else {
             return Ok(None);
         };
         let nums = float4_array(&[d.as_f32()]);
-        set_slot(&mut t, STATISTIC_KIND_CORRELATION, lt, typcoll, Some(nums), None)?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_CORRELATION,
+            lt,
+            typcoll,
+            Some(nums),
+            None,
+        )?;
     }
     if val[N_MCELEM].is_some() {
         let vals = arr(N_MCELEM, elemtypid, typmod, true)?;
@@ -675,19 +709,40 @@ fn import_pg_statistic(
         let (Some(vals), Some(nums)) = (vals, nums) else {
             return Ok(None);
         };
-        set_slot(&mut t, STATISTIC_KIND_MCELEM, elemeqopr, typcoll, Some(nums), Some(vals))?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_MCELEM,
+            elemeqopr,
+            typcoll,
+            Some(nums),
+            Some(vals),
+        )?;
     }
     if val[N_DECHIST].is_some() {
         let Some(nums) = arr(N_DECHIST, FLOAT4, -1, false)? else {
             return Ok(None);
         };
-        set_slot(&mut t, STATISTIC_KIND_DECHIST, elemeqopr, typcoll, Some(nums), None)?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_DECHIST,
+            elemeqopr,
+            typcoll,
+            Some(nums),
+            None,
+        )?;
     }
     if val[N_RBH].is_some() {
         let Some(vals) = arr(N_RBH, rtypid, typmod, false)? else {
             return Ok(None);
         };
-        set_slot(&mut t, STATISTIC_KIND_BOUNDS_HISTOGRAM, 0, 0, None, Some(vals))?;
+        set_slot(
+            &mut t,
+            STATISTIC_KIND_BOUNDS_HISTOGRAM,
+            0,
+            0,
+            None,
+            Some(vals),
+        )?;
     }
     if val[N_RLH].is_some() {
         let Some(d) = scalar(N_REF, &f4)? else {

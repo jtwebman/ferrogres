@@ -571,8 +571,12 @@ fn build_stavalues(
             return Ok(None);
         }
     };
-    let Ok(e) = typeio::elem_info(c.cx.io.cat, typid) else { return Ok(None) };
-    let Ok(arr) = types::array::Array::decode(d.as_bytes(), &e) else { return Ok(None) };
+    let Ok(e) = typeio::elem_info(c.cx.io.cat, typid) else {
+        return Ok(None);
+    };
+    let Ok(arr) = types::array::Array::decode(d.as_bytes(), &e) else {
+        return Ok(None);
+    };
     let ndim = arr.dims.len();
     if ndim != 1 && !(allow_empty && ndim == 0) {
         if allow_empty {
