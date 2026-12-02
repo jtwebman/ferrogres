@@ -843,6 +843,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: CREATE/ALTER/DROP PUBLICATION (FOR ALL TABLES / FOR TABLE t [(cols)] [WHERE (…)] / FOR TABLES IN SCHEMA, WITH (publish, publish_via_partition_root, publish_generated_columns), ADD/SET/DROP, OWNER, RENAME) with stock's validation (row filter and column list rules, REPLICA IDENTITY checks on UPDATE/DELETE for published tables — `cannot update table "%s" because it does not have a replica identity and publishes updates`), pg_publication* rows identical, `pg_publication_tables`, `pg_get_publication_tables`, psql `\dRp` (+ verbose) and the "Publications:" footer in `\d`; CREATE/ALTER/DROP SUBSCRIPTION with `connect = false` paths and option validation (no actual replication worker — connecting errors clearly), `pg_subscription` ACL hiding of subconninfo, psql `\dRs`. ~200 regress errors.
 - done when: `publication.sql` and `subscription.sql` core cases match stock.
 
+### P1-113 CLUSTER, LOCK TABLE, ALTER DEFAULT PRIVILEGES
+- status: doing (agent p1-misc-utility)
+- deps: P2-4a, P1-51
+- owns: crates/query (cluster, lock, default ACLs), crates/catalog (pg_default_acl, indisclustered)
+- do: CLUSTER [VERBOSE] [table [USING index]] (rewrite in index order into a new relfilenode, rebuild indexes, indisclustered, CLUSTER without args over marked tables, partitioned-table rules/errors), LOCK [TABLE] [ONLY] t [, …] [IN mode MODE] [NOWAIT] (mode parsing, permission checks, `LOCK TABLE can only be used in transaction blocks`, views lock their base tables; real waiting needs P2-5 — single-session semantics), ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT/REVOKE … ON TABLES|SEQUENCES|FUNCTIONS|ROUTINES|TYPES|SCHEMAS|LARGE OBJECTS with pg_default_acl rows identical and the defaults applied at CREATE time; psql `\ddp`. (~80 regress errors.)
+- done when: `cluster.sql` core cases, `lock.sql` non-concurrent cases and the ALTER DEFAULT PRIVILEGES parts of privileges.sql match stock.
+
+### P4-2 GiST, slice 1
+- status: doing (agent p4-gist)
+- deps: P2-4a, P4-1
+- owns: crates/storage (new gist module), crates/query (gist index AM dispatch, index/bitmap scans, ordered scans, exclusion constraints), crates/types (gist support fns), crates/contrib (pg_trgm gist)
+- do: GiST with stock's on-disk format (page layout, split via picksplit, NSN/F_FOLLOW_RIGHT, buffering build or sorted build per stock's choice), insert, index/bitmap scans and ORDER BY distance (KNN) scans with consistent/distance support fns; opclasses for range types, multiranges, geometric types (point/box/polygon/circle), inet, tsvector/tsquery, pg_trgm gist_trgm_ops (siglen); EXCLUDE constraints (`ExclusionConstraint` checking via the index, `conflicting key value violates exclusion constraint "%s"`), and temporal `WITHOUT OVERLAPS` PRIMARY KEY/UNIQUE (needs btree_gist-style equality for scalar columns — check stock 19's built-in support) (~77 regress errors); planner gistcostestimate; EXPLAIN like stock; oracle test vs stock (amcheck gist checks if available).
+- done when: GiST cases of create_index.sql / rangetypes / geometric / tsearch / pg_trgm index sections and core without_overlaps.sql cases match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8

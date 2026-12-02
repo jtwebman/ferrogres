@@ -88,6 +88,8 @@ The lead session coordinates; agents do the tasks in git worktrees.
   background runs with sleep/Monitor polling loops (they wake the agent and the lead every
   few seconds); commit after each working piece; reply with a short summary (branch, what
   landed, metrics, gaps).
+- Commit a merge only after its checks pass; never chain `git commit` after the checks with `;`
+  (a conflicted merge once got committed with markers that way).
 - After each merge: `cargo fmt --check && cargo clippy -q --all-targets -- -D warnings`
   (merges without conflicts still break the build) plus the merged task's own stock test;
   update `BACKLOG.md` (status, Done-log line); push.
