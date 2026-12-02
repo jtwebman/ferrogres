@@ -1093,6 +1093,16 @@ fn rewrite_target_view(
             (base_col(a).unwrap_or(a), e)
         })
         .collect();
+    // process_matched_tle: two view columns over one base column
+    for (i, (a, _)) in assigned.iter().enumerate() {
+        if assigned[..i].iter().any(|(b, _)| b == a) {
+            let name = cat.attribute(base, *a).map_or("", |a| a.attname.as_str());
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "multiple assignments to same column \"%s\"", name
+            ));
+        }
+    }
     fn retarget(n: &mut JoinNode, from: usize, to: usize) {
         match n {
             JoinNode::Rel(r) if *r == from => *r = to,
@@ -1237,6 +1247,7 @@ pub(crate) fn relation_is_updatable(
     reloid: Oid,
     outer: &mut Vec<Oid>,
     cols: Option<&[i16]>,
+    triggers: bool,
 ) -> Result<i32> {
     const ALL_EVENTS: i32 = (1 << 2) | (1 << 3) | (1 << 4);
     let Some(rel) = cat.rel(reloid) else {
@@ -1245,17 +1256,40 @@ pub(crate) fn relation_is_updatable(
     if outer.contains(&reloid) {
         return Ok(0);
     }
-    match rel.relkind {
-        b'r' | b'p' => return Ok(ALL_EVENTS),
-        b'v' => {}
-        _ => return Ok(0),
+    if matches!(rel.relkind, b'r' | b'p') {
+        return Ok(ALL_EVENTS);
+    }
+    // unconditional DO INSTEAD rules (ev_type is the CmdType number)
+    let mut rules = 0;
+    for r in cat.rules(reloid) {
+        if r.is_instead && &*r.ev_qual == "<>" {
+            rules |= (1 << (r.ev_type - b'0')) & ALL_EVENTS;
+        }
+    }
+    if rules == ALL_EVENTS {
+        return Ok(rules);
+    }
+    if triggers {
+        use crate::trigger::{DELETE, INSERT, UPDATE};
+        for (ev, bit) in [(INSERT, 1 << 3), (UPDATE, 1 << 2), (DELETE, 1 << 4)] {
+            let ty = parser::ast::TRIGGER_TYPE_ROW | parser::ast::TRIGGER_TYPE_INSTEAD | ev;
+            if cat.triggers(reloid).iter().any(|t| t.tgtype & ty == ty) {
+                rules |= bit;
+            }
+        }
+        if rules == ALL_EVENTS {
+            return Ok(rules);
+        }
+    }
+    if rel.relkind != b'v' {
+        return Ok(rules);
     }
     let vq = view_query(cat, sp, reloid)?;
     if crate::view::not_auto_updatable(&vq, false).is_some() {
-        return Ok(0);
+        return Ok(rules);
     }
     let [JoinNode::Rel(b)] = vq.jointree.fromlist[..] else {
-        return Ok(0);
+        return Ok(rules);
     };
     // view_cols_are_auto_updatable, as (view attnum, base attnum).
     let mut updatable: Vec<(i16, i16)> = Vec::new();
@@ -1280,11 +1314,11 @@ pub(crate) fn relation_is_updatable(
     {
         let base_cols: Vec<i16> = updatable.iter().map(|c| c.1).collect();
         outer.push(reloid);
-        let r = relation_is_updatable(cat, sp, relid, outer, Some(&base_cols));
+        let r = relation_is_updatable(cat, sp, relid, outer, Some(&base_cols), triggers);
         outer.pop();
         events &= r?;
     }
-    Ok(events)
+    Ok(events | rules)
 }
 
 /// What a whole-row reference to each range table entry becomes: the row

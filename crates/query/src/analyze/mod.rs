@@ -1279,7 +1279,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 }
                 vars.push(v);
             }
-            let name = "*SELECT*";
+            let name = "unnamed_subquery";
             let rti = ps.add_rte(RangeTblEntry {
                 kind: RteKind::Subquery(Box::new(sub)),
                 alias: None,

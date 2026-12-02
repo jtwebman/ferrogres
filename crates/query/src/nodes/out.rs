@@ -1198,7 +1198,8 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             let in_from = !target
                 && !leaves.contains(&rti)
                 && !matches!(rte.kind, RteKind::Group { .. })
-                && !(s.rule && rule_placeholder(q, rti));
+                && !(s.rule && rule_placeholder(q, rti))
+                && !(q.command_type == CmdType::Insert && matches!(rte.kind, RteKind::Subquery(_)));
             match &rte.kind {
                 RteKind::Relation {
                     relid,

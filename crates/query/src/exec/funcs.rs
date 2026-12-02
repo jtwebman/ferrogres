@@ -282,6 +282,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 oid,
                 &mut Vec::new(),
                 None,
+                a[1].as_ref().is_some_and(|d| d.as_bool()),
             )?;
             Ok(Some(Datum::from_i32(e)))
         }),
@@ -297,6 +298,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 oid,
                 &mut Vec::new(),
                 Some(&[attnum]),
+                a[2].as_ref().is_some_and(|d| d.as_bool()),
             )?;
             // UPDATE and DELETE both.
             Ok(Some(Datum::from_bool(e & 20 == 20)))
