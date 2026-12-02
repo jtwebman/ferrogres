@@ -224,6 +224,8 @@ enum Source {
 /// One prepared statement of a body.
 struct Prepared {
     planned: crate::plan::Planned,
+    /// Checked at each run (`ExecCheckPermissions`).
+    perms: crate::aclchk::Perms,
     command: CmdType,
     /// For the final statement: the result columns, compiled over its row.
     result: Option<(Vec<ExprState>, bool)>,
@@ -293,6 +295,7 @@ impl Body {
                 q
             }
         };
+        crate::aclchk::mark(cat, &mut query, None);
         if self.readonly && query.command_type != CmdType::Select {
             let what = match query.command_type {
                 CmdType::Insert => "INSERT",
@@ -347,6 +350,7 @@ impl Body {
         crate::rewrite::rewrite(cat, io.sp, io.dt, rls, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let p = Rc::new(Prepared {
+            perms: crate::aclchk::perms_of(&query),
             planned,
             command: query.command_type,
             result,
@@ -702,6 +706,9 @@ impl SqlFnCall {
             dt: cx.io.dt,
             env: cx.io.env,
         };
+        if let Some(env) = &cx.io.env {
+            crate::aclchk::check_as(cx.io.cat, env.role, env.superuser, &p.perms)?;
+        }
         let mut ecx = ExecCx::new(cx.cluster, cx.xact, snap, io, cx.cancel, &p.planned);
         ecx.xact_snapshot = cx.xact_snapshot;
         ecx.read_only = cx.read_only;

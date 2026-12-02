@@ -1279,6 +1279,7 @@ impl Reader<'_> {
                 eref,
                 security_barrier,
                 security_quals: Vec::new(),
+                perm: None,
             },
             lateral,
         ))

@@ -132,6 +132,7 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         },
         security_barrier: false,
         security_quals: Vec::new(),
+        perm: None,
     });
     let joinrti = q.rtable.len();
     let rti = q.merge_target();

@@ -5,14 +5,17 @@
 //! Stock records, per range table entry, the privileges required and the
 //! columns selected, inserted and updated while analyzing. Our analyzer
 //! doesn't (and already merges defaults into INSERT and old values into
-//! UPDATE target lists), so [`collect`] derives them: columns read from
+//! UPDATE target lists), so [`mark`] derives them right after analysis
+//! and puts them on the entries (`RangeTblEntry::perm`): columns read from
 //! the `Var`s of the query, columns written from the INSERT's column list
-//! and the UPDATE target entries that aren't plain copies.
-//! ponytail: `UPDATE t SET a = a` counts as not updating `a`; views are
-//! checked as the invoker for the tables under them (no `checkAsUser`).
+//! and the UPDATE target entries that aren't plain copies. The rewriter
+//! marks view queries and rule actions as their owner ([`mark_stored`])
+//! and moves a target view's needs to its base relation; [`gather`] then
+//! collects them all from the rewritten queries.
+//! ponytail: `UPDATE t SET a = a` counts as not updating `a`.
 
 use crate::QueryCtx;
-use crate::nodes::{CmdType, Expr, Query, RteKind, walk_expr, walk_query};
+use crate::nodes::{CmdType, Expr, OnConflictKind, Query, RteKind, walk_expr, walk_query};
 use catalog::{
     ACL_DELETE, ACL_EXECUTE, ACL_INSERT, ACL_SELECT, ACL_UPDATE, CatalogSnapshot, MaskHow,
     PG_PROC_RELID,
@@ -145,6 +148,9 @@ pub struct RelPerm {
     pub selected: BTreeSet<i16>,
     pub inserted: BTreeSet<i16>,
     pub updated: BTreeSet<i16>,
+    /// ON CONFLICT's EXCLUDED (a composite-type entry in stock): the
+    /// planner's view check passes it by.
+    pub excluded: bool,
 }
 
 /// Everything [`check`] needs about a statement.
@@ -155,35 +161,76 @@ pub struct Perms {
     pub funcs: Vec<(Oid, bool)>,
 }
 
-/// The permissions `q` (from statement `stmt`) needs.
+/// The permissions `q` (from statement `stmt`, not rewritten) needs.
 pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
+    let mut q = q.clone();
+    mark(cat, &mut q, stmt);
+    perms_of(&q)
+}
+
+/// [`mark`] for a stored rule action or view query, whose relations are
+/// checked as `check_as` (`setRuleCheckAsUser`; 0: the current user). An
+/// INSERT action's target list holds just the columns it names.
+pub fn mark_stored(cat: &CatalogSnapshot, q: &mut Query, check_as: Oid) {
+    let inserted: Option<BTreeSet<i16>> = (q.command_type == CmdType::Insert).then(|| {
+        (q.target_list.iter())
+            .filter(|t| !t.resjunk)
+            .map(|t| t.resno)
+            .collect()
+    });
+    mark_query(cat, q, inserted.as_ref(), check_as);
+}
+
+/// The permissions rewritten query `q` needs (marked by [`mark`] before
+/// rewriting).
+pub fn perms_of(q: &Query) -> Perms {
     let mut p = Perms::default();
-    let inserted: Option<BTreeSet<i16>> = match stmt {
-        Some(Stmt::Insert(i)) => {
-            let rel = match q
-                .rtable
-                .get(q.result_relation.wrapping_sub(1))
-                .map(|r| &r.kind)
-            {
-                Some(RteKind::Relation { relid, .. }) => *relid,
-                _ => 0,
-            };
-            Some(if i.cols.is_empty() {
-                cat.columns(rel)
-                    .iter()
-                    .filter(|a| !a.attisdropped)
-                    .map(|a| a.attnum)
-                    .collect()
-            } else {
-                i.cols
-                    .iter()
-                    .filter_map(|c| {
-                        let n = c.name.as_deref()?;
-                        cat.attribute_by_name(rel, n).map(|a| a.attnum)
-                    })
-                    .collect()
-            })
+    gather(q, &mut p);
+    p.rels.extend(q.rls_perms.iter().cloned());
+    collect_funcs(q, &mut p);
+    p
+}
+
+/// [`mark_stored`] for the sublinks of a stored expression (a rule's
+/// qualification).
+pub fn mark_sublinks(cat: &CatalogSnapshot, e: &mut Expr, check_as: Oid) {
+    crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as));
+}
+
+/// Every relation permission recorded in `q` and the queries nested in it
+/// (the planner's flattened `permInfos`).
+pub fn gather(q: &Query, out: &mut Perms) {
+    for rte in &q.rtable {
+        if let Some(p) = &rte.perm {
+            out.rels.push((**p).clone());
         }
+        if let RteKind::Subquery(sq) = &rte.kind {
+            gather(sq, out);
+        }
+    }
+    for c in &q.cte_list {
+        gather(&c.query, out);
+    }
+    for e in q.exprs() {
+        walk_expr(e, 0, &mut |e, d| {
+            if let Expr::SubLink(s) = e {
+                gather(&s.subselect, out);
+                return false;
+            }
+            d == 0
+        });
+    }
+}
+
+/// Record on each relation entry of analyzed statement `q` (and of the
+/// queries nested in it) what it needs (`addRTEPermissionInfo`,
+/// `markVarForSelectPriv`, the analyzer's target perms), checked as the
+/// current user.
+pub fn mark(cat: &CatalogSnapshot, q: &mut Query, stmt: Option<&Stmt>) {
+    if let Some(Stmt::Select(s)) = stmt {
+        q.locked = crate::rowsecurity::locked_rels(q, &s.locking_clause);
+    }
+    let inserted: Option<BTreeSet<i16>> = match stmt {
         Some(Stmt::Merge(m)) => {
             let rel = match q
                 .rtable
@@ -197,10 +244,10 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
             for w in m.merge_when_clauses.iter().filter(|w| !w.values.is_empty()) {
                 if w.target_list.is_empty() {
                     s.extend(
-                        cat.columns(rel)
-                            .iter()
+                        (cat.columns(rel).iter())
                             .filter(|a| !a.attisdropped)
-                            .map(|a| a.attnum),
+                            .map(|a| a.attnum)
+                            .take(w.values.len()),
                     );
                 }
                 s.extend(w.target_list.iter().filter_map(|c| {
@@ -212,10 +259,7 @@ pub fn collect(cat: &CatalogSnapshot, q: &Query, stmt: Option<&Stmt>) -> Perms {
         }
         _ => None,
     };
-    collect_query(q, inserted.as_ref(), &mut p);
-    p.rels.extend(q.rls_perms.iter().cloned());
-    collect_funcs(q, &mut p);
-    p
+    mark_query(cat, q, inserted.as_ref(), 0);
 }
 
 /// Functions in `q` that [`collect`] hasn't seen (after inlining).
@@ -250,7 +294,12 @@ fn merge_perms(q: &Query) -> u64 {
         .fold(0, |a, b| a | b)
 }
 
-fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
+fn mark_query(
+    cat: &CatalogSnapshot,
+    q: &mut Query,
+    inserted: Option<&BTreeSet<i16>>,
+    check_as: Oid,
+) {
     let mut rels: Vec<Option<RelPerm>> = q
         .rtable
         .iter()
@@ -258,6 +307,7 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
         .map(|(i, r)| match r.kind {
             RteKind::Relation { relid, .. } => Some(RelPerm {
                 relid,
+                check_as,
                 required: if i + 1 == q.result_relation {
                     match q.command_type {
                         CmdType::Insert => ACL_INSERT,
@@ -266,14 +316,42 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
                         CmdType::Select => ACL_SELECT,
                         CmdType::Merge => merge_perms(q),
                     }
+                } else if q.locked.contains(&(i + 1)) {
+                    // ACL_SELECT_FOR_UPDATE
+                    ACL_SELECT | ACL_UPDATE
                 } else {
                     ACL_SELECT
                 },
+                excluded: q
+                    .on_conflict
+                    .as_ref()
+                    .is_some_and(|oc| oc.excl_rel_index == i + 1),
                 ..Default::default()
             }),
             _ => None,
         })
         .collect();
+    // ON CONFLICT DO UPDATE and DO SELECT FOR UPDATE/SHARE need UPDATE on
+    // the target (transformInsertStmt's requiresUpdatePerm); ON CONSTRAINT
+    // reads the constraint's columns.
+    if let Some(oc) = &q.on_conflict
+        && let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1))
+    {
+        if oc.action == OnConflictKind::Update
+            || (oc.action == OnConflictKind::Select && oc.lock_strength > 0)
+        {
+            r.required |= ACL_UPDATE;
+        }
+        r.updated.extend(oc.set.iter().map(|s| s.0));
+        if let Some(c) = cat.constraint(oc.constraint) {
+            r.required |= ACL_SELECT;
+            r.selected.extend(c.conkey.iter().flatten().copied());
+        }
+    }
+    // The analyzer records the columns an INSERT gives values and an
+    // UPDATE sets on the target entry.
+    let rr = q.result_relation.wrapping_sub(1);
+    let prior = q.rtable.get(rr).and_then(|r| r.perm.as_deref());
     // UPDATE and DELETE target lists carry every column; the ones that
     // are plain copies of the old value aren't "selected" or "updated".
     let mut skip: Vec<*const Expr> = Vec::new();
@@ -282,21 +360,25 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
             let trivial = matches!(&t.expr, Expr::Var(v)
                 if v.varno == q.result_relation && v.varlevelsup == 0
                     && (v.varattno == t.resno || t.resjunk));
-            if trivial {
-                skip.push(&t.expr);
-            } else if let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1)) {
+            let set = match prior {
+                Some(p) => !t.resjunk && p.updated.contains(&t.resno),
+                None => !trivial,
+            };
+            if set && let Some(Some(r)) = rels.get_mut(rr) {
                 r.updated.insert(t.resno);
+            } else if trivial {
+                skip.push(&t.expr);
             }
         }
     }
-    if let Some(Some(r)) = rels.get_mut(q.result_relation.wrapping_sub(1)) {
+    if let Some(Some(r)) = rels.get_mut(rr) {
         for a in &q.merge_action_list {
             if a.command == parser::ast::CmdType::Update {
                 r.updated.extend(a.target_list.iter().map(|t| t.resno));
             }
         }
     }
-    if let (Some(ins), Some(Some(r))) = (inserted, rels.get_mut(q.result_relation.wrapping_sub(1)))
+    if let (Some(ins), Some(Some(r))) = (inserted.or(prior.map(|p| &p.inserted)), rels.get_mut(rr))
     {
         r.inserted = ins.clone();
     }
@@ -340,23 +422,22 @@ fn collect_query(q: &Query, inserted: Option<&BTreeSet<i16>>, out: &mut Perms) {
             r.required |= ACL_SELECT;
         }
     }
-    out.rels.extend(rels.into_iter().flatten());
-    // Nested queries have relations of their own.
-    for rte in &q.rtable {
-        if let RteKind::Subquery(sq) = &rte.kind {
-            collect_query(sq, None, out);
+    for (rte, p) in q.rtable.iter_mut().zip(rels) {
+        if p.is_some() {
+            rte.perm = p.map(Box::new);
         }
     }
-    for c in &q.cte_list {
-        collect_query(&c.query, None, out);
+    // Nested queries have relations of their own.
+    for rte in &mut q.rtable {
+        if let RteKind::Subquery(sq) = &mut rte.kind {
+            mark_query(cat, sq, None, check_as);
+        }
     }
-    for e in q.exprs() {
-        walk_expr(e, 0, &mut |e, _| {
-            if let Expr::SubLink(s) = e {
-                collect_query(&s.subselect, None, out);
-            }
-            true
-        });
+    for c in &mut q.cte_list {
+        mark_query(cat, &mut c.query, None, check_as);
+    }
+    for e in q.exprs_mut() {
+        crate::rewrite::sublinks_mut(e, &mut |s| mark_query(cat, s, None, check_as));
     }
 }
 
@@ -410,7 +491,10 @@ pub fn check(ctx: &QueryCtx, p: &Perms) -> Result<()> {
 
 /// [`check`] for role `role`.
 pub fn check_as(cat: &CatalogSnapshot, role: Oid, superuser: bool, p: &Perms) -> Result<()> {
-    for r in &p.rels {
+    // views first: stock's planner checks them before ExecutorStart
+    let view = |r: &&RelPerm| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v');
+    let (views, rest): (Vec<&RelPerm>, Vec<&RelPerm>) = p.rels.iter().partition(view);
+    for r in views.into_iter().chain(rest) {
         let ok = match r.check_as {
             0 => superuser || check_one(cat, role, r),
             u => cat.is_superuser(u) || check_one(cat, u, r),

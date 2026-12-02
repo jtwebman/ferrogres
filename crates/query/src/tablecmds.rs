@@ -3297,6 +3297,7 @@ pub(crate) fn create_table_as(
         p.query.clone()
     } else {
         let mut q = analyze_query(cx, query)?;
+        crate::aclchk::mark(cx.cat, &mut q, Some(query));
         let rls = crate::rowsecurity::RlsEnv::of(ctx.guc, ctx.role);
         crate::rewrite::rewrite(cx.cat, cx.sp, cx.dt, Some(rls), &mut q)?;
         q
@@ -3398,7 +3399,7 @@ pub(crate) fn create_table_as(
         return Ok((tag.into(), Some(snap)));
     };
     let p = Prepared {
-        perms: crate::aclchk::collect(ctx.catalog, &query, None),
+        perms: crate::aclchk::perms_of(&query),
         query,
         plan,
         columns: None,

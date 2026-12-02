@@ -98,6 +98,7 @@ impl ParseState<'_> {
                     eref: eref.clone(),
                     security_barrier: false,
                     security_quals: Vec::new(),
+                    perm: None,
                 });
                 let ns = NsItem {
                     rtindex,
@@ -265,6 +266,7 @@ impl ParseState<'_> {
             },
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         });
         if j.join_using_alias.is_some() {
             return Err(not_supported("JOIN USING aliases"));
@@ -1255,6 +1257,7 @@ impl ParseState<'_> {
             eref: eref.clone(),
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         });
         let ns = NsItem {
             rtindex,

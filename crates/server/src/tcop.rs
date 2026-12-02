@@ -1564,14 +1564,17 @@ impl Session {
         if let Some(plan) = &p.plan {
             plan.check_planned()?;
         }
-        // PortalStart runs ExecutorStart (which checks permissions) for
-        // plain SELECTs; other statements start at Execute.
-        if let Some(plan) = p
-            .plan
-            .clone()
-            .filter(|p| p.query.command_type == query::nodes::CmdType::Select)
-        {
-            self.with_query_ctx(|ctx| query::check_permissions(&plan, ctx))?;
+        // Planning checks the views read; PortalStart runs ExecutorStart
+        // (which checks all permissions) for plain SELECTs; other
+        // statements start at Execute.
+        if let Some(plan) = p.plan.clone() {
+            self.with_query_ctx(|ctx| {
+                if plan.starts_at_bind() {
+                    query::check_permissions(&plan, ctx)
+                } else {
+                    query::check_view_permissions(&plan, ctx)
+                }
+            })?;
         }
         // ponytail: text-format parameters only; a Bind always uses the
         // generic plan (stock plans custom for the first five).

@@ -112,6 +112,8 @@ pub enum SpiStmt {
         query: Box<Query>,
         planned: Planned,
         columns: Option<Vec<SpiColumn>>,
+        /// Checked at each run (`ExecCheckPermissions`).
+        perms: crate::aclchk::Perms,
     },
     Utility(RawStmt),
     /// CALL, analyzed with the caller's parameters (`CallStmt`).
@@ -538,8 +540,10 @@ impl<'a> Spi<'a> {
             .extend(cx.take_warnings());
         let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
+        crate::aclchk::mark(cat, &mut query, Some(&raw.stmt));
         let rls = crate::rowsecurity::RlsEnv::of(self.env.guc, self.env.role);
         crate::rewrite::rewrite(cat, self.sp(), self.dt, Some(rls), &mut query)?;
+        let perms = crate::aclchk::perms_of(&query);
         let planned = crate::plan::plan(cat, &query)?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),
@@ -557,6 +561,7 @@ impl<'a> Spi<'a> {
                 .collect()
         });
         Ok(SpiStmt::Planned {
+            perms,
             query: Box::new(query),
             planned,
             columns,
@@ -610,12 +615,13 @@ impl<'a> Spi<'a> {
         params: &[Option<Datum>],
         limit: u64,
     ) -> Result<SpiResult> {
-        let (query, planned, columns) = match s {
+        let (query, planned, columns, perms) = match s {
             SpiStmt::Planned {
                 query,
                 planned,
                 columns,
-            } => (query, planned, columns),
+                perms,
+            } => (query, planned, columns, perms),
             SpiStmt::Utility(raw) => return self.utility(cat, sql, raw),
             SpiStmt::Call { func, columns, .. } => {
                 let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
@@ -650,6 +656,7 @@ impl<'a> Spi<'a> {
                 "%s is not allowed in a non-volatile function", what
             ));
         }
+        crate::aclchk::check_as(cat, self.env.role, self.env.superuser, perms)?;
         let snap = self.next_snapshot()?;
         let mut cx = ExecCx::new(
             self.xact.cluster(),

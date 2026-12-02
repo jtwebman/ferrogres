@@ -109,6 +109,7 @@ pub(crate) fn placeholder(
         eref: eref.clone(),
         security_barrier: false,
         security_quals: Vec::new(),
+        perm: None,
     };
     let ns = NsItem {
         rtindex: rti,

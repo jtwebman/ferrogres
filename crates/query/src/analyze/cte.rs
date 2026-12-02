@@ -670,6 +670,7 @@ impl ParseState<'_> {
             eref: eref.clone(),
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         });
         let columns = (0..types.len())
             .map(|i| {
@@ -724,6 +725,7 @@ impl ParseState<'_> {
             eref: eref.clone(),
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         });
         let columns = cols
             .iter()
