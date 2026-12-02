@@ -973,7 +973,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-2b WAL writes for sequences and multixacts
-- status: doing (agent p2-2b)
+- status: done (sequences; multixact half moved to P2-5 — needs row locks first)
 - deps: P2-2, P2-3b
 - owns: crates/storage (sequence.rs, xlog emission, multixact.rs), crates/query (nextval/setval call sites if needed)
 - do: our server logs no sequence WAL, so after a SIGKILL nextval progress since the last checkpoint is lost (values handed out again: duplicate keys). Emit `XLOG_SEQ_LOG` like sequence.c (log SEQ_LOG_VALS = 32 ahead, flush before returning a value from a fetch that wrote WAL), and create real multixacts (multixact.c) with their WAL when two xacts share-lock a row, instead of whatever we do today.
@@ -1015,7 +1015,7 @@ Test for the phase: data folders swap both ways with stock.
 - owns: crates/storage (nbtree, heapam), crates/query (tablecmds), fuzz/
 - do: fuzz target `fuzz/fuzz_targets/storage_nbtree*.rs` + harden page parsing (corrupt pages can panic); HOT updates (heap-only tuples, pruning) so UPDATE doesn't add index entries; ALTER TABLE rewrites of indexed tables (today refused) rebuilding indexes; compress index values > ~510 bytes like stock; LP_DEAD marking + bottom-up deletion; in-place pg_class stats updates like stock; lock waits for unique conflicts / concurrent CREATE INDEX (with P2-5).
 - done when: update-heavy oracle test keeps index files byte-identical to stock; fuzz target runs clean.
-- P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates.
+- P2-5 Lock manager + row locks: heavyweight locks, waits on running xids, SELECT FOR UPDATE, deadlock detection; EvalPlanQual for READ COMMITTED updates. **Today FOR SHARE/FOR UPDATE take no row lock at all** (no LockRows node, no heap_lock_tuple, no XLOG_HEAP_LOCK, no waits). Includes multixacts from P2-2b: `compute_new_xmax_infomask`, `MultiXactIdCreate/Expand` writing pg_multixact pages + `XLOG_MULTIXACT_CREATE_ID` (reuse `storage::multixact` page code), checkpoint counters, `MultiXactIdGetUpdateXid` in visibility/UPDATE/DELETE. Also `pg_get_sequence_data` page_lsn is still 0.
 ### P2-6 TOAST writes
 - status: done (leftovers → P2-6b)
 - deps: P1-56
@@ -1062,6 +1062,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-2b sequences write `XLOG_SEQ_LOG` like sequence.c (log 32 ahead, log on first fetch after a checkpoint, xid assigned so commit flushes; setval/CREATE/ALTER/RESTART log; unlogged init fork; temp none); nextval read-modify-write under one pool lock (fixed two sessions getting the same value). After SIGKILL no value is handed out twice (`we_recover_our_wal`); records match stock. Regress 47/243 after P1-59 (25 min run, 9 files still time out → P1-121).
 - P1-59 TOAST chunks fetched via the `(chunk_id, chunk_seq)` index (heaptoast.c `heap_fetch_toast_slice` keys), `Cluster::toast_rels` cache of toast rel/index pg_class positions (revalidated per use, bypassed during pg_class rewrite), aborted-inserter row versions skipped in pg_class lookups. Fetch 100 values from a 4000-value table 14.8 s → 53 ms; 20-conn DDL repro 543 s/4 timeouts → 108 s/0. Remaining throughput → P1-121.
 - P2-3b recovery slice 2: pglz/lz4 compressed FPIs (types crate decoders; zstd → stock's not-supported error), dbase CREATE_WAL_LOG, seq_redo, btree half-dead/unlink/META_CLEANUP, new `multixact.rs` (create id, zero pages, counters through checkpoints). Test `we_recover_stock_rmgrs`. Found: we write no sequence WAL → nextval values reused after a crash (P2-2b).
 - P1-119 VACUUM FULL/CLUSTER of system catalogs really rewrites them: mapped catalogs via `pg_filenode.map` (relmapper.c: seen by own xact at once, written at commit with `XLOG_RELMAP_UPDATE` before the commit record, discarded on abort, subxact change refused), non-mapped via pg_class.relfilenode, catalog TOAST swapped by content; all catalog readers resolve through the map; RELMAP redo in xlogrecovery. Also: `btoidvectorcmp`; heap.rs writes btree `name` keys up to the NUL (fixed corrupt index tuples for name + varlena keys). Test `catalog_rewrite`. Gaps (ponytail): copied rows get the rewriter's xid (crash between map write and commit leaves catalogs unreadable), TOASTed values get new OIDs (OID counter drifts after VACUUM FULL pg_proc/pg_type), relfrozenxid not updated.
