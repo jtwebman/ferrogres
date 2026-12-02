@@ -110,7 +110,7 @@ pub enum SpiKind {
 pub enum SpiStmt {
     Planned {
         query: Box<Query>,
-        planned: Planned,
+        planned: Box<Planned>,
         columns: Option<Vec<SpiColumn>>,
         /// Checked at each run (`ExecCheckPermissions`).
         perms: crate::aclchk::Perms,
@@ -563,7 +563,7 @@ impl<'a> Spi<'a> {
         Ok(SpiStmt::Planned {
             perms,
             query: Box::new(query),
-            planned,
+            planned: Box::new(planned),
             columns,
         })
     }
