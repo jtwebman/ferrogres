@@ -521,7 +521,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `plpgsql.sql`/`plpgsql_transaction.sql` remaining non-trigger hunks match.
 
 ### P1-67 planner — subquery pull-up, qual pushdown, semi/anti joins
-- status: todo
+- status: doing (agent p1-67, slice 1: pull_up_sublinks)
 - deps: P1-52
 - owns: crates/query (plan)
 - do: `prepjointree.c` pull_up_subqueries / pull_up_sublinks (IN/EXISTS → semi/anti join), qual pushdown into subqueries (`set_subquery_pathlist`), so EXPLAIN shapes and row order match stock.
@@ -938,6 +938,13 @@ Test for the phase: data folders swap both ways with stock.
 
 - (old note) P2-2 WAL: same record format as stock (`xlogrecord.h`, rmgrs heap/heap2/xact/smgr/btree/…), WAL insert, flush on commit, full-page writes; replaces the shutdown-only checkpoint record from P1-9.
 - P2-3 Checkpoints and crash recovery (redo of our and stock's WAL); kill -9 tests.
+
+### P2-3a crash recovery, slice 1 — redo of our and stock's WAL
+- status: doing (agent p2-redo)
+- deps: P2-2
+- owns: crates/storage (new xlog redo/reader module, rmgr redo fns, control.rs state, startup in lib.rs), crates/server (startup only)
+- do: on open of a folder whose pg_control state isn't `DB_SHUTDOWNED`, read WAL from the checkpoint's redo point (xlogreader.c/xlogrecovery.c: page/segment header + CRC checks, stop at the first invalid record = end of WAL) and redo xact (commit/abort → clog, subxacts), heap/heap2, btree, smgr create/truncate, clog/nextoid, XLOG_FPI/FPI_FOR_HINT (restore images incl. holes), checkpoint records; skip pages whose LSN ≥ record LSN; then write an end-of-recovery checkpoint, set state, and drop P2-2's refuse-to-start. Records we don't redo (GIN/GiST/sequence native records from stock) → clear error naming the rmgr, not silent skip.
+- done when: kill -9 tests: our server runs a workload (heap + btree + aborted/committed xacts + a checkpoint mid-way), is SIGKILLed, our server restarts and sees exactly the committed data, and stock then opens the folder cleanly; same for a folder stock crashed (stock workload limited to the rmgrs we redo).
 - P2-4 btree — split:
 
 ### P2-4a btree access method + CREATE INDEX
