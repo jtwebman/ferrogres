@@ -739,7 +739,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases match stock and the affected stock tests can run in both protocols.
 
 ### P1-98 small bugs found along the way
-- status: doing (agent p1-smallbugs)
+- status: done (pg_column_toast_chunk_id always NULL and pg_column_size/compression approximate stored form — carry stored datums from deform to fix; toast pg_class lookup ignores snapshots)
 - deps: —
 - owns: crates/query, crates/storage (toast lookup), crates/server
 - do: TOAST reads of a table created in the same uncommitted transaction fail with "could not open relation with OID" (toast lookup sees only committed catalog rows — use the session's catalog snapshot); bit-string constants `B'1010'`/`X'1F'` in the analyzer (~89 regress errors); `pg_column_size`, `pg_column_compression`, `pg_column_toast_chunk_id`; EXPLAIN of `SELECT generate_series(…)` missing the `->  Result` under ProjectSet; protocol portals and SQL cursors share one name space like stock (Bind sees a SQL cursor's name, CLOSE ALL closes protocol portals); binary FETCH / binary results of reg* types via `alias_send` everywhere.
@@ -862,6 +862,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-98: TOAST reads in the creating xact (pg_class lookup sees in-progress rows), bit-string constants B''/X'' (bit_in), pg_column_size/pg_column_compression (stored size recomputed — approximate), ProjectSet → Result like stock, one portal name space for protocol portals + SQL cursors, reg* binary output everywhere (`alias_send(ctx, typ, text)`). `tests/sql/smallbugs.sql`, `portal_names` test.
 - P1-88 SQL cursors + live portals: executor nodes own their state (no borrows; storage `ClusterRef`, shared Heap/Bt scans, MVCC check in query) so portals keep a live executor — limited Execute streams/resumes (memory flat over 1e8 rows); DECLARE (all options), FETCH/MOVE (stock's fetch logic), CLOSE [ALL], pg_cursors, BINARY, WITH HOLD materialized at commit, cursors dropped on xact end / savepoint rollback (`Session.xact_gen`), WHERE CURRENT OF (inheritance, scroll, newest version), EXPLAIN DECLARE. `tests/sql/portals.sql` 0 diffs.
 - First pgbench comparison (2026-12-01, scale 1, 15 s runs, same machine, 2 agents compiling — rough): tpcb c1 stock 7,040 / ferro 240 tps; tpcb c8 4,878 / 167; select-only c1 45,130 / 30,195; select-only c8 177,510 / 77,803. Ferro TPC-B degrades during a run (739 tps over 5 s → 240 over 15 s): no HOT/pruning/VACUUM, so dead versions pile up on the hot rows (P2-9, P2-4e), and one global buffer lock (P2-1) stops write scaling. Ferro writes no WAL/fsync yet, so the real gap is larger. Reads are 0.4–0.7× stock.
 - P1-54 JSON_TABLE (`analyze/jsontable.rs`, `exec/tablefunc.rs`, `RteKind::TableFunc`, `Plan::TableFuncScan`): all column kinds, NESTED with stock's outer/sibling-union semantics, ON ERROR/EMPTY, LATERAL, EXPLAIN Table Function Scan (+VERBOSE call), stored TABLEFUNC trees, viewdef deparse. `tests/sql/sqljson_jsontable.sql` 0 diffs (both protocols).
