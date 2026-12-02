@@ -715,6 +715,13 @@ pub fn root_offsets(p: &[u8]) -> Vec<u16> {
     root
 }
 
+/// `HeapTupleSatisfiesToast` (matches heapam_visibility.c): the inserter
+/// isn't known aborted; xmax is ignored.
+pub(crate) fn satisfies_toast(t: &HeapTuple) -> bool {
+    t.infomask & HEAP_XMIN_COMMITTED != 0
+        || t.infomask & HEAP_XMIN_INVALID == 0 && t.xmin != INVALID_XID
+}
+
 /// Which tuples a scan returns.
 pub enum Vis<'a> {
     /// [`visible`]: latest committed versions.
@@ -833,11 +840,7 @@ impl<'a> HeapScan<'a> {
                 Vis::Latest => visible(&t, &self.cluster)?,
                 Vis::Raw => true,
                 Vis::Mvcc(x, snap) => satisfies_mvcc(&t, snap, x)?,
-                // matches heapam_visibility.c HeapTupleSatisfiesToast
-                Vis::Toast => {
-                    t.infomask & HEAP_XMIN_COMMITTED != 0
-                        || t.infomask & HEAP_XMIN_INVALID == 0 && t.xmin != INVALID_XID
-                }
+                Vis::Toast => satisfies_toast(&t),
             };
             if ok {
                 return Ok(Some(t));

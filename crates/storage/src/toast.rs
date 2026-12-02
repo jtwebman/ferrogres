@@ -15,8 +15,8 @@
 
 use crate::clog::INVALID_XID;
 use crate::heap::{
-    HEADER_LEN, HEAP_HASNULL, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HeapScan, Vis,
-    xmax_locked_only,
+    HEADER_LEN, HEAP_HASNULL, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HEAP_XMIN_COMMITTED, HeapScan,
+    Vis, xmax_locked_only,
 };
 use crate::smgr::DEFAULT_TABLESPACE;
 use crate::{Cluster, Db, Oid, RelFileLocator, bootstrap};
@@ -30,91 +30,205 @@ pub const TOAST_MAX_CHUNK_SIZE: i32 = 1996;
 /// relations have a `pg_class` row in every database).
 const TEMPLATE1: Oid = 1;
 
-/// An opened TOAST table.
+/// An opened TOAST table and its `(chunk_id, chunk_seq)` index (`None`
+/// if it has none: fetches scan the table).
 struct ToastRel {
     name: String,
     loc: RelFileLocator,
+    index: Option<BtIndex>,
 }
 
-/// `table_open(va_toastrelid)`, for a value found in relation `heap`:
-/// the TOAST table's `pg_class` row, read from the heap's database.
-///
-/// ponytail: scans pg_class for every value (no relcache), and assumes the
-/// database's default tablespace is pg_default (the only one we support).
-fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> {
-    let db = Db {
-        oid: if heap.db == 0 { TEMPLATE1 } else { heap.db },
-        tablespace: DEFAULT_TABLESPACE,
-    };
+/// The relcache part TOAST reads need: `(database, toastrelid)` → the
+/// `pg_class` file and the TIDs of the TOAST table's and its index's rows
+/// in it, as last found. [`open`] re-reads those two rows on every use and
+/// rescans `pg_class` if either is no longer the latest version.
+pub(crate) type RelCache =
+    std::sync::Mutex<std::collections::HashMap<(Oid, Oid), (RelFileLocator, Tid, Tid)>>;
+
+type ClassDesc = (Vec<Attr>, [usize; 8]);
+
+/// `pg_class`'s descriptor (up to the last column [`ClassRow`] uses) and
+/// the positions of those columns.
+fn class_desc() -> ClassDesc {
     let desc = bootstrap::desc(bootstrap::PG_CLASS).expect("pg_class descriptor");
     let col = |name: &str| desc.iter().position(|a| a.name == name).unwrap();
-    let (name_i, node_i, spc_i, shared_i, pers_i) = (
+    let idx = [
+        col("oid"),
         col("relname"),
+        col("relnamespace"),
         col("relfilenode"),
         col("reltablespace"),
         col("relisshared"),
         col("relpersistence"),
-    );
-    let n = [name_i, node_i, spc_i, shared_i, pers_i]
-        .into_iter()
-        .max()
-        .unwrap()
-        + 1;
-    let loc = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
-    // Not `Cluster::scan`: the heap may be created by a transaction still
-    // in progress, whose pg_class row isn't committed. Take rows whose
-    // inserter isn't aborted and whose deleter hasn't committed; the last
-    // such version wins (the newest, if our own xact updated it). A
-    // rewrite of pg_class not committed yet has its rows in its new file
-    // only: that comes last.
-    // ponytail: no snapshot (the scan can't see the caller's); fine while
-    // nothing rewrites a TOAST table under an open reader.
-    let mut locs = vec![loc];
-    for n in c.pending_files_of(Some(db), bootstrap::PG_CLASS) {
-        locs.push(RelFileLocator { rel: n, ..loc });
+        col("reltoastrelid"),
+    ];
+    let n = idx.into_iter().max().unwrap() + 1;
+    (desc[..n].to_vec(), idx)
+}
+
+fn class_row(t: &HeapTuple, (desc, idx): &ClassDesc) -> Result<ClassRow> {
+    let v = t.deform_with(desc, &mut |_| Err(nested()))?;
+    let get = |i: usize| v[idx[i]].as_ref().ok_or_else(nested);
+    Ok(ClassRow {
+        oid: get(0)?.as_oid(),
+        name: types::nameout(get(1)?.as_bytes()),
+        namespace: get(2)?.as_oid(),
+        filenode: get(3)?.as_oid(),
+        tablespace: get(4)?.as_oid(),
+        shared: get(5)?.as_bool(),
+        temp: get(6)?.as_char() == b't',
+        toastrelid: get(7)?.as_oid(),
+    })
+}
+
+/// `xid` (a normal one) neither committed nor running: aborted or crashed.
+fn xid_aborted(c: &Cluster, xid: crate::TransactionId) -> Result<bool> {
+    Ok(
+        xid >= crate::clog::FIRST_NORMAL_XID
+            && !c.xid_in_progress(xid)
+            && !c.xid_did_commit(xid)?,
+    )
+}
+
+/// A `pg_class` row version [`open`] may use: its inserter isn't aborted
+/// and its deleter hasn't committed.
+fn class_version_ok(c: &Cluster, t: &HeapTuple) -> Result<bool> {
+    if !heap::satisfies_toast(t) || t.infomask & HEAP_XMIN_COMMITTED == 0 && xid_aborted(c, t.xmin)?
+    {
+        return Ok(false);
     }
+    let dead = t.xmax != INVALID_XID
+        && t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI) == 0
+        && !xmax_locked_only(t.infomask)
+        && c.xid_did_commit(t.xmax)?;
+    Ok(!dead)
+}
+
+/// The cached `pg_class` row at `tid`, if it is still one [`find_class`]
+/// would pick: usable and with no newer version (no updater, or one that
+/// aborted).
+fn cached_class_row(
+    c: &Cluster,
+    class: RelFileLocator,
+    tid: Tid,
+    cd: &ClassDesc,
+) -> Result<Option<ClassRow>> {
+    let Some(t) = crate::heapam::read_tuple(c, class, tid)? else {
+        return Ok(None);
+    };
+    let m = t.infomask;
+    let latest = t.xmax == INVALID_XID
+        || m & HEAP_XMAX_INVALID != 0
+        || m & HEAP_XMAX_IS_MULTI == 0 && (xmax_locked_only(m) || xid_aborted(c, t.xmax)?);
+    if !latest || !class_version_ok(c, &t)? {
+        return Ok(None);
+    }
+    class_row(&t, cd).map(Some)
+}
+
+/// The last usable version of the `pg_class` row matching `pred`, over
+/// the files `locs` (in order), with its TID.
+///
+/// Not `Cluster::scan`: the heap may be created by a transaction still in
+/// progress, whose pg_class row isn't committed. Take rows whose inserter
+/// isn't aborted and whose deleter hasn't committed; the last such version
+/// wins (the newest, if our own xact updated it). A rewrite of pg_class
+/// not committed yet has its rows in its new file only: that comes last.
+/// ponytail: no snapshot (the scan can't see the caller's); fine while
+/// nothing rewrites a TOAST table under an open reader.
+fn find_class(
+    c: &Cluster,
+    locs: &[RelFileLocator],
+    cd: &ClassDesc,
+    pred: &dyn Fn(&ClassRow) -> bool,
+) -> Result<Option<(Tid, ClassRow)>> {
     let mut found = None;
-    for l in locs {
+    for &l in locs {
         for t in HeapScan::new(c, l, Vis::Toast)? {
             let t = t?;
-            let dead = t.xmax != INVALID_XID
-                && t.infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI) == 0
-                && !xmax_locked_only(t.infomask)
-                && c.xid_did_commit(t.xmax)?;
-            if dead {
+            if !class_version_ok(c, &t)? {
                 continue;
             }
-            let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
-            if v[0].as_ref().map(|d| d.as_oid()) == Some(toastrelid) {
-                found = Some(v);
+            let r = class_row(&t, cd)?;
+            if pred(&r) {
+                found = Some((t.tid, r));
             }
         }
     }
-    if let Some(v) = found {
-        let get = |i: usize| v[i].as_ref().ok_or_else(nested);
-        let name = types::nameout(get(name_i)?.as_bytes());
-        let shared = get(shared_i)?.as_bool();
-        // A heap in a file a transaction mapped is read by that
-        // transaction: its map changes count.
-        let xid = c.pending_relmap_owner(&heap).map_or(0, |o| o.0);
-        let mut loc = locate(
-            c,
-            xid,
-            (!shared).then_some(db),
-            toastrelid,
-            &name,
-            get(node_i)?.as_oid(),
-            get(spc_i)?.as_oid(),
-        )?;
-        if get(pers_i)?.as_char() == b't' {
-            loc.backend = heap.backend;
-        }
-        return Ok(ToastRel { name, loc });
+    Ok(found)
+}
+
+/// `table_open(va_toastrelid)` + `toast_open_indexes`, for a value found
+/// in relation `heap`: the TOAST table's and its index's `pg_class` rows,
+/// read from the heap's database (remembered in [`RelCache`]).
+///
+/// ponytail: assumes the database's default tablespace is pg_default (the
+/// only one we support).
+fn open(c: &Cluster, heap: RelFileLocator, toastrelid: Oid) -> Result<ToastRel> {
+    let db = db_of(heap);
+    let class = c.locator(Some(db), bootstrap::PG_CLASS, "pg_class", 0, 0)?;
+    let pending = c.pending_files_of(Some(db), bootstrap::PG_CLASS);
+    let cd = class_desc();
+    let key = (db.oid, toastrelid);
+    let cached = match pending.is_empty() {
+        true => c.toast_rels.lock().unwrap().get(&key).copied(),
+        false => None,
+    };
+    let mut rows = None;
+    if let Some((cl, ttid, itid)) = cached
+        && cl == class
+        && let Some(toast) = cached_class_row(c, class, ttid, &cd)?
+        && toast.oid == toastrelid
+        && let Some(index) = cached_class_row(c, class, itid, &cd)?
+        && index.namespace == toast.namespace
+        && index.name == format!("{}_index", toast.name)
+    {
+        rows = Some((toast, Some(index)));
     }
-    Err(error!(
-        sqlstate::INTERNAL_ERROR,
-        "could not open relation with OID %u", toastrelid
-    ))
+    let (toast, index) = match rows {
+        Some(r) => r,
+        None => {
+            let mut locs = vec![class];
+            locs.extend(pending.iter().map(|&n| RelFileLocator { rel: n, ..class }));
+            let Some((ttid, toast)) = find_class(c, &locs, &cd, &|r| r.oid == toastrelid)? else {
+                return Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "could not open relation with OID %u", toastrelid
+                ));
+            };
+            let iname = format!("{}_index", toast.name);
+            let index = find_class(c, &locs, &cd, &|r| {
+                r.namespace == toast.namespace && r.name == iname
+            })?;
+            if let Some((itid, _)) = &index
+                && pending.is_empty()
+            {
+                c.toast_rels
+                    .lock()
+                    .unwrap()
+                    .insert(key, (class, ttid, *itid));
+            }
+            (toast, index.map(|i| i.1))
+        }
+    };
+    // A heap in a file a transaction mapped is read by that transaction:
+    // its map changes count.
+    let xid = c.pending_relmap_owner(&heap).map_or(0, |o| o.0);
+    Ok(match index {
+        Some(index) => {
+            let t = toast_index(c, xid, db, &toast, &index, heap.backend)?;
+            ToastRel {
+                name: toast.name,
+                loc: t.toast,
+                index: Some(t.index),
+            }
+        }
+        None => ToastRel {
+            loc: locator_of(c, xid, db, &toast, heap.backend)?,
+            name: toast.name,
+            index: None,
+        },
+    })
 }
 
 /// `Cluster::locator` with transaction `xid`'s own relation map changes
@@ -147,11 +261,8 @@ fn nested() -> PgError {
 }
 
 /// `heap_fetch_toast_slice`: bytes `sliceoffset..sliceoffset+slicelength`
-/// of the stored value `valueid` (`attrsize` bytes in all).
-///
-/// ponytail: a sequential scan of the whole TOAST table per value (upstream
-/// uses the `(chunk_id, chunk_seq)` btree); O(table size). Use the index
-/// once btree reads exist (P2-4).
+/// of the stored value `valueid` (`attrsize` bytes in all), through the
+/// `(chunk_id, chunk_seq)` index (a scan of the table if it has none).
 fn fetch_slice(
     c: &Cluster,
     rel: &ToastRel,
@@ -166,11 +277,45 @@ fn fetch_slice(
     let endchunk = (sliceoffset + slicelength - 1) / max;
     let all = startchunk == 0 && endchunk == totalchunks - 1;
     // The index scan's rows: chunks of this value (within the slice unless
-    // fetching all), in chunk_seq order.
+    // fetching all), in chunk_seq order. No extra key when fetching all,
+    // = for one chunk, a range otherwise.
+    let tuples: Box<dyn Iterator<Item = Result<HeapTuple>>> = match &rel.index {
+        Some(ix) => {
+            let seq = |strategy, n: i32| ScanKey {
+                attno: 2,
+                strategy,
+                arg: Some(Datum::from_i32(n)),
+                cmp: types::builtin("btint4cmp").expect("btint4cmp"),
+            };
+            let mut keys = vec![chunk_id_key(valueid)];
+            if startchunk == endchunk && !all {
+                keys.push(seq(BT_EQUAL, startchunk));
+            } else if !all {
+                keys.push(seq(BT_GREATER_EQUAL, startchunk));
+                keys.push(seq(BT_LESS_EQUAL, endchunk));
+            }
+            // systable_getnext_ordered with the TOAST snapshot. TOAST rows
+            // are never updated: the TID is the tuple.
+            let scan = BtScan::new(c, ix, keys, false);
+            Box::new(scan.filter_map(move |r| {
+                let tid = match r {
+                    Ok((tid, _)) => tid,
+                    Err(e) => return Some(Err(e)),
+                };
+                match crate::heapam::read_tuple(c, rel.loc, tid) {
+                    Ok(Some(t)) if heap::satisfies_toast(&t) => Some(Ok(t)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            }))
+        }
+        // ponytail: checksum WARNINGs of this scan are dropped (the error
+        // that follows them still surfaces); pass them on once deform can
+        // report.
+        None => Box::new(HeapScan::new(c, rel.loc, Vis::Toast)?),
+    };
     let mut chunks: Vec<(i32, Vec<u8>)> = Vec::new();
-    // ponytail: checksum WARNINGs of this scan are dropped (the error that
-    // follows them still surfaces); pass them on once deform can report.
-    for t in HeapScan::new(c, rel.loc, Vis::Toast)? {
+    for t in tuples {
         let t = t?;
         let d = &t.data;
         let h = t.hoff as usize;
@@ -333,7 +478,7 @@ pub fn detoast(c: &Cluster, heap: RelFileLocator, ptr: &External) -> Result<Vec<
 
 use crate::Transaction;
 use crate::heap::{self, Attr, HeapTuple, Tid};
-use crate::nbtree::scan::{BT_EQUAL, BtScan, ScanKey};
+use crate::nbtree::scan::{BT_EQUAL, BT_GREATER_EQUAL, BT_LESS_EQUAL, BtScan, ScanKey};
 use crate::nbtree::{self, BtIndex, KeyCol};
 use types::Datum;
 use types::varlena::{EXTSIZE_BITS, TOAST_LZ4_COMPRESSION_ID, TOAST_PGLZ_COMPRESSION_ID};
@@ -366,19 +511,7 @@ struct ClassRow {
 /// it per transaction when bulk loading big rows matters.
 fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
     let c = x.cluster();
-    let desc = bootstrap::desc(bootstrap::PG_CLASS).expect("pg_class descriptor");
-    let col = |name: &str| desc.iter().position(|a| a.name == name).unwrap();
-    let idx = [
-        col("oid"),
-        col("relname"),
-        col("relnamespace"),
-        col("relfilenode"),
-        col("reltablespace"),
-        col("relisshared"),
-        col("relpersistence"),
-        col("reltoastrelid"),
-    ];
-    let n = idx.into_iter().max().unwrap() + 1;
+    let cd = class_desc();
     let loc = locate(
         c,
         my_xid(x),
@@ -391,32 +524,21 @@ fn class_rows(x: &Transaction, db: Db) -> Result<Vec<ClassRow>> {
     let snap = x.snapshot();
     let mut rows = Vec::new();
     for t in x.scan(loc, &snap)? {
-        let t = t?;
-        let v = t.deform_with(&desc[..n], &mut |_| Err(nested()))?;
-        let get = |i: usize| v[idx[i]].as_ref().ok_or_else(nested);
-        rows.push(ClassRow {
-            oid: get(0)?.as_oid(),
-            name: types::nameout(get(1)?.as_bytes()),
-            namespace: get(2)?.as_oid(),
-            filenode: get(3)?.as_oid(),
-            tablespace: get(4)?.as_oid(),
-            shared: get(5)?.as_bool(),
-            temp: get(6)?.as_char() == b't',
-            toastrelid: get(7)?.as_oid(),
-        });
+        rows.push(class_row(&t?, &cd)?);
     }
     Ok(rows)
 }
 
 fn locator_of(
-    x: &Transaction,
+    c: &Cluster,
+    xid: crate::TransactionId,
     db: Db,
     r: &ClassRow,
     backend: Option<u32>,
 ) -> Result<RelFileLocator> {
     let mut loc = locate(
-        x.cluster(),
-        my_xid(x),
+        c,
+        xid,
         (!r.shared).then_some(db),
         r.oid,
         &r.name,
@@ -452,6 +574,19 @@ fn toast_and_index(
     else {
         return Ok(None);
     };
+    toast_index(x.cluster(), my_xid(x), db, toast, index, backend).map(Some)
+}
+
+/// TOAST table `toast` and its index `index`, located with transaction
+/// `xid`'s relation map changes.
+fn toast_index(
+    c: &Cluster,
+    xid: crate::TransactionId,
+    db: Db,
+    toast: &ClassRow,
+    index: &ClassRow,
+    backend: Option<u32>,
+) -> Result<ToastRelAndIndex> {
     let att = |name: &str, typid| Attr {
         name: name.into(),
         typid,
@@ -465,12 +600,12 @@ fn toast_and_index(
         desc: false,
         nulls_first: false,
     };
-    Ok(Some(ToastRelAndIndex {
-        toast: locator_of(x, db, toast, backend)?,
+    Ok(ToastRelAndIndex {
+        toast: locator_of(c, xid, db, toast, backend)?,
         toastrelid: toast.oid,
         index: BtIndex {
-            loc: locator_of(x, db, index, backend)?,
-            name: index_name,
+            loc: locator_of(c, xid, db, index, backend)?,
+            name: index.name.clone(),
             heap_name: toast.name.clone(),
             atts: vec![att("chunk_id", 26), att("chunk_seq", 23)],
             keys: vec![key("btoidcmp"), key("btint4cmp")],
@@ -479,7 +614,7 @@ fn toast_and_index(
             fillfactor: nbtree::BTREE_DEFAULT_FILLFACTOR,
             deduplicate: true,
         },
-    }))
+    })
 }
 
 fn db_of(rel: RelFileLocator) -> Db {
