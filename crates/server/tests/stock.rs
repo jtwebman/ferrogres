@@ -4930,6 +4930,13 @@ fn row_locks() {
         (0, Run("update fl set v = 'a3' where id = 1")),
         (0, Run("select * from fl where id = 1 for update")),
         (0, Run("commit")),
+        (0, Run("begin")),
+        (0, Run("select * from fl where id = 2 for key share")),
+        (0, Run("savepoint s")),
+        (0, Run("select * from fl where id = 2 for update")),
+        (0, Run("update fl set v = 'b2' where id = 2")),
+        (0, Run("release s")),
+        (0, Run("commit")),
         (0, Run("select * from fl order by id")),
     ];
     let (stock, ours) = both(&bin);

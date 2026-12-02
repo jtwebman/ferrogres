@@ -1114,7 +1114,9 @@ impl<'a> Node {
             Node::IndexScan(n) => n.current_tid(),
             Node::TidScan(n) => n.current_tid(),
             Node::Result { child: Some(c), .. } => c.current_tid(),
-            Node::Limit { child, .. } | Node::Subquery { child, .. } => child.current_tid(),
+            Node::Limit { child, .. }
+            | Node::LockRows { child, .. }
+            | Node::Subquery { child, .. } => child.current_tid(),
             Node::Append { children, cur } => children.get(*cur)?.current_tid(),
             Node::Instr(i) => i.inner.current_tid(),
             _ => None,

@@ -283,6 +283,14 @@ pub enum LockMode {
     Exclusive,
 }
 
+/// Our own msgid: two transactions would hold the row (a MultiXactId).
+fn multi_needed() -> errors::PgError {
+    error!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "could not lock a row another transaction holds: multixacts are not supported yet"
+    )
+}
+
 /// `compute_new_xmax_infomask`: the xmax and infomask bits for `add`
 /// (this transaction's current xid) locking (`is_update` false) or
 /// updating/deleting a tuple whose xmax is `xmax` with `infomask`/`infomask2`.
@@ -317,8 +325,11 @@ fn compute_new_xmax(
             }
             return Ok((add, m, m2));
         }
-        if infomask & (HEAP_XMAX_IS_MULTI | HEAP_XMAX_COMMITTED) != 0 {
+        if infomask & HEAP_XMAX_IS_MULTI != 0 {
             return Err(heap::multi_unsupported());
+        }
+        if infomask & HEAP_XMAX_COMMITTED != 0 {
+            return Err(multi_needed());
         }
         let locked_only = heap::xmax_locked_only(infomask);
         if x.is_current(xmax) || c.xid_in_progress(xmax) {
@@ -343,17 +354,20 @@ fn compute_new_xmax(
                     }
                 }
             };
-            if xmax == add {
+            // ponytail: a lock of another of our (sub)transactions is
+            // taken over by `add` instead of kept in a MultiXactIdCreate
+            // multixact: if `add`'s subtransaction aborts, the row is
+            // unlocked. Fix with multixacts (P2-5 slice 2).
+            if xmax == add || x.is_current(xmax) {
                 mode = mode.max(old_mode);
                 infomask |= HEAP_XMAX_INVALID;
                 continue;
             }
-            // Another transaction (or subtransaction) keeps its lock:
-            // MultiXactIdCreate.
-            return Err(heap::multi_unsupported());
+            // Another transaction keeps its lock: MultiXactIdCreate.
+            return Err(multi_needed());
         }
         if !locked_only && c.xid_did_commit(xmax)? {
-            return Err(heap::multi_unsupported());
+            return Err(multi_needed());
         }
         infomask |= HEAP_XMAX_INVALID;
     }
