@@ -989,6 +989,10 @@ impl Session {
                     "%s can only be used in transaction blocks", "DECLARE CURSOR"
                 ))
             }
+            Stmt::Lock(_) if !self.xact.in_block() => Err(error!(
+                sqlstate::NO_ACTIVE_SQL_TRANSACTION,
+                "%s can only be used in transaction blocks", "LOCK TABLE"
+            )),
             Stmt::Fetch(f) => self.fetch_stmt(f),
             s if query::utility::handles_utility(s) => self.run_utility(sql, s),
             s if crate::dbcommands::handles(s) => Ok(Done::tag(self.database_stmt(sql, s)?)),

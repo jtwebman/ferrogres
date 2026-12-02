@@ -229,6 +229,37 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }
         "text_to_table" | "text_to_table_null" => Set(text_to_table),
         "show_all_settings" => Set(show_all_settings),
+        "pg_lock_status" => Set(|cx, _| {
+            let s = cx.env()?.session;
+            let gen_ = s.xact_gen.get();
+            let rows: Vec<_> = s
+                .locks
+                .borrow()
+                .iter()
+                .filter(|l| l.0 == gen_)
+                .map(|&(_, db, rel, mode)| {
+                    Ok(vec![
+                        Some(text(b"relation".to_vec())),
+                        Some(Datum::from_oid(db)),
+                        Some(Datum::from_oid(rel)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(text(b"1/1".to_vec())),
+                        Some(Datum::from_i32(s.backend_pid)),
+                        Some(text(crate::lockcmds::mode_name(mode).as_bytes().to_vec())),
+                        Some(Datum::from_bool(true)),
+                        Some(Datum::from_bool(false)),
+                        None,
+                    ])
+                })
+                .collect();
+            Ok(Box::new(rows.into_iter()))
+        }),
         "pg_cursor" => Set(|cx, _| {
             let e = cx.env()?;
             Ok(crate::portalcmds::cursors(e.session, e.xact))

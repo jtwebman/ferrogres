@@ -817,7 +817,7 @@ fn fire_rir_rules(
 
 /// The `checkAsUser` of the relations a view reads: its owner, unless it
 /// is `security_invoker` (0: the current user).
-fn view_check_as(cat: &CatalogSnapshot, view: Oid) -> Oid {
+pub(crate) fn view_check_as(cat: &CatalogSnapshot, view: Oid) -> Oid {
     let Some(r) = cat.rel(view) else { return 0 };
     let invoker = (r.reloptions.as_ref())
         .is_some_and(|o| o.iter().any(|x| reloption_true(x, "security_invoker")));

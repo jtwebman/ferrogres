@@ -103,6 +103,7 @@ mod inherit;
 mod inline;
 mod jsondeparse;
 mod likeclause;
+mod lockcmds;
 mod matview;
 pub mod nodes;
 mod objaddr;
@@ -238,6 +239,9 @@ pub struct Session {
     pub(crate) deferred: RefCell<trigger::Deferred>,
     /// The transition tables of the trigger calls running (`QueryEnv`),
     /// innermost last.
+    /// The relation locks LOCK TABLE took, `(xact_gen, database, relation,
+    /// mode)`; see the `lockcmds` module.
+    pub(crate) locks: RefCell<Vec<(u64, Oid, Oid, i32)>>,
     pub(crate) enrs: RefCell<Vec<(String, std::rc::Rc<Vec<exec::expr::Row>>)>>,
     /// `CurrentExtensionObject`: the extension whose script is running
     /// (0 if none; `creating_extension`).

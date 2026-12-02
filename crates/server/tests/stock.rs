@@ -3885,3 +3885,10 @@ fn default_privs() {
 fn default_privs_psql() {
     psql_file("default_privs_psql.sql", "Default access privileges");
 }
+
+/// `sql/lock.sql` (P1-113: LOCK TABLE modes, permissions, views and
+/// inheritance children; single-session `pg_locks`).
+#[test]
+fn lock() {
+    difftest_file("lock.sql", include_str!("sql/lock.sql"), 100);
+}

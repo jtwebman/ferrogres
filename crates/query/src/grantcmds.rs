@@ -117,7 +117,7 @@ fn privilege_name(p: AclMode) -> &'static str {
     }
 }
 
-fn rv_relid(cx: &Cx, rv: &parser::ast::RangeVar) -> Result<Oid> {
+pub(crate) fn rv_relid(cx: &Cx, rv: &parser::ast::RangeVar) -> Result<Oid> {
     match cx.cat.range_var_get_relid(
         cx.sp,
         rv.catalogname.as_deref(),
