@@ -160,6 +160,13 @@ select a, b, grouping(a, b), sum(t1.v), max(t2.c)
  group by grouping sets ((a, b), ());
 
 -- references in subqueries should work too
+select (select a),
+       (select b),
+       (select grouping(a, b)),
+       (select sum(t1.v)),
+       (select max(t2.c))
+  from gstest1 t1 full join gstest2 t2 using (a,b)
+ group by grouping sets ((a, b), ());
 
 -- check that functionally dependent cols are not nulled
 select a, d, grouping(a,b,c)
@@ -628,12 +635,31 @@ select (select grouping(v1)) from (values ((select 1))) v(v1) group by v1;
 create temp table gstest5(id integer primary key, v integer);
 insert into gstest5 select i, i from generate_series(1,5)i;
 
+-- (EXPLAIN VERBOSE of these: GROUPING()'s arguments and the input column
+-- order differ)
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s
+from gstest5 t1
+group by grouping sets(v, s)
+order by case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+              then (select t1.v from gstest5 t2 where id = t1.id)
+              else null end
+         nulls first;
 
-
-
+select grouping((select t1.v from gstest5 t2 where id = t1.id)),
+       (select t1.v from gstest5 t2 where id = t1.id) as s,
+       case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0
+            then (select t1.v from gstest5 t2 where id = t1.id)
+            else null end as o
+from gstest5 t1
+group by grouping sets(v, s)
+order by o nulls first;
 
 -- test handling of expressions that should match lower target items
+-- (EXPLAIN: single-row VALUES isn't pulled up)
 select a < b and b < 3 from (values (1, 2)) t(a, b) group by rollup(a < b and b < 3) having a < b and b < 3;
+
+select not a from (values(true)) t(a) group by rollup(not a) having not not a;
 
 
 -- test handling of expressions nullable by grouping sets
@@ -786,3 +812,26 @@ select sum(x) within group (order by x) from generate_series(1,3) x;
 select rank(1,2) within group (order by x) from generate_series(1,3) x;
 explain (verbose, costs off) select percentile_disc(0.5) within group (order by x), rank(2) within group (order by x desc) from generate_series(1,3) x;
 explain select percentile_disc(0.5) within group (order by x) from generate_series(1,3) x;
+
+-- grouped expressions are matched before constant folding, and grouped
+-- subqueries where they appear again (P1-99)
+select not a, not not a from (values(true), (false), (null)) t(a)
+  group by rollup(not a) order by 1, 2;
+select (select a) as s, (select a) + 1, count(*) from (values (1), (2), (2)) t(a)
+  group by rollup((select a)) order by 1;
+select (select a + b) from (values (1, 2), (3, 4)) t(a, b)
+  group by rollup(a + b) order by 1;
+select a, (select a), (select a + 1), grouping(a)
+  from (values (1), (2)) t(a) group by cube(a) order by 1;
+select coalesce(a, 0), (select coalesce(a, 0))
+  from (values (1), (2)) t(a) group by rollup(coalesce(a, 0)) order by 1;
+create temp view gsv1 as
+  select a, b, sum(v), (select a) as sa, (select a + b) as sab
+  from gstest1 group by rollup(a, b);
+select pg_get_viewdef('gsv1'::regclass);
+select * from gsv1 order by a, b;
+create temp view gsv2 as
+  select not a as na, (select not a) as sna from (values (true)) t(a)
+  group by rollup(not a) having not not a;
+select pg_get_viewdef('gsv2'::regclass);
+select * from gsv2;
