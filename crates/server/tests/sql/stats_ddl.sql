@@ -177,3 +177,23 @@ SELECT i.* FROM pg_statistic_ext s, pg_identify_object(s.tableoid, s.oid, 0) i W
 SELECT i.* FROM pg_statistic_ext s, pg_identify_object_as_address(s.tableoid, s.oid, 0) i WHERE stxname = 'stx_e_s';
 SELECT pg_get_statisticsobjdef_columns(oid), pg_get_statisticsobjdef_expressions(oid) FROM pg_statistic_ext WHERE stxname = 'stx_e_s';
 DROP TABLE stx_e;
+
+-- roles owning statistics
+CREATE TABLE stx_o (a int, b int);
+CREATE ROLE stx_own1;
+CREATE ROLE stx_own2;
+CREATE STATISTICS stx_o_s ON a, b FROM stx_o;
+ALTER STATISTICS stx_o_s OWNER TO stx_own1;
+DROP ROLE stx_own1;
+SELECT deptype, refclassid::regclass FROM pg_shdepend WHERE classid = 'pg_statistic_ext'::regclass;
+REASSIGN OWNED BY stx_own1 TO stx_own2;
+SELECT stxname, stxowner::regrole FROM pg_statistic_ext WHERE stxname = 'stx_o_s';
+DROP OWNED BY stx_own2;
+SELECT stxname FROM pg_statistic_ext WHERE stxname = 'stx_o_s';
+CREATE STATISTICS stx_o_s ON a, b FROM stx_o;
+ALTER STATISTICS stx_o_s OWNER TO stx_own1;
+DROP OWNED BY stx_own1;
+SELECT stxname FROM pg_statistic_ext WHERE stxname = 'stx_o_s';
+DROP ROLE stx_own1;
+DROP ROLE stx_own2;
+DROP TABLE stx_o;
