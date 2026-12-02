@@ -862,12 +862,14 @@ struct Group {
     rows: Vec<Row>,
 }
 
+type SortKeys = Vec<(SortKey, Builtin)>;
+
 /// Grouping sets at run time (nodeAgg.c phases): the sorted rollups in
 /// order (each after the first sorts the input again), then the hashed
 /// sets (filled from the input while the first phase reads it).
 pub struct SetsRun {
     /// Per sorted rollup: its keys and each set's number of leading keys.
-    sorted: Vec<(Vec<(SortKey, Builtin)>, Vec<usize>)>,
+    sorted: Vec<(SortKeys, Vec<usize>)>,
     /// Per hashed set: its keys, initial table size and key columns.
     hashed: Vec<(Keys, u32, Vec<usize>)>,
     /// The number of group key columns (the first input columns).

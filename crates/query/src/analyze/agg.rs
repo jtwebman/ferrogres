@@ -259,7 +259,9 @@ impl ParseState<'_> {
         }
         if !direct.is_empty() {
             // Direct arguments may use Vars of the aggregate's level.
-            let (mut dvar, mut dagg): (Option<(u32, i32)>, Option<(u32, i32)>) = (None, None);
+            // (lowest level, its location)
+            let mut dvar: Option<(u32, i32)> = None;
+            let mut dagg: Option<(u32, i32)> = None;
             for e in direct {
                 walk_expr(e, 0, &mut |n, depth| {
                     match n {

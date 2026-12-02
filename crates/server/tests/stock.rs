@@ -2007,6 +2007,33 @@ fn hashagg() {
     assert!(sum.statements > 40, "{sum:?}");
 }
 
+/// `sql/groupingsets.sql` (P1-37 slice 2: grouping sets with stock's plans
+/// and row order, ordered-set and hypothetical-set aggregates, views)
+/// through `difftest`, simple protocol (COPY FROM STDIN): zero differences.
+#[test]
+fn groupingsets() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/groupingsets.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "groupingsets.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 200, "{sum:?}");
+}
+
 /// P1-68: `sql/explainanalyze.sql` (EXPLAIN ANALYZE across node types and
 /// formats, memory sizes masked) through `difftest`, simple protocol: zero
 /// differences.

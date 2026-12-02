@@ -283,21 +283,6 @@ pub(super) fn knapsack(max_weight: usize, weights: &[usize]) -> Vec<usize> {
     r
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rollup_chains() {
-        // cube(a, b): (), (a), (b), (a, b)
-        let c = extract_rollup_sets(vec![vec![], vec![1], vec![2], vec![1, 2]]);
-        assert_eq!(c, vec![vec![vec![], vec![1], vec![1, 2]], vec![vec![2]]]);
-        let r = reorder_grouping_sets(&c[0], &[]);
-        assert_eq!(r, vec![vec![1, 2], vec![1], vec![]]);
-        assert_eq!(knapsack(10, &[3, 4, 20]), vec![0, 1]);
-    }
-}
-
 impl super::Planner<'_, '_> {
     /// `consider_groupingsets_paths` (from `add_paths_to_grouping_rel`):
     /// the sorted, mixed and hashed plans of a query with grouping sets,
@@ -604,5 +589,20 @@ impl super::Planner<'_, '_> {
             ));
         }
         Ok(plans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollup_chains() {
+        // cube(a, b): (), (a), (b), (a, b)
+        let c = extract_rollup_sets(vec![vec![], vec![1], vec![2], vec![1, 2]]);
+        assert_eq!(c, vec![vec![vec![], vec![1], vec![1, 2]], vec![vec![2]]]);
+        let r = reorder_grouping_sets(&c[0], &[]);
+        assert_eq!(r, vec![vec![1, 2], vec![1], vec![]]);
+        assert_eq!(knapsack(10, &[3, 4, 20]), vec![0, 1]);
     }
 }

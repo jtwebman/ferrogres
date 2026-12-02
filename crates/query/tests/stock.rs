@@ -260,6 +260,8 @@ const QUERIES: &[&str] = &[
     "select abs(distinct relnatts) from pg_class",
     "select abs(relnatts order by relnatts) from pg_class",
     "select percentile_cont(0.5) from pg_class",
+    "select percentile_cont(0.5) within group (order by relnatts) from pg_class",
+    "select count(*) from pg_class group by rollup(relkind)",
     "select relkind from pg_class group by relkind having relnatts > 1",
     "select relkind from pg_class group by relkind order by relnatts",
     "select count(*) from pg_class limit count(*)",
@@ -710,8 +712,6 @@ const SETUP: &[&str] = &[
 /// Known differences, each a gap with a backlog item. They must still
 /// differ, so this list gets pruned as gaps close.
 const GAPS: &[&str] = &[
-    "select percentile_cont(0.5) within group (order by relnatts) from pg_class", // ordered-set aggregates
-    "select count(*) from pg_class group by rollup(relkind)",                     // grouping sets
 ];
 
 fn bin_dir() -> Option<PathBuf> {
