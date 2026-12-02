@@ -136,6 +136,25 @@ impl<'a, 'b> Ctx<'a, 'b> {
     }
 }
 
+/// The target relation held open for the length of an import.
+pub(crate) struct Held<'a>(&'a crate::Session, Oid);
+
+impl<'a> Held<'a> {
+    pub fn new(c: &Ctx<'a, '_>, relid: Oid) -> Held<'a> {
+        c.env.session.rels_open.borrow_mut().push(relid);
+        Held(c.env.session, relid)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut v = self.0.rels_open.borrow_mut();
+        if let Some(i) = v.iter().rposition(|&r| r == self.1) {
+            v.remove(i);
+        }
+    }
+}
+
 pub(crate) fn text_of(d: &Datum) -> String {
     String::from_utf8_lossy(d.as_bytes())
         .trim_end_matches('\0')
@@ -523,6 +542,18 @@ pub(crate) fn range_type_of(cat: &CatalogSnapshot, base: Oid) -> Oid {
     })
 }
 
+/// An error from a user-visible input function: a soft error (what stock's
+/// `ErrorSaveContext` catches) becomes a WARNING; one raised by user code
+/// (it has a CONTEXT) stays an error.
+pub(crate) fn soft_to_warning(c: &Ctx, mut e: PgError) -> Result<()> {
+    if e.context.is_some() {
+        return Err(e);
+    }
+    e.severity = Severity::Warning;
+    c.warn(e);
+    Ok(())
+}
+
 /// `statatt_build_stavalues`: the array of `typid` from `s`, or a WARNING.
 fn build_stavalues(
     c: &Ctx,
@@ -531,18 +562,17 @@ fn build_stavalues(
     typid: Oid,
     typmod: i32,
     allow_empty: bool,
-) -> Option<Datum> {
+) -> Result<Option<Datum>> {
     let r = typeio::array_input(c.cx.io, typid, &text_of(s), typmod);
     let d = match r {
         Ok(d) => d,
-        Err(mut e) => {
-            e.severity = Severity::Warning;
-            c.warn(e);
-            return None;
+        Err(e) => {
+            soft_to_warning(c, e)?;
+            return Ok(None);
         }
     };
-    let e = typeio::elem_info(c.cx.io.cat, typid).ok()?;
-    let arr = types::array::Array::decode(d.as_bytes(), &e).ok()?;
+    let Ok(e) = typeio::elem_info(c.cx.io.cat, typid) else { return Ok(None) };
+    let Ok(arr) = types::array::Array::decode(d.as_bytes(), &e) else { return Ok(None) };
     let ndim = arr.dims.len();
     if ndim != 1 && !(allow_empty && ndim == 0) {
         if allow_empty {
@@ -553,13 +583,13 @@ fn build_stavalues(
         } else {
             c.warning_inval("\"%s\" must be a one-dimensional array", args![staname]);
         }
-        return None;
+        return Ok(None);
     }
     if arr.items.iter().any(|i| i.is_none()) {
         c.warning_inval("\"%s\" array must not contain null values", args![staname]);
-        return None;
+        return Ok(None);
     }
-    Some(d)
+    Ok(Some(d))
 }
 
 fn array_len(c: &Ctx, d: &Datum, elem: Oid) -> usize {
@@ -641,6 +671,7 @@ fn attribute_update(c: &Ctx, a: &Args) -> Result<bool> {
     required(a, ATT_ARGS, ATTRELNAME)?;
     let relname = text_of(a[ATTRELNAME].as_ref().unwrap());
     let relid = lookup_target(c, &text_of(a[ATTRELSCHEMA].as_ref().unwrap()), &relname)?;
+    let _held = Held::new(c, relid);
     let cat = c.cat();
     let (attname, attnum);
     if let Some(n) = &a[ATTNAME] {
@@ -851,7 +882,7 @@ fn attribute_update_internal(
             ty.typid,
             ty.typmod,
             false,
-        ) {
+        )? {
             Some(vals) => {
                 if array_len(c, &vals, ty.typid) != array_len(c, &nums, FLOAT4) {
                     c.warning_inval(
@@ -881,7 +912,7 @@ fn attribute_update_internal(
             ty.typid,
             ty.typmod,
             false,
-        ) {
+        )? {
             Some(vals) => set_slot(
                 &mut t,
                 STATISTIC_KIND_HISTOGRAM,
@@ -913,7 +944,7 @@ fn attribute_update_internal(
             elemtypid,
             ty.typmod,
             true,
-        ) {
+        )? {
             Some(vals) => set_slot(
                 &mut t,
                 STATISTIC_KIND_MCELEM,
@@ -944,7 +975,7 @@ fn attribute_update_internal(
             bounds_typid,
             ty.typmod,
             false,
-        ) {
+        )? {
             Some(vals) => set_slot(
                 &mut t,
                 STATISTIC_KIND_BOUNDS_HISTOGRAM,
@@ -965,7 +996,7 @@ fn attribute_update_internal(
             FLOAT8,
             0,
             true,
-        ) {
+        )? {
             Some(vals) => set_slot(
                 &mut t,
                 STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM,

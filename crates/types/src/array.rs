@@ -876,6 +876,7 @@ pub fn elem_ops(typ: Oid) -> Option<ElemOps> {
         INTERVAL => (16, false, b'd', "interval_cmp", ""),
         TIMETZ => (12, false, b'd', "timetz_cmp", ""),
         NUMERIC => (-1, false, b'i', "numeric_cmp", "hash_numeric"),
+        JSONB => (-1, false, b'i', "jsonb_cmp", "jsonb_hash"),
         _ => return None,
     };
     Some(ElemOps {

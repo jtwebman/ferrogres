@@ -74,6 +74,7 @@ pub(crate) fn extended_update(c: &Ctx, a: &Args) -> Result<bool> {
         &text_of(a[0].as_ref().unwrap()),
         &text_of(a[1].as_ref().unwrap()),
     )?;
+    let _held = Held::new(c, relid);
     let cat = c.cat();
     let Some(st) = find_statext(c, &cat, relid, a, true) else {
         return Ok(false);
@@ -346,11 +347,11 @@ fn import_mcv(
             typbyval: t.typbyval,
         });
         let base = cat.base_type(typid);
-        let cmp = cat
+        let amproc = cat
             .default_opclass(base, 403)?
             .and_then(|o| cat.opclass(o))
             .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
-            .and_then(|f| cat.builtin(f.amproc))
+            .map(|f| f.amproc)
             .ok_or_else(|| {
                 error!(
                     sqlstate::UNDEFINED_FUNCTION,
@@ -358,6 +359,7 @@ fn import_mcv(
                     c.type_name(typid)
                 )
             })?;
+        let cmp = crate::exec::expr::function(cat, amproc)?.0;
         cmps.push(cmp);
     }
     let list = McvList {
@@ -372,13 +374,15 @@ fn import_mcv(
 }
 
 /// A WARNING from a failed input function, with the element named.
-fn warn_element(c: &Ctx, mut e: PgError, element: &str, exprnum: i32) {
-    e.severity = Severity::Warning;
+fn warn_element(c: &Ctx, mut e: PgError, element: &str, exprnum: i32) -> Result<()> {
+    if e.context.is_some() {
+        return Err(e);
+    }
     e.hint = Some(Msg {
         id: "Element \"%s\" in expression %d could not be parsed.",
         args: args![element, exprnum],
     });
-    c.warn(e);
+    soft_to_warning(c, e)
 }
 
 /// `array_in_safe`.
@@ -390,15 +394,17 @@ fn array_in_safe(
     exprnum: i32,
     element: &str,
     allow_empty: bool,
-) -> Option<Datum> {
+) -> Result<Option<Datum>> {
     let d = match typeio::array_input(c.cx.io, typid, s, typmod) {
         Ok(d) => d,
         Err(e) => {
-            warn_element(c, e, element, exprnum);
-            return None;
+            warn_element(c, e, element, exprnum)?;
+            return Ok(None);
         }
     };
-    let arr = array_of(c, &d, typid).ok()?;
+    let Ok(arr) = array_of(c, &d, typid) else {
+        return Ok(None);
+    };
     let ndim = arr.dims.len();
     if ndim != 1 && !(allow_empty && ndim == 0) {
         if allow_empty {
@@ -412,16 +418,16 @@ fn array_in_safe(
                 args![element, exprnum],
             );
         }
-        return None;
+        return Ok(None);
     }
     if arr.items.iter().any(|i| i.is_none()) {
         c.warning_inval(
             "could not import element \"%s\" in expression %d: null value found",
             args![element, exprnum],
         );
-        return None;
+        return Ok(None);
     }
-    Some(d)
+    Ok(Some(d))
 }
 
 /// `import_expressions`: the `pg_statistic[]` datum, or `None` unless every
@@ -596,35 +602,35 @@ fn import_pg_statistic(
         }
     }
     // scalar element through an input function
-    let scalar = |n: usize, f: &dyn Fn(&str) -> Result<Datum>| -> Option<Datum> {
+    let scalar = |n: usize, f: &dyn Fn(&str) -> Result<Datum>| -> Result<Option<Datum>> {
         match f(val[n].as_deref().unwrap()) {
-            Ok(d) => Some(d),
+            Ok(d) => Ok(Some(d)),
             Err(e) => {
-                warn_element(c, e, EXPR_NAMES[n], exprnum);
-                None
+                warn_element(c, e, EXPR_NAMES[n], exprnum)?;
+                Ok(None)
             }
         }
     };
     let f4 = |s: &str| types::float4in(s).map(Datum::from_f32);
     if val[N_NULL_FRAC].is_some() {
-        let Some(d) = scalar(N_NULL_FRAC, &f4) else {
+        let Some(d) = scalar(N_NULL_FRAC, &f4)? else {
             return Ok(None);
         };
         t[STANULLFRAC] = Some(d);
     }
     if val[N_AVG_WIDTH].is_some() {
-        let Some(d) = scalar(N_AVG_WIDTH, &|s| types::int4in(s).map(Datum::from_i32)) else {
+        let Some(d) = scalar(N_AVG_WIDTH, &|s| types::int4in(s).map(Datum::from_i32))? else {
             return Ok(None);
         };
         t[STAWIDTH] = Some(d);
     }
     if val[N_N_DISTINCT].is_some() {
-        let Some(d) = scalar(N_N_DISTINCT, &f4) else {
+        let Some(d) = scalar(N_N_DISTINCT, &f4)? else {
             return Ok(None);
         };
         t[STADISTINCT] = Some(d);
     }
-    let arr = |n: usize, typ: Oid, tm: i32, allow_empty: bool| {
+    let arr = |n: usize, typ: Oid, tm: i32, allow_empty: bool| -> Result<Option<Datum>> {
         array_in_safe(
             c,
             val[n].as_deref().unwrap(),
@@ -636,8 +642,8 @@ fn import_pg_statistic(
         )
     };
     if val[N_MCV].is_some() {
-        let vals = arr(N_MCV, typid, typmod, false);
-        let nums = arr(N_MCF, FLOAT4, -1, false);
+        let vals = arr(N_MCV, typid, typmod, false)?;
+        let nums = arr(N_MCF, FLOAT4, -1, false)?;
         let (Some(vals), Some(nums)) = (vals, nums) else {
             return Ok(None);
         };
@@ -651,44 +657,44 @@ fn import_pg_statistic(
         set_slot(&mut t, STATISTIC_KIND_MCV, eq, typcoll, Some(nums), Some(vals))?;
     }
     if val[N_HIST].is_some() {
-        let Some(vals) = arr(N_HIST, typid, typmod, false) else {
+        let Some(vals) = arr(N_HIST, typid, typmod, false)? else {
             return Ok(None);
         };
         set_slot(&mut t, STATISTIC_KIND_HISTOGRAM, lt, typcoll, None, Some(vals))?;
     }
     if val[N_CORR].is_some() {
-        let Some(d) = scalar(N_CORR, &f4) else {
+        let Some(d) = scalar(N_CORR, &f4)? else {
             return Ok(None);
         };
         let nums = float4_array(&[d.as_f32()]);
         set_slot(&mut t, STATISTIC_KIND_CORRELATION, lt, typcoll, Some(nums), None)?;
     }
     if val[N_MCELEM].is_some() {
-        let vals = arr(N_MCELEM, elemtypid, typmod, true);
-        let nums = arr(N_MCELEM_FREQS, FLOAT4, -1, false);
+        let vals = arr(N_MCELEM, elemtypid, typmod, true)?;
+        let nums = arr(N_MCELEM_FREQS, FLOAT4, -1, false)?;
         let (Some(vals), Some(nums)) = (vals, nums) else {
             return Ok(None);
         };
         set_slot(&mut t, STATISTIC_KIND_MCELEM, elemeqopr, typcoll, Some(nums), Some(vals))?;
     }
     if val[N_DECHIST].is_some() {
-        let Some(nums) = arr(N_DECHIST, FLOAT4, -1, false) else {
+        let Some(nums) = arr(N_DECHIST, FLOAT4, -1, false)? else {
             return Ok(None);
         };
         set_slot(&mut t, STATISTIC_KIND_DECHIST, elemeqopr, typcoll, Some(nums), None)?;
     }
     if val[N_RBH].is_some() {
-        let Some(vals) = arr(N_RBH, rtypid, typmod, false) else {
+        let Some(vals) = arr(N_RBH, rtypid, typmod, false)? else {
             return Ok(None);
         };
         set_slot(&mut t, STATISTIC_KIND_BOUNDS_HISTOGRAM, 0, 0, None, Some(vals))?;
     }
     if val[N_RLH].is_some() {
-        let Some(d) = scalar(N_REF, &f4) else {
+        let Some(d) = scalar(N_REF, &f4)? else {
             return Ok(None);
         };
         let nums = float4_array(&[d.as_f32()]);
-        let Some(vals) = arr(N_RLH, FLOAT8, -1, true) else {
+        let Some(vals) = arr(N_RLH, FLOAT8, -1, true)? else {
             return Ok(None);
         };
         set_slot(

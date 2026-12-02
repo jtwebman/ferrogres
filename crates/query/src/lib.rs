@@ -227,6 +227,9 @@ pub struct Session {
     /// Relations whose files this transaction made (`rd_createSubid`,
     /// `rd_newRelfilelocatorSubid`): TRUNCATE empties those in place.
     pub(crate) new_files: RefCell<Vec<(Oid, storage::TransactionId)>>,
+    /// Relations held open by a running statistics import: DDL on them
+    /// fails like stock's `CheckTableNotInUse` (`rd_refcnt`).
+    pub(crate) rels_open: RefCell<Vec<Oid>>,
     /// The procedural language (PL/pgSQL) handler, if the server has one.
     pub pl: Option<&'static dyn spi::ProcLanguage>,
     /// Its per-session state (compiled functions, cursors).
