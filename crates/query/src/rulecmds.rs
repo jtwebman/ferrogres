@@ -314,6 +314,10 @@ fn define_rule(cx: &Cx, ctx: &QueryCtx, s: &ast::RuleStmt) -> Result<CatalogSnap
                 .fromlist
                 .push(JoinNode::Rel(OLD_VARNO));
         }
+        // ponytail: stored trees can't hold ON CONFLICT yet.
+        if top.on_conflict.is_some() {
+            return Err(crate::analyze::not_supported("ON CONFLICT in a rule action"));
+        }
         actions.push(Some(top));
     }
 

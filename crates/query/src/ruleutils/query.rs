@@ -543,7 +543,8 @@ impl<'a, 'b> Dp<'a, 'b> {
                     result = Some(lists.as_slice());
                     result_rte = Some(rte);
                 }
-                RteKind::Relation { .. } if !from => {}
+                RteKind::Relation { .. }
+                    if !from || crate::nodes::out::rule_placeholder(q, i + 1) => {}
                 _ => return None,
             }
         }

@@ -1341,7 +1341,13 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     oids(s, 'o', co);
                 }
             }
-            let lateral = matches!(&rte.kind, RteKind::TableFunc(tf) if tf.lateral);
+            // (a VALUES list reading other entries is LATERAL: a rule's)
+            let lateral = match &rte.kind {
+                RteKind::TableFunc(tf) => tf.lateral,
+                RteKind::Values { lists, .. } => (lists.iter().flatten())
+                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0)),
+                _ => false,
+            };
             w!(
                 " :lateral {} :inFromCl {} :securityQuals <>}}",
                 b(lateral),

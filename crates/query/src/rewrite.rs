@@ -547,9 +547,22 @@ fn rewrite_rule_action(
         // VALUES reading OLD/NEW runs per row of the rest (LATERAL)
         let rtable = &sub.rtable;
         let lateral = |n: &JoinNode| {
-            matches!(n, JoinNode::Rel(r) if matches!(&rtable[r - 1].kind,
-                RteKind::Values { lists, .. } if (lists.iter().flatten())
-                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != *r))))
+            let JoinNode::Rel(r) = n else {
+                return false;
+            };
+            match &rtable[r - 1].kind {
+                RteKind::Values { lists, .. } => (lists.iter().flatten())
+                    .any(|e| e.vars().iter().any(|v| v.varlevelsup == 0 && v.varno != *r)),
+                RteKind::Subquery(sq) => {
+                    let mut found = false;
+                    walk_query(sq, 1, &mut |e, d| {
+                        found |= matches!(e, Expr::Var(v) if v.varlevelsup == d);
+                        !found
+                    });
+                    found
+                }
+                _ => false,
+            }
         };
         let (late, mut from): (Vec<JoinNode>, Vec<JoinNode>) =
             std::mem::take(&mut sub.jointree.fromlist).into_iter().partition(|n| lateral(n));

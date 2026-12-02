@@ -1540,12 +1540,20 @@ impl ParseState<'_> {
 
     /// `transformExpressionList` (no `*` expansion; DEFAULT unsupported).
     pub fn transform_expression_list(&mut self, l: &[ast::Node]) -> Result<Vec<Expr>> {
-        l.iter()
-            .map(|n| match n {
-                ast::Node::SetToDefault(_) => Err(not_supported("DEFAULT in VALUES")),
-                n => self.transform_expr(n),
-            })
-            .collect()
+        let mut out = Vec::new();
+        for n in l {
+            match n {
+                ast::Node::SetToDefault(_) => return Err(not_supported("DEFAULT in VALUES")),
+                // `t.*` stands for its columns
+                ast::Node::ColumnRef(c)
+                    if matches!(c.fields.last(), Some(ast::ColumnField::AStar)) =>
+                {
+                    out.extend(self.expand_column_ref_star(c)?.into_iter().map(|e| e.1));
+                }
+                n => out.push(self.transform_expr(n)?),
+            }
+        }
+        Ok(out)
     }
 
     /// Append to the range table, returning the new rtindex.
