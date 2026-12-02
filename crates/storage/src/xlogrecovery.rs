@@ -13,7 +13,8 @@
 //! and Btree ([`crate::nbtree::xlog`]): what we write, and what stock's
 //! plain DML writes. Anything else is an error naming the record.
 //!
-//! ponytail: no invalid-page bookkeeping (`log_invalid_page`: a page missing
+//! ponytail: every replayed page stays in memory until the end (like
+//! [`crate::bufmgr`] between checkpoints); no invalid-page bookkeeping (`log_invalid_page`: a page missing
 //! for a record is skipped without checking it was dropped later), FSM
 //! updates and the `pg_control` fields of `XLOG_PARAMETER_CHANGE`; one
 //! timeline.
