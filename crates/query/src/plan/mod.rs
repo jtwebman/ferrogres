@@ -694,6 +694,36 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // columns RETURNING reads of them. Not for INSTEAD OF triggers on a
     // view, which get the old row whole.
     let mut nmarks = 0;
+    // expand_insert_targetlist: NULL for the columns INSERT doesn't give.
+    if q.command_type == CmdType::Insert
+        && let RteKind::Relation {
+            relid,
+            relkind: b'r' | b'p',
+            ..
+        } = q.rte(q.result_relation).kind
+    {
+        let mut old = std::mem::take(&mut q.target_list);
+        for a in g.cat.columns(relid) {
+            let at = old.iter().position(|t| !t.resjunk && t.resno == a.attnum);
+            q.target_list.push(match at {
+                Some(i) => old.remove(i),
+                None => TargetEntry {
+                    expr: if a.attisdropped {
+                        crate::analyze::null_const(23)
+                    } else {
+                        crate::analyze::null_const(a.atttypid)
+                    },
+                    resno: a.attnum,
+                    resname: Some(a.attname.clone()),
+                    ressortgroupref: 0,
+                    resorigtbl: 0,
+                    resorigcol: 0,
+                    resjunk: false,
+                },
+            });
+        }
+        q.target_list.extend(old);
+    }
     if matches!(q.command_type, CmdType::Update | CmdType::Delete)
         && matches!(
             q.rte(q.result_relation).kind,
@@ -2398,8 +2428,11 @@ impl Planner<'_, '_> {
         // reltarget: every Var use except inside the pushed quals
         let mut count: HashMap<(usize, i16), i64> = HashMap::new();
         for e in q.exprs() {
+            let ret = self.target_returning(e);
             for v in e.vars() {
-                *count.entry((v.varno, v.varattno)).or_default() += 1;
+                if !(ret && v.varno == q.result_relation) {
+                    *count.entry((v.varno, v.varattno)).or_default() += 1;
+                }
             }
         }
         for rte in &q.rtable {
@@ -2492,10 +2525,26 @@ impl Planner<'_, '_> {
         ));
     }
 
+    /// `e` is the RETURNING list of an UPDATE/DELETE on a table: its columns
+    /// of the target come from the row written, not from the scan.
+    fn target_returning(&self, e: &Expr) -> bool {
+        matches!(self.q.command_type, CmdType::Update | CmdType::Delete)
+            && matches!(
+                self.q.rte(self.q.result_relation).kind,
+                RteKind::Relation { relkind: b'r' | b'p', .. }
+            )
+            && self.q.returning_list.iter().any(|t| std::ptr::eq(&t.expr, e))
+    }
+
     fn collect_needed(&mut self) {
         let mut needed: Vec<(usize, i16)> = Vec::new();
         for e in self.q.exprs() {
-            needed.extend(e.vars().iter().map(|v| (v.varno, v.varattno)));
+            let ret = self.target_returning(e);
+            needed.extend(
+                (e.vars().iter())
+                    .filter(|v| !(ret && v.varno == self.q.result_relation))
+                    .map(|v| (v.varno, v.varattno)),
+            );
         }
         // LATERAL subqueries read columns of this level.
         for rte in &self.q.rtable {
