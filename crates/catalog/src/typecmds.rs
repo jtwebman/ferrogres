@@ -1226,7 +1226,19 @@ impl CatalogSnapshot {
                 x.command_counter_increment()?;
             }
             if left.len() == pending.len() {
-                return Err(last_err.unwrap());
+                // a function with a dropped relation's row type (SETOF view)
+                // goes first (stock deletes dependents before what they use)
+                let mut any = false;
+                for &p in &procs {
+                    if cur.proc(p).is_some() {
+                        cur = cur.drop_proc(x, p)?;
+                        x.command_counter_increment()?;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return Err(last_err.unwrap());
+                }
             }
             pending = left;
         }
