@@ -983,13 +983,6 @@ pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
     Ok(l)
 }
 
-/// A range table entry as read: `RTE_GROUP` ones are replaced by their
-/// expressions before `query` returns.
-enum ReadRte {
-    Rte(RangeTblEntry, bool),
-    Group(Vec<Expr>),
-}
-
 fn unsupported(field: &str, want: &str) -> PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1131,14 +1124,13 @@ impl Reader<'_> {
     }
 
     /// `_readRangeTblEntry`.
-    fn rte(&mut self) -> Result<ReadRte> {
+    fn rte(&mut self) -> Result<(RangeTblEntry, bool)> {
         self.expect("{")?;
         self.expect("RANGETBLENTRY")?;
         self.expect(":alias")?;
         let alias = self.alias()?;
         self.expect(":eref")?;
         let eref = self.alias()?.ok_or_else(|| self.bad())?;
-        let mut group = None;
         let kind = match self.int("rtekind")? {
             0 => {
                 let relid = self.oid("relid")?;
@@ -1214,24 +1206,16 @@ impl Reader<'_> {
                     self_reference,
                 }
             }
-            9 => {
-                group = Some(self.list_field("groupexprs", Reader::expr)?);
-                RteKind::Values {
-                    lists: Vec::new(),
-                    coltypes: Vec::new(),
-                    coltypmods: Vec::new(),
-                }
-            }
+            9 => RteKind::Group {
+                exprs: self.list_field("groupexprs", Reader::expr)?,
+            },
             _ => return Err(unsupported("rtekind", "0 to 6 or 9")),
         };
         let lateral = self.boolean("lateral")?;
         self.boolean("inFromCl")?;
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
-        Ok(match group {
-            Some(g) => ReadRte::Group(g),
-            None => ReadRte::Rte(RangeTblEntry { kind, alias, eref }, lateral),
-        })
+        Ok((RangeTblEntry { kind, alias, eref }, lateral))
     }
 
     /// `_readTableFunc` (JSON_TABLE).
@@ -1541,9 +1525,8 @@ impl Reader<'_> {
 
     /// `_readQuery`. Fields we have no use for are skipped; ones whose
     /// meaning we don't support must have their default value. Vars of
-    /// join and GROUP range table entries are replaced by what they stand
-    /// for, as our analysis leaves them (`flatten_join_alias_vars`,
-    /// `flatten_group_exprs`).
+    /// join range table entries are replaced by what they stand for, as
+    /// our analysis leaves them (`flatten_join_alias_vars`).
     fn query(&mut self) -> Result<Query> {
         self.expect("{")?;
         self.expect("QUERY")?;
@@ -1614,45 +1597,20 @@ impl Reader<'_> {
         self.int("stmt_len")?;
         self.expect("}")?;
 
-        let mut group = None;
-        for (i, r) in rtable.into_iter().enumerate() {
-            match r {
-                ReadRte::Rte(mut rte, lateral) => {
-                    if let RteKind::TableFunc(tf) = &mut rte.kind {
-                        tf.lateral = lateral;
-                    }
-                    q.rtable.push(rte);
-                    if lateral {
-                        q.lateral.push(i + 1);
-                    }
-                }
-                ReadRte::Group(exprs) => {
-                    group = Some((i + 1, exprs));
-                    q.rtable.push(RangeTblEntry {
-                        kind: RteKind::Values {
-                            lists: Vec::new(),
-                            coltypes: Vec::new(),
-                            coltypmods: Vec::new(),
-                        },
-                        alias: None,
-                        eref: Alias::default(),
-                    });
-                }
+        for (i, (mut rte, lateral)) in rtable.into_iter().enumerate() {
+            if let RteKind::TableFunc(tf) = &mut rte.kind {
+                tf.lateral = lateral;
             }
+            q.rtable.push(rte);
+            if lateral {
+                q.lateral.push(i + 1);
+            }
+        }
+        // parseCheckAggregates adds the GROUP entry last.
+        if (q.group_rte()).is_some_and(|(rti, _)| rti != q.rtable.len()) {
+            return Err(unsupported("hasGroupRTE", "false"));
         }
         flatten_join_vars(&mut q);
-        if let Some((rti, exprs)) = group {
-            // parseCheckAggregates adds it last.
-            if rti != q.rtable.len() {
-                return Err(unsupported("hasGroupRTE", "false"));
-            }
-            map_query_vars(&mut q, 0, &mut |v, d| {
-                (v.varno == rti && v.varlevelsup == d && v.varattno > 0)
-                    .then(|| exprs.get(v.varattno as usize - 1).map(|e| level_copy(e, d)))
-                    .flatten()
-            });
-            q.rtable.pop();
-        }
         Ok(q)
     }
 }

@@ -102,3 +102,12 @@ select string_agg(distinct s, ',' order by g) from t;
 select count(i4, g) from t;
 drop table t;
 drop table v;
+
+-- grouped expressions are matched before constant folding, and grouped
+-- subqueries where they appear again (P1-99)
+select not a from (values(true), (false)) t(a) group by not a having not not a;
+select not a, not not a from (values(true), (false)) t(a) group by not a order by 1;
+select (select a) as s, (select a) + 1 from (values (1), (2), (2)) t(a)
+  group by (select a) order by 1;
+select (select a) + 1, count(*), (select (select a)) from (values (1), (2), (2)) t(a)
+  group by (select a) having (select a) > 1;

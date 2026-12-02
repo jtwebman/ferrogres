@@ -24,6 +24,10 @@ create view v3 as select a from t1 where a in (select x from t2 where y = t1.a) 
 create view v4 (p, q) as select * from t2;
 create view v5 as select x, sum(y) over (partition by x) as s from t2;
 create view v6 as select * from t1 full join t2 on t1.a = t2.x;
+create view v7 as select x, y, sum(y), (select x) as sx, (select x + y) as sxy
+  from t2 group by rollup(x, y);
+create view v8 as select not (x > 1) as nx, (select not (x > 1)) as snx from t2
+  group by not (x > 1) having not not (x > 1);
 insert into t1 values (1, 'a', 1), (2, 'b', -1), (3, null, 5);
 insert into t2 values (1, 2), (1, 5), (3, 3);
 select * from v1 order by 1;
@@ -32,6 +36,8 @@ select * from v3 order by 1;
 select * from v4 order by 1, 2;
 select * from v5 order by 1, 2;
 select * from v6 order by 1, 4;
+select * from v7 order by 1, 2;
+select * from v8;
 select v1.a, v4.q from v1 join v4 on v1.a = v4.p order by 1, 2;
 select (select count(*) from v1) as n;
 select c.relname, r.rulename, r.ev_type, r.ev_enabled, r.is_instead, r.ev_qual, r.ev_action

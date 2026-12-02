@@ -703,29 +703,53 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
             r = finalize_grouping(cx, &mut t.expr, 0, &group_tles, non_var);
         }
     }
-    q.target_list = tlist;
     r?;
-    let mut c = Check {
-        cx,
-        q,
-        non_var,
-        groups: group_tles.iter().map(|g| &g.1).collect(),
-        common: group_tles
-            .iter()
-            .filter(|g| common.as_ref().is_none_or(|c| c.contains(&g.0)))
-            .map(|g| &g.1)
-            .collect(),
-        func_grouped: Vec::new(),
-        in_direct: false,
-    };
-    for t in &q.target_list {
-        c.check(&t.expr, 0)?;
+    // Outside aggregate arguments, grouped expressions become Vars of the
+    // GROUP range table entry, added last.
+    let grti = q.rtable.len() + 1;
+    {
+        let mut c = Check {
+            cx,
+            q,
+            non_var,
+            grti,
+            groups: group_tles.iter().map(|g| &g.1).collect(),
+            common: group_tles
+                .iter()
+                .filter(|g| common.as_ref().is_none_or(|c| c.contains(&g.0)))
+                .map(|g| &g.1)
+                .collect(),
+            func_grouped: Vec::new(),
+            in_direct: false,
+        };
+        for t in &mut tlist {
+            c.check(&mut t.expr, 0)?;
+        }
+        if let Some(h) = &mut having {
+            finalize_grouping(cx, h, 0, &group_tles, non_var)?;
+            c.check(h, 0)?;
+        }
     }
-    if let Some(h) = &mut having {
-        finalize_grouping(cx, h, 0, &group_tles, non_var)?;
-        c.check(h, 0)?;
-    }
+    q.target_list = tlist;
     q.having_qual = having;
+    if !group_tles.is_empty() {
+        let colnames = (q.group_clause.iter())
+            .filter_map(|g| {
+                (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref)
+            })
+            .map(|t| t.resname.clone().unwrap_or_else(|| "?column?".into()))
+            .collect();
+        q.rtable.push(RangeTblEntry {
+            kind: RteKind::Group {
+                exprs: group_tles.into_iter().map(|g| g.1).collect(),
+            },
+            alias: None,
+            eref: Alias {
+                aliasname: "*GROUP*".into(),
+                colnames,
+            },
+        });
+    }
     // Per spec, aggregates can't appear in a recursive term.
     if q.has_aggs
         && q.rtable.iter().any(|r| {
@@ -931,6 +955,8 @@ struct Check<'a> {
     common: Vec<&'a Expr>,
     /// Some GROUP BY item isn't a plain column.
     non_var: bool,
+    /// The GROUP range table entry's index.
+    grti: usize,
     /// Range table entries proven functionally dependent on the grouping.
     func_grouped: Vec<usize>,
     /// Inside an ordered-set aggregate's direct arguments.
@@ -938,78 +964,103 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
-    /// `substitute_grouped_columns_mutator`, checking only (the planner
-    /// matches grouped expressions again).
+    /// `substitute_grouped_columns_mutator`: grouped expressions become
+    /// Vars of the GROUP entry, ungrouped columns are errors.
     /// `e` is `depth` query levels below the grouped query.
-    fn check(&mut self, e: &Expr, depth: u32) -> Result<()> {
+    fn check(&mut self, e: &mut Expr, depth: u32) -> Result<()> {
         match e {
             Expr::Aggref(a) if a.agglevelsup == depth => {
                 // Direct arguments are evaluated per group.
                 let save = std::mem::replace(&mut self.in_direct, true);
                 let r = a
                     .aggdirectargs
-                    .iter()
+                    .iter_mut()
                     .try_for_each(|d| self.check(d, depth));
                 self.in_direct = save;
                 return r;
             }
             Expr::Aggref(a) if a.agglevelsup > depth => return Ok(()),
             Expr::GroupingFunc(g) if g.agglevelsup >= depth => return Ok(()),
-            _ if self.non_var && self.is_group(e, depth) => return Ok(()),
+            _ if self.non_var
+                && let Some(i) = self.group_index(e, depth) =>
+            {
+                *e = self.group_var(i, depth);
+                return Ok(());
+            }
             Expr::Const(_) | Expr::Param(_) => return Ok(()),
-            Expr::Var(v) if v.varlevelsup == depth => return self.check_var(v, depth),
+            Expr::Var(v) if v.varlevelsup == depth => {
+                if let Some(i) = self.check_var(v, depth)? {
+                    *e = self.group_var(i, depth);
+                }
+                return Ok(());
+            }
             Expr::Var(_) => return Ok(()),
-            Expr::SubLink(s) => self.check_query(&s.subselect, depth + 1)?,
+            Expr::SubLink(s) => self.check_query(&mut s.subselect, depth + 1)?,
             _ => {}
         }
-        for c in e.children() {
+        for c in e.children_mut() {
             self.check(c, depth)?;
         }
         Ok(())
     }
 
     /// The expressions of a query nested `depth` levels down.
-    fn check_query(&mut self, q: &Query, depth: u32) -> Result<()> {
-        for e in q.exprs() {
+    fn check_query(&mut self, q: &mut Query, depth: u32) -> Result<()> {
+        for e in q.exprs_mut() {
             self.check(e, depth)?;
         }
-        for rte in &q.rtable {
-            if let RteKind::Subquery(sq) = &rte.kind {
+        for rte in &mut q.rtable {
+            if let RteKind::Subquery(sq) = &mut rte.kind {
                 self.check_query(sq, depth + 1)?;
             }
         }
-        for c in &q.cte_list {
-            self.check_query(&c.query, depth + 1)?;
+        for c in &mut q.cte_list {
+            self.check_query(&mut c.query, depth + 1)?;
         }
         Ok(())
     }
 
-    /// `e` (at `depth`) is a GROUP BY expression.
-    fn is_group(&self, e: &Expr, depth: u32) -> bool {
+    /// Which GROUP BY expression `e` (at `depth`) is.
+    fn group_index(&self, e: &Expr, depth: u32) -> Option<usize> {
         if depth == 0 {
-            return self.groups.contains(&e);
+            return self.groups.iter().position(|g| *g == e);
         }
-        self.groups.iter().any(|g| {
+        self.groups.iter().position(|g| {
             let mut g = (*g).clone();
             adjust_levels(&mut g, depth as i32, 0);
             &g == e
         })
     }
 
-    fn check_var(&mut self, v: &Var, depth: u32) -> Result<()> {
-        let grouped =
-            |g: &&Expr| matches!(g, Expr::Var(g) if g.varno == v.varno && g.varattno == v.varattno);
-        if (!self.non_var && self.groups.iter().any(grouped))
-            || self.func_grouped.contains(&v.varno)
+    /// `buildGroupedVar`.
+    fn group_var(&self, i: usize, depth: u32) -> Expr {
+        let g = self.groups[i];
+        let mut v =
+            crate::analyze::var(self.grti, i as i16 + 1, g.typ(), g.typmod(), g.collation());
+        if let Expr::Var(v) = &mut v {
+            v.varlevelsup = depth;
+        }
+        v
+    }
+
+    /// An ungrouped local column is an error unless it is functionally
+    /// dependent on the grouping; `Some(i)`: it is GROUP BY item `i`.
+    fn check_var(&mut self, v: &Var, depth: u32) -> Result<Option<usize>> {
+        let grouped = |g: &&Expr| matches!(g, Expr::Var(g) if g.varno == v.varno && g.varattno == v.varattno && g.varlevelsup == 0);
+        if !self.non_var
+            && let Some(i) = self.groups.iter().position(grouped)
         {
-            return Ok(());
+            return Ok(Some(i));
+        }
+        if self.func_grouped.contains(&v.varno) {
+            return Ok(None);
         }
         let rte = self.q.rte(v.varno);
         if let RteKind::Relation { relid, .. } = rte.kind
             && self.functional_grouping(relid, v.varno)
         {
             self.func_grouped.push(v.varno);
-            return Ok(());
+            return Ok(None);
         }
         let attname = match v.varattno {
             a if a > 0 => rte.eref.colnames[a as usize - 1].as_str(),

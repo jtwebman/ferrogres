@@ -1139,6 +1139,14 @@ pub enum RteKind {
         levelsup: u32,
         self_reference: bool,
     },
+    /// `RTE_GROUP` (parseCheckAggregates adds it last): the GROUP BY
+    /// expressions, in `group_clause` order. Outside aggregate arguments
+    /// the target list and HAVING read them as this entry's Vars, which
+    /// the planner replaces by `exprs` after preprocessing
+    /// ([`Query::flatten_group_vars`]).
+    Group {
+        exprs: Vec<Expr>,
+    },
 }
 
 /// `CTEMaterialize`.
@@ -1480,6 +1488,7 @@ impl Query {
                 }
                 RteKind::Values { lists, .. } => out.extend(lists.iter().flatten()),
                 RteKind::TableFunc(tf) => out.extend(tf.exprs()),
+                RteKind::Group { exprs } => out.extend(exprs),
                 _ => {}
             }
         }
@@ -1524,6 +1533,7 @@ impl Query {
                 }
                 RteKind::Values { lists, .. } => out.extend(lists.iter_mut().flatten()),
                 RteKind::TableFunc(tf) => out.extend(tf.exprs_mut()),
+                RteKind::Group { exprs } => out.extend(exprs),
                 _ => {}
             }
         }
@@ -1598,6 +1608,77 @@ pub fn adjust_query_levels(q: &mut Query, delta: i32, min: u32) {
     }
     for c in &mut q.cte_list {
         adjust_query_levels(&mut c.query, delta, min + 1);
+    }
+}
+
+impl Query {
+    /// The GROUP range table entry's rtindex and grouping expressions.
+    pub fn group_rte(&self) -> Option<(usize, &[Expr])> {
+        self.rtable
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, r)| match &r.kind {
+                RteKind::Group { exprs } => Some((i + 1, &exprs[..])),
+                _ => None,
+            })
+    }
+
+    /// `flatten_group_exprs`: the GROUP entry's Vars in the target list
+    /// and HAVING (sublink subqueries included) become the grouping
+    /// expressions they stand for.
+    pub fn flatten_group_vars(&mut self) {
+        let Some((rti, exprs)) = self.group_rte() else {
+            return;
+        };
+        let exprs = exprs.to_vec();
+        for t in &mut self.target_list {
+            flatten_group(&mut t.expr, 0, rti, &exprs);
+        }
+        if let Some(h) = &mut self.having_qual {
+            flatten_group(h, 0, rti, &exprs);
+        }
+    }
+}
+
+// matches src/backend/optimizer/util/var.c flatten_group_exprs_mutator
+fn flatten_group(e: &mut Expr, depth: u32, rti: usize, exprs: &[Expr]) {
+    fn query(q: &mut Query, depth: u32, rti: usize, exprs: &[Expr]) {
+        for e in q.exprs_mut() {
+            flatten_group(e, depth, rti, exprs);
+        }
+        for rte in &mut q.rtable {
+            if let RteKind::Subquery(sq) = &mut rte.kind {
+                query(sq, depth + 1, rti, exprs);
+            }
+        }
+        for c in &mut q.cte_list {
+            query(&mut c.query, depth + 1, rti, exprs);
+        }
+    }
+    match e {
+        Expr::Var(v) if v.varlevelsup == depth && v.varno == rti && v.varattno > 0 => {
+            let mut n = exprs[v.varattno as usize - 1].clone();
+            if depth > 0 {
+                adjust_levels(&mut n, depth as i32, 0);
+            }
+            *e = n;
+            return;
+        }
+        // Only an aggregate's direct arguments are per group.
+        Expr::Aggref(a) if a.agglevelsup == depth => {
+            for d in &mut a.aggdirectargs {
+                flatten_group(d, depth, rti, exprs);
+            }
+            return;
+        }
+        Expr::Aggref(a) if a.agglevelsup > depth => return,
+        Expr::GroupingFunc(g) if g.agglevelsup >= depth => return,
+        Expr::SubLink(s) => query(&mut s.subselect, depth + 1, rti, exprs),
+        _ => {}
+    }
+    for c in e.children_mut() {
+        flatten_group(c, depth, rti, exprs);
     }
 }
 

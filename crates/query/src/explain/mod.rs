@@ -696,7 +696,9 @@ impl<'a> Ex<'a> {
             enable: Default::default(),
             out: Out::new(opts.format),
             names: HashMap::new(),
-            rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum(),
+            // ExplainPrintPlan: the first GROUP entry doesn't count.
+            rtable_size: p.levels.iter().map(|l| l.rtes.len()).sum::<usize>()
+                - p.levels.iter().flat_map(|l| &l.rtes).any(|r| r.group) as usize,
             params: RefCell::default(),
             printed: HashSet::new(),
             windows: HashMap::new(),

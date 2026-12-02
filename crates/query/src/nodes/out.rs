@@ -15,9 +15,9 @@ pub(crate) struct Out<'a> {
     cat: Option<&'a catalog::CatalogSnapshot>,
     s: String,
     levels: Vec<Vec<Vec<usize>>>,
-    /// The GROUP entry's columns that grouping sets null: (level index,
-    /// its rtindex, the attnos).
-    gnull: Option<(usize, usize, Vec<i16>)>,
+    /// The GROUP entries' columns that grouping sets null: (level index,
+    /// its rtindex, the attnos), innermost last.
+    gnull: Vec<(usize, usize, Vec<i16>)>,
 }
 
 impl std::ops::Deref for Out<'_> {
@@ -238,12 +238,12 @@ fn node(s: &mut Out, e: &Expr) {
                 v.varcollid
             );
             let mut n: Vec<usize> = s.nulling(v).to_vec();
-            if let Some((l, g, cols)) = &s.gnull
-                && s.levels.len().checked_sub(1 + v.varlevelsup as usize) == Some(*l)
-                && v.varno == *g
-                && cols.contains(&v.varattno)
+            let l = s.levels.len().checked_sub(1 + v.varlevelsup as usize);
+            if s.gnull
+                .iter()
+                .any(|(gl, g, cols)| l == Some(*gl) && v.varno == *g && cols.contains(&v.varattno))
             {
-                n.push(*g);
+                n.push(v.varno);
             }
             for j in n {
                 w!(" {j}");
@@ -1076,62 +1076,17 @@ fn join_node(s: &mut Out, n: &JoinNode, q: &Query, at: &[Option<(Nulling, Nullin
     }
 }
 
-/// Replace, outside aggregate arguments, each expression equal to a
-/// GROUP BY expression by a Var of the GROUP range table entry `grti`
-/// (parse_agg.c `substitute_grouped_columns`).
-fn group_vars(e: &mut Expr, groups: &[Expr], grti: usize) {
-    if let Some(i) = groups.iter().position(|g| g == e) {
-        *e = Expr::Var(Var {
-            varno: grti,
-            varattno: i as i16 + 1,
-            vartype: e.typ(),
-            vartypmod: e.typmod(),
-            varcollid: e.collation(),
-            varlevelsup: 0,
-            location: Loc(-1),
-        });
-        return;
-    }
-    if matches!(e, Expr::Aggref(_) | Expr::GroupingFunc(_)) {
-        return;
-    }
-    for c in e.children_mut() {
-        group_vars(c, groups, grti);
-    }
-}
-
 /// `outNode` of a Query.
 fn query(s: &mut Out, q: &Query, is_return: bool) {
     macro_rules! w {
         ($($arg:tt)*) => { let _ = write!(s, $($arg)*); };
     }
-    let mut q = std::borrow::Cow::Borrowed(q);
-    // The GROUP range table entry (parseCheckAggregates).
-    let groups: Vec<&TargetEntry> = (q.group_clause.iter())
-        .filter_map(|g| (q.target_list.iter()).find(|t| t.ressortgroupref == g.tle_sort_group_ref))
-        .collect();
-    let group = (!groups.is_empty()).then(|| {
-        let exprs: Vec<Expr> = groups.iter().map(|t| t.expr.clone()).collect();
-        let names: Vec<String> = (groups.iter())
-            .map(|t| t.resname.clone().unwrap_or_else(|| "?column?".into()))
-            .collect();
-        (exprs, names)
-    });
-    let grti = q.rtable.len() + 1;
-    if let Some((exprs, _)) = &group {
-        let qm = q.to_mut();
-        for t in &mut qm.target_list {
-            group_vars(&mut t.expr, exprs, grti);
-        }
-        if let Some(h) = &mut qm.having_qual {
-            group_vars(h, exprs, grti);
-        }
-    }
-    let q = &*q;
+    let grti = q.group_rte().map_or(0, |g| g.0);
 
     let mut srfs = false;
-    for t in &q.target_list {
-        walk_expr(&t.expr, 0, &mut |e, _| {
+    let group_exprs = q.group_rte().map_or(&[][..], |g| g.1);
+    for e in q.target_list.iter().map(|t| &t.expr).chain(group_exprs) {
+        walk_expr(e, 0, &mut |e, _| {
             srfs |= matches!(e, Expr::Func(f) if f.funcretset);
             true
         });
@@ -1163,7 +1118,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         b(sublinks),
         b(q.has_distinct_on),
         b(q.cte_list.iter().any(|c| c.recursive)),
-        b(group.is_some()),
+        b(grti > 0),
         b(is_return)
     );
     // Nulling at the top (target list, WHERE) and inside each join.
@@ -1190,10 +1145,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         true
     };
     walk_query(q, 0, &mut mark);
-    // The grouped expressions, now behind the GROUP entry's Vars.
-    for e in group.iter().flat_map(|g| &g.0) {
-        walk_expr(e, 0, &mut mark);
-    }
     let write = matches!(
         q.command_type,
         CmdType::Insert | CmdType::Update | CmdType::Delete
@@ -1217,7 +1168,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     };
     s.push_str(" :rtable ");
     let mut perms = Vec::new();
-    if q.rtable.is_empty() && group.is_none() {
+    if q.rtable.is_empty() {
         s.push_str("<>");
     } else {
         s.push('(');
@@ -1234,7 +1185,8 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             s.push_str(" :eref ");
             alias(s, &rte.eref);
             let target = write && rti == q.result_relation;
-            let in_from = !target && !leaves.contains(&rti);
+            let in_from =
+                !target && !leaves.contains(&rti) && !matches!(rte.kind, RteKind::Group { .. });
             match &rte.kind {
                 RteKind::Relation {
                     relid,
@@ -1347,6 +1299,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     s.push_str(" :colcollations ");
                     oids(s, 'o', &colls);
                 }
+                RteKind::Group { exprs } => {
+                    s.push_str(" :rtekind 9 :groupexprs ");
+                    *s.levels.last_mut().unwrap() = top.clone();
+                    list(s, exprs, node);
+                }
                 RteKind::Cte {
                     ctename,
                     levelsup,
@@ -1378,23 +1335,6 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                 b(lateral),
                 b(in_from)
             );
-        }
-        if let Some((exprs, names)) = &group {
-            if !q.rtable.is_empty() {
-                s.push(' ');
-            }
-            s.push_str("{RANGETBLENTRY :alias <> :eref ");
-            alias(
-                s,
-                &Alias {
-                    aliasname: "*GROUP*".into(),
-                    colnames: names.clone(),
-                },
-            );
-            s.push_str(" :rtekind 9 :groupexprs ");
-            *s.levels.last_mut().unwrap() = top.clone();
-            list(s, exprs, node);
-            s.push_str(" :lateral false :inFromCl false :securityQuals <>}");
         }
         s.push(')');
     }
@@ -1461,10 +1401,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         .filter(|(_, g)| sets.iter().any(|s| !s.contains(&g.tle_sort_group_ref)))
         .map(|(i, _)| i as i16 + 1)
         .collect();
-    let saved_gnull = std::mem::replace(
-        &mut s.gnull,
-        (!nulled.is_empty()).then(|| (s.levels.len() - 1, grti, nulled)),
-    );
+    let pushed = !nulled.is_empty();
+    if pushed {
+        let l = s.levels.len() - 1;
+        s.gnull.push((l, grti, nulled));
+    }
     list(s, &q.target_list, target_entry);
     if q.returning_list.is_empty() {
         s.push_str(" :override 0 :onConflict <> :returningOldAlias <> :returningNewAlias <> :returningList <>");
@@ -1478,7 +1419,9 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
     list(s, &q.grouping_sets, grouping_set);
     s.push_str(" :havingQual ");
     opt(s, q.having_qual.as_ref());
-    s.gnull = saved_gnull;
+    if pushed {
+        s.gnull.pop();
+    }
     s.push_str(" :windowClause ");
     list(s, &q.window_clause, window_clause);
     s.push_str(" :distinctClause ");
