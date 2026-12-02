@@ -137,16 +137,24 @@ pub(crate) fn col_updatable(rti: usize, t: &TargetEntry) -> Option<&'static str>
 }
 
 /// A temporary relation the query reads (`query_uses_temp_object`).
-fn temp_relation(cat: &CatalogSnapshot, q: &Query) -> Option<Oid> {
+pub(crate) fn temp_relation(cat: &CatalogSnapshot, q: &Query) -> Option<Oid> {
+    find_relation(cat, q, &|r| r.relpersistence == b't')
+}
+
+/// A relation `pred` accepts that the query reads (also inside
+/// subqueries, CTEs and sublinks).
+pub(crate) fn find_relation(
+    cat: &CatalogSnapshot,
+    q: &Query,
+    pred: &dyn Fn(&catalog::PgClass) -> bool,
+) -> Option<Oid> {
     for rte in &q.rtable {
         match &rte.kind {
-            RteKind::Relation { relid, .. }
-                if cat.rel(*relid).is_some_and(|r| r.relpersistence == b't') =>
-            {
+            RteKind::Relation { relid, .. } if cat.rel(*relid).is_some_and(pred) => {
                 return Some(*relid);
             }
             RteKind::Subquery(sq) => {
-                if let Some(r) = temp_relation(cat, sq) {
+                if let Some(r) = find_relation(cat, sq, pred) {
                     return Some(r);
                 }
             }
@@ -155,14 +163,14 @@ fn temp_relation(cat: &CatalogSnapshot, q: &Query) -> Option<Oid> {
     }
     let mut found = None;
     for c in &q.cte_list {
-        found = found.or_else(|| temp_relation(cat, &c.query));
+        found = found.or_else(|| find_relation(cat, &c.query, pred));
     }
     for e in q.exprs() {
         walk_expr(e, 0, &mut |e, _| {
             if let Expr::SubLink(s) = e
                 && found.is_none()
             {
-                found = temp_relation(cat, &s.subselect);
+                found = find_relation(cat, &s.subselect, pred);
             }
             true
         });

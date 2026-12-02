@@ -445,6 +445,16 @@ pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
 
 fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
     let cat = cx.io.cat;
+    // ExecOpenScanRelation: RelationIsScannable
+    if let Plan::SeqScan { relid, .. }
+    | Plan::IndexScan { relid, .. }
+    | Plan::BitmapHeapScan { relid, .. } = plan
+        && let Some(r) = cat.rel(*relid)
+        && r.relkind == b'm'
+        && !r.relispopulated
+    {
+        return Err(crate::matview::not_populated(cat, r.oid));
+    }
     let quals = |q: &[crate::nodes::Expr], l: &Layout| {
         q.iter()
             .map(|e| compile(cat, e, l))

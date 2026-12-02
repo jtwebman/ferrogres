@@ -1708,7 +1708,10 @@ pub(crate) fn rename(
 ) -> Result<Option<CatalogSnapshot>> {
     let rv = stmt.relation.as_ref().unwrap();
     let cat = cx.cat;
-    if matches!(stmt.rename_type, ObjectType::Table | ObjectType::View) {
+    if matches!(
+        stmt.rename_type,
+        ObjectType::Table | ObjectType::View | ObjectType::Matview
+    ) {
         let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
             skip_notice(notices, &rv.relname);
             return Ok(None);
@@ -1719,6 +1722,14 @@ pub(crate) fn rename(
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"%s\" is not a view", &rv.relname
+            ));
+        }
+        if stmt.rename_type == ObjectType::Matview
+            && cat.rel(relid).is_some_and(|r| r.relkind != b'm')
+        {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a materialized view", &rv.relname
             ));
         }
         return Ok(Some(cat.rename_relation(ctx.xact, relid, &stmt.newname)?));
@@ -1845,6 +1856,12 @@ pub(crate) fn set_schema(
         return Ok(None);
     };
     let rel = cx.cat.rel(relid).unwrap().clone();
+    if stmt.object_type == ObjectType::Matview && rel.relkind != b'm' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a materialized view", &rv.relname
+        ));
+    }
     if rel.relkind == b't' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
@@ -2087,6 +2104,17 @@ fn strip_into(stmt: &Stmt) -> Stmt {
     Stmt::Select(s)
 }
 
+/// `CreateTableAsRelExists`'s lookup.
+pub(crate) fn ctas_exists(cx: &Cx, ctx: &QueryCtx, rv: &ast::RangeVar) -> Result<bool> {
+    let mut made = None;
+    let (nsp, _) = creation_namespace(cx, ctx, rv, &mut made)?;
+    Ok(made
+        .as_ref()
+        .unwrap_or(cx.cat)
+        .rel_by_name(&rv.relname, nsp)
+        .is_some())
+}
+
 /// `ExecCreateTableAs`. Returns the tag and the new catalogs.
 pub(crate) fn create_table_as(
     cx: &Cx,
@@ -2238,6 +2266,9 @@ fn analyze_query(cx: &Cx, stmt: &Stmt) -> Result<crate::nodes::Query> {
 pub(crate) fn analyze_ctas(cx: &Cx, stmt: &Stmt) -> Result<()> {
     match stmt {
         Stmt::CreateTableAs(c) if matches!(*c.query, Stmt::Execute(_)) => Ok(()),
+        Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => {
+            crate::matview::transform(cx, c).map(drop)
+        }
         Stmt::CreateTableAs(c) => analyze_query(cx, &c.query).map(drop),
         Stmt::Select(_) => analyze_query(cx, &strip_into(stmt)).map(drop),
         _ => Ok(()),

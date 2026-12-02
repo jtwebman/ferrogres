@@ -207,6 +207,46 @@ pub fn options(sql: &str, list: &[DefElem]) -> Result<Opts> {
 pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let opts = options(sql, &stmt.options)?;
     let start = std::time::Instant::now();
+    // EXPLAIN [ANALYZE] CREATE TABLE AS / CREATE MATERIALIZED VIEW: the
+    // plan of the query; ANALYZE then also creates the relation.
+    // ponytail: the query runs twice with ANALYZE (instrumented, then
+    // for the relation's rows); fine unless it has side effects.
+    let ctas = match &*stmt.query {
+        parser::ast::Stmt::CreateTableAs(c) => Some(&**c),
+        _ => None,
+    };
+    let mut notices = Vec::new();
+    if let Some(c) = ctas {
+        let cx = crate::analyze::Cx {
+            cat: ctx.catalog,
+            sp: ctx.search_path,
+            dt: ctx.dt,
+            sql,
+            params: None,
+            warnings: Default::default(),
+        };
+        // CreateTableAsRelExists
+        if crate::tablecmds::ctas_exists(&cx, ctx, &c.into.rel)? {
+            if !c.if_not_exists {
+                return Err(error!(
+                    sqlstate::DUPLICATE_TABLE,
+                    "relation \"%s\" already exists", &c.into.rel.relname
+                ));
+            }
+            notices.push(errors::report!(
+                Notice,
+                sqlstate::DUPLICATE_TABLE,
+                "relation \"%s\" already exists, skipping",
+                &c.into.rel.relname
+            ));
+            return Ok(UtilityResult {
+                tag: "EXPLAIN".into(),
+                catalog: None,
+                notices,
+                rows: Some((vec![result_column(&opts)], Vec::new())),
+            });
+        }
+    }
     let (prepared, ext) = if let parser::ast::Stmt::Execute(e) = &*stmt.query {
         crate::preparecmds::plan_execute(sql, e, ctx)?
     } else {
@@ -216,6 +256,7 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
             parser::ast::Stmt::DeclareCursor(d) => {
                 (&*d.query, d.options & parser::ast::CURSOR_OPT_SCROLL != 0)
             }
+            parser::ast::Stmt::CreateTableAs(c) => (&*c.query, false),
             q => (q, false),
         };
         if !crate::handles(query) {
@@ -253,7 +294,9 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         crate::aclchk::check(ctx, &prepared.perms)?;
         let mut cx = crate::exec_cx(&prepared, ctx);
         cx.instr = Some(Instrumentation::new(opts.timing));
-        if let Plan::ModifyTable { .. } = prepared.plan.plan {
+        if ctas.is_some_and(|c| c.into.skip_data) {
+            // WITH NO DATA: the plan is never run.
+        } else if let Plan::ModifyTable { .. } = prepared.plan.plan {
             let (_, rows) = crate::exec::modify::run(&cx, &prepared.plan.plan)?;
             let n = rows.len() as f64;
             let key = crate::exec::instr::key(&prepared.plan.plan);
@@ -353,10 +396,16 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
     } else {
         vec![vec![Some(text)]]
     };
+    let mut catalog = None;
+    if opts.analyze && ctas.is_some() {
+        let r = crate::utility::utility(sql, &stmt.query, ctx)?;
+        catalog = r.catalog;
+        notices = r.notices;
+    }
     Ok(UtilityResult {
         tag: "EXPLAIN".into(),
-        catalog: None,
-        notices: Vec::new(),
+        catalog,
+        notices,
         rows: Some((vec![result_column(&opts)], rows)),
     })
 }

@@ -118,6 +118,7 @@ pub mod tsearchcmds;
 pub mod typecmds;
 pub mod utility;
 mod vacuum;
+mod matview;
 mod view;
 
 use catalog::{CatalogSnapshot, SearchPath};
@@ -577,6 +578,12 @@ fn run_datums(
 /// (also checked by [`execute`]; the simple query protocol checks before
 /// sending the row description, as `ExecutorStart` does).
 pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
+    // ExecOpenScanRelation: RelationIsScannable
+    if let Some(m) = view::find_relation(ctx.catalog, &p.query, &|r| {
+        r.relkind == b'm' && !r.relispopulated
+    }) {
+        return Err(matview::not_populated(ctx.catalog, m));
+    }
     aclchk::check(ctx, &p.perms)
 }
 

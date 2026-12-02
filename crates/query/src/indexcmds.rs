@@ -1246,7 +1246,7 @@ pub(crate) fn insert_entries(
 
 /// `index_build`: fill index `index` (empty, or a new file of REINDEX)
 /// from its table and update both relations' stats. Returns the catalogs.
-fn build_index(
+pub(crate) fn build_index(
     ctx: &QueryCtx,
     cat: &CatalogSnapshot,
     index: Oid,

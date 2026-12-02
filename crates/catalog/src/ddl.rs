@@ -514,12 +514,12 @@ pub(crate) fn class_vals(c: &ClassRow) -> Vals {
         ("relkind", ch(c.kind)),
         ("relnatts", int2(c.natts)),
         ("relchecks", int2(0)),
-        ("relhasrules", boolean(c.kind == b'v')),
+        ("relhasrules", boolean(matches!(c.kind, b'v' | b'm'))),
         ("relhastriggers", boolean(false)),
         ("relhassubclass", boolean(false)),
         ("relrowsecurity", boolean(false)),
         ("relforcerowsecurity", boolean(false)),
-        ("relispopulated", boolean(true)),
+        ("relispopulated", boolean(c.kind != b'm')),
         ("relreplident", ch(c.replident)),
         ("relispartition", boolean(false)),
         ("relrewrite", oid(0)),
@@ -864,7 +864,8 @@ impl CatalogSnapshot {
             .then(|| self.temp_backend(def.namespace))
             .flatten();
         let composite = kind == b'c';
-        let relid = if kind != b'r' {
+        let stored = matches!(kind, b'r' | b'm');
+        let relid = if !stored {
             self.new_oid(x, |o| self.rel(o).is_some())?
         } else {
             self.new_relfilenode(x, backend)?
@@ -883,10 +884,10 @@ impl CatalogSnapshot {
             rel,
             backend,
         };
-        if kind == b'r' {
+        if stored {
             self.create_rel_storage(x, loc(relid), persistence)?;
         }
-        let toast = kind == b'r' && needs_toast_table(&atts, &typmods, encoding);
+        let toast = stored && needs_toast_table(&atts, &typmods, encoding);
 
         // Defaults and constraints get their OIDs before the toast table.
         let mut attrdefs = Vec::new();
@@ -1022,20 +1023,20 @@ impl CatalogSnapshot {
             namespace: def.namespace,
             reltype: type_oid,
             owner: def.owner,
-            am: if kind == b'r' { HEAP_AM } else { 0 },
+            am: if stored { HEAP_AM } else { 0 },
             pages: 0,
             tuples: -1.0,
             toastrelid: toast_oid,
             hasindex: false,
             kind,
             natts: atts.len() as i16,
-            replident: if matches!(kind, b'r' | b'p') {
+            replident: if matches!(kind, b'r' | b'm' | b'p') {
                 b'd'
             } else {
                 b'n'
             },
-            frozenxid: if kind == b'r' { recent_xmin } else { 0 },
-            minmxid: if kind == b'r' { minmxid } else { 0 },
+            frozenxid: if stored { recent_xmin } else { 0 },
+            minmxid: if stored { minmxid } else { 0 },
             persistence,
             options: text_array(&def.options),
             tablespace: def.tablespace,
@@ -1076,7 +1077,7 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        if matches!(kind, b'r' | b'p') {
+        if matches!(kind, b'r' | b'm' | b'p') {
             system_columns(&w, &mut rows, relid)?;
         }
 
@@ -1304,7 +1305,7 @@ impl CatalogSnapshot {
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        if !matches!(rel.relkind, b'r' | b'v' | b'S' | b'p') {
+        if !matches!(rel.relkind, b'r' | b'v' | b'm' | b'S' | b'p') {
             // ponytail: no "Use DROP ... to remove" hint (DropErrorMsgWrongType's table).
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1353,6 +1354,8 @@ impl CatalogSnapshot {
                 Arg::Msg(Msg {
                     id: if rel.relkind == b'v' {
                         "view %s"
+                    } else if rel.relkind == b'm' {
+                        "materialized view %s"
                     } else {
                         "table %s"
                     },
