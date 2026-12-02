@@ -47,10 +47,12 @@ mod partition;
 mod policy;
 mod proc_ddl;
 mod publication;
+mod rawtuple;
 mod roles;
 mod rows;
 mod schema;
 mod sequence;
+mod statext;
 mod tablecmds;
 mod tablespace;
 mod trigger;
@@ -84,10 +86,13 @@ pub use publication::{
     NewSubscription, PG_PUBLICATION, PG_PUBLICATION_NAMESPACE, PG_PUBLICATION_REL, PG_SUBSCRIPTION,
     PG_SUBSCRIPTION_REL, PubFlags, SubEd,
 };
+pub use rawtuple::Tuple;
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
 pub use schema::object_is_pinned;
 pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
+pub const PG_STATISTIC_RELID: Oid = 2619;
+pub use statext::{NewStatExt, PG_STATISTIC_EXT, PG_STATISTIC_EXT_DATA};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};
 pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_TS_TEMPLATE};
@@ -145,6 +150,7 @@ pub struct Rows {
     pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
+    pub statistic_ext: Vec<PgStatisticExt>,
     pub event_trigger: Vec<PgEventTrigger>,
     pub default_acl: Vec<PgDefaultAcl>,
     pub publication: Vec<PgPublication>,
@@ -372,6 +378,7 @@ impl CatalogSnapshot {
         rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
+        rows.statistic_ext = get(c, &s)?;
         rows.event_trigger = get(c, &s)?;
         rows.default_acl = get(c, &s)?;
         rows.publication = get(c, &s)?;
@@ -765,6 +772,23 @@ impl CatalogSnapshot {
     }
     pub fn trigger(&self, oid: Oid) -> Option<&PgTrigger> {
         get(&self.rows.trigger, &self.trig_oid, &oid)
+    }
+    /// STATEXTOID
+    pub fn statext(&self, oid: Oid) -> Option<&PgStatisticExt> {
+        self.rows.statistic_ext.iter().find(|s| s.oid == oid)
+    }
+    /// STATEXTNAMENSP
+    pub fn statext_by_name(&self, name: &str, nsp: Oid) -> Option<&PgStatisticExt> {
+        (self.rows.statistic_ext.iter()).find(|s| s.stxnamespace == nsp && s.stxname == name)
+    }
+    /// A table's extended statistics objects (`RelationGetStatExtList`
+    /// order: by OID).
+    pub fn statexts_of(&self, relid: Oid) -> Vec<&PgStatisticExt> {
+        let mut v: Vec<&PgStatisticExt> = (self.rows.statistic_ext.iter())
+            .filter(|s| s.stxrelid == relid)
+            .collect();
+        v.sort_by_key(|s| s.oid);
+        v
     }
     /// PARTRELID: a partitioned table's partition key.
     pub fn partitioned_table(&self, relid: Oid) -> Option<&PgPartitionedTable> {

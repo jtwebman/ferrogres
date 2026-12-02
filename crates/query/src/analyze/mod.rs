@@ -550,6 +550,7 @@ pub(crate) enum ExprKind {
     CycleMark,
     IndexExpression,
     IndexPredicate,
+    StatsExpression,
     CheckConstraint,
     TriggerWhen,
     Policy,
@@ -583,6 +584,7 @@ impl ExprKind {
             ExprKind::ColumnDefault => "DEFAULT",
             ExprKind::IndexExpression => "index expression",
             ExprKind::IndexPredicate => "index predicate",
+            ExprKind::StatsExpression => "statistics expression",
             ExprKind::CheckConstraint => "CHECK",
             ExprKind::TriggerWhen => "WHEN",
             ExprKind::Policy => "POLICY",
@@ -689,6 +691,10 @@ impl ParseState<'_> {
             ExprKind::IndexExpression => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in index expressions"
+            ),
+            ExprKind::StatsExpression => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in statistics expressions"
             ),
             ExprKind::PartitionBound => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

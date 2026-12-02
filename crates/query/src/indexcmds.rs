@@ -138,7 +138,7 @@ pub(crate) fn choose_relation_name(
 }
 
 /// `makeObjectName`.
-fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
+pub(crate) fn catalog_make_object_name(name1: &str, name2: &str, label: &str) -> String {
     let clip = |s: &str, mut n: usize| -> String {
         while !s.is_char_boundary(n) {
             n -= 1;

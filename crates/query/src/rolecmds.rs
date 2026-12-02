@@ -835,6 +835,10 @@ impl St<'_, '_> {
                 let t = self.object_description(1259, p.polrelid, 0)?;
                 format!("policy {} on {t}", p.polname)
             }
+            catalog::PG_STATISTIC_EXT => {
+                cat.statext(objid)?;
+                crate::statscmds::describe(&self.cx, objid).render()
+            }
             catalog::PG_FOREIGN_DATA_WRAPPER => {
                 format!("foreign-data wrapper {}", cat.fdw_by_oid(objid)?.fdwname)
             }
@@ -1328,6 +1332,7 @@ impl St<'_, '_> {
                         | catalog::PG_EVENT_TRIGGER
                         | catalog::PG_NAMESPACE_RELID
                         | catalog::PG_DEFAULT_ACL
+                        | catalog::PG_STATISTIC_EXT
                         | catalog::PG_PUBLICATION),
                     ) => {
                         if !foreign.contains(&(c, d.2, 0)) {
@@ -1501,6 +1506,11 @@ impl St<'_, '_> {
                         self.ctx.xact,
                         d.2,
                         &vec![("proowner", Some(Datum::from_oid(newrole)))],
+                    )?,
+                    catalog::PG_STATISTIC_EXT => self.cat().alter_statext(
+                        self.ctx.xact,
+                        d.2,
+                        &vec![("stxowner", Some(Datum::from_oid(newrole)))],
                     )?,
                     _ => continue,
                 };

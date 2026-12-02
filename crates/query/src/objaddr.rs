@@ -341,6 +341,15 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             id.names = vec![e.evtname.clone()];
             id.name = Some(e.evtname.clone());
         }
+        PG_STATISTIC_EXT => {
+            let s = cat.statext(obj)?;
+            id.type_desc = "statistics object".into();
+            let n = nsp(s.stxnamespace)?;
+            id.identity = qq(&n, &s.stxname);
+            id.schema = Some(n.clone());
+            id.names = vec![n, s.stxname.clone()];
+            id.name = Some(s.stxname.clone());
+        }
         PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj)?;
             id.type_desc = "policy".into();
@@ -417,6 +426,7 @@ pub(crate) fn object_namespace(cat: &CatalogSnapshot, a: ObjAddr) -> Option<Oid>
             .iter()
             .find(|d| d.oid == a.1)
             .and_then(|d| rel(d.adrelid)),
+        PG_STATISTIC_EXT => cat.statext(a.1).map(|s| s.stxnamespace),
         PG_TRIGGER => cat.trigger(a.1).and_then(|t| rel(t.tgrelid)),
         PG_POLICY => cat
             .rows

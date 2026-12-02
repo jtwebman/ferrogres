@@ -80,6 +80,15 @@ impl ParseState<'_> {
                 location,
             ));
         }
+        if self.expr_kind == ExprKind::StatsExpression {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in statistics expression"
+                ),
+                location,
+            ));
+        }
         if self.expr_kind == ExprKind::GeneratedColumn {
             return Err(self.pos(
                 error!(

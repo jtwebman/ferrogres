@@ -1535,6 +1535,112 @@ fn get_indexdef_worker(
     Ok(Some(buf))
 }
 
+/// `pg_get_statisticsobj_worker`.
+pub(crate) fn get_statisticsobjdef(
+    io: &IoCx,
+    statextid: Oid,
+    columns_only: bool,
+) -> Result<Option<String>> {
+    let cat = io.cat;
+    let Some(st) = cat.statext(statextid) else {
+        return Ok(None);
+    };
+    let exprs = match &st.stxexprs {
+        Some(s) => crate::nodes::read::string_to_list(s)?,
+        None => Vec::new(),
+    };
+    let ncolumns = st.stxkeys.len() + exprs.len();
+    let mut buf = String::new();
+    if !columns_only {
+        let nsp = cat.namespace(st.stxnamespace).map(|n| {
+            if n.nspname.starts_with("pg_temp_") {
+                "pg_temp"
+            } else {
+                n.nspname.as_str()
+            }
+        });
+        let _ = write!(
+            buf,
+            "CREATE STATISTICS {}",
+            quote_qualified(nsp, &st.stxname)
+        );
+        let has = |k: u8| st.stxkind.contains(&k);
+        let (nd, dep, mcv) = (has(b'd'), has(b'f'), has(b'm'));
+        if (!nd || !dep || !mcv) && ncolumns > 1 {
+            let kinds: Vec<&str> = [(nd, "ndistinct"), (dep, "dependencies"), (mcv, "mcv")]
+                .iter()
+                .filter(|k| k.0)
+                .map(|k| k.1)
+                .collect();
+            let _ = write!(buf, " ({})", kinds.join(", "));
+        }
+        buf.push_str(" ON ");
+    }
+    let mut colno = 0;
+    for &k in &st.stxkeys {
+        if colno > 0 {
+            buf.push_str(", ");
+        }
+        let a = cat
+            .attribute(st.stxrelid, k)
+            .map_or("???", |a| a.attname.as_str());
+        buf.push_str(&quote(a));
+        colno += 1;
+    }
+    let pretty = Pretty {
+        paren: true,
+        indent: false,
+        schema: false,
+    };
+    for e in &exprs {
+        let s = deparse_expression(io, e, st.stxrelid, pretty);
+        if colno > 0 {
+            buf.push_str(", ");
+        }
+        if looks_like_function(e) {
+            buf.push_str(&s);
+        } else {
+            let _ = write!(buf, "({s})");
+        }
+        colno += 1;
+    }
+    if !columns_only {
+        let r = cat.rel(st.stxrelid);
+        let nsp = (r.filter(|_| !cat.relation_is_visible(io.sp, st.stxrelid)))
+            .and_then(|r| cat.namespace(r.relnamespace))
+            .map(|n| match n.nspname.starts_with("pg_temp_") {
+                true => "pg_temp".to_string(),
+                false => n.nspname.clone(),
+            });
+        let _ = write!(
+            buf,
+            " FROM {}",
+            quote_qualified(nsp.as_deref(), r.map_or("???", |r| r.relname.as_str()))
+        );
+    }
+    Ok(Some(buf))
+}
+
+/// `pg_get_statisticsobjdef_expressions`.
+pub(crate) fn get_statisticsobjdef_expressions(io: &IoCx, statextid: Oid) -> Result<Option<Datum>> {
+    let Some(st) = io.cat.statext(statextid) else {
+        return Ok(None);
+    };
+    let Some(s) = &st.stxexprs else {
+        return Ok(None);
+    };
+    let pretty = Pretty {
+        paren: false,
+        indent: true,
+        schema: false,
+    };
+    let items: Vec<Datum> = crate::nodes::read::string_to_list(s)?
+        .iter()
+        .map(|e| Datum::from_bytes(deparse_expression(io, e, st.stxrelid, pretty).as_bytes()))
+        .collect();
+    Ok(Some(catalog::make_array(25, 1, &items, -1, b'i')))
+}
+
 /// `flatten_reloptions`: `name=value` pairs, the value quoted unless it is
 /// a plain identifier-like word.
 fn flatten_reloptions(opts: &[String]) -> String {
@@ -1946,8 +2052,37 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
         "satisfies_hash_partition" => {
             Scalar(|cx, a| crate::partition::satisfies_hash(cx.io.cat, a))
         }
-        // No extended statistics objects can exist yet (no CREATE STATISTICS).
-        "pg_get_statisticsobjdef_columns" => Scalar(|_, _| Ok(None)),
+        "pg_get_statisticsobjdef" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(get_statisticsobjdef(cx.io, r.as_oid(), false))
+        }),
+        "pg_get_statisticsobjdef_columns" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            reply(get_statisticsobjdef(cx.io, r.as_oid(), true))
+        }),
+        "pg_get_statisticsobjdef_expressions" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            get_statisticsobjdef_expressions(cx.io, r.as_oid())
+        }),
+        // namespace.c pg_statistics_obj_is_visible.
+        "pg_statistics_obj_is_visible" => Scalar(|cx, a| {
+            let Some(r) = &a[0] else { return Ok(None) };
+            let cat = cx.io.cat;
+            let Some(st) = cat.statext(r.as_oid()) else {
+                return Ok(None);
+            };
+            let mut vis = false;
+            for &ns in &cx.io.sp.path {
+                if Some(ns) == cx.io.sp.temp {
+                    continue;
+                }
+                if let Some(f) = cat.statext_by_name(&st.stxname, ns) {
+                    vis = f.oid == st.oid;
+                    break;
+                }
+            }
+            Ok(Some(Datum::from_bool(vis)))
+        }),
         // partitionfuncs.c pg_partition_root.
         "pg_partition_root" => Scalar(|cx, a| {
             let cat = cx.io.cat;

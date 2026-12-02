@@ -813,6 +813,16 @@ impl CatalogSnapshot {
                 idxs.push(obj);
             }
         }
+        // extended statistics using the column
+        let stxs: Vec<Oid> = (deps.iter())
+            .filter(|d| d.0 == crate::PG_STATISTIC_EXT)
+            .map(|d| d.1)
+            .collect();
+        if !stxs.is_empty() {
+            let snap = self.drop_statexts(x, &stxs)?;
+            x.command_counter_increment()?;
+            return snap.drop_column(x, relid, attnum);
+        }
         if !cons.is_empty() || !idxs.is_empty() {
             let mut snap = CatalogSnapshot::new(self.db, self.rows.clone());
             for con in cons {

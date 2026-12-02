@@ -67,6 +67,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::trigger::handles(stmt)
         || crate::rulecmds::handles(stmt)
         || crate::policycmds::handles(stmt)
+        || crate::statscmds::handles(stmt)
         || crate::foreigncmds::handles(stmt)
         || crate::evtrig::handles(stmt)
         || crate::publicationcmds::handles(stmt)
@@ -283,6 +284,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     if crate::rulecmds::handles(stmt) {
         return crate::rulecmds::run(sql, stmt, ctx);
     }
+    if crate::statscmds::handles(stmt) {
+        return crate::statscmds::run(sql, stmt, ctx);
+    }
     if crate::policycmds::handles(stmt) {
         return crate::policycmds::run(sql, stmt, ctx);
     }
@@ -380,7 +384,11 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
 /// `AccessTempTableNamespace`: the session's temp namespace, made now
 /// (`InitTempTableNamespace`) if it has none; `made` gets the catalogs
 /// with it.
-fn access_temp(cx: &Cx, ctx: &QueryCtx, made: &mut Option<CatalogSnapshot>) -> Result<Oid> {
+pub(crate) fn access_temp(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    made: &mut Option<CatalogSnapshot>,
+) -> Result<Oid> {
     if let Some(n) = ctx.session.temp_namespace(ctx.xact) {
         return Ok(n);
     }

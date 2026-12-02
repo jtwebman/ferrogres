@@ -834,6 +834,7 @@ fn all_objects(cat: &CatalogSnapshot) -> HashSet<ObjAddr> {
     s.extend(r.attrdef.iter().map(|t| (PG_ATTRDEF, t.oid, 0)));
     s.extend(r.trigger.iter().map(|t| (PG_TRIGGER, t.oid, 0)));
     s.extend(r.policy.iter().map(|t| (PG_POLICY, t.oid, 0)));
+    s.extend((r.statistic_ext.iter()).map(|t| (catalog::PG_STATISTIC_EXT, t.oid, 0)));
     s.extend(r.rewrite.iter().map(|t| (2618, t.oid, 0)));
     s.extend(r.namespace.iter().map(|t| (PG_NAMESPACE_RELID, t.oid, 0)));
     s.extend(r.cast.iter().map(|t| (PG_CAST, t.oid, 0)));
@@ -1178,6 +1179,7 @@ fn collected(
                 catalog::PG_PROC_RELID
                 | catalog::PG_NAMESPACE_RELID
                 | catalog::PG_POLICY
+                | catalog::PG_STATISTIC_EXT
                 | PG_CAST
                 | catalog::PG_OPCLASS
                 | catalog::PG_OPFAMILY

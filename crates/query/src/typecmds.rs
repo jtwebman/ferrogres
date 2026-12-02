@@ -596,6 +596,7 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                     .map_or("", |s| s.subname.as_str())
             ],
         },
+        catalog::PG_STATISTIC_EXT => crate::statscmds::describe(cx, obj),
         catalog::PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj);
             Msg {

@@ -1415,6 +1415,87 @@ fn schemas() {
     }
 }
 
+/// `sql/stats_ddl.sql` (P1-115: CREATE/ALTER/DROP STATISTICS) through
+/// `difftest`, simple and extended protocol, each on fresh folders: zero
+/// differences.
+#[test]
+fn stats_ddl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/stats_ddl.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "stats_ddl.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/stats_import.sql` (P1-115: upstream's stats_import.sql, the
+/// statements that don't need a real ANALYZE) through `difftest`, simple
+/// and extended protocol, each on fresh folders: zero differences.
+#[test]
+fn stats_import() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/stats_import.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "stats_import.sql", &opts, &mut out)
+            .unwrap();
+        assert!(sum.statements > 150, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/stats_psql.sql` (P1-115: psql's `\d` "Statistics objects:" section
+/// and `\dX`) through psql on fresh stock and ferrogres folders: identical
+/// output.
+#[test]
+fn stats_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "stats_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "stats_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Statistics objects:"), "stock:\n{a}");
+    assert!(a == b, "stats_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/subqueries.sql` (P1-18: DISTINCT, set operations, sublinks,
 /// LATERAL, WITH) through `difftest`, simple and extended protocol, each
 /// on fresh folders: zero differences.

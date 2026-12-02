@@ -354,6 +354,10 @@ impl ParseState<'_> {
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in index expressions"
             ),
+            ExprKind::StatsExpression => error!(
+                sqlstate::GROUPING_ERROR,
+                "aggregate functions are not allowed in statistics expressions"
+            ),
             ExprKind::PartitionBound => error!(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in partition bound"
@@ -427,6 +431,9 @@ fn grouping_msg(m: &'static str) -> &'static str {
         }
         "aggregate functions are not allowed in index expressions" => {
             "grouping operations are not allowed in index expressions"
+        }
+        "aggregate functions are not allowed in statistics expressions" => {
+            "grouping operations are not allowed in statistics expressions"
         }
         "aggregate functions are not allowed in index predicates" => {
             "grouping operations are not allowed in index predicates"
@@ -514,6 +521,9 @@ impl ParseState<'_> {
             }
             ExprKind::IndexExpression => {
                 Some("window functions are not allowed in index expressions")
+            }
+            ExprKind::StatsExpression => {
+                Some("window functions are not allowed in statistics expressions")
             }
             ExprKind::PartitionBound => Some("window functions are not allowed in partition bound"),
             ExprKind::PartitionExpression => {
