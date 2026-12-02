@@ -570,7 +570,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `select * from pg_views` and `pg_get_viewdef` over every system view match stock.
 
 ### P1-74 views leftovers and rules
-- status: doing (agent p1-rules)
+- status: todo (rules + CHECK OPTION done; left: checkAsUser (rule/view statements checked as owner), security_barrier qual ordering for UPDATE/DELETE → P1-104, security_invoker, ON CONFLICT in rule actions, ALSO SELECT rows to client, NOTIFY actions, RETURNING NEW.* in UPDATE/DELETE actions, DML-WITH in actions, DEFAULT deparse in rule VALUES, FOR UPDATE OF old)
 - deps: P1-31, P1-51
 - owns: crates/query (rewrite, view), crates/catalog
 - do: WITH [LOCAL|CASCADED] CHECK OPTION enforcement, security_barrier/security_invoker, permission checks on base tables as the view owner (`checkAsUser`), DROP view-with-dependents DETAIL, CREATE RULE + rule firing (DO INSTEAD/ALSO, pg_settings update rule), keep USING/NATURAL/LATERAL/CTE-alias info in the analyzer so `ev_action` matches stock there.
@@ -773,6 +773,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `GENERATED ALWAYS AS (expr) STORED` and PG18+ `VIRTUAL` (the default in 18+: computed on read, attgenerated 'v') in CREATE TABLE / ADD COLUMN, attgenerated + pg_attrdef rows identical to stock, computed on INSERT/UPDATE/COPY (stored) or at scan (virtual), the restrictions and errors (`cannot insert a non-DEFAULT value into column "%s"`, no references to other generated columns/system columns/volatile fns, no generated in partition keys…), ALTER COLUMN SET/DROP EXPRESSION, ADD GENERATED via LIKE INCLUDING GENERATED, inheritance/partition rules, triggers seeing generated values, psql `\d`.
 - done when: `generated_stored.sql` and `generated_virtual.sql` core cases match stock.
 
+### P1-104 security_barrier views and leakproof ordering (security)
+- status: todo
+- deps: P1-74
+- owns: crates/query (plan qual ordering, rewrite)
+- do: quals from a security_barrier view (and RLS later) must run before any non-leakproof user qual: stock tags RestrictInfos with `security_level` and only reorders within a level (`order_qual_clauses`, `leakproof` in pg_proc, `contain_leaked_vars`). Today for UPDATE/DELETE through a barrier view the planner can reorder a cheap user function ahead of the view's qual, so the function sees hidden rows. **Leaks data** — do before RLS.
+- done when: the security_barrier sections of updatable_views.sql/select_views.sql match stock (incl. NOTICE-raising leaky functions seeing only allowed rows).
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -890,6 +897,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-74 rules (`query/rulecmds.rs`, rule firing in `rewrite.rs`): CREATE [OR REPLACE]/DROP/ALTER RULE, ENABLE/DISABLE RULE, COMMENT ON RULE (pg_rewrite/pg_depend identical), ALSO/INSTEAD/NOTHING/qualified INSTEAD, multiple actions in order with command-counter increments and stock's command-tag choice, RETURNING in INSTEAD rules, recursion error; pg_get_ruledef/pg_rules/\d+ deparse DML actions; WITH LOCAL/CASCADED CHECK OPTION enforced (nested views, INSTEAD OF triggers); ALTER VIEW SET/RESET; pg_relation_is_updatable counts rules/triggers. INSERT now analyzed upstream's way (target first RTE, `unnamed_subquery`, WITH supported). `tests/sql/rules.sql` (+ upstream rules.sql 1–890) and `check_option.sql` 0 diffs (both protocols). security_barrier ordering gap → P1-104.
 - P1-102 ALTER TABLE: ALTER CONSTRAINT (FK ENFORCED/NOT ENFORCED add/drop RI triggers + validate, DEFERRABLE/INITIALLY, CHECK enforceability through inheritance, NOT NULL [NO] INHERIT), REPLICA IDENTITY (all forms), CLUSTER ON / SET WITHOUT CLUSTER, ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION (+index columns), ALTER INDEX SET/RESET and ALTER COLUMN n SET STATISTICS, OF type / NOT OF + typed-table guards, SET LOGGED/UNLOGGED (rewrite), SET TABLESPACE (page copy via smgr), SET ACCESS METHOD heap/DEFAULT. `catalog::create_fk_triggers` split out. `tests/sql/altertable.sql` ~330 stmts 0 diffs (both protocols). Generated columns missing entirely → P1-103.
 - P1-66: COMMIT/ROLLBACK [AND CHAIN] in non-atomic CALL/DO (stock errors, cursor loops, SECURITY DEFINER atomic), SET/RESET/SET LOCAL/SET TRANSACTION/SHOW via SPI (`query/varcmds.rs`, search_path applies to later stmts, restored on rollback), PL composites (row assignment, RETURN row(...), composite args, `(f()).col`, coldef lists on PL record fns, `r.*`/`new.*` expansion). `tests/sql/plpgsql_xact.sql` 142 stmts 0 diffs (both protocols).
 - P1-99 grouped expressions rewritten at parse time like stock 19 (RTE_GROUP: GROUP BY exprs become GROUP Vars, flattened after preprocessing; nulled by grouping sets correctly; stored view trees with RTE_GROUP match stock). Fixed wrong results: nulled keys inside subqueries, a grouped subquery repeated in the select list, `not not a` vs a `not a` key. (First agent stopped by an API safeguard false positive; finished on Sonnet.)
