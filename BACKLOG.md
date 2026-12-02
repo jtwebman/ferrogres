@@ -781,7 +781,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the security_barrier sections of updatable_views.sql/select_views.sql match stock (incl. NOTICE-raising leaky functions seeing only allowed rows).
 
 ### P1-105 correctness: outer-join virtual columns, CHECK on partitioned tables
-- status: doing (agent p1-correctness)
+- status: done (outer-join reduction missing in general; DROP NOT NULL / ALTER COLUMN TYPE with children, VALIDATE NOT VALID NOT NULL left)
 - deps: P1-103, P1-90
 - owns: crates/query (rewrite/plan for virtual cols, tablecmds ADD CONSTRAINT)
 - do: (a) a VIRTUAL generated column read from the null-extended side of an outer join can return a non-NULL value — stock wraps the expansion so it goes NULL with the row (PHV-like / varnullingrels); **wrong results**; (b) ALTER TABLE ADD CHECK on a partitioned table doesn't verify rows already in its partitions (even for plain columns) — **lets invalid data stand**; recurse validation like stock.
@@ -795,11 +795,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those cases match stock in a stock test (both protocols).
 
 ### P1-107 RETURNING old / new (PG18+)
-- status: todo
+- status: doing (agent p1-returning)
 - deps: P1-24, P1-96
 - owns: crates/query (analyze RETURNING, exec modify)
 - do: `RETURNING old.*, new.*` / `RETURNING WITH (OLD AS o, NEW AS n) …` for INSERT/UPDATE/DELETE/MERGE (+ ON CONFLICT, rules/views, triggers' effects), varreturningtype in stored trees, ruleutils deparse, EXPLAIN VERBOSE output. Hit by the MERGE, rules, views and generated-columns agents.
 - done when: `returning.sql` core cases match stock.
+
+### P1-108 row-level security
+- status: doing (agent p1-rls)
+- deps: P1-51, P1-104
+- owns: crates/query (rewrite RLS quals via securityQuals/WCOs, policy DDL), crates/catalog (pg_policy, relrowsecurity/relforcerowsecurity)
+- do: CREATE/ALTER/DROP POLICY (PERMISSIVE/RESTRICTIVE, FOR ALL/SELECT/INSERT/UPDATE/DELETE, TO roles, USING / WITH CHECK), ALTER TABLE ENABLE/DISABLE/FORCE/NO FORCE ROW LEVEL SECURITY, pg_policy rows identical to stock; applying policies in the rewriter (`rewrite/rowsecurity.c` get_row_security_policies: USING as securityQuals on the RTE at the right security level, WITH CHECK as WCOs incl. ON CONFLICT and MERGE), `row_security` GUC, BYPASSRLS / table owner / FORCE rules, `pg_policies` view, `row_security_active()`, psql `\d` "Policies:" section, policy deps on roles/functions, stock's errors (`new row violates row-level security policy for table "%s"`).
+- done when: `rowsecurity.sql` core cases match stock (~190 regress errors are CREATE POLICY / ENABLE ROW LEVEL SECURITY).
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -918,6 +925,8 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- **pg_regress 43/243.**
+- P1-105: VIRTUAL generated columns read above an outer join that can null them stay unexpanded in the rewriter and are computed at the table scan (`Planner::virtual_scan`), so they go NULL with the row (LEFT/RIGHT/FULL, nested, GROUP BY/rollup, subqueries, CTEs, views; EXPLAIN VERBOSE matches); ALTER TABLE phase 3 on partitioned tables now validates every leaf (ADD CHECK, VALIDATE multi-level), SET NOT NULL / ADD … NOT NULL recurse to children like stock. `tests/sql/nulled_virtual.sql` 0 diffs.
 - P1-106: ON CONFLICT DO UPDATE/DO SELECT through auto-updatable views check the existing row against each view's quals (innermost first) → stock's `conflicting row is not visible through view` (plain/barrier/CHECK OPTION/nested); ON CONFLICT exprs now rewritten to the base table; Describe of EXECUTE returns the prepared statement's RowDescription. `tests/sql/onconflict_views.sql` 100+ stmts 0 diffs (both protocols).
 - P1-104 security_barrier: securityQuals on RTEs for UPDATE/DELETE through barrier views (nested views stack; ready for RLS), `order_qual_clauses` by security level then cost (leakproof + cheap may jump), index quals only if leakproof, leakproof/no-view-column quals pushed into barrier subqueries, volatile varless quals run per row, `contain_leaked_vars`, `RangeTblEntry::security_barrier` in stored trees. `tests/sql/secbarrier.sql` 131 stmts 0 diffs (both protocols, NOTICE output of leaky fns included). Found: ON CONFLICT through views updates hidden rows, EXECUTE Describe NoData → P1-106.
 - P1-103 generated columns: GENERATED ALWAYS AS (…) STORED / VIRTUAL (attgenerated s/v, pg_attrdef + pg_depend identical, \d, pg_get_expr); STORED computed after BEFORE triggers on INSERT/UPDATE/COPY/MERGE/ON CONFLICT; VIRTUAL stored as NULL and expanded in the rewriter (`crate::generated::expand_virtual`, also in CHECK, trigger WHEN, ON CONFLICT, NOT NULL); stock's restriction errors; ADD COLUMN, SET/DROP EXPRESSION, DROP COLUMN deps, ALTER TYPE rules; LIKE INCLUDING GENERATED. `generated` (psql, ~2000 lines of generated_stored+generated_virtual) and `generated_protocols` 0 diffs. Two correctness bugs found → P1-105.
