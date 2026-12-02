@@ -965,7 +965,7 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-2b WAL writes for sequences and multixacts
-- status: todo
+- status: doing (agent p2-2b)
 - deps: P2-2, P2-3b
 - owns: crates/storage (sequence.rs, xlog emission, multixact.rs), crates/query (nextval/setval call sites if needed)
 - do: our server logs no sequence WAL, so after a SIGKILL nextval progress since the last checkpoint is lost (values handed out again: duplicate keys). Emit `XLOG_SEQ_LOG` like sequence.c (log SEQ_LOG_VALS = 32 ahead, flush before returning a value from a fetch that wrote WAL), and create real multixacts (multixact.c) with their WAL when two xacts share-lock a row, instead of whatever we do today.
