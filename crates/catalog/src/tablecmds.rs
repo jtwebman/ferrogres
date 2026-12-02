@@ -1006,6 +1006,33 @@ impl CatalogSnapshot {
             (o(v, 0), o(v, 1)) == me && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
         })?;
         w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+        // AlterSeqNamespaces: the sequences the table owns come along
+        let mut seqs: Vec<Oid> = Vec::new();
+        for (dep, refd, ty) in self.all_deps(x)? {
+            if dep.0 == PG_CLASS
+                && refd.0 == PG_CLASS
+                && refd.1 == relid
+                && matches!(ty, b'a' | b'i')
+                && self.rel(dep.1).is_some_and(|r| r.relkind == b'S' && r.relnamespace == old)
+                && !seqs.contains(&dep.1)
+            {
+                seqs.push(dep.1);
+            }
+        }
+        for seq in seqs {
+            let sname = self.rel(seq).unwrap().relname.clone();
+            if self.rel_by_name(&sname, nsp).is_some() {
+                return Err(error!(
+                    sqlstate::DUPLICATE_TABLE,
+                    "relation \"%s\" already exists in schema \"%s\"", &sname, nspname
+                ));
+            }
+            self.update_class(x, &mut rows, seq, |_, e| e.set("relnamespace", oid(nsp)))?;
+            self.delete_where(x, PG_DEPEND, 5, |v| {
+                (o(v, 0), o(v, 1)) == (PG_CLASS, seq) && (o(v, 3), o(v, 4)) == (PG_NAMESPACE, old)
+            })?;
+            w.depend((PG_CLASS, seq, 0), (PG_NAMESPACE, nsp, 0), b'n')?;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

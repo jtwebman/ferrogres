@@ -72,31 +72,44 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
 /// The table statements of [`handles_utility`].
 fn handles_table_utility(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Create(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
+        Stmt::Create(_) | Stmt::CreateForeignTable(_) | Stmt::Truncate(_) | Stmt::View(_) => true,
         Stmt::CreateTableAs(c) => matches!(c.objtype, ObjectType::Table | ObjectType::Matview),
         Stmt::RefreshMatView(_) => true,
         Stmt::Drop(d) => matches!(
             d.remove_type,
-            ObjectType::Table | ObjectType::View | ObjectType::Matview
+            ObjectType::Table | ObjectType::View | ObjectType::Matview | ObjectType::ForeignTable
         ),
         Stmt::AlterTable(a) => {
             matches!(
                 a.objtype,
-                ObjectType::Table | ObjectType::Matview | ObjectType::Index | ObjectType::View
+                ObjectType::Table
+                    | ObjectType::Matview
+                    | ObjectType::Index
+                    | ObjectType::View
+                    | ObjectType::ForeignTable
             )
         }
         Stmt::Rename(r) => {
             matches!(
                 r.rename_type,
-                ObjectType::Table | ObjectType::View | ObjectType::Matview
+                ObjectType::Table
+                    | ObjectType::View
+                    | ObjectType::Matview
+                    | ObjectType::ForeignTable
             ) || (r.rename_type == ObjectType::Column
                 && matches!(
                     r.relation_type,
-                    ObjectType::Table | ObjectType::View | ObjectType::Matview
+                    ObjectType::Table
+                        | ObjectType::View
+                        | ObjectType::Matview
+                        | ObjectType::ForeignTable
                 ))
         }
         Stmt::AlterObjectSchema(a) => {
-            matches!(a.object_type, ObjectType::Table | ObjectType::Matview)
+            matches!(
+                a.object_type,
+                ObjectType::Table | ObjectType::Matview | ObjectType::ForeignTable
+            )
         }
         Stmt::Select(_) => tablecmds::select_into(stmt).is_some(),
         _ => false,
@@ -146,7 +159,20 @@ fn command_name(stmt: &Stmt) -> &'static str {
             crate::vacuum::tag(stmt)
         }
         Stmt::Create(_) => "CREATE TABLE",
+        Stmt::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
         Stmt::View(_) => "CREATE VIEW",
+        Stmt::Drop(d) if d.remove_type == ObjectType::ForeignTable => "DROP FOREIGN TABLE",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::ForeignTable => "ALTER FOREIGN TABLE",
+        Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::ForeignTable => {
+            "ALTER FOREIGN TABLE"
+        }
+        Stmt::Rename(r)
+            if r.rename_type == ObjectType::ForeignTable
+                || (r.rename_type == ObjectType::Column
+                    && r.relation_type == ObjectType::ForeignTable) =>
+        {
+            "ALTER FOREIGN TABLE"
+        }
         Stmt::Drop(d) if d.remove_type == ObjectType::View => "DROP VIEW",
         Stmt::Drop(d) if d.remove_type == ObjectType::Matview => "DROP MATERIALIZED VIEW",
         Stmt::RefreshMatView(_) => "REFRESH MATERIALIZED VIEW",
@@ -269,6 +295,10 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     let n = &mut notices;
     let (tag, catalog) = match stmt {
         Stmt::Create(c) => (tag.to_string(), create_table(&cx, c, ctx, n)?),
+        Stmt::CreateForeignTable(c) => (
+            tag.to_string(),
+            create_relation_ext(&cx, &c.base, ctx, n, b'f', Some(c))?,
+        ),
         Stmt::View(v) => (tag.to_string(), crate::view::create_view(&cx, v, ctx, n)?),
         Stmt::Drop(d) => (tag.to_string(), drop_table(&cx, d, ctx, n)?),
         Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => {
@@ -297,7 +327,7 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     // Typmod WARNINGs; CREATE TABLE resolves each column type twice
     // (transformColumnDefinition, then DefineRelation without a position).
     let warnings = cx.take_warnings();
-    if matches!(stmt, Stmt::Create(_)) {
+    if matches!(stmt, Stmt::Create(_) | Stmt::CreateForeignTable(_)) {
         let again = warnings.iter().cloned().map(|mut w| {
             w.position = None;
             w
@@ -851,6 +881,22 @@ pub(crate) fn create_relation(
     notices: &mut Vec<PgError>,
     kind: u8,
 ) -> Result<Option<CatalogSnapshot>> {
+    create_relation_ext(cx, stmt, ctx, notices, kind, None)
+}
+
+/// [`create_relation`], and for a foreign table (`foreign`, kind `f`) the
+/// `CreateForeignTable` that follows `DefineRelation`.
+pub(crate) fn create_relation_ext(
+    cx: &Cx,
+    stmt: &ast::CreateStmt,
+    ctx: &QueryCtx,
+    notices: &mut Vec<PgError>,
+    kind: u8,
+    foreign: Option<&ast::CreateForeignTableStmt>,
+) -> Result<Option<CatalogSnapshot>> {
+    if foreign.is_some() {
+        crate::foreigncmds::check_foreign_table_elts(cx, stmt)?;
+    }
     let rv = &stmt.relation;
     // transformCreateStmt: the namespace (perhaps making the temp one),
     // then IF NOT EXISTS.
@@ -896,7 +942,7 @@ pub(crate) fn create_relation(
             }
             TableElt::ColumnDef(c) => c,
             TableElt::Constraint(c) => {
-                if !matches!(kind, b'r' | b'p') {
+                if !matches!(kind, b'r' | b'p' | b'f') {
                     return Err(ps.pos(not_supported("table constraints"), c.location));
                 }
                 crate::constraints::collect_table(cx, c, &mut tcons)?;
@@ -933,7 +979,11 @@ pub(crate) fn create_relation(
             vec![],
         ));
     }
-    let tablespace = relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?;
+    let tablespace = if kind == b'f' {
+        0
+    } else {
+        relation_tablespace(cx, ctx, stmt.tablespacename.as_deref(), persistence)?
+    };
     let mut m = crate::inherit::merge_attributes(
         cx,
         ctx,
@@ -1065,7 +1115,7 @@ pub(crate) fn create_relation(
         ctx.xact.command_counter_increment()?;
         snap = crate::partcmds::define_partitioning(cx, ctx, stmt, snap, relid)?;
     }
-    if matches!(kind, b'r' | b'p') {
+    if matches!(kind, b'r' | b'p' | b'f') {
         // DefineRelation: the inherited CHECKs, the table's own, then the
         // indexes of PRIMARY KEY and UNIQUE constraints.
         ctx.xact.command_counter_increment()?;
@@ -1106,6 +1156,10 @@ pub(crate) fn create_relation(
         for like in &likes {
             crate::likeclause::comments(ctx, &snap, relid, like)?;
         }
+    }
+    if let Some(ft) = foreign {
+        ctx.xact.command_counter_increment()?;
+        snap = crate::foreigncmds::create_foreign_table(cx, ctx, snap, relid, ft)?;
     }
     register_on_commit(ctx, relid, stmt.oncommit)?;
     if kind != b'c' {
@@ -1297,6 +1351,7 @@ fn drop_table(
     let cat = cx.cat;
     let view = stmt.remove_type == ObjectType::View;
     let mview = stmt.remove_type == ObjectType::Matview;
+    let ftable = stmt.remove_type == ObjectType::ForeignTable;
     let mut relids = Vec::new();
     for obj in &stmt.objects {
         // DROP TABLE objects are name lists (List of String).
@@ -1333,6 +1388,18 @@ fn drop_table(
                     return Err(error!(
                         sqlstate::UNDEFINED_SCHEMA,
                         "schema \"%s\" does not exist", s
+                    ));
+                }
+                _ if stmt.missing_ok && ftable => notices.push(report!(
+                    Notice,
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    "foreign table \"%s\" does not exist, skipping",
+                    relname
+                )),
+                _ if ftable => {
+                    return Err(error!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "foreign table \"%s\" does not exist", relname
                     ));
                 }
                 _ if stmt.missing_ok && mview => notices.push(report!(
@@ -1393,7 +1460,17 @@ fn drop_table(
             }
             return Err(e);
         }
-        if !view && !mview && rel.relkind != b'r' && rel.relkind != b'p' {
+        if ftable && rel.relkind != b'f' {
+            let mut e = error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a foreign table", relname
+            );
+            if let Some(h) = wrong_kind_hint(rel.relkind) {
+                e = e.hint(h, vec![]);
+            }
+            return Err(e);
+        }
+        if !view && !mview && !ftable && rel.relkind != b'r' && rel.relkind != b'p' {
             let mut e = error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"%s\" is not a table", relname
@@ -1413,6 +1490,11 @@ fn drop_table(
                 error!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "must be owner of view %s", relname
+                )
+            } else if ftable {
+                error!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "must be owner of foreign table %s", relname
                 )
             } else {
                 error!(

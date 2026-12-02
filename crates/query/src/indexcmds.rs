@@ -372,7 +372,16 @@ pub(crate) fn define_index_with(
     }
     match rel.relkind {
         b'r' | b'm' => {}
-        b'p' => {}
+        b'p' => {
+            // CREATE INDEX names the table it was given
+            if stmt.unique
+                && !alter
+                && rv.inh
+                && let Some(e) = unique_foreign_partition_error(cat, relid, false)
+            {
+                return Err(e);
+            }
+        }
         k => {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -848,9 +857,56 @@ pub(crate) fn create_index_tree(
         return Ok((snap, index));
     }
     for child in parts {
+        // No indexes on foreign tables: skip, or fail for a unique one.
+        if snap.rel(child).is_some_and(|r| r.relkind == b'f') {
+            if def.unique {
+                return Err(foreign_partition_error(&snap, def.heap));
+            }
+            continue;
+        }
         snap = attach_or_clone_index(ctx, &snap, index, child)?;
     }
     Ok((snap, index))
+}
+
+/// DefineIndex's error for a unique index on partitioned table `rel`
+/// with a foreign partition.
+fn foreign_partition_error(cat: &CatalogSnapshot, rel: Oid) -> PgError {
+    let name = cat.rel(rel).map_or("", |r| r.relname.as_str());
+    error!(
+        sqlstate::WRONG_OBJECT_TYPE,
+        "cannot create unique index on partitioned table \"%s\"", name
+    )
+    .detail(
+        "Table \"%s\" contains partitions that are foreign tables.",
+        errors::args![name],
+    )
+}
+
+/// Whether a unique index on partitioned table `rel` fails for a foreign
+/// partition below it: the error naming the table (the innermost one when
+/// `inner`) whose partitions include it.
+pub(crate) fn unique_foreign_partition_error(
+    cat: &CatalogSnapshot,
+    rel: Oid,
+    inner: bool,
+) -> Option<PgError> {
+    fn find(cat: &CatalogSnapshot, rel: Oid) -> Option<Oid> {
+        for c in cat.inheritance_children(rel) {
+            match cat.rel(c).map(|r| r.relkind) {
+                Some(b'f') => return Some(rel),
+                Some(b'p') => {
+                    if let Some(t) = find(cat, c) {
+                        return Some(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let t = find(cat, rel)?;
+    Some(foreign_partition_error(cat, if inner { t } else { rel }))
 }
 
 /// `AttachPartitionEnsureIndexes` for one parent index: partition `child`

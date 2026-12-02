@@ -41,6 +41,42 @@ pub(crate) fn relkind_detail(relkind: u8) -> &'static str {
     }
 }
 
+/// `find_composite_type_dependencies` of a foreign table's row type: no
+/// column of another table may use it.
+fn check_row_type_unused(cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
+    let rel = cat.rel(relid).unwrap();
+    for c in cat.rows.attribute.iter() {
+        if c.atttypid != rel.reltype || c.attrelid == relid || c.attisdropped || c.attnum <= 0 {
+            continue;
+        }
+        let Some(r) = cat.rel(c.attrelid) else { continue };
+        if matches!(r.relkind, b'r' | b'm' | b'p' | b'f') {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot alter foreign table \"%s\" because column \"%s.%s\" uses its row type",
+                rel.relname.as_str(),
+                r.relname.as_str(),
+                c.attname.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `DefElem`s of a subcommand's option list.
+fn def_elems(def: &Option<Node>) -> Vec<ast::DefElem> {
+    match def {
+        Some(Node::List(l)) => l
+            .iter()
+            .filter_map(|n| match n {
+                Node::DefElem(d) => Some((**d).clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(...))`.
 fn not_owner(relkind: u8, name: &str) -> PgError {
     let msg = match relkind {
@@ -281,6 +317,12 @@ mod altertable;
 
 /// One phase-2 work item (`AlterTableCmd` after phase 1).
 enum Work<'a> {
+    /// ALTER COLUMN SET/RESET (n_distinct = ...).
+    AttOptions(&'a str, Vec<ast::DefElem>, bool),
+    /// ALTER FOREIGN TABLE ... OPTIONS (...).
+    FdwOptions(Vec<ast::DefElem>),
+    /// ALTER FOREIGN TABLE ... ALTER COLUMN ... OPTIONS (...).
+    ColumnFdwOptions(&'a str, Vec<ast::DefElem>),
     AddColumn {
         def: &'a ast::ColumnDef,
         if_not_exists: bool,
@@ -419,6 +461,8 @@ struct Altered<'a> {
 fn cmd_name(t: T) -> &'static str {
     match t {
         T::AddColumn => "ADD COLUMN",
+        T::GenericOptions => "OPTIONS",
+        T::AlterColumnGenericOptions => "ALTER COLUMN ... OPTIONS",
         T::ColumnDefault => "ALTER COLUMN ... SET DEFAULT",
         T::DropNotNull => "ALTER COLUMN ... DROP NOT NULL",
         T::SetNotNull => "ALTER COLUMN ... SET NOT NULL",
@@ -547,6 +591,12 @@ fn alter_table_rec(
     };
     let cat = cx.cat;
     let rel = cat.rel(relid).unwrap().clone();
+    if stmt.objtype == ObjectType::ForeignTable && rel.relkind != b'f' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a foreign table", &rel.relname
+        ));
+    }
     if stmt.objtype == ObjectType::Index && !matches!(rel.relkind, b'i' | b'I') {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,
@@ -592,6 +642,8 @@ fn alter_table_rec(
                         | T::DropColumn
                         | T::DropConstraint
                         | T::ValidateConstraint
+                        | T::SetOptions
+                        | T::ResetOptions
                         | T::EnableTrig
                         | T::EnableAlwaysTrig
                         | T::EnableReplicaTrig
@@ -612,13 +664,49 @@ fn alter_table_rec(
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
         let view_ok = rel.relkind == b'v' && matches!(cmd.subtype, T::ColumnDefault);
+        // ATSimplePermissions: what foreign tables take.
+        let foreign_ok = rel.relkind == b'f'
+            && matches!(
+                cmd.subtype,
+                T::AddColumn
+                    | T::ColumnDefault
+                    | T::DropNotNull
+                    | T::SetNotNull
+                    | T::SetExpression
+                    | T::DropExpression
+                    | T::DropColumn
+                    | T::AddConstraint
+                    | T::DropConstraint
+                    | T::AlterColumnType
+                    | T::AddInherit
+                    | T::DropInherit
+                    | T::ValidateConstraint
+                    | T::EnableTrig
+                    | T::EnableAlwaysTrig
+                    | T::EnableReplicaTrig
+                    | T::DisableTrig
+                    | T::EnableTrigAll
+                    | T::DisableTrigAll
+                    | T::EnableTrigUser
+                    | T::DisableTrigUser
+                    | T::GenericOptions
+                    | T::AlterColumnGenericOptions
+                    | T::SetOptions
+                    | T::ResetOptions
+            );
+        let foreign_only = matches!(
+            cmd.subtype,
+            T::GenericOptions | T::AlterColumnGenericOptions
+        );
         if (part_cmd && rel.relkind != b'p')
+            || (foreign_only && rel.relkind != b'f')
             || match kinds {
                 Some(k) => !k.contains(&rel.relkind),
                 None => {
                     rel.relkind != b'r'
                         && !partitioned_ok
                         && !view_ok
+                        && !foreign_ok
                         && cmd.subtype != T::ChangeOwner
                 }
             }
@@ -677,6 +765,15 @@ fn alter_table_rec(
                     raw: cmd.def.as_ref(),
                 },
             ),
+            T::SetOptions | T::ResetOptions => (
+                MISC,
+                Work::AttOptions(col, def_elems(&cmd.def), cmd.subtype == T::ResetOptions),
+            ),
+            T::GenericOptions => (MISC, Work::FdwOptions(def_elems(&cmd.def))),
+            T::AlterColumnGenericOptions => (
+                MISC,
+                Work::ColumnFdwOptions(col, def_elems(&cmd.def)),
+            ),
             T::DropNotNull => (DROP, Work::DropNotNull(col)),
             T::SetExpression => {
                 let Some(raw) = cmd.def.as_ref() else {
@@ -724,6 +821,30 @@ fn alter_table_rec(
                 },
             ),
             T::AddConstraint => match &cmd.def {
+                Some(Node::Constraint(c))
+                    if rel.relkind == b'f'
+                        && matches!(
+                            c.contype,
+                            ConstrType::Primary
+                                | ConstrType::Unique
+                                | ConstrType::Exclusion
+                                | ConstrType::Foreign
+                        ) =>
+                {
+                    let what = match c.contype {
+                        ConstrType::Primary => "primary key",
+                        ConstrType::Unique => "unique",
+                        ConstrType::Exclusion => "exclusion",
+                        _ => "foreign key",
+                    };
+                    return Err(cx.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "%s constraints are not supported on foreign tables", what
+                        ),
+                        c.location,
+                    ));
+                }
                 Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull => (
                     COL_ATTRS,
                     Work::AddNotNull {
@@ -744,9 +865,16 @@ fn alter_table_rec(
                             cat.attribute_by_name(relid, k)
                                 .is_some_and(|a| a.attnotnull)
                         });
+                        if rel.relkind == b'p'
+                            && let Some(e) =
+                                crate::indexcmds::unique_foreign_partition_error(cat, relid, true)
+                        {
+                            return Err(e);
+                        }
                         if primary
                             && !cat.inheritance_children(relid).is_empty()
                             && !(rel.relkind == b'p' && has_nn)
+                            && rel.relkind != b'p'
                         {
                             return Err(not_supported(
                                 "PRIMARY KEY on a table with inheritance children",
@@ -774,7 +902,7 @@ fn alter_table_rec(
                                     passes[COL_ATTRS].push(Work::AddNotNull {
                                         col: col.clone(),
                                         name: None,
-                                        propagate: false,
+                                        propagate: rel.relkind == b'p',
                                         set: false,
                                     });
                                 }
@@ -825,6 +953,9 @@ fn alter_table_rec(
                     return Err(ps.pos(e, def.location));
                 }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
+                if rel.relkind == b'f' {
+                    check_row_type_unused(cat, relid)?;
+                }
                 if !recursing
                     && cat
                         .attribute(relid, attnum)
@@ -1142,6 +1273,22 @@ fn prep_alter_type(
         ));
     }
     let ndims = def.type_name.array_bounds.len() as i16;
+    // Only tables have rows to transform.
+    if !matches!(cat.rel(relid).map(|r| r.relkind), Some(b'r' | b'p')) {
+        if given {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a table", &relname
+            ));
+        }
+        let t = ColumnType {
+            typid,
+            typmod,
+            collation,
+            ndims,
+        };
+        return Ok((att.attnum, t, column_var(cat, relid, att.attnum)));
+    }
     let transform = using.unwrap_or_else(|| column_var(cat, relid, att.attnum));
     let from = transform.typ();
     let coerced = cx.coerce_to_target_type(
@@ -1369,6 +1516,10 @@ fn exec_cmd<'a>(
                         .and_then(|r| r.into_iter().next().flatten());
                 }
             }
+            // (a foreign table has no rows to give the default to)
+            if tab.cur.rel(relid).is_some_and(|r| r.relkind == b'f') {
+                missing = None;
+            }
             let children = tab.cur.inheritance_children(relid);
             if !children.is_empty() && !tab.recurse {
                 return Err(error!(
@@ -1382,6 +1533,16 @@ fn exec_cmd<'a>(
             let not_null = col.not_null;
             let (attnum, next) = tab.cur.add_column(x, relid, &col, missing.clone())?;
             tab.cur = next;
+            if !def.fdwoptions.is_empty() {
+                x.command_counter_increment()?;
+                crate::foreigncmds::alter_column_fdw_options(
+                    &tab.cur,
+                    ctx,
+                    relid,
+                    &def.colname,
+                    &def.fdwoptions,
+                )?;
+            }
             if col.generated != 0
                 && let Some(raw) = crate::generated::raw_expr(def)
             {
@@ -2007,6 +2168,64 @@ fn exec_cmd<'a>(
                     .set_default(x, relid, attnum, Some((&adbin, &deps)))?;
             }
         }
+        Work::AttOptions(col, defs, reset) => {
+            let Some(att) = (tab.cur.attribute_by_name(relid, col)).filter(|a| !a.attisdropped)
+            else {
+                return Err(no_column(col));
+            };
+            if att.attnum <= 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter system column \"%s\"", col
+                ));
+            }
+            let attnum = att.attnum;
+            let old = tab.cur.attribute_options(x, relid, attnum, "attoptions")?;
+            // transformRelOptions, then attribute_reloptions's validation
+            // (without the reserved version item)
+            let mut items: Vec<String> = (old.iter())
+                .filter(|o| !defs.iter().any(|d| d.defname == o.split('=').next().unwrap_or("")))
+                .cloned()
+                .collect();
+            if !reset {
+                for d in &defs {
+                    items.push(format!("{}={}", d.defname, crate::utility::option_value(d)));
+                }
+            }
+            let user: Vec<String> = (items.iter())
+                .filter(|o| !o.starts_with("pg_attver="))
+                .cloned()
+                .collect();
+            crate::utility::reloptions_for(&user, &[], false, |n| match n {
+                "n_distinct" | "n_distinct_inherited" => Some((b'r', -1.0, f64::MAX)),
+                _ => None,
+            })?;
+            tab.cur
+                .set_att_text_array(x, relid, attnum, "attoptions", &items)?;
+            // ATSimpleRecursion
+            if tab.recurse {
+                for child in tab.cur.inheritance_children(relid) {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: if reset { T::ResetOptions } else { T::SetOptions },
+                        name: Some(col.to_string()),
+                        def: Some(Node::List(
+                            defs.iter()
+                                .map(|d| Node::DefElem(Box::new(d.clone())))
+                                .collect(),
+                        )),
+                        ..Default::default()
+                    };
+                    x.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
+            }
+        }
+        Work::FdwOptions(defs) => {
+            tab.cur = crate::foreigncmds::alter_foreign_table_options(&tab.cur, ctx, relid, &defs)?;
+        }
+        Work::ColumnFdwOptions(col, defs) => {
+            crate::foreigncmds::alter_column_fdw_options(&tab.cur, ctx, relid, col, &defs)?;
+        }
         Work::Owner(owner) => {
             let r = tab.cur.rel(relid).unwrap();
             if r.relowner != owner && !ctx.superuser {
@@ -2215,6 +2434,10 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
         return verify_new_checks(ctx, tab);
     }
+    // A foreign table has no rows to rewrite or check.
+    if tab.old.rel(relid).is_some_and(|r| r.relkind == b'f') {
+        return Ok(());
+    }
     if tab.rewrite {
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
             && others_temp(tab.old, ctx, relid)
@@ -2395,12 +2618,20 @@ pub(crate) fn rename(
     let cat = cx.cat;
     if matches!(
         stmt.rename_type,
-        ObjectType::Table | ObjectType::View | ObjectType::Matview
+        ObjectType::Table | ObjectType::View | ObjectType::Matview | ObjectType::ForeignTable
     ) {
         let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
             skip_notice(notices, &rv.relname);
             return Ok(None);
         };
+        if stmt.rename_type == ObjectType::ForeignTable
+            && cat.rel(relid).is_some_and(|r| r.relkind != b'f')
+        {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not a foreign table", &rv.relname
+            ));
+        }
         // RangeVarCallbackForAlterRelation
         if stmt.rename_type == ObjectType::View && cat.rel(relid).is_some_and(|r| r.relkind != b'v')
         {
@@ -2547,6 +2778,12 @@ pub(crate) fn set_schema(
         return Ok(None);
     };
     let rel = cx.cat.rel(relid).unwrap().clone();
+    if stmt.object_type == ObjectType::ForeignTable && rel.relkind != b'f' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a foreign table", &rv.relname
+        ));
+    }
     if stmt.object_type == ObjectType::Matview && rel.relkind != b'm' {
         return Err(error!(
             sqlstate::WRONG_OBJECT_TYPE,

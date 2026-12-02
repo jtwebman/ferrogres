@@ -317,20 +317,47 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
-    /// ALTER FOREIGN TABLE ... ALTER COLUMN ... OPTIONS: replace
-    /// `attfdwoptions` (heap row only; the snapshot has no such field).
-    pub fn set_attfdwoptions(
+    /// A text[] column of pg_attribute without a field in the snapshot
+    /// (`attoptions`, `attfdwoptions`): the items (a heap read).
+    pub fn attribute_options(
         &self,
         x: &Transaction,
         relid: Oid,
         attnum: i16,
+        col: &str,
+    ) -> Result<Vec<String>> {
+        let desc = self.tuple_desc(PG_ATTRIBUTE);
+        let pos = |c: &str| desc.iter().position(|a| a.name == c).expect("column");
+        let (ri, ni, oi) = (pos("attrelid"), pos("attnum"), pos(col));
+        for v in self.scan_raw(x, PG_ATTRIBUTE, desc.len())? {
+            if o(&v, ri) == relid && v[ni].as_ref().map(|d| d.as_i16()) == Some(attnum) {
+                return Ok(v[oi]
+                    .as_ref()
+                    .and_then(|d| crate::rows::array_elems(d.as_bytes(), -1, b'i'))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                    .collect());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Replace such a column's items (NULL if none).
+    pub fn set_att_text_array(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        attnum: i16,
+        col: &'static str,
         options: &[String],
     ) -> Result<()> {
         self.update_cols(
             x,
             PG_ATTRIBUTE,
             &[("attrelid", relid as i64), ("attnum", attnum as i64)],
-            &[("attfdwoptions", opts(options))],
+            &[(col, opts(options))],
         )?;
         Ok(())
     }

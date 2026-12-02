@@ -898,9 +898,12 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         p.cheapest_plan(finished)
     };
     if q.command_type != CmdType::Select {
-        let RteKind::Relation { relid, .. } = q.rte(q.result_relation).kind else {
+        let RteKind::Relation { relid, relkind, .. } = q.rte(q.result_relation).kind else {
             unreachable!()
         };
+        if relkind == b'f' {
+            return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+        }
         plan = Plan::ModifyTable {
             operation: q.command_type,
             relid,
@@ -2668,6 +2671,12 @@ impl Planner<'_, '_> {
         }
         Ok((
             match &self.q.rte(rti).kind {
+                // GetFdwRoutineForRelation (get_relation_info)
+                RteKind::Relation {
+                    relid,
+                    relkind: b'f',
+                    ..
+                } => return Err(crate::foreigncmds::fdw_routine_error(self.cat, *relid)),
                 RteKind::Relation { .. } if self.inh.contains_key(&rti) => {
                     self.inherited_scan(rti, qual)?
                 }

@@ -912,6 +912,154 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Optio
     }
 }
 
+// --- foreign tables -------------------------------------------------------------
+
+/// `transformColumnDefinition` and `transformTableConstraint` for a foreign
+/// table: no key or foreign key constraints.
+pub(crate) fn check_foreign_table_elts(cx: &Cx, stmt: &ast::CreateStmt) -> Result<()> {
+    use ast::{ConstrType, TableElt};
+    let bad = |c: &ast::Constraint| -> Option<PgError> {
+        let what = match c.contype {
+            ConstrType::Primary => "primary key",
+            ConstrType::Unique => "unique",
+            ConstrType::Exclusion => "exclusion",
+            ConstrType::Foreign => "foreign key",
+            _ => return None,
+        };
+        let e = error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "%s constraints are not supported on foreign tables", what
+        );
+        Some(cx.pos(e, c.location))
+    };
+    for elt in &stmt.table_elts {
+        match elt {
+            TableElt::ColumnDef(c) => {
+                for k in &c.constraints {
+                    if k.contype != ConstrType::Exclusion
+                        && let Some(e) = bad(k)
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+            TableElt::Constraint(k) => {
+                if let Some(e) = bad(k) {
+                    return Err(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `CreateForeignTable` after `DefineRelation`, then the per-column
+/// `ALTER FOREIGN TABLE ... ALTER COLUMN ... OPTIONS` that
+/// `transformColumnDefinition` queued.
+pub(crate) fn create_foreign_table(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    snap: CatalogSnapshot,
+    relid: Oid,
+    ft: &ast::CreateForeignTableStmt,
+) -> Result<CatalogSnapshot> {
+    let Some(srv) = snap.server_by_name(&ft.servername) else {
+        return Err(server_missing(&ft.servername));
+    };
+    if !server_usage(ctx, srv.oid, ctx.role) {
+        return Err(crate::aclchk::aclcheck_error(
+            ObjectType::ForeignServer,
+            &srv.srvname,
+        ));
+    }
+    let fdw = snap.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
+    let options = transform_generic_options(
+        &snap,
+        catalog::PG_FOREIGN_TABLE,
+        None,
+        &ft.options,
+        fdw.fdwvalidator,
+    )?;
+    let mut snap = snap.foreign_table_insert(ctx.xact, relid, srv.oid, &options)?;
+    for elt in &ft.base.table_elts {
+        if let ast::TableElt::ColumnDef(c) = elt
+            && !c.fdwoptions.is_empty()
+        {
+            ctx.xact.command_counter_increment()?;
+            alter_column_fdw_options(&snap, ctx, relid, &c.colname, &c.fdwoptions)?;
+            snap = CatalogSnapshot::new(snap.db, snap.rows.clone());
+        }
+    }
+    let _ = cx;
+    Ok(snap)
+}
+
+/// `ATExecGenericOptions`: ALTER FOREIGN TABLE ... OPTIONS.
+pub(crate) fn alter_foreign_table_options(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    defs: &[DefElem],
+) -> Result<CatalogSnapshot> {
+    let relname = cat.rel(relid).map_or("", |r| r.relname.as_str());
+    let Some(ft) = cat.foreign_table(relid) else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "foreign table \"%s\" does not exist", relname
+        ));
+    };
+    let srv = cat.server_by_oid(ft.ftserver).expect("table's server");
+    let fdw = cat.fdw_by_oid(srv.srvfdw).expect("server's wrapper");
+    let options = transform_generic_options(
+        cat,
+        catalog::PG_FOREIGN_TABLE,
+        ft.ftoptions.as_deref(),
+        defs,
+        fdw.fdwvalidator,
+    )?;
+    cat.foreign_table_set_options(ctx.xact, relid, &options)
+}
+
+/// `ATExecAlterColumnGenericOptions`: the column's `attfdwoptions`.
+pub(crate) fn alter_column_fdw_options(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    relid: Oid,
+    col: &str,
+    defs: &[DefElem],
+) -> Result<()> {
+    let relname = cat.rel(relid).map_or("", |r| r.relname.as_str());
+    let ft = cat.foreign_table(relid);
+    let fdw = ft
+        .and_then(|f| cat.server_by_oid(f.ftserver))
+        .and_then(|s| cat.fdw_by_oid(s.srvfdw));
+    let Some(att) = cat
+        .attribute_by_name(relid, col)
+        .filter(|a| !a.attisdropped)
+    else {
+        return Err(error!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"%s\" of relation \"%s\" does not exist", col, relname
+        ));
+    };
+    if att.attnum <= 0 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot alter system column \"%s\"", col
+        ));
+    }
+    let old = cat.attribute_options(ctx.xact, relid, att.attnum, "attfdwoptions")?;
+    let options = transform_generic_options(
+        cat,
+        1249,
+        Some(&old),
+        defs,
+        fdw.map_or(0, |f| f.fdwvalidator),
+    )?;
+    cat.set_att_text_array(ctx.xact, relid, att.attnum, "attfdwoptions", &options)
+}
+
 // --- IMPORT FOREIGN SCHEMA -------------------------------------------------------------
 
 /// `GetFdwRoutine`/`GetFdwRoutineByRelId`'s first check, for a wrapper
@@ -931,6 +1079,23 @@ pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
             error!(sqlstate::INTERNAL_ERROR, "test_fdw_handler is not implemented")
         }
         _ => not_supported("foreign-data wrapper handlers"),
+    }
+}
+
+/// `GetFdwRoutineByRelId`: what planning a foreign table does here, an
+/// error from the missing handler (or from calling it).
+pub(crate) fn fdw_routine_error(cat: &CatalogSnapshot, relid: Oid) -> PgError {
+    let fdw = cat
+        .foreign_table(relid)
+        .and_then(|f| cat.server_by_oid(f.ftserver))
+        .and_then(|s| cat.fdw_by_oid(s.srvfdw));
+    match fdw {
+        Some(f) if f.fdwhandler == 0 => no_handler_error(&f.fdwname),
+        Some(f) => call_handler(cat, f.fdwhandler),
+        None => error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for foreign table %u", relid
+        ),
     }
 }
 
