@@ -1045,7 +1045,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 // get_parameter: only external parameters are named.
                 if p.paramkind == ParamKind::Extern {
                     let named = self.funcargs.as_ref().and_then(|(_, a)| {
-                        a.get((p.paramid as usize).wrapping_sub(1))
+                        a.get(p.paramid.wrapping_sub(1))
                             .and_then(|n| n.as_deref())
                     });
                     match named {

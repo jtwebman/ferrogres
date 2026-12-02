@@ -417,9 +417,12 @@ fn get_functiondef(io: &IoCx, p: &PgProc) -> Result<String> {
         buf.push_str(&d.buf);
         buf.push('\n');
     }
-    let body = cat.proc_sqlbody(p.oid).flatten();
-    if p.prolang == SQL_LANGUAGE_ID && body.is_some() {
-        print_function_sqlbody(io, &mut buf, p, body.unwrap())?;
+    if let Some(body) = cat
+        .proc_sqlbody(p.oid)
+        .flatten()
+        .filter(|_| p.prolang == SQL_LANGUAGE_ID)
+    {
+        print_function_sqlbody(io, &mut buf, p, body)?;
     } else {
         buf.push_str("AS ");
         let mut d = Dp::new(io, Pretty::flags(false));
