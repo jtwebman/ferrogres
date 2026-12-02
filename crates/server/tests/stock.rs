@@ -1446,6 +1446,25 @@ fn stats_ddl() {
     }
 }
 
+/// `sql/stats_psql.sql` (P1-115: psql's `\d` "Statistics objects:" section
+/// and `\dX`) through psql on fresh stock and ferrogres folders: identical
+/// output.
+#[test]
+fn stats_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "stats_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "stats_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Statistics objects:"), "stock:\n{a}");
+    assert!(a == b, "stats_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/subqueries.sql` (P1-18: DISTINCT, set operations, sublinks,
 /// LATERAL, WITH) through `difftest`, simple and extended protocol, each
 /// on fresh folders: zero differences.
