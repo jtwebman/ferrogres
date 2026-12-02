@@ -366,6 +366,7 @@ enum Work<'a> {
     },
     AlterType {
         col: &'a str,
+        def: &'a ast::ColumnDef,
         attnum: i16,
         t: ColumnType,
         /// The new value from the old row (`Var(1, n)`s of the old table).
@@ -720,14 +721,17 @@ fn alter_table_rec(
             .detail(relkind_detail(rel.relkind), vec![]));
         }
         let col = cmd.name.as_deref().unwrap_or_default();
-        // ponytail: these don't recurse to inheritance children yet.
-        if matches!(cmd.subtype, T::AlterColumnType | T::DropNotNull)
+        // ATPrepAlterColumnType: the type of an inherited column changes in
+        // the children too.
+        if cmd.subtype == T::AlterColumnType
+            && !stmt.relation.inh
+            && !recursing
             && !cat.inheritance_children(relid).is_empty()
         {
-            return Err(not_supported(match cmd.subtype {
-                T::AlterColumnType => "ALTER COLUMN TYPE of a table with inheritance children",
-                _ => "NOT NULL changes on a table with inheritance children",
-            }));
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "type of inherited column \"%s\" must be changed in child tables too", col
+            ));
         }
         let (pass, w) = match cmd.subtype {
             T::AddColumn => {
@@ -980,6 +984,7 @@ fn alter_table_rec(
                     ALTER_TYPE,
                     Work::AlterType {
                         col,
+                        def,
                         attnum,
                         t,
                         transform,
@@ -1953,18 +1958,35 @@ fn exec_cmd<'a>(
             if !a.attnotnull {
                 return Ok(());
             }
-            if let Some(k) = tab.cur.not_null_constraint(relid, a.attnum)
-                && k.coninhcount > 0
-            {
-                return Err(error!(
-                    sqlstate::INVALID_TABLE_DEFINITION,
-                    "cannot drop inherited constraint \"%s\" of relation \"%s\"",
-                    &k.conname,
-                    &relname
-                ));
+            // ATExecDropNotNull: a partition keeps what its parent has
+            if tab.cur.rel(relid).is_some_and(|r| r.relispartition) {
+                let parent = tab.cur.inheritance_parents(relid)[0];
+                if tab
+                    .cur
+                    .attribute_by_name(parent, col)
+                    .is_some_and(|p| p.attnotnull)
+                {
+                    return Err(error!(
+                        sqlstate::INVALID_TABLE_DEFINITION,
+                        "column \"%s\" is marked NOT NULL in parent table", col
+                    ));
+                }
             }
             let attnum = find(&tab.cur, col)?;
-            tab.cur = tab.cur.drop_not_null(x, relid, attnum, false)?;
+            if let Some(k) = tab.cur.not_null_constraint(relid, attnum) {
+                let name = k.conname.clone();
+                tab.cur = crate::constraints::drop_constraint_rec(
+                    ctx,
+                    &tab.cur,
+                    relid,
+                    &name,
+                    (tab.recurse, tab.recursing),
+                    false,
+                    notices,
+                )?;
+            } else {
+                tab.cur = tab.cur.drop_not_null(x, relid, attnum, false)?;
+            }
         }
         Work::DropColumn {
             col,
@@ -2072,6 +2094,7 @@ fn exec_cmd<'a>(
         }
         Work::AlterType {
             col,
+            def,
             attnum,
             t,
             transform,
@@ -2166,6 +2189,19 @@ fn exec_cmd<'a>(
                 tab.cur = tab
                     .cur
                     .set_default(x, relid, attnum, Some((&adbin, &deps)))?;
+            }
+            // ATPrepAlterColumnType's recursion
+            if tab.recurse {
+                for child in tab.cur.inheritance_children(relid) {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::AlterColumnType,
+                        name: Some(col.to_string()),
+                        def: Some(Node::ColumnDef(Box::new(def.clone()))),
+                        ..Default::default()
+                    };
+                    x.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
             }
         }
         Work::AttOptions(col, defs, reset) => {
@@ -2414,6 +2450,10 @@ fn verify_new_checks(ctx: &QueryCtx, tab: &Altered) -> Result<()> {
             continue;
         }
         done.push(*rel);
+        // a foreign table has no rows to check
+        if tab.cur.rel(*rel).is_some_and(|r| r.relkind == b'f') {
+            continue;
+        }
         let quals: Vec<(String, Expr)> = (tab.verify.iter())
             .filter(|v| v.0 == *rel)
             .map(|v| (v.1.clone(), v.2.clone()))
@@ -2608,6 +2648,75 @@ pub(crate) fn note_created(ctx: &QueryCtx, relid: Oid) -> Result<()> {
 
 // --- RENAME, SET SCHEMA ---
 
+/// `rename_constraint_internal` for a table's constraint (`names`: old and
+/// new; `(recurse, recursing, expected_parents)`).
+fn rename_constraint_rec(
+    ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    names: (&str, &str),
+    (recurse, recursing, expected_parents): (bool, bool, usize),
+) -> Result<CatalogSnapshot> {
+    let (old, new) = names;
+    let relname = cat.rel(relid).map_or("", |r| r.relname.as_str()).to_string();
+    let Some(con) = cat
+        .constraints_of(relid)
+        .find(|k| k.conname == old && k.contypid == 0)
+        .cloned()
+    else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "constraint \"%s\" for table \"%s\" does not exist", old, &relname
+        ));
+    };
+    let mut cur = CatalogSnapshot::new(cat.db, cat.rows.clone());
+    if con.contype == b'c' && !con.connoinherit {
+        if recurse {
+            for child in cat.find_all_inheritors(relid) {
+                if child == relid {
+                    continue;
+                }
+                let n = cur.inheritance_parents(child).len();
+                cur = rename_constraint_rec(ctx, &cur, child, names, (false, true, n))?;
+                ctx.xact.command_counter_increment()?;
+            }
+        } else if expected_parents == 0 && !cat.inheritance_children(relid).is_empty() {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "inherited constraint \"%s\" must be renamed in child tables too", old
+            ));
+        }
+        if con.coninhcount as usize > expected_parents {
+            return Err(error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot rename inherited constraint \"%s\"", old
+            ));
+        }
+    }
+    let _ = recursing;
+    if cur
+        .constraints_of(relid)
+        .any(|k| k.conname == new && k.contypid == 0)
+    {
+        return Err(error!(
+            sqlstate::DUPLICATE_OBJECT,
+            "constraint \"%s\" for relation \"%s\" already exists", new, &relname
+        ));
+    }
+    if con.conindid != 0 && matches!(con.contype, b'p' | b'u' | b'x') {
+        // the index renames its constraint too
+        cur = cur.rename_relation(ctx.xact, con.conindid, new)?;
+        ctx.xact.command_counter_increment()?;
+    }
+    if cur
+        .constraint(con.oid)
+        .is_some_and(|k| k.conname != new)
+    {
+        cur = cur.rename_constraint(ctx.xact, con.oid, new)?;
+    }
+    Ok(cur)
+}
+
 pub(crate) fn rename(
     cx: &Cx,
     stmt: &ast::RenameStmt,
@@ -2616,6 +2725,20 @@ pub(crate) fn rename(
 ) -> Result<Option<CatalogSnapshot>> {
     let rv = stmt.relation.as_ref().unwrap();
     let cat = cx.cat;
+    if stmt.rename_type == ObjectType::Tabconstraint {
+        let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
+            skip_notice(notices, &rv.relname);
+            return Ok(None);
+        };
+        let old = stmt.subname.as_deref().unwrap_or_default();
+        return Ok(Some(rename_constraint_rec(
+            ctx,
+            cat,
+            relid,
+            (old, &stmt.newname),
+            (rv.inh, false, 0),
+        )?));
+    }
     if matches!(
         stmt.rename_type,
         ObjectType::Table | ObjectType::View | ObjectType::Matview | ObjectType::ForeignTable

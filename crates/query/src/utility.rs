@@ -96,6 +96,7 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
                     | ObjectType::View
                     | ObjectType::Matview
                     | ObjectType::ForeignTable
+                    | ObjectType::Tabconstraint
             ) || (r.rename_type == ObjectType::Column
                 && matches!(
                     r.relation_type,
