@@ -121,6 +121,7 @@ mod schemacmds;
 mod searchcycle;
 mod seqcmds;
 pub mod spi;
+mod subscriptioncmds;
 mod tablecmds;
 pub(crate) mod trigger;
 pub mod tsearchcmds;

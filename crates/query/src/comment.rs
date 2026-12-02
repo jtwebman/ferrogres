@@ -92,7 +92,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     let cat = ctx.catalog;
     if matches!(
         c.objtype,
-        ObjectType::Database | ObjectType::Tablespace | ObjectType::Role | ObjectType::Subscription
+        ObjectType::Database | ObjectType::Tablespace | ObjectType::Role
     ) {
         cat.set_shared_comment(ctx.xact, class, obj, c.comment.as_deref())?;
     } else {

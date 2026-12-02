@@ -318,10 +318,6 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_PUBLICATION, 1, |v| pubs.contains(&o(v, 0)))?;
         self.delete_where(x, PG_SUBSCRIPTION_REL, 1, |v| subs.contains(&o(v, 0)))?;
         self.delete_where(x, PG_SUBSCRIPTION, 1, |v| subs.contains(&o(v, 0)))?;
-        // a subscription's comment is a shared one
-        self.delete_where(x, 2396, 2, |v| {
-            o(v, 1) == PG_SUBSCRIPTION && subs.contains(&o(v, 0))
-        })?;
         let mut rows = self.rows.clone();
         rows.publication_rel.retain(|r| !prels.contains(&r.oid));
         rows.publication_namespace
@@ -330,6 +326,28 @@ impl CatalogSnapshot {
         rows.subscription_rel.retain(|r| !subs.contains(&r.srsubid));
         rows.subscription.retain(|r| !subs.contains(&r.oid));
         Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// `DropSubscription`'s catalog part: the row, its relation states, its
+    /// dependencies and its comment.
+    pub fn drop_subscription(
+        &self,
+        x: &Transaction,
+        plan: &DropPlan,
+        id: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let snap = self.drop_publication_objects(x, plan)?;
+        self.delete_where(x, PG_DEPEND, 5, |v| {
+            (o(v, 0) == PG_SUBSCRIPTION && o(v, 1) == id)
+                || (o(v, 3) == PG_SUBSCRIPTION && o(v, 4) == id)
+        })?;
+        self.delete_where(x, PG_SHDEPEND, 3, |v| {
+            o(v, 0) == self.db.oid && o(v, 1) == PG_SUBSCRIPTION && o(v, 2) == id
+        })?;
+        self.delete_where(x, PG_DESCRIPTION, 2, |v| {
+            o(v, 1) == PG_SUBSCRIPTION && o(v, 0) == id
+        })?;
+        Ok(snap)
     }
 
     /// `CreateSubscription`'s row and dependencies.

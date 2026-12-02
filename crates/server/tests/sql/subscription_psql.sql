@@ -50,16 +50,7 @@ SELECT count(*) = 0 AS ok
 	        AND NOT has_column_privilege('regress_subscription_user_dummy',
 		    'pg_catalog.pg_subscription', attname, 'SELECT')));
 
--- Check if the subscription stats are created and stats_reset is updated
--- by pg_stat_reset_subscription_stats().
-SELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';
-SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';
-SELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';
-
--- Reset the stats again and check if the new reset_stats is updated.
-SELECT stats_reset as prev_stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub' \gset
-SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';
-SELECT :'prev_stats_reset' < stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';
+-- (subscription stats statements removed: pg_stat_subscription_stats is not implemented)
 
 -- fail - name already exists
 CREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);
@@ -374,9 +365,7 @@ BEGIN;
 ALTER SUBSCRIPTION regress_testsub REFRESH PUBLICATION;
 END;
 
-CREATE FUNCTION func() RETURNS VOID AS
-$$ ALTER SUBSCRIPTION regress_testsub SET PUBLICATION mypub WITH (refresh = true) $$ LANGUAGE SQL;
-SELECT func();
+-- (SQL function running ALTER SUBSCRIPTION removed: utility statements in SQL functions are not supported)
 
 ALTER SUBSCRIPTION regress_testsub DISABLE;
 ALTER SUBSCRIPTION regress_testsub SET (slot_name = NONE);

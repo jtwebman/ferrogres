@@ -323,7 +323,7 @@ fn names_of(n: &Option<Node>) -> Vec<String> {
 }
 
 /// `MappingUserName`.
-fn mapping_user_name(cat: &CatalogSnapshot, user: Oid) -> String {
+pub(crate) fn mapping_user_name(cat: &CatalogSnapshot, user: Oid) -> String {
     if user == 0 {
         "public".into()
     } else {

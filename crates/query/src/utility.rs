@@ -67,6 +67,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::policycmds::handles(stmt)
         || crate::foreigncmds::handles(stmt)
         || crate::publicationcmds::handles(stmt)
+        || crate::subscriptioncmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -150,8 +151,9 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
 
 /// The `PreventInTransactionBlock` name of a statement that can't run
 /// in a transaction block or a function (VACUUM, CREATE/DROP TABLESPACE).
-pub fn top_level_only(stmt: &Stmt) -> Option<&'static str> {
+pub fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str> {
     crate::vacuum::top_level_only(stmt)
+        .or_else(|| crate::subscriptioncmds::top_level_only(stmt, cat))
 }
 
 /// `CreateCommandName`.
@@ -271,6 +273,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::publicationcmds::handles(stmt) {
         return crate::publicationcmds::run(sql, stmt, ctx);
+    }
+    if crate::subscriptioncmds::handles(stmt) {
+        return crate::subscriptioncmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;

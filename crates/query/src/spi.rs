@@ -798,7 +798,7 @@ impl<'a> Spi<'a> {
             ));
         }
         // PreventInTransactionBlock(isTopLevel = false)
-        if let Some(n) = crate::utility::top_level_only(&raw.stmt) {
+        if let Some(n) = crate::utility::top_level_only(&raw.stmt, cat) {
             return Err(error!(
                 sqlstate::ACTIVE_SQL_TRANSACTION,
                 "%s cannot be executed from a function or procedure", n
