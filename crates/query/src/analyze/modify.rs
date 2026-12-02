@@ -547,6 +547,9 @@ pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Exp
     Ok(Expr::SubscriptingRef(r))
 }
 
+/// An UPDATE's new values as (attnum, value).
+pub(crate) type SetList = Vec<(i16, Expr)>;
+
 impl ParseState<'_> {
     /// `transformUpdateTargetList`: the new values of `targets` as `(attnum,
     /// value)`; `alias` is the target's name (for the SET hint).
@@ -557,7 +560,7 @@ impl ParseState<'_> {
         relname: &str,
         alias: &str,
         attrs: &[PgAttribute],
-    ) -> Result<(Vec<(i16, Expr)>, Vec<Expr>)> {
+    ) -> Result<(SetList, Vec<Expr>)> {
         let mut exprs = Vec::new();
         // The MULTIEXPR SubLinks, numbered from 1 (`p_multiassign_exprs`)
         // and the source of the multiassignment being read.
