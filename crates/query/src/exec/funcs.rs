@@ -45,7 +45,7 @@ impl<'b> FnCx<'_, 'b> {
 
     /// A variadic "any" call's arguments from `first` on: with `VARIADIC`
     /// the array's elements and their type, `None` if the array is NULL.
-    pub(super) fn variadic_args(
+    pub(crate) fn variadic_args(
         &self,
         a: &[Option<Datum>],
         first: usize,
@@ -525,7 +525,8 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::fdwfuncs::native(prosrc))
                 .or_else(|| super::pubfuncs::native(prosrc))
                 .or_else(|| super::jsonfuncs::native(prosrc))
-                .or_else(|| crate::ruleutils::native(prosrc));
+                .or_else(|| crate::ruleutils::native(prosrc))
+                .or_else(|| crate::statsimport::native(prosrc));
         }
     })
 }

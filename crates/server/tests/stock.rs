@@ -1446,6 +1446,37 @@ fn stats_ddl() {
     }
 }
 
+/// `sql/stats_import.sql` (P1-115: upstream's stats_import.sql, the
+/// statements that don't need a real ANALYZE) through `difftest`, simple
+/// and extended protocol, each on fresh folders: zero differences.
+#[test]
+fn stats_import() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/stats_import.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "stats_import.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 300, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/stats_psql.sql` (P1-115: psql's `\d` "Statistics objects:" section
 /// and `\dX`) through psql on fresh stock and ferrogres folders: identical
 /// output.

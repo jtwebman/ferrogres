@@ -47,6 +47,7 @@ mod partition;
 mod policy;
 mod proc_ddl;
 mod publication;
+mod rawtuple;
 mod roles;
 mod rows;
 mod schema;
@@ -85,10 +86,12 @@ pub use publication::{
     NewSubscription, PG_PUBLICATION, PG_PUBLICATION_NAMESPACE, PG_PUBLICATION_REL, PG_SUBSCRIPTION,
     PG_SUBSCRIPTION_REL, PubFlags, SubEd,
 };
+pub use rawtuple::Tuple;
 pub use roles::{NewRole, ShDep};
 pub use rows::*;
 pub use schema::object_is_pinned;
 pub use sequence::{NewSequence, PG_SEQUENCE, SeqForm};
+pub const PG_STATISTIC_RELID: Oid = 2619;
 pub use statext::{NewStatExt, PG_STATISTIC_EXT, PG_STATISTIC_EXT_DATA};
 pub use tablecmds::{ColumnType, NewStorage};
 pub use trigger::{NewTrigger, PG_TRIGGER};

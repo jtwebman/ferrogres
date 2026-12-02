@@ -208,6 +208,8 @@ pub fn output(cx: &IoCx, typ: Oid, d: &Datum) -> Result<String> {
             None => return Err(not_supported(cx.cat, "output", typ)),
         },
         RECORD => super::record::record_out(cx, d)?,
+        // anyarray_out: the element type is in the value
+        2277 => array_out(cx, types::array::elemtype(d.as_bytes()), d)?,
         _ => match cx.cat.typ(typ) {
             Some(t) if t.typtype == b'r' => super::rangefuncs::range_output(cx, typ, d)?,
             Some(t) if t.typtype == b'm' => super::rangefuncs::multirange_output(cx, typ, d)?,
@@ -284,7 +286,7 @@ fn is_array_io(cx: &IoCx, f: Oid, prosrc: &str) -> bool {
 }
 
 /// `array_in` for elements of type `elem` (with typmod `typmod`).
-fn array_input(cx: &IoCx, elem: Oid, s: &str, typmod: i32) -> Result<Datum> {
+pub(crate) fn array_input(cx: &IoCx, elem: Oid, s: &str, typmod: i32) -> Result<Datum> {
     let e = elem_info(cx.cat, elem)?;
     types::array::array_in(s, &e, &mut |v| input(cx, elem, v, typmod))
 }

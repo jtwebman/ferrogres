@@ -70,6 +70,23 @@ impl CatalogSnapshot {
         Ok((id, CatalogSnapshot::new(self.db, rows)))
     }
 
+    /// Set these pg_class columns of `relid` (the statistics restore
+    /// functions' update).
+    pub fn update_rel_columns(
+        &self,
+        x: &Transaction,
+        relid: Oid,
+        cols: &[(&'static str, Option<Datum>)],
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        self.update_class(x, &mut rows, relid, |_, e| {
+            for (c, v) in cols {
+                e.set(c, v.clone());
+            }
+        })?;
+        Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
     /// ALTER STATISTICS ... SET STATISTICS.
     pub fn set_statext_target(
         &self,
