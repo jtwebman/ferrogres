@@ -781,7 +781,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the security_barrier sections of updatable_views.sql/select_views.sql match stock (incl. NOTICE-raising leaky functions seeing only allowed rows).
 
 ### P1-105 correctness: outer-join virtual columns, CHECK on partitioned tables
-- status: todo
+- status: doing (agent p1-correctness)
 - deps: P1-103, P1-90
 - owns: crates/query (rewrite/plan for virtual cols, tablecmds ADD CONSTRAINT)
 - do: (a) a VIRTUAL generated column read from the null-extended side of an outer join can return a non-NULL value — stock wraps the expansion so it goes NULL with the row (PHV-like / varnullingrels); **wrong results**; (b) ALTER TABLE ADD CHECK on a partitioned table doesn't verify rows already in its partitions (even for plain columns) — **lets invalid data stand**; recurse validation like stock.
