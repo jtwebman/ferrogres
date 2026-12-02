@@ -560,11 +560,16 @@ fn executor_statements() {
     };
     use TransactionStatus::*;
     assert_eq!(q("BEGIN"), (None, InBlock));
-    assert_eq!(q("CREATE PUBLICATION p"), (Some("0A000".into()), Failed));
+    assert_eq!(
+        q("CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION f(internal))"),
+        (Some("0A000".into()), Failed)
+    );
     assert_eq!(q("SHOW work_mem"), (Some("25P02".into()), Failed));
     assert_eq!(q("ROLLBACK"), (None, Idle));
     assert_eq!(
-        q("SET work_mem = '1MB'; CREATE PUBLICATION p"),
+        q(
+            "SET work_mem = '1MB'; CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION f(internal))"
+        ),
         (Some("0A000".into()), Idle)
     );
     // The failed implicit block took the SET with it.

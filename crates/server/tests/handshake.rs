@@ -204,11 +204,11 @@ fn handshake_query_terminate() {
         ]
     );
 
-    // Extended protocol: Parse and Bind work, Execute fails (no CREATE PUBLICATION).
+    // Extended protocol: Parse and Bind work, Execute fails (no CREATE TRANSFORM).
     for m in [
         F::Parse {
             name: vec![],
-            query: b("create publication p"),
+            query: b("create transform for int language sql (from sql with function f(internal))"),
             param_types: vec![],
         },
         F::Bind {
