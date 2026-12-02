@@ -2293,7 +2293,12 @@ impl<'a> Estimator<'a> {
             Plan::Limit { offset, count, .. } => {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
             }
-            Plan::ModifyTable { returning, .. } => own(returning, &mut v),
+            Plan::ModifyTable {
+                returning, wcos, ..
+            } => {
+                v.extend(wcos.iter().filter_map(|w| w.qual.as_ref()).map(|e| (e, p, lvl)));
+                own(returning, &mut v);
+            }
             _ => {}
         }
         v.extend(sh.quals.iter().copied());
