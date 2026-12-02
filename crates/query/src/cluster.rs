@@ -305,6 +305,13 @@ fn cluster_rel(
     if rel.relkind == b'm' && !rel.relispopulated {
         return Ok(None);
     }
+    // ponytail: system catalogs are never rewritten (stock is silent too).
+    // Mapped catalogs like pg_class need pg_filenode.map updates and every
+    // catalog reader reopening by relfilenode; until then a rewrite of
+    // pg_class left readers on the old file (P1-119).
+    if relid < 16384 {
+        return Ok(None);
+    }
     rebuild_relation(ctx, cat, relid, index).map(Some)
 }
 

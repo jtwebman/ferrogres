@@ -892,6 +892,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: INSERT/UPDATE/DELETE/MERGE (and SELECT) through a view over a view skip the base-table ACL that stock enforces — **privilege bypass**. Port stock's model: each RTE's permission info carries `checkAsUser` (the view owner for relations pulled in by view expansion, unless security_invoker), required perms (SELECT/INSERT/UPDATE/DELETE + column sets) propagate through nested views (`rewriteTargetView` / `ApplyRetrieveRule` / `ExecCheckPermissions`), rule actions run as the rule owner, and the check happens at executor start (Bind in the extended protocol) like stock. Also the P1-74 leftover `checkAsUser` and the "view permission errors come at Execute instead of Bind" difference.
 - done when: the permission sections of updatable_views.sql, rules.sql, privileges.sql (view/rule cases) match stock in both protocols.
 
+### P1-119 rewriting system catalogs (VACUUM FULL / CLUSTER pg_class)
+- status: todo
+- deps: P1-113
+- owns: crates/catalog (relmapper writes), crates/storage (pg_filenode.map), crates/query (cluster.rs)
+- do: VACUUM FULL / CLUSTER / REPACK of system catalogs is a silent no-op today (`ponytail:` in cluster.rs) because rewriting `pg_class` moved it to a new file while every catalog reader kept opening `base/<db>/1259` — upstream vacuum.sql's `VACUUM FULL pg_class` then broke every later regression file (44 → 28). Do it like stock: mapped catalogs get their new relfilenode via `pg_filenode.map` (relmapper.c, written at commit), non-mapped catalogs via pg_class.relfilenode, and all catalog readers (bootstrap descs, TOAST lookups, raw pg_class scans) resolve locations through the map/snapshot.
+- done when: `VACUUM FULL pg_class; VACUUM FULL pg_database;` followed by normal queries works, and stock reads the folder afterwards.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
