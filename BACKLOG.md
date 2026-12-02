@@ -940,12 +940,20 @@ Test for the phase: data folders swap both ways with stock.
 - P2-3 Checkpoints and crash recovery (redo of our and stock's WAL); kill -9 tests.
 
 ### P2-3a crash recovery, slice 1 — redo of our and stock's WAL
-- status: doing (agent p2-redo)
+- status: done (leftovers → P2-3b)
 - deps: P2-2
 - owns: crates/storage (new xlog redo/reader module, rmgr redo fns, control.rs state, startup in lib.rs), crates/server (startup only)
 - do: on open of a folder whose pg_control state isn't `DB_SHUTDOWNED`, read WAL from the checkpoint's redo point (xlogreader.c/xlogrecovery.c: page/segment header + CRC checks, stop at the first invalid record = end of WAL) and redo xact (commit/abort → clog, subxacts), heap/heap2, btree, smgr create/truncate, clog/nextoid, XLOG_FPI/FPI_FOR_HINT (restore images incl. holes), checkpoint records; skip pages whose LSN ≥ record LSN; then write an end-of-recovery checkpoint, set state, and drop P2-2's refuse-to-start. Records we don't redo (GIN/GiST/sequence native records from stock) → clear error naming the rmgr, not silent skip.
 - done when: kill -9 tests: our server runs a workload (heap + btree + aborted/committed xacts + a checkpoint mid-way), is SIGKILLed, our server restarts and sees exactly the committed data, and stock then opens the folder cleanly; same for a folder stock crashed (stock workload limited to the rmgrs we redo).
 - P2-4 btree — split:
+
+
+### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
+- status: todo
+- deps: P2-3a
+- owns: crates/storage (xlogrecovery, rmgr redo fns)
+- do: redo for records stock emits that we don't yet replay (clear error today): dbase CREATE_WAL_LOG, RELMAP, GIN, GiST, sequence, btree page deletion/META_CLEANUP, multixact, 2PC; compressed FPIs (pglz/lz4/zstd as built); FSM updates during redo; invalid-page bookkeeping (xlogutils.c); clog truncate; PARAMETER_CHANGE; a record torn at the end of WAL; CHECKPOINT options. Bound memory: replayed pages go through bufmgr eviction instead of all held until the end (with P2-1).
+- done when: we recover a stock-crashed folder after a workload covering each of those rmgrs (create database, GIN/GiST indexes, sequences, VACUUM page deletion, FOR SHARE multixacts, PREPARE TRANSACTION) and stock opens it with no redo.
 
 ### P2-4a btree access method + CREATE INDEX
 - status: done (leftovers → P2-4e)
@@ -1030,6 +1038,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-3a crash recovery slice 1: `storage::xlogreader` (headers, CRC, prev-link, cross-page records, end-of-WAL) + `xlogrecovery` redo from the checkpoint's redo point (xlog/FPI, xact incl. subxacts, smgr, clog, dbase file-copy/drop, standby, heap, heap2 prune/freeze/multi-insert, btree insert/split/newroot/dedup/delete/vacuum), page-LSN skip, end-of-recovery checkpoint; `Cluster::startup` used by the server (refuse-to-start gone). `CHECKPOINT` statement added (query). Unknown records fail with stock's "cannot replay WAL record" msg. Tests `we_recover_our_wal`, `we_recover_stock_wal` (+ storage `we_recover_our_crash`/`we_recover_stock_crash`). Gaps → P2-3b.
 - P2-2 WAL slice 1: `storage::xlog` writes stock-format WAL (page/segment headers, CRC-32C, block refs, FPIs with hole compression) for xact/heap/heap2/btree/smgr/clog/nextoid/running-xacts/checkpoint; flush on commit, FPW after each checkpoint, time-driven online + shutdown checkpoints, plain fsync(2). Stock recovers our SIGKILLed folders (`stock_recovers_our_wal`), pg_waldump record types match stock (`wal_records_match_stock`). We don't redo ourselves yet: a folder needing recovery is refused (P2-3). CRC is a bytewise table (ponytail).
 - P1-118 (security) permission model like stock: per-RTE permission info (`RangeTblEntry::perm`, `aclchk::mark` after analysis, `aclchk::gather` after rewrite), relations under views checked as the view owner (security_invoker → invoker) transitively, rule actions/quals as the rule owner, writes through views map perms + columns to the base table; exact inserted/updated column sets; ON CONFLICT / FOR UPDATE need UPDATE; **SPI and SQL-function statements now permission-checked (they weren't), SECURITY DEFINER implemented** (fns + trigger fns run as owner); view perm errors at Bind. `tests/sql/view_acl.sql` 560 stmts of bypass attempts + upstream permission sections 0 diffs (both protocols).
 - P1-117 DROP CASCADE: SETOF-view functions dropped before their relation (DROP SCHEMA CASCADE no longer fails), sub-objects not reported when their owner is dropped (notice + "other objects depend" detail), 100-line DETAIL cap with "and N other objects", composite types record their schema dep, DROP COLUMN CASCADE via perform_deletion, DROP TABLE/VIEW/MATVIEW/FOREIGN TABLE through the shared walk, FKs dropped before tables. `tests/sql/cascade.sql` 0 diffs (both protocols).
