@@ -107,13 +107,17 @@ impl ParseState<'_> {
             self.namespace.push(excl.clone());
             let r = (|| -> Result<()> {
                 if action == OnConflictKind::Update {
-                    set = self.transform_update_set(
+                    let (s, junk) = self.transform_update_set(
                         &oc.target_list,
                         target.rtindex,
                         &rel.relname,
                         &target.names.aliasname,
                         attrs,
                     )?;
+                    set = s;
+                    for (_, e) in &mut set {
+                        super::multiexpr_to_sublinks(e, &junk);
+                    }
                 }
                 where_clause = self.transform_where_clause(oc.where_clause.as_ref(), "WHERE")?;
                 Ok(())

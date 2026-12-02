@@ -210,6 +210,29 @@ fn uses_old_new(returning: &[Expr]) -> bool {
     found
 }
 
+/// Whether RETURNING reads xmin, cmin, xmax or cmax of a written row.
+fn uses_sys(returning: &[Expr]) -> bool {
+    let mut found = false;
+    for e in returning {
+        crate::nodes::walk_expr(e, 0, &mut |x, _| {
+            found |= matches!(x, Expr::Var(v) if (-5..=-2).contains(&v.varattno));
+            !found
+        });
+    }
+    found
+}
+
+/// The Layout entries for the system columns [`Mt::push_sys`] appends from
+/// `base` on: the written row's, then OLD's and NEW's.
+fn sys_layout(layout: &mut Layout, rti: usize, base: usize) {
+    use super::expr::{NEW_VARNO, OLD_VARNO};
+    for (k, bit) in [0, OLD_VARNO, NEW_VARNO].into_iter().enumerate() {
+        for a in 0..4 {
+            layout.insert((rti | bit, -2 - a as i16), base + 4 * k + a);
+        }
+    }
+}
+
 /// A row RETURNING's OLD or NEW reads: columns, tid, tableoid.
 type Side<'a> = Option<(&'a [Option<Datum>], Option<Tid>, storage::Oid)>;
 
@@ -1051,6 +1074,16 @@ pub(crate) fn run_into(
         layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
     }
     old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());
+    let sys = uses_sys(returning);
+    if sys {
+        let n = attrs.len();
+        let old_len = if uses_old_new(returning) {
+            2 * n + 6
+        } else {
+            0
+        };
+        sys_layout(&mut layout, *rti, n + 2 + extras.len() + old_len);
+    }
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -1193,6 +1226,7 @@ pub(crate) fn run_into(
         }
         if !ret.is_empty() {
             let old = mt.old.take();
+            let old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
             let mut ext = Row::new();
             if mt.want_old {
                 let new = (*operation != CmdType::Delete).then_some((&r[..], Some(tid), toid));
@@ -1205,6 +1239,10 @@ pub(crate) fn run_into(
             r.push(Some(Datum::from_oid(toid)));
             r.extend(extra_row);
             r.extend(ext);
+            if sys {
+                let new = (*operation != CmdType::Delete).then_some((tid, toid));
+                mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
+            }
             out.push(
                 ret.iter()
                     .map(|e| e.eval(&r, cx, None))
@@ -1293,6 +1331,15 @@ fn run_merge(
     rl.insert((0, 0), natts + 2);
     let input_len = natts + m.cols.len() + usize::from(marker.is_some());
     old_new_layout(&mut rl, rti, attrs, base + input_len);
+    let sys = uses_sys(returning);
+    if sys {
+        let old_len = if uses_old_new(returning) {
+            2 * natts + 6
+        } else {
+            0
+        };
+        sys_layout(&mut rl, rti, base + input_len + old_len);
+    }
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &rl))
@@ -1387,8 +1434,10 @@ fn run_merge(
                 r.push(Some(Datum::from_oid(toid)));
                 r.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
                 r.extend(input.iter().cloned());
+                let mut old_ids = None;
                 if mt.want_old {
                     let old = mt.old.take();
+                    old_ids = old.as_ref().map(|(_, t, o)| (*t, *o));
                     let old = old
                         .as_ref()
                         .map(|(row, tid, toid)| (row.as_slice(), Some(*tid), *toid));
@@ -1396,6 +1445,10 @@ fn run_merge(
                     let mut ext = Row::new();
                     push_old_new(&mut ext, natts, old, new);
                     r.extend(ext);
+                }
+                if sys {
+                    let new = (op != CmdType::Delete).then_some((tid, toid));
+                    mt.push_sys(&mut r, new, old_ids, (tid, toid))?;
                 }
                 out.push(
                     ret.iter()
@@ -1444,6 +1497,41 @@ impl<'c> Mt<'c, '_, '_> {
             Some(map) => to_root(map, &r),
             None => r,
         }))
+    }
+
+    /// xmin, cmin, xmax and cmax of the tuple at `tid` (what a scan shows).
+    fn sys_values(&self, toid: storage::Oid, tid: Tid) -> Result<[Option<Datum>; 4]> {
+        let t = match self.others.iter().find(|o| o.0 == toid) {
+            Some((_, t)) => t,
+            None => &self.main,
+        };
+        let Some(h) = storage::heapam::read_tuple(self.cx.cluster, t.loc, tid)? else {
+            return Ok([None, None, None, None]);
+        };
+        Ok([
+            Some(Datum::from_oid(h.xmin)),
+            Some(Datum::from_oid(h.cid)),
+            Some(Datum::from_oid(h.xmax)),
+            Some(Datum::from_oid(h.cid)),
+        ])
+    }
+
+    /// RETURNING's system columns (see [`sys_layout`]): the written row
+    /// (for DELETE, the deleted one), then OLD's and NEW's.
+    fn push_sys(
+        &self,
+        r: &mut Row,
+        new: Option<(Tid, storage::Oid)>,
+        old: Option<(Tid, storage::Oid)>,
+        main: (Tid, storage::Oid),
+    ) -> Result<()> {
+        for ids in [Some(main), old, new] {
+            match ids {
+                Some((tid, toid)) => r.extend(self.sys_values(toid, tid)?),
+                None => r.extend([None, None, None, None]),
+            }
+        }
+        Ok(())
     }
 
     fn write(

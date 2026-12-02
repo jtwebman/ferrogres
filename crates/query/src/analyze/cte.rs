@@ -2,7 +2,7 @@
 //! parse_relation.c (`scanNameSpaceForCTE`, `addRangeTableEntryForCTE`).
 //! SEARCH and CYCLE are not supported yet.
 
-use super::{NsItem, ParseState, not_supported};
+use super::{NsItem, ParseState};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::*;
 use errors::{Result, error, sqlstate};
@@ -27,6 +27,10 @@ pub(crate) struct CteItem {
     refcount: Cell<usize>,
     pub query: RefCell<Option<Query>>,
     cols: RefCell<Option<CteCols>>,
+    search: Option<CteSearchClause>,
+    cycle_raw: Option<ast::CTECycleClause>,
+    /// Set before the WITH query is analyzed (it can read the mark column).
+    cycle: RefCell<Option<CteCycleClause>>,
 }
 
 /// A WITH item's output columns.
@@ -54,9 +58,6 @@ impl ParseState<'_> {
         }
         let mut stmts: Vec<&Stmt> = Vec::new();
         for c in &w.ctes {
-            if c.search_clause.is_some() || c.cycle_clause.is_some() {
-                return Err(self.pos(not_supported("SEARCH and CYCLE"), c.location));
-            }
             stmts.push(&c.ctequery);
         }
         let items: Vec<Rc<CteItem>> = w
@@ -76,6 +77,14 @@ impl ParseState<'_> {
                     refcount: Cell::new(0),
                     query: RefCell::new(None),
                     cols: RefCell::new(None),
+                    search: c.search_clause.as_ref().map(|s| CteSearchClause {
+                        col_list: s.search_col_list.clone(),
+                        breadth_first: s.search_breadth_first,
+                        seq_column: s.search_seq_column.clone(),
+                        location: Loc(s.location),
+                    }),
+                    cycle_raw: c.cycle_clause.clone(),
+                    cycle: RefCell::new(None),
                 })
             })
             .collect();
@@ -226,6 +235,11 @@ impl ParseState<'_> {
 
     /// `analyzeCTE`.
     fn analyze_cte(&mut self, item: &Rc<CteItem>, s: &Stmt) -> Result<()> {
+        // The cycle mark column's type first: the query can refer to it.
+        if let Some(cy) = &item.cycle_raw {
+            let cc = self.analyze_cycle_clause(cy)?;
+            *item.cycle.borrow_mut() = Some(cc);
+        }
         let q = match s {
             Stmt::Select(s) => super::parse_sub_analyze(self, s, Some(item.clone()), true)?,
             dml => {
@@ -282,7 +296,213 @@ impl ParseState<'_> {
                 }
             }
         }
+        if item.search.is_some() || item.cycle_raw.is_some() {
+            self.check_search_cycle(item, &q)?;
+        }
         *item.query.borrow_mut() = Some(q);
+        Ok(())
+    }
+
+    /// The CYCLE clause part of `analyzeCTE`: the mark values' common type
+    /// and the `<>` operator.
+    fn analyze_cycle_clause(&mut self, cy: &ast::CTECycleClause) -> Result<CteCycleClause> {
+        let bool_const = |v: bool| {
+            Expr::Const(Const {
+                consttype: types::typoid::BOOL,
+                consttypmod: -1,
+                constcollid: 0,
+                constlen: 1,
+                value: Some(types::Datum::from_bool(v)),
+                location: Loc(-1),
+            })
+        };
+        let mut value = match &cy.cycle_mark_value {
+            Some(n) => self.with_kind(super::ExprKind::CycleMark, |ps| ps.transform_expr(n))?,
+            None => bool_const(true),
+        };
+        let mut default = match &cy.cycle_mark_default {
+            Some(n) => self.with_kind(super::ExprKind::CycleMark, |ps| ps.transform_expr(n))?,
+            None => bool_const(false),
+        };
+        let t = self
+            .cx
+            .select_common_type(&[&value, &default], Some("CYCLE"))?;
+        value = self.cx.coerce_to_common_type(value, t, "CYCLE/SET/TO")?;
+        default = self
+            .cx
+            .coerce_to_common_type(default, t, "CYCLE/SET/DEFAULT")?;
+        // select_common_typmod
+        let typmod = if value.typmod() == default.typmod() {
+            value.typmod()
+        } else {
+            -1
+        };
+        let collation = super::collate::common_collation(&[&value, &default]);
+        let (_, eq, _) = self.sort_group_operators(t, false, false, -1)?;
+        let neop = self.cx.cat.oper(eq).map_or(0, |o| o.oprnegate);
+        if neop == 0 {
+            return Err(error!(
+                sqlstate::UNDEFINED_FUNCTION,
+                "could not identify an inequality operator for type %s",
+                self.cx.format_type(t)
+            ));
+        }
+        Ok(CteCycleClause {
+            col_list: cy.cycle_col_list.clone(),
+            mark_column: cy.cycle_mark_column.clone(),
+            mark_value: value,
+            mark_default: default,
+            path_column: cy.cycle_path_column.clone(),
+            location: Loc(cy.location),
+            mark_type: t,
+            mark_typmod: typmod,
+            mark_collation: collation,
+            mark_neop: neop,
+        })
+    }
+
+    /// The SEARCH and CYCLE checks of `analyzeCTE`, once the query is
+    /// analyzed.
+    fn check_search_cycle(&self, item: &CteItem, q: &Query) -> Result<()> {
+        let at = |e: errors::PgError, loc: i32| self.pos(e, loc);
+        let cols = item.cols.borrow();
+        let names: &[String] = cols.as_ref().map_or(&[], |c| &c.names);
+        let cycle = item.cycle.borrow();
+        let (sloc, cloc) = (
+            item.search.as_ref().map_or(-1, |s| s.location.0),
+            cycle.as_ref().map_or(-1, |c| c.location.0),
+        );
+        if !item.recursive.get() {
+            return Err(at(
+                error!(sqlstate::SYNTAX_ERROR, "WITH query is not recursive"),
+                item.location,
+            ));
+        }
+        let Some(sos) = &q.set_operations else {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "recursive WITH query without a set operation"
+            ));
+        };
+        if !matches!(sos.larg, SetOpChild::Leaf(_)) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT"
+            ));
+        }
+        if !matches!(sos.rarg, SetOpChild::Leaf(_)) {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"
+            ));
+        }
+        if let Some(s) = &item.search {
+            let mut seen: Vec<&String> = Vec::new();
+            for c in &s.col_list {
+                if !names.contains(c) {
+                    return Err(at(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "search column \"%s\" not in WITH query column list", c
+                        ),
+                        sloc,
+                    ));
+                }
+                if seen.contains(&c) {
+                    return Err(at(
+                        error!(
+                            sqlstate::DUPLICATE_COLUMN,
+                            "search column \"%s\" specified more than once", c
+                        ),
+                        sloc,
+                    ));
+                }
+                seen.push(c);
+            }
+            if names.contains(&s.seq_column) {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "search sequence column name \"%s\" already used in WITH query column list",
+                        &s.seq_column
+                    ),
+                    sloc,
+                ));
+            }
+        }
+        if let Some(cy) = cycle.as_ref() {
+            let mut seen: Vec<&String> = Vec::new();
+            for c in &cy.col_list {
+                if !names.contains(c) {
+                    return Err(at(
+                        error!(
+                            sqlstate::SYNTAX_ERROR,
+                            "cycle column \"%s\" not in WITH query column list", c
+                        ),
+                        cloc,
+                    ));
+                }
+                if seen.contains(&c) {
+                    return Err(at(
+                        error!(
+                            sqlstate::DUPLICATE_COLUMN,
+                            "cycle column \"%s\" specified more than once", c
+                        ),
+                        cloc,
+                    ));
+                }
+                seen.push(c);
+            }
+            if names.contains(&cy.mark_column) {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cycle mark column name \"%s\" already used in WITH query column list",
+                        &cy.mark_column
+                    ),
+                    cloc,
+                ));
+            }
+            if names.contains(&cy.path_column) {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cycle path column name \"%s\" already used in WITH query column list",
+                        &cy.path_column
+                    ),
+                    cloc,
+                ));
+            }
+            if cy.mark_column == cy.path_column {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cycle mark column name and cycle path column name are the same"
+                    ),
+                    cloc,
+                ));
+            }
+        }
+        if let (Some(s), Some(cy)) = (&item.search, cycle.as_ref()) {
+            if s.seq_column == cy.mark_column {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "search sequence column name and cycle mark column name are the same"
+                    ),
+                    sloc,
+                ));
+            }
+            if s.seq_column == cy.path_column {
+                return Err(at(
+                    error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "search sequence column name and cycle path column name are the same"
+                    ),
+                    sloc,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -414,6 +634,32 @@ impl ParseState<'_> {
             ));
         }
         eref.colnames.extend(cols.names[naliases..].iter().cloned());
+        // The SEARCH and CYCLE columns follow, hidden from `*`.
+        let (mut types, mut typmods, mut colls) =
+            (cols.types.clone(), cols.typmods.clone(), cols.colls.clone());
+        let mut dontexpand = 0;
+        if let Some(s) = &item.search {
+            eref.colnames.push(s.seq_column.clone());
+            types.push(if s.breadth_first {
+                catalog::pseudo::RECORD
+            } else {
+                catalog::pseudo::RECORDARRAY
+            });
+            typmods.push(-1);
+            colls.push(0);
+            dontexpand += 1;
+        }
+        if let Some(cy) = item.cycle.borrow().as_ref() {
+            eref.colnames.push(cy.mark_column.clone());
+            types.push(cy.mark_type);
+            typmods.push(cy.mark_typmod);
+            colls.push(cy.mark_collation);
+            eref.colnames.push(cy.path_column.clone());
+            types.push(catalog::pseudo::RECORDARRAY);
+            typmods.push(-1);
+            colls.push(0);
+            dontexpand += 2;
+        }
         let rtindex = self.add_rte(RangeTblEntry {
             kind: RteKind::Cte {
                 ctename: item.name.clone(),
@@ -425,14 +671,14 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
         });
-        let columns = (0..cols.types.len())
+        let columns = (0..types.len())
             .map(|i| {
                 Some(super::var(
                     rtindex,
                     i as i16 + 1,
-                    cols.types[i],
-                    cols.typmods[i],
-                    cols.colls[i],
+                    types[i],
+                    typmods[i],
+                    colls[i],
                 ))
             })
             .collect();
@@ -445,6 +691,8 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            // (only inside the WITH query itself)
+            dontexpand: if levelsup > 0 { dontexpand } else { 0 },
         }))
     }
 
@@ -477,6 +725,8 @@ impl ParseState<'_> {
                     coltypes: cols.types,
                     coltypmods: cols.typmods,
                     colcollations: cols.colls,
+                    search_clause: c.search.clone(),
+                    cycle_clause: c.cycle.borrow_mut().take(),
                 }
             })
             .collect()

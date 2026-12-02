@@ -35,7 +35,8 @@ mod jsontable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;
-pub(crate) use modify::{returning_extras, whole_row};
+pub(crate) use clause::sort_group_ops;
+pub(crate) use modify::{multiexpr_to_sublinks, returning_extras, whole_row, whole_row_junk};
 mod onconflict;
 mod relation;
 pub(crate) mod target;
@@ -486,6 +487,9 @@ pub(crate) struct NsItem {
     pub lateral_ok: bool,
     /// OLD or NEW in RETURNING (`p_returning_type`).
     pub returning: ReturningType,
+    /// Trailing columns `*` doesn't expand (a WITH item's SEARCH/CYCLE
+    /// columns: `n_dontexpand_columns`).
+    pub dontexpand: usize,
 }
 
 /// Where an expression is (`ParseExprKind`): what aggregates (and column
@@ -522,6 +526,8 @@ pub(crate) enum ExprKind {
     WindowFrameRange,
     WindowFrameRows,
     WindowFrameGroups,
+    /// CYCLE ... TO/DEFAULT values.
+    CycleMark,
     IndexExpression,
     IndexPredicate,
     CheckConstraint,
@@ -564,6 +570,7 @@ impl ExprKind {
             ExprKind::PartitionExpression => "PARTITION BY",
             ExprKind::GeneratedColumn => "GENERATED AS",
             ExprKind::AlterColTransform => "transform expression",
+            ExprKind::CycleMark => "CYCLE",
             ExprKind::WindowPartition => "window PARTITION BY",
             ExprKind::WindowOrder => "window ORDER BY",
             ExprKind::WindowFrameRange => "window RANGE",
@@ -1163,6 +1170,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         lateral_only: false,
         lateral_ok: true,
         returning: Default::default(),
+        dontexpand: 0,
     });
     for (i, c) in columns.into_iter().enumerate() {
         q.target_list.push(TargetEntry {

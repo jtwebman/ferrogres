@@ -21,6 +21,17 @@ impl ParseState<'_> {
         s: &ast::SubLink,
         rowcompare: Option<(&Node, &[String], i32)>,
     ) -> Result<Expr> {
+        self.transform_sub_link_as(s, rowcompare, false)
+    }
+
+    /// `transformSubLink`; `multi` relabels an EXPR sublink as MULTIEXPR
+    /// (the source of an UPDATE multiassignment).
+    pub(super) fn transform_sub_link_as(
+        &mut self,
+        s: &ast::SubLink,
+        rowcompare: Option<(&Node, &[String], i32)>,
+        multi: bool,
+    ) -> Result<Expr> {
         let location = rowcompare.map_or(s.location, |r| r.2);
         if matches!(
             self.expr_kind,
@@ -120,6 +131,7 @@ impl ParseState<'_> {
             (None, ast::SubLinkType::Exists) => SubLinkType::Exists,
             (None, ast::SubLinkType::All) => SubLinkType::All,
             (None, ast::SubLinkType::Any) => SubLinkType::Any,
+            (None, ast::SubLinkType::Expr) if multi => SubLinkType::MultiExpr,
             (None, ast::SubLinkType::Expr) => SubLinkType::Expr,
             (None, ast::SubLinkType::Array) => SubLinkType::Array,
         };
@@ -127,6 +139,8 @@ impl ParseState<'_> {
         let (mut typ, mut typmod, mut collid, mut testexpr) = (BOOL, -1, 0, None);
         match kind {
             SubLinkType::Exists => {}
+            // no restriction on the number of columns
+            SubLinkType::MultiExpr => typ = catalog::pseudo::RECORD,
             SubLinkType::Expr | SubLinkType::Array => {
                 if outputs.len() != 1 {
                     return Err(self.pos(
@@ -212,6 +226,8 @@ impl ParseState<'_> {
             sub_link_type: kind,
             testexpr,
             subselect: Box::new(q),
+            sub_link_id: 0,
+            out_col: 0,
             typ,
             typmod,
             collid,

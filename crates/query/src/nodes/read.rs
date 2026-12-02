@@ -801,6 +801,7 @@ impl<'a> Reader<'a> {
                     0 => ParamKind::Extern,
                     1 => ParamKind::Exec,
                     2 => ParamKind::Sublink,
+                    3 => ParamKind::MultiExpr,
                     _ => return Err(self.bad()),
                 };
                 Expr::Param(Param {
@@ -823,10 +824,11 @@ impl<'a> Reader<'a> {
                     2 => SubLinkType::Any,
                     3 => SubLinkType::RowCompare,
                     4 => SubLinkType::Expr,
+                    5 => SubLinkType::MultiExpr,
                     6 => SubLinkType::Array,
                     _ => return Err(unsupported("subLinkType", "0 to 4 or 6")),
                 };
-                self.int("subLinkId")?;
+                let sub_link_id = self.num("subLinkId")?;
                 let testexpr = self.node_field("testexpr")?;
                 self.skip_field("operName")?;
                 self.expect(":subselect")?;
@@ -841,10 +843,15 @@ impl<'a> Reader<'a> {
                     typmod = t.expr.typmod();
                     collid = t.expr.collation();
                 }
+                if sub_link_type == SubLinkType::MultiExpr {
+                    typ = catalog::pseudo::RECORD;
+                }
                 Expr::SubLink(Box::new(SubLink {
                     sub_link_type,
                     testexpr,
                     subselect: Box::new(subselect),
+                    sub_link_id,
+                    out_col: 0,
                     typ,
                     typmod,
                     collid,
@@ -1521,8 +1528,59 @@ impl Reader<'_> {
         };
         self.expect(":ctequery")?;
         let query = self.query()?;
-        self.fixed("search_clause", "<>")?;
-        self.fixed("cycle_clause", "<>")?;
+        self.expect(":search_clause")?;
+        let search_clause = if self.peek() == Some("<>") {
+            self.token();
+            None
+        } else {
+            self.expect("{")?;
+            self.expect("CTESEARCHCLAUSE")?;
+            self.expect(":search_col_list")?;
+            let col_list = self.strings()?;
+            let breadth_first = self.boolean("search_breadth_first")?;
+            let seq_column = self.string("search_seq_column")?;
+            let location = self.location()?;
+            self.expect("}")?;
+            Some(CteSearchClause {
+                col_list,
+                breadth_first,
+                seq_column,
+                location,
+            })
+        };
+        self.expect(":cycle_clause")?;
+        let cycle_clause = if self.peek() == Some("<>") {
+            self.token();
+            None
+        } else {
+            self.expect("{")?;
+            self.expect("CTECYCLECLAUSE")?;
+            self.expect(":cycle_col_list")?;
+            let col_list = self.strings()?;
+            let mark_column = self.string("cycle_mark_column")?;
+            let mark_value = self
+                .node_field("cycle_mark_value")?
+                .ok_or_else(|| self.bad())?;
+            let mark_default = self
+                .node_field("cycle_mark_default")?
+                .ok_or_else(|| self.bad())?;
+            let path_column = self.string("cycle_path_column")?;
+            let location = self.location()?;
+            let cc = CteCycleClause {
+                col_list,
+                mark_column,
+                mark_value,
+                mark_default,
+                path_column,
+                location,
+                mark_type: self.oid("cycle_mark_type")?,
+                mark_typmod: self.int("cycle_mark_typmod")?,
+                mark_collation: self.oid("cycle_mark_collation")?,
+                mark_neop: self.oid("cycle_mark_neop")?,
+            };
+            self.expect("}")?;
+            Some(cc)
+        };
         self.location()?;
         let recursive = self.boolean("cterecursive")?;
         let refcount = self.num("cterefcount")?;
@@ -1536,6 +1594,8 @@ impl Reader<'_> {
             query,
             colnames,
             aliascolnames,
+            search_clause,
+            cycle_clause,
             coltypes: self.num_list("ctecoltypes")?,
             coltypmods: self.num_list("ctecoltypmods")?,
             colcollations: self.num_list("ctecolcollations")?,

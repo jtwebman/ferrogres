@@ -143,6 +143,7 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            dontexpand: 0,
         };
         Ok((JoinNode::Rel(rtindex), ns.clone(), vec![ns]))
     }

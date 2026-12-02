@@ -408,12 +408,49 @@ impl<'a, 'b> Dp<'a, 'b> {
         self.target_alias(q);
         self.buf.push_str(" SET ");
         let mut sep = "";
+        // MULTIEXPR sublinks, in ID order, from the resjunk entries
+        let mut ma: Vec<&SubLink> = q
+            .target_list
+            .iter()
+            .filter(|t| t.resjunk)
+            .filter_map(|t| match &t.expr {
+                Expr::SubLink(s) if s.sub_link_type == SubLinkType::MultiExpr => Some(&**s),
+                _ => None,
+            })
+            .collect();
+        ma.reverse();
+        let mut cur: Option<(&SubLink, usize)> = None;
         for t in q.target_list.iter().filter(|t| !t.resjunk) {
             self.buf.push_str(sep);
             sep = ", ";
+            if cur.is_none()
+                && let Expr::Param(p) = super::strip_implicit(&t.expr)
+                && p.paramkind == ParamKind::MultiExpr
+                && let Some(s) = ma.pop()
+            {
+                let n = s
+                    .subselect
+                    .target_list
+                    .iter()
+                    .filter(|t| !t.resjunk)
+                    .count();
+                cur = Some((s, n));
+                self.buf.push('(');
+            }
             let col = (self.io.cat.attribute(relid, t.resno))
                 .map_or(String::new(), |a| a.attname.clone());
             self.buf.push_str(&quote(&col));
+            if let Some((s, n)) = &mut cur {
+                *n -= 1;
+                if *n > 0 {
+                    continue;
+                }
+                self.buf.push_str(") = ");
+                let s = *s;
+                cur = None;
+                self.sublink(&Expr::SubLink(Box::new(s.clone())), s);
+                continue;
+            }
             self.buf.push_str(" = ");
             self.expr(&t.expr, false);
         }
@@ -499,6 +536,36 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.keyword("", 0, 0, 0);
             }
             self.buf.push(')');
+            let list =
+                |cols: &[String]| cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            if let Some(sc) = &cte.search_clause {
+                let _ = write!(
+                    self.buf,
+                    " SEARCH {} FIRST BY {} SET {}",
+                    if sc.breadth_first { "BREADTH" } else { "DEPTH" },
+                    list(&sc.col_list),
+                    quote(&sc.seq_column)
+                );
+            }
+            if let Some(cc) = &cte.cycle_clause {
+                let _ = write!(
+                    self.buf,
+                    " CYCLE {} SET {}",
+                    list(&cc.col_list),
+                    quote(&cc.mark_column)
+                );
+                let is_bool = |e: &Expr, v: bool| {
+                    matches!(e, Expr::Const(k) if k.consttype == types::typoid::BOOL
+                        && k.value.as_ref().is_some_and(|d| d.as_bool() == v))
+                };
+                if !(is_bool(&cc.mark_value, true) && is_bool(&cc.mark_default, false)) {
+                    self.buf.push_str(" TO ");
+                    self.expr(&cc.mark_value, false);
+                    self.buf.push_str(" DEFAULT ");
+                    self.expr(&cc.mark_default, false);
+                }
+                let _ = write!(self.buf, " USING {}", quote(&cc.path_column));
+            }
             sep = ", ";
         }
         if self.indent() {
@@ -1363,7 +1430,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             SubLinkType::RowCompare => {
                 let _ = write!(self.buf, " {opname} ");
             }
-            SubLinkType::Expr | SubLinkType::Array => need_paren = false,
+            SubLinkType::Expr | SubLinkType::MultiExpr | SubLinkType::Array => need_paren = false,
         }
         if need_paren {
             self.buf.push('(');

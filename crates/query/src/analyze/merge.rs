@@ -156,14 +156,15 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
                 tl.sort_by_key(|t| t.resno);
             }
             Cmd::Update => {
-                let set = ps.transform_update_set(
+                let (set, junk) = ps.transform_update_set(
                     &w.target_list,
                     rti,
                     &relname,
                     &target.names.aliasname,
                     &attrs,
                 )?;
-                for (n, e) in set {
+                for (n, mut e) in set {
+                    super::multiexpr_to_sublinks(&mut e, &junk);
                     tl.push(te(e, n, &attrs[n as usize - 1].attname));
                 }
             }

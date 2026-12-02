@@ -290,6 +290,7 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: which,
+            dontexpand: 0,
         });
     }
 
@@ -369,16 +370,6 @@ impl ParseState<'_> {
         }
         self.mark_target_list_origins(&mut list);
         self.resolve_target_list_unknowns(&mut list)?;
-        for te in &list {
-            // ctid and tableoid only (no xmin/cmin/... of the new row yet).
-            if let Some(v) =
-                te.expr.vars().into_iter().find(|v| {
-                    v.varno == rti && v.varattno <= 0 && v.varattno != -1 && v.varattno != -6
-                })
-            {
-                return Err(self.pos(not_supported("RETURNING of system columns"), v.location.0));
-            }
-        }
         Ok(list)
     }
 }
@@ -390,6 +381,18 @@ pub(crate) fn whole_row(
     rti: usize,
     attrs: &[PgAttribute],
     set: Vec<(i16, Expr)>,
+    returning: &[TargetEntry],
+) -> Vec<TargetEntry> {
+    whole_row_junk(rti, attrs, set, Vec::new(), returning)
+}
+
+/// [`whole_row`] with the MULTIEXPR SubLinks of `SET (a, b) = (SELECT ...)`
+/// (resjunk entries before the row identity).
+pub(crate) fn whole_row_junk(
+    rti: usize,
+    attrs: &[PgAttribute],
+    set: Vec<(i16, Expr)>,
+    junk: Vec<Expr>,
     returning: &[TargetEntry],
 ) -> Vec<TargetEntry> {
     let mut tl: Vec<TargetEntry> = attrs
@@ -416,6 +419,17 @@ pub(crate) fn whole_row(
             }
         })
         .collect();
+    for expr in junk {
+        tl.push(TargetEntry {
+            expr,
+            resno: tl.len() as i16 + 1,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
+    }
     tl.push(TargetEntry {
         expr: var(rti, -1, TID, -1, 0),
         resno: tl.len() as i16 + 1,
@@ -465,7 +479,20 @@ pub(crate) fn returning_extras<'a>(
 }
 
 /// An UPDATE's SET entries as written (a rule action's target list).
-fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>) -> Vec<TargetEntry> {
+fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>, junk: Vec<Expr>) -> Vec<TargetEntry> {
+    let next = attrs.len() as i16 + 1;
+    let junk = junk
+        .into_iter()
+        .zip(next..)
+        .map(|(expr, resno)| TargetEntry {
+            expr,
+            resno,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
     set.into_iter()
         .map(|(attnum, expr)| TargetEntry {
             expr,
@@ -479,6 +506,7 @@ fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>) -> Vec<TargetEntry>
             resorigcol: 0,
             resjunk: false,
         })
+        .chain(junk)
         .collect()
 }
 
@@ -519,6 +547,9 @@ pub(crate) fn merge_assignment(prior: Expr, src: Expr, name: &str) -> Result<Exp
     Ok(Expr::SubscriptingRef(r))
 }
 
+/// An UPDATE's new values as (attnum, value).
+pub(crate) type SetList = Vec<(i16, Expr)>;
+
 impl ParseState<'_> {
     /// `transformUpdateTargetList`: the new values of `targets` as `(attnum,
     /// value)`; `alias` is the target's name (for the SET hint).
@@ -529,11 +560,18 @@ impl ParseState<'_> {
         relname: &str,
         alias: &str,
         attrs: &[PgAttribute],
-    ) -> Result<Vec<(i16, Expr)>> {
+    ) -> Result<(SetList, Vec<Expr>)> {
         let mut exprs = Vec::new();
+        // The MULTIEXPR SubLinks, numbered from 1 (`p_multiassign_exprs`)
+        // and the source of the multiassignment being read.
+        let mut junk: Vec<Expr> = Vec::new();
+        let mut row: Vec<Option<Expr>> = Vec::new();
         for t in targets {
             exprs.push(match t.val.as_ref().expect("SET without a value") {
                 Node::SetToDefault(_) => None,
+                Node::MultiAssignRef(m) => {
+                    self.transform_multi_assign_ref(m, &mut junk, &mut row)?
+                }
                 n => {
                     Some(self.with_kind(super::ExprKind::UpdateSource, |ps| ps.transform_expr(n))?)
                 }
@@ -619,7 +657,107 @@ impl ParseState<'_> {
                 None => set.push((a.attnum, e)),
             }
         }
-        Ok(set)
+        Ok((set, junk))
+    }
+
+    /// `transformMultiAssignRef`: column `colno` of `SET (a, b) = source`;
+    /// `None` for DEFAULT inside a ROW. `junk` collects the MULTIEXPR
+    /// SubLinks, `row` the current ROW source's values.
+    fn transform_multi_assign_ref(
+        &mut self,
+        m: &ast::MultiAssignRef,
+        junk: &mut Vec<Expr>,
+        row: &mut Vec<Option<Expr>>,
+    ) -> Result<Option<Expr>> {
+        let mismatch = |ps: &Self, loc: i32| {
+            ps.pos(
+                error!(
+                    sqlstate::SYNTAX_ERROR,
+                    "number of columns does not match number of values"
+                ),
+                loc,
+            )
+        };
+        if m.colno == 1 {
+            match &m.source {
+                Node::SubLink(sl) if sl.sub_link_type == ast::SubLinkType::Expr => {
+                    let e = self.with_kind(super::ExprKind::UpdateSource, |ps| {
+                        ps.transform_sub_link_as(sl, None, true)
+                    })?;
+                    let Expr::SubLink(mut s) = e else {
+                        unreachable!()
+                    };
+                    let n = s
+                        .subselect
+                        .target_list
+                        .iter()
+                        .filter(|t| !t.resjunk)
+                        .count();
+                    if n != m.ncolumns as usize {
+                        return Err(mismatch(self, s.location.0));
+                    }
+                    s.sub_link_id = junk.len() + 1;
+                    junk.push(Expr::SubLink(s));
+                    row.clear();
+                }
+                Node::RowExpr(r) => {
+                    row.clear();
+                    for a in &r.args {
+                        match a {
+                            Node::SetToDefault(_) => row.push(None),
+                            Node::ColumnRef(c)
+                                if matches!(c.fields.last(), Some(ast::ColumnField::AStar)) =>
+                            {
+                                row.extend(
+                                    self.expand_column_ref_star(c)?
+                                        .into_iter()
+                                        .map(|x| Some(x.1)),
+                                );
+                            }
+                            a => {
+                                let e = self.with_kind(super::ExprKind::UpdateSource, |ps| {
+                                    ps.transform_expr(a)
+                                })?;
+                                row.push(Some(e));
+                            }
+                        }
+                    }
+                    if row.len() != m.ncolumns as usize {
+                        return Err(mismatch(self, r.location));
+                    }
+                }
+                n => {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
+                        ),
+                        n.location(),
+                    ));
+                }
+            }
+        }
+        if matches!(m.source, Node::RowExpr(_)) {
+            return Ok(std::mem::take(&mut row[m.colno as usize - 1]));
+        }
+        let Some(Expr::SubLink(s)) = junk.last() else {
+            unreachable!()
+        };
+        let t = s
+            .subselect
+            .target_list
+            .iter()
+            .filter(|t| !t.resjunk)
+            .nth(m.colno as usize - 1)
+            .expect("multiassign column");
+        Ok(Some(Expr::Param(Param {
+            paramkind: ParamKind::MultiExpr,
+            paramid: (s.sub_link_id << 16) | m.colno as usize,
+            paramtype: t.expr.typ(),
+            paramtypmod: t.expr.typmod(),
+            paramcollid: t.expr.collation(),
+            location: Loc(t.expr.location()),
+        })))
     }
 }
 
@@ -684,7 +822,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         .rel(relid)
         .map_or("", |r| r.relname.as_str())
         .to_string();
-    let set = ps.transform_update_set(
+    let (set, junk) = ps.transform_update_set(
         &stmt.target_list,
         rti,
         &relname,
@@ -692,9 +830,9 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         &attrs,
     )?;
     q.target_list = if ps.rule_action {
-        set_entries(&attrs, set)
+        set_entries(&attrs, set, junk)
     } else {
-        whole_row(rti, &attrs, set, &q.returning_list)
+        whole_row_junk(rti, &attrs, set, junk, &q.returning_list)
     };
     q.result_relation = rti;
     q.cte_list = ps.take_cte_list();
@@ -739,4 +877,26 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     };
     super::collate::try_assign_query_collations(cx, &mut q)?;
     Ok(q)
+}
+
+/// Replace the MULTIEXPR Params in `e` by the sublink column they read
+/// (`junk`: the MULTIEXPR SubLinks in ID order). Stock turns them into the
+/// subplan's output Params (setrefs.c); here each column reads the (cached
+/// if uncorrelated) subquery result itself.
+pub(crate) fn multiexpr_to_sublinks(e: &mut Expr, junk: &[Expr]) {
+    if let Expr::Param(p) = e
+        && p.paramkind == ParamKind::MultiExpr
+        && let Some(Expr::SubLink(s)) = junk.get((p.paramid >> 16) - 1)
+    {
+        let mut s = s.clone();
+        s.out_col = p.paramid & 0xFFFF;
+        s.typ = p.paramtype;
+        s.typmod = p.paramtypmod;
+        s.collid = p.paramcollid;
+        *e = Expr::SubLink(s);
+        return;
+    }
+    for c in e.children_mut() {
+        multiexpr_to_sublinks(c, junk);
+    }
 }

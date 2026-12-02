@@ -127,6 +127,7 @@ pub(super) fn transform_set_operation_stmt(
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            dontexpand: 0,
         }],
     );
     let tllen = q.target_list.len();

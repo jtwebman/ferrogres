@@ -155,6 +155,7 @@ impl ParseState<'_> {
             lateral_only: false,
             lateral_ok: true,
             returning: Default::default(),
+            dontexpand: 0,
         })
     }
 

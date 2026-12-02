@@ -155,7 +155,7 @@ pub(crate) fn generate_collation_name(
     quote_qualified(nsp, &col.collname)
 }
 
-fn strip_implicit(e: &Expr) -> &Expr {
+pub(crate) fn strip_implicit(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(r) if r.relabelformat == CoercionForm::ImplicitCast => strip_implicit(&r.arg),
         Expr::Func(f) if f.funcformat == CoercionForm::ImplicitCast && !f.args.is_empty() => {

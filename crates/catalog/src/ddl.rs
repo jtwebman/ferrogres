@@ -828,9 +828,16 @@ impl CatalogSnapshot {
                 )
             })?;
             if t.typtype == b'p' {
+                // format_type_be: an array type is "element[]"
+                let shown = match self.typ(t.typelem) {
+                    Some(e) if t.typelem != 0 && t.typname.starts_with('_') => {
+                        format!("{}[]", e.typname)
+                    }
+                    _ => t.typname.clone(),
+                };
                 return Err(error!(
                     sqlstate::INVALID_TABLE_DEFINITION,
-                    "column \"%s\" has pseudo-type %s", &col.name, &t.typname
+                    "column \"%s\" has pseudo-type %s", &col.name, &shown
                 ));
             }
             atts.push(Attr {

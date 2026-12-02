@@ -635,6 +635,10 @@ pub enum ParamKind {
     /// Output column `paramid` of the enclosing SubLink's subquery, in its
     /// `testexpr` (`PARAM_SUBLINK`; the planner turns these into `Exec`).
     Sublink,
+    /// Output column `paramid & 0xFFFF` of the MULTIEXPR SubLink numbered
+    /// `paramid >> 16` of the UPDATE's target list (`PARAM_MULTIEXPR`; the
+    /// planner turns these into the SubPlan's column).
+    MultiExpr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -656,6 +660,9 @@ pub enum SubLinkType {
     /// `(a, b) op (subquery)`.
     RowCompare,
     Expr,
+    /// `UPDATE SET (a, b) = (SELECT ...)`: a resjunk target entry whose
+    /// output columns the [`ParamKind::MultiExpr`] Params read.
+    MultiExpr,
     Array,
 }
 
@@ -666,6 +673,12 @@ pub struct SubLink {
     pub sub_link_type: SubLinkType,
     pub testexpr: Option<Expr>,
     pub subselect: Box<Query>,
+    /// MULTIEXPR: its number within the target list (from 1).
+    pub sub_link_id: usize,
+    /// MULTIEXPR read by ON CONFLICT/MERGE (and by the planner, in place of
+    /// its Params): the output column this stands for; 0 for the sublink
+    /// itself.
+    pub out_col: usize,
     /// Result type, typmod and collation (`exprType` etc.; fixed at
     /// analysis because ARRAY's can fail).
     pub typ: Oid,
@@ -683,6 +696,10 @@ pub struct SubPlan {
     pub sub_link_type: SubLinkType,
     pub testexpr: Option<Expr>,
     pub param_ids: Vec<usize>,
+    /// MULTIEXPR: 0 for the target list's own entry (evaluates to NULL),
+    /// else the output column this reads (stock reads them through Params
+    /// the entry sets; here each runs the subquery, cached if uncorrelated).
+    pub out_col: usize,
     pub plan: std::sync::Arc<Plan>,
     pub par_params: Vec<usize>,
     pub args: Vec<Expr>,
@@ -1201,6 +1218,33 @@ pub struct CommonTableExpr {
     pub colcollations: Vec<Oid>,
     /// The WITH item's column alias list.
     pub aliascolnames: Vec<String>,
+    pub search_clause: Option<CteSearchClause>,
+    pub cycle_clause: Option<CteCycleClause>,
+}
+
+/// `CTESearchClause`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteSearchClause {
+    pub col_list: Vec<String>,
+    pub breadth_first: bool,
+    pub seq_column: String,
+    pub location: Loc,
+}
+
+/// `CTECycleClause` (the `mark_*` fields as analysis sets them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteCycleClause {
+    pub col_list: Vec<String>,
+    pub mark_column: String,
+    pub mark_value: Expr,
+    pub mark_default: Expr,
+    pub path_column: String,
+    pub location: Loc,
+    pub mark_type: Oid,
+    pub mark_typmod: i32,
+    pub mark_collation: Oid,
+    /// The `<>` operator of the mark type.
+    pub mark_neop: Oid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

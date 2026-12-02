@@ -143,6 +143,8 @@ pub struct SubPlanState {
     kind: SubLinkType,
     testexpr: Option<ExprState>,
     param_ids: Vec<usize>,
+    /// MULTIEXPR: the output column this reads (0: nothing, NULL).
+    out_col: usize,
     plan: std::sync::Arc<Plan>,
     par_params: Vec<usize>,
     args: Vec<ExprState>,
@@ -395,6 +397,7 @@ fn local_builtin(prosrc: &str) -> Option<Builtin> {
                 super::record::compare(&a[0], &a[1], false)? >= 0,
             ))
         }),
+        "hash_record" => Some(|a| Ok(Datum::from_i32(super::record::hash_record(&a[0])? as i32))),
         "btrecordcmp" => Some(|a| {
             Ok(Datum::from_i32(super::record::compare(
                 &a[0], &a[1], false,
@@ -452,7 +455,8 @@ pub fn implementation(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Impl, bool)
     if let Some(n) = super::funcs::regex_native(&p.prosrc) {
         return Ok((Impl::Native(n), p.proisstrict));
     }
-    let f = match (types::builtin_full(&p.prosrc).map(Impl::Full))
+    let f = match (super::record::array_override(&p.prosrc).map(Impl::Builtin))
+        .or_else(|| types::builtin_full(&p.prosrc).map(Impl::Full))
         .or_else(|| cat.builtin(funcid).map(Impl::Builtin))
         .or_else(|| local_builtin(&p.prosrc).map(Impl::Builtin))
         .or_else(|| types::builtin_cx(&p.prosrc).map(Impl::Cx))
@@ -1128,6 +1132,7 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             kind: sp.sub_link_type,
             testexpr: sp.testexpr.as_ref().map(c).transpose()?,
             param_ids: sp.param_ids.clone(),
+            out_col: sp.out_col,
             plan: sp.plan.clone(),
             par_params: sp.par_params.clone(),
             args: all(&sp.args)?,
@@ -1728,6 +1733,9 @@ pub fn qual_n(q: &[ExprState], row: &[Option<Datum>], cx: &ExecCx, which: u8) ->
 impl SubPlanState {
     /// `ExecSubPlan`.
     fn eval(&self, row: &[Option<Datum>], cx: &ExecCx) -> Result<Option<Datum>> {
+        if self.kind == SubLinkType::MultiExpr && self.out_col == 0 {
+            return Ok(None);
+        }
         let correlated = !self.par_params.is_empty();
         if !correlated && let Some(c) = self.cache.get() {
             return self.cached(c, row, cx);
@@ -1749,9 +1757,10 @@ impl SubPlanState {
             return self.scan(&mut || node.next(cx), row, cx);
         }
         let c = match self.kind {
-            SubLinkType::Exists | SubLinkType::Expr | SubLinkType::Array => {
-                Cached::Value(self.scan(&mut || node.next(cx), row, cx)?)
-            }
+            SubLinkType::Exists
+            | SubLinkType::Expr
+            | SubLinkType::MultiExpr
+            | SubLinkType::Array => Cached::Value(self.scan(&mut || node.next(cx), row, cx)?),
             _ => {
                 let mut rows = Vec::new();
                 while let Some(r) = node.next(cx)? {
@@ -1811,6 +1820,13 @@ impl SubPlanState {
                     found = true;
                     value = r.into_iter().next().flatten();
                 }
+                SubLinkType::MultiExpr => {
+                    if found {
+                        return Err(more_than_one());
+                    }
+                    found = true;
+                    value = r.into_iter().nth(self.out_col - 1).flatten();
+                }
                 SubLinkType::Array => {
                     let (elem, arrays) = self.array.as_ref().unwrap();
                     arr.add(elem, *arrays, r.into_iter().next().flatten())?;
@@ -1836,7 +1852,7 @@ impl SubPlanState {
         }
         Ok(match self.kind {
             SubLinkType::Exists => Some(Datum::from_bool(false)),
-            SubLinkType::Expr | SubLinkType::RowCompare => value,
+            SubLinkType::Expr | SubLinkType::MultiExpr | SubLinkType::RowCompare => value,
             SubLinkType::Array => {
                 let elem = &self.array.as_ref().unwrap().0;
                 match arr.finish(elem)? {
