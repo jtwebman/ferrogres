@@ -957,11 +957,19 @@ Test for the phase: data folders swap both ways with stock.
 
 
 ### P2-3b crash recovery, slice 2 — remaining rmgrs and corners
-- status: doing (agent p2-3b)
+- status: todo (slice 2 done; left: GIN/GiST redo, 2PC records, zstd FPIs, PARAMETER_CHANGE pg_control fields, pg_xact/pg_multixact segment removal on truncate, FSM in redo, invalid-page bookkeeping, bounded memory, torn-record test)
 - deps: P2-3a
 - owns: crates/storage (xlogrecovery, rmgr redo fns)
 - do: redo for records stock emits that we don't yet replay (clear error today): dbase CREATE_WAL_LOG, RELMAP, GIN, GiST, sequence, btree page deletion/META_CLEANUP, multixact, 2PC; compressed FPIs (pglz/lz4/zstd as built); FSM updates during redo; invalid-page bookkeeping (xlogutils.c); clog truncate; PARAMETER_CHANGE; a record torn at the end of WAL; CHECKPOINT options. Bound memory: replayed pages go through bufmgr eviction instead of all held until the end (with P2-1).
 - done when: we recover a stock-crashed folder after a workload covering each of those rmgrs (create database, GIN/GiST indexes, sequences, VACUUM page deletion, FOR SHARE multixacts, PREPARE TRANSACTION) and stock opens it with no redo.
+
+
+### P2-2b WAL writes for sequences and multixacts
+- status: todo
+- deps: P2-2, P2-3b
+- owns: crates/storage (sequence.rs, xlog emission, multixact.rs), crates/query (nextval/setval call sites if needed)
+- do: our server logs no sequence WAL, so after a SIGKILL nextval progress since the last checkpoint is lost (values handed out again: duplicate keys). Emit `XLOG_SEQ_LOG` like sequence.c (log SEQ_LOG_VALS = 32 ahead, flush before returning a value from a fetch that wrote WAL), and create real multixacts (multixact.c) with their WAL when two xacts share-lock a row, instead of whatever we do today.
+- done when: SIGKILL our server after nextval calls and FOR SHARE from two xacts: both stock and our recovery give nextval values never handed out before and correct row locks; pg_waldump shows stock's record types.
 
 ### P2-4a btree access method + CREATE INDEX
 - status: done (leftovers → P2-4e)
@@ -1046,6 +1054,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P2-3b recovery slice 2: pglz/lz4 compressed FPIs (types crate decoders; zstd → stock's not-supported error), dbase CREATE_WAL_LOG, seq_redo, btree half-dead/unlink/META_CLEANUP, new `multixact.rs` (create id, zero pages, counters through checkpoints). Test `we_recover_stock_rmgrs`. Found: we write no sequence WAL → nextval values reused after a crash (P2-2b).
 - P1-119 VACUUM FULL/CLUSTER of system catalogs really rewrites them: mapped catalogs via `pg_filenode.map` (relmapper.c: seen by own xact at once, written at commit with `XLOG_RELMAP_UPDATE` before the commit record, discarded on abort, subxact change refused), non-mapped via pg_class.relfilenode, catalog TOAST swapped by content; all catalog readers resolve through the map; RELMAP redo in xlogrecovery. Also: `btoidvectorcmp`; heap.rs writes btree `name` keys up to the NUL (fixed corrupt index tuples for name + varlena keys). Test `catalog_rewrite`. Gaps (ponytail): copied rows get the rewriter's xid (crash between map write and commit leaves catalogs unreadable), TOASTed values get new OIDs (OID counter drifts after VACUUM FULL pg_proc/pg_type), relfrozenxid not updated.
 - Regress 44 → 38 with timeouts in ~100 files: `CatalogSnapshot::load` (under the `Catalogs` mutex) detoasts every TOASTed catalog value with a full TOAST-table scan, so each DDL commit's reload grows as catalogs fill (likely since P1-115's statistics data). Serial runs are fine. Fix = P1-59.
 - P1-67 slice 1 `plan/sublinks.rs` pull_up_sublinks: IN/=ANY → semi join (subquery's tables join directly), EXISTS → semi, NOT EXISTS → anti (stock's legality rules, plain SELECT WHERE only); semi/anti/right-semi/right-anti by nestloop/hash/merge with stock's labels and no-stats costs; unique-ify inner (HashAggregate / Sort+Unique) incl. cross-type IN; exec for all four. `parser::ast::JoinType` gained planner-only variants. 3-way EXISTS "failed to build any 3-way joins" fixed. `tests/sql/sublink_join.sql` ~90 stmts 0 diffs. Plans/row order of other IN/EXISTS queries changed → watch regress.
