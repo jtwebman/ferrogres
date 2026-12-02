@@ -55,6 +55,7 @@ pub mod bootstrap;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;
+mod fsync;
 pub mod gin;
 pub mod gist;
 pub mod heap;
