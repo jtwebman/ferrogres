@@ -913,6 +913,38 @@ fn merge_views() {
     }
 }
 
+/// `sql/view_acl.sql` (P1-118: permission checks through nested, barrier
+/// and security_invoker views and rules as their owners, column privileges
+/// on base columns, SQL/PL functions, SECURITY DEFINER, Bind-time view
+/// checks) through `difftest`, simple and extended protocol.
+#[test]
+fn view_acl() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/view_acl.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "view_acl.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 500, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
 /// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
 /// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through

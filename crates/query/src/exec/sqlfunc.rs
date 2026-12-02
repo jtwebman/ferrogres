@@ -224,6 +224,8 @@ enum Source {
 /// One prepared statement of a body.
 struct Prepared {
     planned: crate::plan::Planned,
+    /// Checked at each run (`ExecCheckPermissions`).
+    perms: crate::aclchk::Perms,
     command: CmdType,
     /// For the final statement: the result columns, compiled over its row.
     result: Option<(Vec<ExprState>, bool)>,
@@ -293,6 +295,7 @@ impl Body {
                 q
             }
         };
+        crate::aclchk::mark(cat, &mut query, None);
         if self.readonly && query.command_type != CmdType::Select {
             let what = match query.command_type {
                 CmdType::Insert => "INSERT",
@@ -347,6 +350,7 @@ impl Body {
         crate::rewrite::rewrite(cat, io.sp, io.dt, rls, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let p = Rc::new(Prepared {
+            perms: crate::aclchk::perms_of(&query),
             planned,
             command: query.command_type,
             result,
@@ -358,6 +362,38 @@ impl Body {
     fn proc_is_void(&self) -> bool {
         self.rettype == VOID
     }
+}
+
+/// Run `f` (a call of function `funcid`) as the function's owner if it is
+/// SECURITY DEFINER (`fmgr_security_definer`), else as is.
+pub(crate) fn as_definer<T>(
+    cx: &ExecCx,
+    funcid: Oid,
+    f: impl FnOnce(&ExecCx) -> Result<T>,
+) -> Result<T> {
+    let cat = cx.io.cat;
+    let Some(p) = cat.proc(funcid).filter(|p| p.prosecdef) else {
+        return f(cx);
+    };
+    let Some(mut env) = cx.io.env.filter(|e| e.role != p.proowner) else {
+        return f(cx);
+    };
+    env.role = p.proowner;
+    env.superuser = cat.is_superuser(p.proowner);
+    let io = IoCx {
+        cat,
+        sp: cx.io.sp,
+        cfg: cx.io.cfg,
+        dt: cx.io.dt,
+        env: Some(env),
+    };
+    let planned = crate::plan::plan(cat, &crate::analyze::empty_query(CmdType::Select))?;
+    let mut inner = ExecCx::new(cx.cluster, cx.xact, cx.snapshot, io, cx.cancel, &planned);
+    inner.xact_snapshot = cx.xact_snapshot;
+    inner.read_only = cx.read_only;
+    let r = f(&inner);
+    cx.notices.borrow_mut().extend(inner.notices.take());
+    r
 }
 
 /// A compiled call of a SQL function.
@@ -588,6 +624,10 @@ impl SqlFnCall {
     /// `fmgr_sql`: run every statement; the final one's projected rows
     /// (only the first unless `all`), and whether they are whole rows.
     fn run(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
+        as_definer(cx, self.funcid, |cx| self.run_as(vals, cx, all))
+    }
+
+    fn run_as(&self, vals: Row, cx: &ExecCx, all: bool) -> Result<(Vec<Row>, bool)> {
         let session = cx.io.env.map(|e| e.session);
         let depth = session.map_or(0, |s| s.sql_depth.get());
         let here = &depth as *const u32 as usize;
@@ -702,6 +742,9 @@ impl SqlFnCall {
             dt: cx.io.dt,
             env: cx.io.env,
         };
+        if let Some(env) = &cx.io.env {
+            crate::aclchk::check_as(cx.io.cat, env.role, env.superuser, &p.perms)?;
+        }
         let mut ecx = ExecCx::new(cx.cluster, cx.xact, snap, io, cx.cancel, &p.planned);
         ecx.xact_snapshot = cx.xact_snapshot;
         ecx.read_only = cx.read_only;

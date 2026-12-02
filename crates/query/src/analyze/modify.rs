@@ -829,6 +829,12 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         &target.names.aliasname,
         &attrs,
     )?;
+    // the columns set need UPDATE (transformUpdateTargetList's
+    // updatedCols; the rest of the target's needs come from aclchk::mark)
+    ps.rtable[rti - 1].perm = Some(Box::new(crate::aclchk::RelPerm {
+        updated: set.iter().map(|s| s.0).collect(),
+        ..Default::default()
+    }));
     q.target_list = if ps.rule_action {
         set_entries(&attrs, set, junk)
     } else {

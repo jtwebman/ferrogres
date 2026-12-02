@@ -1371,6 +1371,10 @@ pub struct RangeTblEntry {
     /// first: a security_barrier view's WHERE on its base relation, and
     /// later row-level security policies.
     pub security_quals: Vec<Expr>,
+    /// `RTEPermissionInfo` of a relation entry ([`crate::aclchk::mark`]);
+    /// kept when a view's entry becomes its subquery, so the view itself
+    /// is still checked.
+    pub perm: Option<Box<crate::aclchk::RelPerm>>,
 }
 
 impl RangeTblEntry {
@@ -1382,6 +1386,7 @@ impl RangeTblEntry {
             eref,
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         }
     }
 }

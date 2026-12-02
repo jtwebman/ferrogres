@@ -1182,7 +1182,8 @@ impl RelTriggers {
                 }
             }
         }
-        let out = pl.call_trigger(cx, &call);
+        let out =
+            crate::exec::sqlfunc::as_definer(cx, t.row.tgfoid, |cx| pl.call_trigger(cx, &call));
         if let Some(s) = session {
             let mut enrs = s.enrs.borrow_mut();
             let keep = enrs.len() - registered;

@@ -1173,6 +1173,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         },
         security_barrier: false,
         security_quals: Vec::new(),
+        perm: None,
     });
     let columns: Vec<Option<Expr>> = (0..ncols)
         .map(|i| {
@@ -1306,6 +1307,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                     },
                     security_barrier: false,
                     security_quals: Vec::new(),
+                    perm: None,
                 });
                 ps.joinlist.push(JoinNode::Rel(rti));
                 let vars = (0..n)
@@ -1351,6 +1353,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 },
                 security_barrier: false,
                 security_quals: Vec::new(),
+                perm: None,
             });
             for v in &mut vars {
                 if let Expr::Var(v) = v {
@@ -1405,6 +1408,12 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         quals: None,
     };
     collate::try_assign_query_collations(cx, &mut q)?;
+    // the columns given values need INSERT (transformInsertStmt's
+    // insertedCols; the rest of the target's needs come from aclchk::mark)
+    q.rtable[target_rti - 1].perm = Some(Box::new(crate::aclchk::RelPerm {
+        inserted: q.target_list.iter().map(|t| t.resno).collect(),
+        ..Default::default()
+    }));
     if !ps.rule_action {
         complete_insert(cx, &mut q, &attrs)?;
     }

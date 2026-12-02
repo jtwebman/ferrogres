@@ -264,7 +264,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
     crate::rewrite::rewrite(cat, ctx.search_path, ctx.dt, Some(rls), &mut q)?;
     let plan = crate::plan::plan(cat, &q)?;
     let p = crate::Prepared {
-        perms: crate::aclchk::collect(cat, &q, None),
+        perms: crate::aclchk::perms_of(&q),
         query: q,
         plan,
         columns: None,

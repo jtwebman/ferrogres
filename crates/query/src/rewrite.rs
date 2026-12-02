@@ -124,15 +124,21 @@ fn match_locks(
         if r.ev_type != ev {
             continue;
         }
+        // the actions run as the relation's owner (setRuleCheckAsUser)
+        let owner = cat.rel(relid).map_or(0, |r| r.relowner);
         let mut actions = crate::nodes::read::string_to_rule_actions(&r.ev_action)?;
         for a in actions.iter_mut().flatten() {
             expand_whole_row_vars(cat, a, &mut Vec::new());
             complete(cat, sp, a)?;
+            crate::aclchk::mark_stored(cat, a, owner);
         }
-        let qual = match &*r.ev_qual {
+        let mut qual = match &*r.ev_qual {
             "<>" => None,
             s => Some(crate::nodes::read::string_to_node(s)?),
         };
+        if let Some(e) = &mut qual {
+            crate::aclchk::mark_sublinks(cat, e, owner);
+        }
         out.push(Rule {
             qual,
             actions,
@@ -785,6 +791,9 @@ fn fire_rir_rules(
                     ));
                 }
                 let mut view = view_query(cat, sp, relid)?;
+                if q.locked.contains(&(i + 1)) {
+                    mark_for_locking(&mut view);
+                }
                 active.push(relid);
                 // the view's relations are checked as its owner
                 // (setRuleCheckAsUser when the relcache loads the rule)
@@ -816,6 +825,34 @@ fn fire_rir_rules(
     crate::rowsecurity::apply(cat, sp, q, active, rls, &mut |s, active, rls| {
         fire_rir_rules(cat, sp, s, active, rls)
     })
+}
+
+/// `markQueryForLocking`: SELECT ... FOR UPDATE/SHARE of a view locks the
+/// relations of its query (which then need `ACL_SELECT_FOR_UPDATE`).
+fn mark_for_locking(q: &mut Query) {
+    fn walk(q: &mut Query, n: &JoinNode) {
+        match n {
+            JoinNode::Rel(r) => match &mut q.rtable[r - 1].kind {
+                RteKind::Relation { .. } => {
+                    if !q.locked.contains(r) {
+                        q.locked.push(*r);
+                    }
+                    if let Some(p) = &mut q.rtable[r - 1].perm {
+                        p.required |= catalog::ACL_UPDATE;
+                    }
+                }
+                RteKind::Subquery(sq) => mark_for_locking(sq),
+                _ => {}
+            },
+            JoinNode::Join(j) => {
+                walk(q, &j.larg);
+                walk(q, &j.rarg);
+            }
+        }
+    }
+    for n in q.jointree.fromlist.clone() {
+        walk(q, &n);
+    }
 }
 
 /// The `checkAsUser` of the relations a view reads: its owner, unless it
@@ -900,6 +937,7 @@ pub(crate) fn view_query(cat: &CatalogSnapshot, sp: &SearchPath, relid: Oid) -> 
     let mut q = qs.pop().unwrap();
     expand_whole_row_vars(cat, &mut q, &mut Vec::new());
     complete(cat, sp, &mut q)?;
+    crate::aclchk::mark_stored(cat, &mut q, view_check_as(cat, relid));
     Ok(q)
 }
 
@@ -1260,6 +1298,30 @@ fn rewrite_target_view(
             _ => Err(crate::view::col_updatable(b, t).unwrap_or("")),
         }
     };
+    // The base relation needs what the view entry needs, checked as the
+    // view's owner (unless security_invoker), for the base columns under
+    // the view columns written; it keeps the SELECT columns the view
+    // reads. The view's own entry stays checked as before.
+    if let Some(vp) = q.rtable[rti - 1].perm.as_deref().cloned()
+        && let Some(p) = q.rtable[new - 1].perm.as_deref_mut()
+    {
+        // adjust_view_column_set
+        let map = |cols: &std::collections::BTreeSet<i16>| {
+            let mut out = std::collections::BTreeSet::new();
+            for &c in cols {
+                if c == 0 {
+                    out.extend((1..=vcols.len() as i16).filter_map(|a| base_col(a).ok()));
+                } else if let Ok(a) = base_col(c) {
+                    out.insert(a);
+                }
+            }
+            out
+        };
+        p.check_as = view_check_as(cat, view);
+        p.required = vp.required;
+        p.inserted = map(&vp.inserted);
+        p.updated = map(&vp.updated);
+    }
     // The view columns a command assigns, checked updatable.
     let assigned: Vec<(i16, Expr)> = match q.command_type {
         CmdType::Insert => q

@@ -133,6 +133,7 @@ impl ParseState<'_> {
             eref: eref.clone(),
             security_barrier: false,
             security_quals: Vec::new(),
+            perm: None,
         });
         let ns = NsItem {
             rtindex,
