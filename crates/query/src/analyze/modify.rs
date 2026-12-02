@@ -655,6 +655,9 @@ fn current_of(
 pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Update);
+    if let Some(w) = &stmt.with_clause {
+        ps.transform_with_clause(w)?;
+    }
     let target = ps.set_target_table(&stmt.relation)?;
     let rti = target.rtindex;
     let RteKind::Relation { relid, .. } = ps.rtable[rti - 1].kind else {
@@ -689,6 +692,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
         whole_row(rti, &attrs, set, &q.returning_list)
     };
     q.result_relation = rti;
+    q.cte_list = ps.take_cte_list();
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,
@@ -702,6 +706,9 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
 pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) -> Result<Query> {
     let cx = ps.cx;
     let mut q = empty_query(CmdType::Delete);
+    if let Some(w) = &stmt.with_clause {
+        ps.transform_with_clause(w)?;
+    }
     let rti = ps.set_target_table(&stmt.relation)?.rtindex;
     let RteKind::Relation { relid, .. } = ps.rtable[rti - 1].kind else {
         unreachable!()
@@ -719,6 +726,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
         q.target_list = whole_row(rti, &attrs, Vec::new(), &q.returning_list);
     }
     q.result_relation = rti;
+    q.cte_list = ps.take_cte_list();
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
         fromlist: ps.joinlist,

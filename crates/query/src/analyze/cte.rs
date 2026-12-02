@@ -1,6 +1,6 @@
 //! WITH queries: src/backend/parser/parse_cte.c, and the CTE parts of
 //! parse_relation.c (`scanNameSpaceForCTE`, `addRangeTableEntryForCTE`).
-//! Data-modifying WITH items, SEARCH and CYCLE are not supported yet.
+//! SEARCH and CYCLE are not supported yet.
 
 use super::{NsItem, ParseState, not_supported};
 use crate::exec::typeio::oid::UNKNOWN;
@@ -52,18 +52,12 @@ impl ParseState<'_> {
                 ));
             }
         }
-        let mut stmts = Vec::new();
+        let mut stmts: Vec<&Stmt> = Vec::new();
         for c in &w.ctes {
-            let Stmt::Select(s) = &*c.ctequery else {
-                return Err(self.pos(
-                    not_supported("data-modifying statements in WITH"),
-                    c.location,
-                ));
-            };
             if c.search_clause.is_some() || c.cycle_clause.is_some() {
                 return Err(self.pos(not_supported("SEARCH and CYCLE"), c.location));
             }
-            stmts.push(&**s);
+            stmts.push(&c.ctequery);
         }
         let items: Vec<Rc<CteItem>> = w
             .ctes
@@ -90,7 +84,17 @@ impl ParseState<'_> {
             let order = self.dependency_order(&items, &names, &stmts)?;
             for &i in &order {
                 if items[i].recursive.get() {
-                    self.check_well_formed_recursion(&items[i], stmts[i])?;
+                    let Stmt::Select(sel) = stmts[i] else {
+                        return Err(self.pos(
+                            error!(
+                                sqlstate::INVALID_RECURSION,
+                                "recursive query \"%s\" must not contain data-modifying statements",
+                                &items[i].name
+                            ),
+                            items[i].location,
+                        ));
+                    };
+                    self.check_well_formed_recursion(&items[i], sel)?;
                 }
             }
             self.ctes.extend(order.iter().map(|&i| items[i].clone()));
@@ -114,7 +118,7 @@ impl ParseState<'_> {
         &self,
         items: &[Rc<CteItem>],
         names: &[&str],
-        stmts: &[&SelectStmt],
+        stmts: &[&Stmt],
     ) -> Result<Vec<usize>> {
         let mut deps: Vec<BTreeSet<usize>> = Vec::new();
         for (i, s) in stmts.iter().enumerate() {
@@ -125,7 +129,7 @@ impl ParseState<'_> {
                 self_ref: false,
                 inner: Vec::new(),
             };
-            walk_select(s, &mut v)?;
+            walk_stmt(s, &mut v)?;
             items[i].recursive.set(v.self_ref);
             deps.push(v.deps);
         }
@@ -179,9 +183,7 @@ impl ParseState<'_> {
         };
         if let Some(w) = &s.with_clause {
             for c in &w.ctes {
-                if let Stmt::Select(cs) = &*c.ctequery {
-                    walk_select(cs, &mut v)?;
-                }
+                walk_stmt(&c.ctequery, &mut v)?;
             }
         }
         if let Some(sb) = s.sort_clause.first() {
@@ -223,9 +225,34 @@ impl ParseState<'_> {
     }
 
     /// `analyzeCTE`.
-    fn analyze_cte(&mut self, item: &Rc<CteItem>, s: &SelectStmt) -> Result<()> {
-        let q = super::parse_sub_analyze(self, s, Some(item.clone()), true)?;
-        let outputs: Vec<&TargetEntry> = q.target_list.iter().filter(|t| !t.resjunk).collect();
+    fn analyze_cte(&mut self, item: &Rc<CteItem>, s: &Stmt) -> Result<()> {
+        let q = match s {
+            Stmt::Select(s) => super::parse_sub_analyze(self, s, Some(item.clone()), true)?,
+            dml => {
+                let mut ps = ParseState::child(self);
+                ps.parent_cte = Some(item.clone());
+                let q = super::analyze_in(ps, dml)?;
+                // (a data-modifying WITH can't be nested)
+                if self.parent.is_some() {
+                    return Err(self.pos(
+                        error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "WITH clause containing a data-modifying statement must be at the top level"
+                        ),
+                        item.location,
+                    ));
+                }
+                q
+            }
+        };
+        // GetCTETargetList
+        let outputs: Vec<&TargetEntry> = match q.command_type {
+            CmdType::Select => &q.target_list,
+            _ => &q.returning_list,
+        }
+        .iter()
+        .filter(|t| !t.resjunk)
+        .collect();
         if !item.recursive.get() {
             let cols = self.analyze_cte_target_list(item, &outputs)?;
             *item.cols.borrow_mut() = Some(cols);
@@ -350,6 +377,18 @@ impl ParseState<'_> {
         if !self_reference {
             item.refcount.set(item.refcount.get() + 1);
         }
+        if let Some(q) = item.query.borrow().as_ref()
+            && q.command_type != CmdType::Select
+            && q.returning_list.is_empty()
+        {
+            return Err(self.pos(
+                error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "WITH query \"%s\" does not have a RETURNING clause", &item.name
+                ),
+                rv.location,
+            ));
+        }
         let Some(cols) = item.cols.borrow().clone() else {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,
@@ -456,6 +495,65 @@ trait RawVisitor {
     }
     fn sublink(&mut self, _s: &ast::SubLink) -> Result<bool> {
         Ok(false)
+    }
+}
+
+/// A WITH item's raw statement: a SELECT or a data-modifying statement
+/// (its target, sources and RETURNING list).
+fn walk_stmt(s: &Stmt, v: &mut dyn RawVisitor) -> Result<()> {
+    let targets = |l: &[ast::ResTarget], v: &mut dyn RawVisitor| {
+        l.iter()
+            .filter_map(|t| t.val.as_ref())
+            .try_for_each(|n| walk_node(n, v))
+    };
+    let returning = |r: &Option<ast::ReturningClause>, v: &mut dyn RawVisitor| match r {
+        Some(r) => targets(&r.exprs, v),
+        None => Ok(()),
+    };
+    match s {
+        Stmt::Select(s) => walk_select(s, v),
+        Stmt::Insert(i) => {
+            v.range_var(&i.relation)?;
+            if let Some(s) = &i.select_stmt {
+                walk_select(s, v)?;
+            }
+            returning(&i.returning_clause, v)
+        }
+        Stmt::Update(u) => {
+            v.range_var(&u.relation)?;
+            targets(&u.target_list, v)?;
+            for t in &u.from_clause {
+                walk_table_ref(t, v)?;
+            }
+            if let Some(n) = &u.where_clause {
+                walk_node(n, v)?;
+            }
+            returning(&u.returning_clause, v)
+        }
+        Stmt::Delete(d) => {
+            v.range_var(&d.relation)?;
+            for t in &d.using_clause {
+                walk_table_ref(t, v)?;
+            }
+            if let Some(n) = &d.where_clause {
+                walk_node(n, v)?;
+            }
+            returning(&d.returning_clause, v)
+        }
+        Stmt::Merge(m) => {
+            v.range_var(&m.relation)?;
+            walk_table_ref(&m.source_relation, v)?;
+            walk_node(&m.join_condition, v)?;
+            for w in &m.merge_when_clauses {
+                if let Some(n) = &w.condition {
+                    walk_node(n, v)?;
+                }
+                targets(&w.target_list, v)?;
+                walk_nodes(&w.values, v)?;
+            }
+            returning(&m.returning_clause, v)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -614,16 +712,12 @@ impl RawVisitor for DepWalk<'_> {
             self.inner
                 .push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
             for c in &w.ctes {
-                if let Stmt::Select(cs) = &*c.ctequery {
-                    walk_select(cs, self)?;
-                }
+                walk_stmt(&c.ctequery, self)?;
             }
         } else {
             self.inner.push(Vec::new());
             for c in &w.ctes {
-                if let Stmt::Select(cs) = &*c.ctequery {
-                    walk_select(cs, self)?;
-                }
+                walk_stmt(&c.ctequery, self)?;
                 self.inner.last_mut().unwrap().push(c.ctename.clone());
             }
         }
@@ -744,16 +838,12 @@ impl RawVisitor for RecWalk<'_, '_> {
                 self.inner
                     .push(w.ctes.iter().map(|c| c.ctename.clone()).collect());
                 for c in &w.ctes {
-                    if let Stmt::Select(cs) = &*c.ctequery {
-                        walk_select(cs, self)?;
-                    }
+                    walk_stmt(&c.ctequery, self)?;
                 }
             } else {
                 self.inner.push(Vec::new());
                 for c in &w.ctes {
-                    if let Stmt::Select(cs) = &*c.ctequery {
-                        walk_select(cs, self)?;
-                    }
+                    walk_stmt(&c.ctequery, self)?;
                     self.inner.last_mut().unwrap().push(c.ctename.clone());
                 }
             }

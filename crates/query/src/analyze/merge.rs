@@ -7,7 +7,7 @@
 //! Not here: views as the target, RETURNING `old`/`new`.
 
 use super::{
-    Cx, ExprKind, ParseState, collate, empty_query, identity, modify, not_supported, null_const,
+    ExprKind, ParseState, collate, empty_query, identity, modify, not_supported, null_const,
 };
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::{CmdType, FromExpr, MergeAction, Query, RteKind, TargetEntry};
@@ -27,8 +27,8 @@ fn te(expr: crate::nodes::Expr, resno: i16, name: &str) -> TargetEntry {
 }
 
 /// `transformMergeStmt`.
-pub(crate) fn transform_merge_stmt(cx: &Cx, stmt: &ast::MergeStmt) -> Result<Query> {
-    let mut ps = ParseState::new(cx);
+pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Merge);
     if let Some(w) = &stmt.with_clause {
         if w.recursive {

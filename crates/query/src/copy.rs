@@ -1399,6 +1399,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         notices: Default::default(),
         params: Default::default(),
         ext_params: Vec::new(),
+        root: std::ptr::null(),
         cte_plans: &[],
         ctes: Vec::new(),
         worktables: Default::default(),

@@ -341,10 +341,13 @@ fn has_volatile(cat: &CatalogSnapshot, q: &Query) -> bool {
 fn plan_ctes(g: &mut Glob, q: &Query) -> Result<()> {
     let cur = g.level();
     for cte in &q.cte_list {
-        if cte.refcount == 0 && !cte.recursive {
+        // a data-modifying item runs once to completion, used or not
+        let dml = cte.query.command_type != CmdType::Select;
+        if cte.refcount == 0 && !cte.recursive && !dml {
             continue;
         }
-        let inline = !cte.recursive
+        let inline = !dml
+            && !cte.recursive
             && (cte.materialized == CteMaterialize::Never
                 || (cte.materialized == CteMaterialize::Default && cte.refcount == 1))
             && !has_volatile(g.cat, &cte.query);

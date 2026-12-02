@@ -55,6 +55,8 @@ pub struct ExecCx<'a> {
     /// `PARAM_EXTERN` values (`es_param_list_info`): a SQL function's
     /// arguments, `$1` first.
     pub ext_params: Vec<Option<Datum>>,
+    /// The statement's plan (where the data-modifying WITH items start).
+    pub(crate) root: *const Plan,
     /// The materialized WITH queries' plans and their rows so far.
     pub cte_plans: &'a [Plan],
     pub ctes: Vec<RefCell<CteState>>,
@@ -93,6 +95,7 @@ impl<'a> ExecCx<'a> {
             notices: Default::default(),
             params: RefCell::new(vec![None; p.nparams]),
             ext_params: Vec::new(),
+            root: &p.plan,
             cte_plans: &p.ctes,
             ctes: p.ctes.iter().map(|_| Default::default()).collect(),
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
@@ -108,6 +111,34 @@ impl<'a> ExecCx<'a> {
         }
     }
 
+    /// Run data-modifying WITH query `id` to completion (once); its
+    /// RETURNING rows are what scans of it read.
+    fn run_modify_cte(&self, id: usize) -> Result<()> {
+        if self.ctes[id].borrow().done {
+            return Ok(());
+        }
+        // ponytail: AFTER triggers fire when the item is done, not at the
+        // end of the whole statement
+        let (_, rows) = modify::run(self, &self.cte_plans[id])?;
+        let mut st = self.ctes[id].borrow_mut();
+        st.rows = rows;
+        st.done = true;
+        Ok(())
+    }
+
+    /// The statement starts: its data-modifying WITH items run, even those
+    /// nothing reads (ExecPostprocessPlan, run up front).
+    fn start(&self, plan: &Plan) -> Result<()> {
+        if std::ptr::eq(plan, self.root) {
+            for (id, p) in self.cte_plans.iter().enumerate() {
+                if let Plan::ModifyTable { .. } = p {
+                    self.run_modify_cte(id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Row `pos` of WITH query `id`, computing it if need be.
     fn cte_row(&self, id: usize, pos: usize) -> Result<Option<Row>> {
         let mut st = self.ctes[id].borrow_mut();
@@ -117,6 +148,14 @@ impl<'a> ExecCx<'a> {
             }
             if st.done {
                 return Ok(None);
+            }
+            if let Plan::ModifyTable { .. } = &self.cte_plans[id] {
+                // INSERT/UPDATE/DELETE/MERGE ... RETURNING: all rows now
+                // (nodeModifyTable.c's wCTE runs to completion)
+                drop(st);
+                self.run_modify_cte(id)?;
+                st = self.ctes[id].borrow_mut();
+                continue;
             }
             if st.node.is_none() {
                 st.node = Some(init(self, &self.cte_plans[id])?);
@@ -436,6 +475,7 @@ pub struct NestLoop {
 
 /// `ExecInitNode`.
 pub fn init<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
+    cx.start(plan)?;
     let n = init_node(cx, plan)?;
     Ok(match &cx.instr {
         Some(i) => Node::Instr(Box::new(instr::InstrNode::new(i.resolve(plan), n))),

@@ -889,6 +889,7 @@ pub(crate) fn run_into(
             "cannot execute %s in a read-only transaction", what
         ));
     }
+    cx.start(plan)?;
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
         return run_view(cx, plan);
     }
