@@ -119,6 +119,26 @@ pub fn write(c: &Cluster, rel: RelFileLocator, d: SeqData) -> Result<()> {
     Ok(())
 }
 
+/// sequence_xlog.c `seq_redo`: `XLOG_SEQ_LOG` (xl_seq_rec {locator}, then
+/// the tuple) re-inits block 0 with the logged tuple.
+pub fn seq_redo(redo: &mut crate::xlogrecovery::Redo, r: &crate::xlogreader::Rec) -> Result<bool> {
+    if r.op() != 0x00 || r.main.len() < 12 {
+        return Ok(false);
+    }
+    if let Some(p) = redo.page(r, 0)? {
+        page::init(p, 8);
+        let special = page::header(p).special as usize;
+        p[special..special + 4].copy_from_slice(&SEQ_MAGIC.to_le_bytes());
+        if page::add_heap_item(p, &r.main[12..]).is_none() {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "seq_redo: failed to add item to page"
+            ));
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

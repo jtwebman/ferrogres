@@ -45,6 +45,7 @@ pub const BTP_HALF_DEAD: u16 = 1 << 4;
 pub const BTP_SPLIT_END: u16 = 1 << 5;
 pub const BTP_HAS_GARBAGE: u16 = 1 << 6;
 pub const BTP_INCOMPLETE_SPLIT: u16 = 1 << 7;
+pub const BTP_HAS_FULLXID: u16 = 1 << 8;
 
 pub const BTREE_METAPAGE: u32 = 0;
 pub const BTREE_MAGIC: u32 = 0x053162;

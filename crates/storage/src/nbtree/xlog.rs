@@ -1,8 +1,8 @@
 //! Btree replay (src/backend/access/nbtree/nbtxlog.c `btree_redo`): leaf,
 //! upper, metapage and posting-split inserts, page splits and new roots
 //! (what [`super::insert`] writes), and stock's deduplication and
-//! simple/VACUUM deletion. Page deletion and META_CLEANUP (VACUUM) are not
-//! replayed: the caller names the record.
+//! simple/VACUUM deletion, page deletion (half-dead, unlink) and
+//! META_CLEANUP.
 
 use super::insert::swap_posting;
 use super::*;
@@ -17,9 +17,13 @@ const XLOG_BTREE_SPLIT_R: u8 = 0x40;
 const XLOG_BTREE_INSERT_POST: u8 = 0x50;
 const XLOG_BTREE_DEDUP: u8 = 0x60;
 const XLOG_BTREE_DELETE: u8 = 0x70;
+const XLOG_BTREE_UNLINK_PAGE: u8 = 0x80;
+const XLOG_BTREE_UNLINK_PAGE_META: u8 = 0x90;
 const XLOG_BTREE_NEWROOT: u8 = 0xA0;
+const XLOG_BTREE_MARK_PAGE_HALFDEAD: u8 = 0xB0;
 const XLOG_BTREE_VACUUM: u8 = 0xC0;
 const XLOG_BTREE_REUSE_PAGE: u8 = 0xD0;
+const XLOG_BTREE_META_CLEANUP: u8 = 0xE0;
 
 fn fail(what: &'static str) -> errors::PgError {
     error!(sqlstate::INTERNAL_ERROR, "%s", what)
@@ -307,6 +311,81 @@ fn delete(redo: &mut Redo, r: &Rec, vacuum: bool) -> Result<()> {
     Ok(())
 }
 
+/// A half-dead leaf (`_bt_pageinit` + the dummy high key pointing at the
+/// subtree's top parent, `BTreeTupleSetTopParent`).
+fn halfdead_leaf(p: &mut [u8], prev: u32, next: u32, topparent: u32) -> Result<()> {
+    pageinit(p);
+    set_prev(p, prev);
+    set_next(p, next);
+    set_level(p, 0);
+    set_flags(p, BTP_HALF_DEAD | BTP_LEAF);
+    set_cycleid(p, 0);
+    let mut t = [0u8; 8];
+    t[6..8].copy_from_slice(&8u16.to_le_bytes());
+    set_tid_block(&mut t, topparent);
+    set_natts(&mut t, 0, false);
+    if !add_item(p, &t, t.len(), P_HIKEY) {
+        return Err(fail("could not add dummy high key to half-dead page"));
+    }
+    Ok(())
+}
+
+/// `btree_xlog_mark_page_halfdead`.
+fn mark_page_halfdead(redo: &mut Redo, r: &Rec) -> Result<()> {
+    // xl_btree_mark_page_halfdead {poffset, leafblk, leftblk, rightblk, topparent}
+    let m = &r.main;
+    let poffset = u16_at(m, 0);
+    if let Some(p) = redo.page(r, 1)? {
+        // The parent: the downlink to the right sibling moves to poffset.
+        let rightsib = downlink(item(&p[..], poffset + 1));
+        let at = page::item_id(&p[..], poffset).off as usize;
+        set_downlink(&mut p[at..], rightsib);
+        delete_items(&mut p[..], &[poffset + 1]);
+    }
+    if let Some(p) = redo.page(r, 0)? {
+        halfdead_leaf(&mut p[..], u32_at(m, 8), u32_at(m, 12), u32_at(m, 16))?;
+    }
+    Ok(())
+}
+
+/// `btree_xlog_unlink_page`.
+fn unlink_page(redo: &mut Redo, r: &Rec, meta: bool) -> Result<()> {
+    // xl_btree_unlink_page {leftsib, rightsib, level, safexid (8-aligned),
+    // leafleftsib, leafrightsib, leaftopparent}
+    let m = &r.main;
+    let (leftsib, rightsib, level) = (u32_at(m, 0), u32_at(m, 4), u32_at(m, 8));
+    if leftsib != P_NONE
+        && let Some(p) = redo.page(r, 1)?
+    {
+        set_next(&mut p[..], rightsib);
+    }
+    if let Some(p) = redo.page(r, 0)? {
+        pageinit(&mut p[..]);
+        set_prev(&mut p[..], leftsib);
+        set_next(&mut p[..], rightsib);
+        set_level(&mut p[..], level);
+        // BTPageSetDeleted
+        let leaf = if level == 0 { BTP_LEAF } else { 0 };
+        set_flags(&mut p[..], BTP_DELETED | BTP_HAS_FULLXID | leaf);
+        set_lower(&mut p[..], page::HEADER_SIZE + 8);
+        set_upper(&mut p[..], SPECIAL);
+        p[page::HEADER_SIZE..page::HEADER_SIZE + 8].copy_from_slice(&m[16..24]);
+        set_cycleid(&mut p[..], 0);
+    }
+    if let Some(p) = redo.page(r, 2)? {
+        set_prev(&mut p[..], leftsib);
+    }
+    if r.block(3).is_some()
+        && let Some(p) = redo.page(r, 3)?
+    {
+        halfdead_leaf(&mut p[..], u32_at(m, 24), u32_at(m, 28), u32_at(m, 32))?;
+    }
+    if meta {
+        restore_meta(redo, r, 4)?;
+    }
+    Ok(())
+}
+
 /// `btree_redo`; `false` for a record it doesn't know.
 pub fn btree_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
     match r.op() {
@@ -320,6 +399,10 @@ pub fn btree_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
         XLOG_BTREE_DELETE => delete(redo, r, false)?,
         XLOG_BTREE_VACUUM => delete(redo, r, true)?,
         XLOG_BTREE_NEWROOT => newroot(redo, r)?,
+        XLOG_BTREE_MARK_PAGE_HALFDEAD => mark_page_halfdead(redo, r)?,
+        XLOG_BTREE_UNLINK_PAGE => unlink_page(redo, r, false)?,
+        XLOG_BTREE_UNLINK_PAGE_META => unlink_page(redo, r, true)?,
+        XLOG_BTREE_META_CLEANUP => restore_meta(redo, r, 0)?,
         XLOG_BTREE_REUSE_PAGE => {} // hot standby only
         _ => return Ok(false),
     }
