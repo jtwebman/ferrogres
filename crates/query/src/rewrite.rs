@@ -58,6 +58,7 @@ pub(crate) fn query_rewrite(
         let mut r = Rls::new(rls);
         fire_rir_rules(cat, sp, &mut q, &mut Vec::new(), &mut r)?;
         q.has_row_security = r.used;
+        q.rls_perms = r.perms;
         crate::generated::expand_virtual(cat, &mut q);
         crate::inline::inline_query(cat, sp, dt, &mut q)?;
         match src {

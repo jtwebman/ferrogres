@@ -401,6 +401,9 @@ pub struct Prepared {
     plan_error: Option<PgError>,
     /// The other statements rules made of this one.
     rules: RuleStmts,
+    /// Row-level security was considered for this user and setting: the
+    /// plan is only good for them (`hasRowSecurity`, `planUserId`).
+    rls_env: Option<rowsecurity::RlsEnv>,
 }
 
 /// What rules made of a statement besides `query` (`QueryRewrite`'s
@@ -415,6 +418,12 @@ pub(crate) struct RuleStmts {
 }
 
 impl Prepared {
+    /// Still good for the current user and `row_security` setting.
+    pub(crate) fn rls_valid(&self, ctx: &QueryCtx) -> bool {
+        self.rls_env
+            .is_none_or(|e| e == rowsecurity::RlsEnv::of(ctx.guc, ctx.role))
+    }
+
     /// The analysis WARNINGs not yet reported (stock raises them in Parse).
     pub fn take_notices(&self) -> Vec<PgError> {
         self.notices.take()
@@ -522,9 +531,12 @@ pub(crate) fn prepare_full(
         rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, Some(rls), query)?;
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
     let mut plan_error = None;
+    let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
         inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
         aclchk::collect_funcs(&query, &mut perms);
+        perms.rels.extend(std::mem::take(&mut query.rls_perms));
+        rls_used |= query.has_row_security;
         let mut folded = query.clone();
         let folded_ok = match bound {
             Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
@@ -589,6 +601,7 @@ pub(crate) fn prepare_full(
         notices: RefCell::new(warnings),
         plan_error,
         rules,
+        rls_env: rls_used.then_some(rls),
     })
 }
 

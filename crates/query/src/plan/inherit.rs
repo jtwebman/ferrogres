@@ -362,7 +362,12 @@ impl Planner<'_, '_> {
                 "whole-row references to an inheritance parent",
             ));
         }
-        let qual = super::order_qual_clauses(self.cat, qual, &self.q.rte(rti).security_quals);
+        let qual = super::order_qual_clauses(
+            self.cat,
+            qual,
+            &self.q.rte(rti).security_quals,
+            super::qual_level(&self.q.rtable),
+        );
         let children = self.inh[&rti]
             .iter()
             .map(|c| {

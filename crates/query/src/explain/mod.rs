@@ -876,13 +876,16 @@ impl<'a> Ex<'a> {
             .map(|q| self.scan_security(q.1, q.2))
             .find(|s| !s.is_empty())
             .unwrap_or(&[]);
+        let user = (quals.first())
+            .and_then(|q| self.p.levels.get(q.2))
+            .map_or(0, |l| (l.rtes.iter()).map(|r| r.security_quals.len()).max().unwrap_or(0));
         quals.sort_by(|a, b| {
             if !sort {
                 return std::cmp::Ordering::Equal;
             }
             let key = |q: &At<'a>| {
                 let c = self.qual_cost([q.0]).per_tuple;
-                let l = crate::plan::qual_security_level(self.cat, &self.cp, sec, q.0, c);
+                let l = crate::plan::qual_security_level(self.cat, &self.cp, sec, user, q.0, c);
                 (l, c)
             };
             let (ka, kb) = (key(a), key(b));

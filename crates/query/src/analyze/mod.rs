@@ -863,6 +863,7 @@ pub(crate) fn empty_query(command_type: CmdType) -> Query {
         has_row_security: false,
         result_check_as: 0,
         result_select: None,
+        rls_perms: Vec::new(),
     }
 }
 

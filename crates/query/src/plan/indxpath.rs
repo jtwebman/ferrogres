@@ -183,8 +183,10 @@ pub(crate) struct ScanRel<'q> {
     pub total_table_pages: f64,
     /// UPDATE/DELETE target: quals implied by an index predicate stay.
     pub is_target: bool,
-    /// The relation's `securityQuals` (see `order_qual_clauses`).
+    /// The relation's `securityQuals` (see `order_qual_clauses`), and
+    /// the security level of the query's own quals.
     pub security: &'q [Expr],
+    pub qual_level: usize,
 }
 
 /// `IndexOptInfo`.
@@ -854,7 +856,7 @@ impl Rel<'_, '_> {
     /// A qual that may be an index condition: one that needn't wait for
     /// a lower-security-level qual (`restriction_is_securely_promotable`).
     fn promotable(&self, q: &Expr) -> bool {
-        super::securely_promotable(self.cat, self.r.security, q)
+        super::securely_promotable(self.cat, self.r.security, self.r.qual_level, q)
     }
 
     /// `match_clause_to_index`: the first key column the clause matches.
@@ -1892,7 +1894,7 @@ impl Rel<'_, '_> {
                 scanrelid: r.rti,
                 relid: r.relid,
                 cols: r.cols.clone(),
-                qual: super::order_qual_clauses(self.cat, r.quals.clone(), r.security),
+                qual: super::order_qual_clauses(self.cat, r.quals.clone(), r.security, r.qual_level),
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];
@@ -1912,7 +1914,7 @@ impl Rel<'_, '_> {
                     scanrelid: r.rti,
                     relid: r.relid,
                     cols: r.cols.clone(),
-                    qual: super::order_qual_clauses(self.cat, qual, r.security),
+                    qual: super::order_qual_clauses(self.cat, qual, r.security, r.qual_level),
                     index: Box::new(self.spec(ip)),
                     backward: ip.backward,
                     index_only: ip.only,
@@ -1932,7 +1934,7 @@ impl Rel<'_, '_> {
                     .cloned()
                     .collect();
                 let recheck = bqual.into_iter().filter(|q| !qual.contains(q)).collect();
-                let qual = super::order_qual_clauses(self.cat, qual, r.security);
+                let qual = super::order_qual_clauses(self.cat, qual, r.security, r.qual_level);
                 Plan::BitmapHeapScan {
                     scanrelid: r.rti,
                     relid: r.relid,

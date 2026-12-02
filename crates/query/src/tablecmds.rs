@@ -2931,6 +2931,7 @@ pub(crate) fn create_table_as(
         notices: Default::default(),
         plan_error: None,
         rules: Default::default(),
+        rls_env: None,
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let mut ecx = crate::exec_cx(&p, ctx);

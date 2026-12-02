@@ -42,6 +42,8 @@ pub(crate) struct Rls {
     pub check_as: Oid,
     /// Some relation had row-level security (`hasRowSecurity`).
     pub used: bool,
+    /// What the relations the policies' sublinks read need.
+    pub perms: Vec<crate::aclchk::RelPerm>,
 }
 
 impl Rls {
@@ -50,6 +52,7 @@ impl Rls {
             env,
             check_as: 0,
             used: false,
+            perms: Vec::new(),
         }
     }
 }
@@ -164,7 +167,8 @@ fn policies_for<'c>(
         CmdType::Merge => 0,
     };
     let (mut perm, mut restr) = (Vec::new(), Vec::new());
-    for p in cat.policies(relid) {
+    // RelationBuildRowSecurity prepends each policy it reads in name order
+    for p in cat.policies(relid).into_iter().rev() {
         if p.polcmd != b'*' && p.polcmd != want {
             continue;
         }
@@ -180,6 +184,7 @@ fn policies_for<'c>(
             restr.push(p);
         }
     }
+    restr.reverse();
     (perm, restr)
 }
 
@@ -221,6 +226,8 @@ struct Added {
     quals: Vec<Expr>,
     wcos: Vec<WithCheckOption>,
     sublinks: bool,
+    /// The `checkAsUser` they run as.
+    check_as: Oid,
 }
 
 struct Ctx<'a> {
@@ -366,7 +373,10 @@ fn get_row_security_policies(
         relid,
         relname,
         rti,
-        out: Added::default(),
+        out: Added {
+            check_as,
+            ..Added::default()
+        },
     };
     // ponytail: SELECT ... FOR UPDATE/SHARE doesn't add the UPDATE USING
     // quals (row locks aren't analyzed).
@@ -464,6 +474,13 @@ pub(crate) fn apply(
             for e in exprs {
                 crate::rewrite::sublinks_mut(e, &mut |s| {
                     if res.is_ok() {
+                        // ExecCheckPermissions of what the sublink reads,
+                        // as the policy's user (setRuleCheckAsUser)
+                        let p = crate::aclchk::collect(cat, s, None);
+                        rls.perms.extend(p.rels.into_iter().map(|r| crate::aclchk::RelPerm {
+                            check_as: added.check_as,
+                            ..r
+                        }));
                         res = fire(s, active, rls);
                     }
                 });

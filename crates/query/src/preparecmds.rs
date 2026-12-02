@@ -287,7 +287,7 @@ pub fn plan_execute(
         let cat = catalog_arc(ctx);
         let kept = ent.cache.generic.borrow().clone();
         let p = match (kept, &cat) {
-            (Some((c, p)), Some(now)) if Arc::ptr_eq(&c, now) => p,
+            (Some((c, p)), Some(now)) if Arc::ptr_eq(&c, now) && p.rls_valid(ctx) => p,
             _ => {
                 let p = Rc::new(crate::prepare_full(
                     &ent.sql,

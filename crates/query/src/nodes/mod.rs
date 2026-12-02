@@ -1419,6 +1419,9 @@ pub struct Query {
     /// `requiredPerms` has `ACL_SELECT`), noted by the rewriter before a
     /// view target is replaced by its base relation.
     pub result_select: Option<bool>,
+    /// What the relations row-level security policies read need, checked
+    /// as the policies' table's `checkAsUser` (the rewriter's).
+    pub rls_perms: Vec<crate::aclchk::RelPerm>,
 }
 
 /// `WithCheckOption`: a new row (or for some kinds the existing one) must
