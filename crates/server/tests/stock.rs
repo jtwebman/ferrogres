@@ -781,8 +781,8 @@ fn inherit() {
     }
 }
 
-/// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple protocol: zero
-/// differences.
+/// `sql/copy.sql` (COPY, P1-40) through `difftest`, simple and extended
+/// protocol: zero differences.
 #[test]
 fn copy() {
     let Some(bin) = bindir() else {
@@ -790,21 +790,24 @@ fn copy() {
         return;
     };
     let script = difftest::split::split(include_str!("sql/copy.sql"));
-    let (stock, ours) = both(&bin);
-    let mut a = difftest::Session::connect(config(&stock)).unwrap();
-    let mut b = difftest::Session::connect(config(&ours)).unwrap();
-    let mut out = Vec::new();
-    let sum = difftest::compare(
-        &mut a,
-        &mut b,
-        &script,
-        "copy.sql",
-        &difftest::Options::default(),
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
-    assert!(sum.statements > 40, "{sum:?}");
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(&mut a, &mut b, &script, "copy.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 40, "{sum:?}");
+    }
 }
 
 /// `sql/vacuum.sql` (VACUUM, ANALYZE, tablespaces, P1-60) through

@@ -221,7 +221,7 @@ fn is_exit(stmt: &Stmt) -> bool {
 fn needs_executor(stmt: &Stmt) -> bool {
     !matches!(
         stmt,
-        Stmt::Transaction(_) | Stmt::VariableSet(_) | Stmt::VariableShow(_)
+        Stmt::Transaction(_) | Stmt::VariableSet(_) | Stmt::VariableShow(_) | Stmt::Copy(_)
     ) && !query::utility::handles_utility(stmt)
         && !crate::dbcommands::handles(stmt)
 }
@@ -1680,7 +1680,10 @@ impl Session {
                     d
                 }
                 Some(p) => self.run_plan(p, &ext)?,
-                None => self.execute(&sql, &raw.stmt)?,
+                None => match &raw.stmt {
+                    Stmt::Copy(c) => self.copy_stmt(&sql, c, out, io)?,
+                    stmt => self.execute(&sql, stmt)?,
+                },
             };
             self.send_notices(out);
             let mut rows: VecDeque<Row> = d.rows.map_or_else(VecDeque::new, |(_, r)| r.into());
