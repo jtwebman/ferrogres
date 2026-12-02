@@ -871,6 +871,8 @@ pub(crate) const ACL_CATALOGS: &[(Oid, &str, Option<&str>, &str)] = &[
     (1255, "oid", None, "proacl"),
     (1247, "oid", None, "typacl"),
     (2612, "oid", None, "lanacl"),
+    (2328, "oid", None, "fdwacl"),
+    (1417, "oid", None, "srvacl"),
     (1262, "oid", None, "datacl"),
     (1213, "oid", None, "spcacl"),
 ];
