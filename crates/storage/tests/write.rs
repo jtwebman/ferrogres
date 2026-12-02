@@ -626,3 +626,59 @@ fn subtransactions() {
     s.stop();
     let _ = std::fs::remove_dir_all(&s.dir);
 }
+
+/// P2-2: writes (on all-visible pages: the records clear the visibility
+/// map too), an online checkpoint, more writes, then the process dies
+/// without a shutdown: stock recovers from our checkpoint's redo point and
+/// sees exactly the committed rows.
+#[test]
+fn crash_after_checkpoint() {
+    let Some(s) = Stock::init("ckpt") else { return };
+    s.start();
+    s.psql("create table t (id int, name text)");
+    s.psql("insert into t select g, 'stock' from generate_series(1, 500) g");
+    s.psql("vacuum t");
+    let t = describe(&s);
+    s.stop();
+
+    let c = Arc::new(Cluster::open(&s.dir).unwrap());
+    let ins = |x: &Transaction, ids: std::ops::RangeInclusive<i32>, name: &str| {
+        for i in ids {
+            let row = t.row(&[Some(&i.to_string()), Some(name)]);
+            heapam::insert(x, t.loc, &t.desc, &row).unwrap();
+        }
+    };
+    let x = Transaction::start(&c);
+    ins(&x, 1001..=1100, "before");
+    x.commit().unwrap();
+    c.checkpoint().unwrap();
+    let control = storage::ControlFile::parse(&c.written_control().unwrap()).unwrap();
+    let x = Transaction::start(&c);
+    ins(&x, 2001..=2050, "after");
+    x.command_counter_increment().unwrap();
+    for (tid, row) in scan(&x, &t) {
+        if id_of(&t, &row) % 10 == 0 {
+            heapam::delete(&x, t.loc, tid).unwrap().unwrap();
+        }
+    }
+    x.commit().unwrap();
+    let x = Transaction::start(&c);
+    ins(&x, 3001..=3001, "in flight");
+    // Die: no abort record, no shutdown checkpoint.
+    std::mem::forget(x);
+    std::mem::forget(c);
+
+    s.start();
+    assert_eq!(
+        s.psql("select name, count(*) from t group by name order by name"),
+        "after|45\nbefore|90\nstock|450\n"
+    );
+    let log = std::fs::read_to_string(s.dir.join("server.log")).unwrap();
+    let redo = format!(
+        "redo starts at {:X}/{:08X}",
+        control.redo >> 32,
+        control.redo as u32
+    );
+    assert!(log.contains(&redo), "{log}");
+    assert!(control.checkpoint > control.redo);
+}

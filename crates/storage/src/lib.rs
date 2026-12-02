@@ -3,8 +3,8 @@
 //!
 //! Writes (P1-9): heap insert/update/delete ([`heapam`]), transactions and
 //! snapshots ([`xact`]), `pg_xact` writes ([`clog`]), a stand-in page cache
-//! ([`bufmgr`]), and a clean shutdown stock accepts ([`Cluster::shutdown`],
-//! [`xlog`]). No WAL: see "Crash safety" below.
+//! ([`bufmgr`]), WAL ([`xlog`]) and checkpoints ([`Cluster::checkpoint`],
+//! [`Cluster::shutdown`]): see "Crash safety" below.
 //!
 //! # Reading a relation
 //!
@@ -34,27 +34,25 @@
 //! every value inline (no TOAST, P2-6), up to `MaxHeapTupleSize`. Writers
 //! don't maintain indexes, the FSM, or hint bits.
 //!
-//! # Crash safety (none yet)
+//! # Crash safety: WAL
 //!
-//! Nothing is WAL-logged. Modified pages and `pg_xact` stay in memory until
-//! `Cluster::shutdown`, which writes them, appends a shutdown checkpoint
-//! record and marks `pg_control` "shut down". If the process dies before:
-//! - `pg_control` says "in production" (set at our first write), so stock
-//!   runs crash recovery from the last checkpoint, which replays nothing of
-//!   ours; everything since then is lost, and since our pages never go to
-//!   disk between checkpoints there are no torn pages either;
-//! - but stock's `nextXid`/`nextOid` come from that checkpoint too, which is
-//!   fine only because none of our rows reached disk;
-//! - relation files we created (empty) or unlinked (DROP TABLE commits
-//!   unlink right away) stay that way: orphan files, or a catalog row whose
-//!   file is gone. A crash *during* `shutdown` (pages written, checkpoint
-//!   not yet) leaves rows whose xids stock will hand out again: treat that
-//!   folder as corrupt.
+//! Every change is WAL-logged in stock's format ([`xlog`]) before the page
+//! pool lock goes ([`bufmgr`]): heap insert/update/delete, btree inserts,
+//! splits and new roots with their own records, everything else (GIN,
+//! GiST, sequences, index builds, table copies) as `XLOG_FPI` images; plus
+//! commit/abort, smgr create/truncate, database create/drop, `CLOG_ZEROPAGE`
+//! and `XLOG_NEXTOID` records. Commits flush the WAL. Modified pages and
+//! `pg_xact` stay in memory until a checkpoint ([`Cluster::checkpoint`],
+//! [`Cluster::shutdown`]) writes them. If the process dies, stock's crash
+//! recovery replays our WAL from the last checkpoint's redo point; we
+//! don't recover ourselves yet (P2-3), so we refuse to write to a folder
+//! that wasn't shut down cleanly.
 
 pub mod bootstrap;
 pub mod bufmgr;
 pub mod clog;
 pub mod control;
+mod fsync;
 pub mod gin;
 pub mod gist;
 pub mod heap;
@@ -117,10 +115,11 @@ impl Cluster {
         let smgr = Smgr::new(datadir);
         let control = ControlFile::read(&smgr)?;
         let transam = xact::Transam::new(control.next_xid, control.next_oid);
+        let buffers = bufmgr::Buffers::new(smgr.clone(), &control);
         Ok(Cluster {
             smgr,
             control,
-            buffers: Default::default(),
+            buffers,
             clog: Default::default(),
             subtrans: Default::default(),
             transam,
@@ -199,6 +198,11 @@ impl Cluster {
 /// CRC-32C (Castagnoli), as `INIT_CRC32C`/`COMP_CRC32C`/`FIN_CRC32C` in
 /// src/include/port/pg_crc32c.h.
 pub(crate) fn crc32c(data: &[u8]) -> u32 {
+    crc32c_parts(&[data])
+}
+
+/// CRC-32C of the concatenation of `parts`.
+pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut t = [0u32; 256];
         let mut i = 0;
@@ -218,10 +222,12 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
         }
         t
     };
-    // ponytail: bytewise table, ~500 MB/s; only control files use it. Slice-by-8 or hw crc if WAL needs it.
+    // ponytail: bytewise table, ~500 MB/s, WAL included. Slice-by-8 or hw crc if WAL volume needs it.
     let mut crc = !0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    for data in parts {
+        for &b in *data {
+            crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
     }
     !crc
 }

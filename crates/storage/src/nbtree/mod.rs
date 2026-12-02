@@ -838,9 +838,38 @@ pub(crate) struct Rel<'a> {
     pub pool: &'a mut Pool,
     pub c: &'a Cluster,
     pub ix: &'a BtIndex,
+    /// `xl_xid` of the WAL records written.
+    pub xid: crate::TransactionId,
 }
 
 impl Rel<'_> {
+    /// Block `blk` changed under this lock with no record yet (LP_DEAD
+    /// removal, deduplication: logged as images when the lock goes), so
+    /// a record that replays on top of it must carry its image.
+    pub fn unlogged(&self, blk: u32) -> u8 {
+        if self.pool.has_unlogged(self.ix.loc, Fork::Main, blk) {
+            crate::xlog::REGBUF_FORCE_IMAGE
+        } else {
+            0
+        }
+    }
+
+    /// Insert an `RM_BTREE_ID` record; `blocks` (id, block, flags, data)
+    /// in id order.
+    pub fn log(
+        &mut self,
+        info: u8,
+        main: Vec<u8>,
+        blocks: Vec<(u8, u32, u8, Vec<u8>)>,
+    ) -> Result<()> {
+        let mut r = crate::xlog::Record::new(crate::xlog::RM_BTREE_ID, info, self.xid);
+        r.main = main;
+        for (id, blk, flags, data) in blocks {
+            *r.block(id, self.ix.loc, Fork::Main, blk, flags) = data;
+        }
+        self.c.buffers.log(self.pool, &r).map(drop)
+    }
+
     pub fn read(&self, blk: u32) -> Result<Page> {
         read_page(self.pool, self.c, self.ix, blk)
     }

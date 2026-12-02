@@ -1,7 +1,9 @@
-//! Transactions without WAL: xid and OID assignment (varsup.c), the set of
+//! Transactions: xid and OID assignment (varsup.c), the set of
 //! running xids (procarray.c), snapshots (`GetSnapshotData`), command ids and
 //! combo cids (xact.c, combocid.c), commit/abort into `pg_xact` (clog.c),
-//! and files to delete at commit or abort (catalog/storage.c).
+//! and files to delete at commit or abort (catalog/storage.c); their WAL
+//! records (commit/abort, `XLOG_NEXTOID`, `CLOG_ZEROPAGE`, smgr and
+//! database records) and checkpoints with `XLOG_RUNNING_XACTS`.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -25,7 +27,8 @@
 
 use crate::clog::{FIRST_NORMAL_XID, XidStatus};
 use crate::heap::{self, HeapScan, Vis};
-use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId, xlog};
+use crate::xlog::{self, Put, Record};
+use crate::{Cluster, Db, Oid, RelFileLocator, Result, TransactionId};
 use errors::{error, sqlstate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -40,6 +43,8 @@ pub const FIRST_COMMAND_ID: CommandId = 0;
 const INVALID_COMMAND_ID: CommandId = u32::MAX;
 /// `FirstNormalObjectId`: OIDs below are assigned by initdb.
 pub const FIRST_NORMAL_OBJECT_ID: Oid = 16384;
+/// `VAR_OID_PREFETCH`: OIDs covered by one `XLOG_NEXTOID` record.
+const VAR_OID_PREFETCH: u32 = 8192;
 
 /// `TransactionIdPrecedes` for normal xids (modulo-2^32 comparison).
 pub fn xid_precedes(a: TransactionId, b: TransactionId) -> bool {
@@ -60,12 +65,12 @@ pub(crate) struct TransamState {
     /// `nextXid` as a FullTransactionId (epoch << 32 | xid).
     pub next_xid: u64,
     pub next_oid: Oid,
+    /// OIDs left before the next `XLOG_NEXTOID` (`oidCount`).
+    oid_count: u32,
+    /// `latestCompletedXid`.
+    latest_completed: TransactionId,
     /// Running transactions (the proc array).
     running: Vec<Proc>,
-    /// WAL position and `pg_control`, from our first write on.
-    pub wal: Option<xlog::Wal>,
-    /// `pg_control` says "in production" (we wrote since the last shutdown).
-    writing: bool,
 }
 
 /// A running transaction's proc array entry: its top xid and cached subxids
@@ -83,9 +88,9 @@ impl Transam {
             inner: Mutex::new(TransamState {
                 next_xid,
                 next_oid,
+                oid_count: 0,
+                latest_completed: (next_xid as u32).wrapping_sub(1),
                 running: Vec::new(),
-                wal: None,
-                writing: false,
             }),
         }
     }
@@ -96,50 +101,51 @@ impl Transam {
 }
 
 impl Cluster {
-    /// On the first write: check stock left the folder cleanly shut down,
-    /// find the end of WAL, and mark `pg_control` "in production" so a crash
-    /// is visible to stock (it then runs recovery; see `Cluster::shutdown`).
-    pub(crate) fn begin_writing(&self, st: &mut TransamState) -> Result<()> {
-        if st.writing {
-            return Ok(());
-        }
-        if st.wal.is_none() {
-            if self.control.state != crate::control::DbState::Shutdowned {
-                return Err(error!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "database system was not shut down cleanly; start stock postgres once to recover it"
-                ));
-            }
-            st.wal = Some(xlog::Wal::open(&self.smgr, &self.control.raw)?);
-        }
-        st.wal
-            .as_mut()
-            .unwrap()
-            .set_state(&self.smgr, xlog::DB_IN_PRODUCTION)?;
-        st.writing = true;
-        Ok(())
+    /// On the first write: check the folder was shut down cleanly, find
+    /// the end of WAL, and mark `pg_control` "in production" so a crash is
+    /// visible to stock (it then replays our WAL; see `Cluster::shutdown`).
+    pub(crate) fn begin_writing(&self) -> Result<()> {
+        self.buffers.with_wal(true, |_, _| Ok(()))
     }
 
-    /// `GetNewObjectId`: the next OID, wrapping to `FirstNormalObjectId`.
-    /// Uniqueness within a catalog is the caller's check
-    /// (`GetNewOidWithIndex`).
+    /// Insert a record without block references (and maybe flush).
+    pub(crate) fn log(&self, rec: &Record, flush: bool) -> Result<xlog::Lsn> {
+        self.buffers.with_wal(true, |w, smgr| {
+            let end = w.insert_simple(smgr, rec)?;
+            if flush {
+                w.flush(smgr)?;
+            }
+            Ok(end)
+        })
+    }
+
+    /// `GetNewObjectId`: the next OID, wrapping to `FirstNormalObjectId`;
+    /// every `VAR_OID_PREFETCH` OIDs an `XLOG_NEXTOID` record, so crash
+    /// recovery never hands them out again. Uniqueness within a catalog is
+    /// the caller's check (`GetNewOidWithIndex`).
     pub fn new_oid(&self) -> Result<Oid> {
         let mut st = self.transam.lock();
-        self.begin_writing(&mut st)?;
+        self.begin_writing()?;
         if st.next_oid < FIRST_NORMAL_OBJECT_ID {
             st.next_oid = FIRST_NORMAL_OBJECT_ID;
+            st.oid_count = 0;
+        }
+        if st.oid_count == 0 {
+            let next = st.next_oid.wrapping_add(VAR_OID_PREFETCH);
+            self.buffers
+                .with_wal(true, |w, smgr| w.put_next_oid(smgr, next))?;
+            st.oid_count = VAR_OID_PREFETCH;
         }
         let oid = st.next_oid;
         st.next_oid = st.next_oid.wrapping_add(1);
+        st.oid_count -= 1;
         Ok(oid)
     }
 
     /// `GetXLogInsertRecPtr`, which upstream uses as the attribute version
-    /// (`GetNextAttributeVersion`): the LSN our shutdown checkpoint will get.
+    /// (`GetNextAttributeVersion`).
     pub fn insert_lsn(&self) -> Result<u64> {
-        let mut st = self.transam.lock();
-        self.begin_writing(&mut st)?;
-        Ok(st.wal.as_ref().unwrap().insert_lsn())
+        self.buffers.with_wal(true, |w, _| Ok(w.insert_lsn()))
     }
 
     /// `TransactionIdIsInProgress` (callers check their own transaction
@@ -185,10 +191,10 @@ impl Cluster {
     /// Fails if a transaction is still running. Does nothing if we never
     /// wrote. The cluster stays usable (the next write starts over).
     pub fn shutdown(&self) -> Result<()> {
-        let mut st = self.transam.lock();
-        if !st.writing {
+        if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
+        let mut st = self.transam.lock();
         if !st.running.is_empty() {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -203,16 +209,78 @@ impl Cluster {
         self.clog.flush(&self.smgr)?;
         self.subtrans.flush(&self.smgr)?;
         let (next_xid, next_oid) = (st.next_xid, st.next_oid);
-        let wal = st.wal.as_mut().unwrap();
-        wal.shutdown_checkpoint(&self.smgr, next_xid, next_oid)?;
-        st.writing = false;
-        Ok(())
+        // The record says exactly where OIDs continue.
+        st.oid_count = 0;
+        self.buffers.with_wal(false, |w, smgr| {
+            w.checkpoint(smgr, true, next_xid, next_oid, 0)?;
+            w.writing = false;
+            Ok(())
+        })
+    }
+
+    /// An online checkpoint (`CreateCheckPoint(0)`): an
+    /// `XLOG_CHECKPOINT_REDO` record (the new redo point: pages changed
+    /// after it get full-page images again), all modified pages and
+    /// `pg_xact` written, `XLOG_RUNNING_XACTS`, then the
+    /// `XLOG_CHECKPOINT_ONLINE` record and `pg_control` pointing at it.
+    /// Crash recovery then starts at the redo point. Does nothing if we
+    /// haven't written since the last checkpoint.
+    pub fn checkpoint(&self) -> Result<()> {
+        if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
+            return Ok(());
+        }
+        self.buffers
+            .with_wal(true, |w, smgr| w.checkpoint_redo(smgr))?;
+        self.buffers.flush(&self.smgr, self.checksums())?;
+        self.clog.flush(&self.smgr)?;
+        self.subtrans.flush(&self.smgr)?;
+        let st = self.transam.lock();
+        let next = st.next_xid as u32;
+        let (mut xids, mut subxids, mut overflow) = (Vec::new(), Vec::new(), false);
+        for p in &st.running {
+            xids.push(p.xid);
+            subxids.extend(&p.subxids);
+            overflow |= p.overflowed;
+        }
+        let oldest = (xids.iter().chain(&subxids))
+            .copied()
+            .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
+        // standby.c LogCurrentRunningXacts: xl_running_xacts
+        let mut r = Record::new(xlog::RM_STANDBY_ID, 0x10, 0);
+        (r.main)
+            .u32(xids.len() as u32)
+            .u32(if overflow { 0 } else { subxids.len() as u32 })
+            .u32(overflow as u32)
+            .u32(next)
+            .u32(oldest)
+            .u32(st.latest_completed);
+        for x in xids
+            .iter()
+            .chain(if overflow { &[][..] } else { &subxids[..] })
+        {
+            r.main.u32(*x);
+        }
+        let (next_xid, next_oid) = (st.next_xid, st.next_oid.wrapping_add(st.oid_count));
+        // GetOldestActiveTransactionId: top-level xids only.
+        let active = xids
+            .iter()
+            .copied()
+            .fold(next, |m, x| if xid_precedes(x, m) { x } else { m });
+        self.buffers.with_wal(true, |w, smgr| {
+            w.insert_simple(smgr, &r)?;
+            w.checkpoint(smgr, false, next_xid, next_oid, active)
+        })
     }
 
     /// The `pg_control` bytes we last wrote (`ControlFile.raw` layout), if
     /// we wrote one.
     pub fn written_control(&self) -> Option<Vec<u8>> {
-        self.transam.lock().wal.as_ref().map(|w| w.control.clone())
+        if !self.buffers.wal_open() {
+            return None;
+        }
+        self.buffers
+            .with_wal(false, |w, _| Ok(w.control.clone()))
+            .ok()
     }
 }
 
@@ -288,6 +356,10 @@ pub struct Transaction {
     /// (`PendingRelDelete`).
     pending_deletes: RefCell<Vec<(Pending, bool, usize)>>,
     done: Cell<bool>,
+    /// A main fork made by `create_storage` whose `XLOG_SMGR_CREATE` waits
+    /// for the next storage call: none if `create_init_fork` follows (an
+    /// unlogged relation's main fork is not logged).
+    unlogged_check: Cell<Option<RelFileLocator>>,
     /// `default_toast_compression`: `p` (pglz) or `l` (lz4, the default as in
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
@@ -341,6 +413,7 @@ impl Transaction {
             cid_used: Cell::new(false),
             combos: RefCell::default(),
             pending_deletes: RefCell::default(),
+            unlogged_check: Cell::new(None),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
             start_time: Cell::new(start_time),
@@ -368,7 +441,7 @@ impl Transaction {
 
     /// `GetCurrentTransactionIdIfAny`: the current (sub)transaction's xid.
     pub fn xid_if_any(&self) -> Option<TransactionId> {
-        self.levels.borrow().last().unwrap().xid
+        self.levels.borrow().last().and_then(|l| l.xid)
     }
 
     /// `GetTopTransactionIdIfAny`.
@@ -396,8 +469,14 @@ impl Transaction {
         };
         let c = &self.cluster;
         let mut st = c.transam.lock();
-        c.begin_writing(&mut st)?;
+        c.begin_writing()?;
         let xid = st.next_xid as u32;
+        if xid.is_multiple_of(crate::clog::XACTS_PER_PAGE) || xid == FIRST_NORMAL_XID {
+            // ExtendCLOG's CLOG_ZEROPAGE
+            let mut r = Record::new(xlog::RM_CLOG_ID, 0x00, 0);
+            r.main.u64((xid / crate::clog::XACTS_PER_PAGE) as u64);
+            c.log(&r, false)?;
+        }
         c.clog.extend(xid);
         c.subtrans.extend(xid);
         // FullTransactionIdAdvance: skip the special xids after wraparound.
@@ -473,6 +552,8 @@ impl Transaction {
         if depth == 0 {
             return;
         }
+        // An unlogged check pending is moot: the relation is logged.
+        let _ = self.log_pending_create();
         let mut l = self.levels.borrow_mut();
         let sub = l.pop().unwrap();
         let parent = l.last_mut().unwrap();
@@ -496,13 +577,17 @@ impl Transaction {
         if depth == 0 {
             return Ok(());
         }
+        let _ = self.log_pending_create();
         let sub = self.levels.borrow_mut().pop().unwrap();
         let c = &self.cluster;
         let mut r = Ok(());
         if let Some(x) = sub.xid {
             let mut xids = vec![x];
             xids.extend(&sub.children);
-            r = c.clog.set_tree(&c.smgr, &xids, XidStatus::Aborted);
+            let rels = self.pending_rels(false, depth);
+            r = c
+                .log(&end_record(false, x, &sub.children, &rels), false)
+                .and_then(|_| c.clog.set_tree(&c.smgr, &xids, XidStatus::Aborted));
             let top = self.top_xid_if_any();
             let mut st = c.transam.lock();
             if let Some(proc) = st.running.iter_mut().find(|p| Some(p.xid) == top) {
@@ -624,11 +709,49 @@ impl Transaction {
     /// Create a relation's main fork, removed again if we abort
     /// (`RelationCreateStorage`).
     pub fn create_storage(&self, rel: RelFileLocator) -> Result<()> {
+        self.log_pending_create()?;
         self.cluster.smgr.create(&rel, crate::Fork::Main)?;
         self.pending_deletes
             .borrow_mut()
             .push((Pending::Rel(rel), false, self.nest_level()));
+        if rel.backend.is_none() {
+            self.unlogged_check.set(Some(rel));
+        }
         Ok(())
+    }
+
+    /// `log_smgrcreate` for the main fork `create_storage` made, now that
+    /// we know it is not unlogged.
+    fn log_pending_create(&self) -> Result<()> {
+        match self.unlogged_check.take() {
+            Some(rel) => self.log_smgrcreate(rel, crate::Fork::Main),
+            None => Ok(()),
+        }
+    }
+
+    /// `log_smgrcreate`: `XLOG_SMGR_CREATE`.
+    fn log_smgrcreate(&self, rel: RelFileLocator, fork: crate::Fork) -> Result<()> {
+        let mut r = Record::new(
+            xlog::RM_SMGR_ID,
+            0x10 | xlog::XLR_SPECIAL_REL_UPDATE,
+            self.xid_if_any().unwrap_or(0),
+        );
+        r.main.locator(&rel).u32(fork as u32);
+        self.cluster.log(&r, false).map(drop)
+    }
+
+    /// The relations whose files go if the transaction ends this way, from
+    /// nest level `depth` down (`smgrGetPendingDeletes`; temp ones aren't
+    /// logged).
+    fn pending_rels(&self, commit: bool, depth: usize) -> Vec<RelFileLocator> {
+        (self.pending_deletes.borrow().iter())
+            .filter_map(|(p, at_commit, d)| match p {
+                Pending::Rel(r) if *at_commit == commit && *d >= depth && r.backend.is_none() => {
+                    Some(*r)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether this (sub)transaction, or a committed child of it, made the
@@ -648,6 +771,7 @@ impl Transaction {
     /// Copy every block of `src` to `dst`, whose main fork exists
     /// (`RelationCopyStorage`).
     pub fn copy_storage(&self, src: RelFileLocator, dst: RelFileLocator) -> Result<()> {
+        self.log_pending_create()?;
         let c = &self.cluster;
         c.buffers.lock().copy_rel(&c.smgr, c.checksums(), src, dst)
     }
@@ -655,15 +779,32 @@ impl Transaction {
     /// Create the init fork of an unlogged relation (`smgrcreate(...,
     /// INIT_FORKNUM)`); it goes with the relation's other files.
     pub fn create_init_fork(&self, rel: RelFileLocator) -> Result<()> {
-        self.cluster.smgr.create(&rel, crate::Fork::Init)
+        if self.unlogged_check.get() == Some(rel) {
+            self.unlogged_check.set(None);
+        }
+        self.cluster.smgr.create(&rel, crate::Fork::Init)?;
+        self.log_smgrcreate(rel, crate::Fork::Init)
     }
 
     /// Empty a relation right away, whatever happens to the transaction
     /// (`heap_truncate_one_rel`: only for relations this transaction
     /// created, or ON COMMIT DELETE ROWS).
     pub fn truncate_storage(&self, rel: RelFileLocator) -> Result<()> {
+        self.log_pending_create()?;
         let c = &self.cluster;
-        c.buffers.lock().truncate(&c.smgr, rel)
+        let mut pool = c.buffers.lock();
+        if pool.needs_wal(&c.smgr, rel, crate::Fork::Main) {
+            // RelationTruncate: xl_smgr_truncate {blkno, rlocator, flags},
+            // flushed before the files shrink.
+            let mut r = Record::new(
+                xlog::RM_SMGR_ID,
+                0x20 | xlog::XLR_SPECIAL_REL_UPDATE,
+                self.xid_if_any().unwrap_or(0),
+            );
+            r.main.u32(0).locator(&rel).u32(7); // SMGR_TRUNCATE_ALL
+            c.log(&r, true)?;
+        }
+        pool.truncate(&c.smgr, rel)
     }
 
     /// Remove a relation's files when we commit (`RelationDropStorage`).
@@ -691,6 +832,19 @@ impl Transaction {
         let mut pool = c.buffers.lock();
         c.smgr.copy_dir(&from, &to)?;
         pool.copy_db(src, dst);
+        // XLOG_DBASE_CREATE_FILE_COPY: replay copies src as it is then,
+        // which is what we copied.
+        let mut r = Record::new(
+            xlog::RM_DBASE_ID,
+            xlog::XLR_SPECIAL_REL_UPDATE,
+            self.xid_if_any().unwrap_or(0),
+        );
+        r.main
+            .u32(dst.oid)
+            .u32(dst.tablespace)
+            .u32(src.oid)
+            .u32(src.tablespace);
+        c.log(&r, true)?;
         Ok(())
     }
 
@@ -711,6 +865,14 @@ impl Transaction {
                 c.smgr.unlink(&rel)?;
             }
             Pending::Db(db) => {
+                // XLOG_DBASE_DROP (remove_dbtablespaces), flushed first.
+                let mut r = Record::new(
+                    xlog::RM_DBASE_ID,
+                    0x20 | xlog::XLR_SPECIAL_REL_UPDATE,
+                    self.xid_if_any().unwrap_or(0),
+                );
+                r.main.u32(db.oid).u32(1).u32(db.tablespace);
+                c.log(&r, true)?;
                 c.buffers.lock().forget_db(db);
                 let path = crate::smgr::db_path(db.tablespace, db.oid);
                 if c.smgr.remove_dir(&path).is_err() {
@@ -734,6 +896,8 @@ impl Transaction {
     fn finish(&self, commit: bool) -> Result<()> {
         self.done.set(true);
         let c = &self.cluster;
+        let pending = self.log_pending_create();
+        let rels = self.pending_rels(commit, 0);
         let levels = self.levels.take();
         if let Some(top) = levels[0].xid {
             let status = if commit {
@@ -746,9 +910,19 @@ impl Transaction {
                 .flat_map(|l| l.xid.into_iter().chain(l.children.iter().copied()))
                 .collect();
             // Record the outcome before leaving the running set, as
-            // `RecordTransactionCommit` precedes `ProcArrayEndTransaction`.
-            let r = c.clog.set_tree(&c.smgr, &xids, status);
-            c.transam.lock().running.retain(|p| p.xid != top);
+            // `RecordTransactionCommit` precedes `ProcArrayEndTransaction`;
+            // a commit is flushed first (synchronous_commit on).
+            let r = pending
+                .and_then(|_| c.log(&end_record(commit, top, &xids[1..], &rels), commit))
+                .and_then(|_| c.clog.set_tree(&c.smgr, &xids, status));
+            let mut st = c.transam.lock();
+            st.running.retain(|p| p.xid != top);
+            for &x in &xids {
+                if xid_precedes(st.latest_completed, x) {
+                    st.latest_completed = x;
+                }
+            }
+            drop(st);
             r?;
         }
         for (p, at_commit, _) in self.pending_deletes.take() {
@@ -777,7 +951,7 @@ impl Transaction {
         r
     }
 
-    /// `CommitTransaction`. Not durable until `Cluster::shutdown` (no WAL).
+    /// `CommitTransaction`: durable once this returns (WAL flushed).
     pub fn commit(self) -> Result<()> {
         self.finish(true)
     }
@@ -786,6 +960,48 @@ impl Transaction {
     pub fn abort(self) -> Result<()> {
         self.finish(false)
     }
+}
+
+/// `XactLogCommitRecord` / `XactLogAbortRecord` for `xid` with its
+/// committed (or aborting) subtransactions and the relations to remove.
+/// Not here: invalidation messages, dropped stats and AccessExclusiveLock
+/// flags (hot standby and logical decoding need them, crash recovery not).
+fn end_record(
+    commit: bool,
+    xid: TransactionId,
+    subxacts: &[TransactionId],
+    rels: &[RelFileLocator],
+) -> Record {
+    let mut info = if commit { 0x00 } else { 0x20 };
+    let mut xinfo = 0u32;
+    if !subxacts.is_empty() {
+        xinfo |= 1 << 1; // XACT_XINFO_HAS_SUBXACTS
+    }
+    if !rels.is_empty() {
+        xinfo |= 1 << 2; // XACT_XINFO_HAS_RELFILELOCATORS
+        info |= xlog::XLR_SPECIAL_REL_UPDATE;
+    }
+    if xinfo != 0 {
+        info |= 0x80; // XLOG_XACT_HAS_INFO
+    }
+    let mut r = Record::new(xlog::RM_XACT_ID, info, xid);
+    r.main.u64(xlog::timestamp_now() as u64);
+    if xinfo != 0 {
+        r.main.u32(xinfo);
+    }
+    if !subxacts.is_empty() {
+        r.main.u32(subxacts.len() as u32);
+        for &s in subxacts {
+            r.main.u32(s);
+        }
+    }
+    if !rels.is_empty() {
+        r.main.u32(rels.len() as u32);
+        for rel in rels {
+            r.main.locator(rel);
+        }
+    }
+    r
 }
 
 impl Drop for Transaction {

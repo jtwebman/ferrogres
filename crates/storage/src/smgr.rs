@@ -202,7 +202,7 @@ impl Smgr {
     /// `fsync` a file (`pg_fsync`). Missing files are fine (already unlinked).
     pub fn sync(&self, path: &str) -> Result<()> {
         match File::open(self.root.join(path)) {
-            Ok(f) => f.sync_all().map_err(|e| fsync_error(path, &e)),
+            Ok(f) => crate::fsync::fsync_file(&f).map_err(|e| fsync_error(path, &e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(open_error(path, &e)),
         }

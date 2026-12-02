@@ -21,6 +21,7 @@ use crate::heap::{
 };
 use crate::page::{self, LP_NORMAL, MAX_HEAP_TUPLE_SIZE, PD_ALL_VISIBLE};
 use crate::xact::{CommandId, Transaction};
+use crate::xlog::{self, Put, Record};
 use crate::{Attr, BLCKSZ, Cluster, Fork, RelFileLocator, Result, TransactionId};
 use errors::{error, sqlstate};
 use types::Datum;
@@ -104,12 +105,18 @@ fn put_ctid(t: &mut [u8], tid: Tid) {
     t[16..18].copy_from_slice(&tid.1.to_le_bytes());
 }
 
-/// `PageClearAllVisible` + `visibilitymap_clear`, if the page was all-visible.
-fn clear_all_visible(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, blk: u32) -> Result<()> {
+/// `PageClearAllVisible` + `visibilitymap_clear`, if the page was
+/// all-visible: whether it was, and the map block if its bits changed.
+fn clear_all_visible(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    blk: u32,
+) -> Result<(bool, Option<u32>)> {
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     let flags = page::header(&p[..]).flags;
     if flags & PD_ALL_VISIBLE == 0 {
-        return Ok(());
+        return Ok((false, None));
     }
     page::set_flags(&mut p[..], flags & !PD_ALL_VISIBLE);
     // visibilitymap.c: 2 bits per heap block after the page header.
@@ -117,9 +124,24 @@ fn clear_all_visible(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, blk: u32
     let (map_blk, rest) = (blk / PER_PAGE, blk % PER_PAGE);
     if map_blk < pool.nblocks(&c.smgr, rel, Fork::Vm)? {
         let vm = pool.page(&c.smgr, c.checksums(), rel, Fork::Vm, map_blk)?;
-        vm[page::HEADER_SIZE + rest as usize / 4] &= !(3 << ((rest % 4) * 2));
+        let (b, mask) = (
+            &mut vm[page::HEADER_SIZE + rest as usize / 4],
+            3 << ((rest % 4) * 2),
+        );
+        if *b & mask != 0 {
+            *b &= !mask;
+            return Ok((true, Some(map_blk)));
+        }
     }
-    Ok(())
+    Ok((true, None))
+}
+
+/// Where `put` put a tuple, and what `clear_all_visible` did there.
+#[derive(Clone, Copy)]
+struct Placed {
+    tid: Tid,
+    cleared: bool,
+    vm: Option<u32>,
 }
 
 /// Put a prepared tuple on block `blk` (`RelationPutHeapTuple`), set its
@@ -131,7 +153,7 @@ fn put(
     blk: u32,
     t: &[u8],
     xid: TransactionId,
-) -> Result<Option<Tid>> {
+) -> Result<Option<Placed>> {
     let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, blk)?;
     if page::heap_free_space(&p[..]) < t.len().next_multiple_of(8) {
         return Ok(None);
@@ -140,8 +162,12 @@ fn put(
     let at = page::item_id(&p[..], off).off as usize;
     put_ctid(&mut p[at..], (blk, off));
     page::set_prunable(&mut p[..], xid);
-    clear_all_visible(pool, c, rel, blk)?;
-    Ok(Some((blk, off)))
+    let (cleared, vm) = clear_all_visible(pool, c, rel, blk)?;
+    Ok(Some(Placed {
+        tid: (blk, off),
+        cleared,
+        vm,
+    }))
 }
 
 /// Insert on the last page if it has room, else on a new page.
@@ -151,15 +177,67 @@ fn put_anywhere(
     rel: RelFileLocator,
     t: &[u8],
     xid: TransactionId,
-) -> Result<Tid> {
+) -> Result<Placed> {
     let n = pool.nblocks(&c.smgr, rel, Fork::Main)?;
     if n > 0
-        && let Some(tid) = put(pool, c, rel, n - 1, t, xid)?
+        && let Some(placed) = put(pool, c, rel, n - 1, t, xid)?
     {
-        return Ok(tid);
+        return Ok(placed);
     }
     let (blk, _) = pool.extend(&c.smgr, rel, Fork::Main, |p| page::init(p, 0))?;
     Ok(put(pool, c, rel, blk, t, xid)?.expect("a tuple fits an empty page"))
+}
+
+// heapam_xlog.h
+const XLOG_HEAP_INSERT: u8 = 0x00;
+const XLOG_HEAP_DELETE: u8 = 0x10;
+const XLOG_HEAP_UPDATE: u8 = 0x20;
+const XLOG_HEAP_INIT_PAGE: u8 = 0x80;
+
+/// `compute_infobits`.
+fn infobits(infomask: u16, infomask2: u16) -> u8 {
+    use crate::heap::{
+        HEAP_XMAX_EXCL_LOCK, HEAP_XMAX_IS_MULTI, HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY,
+    };
+    let bit = |m: u16, b: u8| if m != 0 { b } else { 0 };
+    bit(infomask & HEAP_XMAX_IS_MULTI, 0x01)
+        | bit(infomask & HEAP_XMAX_LOCK_ONLY, 0x02)
+        | bit(infomask & HEAP_XMAX_EXCL_LOCK, 0x04)
+        | bit(infomask & HEAP_XMAX_KEYSHR_LOCK, 0x08)
+        | bit(infomask2 & HEAP_KEYS_UPDATED, 0x10)
+}
+
+/// The page holds just the tuple at offset 1: replay can rebuild it from
+/// scratch (`XLOG_HEAP_INIT_PAGE`).
+fn only_tuple(pool: &mut Pool, c: &Cluster, rel: RelFileLocator, tid: Tid) -> Result<bool> {
+    let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
+    Ok(tid.1 == 1 && page::max_offset(&p[..]) == 1)
+}
+
+/// heap_insert's XLOG_HEAP_INSERT: `t` is the tuple as stored.
+fn log_insert(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    at: Placed,
+    t: &[u8],
+    xid: TransactionId,
+) -> Result<()> {
+    let (mut info, mut flags) = (XLOG_HEAP_INSERT, xlog::REGBUF_STANDARD);
+    if only_tuple(pool, c, rel, at.tid)? {
+        info |= XLOG_HEAP_INIT_PAGE;
+        flags |= xlog::REGBUF_WILL_INIT;
+    }
+    let mut r = Record::new(xlog::RM_HEAP_ID, info, xid);
+    // xl_heap_insert: offnum, flags (XLH_INSERT_ALL_VISIBLE_CLEARED)
+    r.main.u16(at.tid.1).u8(at.cleared as u8);
+    // xl_heap_header (t_infomask2, t_infomask, t_hoff), then bitmap and data
+    let d = r.block(0, rel, Fork::Main, at.tid.0, flags);
+    d.extend_from_slice(&t[18..]);
+    if let Some(vm) = at.vm {
+        r.block(1, rel, Fork::Vm, vm, 0);
+    }
+    c.buffers.log(pool, &r).map(drop)
 }
 
 /// `heap_insert`: a new row version from this transaction's current
@@ -174,7 +252,9 @@ pub fn insert(
     let t = prepare(x, rel, desc, values, xid, x.command_id(true), 0)?;
     let c = x.cluster();
     let mut pool = c.buffers.lock();
-    put_anywhere(&mut pool, c, rel, &t, xid)
+    let at = put_anywhere(&mut pool, c, rel, &t, xid)?;
+    log_insert(&mut pool, c, rel, at, &t, xid)?;
+    Ok(at.tid)
 }
 
 /// Mark `t` deleted by us (`compute_new_xmax_infomask` for a plain
@@ -221,7 +301,19 @@ pub fn delete(x: &Transaction, rel: RelFileLocator, tid: Tid) -> Result<Result<(
     set_xmax(x, &mut t, xid, cid, true, tid);
     store_header(&mut p[..], &t);
     page::set_prunable(&mut p[..], xid);
-    clear_all_visible(&mut pool, c, rel, tid.0)?;
+    let (cleared, vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
+    let mut r = Record::new(xlog::RM_HEAP_ID, XLOG_HEAP_DELETE, xid);
+    // xl_heap_delete: xmax, offnum, infobits_set, flags
+    (r.main)
+        .u32(xid)
+        .u16(tid.1)
+        .u8(infobits(t.infomask, t.infomask2))
+        .u8(cleared as u8);
+    r.block(0, rel, Fork::Main, tid.0, xlog::REGBUF_STANDARD);
+    if let Some(vm) = vm {
+        r.block(1, rel, Fork::Vm, vm, 0);
+    }
+    c.buffers.log(&mut pool, &r)?;
     Ok(Ok(()))
 }
 
@@ -248,15 +340,18 @@ pub fn update(
         if let Err(f) = heap::satisfies_update(&old, cid, x)? {
             return Ok(Err(f));
         }
-        let new_tid = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
+        let new_at = match put(&mut pool, c, rel, tid.0, &newtup, xid)? {
             Some(t) => t,
             None => put_anywhere(&mut pool, c, rel, &newtup, xid)?,
         };
+        let new_tid = new_at.tid;
         set_xmax(x, &mut old, xid, cid, false, new_tid);
         let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, tid.0)?;
         store_header(&mut p[..], &old);
         page::set_prunable(&mut p[..], xid);
-        clear_all_visible(&mut pool, c, rel, tid.0)?;
+        let (old_cleared, old_vm) = clear_all_visible(&mut pool, c, rel, tid.0)?;
+        let cleared = (old_cleared, old_vm);
+        log_update(&mut pool, c, rel, &old, new_at, cleared, &newtup, xid)?;
         // The new version holds fresh copies of every big value, so the
         // old version's out-of-line values are dead with it
         // (toast_tuple_cleanup's toast_delete_datum).
@@ -269,6 +364,89 @@ pub fn update(
     };
     crate::toast::delete_values(x, rel, &old_ptrs)?;
     Ok(Ok(new_tid))
+}
+
+/// `log_heap_update` (never HOT): the new version `newtup` at `new`, the
+/// old one `old` (its header as now stored) whose page's all-visible
+/// clearing is `old_cleared`.
+#[allow(clippy::too_many_arguments)]
+fn log_update(
+    pool: &mut Pool,
+    c: &Cluster,
+    rel: RelFileLocator,
+    old: &HeapTuple,
+    new: Placed,
+    (old_cleared, old_vm): (bool, Option<u32>),
+    newtup: &[u8],
+    xid: TransactionId,
+) -> Result<()> {
+    let same = new.tid.0 == old.tid.0;
+    let hoff = newtup[22] as usize;
+    // A common prefix and suffix of the data is left out when the new
+    // version stays on the page and that page gets no image.
+    let (mut prefix, mut suffix) = (0, 0);
+    if same {
+        let redo = c.buffers.with_wal(true, |w, _| Ok(w.redo))?;
+        let p = pool.page(&c.smgr, c.checksums(), rel, Fork::Main, new.tid.0)?;
+        if xlog::page_lsn(&p[..]) > redo {
+            let o = &old.data[old.hoff as usize..];
+            let n = &newtup[hoff..];
+            let min = o.len().min(n.len());
+            prefix = (0..min).take_while(|&i| o[i] == n[i]).count();
+            if prefix < 3 {
+                prefix = 0;
+            }
+            suffix = (0..min - prefix)
+                .take_while(|&i| o[o.len() - i - 1] == n[n.len() - i - 1])
+                .count();
+            if suffix < 3 {
+                suffix = 0;
+            }
+        }
+    }
+    let mut info = XLOG_HEAP_UPDATE;
+    let mut flags = xlog::REGBUF_STANDARD;
+    if only_tuple(pool, c, rel, new.tid)? {
+        info |= XLOG_HEAP_INIT_PAGE;
+        flags |= xlog::REGBUF_WILL_INIT;
+    }
+    let mut r = Record::new(xlog::RM_HEAP_ID, info, xid);
+    // XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED, _NEW_, PREFIX_FROM_OLD, SUFFIX_FROM_OLD
+    let xlflags = old_cleared as u8
+        | (new.cleared as u8) << 1
+        | ((prefix > 0) as u8) << 5
+        | ((suffix > 0) as u8) << 6;
+    let d = r.block(0, rel, Fork::Main, new.tid.0, flags);
+    if prefix > 0 {
+        d.u16(prefix as u16);
+    }
+    if suffix > 0 {
+        d.u16(suffix as u16);
+    }
+    // xl_heap_header, bitmap [+ padding], data less prefix and suffix
+    d.extend_from_slice(&newtup[18..hoff]);
+    d.extend_from_slice(&newtup[hoff + prefix..newtup.len() - suffix]);
+    if !same {
+        r.block(1, rel, Fork::Main, old.tid.0, xlog::REGBUF_STANDARD);
+    }
+    // xl_heap_update: old_xmax, old_offnum, old_infobits_set, flags,
+    // new_xmax, new_offnum
+    (r.main)
+        .u32(old.xmax)
+        .u16(old.tid.1)
+        .u8(infobits(old.infomask, old.infomask2))
+        .u8(xlflags)
+        .u32(0)
+        .u16(new.tid.1);
+    // Both heap pages' bits on one map page: registered once, as the new.
+    let old_vm = old_vm.filter(|&o| new.vm != Some(o));
+    if let Some(n) = new.vm {
+        r.block(2, rel, Fork::Vm, n, 0);
+    }
+    if let Some(o) = old_vm {
+        r.block(3, rel, Fork::Vm, o, 0);
+    }
+    c.buffers.log(pool, &r).map(drop)
 }
 
 /// [`delete`] for a table that may have TOASTed columns (`heap_delete`'s

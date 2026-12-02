@@ -4,8 +4,42 @@
 use super::splitloc::findsplitloc;
 use super::*;
 use crate::heap::{self, HEAP_HOT_UPDATED, HEAP_ONLY_TUPLE, HeapTuple};
+use crate::xlog::{Put, REGBUF_STANDARD, REGBUF_WILL_INIT};
 use crate::{Transaction, TransactionId};
 use errors::PgError;
+
+// nbtxlog.h
+const XLOG_BTREE_INSERT_LEAF: u8 = 0x00;
+const XLOG_BTREE_INSERT_UPPER: u8 = 0x10;
+const XLOG_BTREE_INSERT_META: u8 = 0x20;
+const XLOG_BTREE_SPLIT_L: u8 = 0x30;
+const XLOG_BTREE_SPLIT_R: u8 = 0x40;
+const XLOG_BTREE_INSERT_POST: u8 = 0x50;
+const XLOG_BTREE_NEWROOT: u8 = 0xA0;
+
+/// `xl_btree_metadata` from a metapage (padded to its 28 bytes).
+fn xlmeta(mp: &[u8]) -> Vec<u8> {
+    const M: usize = page::HEADER_SIZE;
+    let mut d = Vec::new();
+    for at in [4, 8, 12, 16, 20, 24] {
+        d.u32(u32_at(mp, M + at));
+    }
+    d.u8(mp[M + 40]).u8(0).u16(0);
+    d
+}
+
+/// `t`'s first `n` bytes, zero-padded (a MAXALIGNed tuple size).
+fn padded(t: &[u8], n: usize) -> Vec<u8> {
+    let mut v = t[..n.min(t.len())].to_vec();
+    v.resize(n, 0);
+    v
+}
+
+/// The tuple area of a page (`pd_upper` to `pd_special`), what
+/// `_bt_restore_page` rebuilds the page from.
+fn tuple_area(p: &[u8]) -> Vec<u8> {
+    p[u16_at(p, 14) as usize..u16_at(p, 16) as usize].to_vec()
+}
 
 /// `BTInsertStateData`.
 struct InsertState {
@@ -38,11 +72,13 @@ pub fn insert(
 ) -> Result<()> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, htid)?;
+    let xid = x.xid()?;
     let mut pool = c.buffers.lock();
     let mut r = Rel {
         pool: &mut pool,
         c,
         ix,
+        xid,
     };
     let (_, meta) = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
@@ -105,6 +141,7 @@ pub fn find_conflict(
         pool: &mut pool,
         c,
         ix,
+        xid: 0,
     };
     let (_, meta) = r.meta()?;
     let mut key = mkscankey(ix, &itup, meta.allequalimage)?;
@@ -220,6 +257,19 @@ impl Rel<'_> {
         mp[META + 32..META + 40].copy_from_slice(&(-1.0f64).to_le_bytes());
         self.write(blk, &p[..])?;
         self.write(BTREE_METAPAGE, &mp[..])?;
+        // _bt_getroot's XLOG_BTREE_NEWROOT: xl_btree_newroot {rootblk, level}
+        let mut main = Vec::new();
+        main.u32(blk).u32(0);
+        let meta_flags = REGBUF_WILL_INIT | REGBUF_STANDARD;
+        self.log(
+            XLOG_BTREE_NEWROOT,
+            main,
+            vec![
+                (0, blk, REGBUF_WILL_INIT, Vec::new()),
+                (2, BTREE_METAPAGE, meta_flags, xlmeta(&mp[..])),
+            ],
+        )?;
+        let p = self.read(blk)?;
         Ok((blk, p, Vec::new()))
     }
 
@@ -573,11 +623,14 @@ impl Rel<'_> {
                 newitemoff,
                 itemsz,
                 &itup,
-                origitup.is_some(),
+                origitup.as_deref().map(|o| (o, postingoff)),
                 nposting.as_deref(),
             )?;
             return self.insert_parent(blk, rblk, stack, isroot, isonly);
         }
+        let force = self.unlogged(blk);
+        let cforce = cbuf.map(|c| self.unlogged(c));
+        let mut meta = None;
         if split_only_page {
             let (mut mp, mut m) = self.meta()?;
             let level = opaque_level(&page[..]);
@@ -586,6 +639,7 @@ impl Rel<'_> {
                 m.fastlevel = level;
                 write_meta(&mut mp[..], &m);
                 self.write(BTREE_METAPAGE, &mp[..])?;
+                meta = Some(xlmeta(&mp[..]));
             }
         }
         if let Some(np) = &nposting {
@@ -603,7 +657,32 @@ impl Rel<'_> {
         if let Some(c) = cbuf {
             self.clear_incomplete_split(c)?;
         }
-        Ok(())
+        // xl_btree_insert {offnum}; the new item (or postingoff and the
+        // original item) on the page's block.
+        let mut main = Vec::new();
+        main.u16(newitemoff);
+        let mut data = Vec::new();
+        let info = match (&origitup, cbuf) {
+            (Some(o), _) => {
+                data.u16(postingoff as u16);
+                data.extend_from_slice(&o[..tuple_size(o)]);
+                XLOG_BTREE_INSERT_POST
+            }
+            (None, None) => XLOG_BTREE_INSERT_LEAF,
+            (None, Some(_)) if meta.is_some() => XLOG_BTREE_INSERT_META,
+            (None, Some(_)) => XLOG_BTREE_INSERT_UPPER,
+        };
+        if origitup.is_none() {
+            data.extend_from_slice(&itup[..tuple_size(&itup)]);
+        }
+        let mut blocks = vec![(0, blk, REGBUF_STANDARD | force, data)];
+        if let (Some(c), Some(f)) = (cbuf, cforce) {
+            blocks.push((1, c, REGBUF_STANDARD | f, Vec::new()));
+        }
+        if let Some(m) = meta {
+            blocks.push((2, BTREE_METAPAGE, REGBUF_WILL_INIT | REGBUF_STANDARD, m));
+        }
+        self.log(info, main, blocks)
     }
 
     fn clear_incomplete_split(&mut self, blk: u32) -> Result<()> {
@@ -624,10 +703,18 @@ impl Rel<'_> {
         newitemoff: u16,
         newitemsz: usize,
         newitem: &[u8],
-        posting_split: bool,
+        orignewitem: Option<(&[u8], i32)>,
         nposting: Option<&[u8]>,
     ) -> Result<u32> {
         let ix = self.ix;
+        let posting_split = orignewitem.is_some();
+        let force = self.unlogged(origblk);
+        let sforce = if is_rightmost(origpage) {
+            0
+        } else {
+            self.unlogged(opaque_next(origpage))
+        };
+        let cforce = cbuf.map(|c| self.unlogged(c));
         let isleaf = is_leaf(origpage);
         let isrightmost = is_rightmost(origpage);
         let maxoff = page::max_offset(origpage);
@@ -777,6 +864,7 @@ impl Rel<'_> {
         }
         self.write(origblk, &left[..])?;
         self.write(rblk, &right[..])?;
+        let sblk = sib.as_ref().map(|s| s.0);
         if let Some((sblk, mut sp)) = sib {
             set_prev(&mut sp[..], rblk);
             self.write(sblk, &sp[..])?;
@@ -784,6 +872,42 @@ impl Rel<'_> {
         if let Some(c) = cbuf {
             self.clear_incomplete_split(c)?;
         }
+        // xl_btree_split {level, firstrightoff, newitemoff, postingoff}
+        let postingoff = match orignewitem {
+            Some((_, off)) if origpagepostingoff < firstrightoff => off,
+            _ => 0,
+        };
+        let mut main = Vec::new();
+        (main.u32(opaque_level(origpage)))
+            .u16(firstrightoff)
+            .u16(newitemoff)
+            .u16(postingoff as u16);
+        let mut left_data = Vec::new();
+        if newitemonleft && postingoff == 0 {
+            left_data.extend_from_slice(&padded(newitem, newitemsz));
+        } else if postingoff != 0 {
+            left_data.extend_from_slice(&padded(orignewitem.unwrap().0, newitemsz));
+        }
+        // The left page's new high key, MAXALIGNed.
+        let hk = page::item_id(&left[..], P_HIKEY);
+        let at = hk.off as usize;
+        left_data.extend_from_slice(&left[at..at + maxalign(hk.len as usize)]);
+        let mut blocks = vec![
+            (0, origblk, REGBUF_STANDARD | force, left_data),
+            (1, rblk, REGBUF_WILL_INIT, tuple_area(&right[..])),
+        ];
+        if let Some(s) = sblk {
+            blocks.push((2, s, REGBUF_STANDARD | sforce, Vec::new()));
+        }
+        if let (Some(c), Some(f)) = (cbuf, cforce) {
+            blocks.push((3, c, REGBUF_STANDARD | f, Vec::new()));
+        }
+        let info = if newitemonleft {
+            XLOG_BTREE_SPLIT_L
+        } else {
+            XLOG_BTREE_SPLIT_R
+        };
+        self.log(info, main, blocks)?;
         Ok(rblk)
     }
 
@@ -912,6 +1036,7 @@ impl Rel<'_> {
 
     /// `_bt_newlevel`: a new root above the split pages.
     fn newlevel(&mut self, lblk: u32, rblk: u32) -> Result<()> {
+        let lforce = self.unlogged(lblk);
         let mut lp = self.read(lblk)?;
         let (rootblk, mut root) = self.alloc()?;
         let (mut mp, mut m) = self.meta()?;
@@ -944,7 +1069,24 @@ impl Rel<'_> {
         set_flags(&mut lp[..], f & !BTP_INCOMPLETE_SPLIT);
         self.write(lblk, &lp[..])?;
         self.write(rootblk, &root[..])?;
-        self.write(BTREE_METAPAGE, &mp[..])
+        self.write(BTREE_METAPAGE, &mp[..])?;
+        // _bt_newroot's XLOG_BTREE_NEWROOT: xl_btree_newroot {rootblk, level}
+        let mut main = Vec::new();
+        main.u32(rootblk).u32(level);
+        self.log(
+            XLOG_BTREE_NEWROOT,
+            main,
+            vec![
+                (0, rootblk, REGBUF_WILL_INIT, tuple_area(&root[..])),
+                (1, lblk, REGBUF_STANDARD | lforce, Vec::new()),
+                (
+                    2,
+                    BTREE_METAPAGE,
+                    REGBUF_WILL_INIT | REGBUF_STANDARD,
+                    xlmeta(&mp[..]),
+                ),
+            ],
+        )
     }
 }
 

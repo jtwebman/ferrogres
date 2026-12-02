@@ -2095,6 +2095,11 @@ fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
         .unwrap();
     assert!(st.success());
     assert!(child.wait().unwrap().success());
+    start_stock_on(bin, ours);
+}
+
+/// Start stock (`Drop` stops it) on our folder, ours being gone.
+fn start_stock_on(bin: &Path, ours: &Server) {
     let opts = format!(
         "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
         ours.port,
@@ -4145,4 +4150,216 @@ fn tid_reg() {
 #[test]
 fn functions_psql() {
     psql_file("functions_psql.sql", "CREATE OR REPLACE FUNCTION");
+}
+
+/// A `pg_controldata` field of `data`.
+fn controldata(bin: &Path, data: &Path, field: &str) -> String {
+    let out = Command::new(bin.join("pg_controldata"))
+        .arg(data)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(field))
+        .unwrap_or_else(|| panic!("no {field} in {out}"));
+    line.rsplit(' ').next().unwrap().to_string()
+}
+
+/// `pg_waldump` of `data`'s WAL from `start`: stdout, after checking the
+/// only complaint is the end of WAL (zeros after the last record).
+fn waldump(bin: &Path, data: &Path, start: &str) -> String {
+    let out = Command::new(bin.join("pg_waldump"))
+        .arg("-p")
+        .arg(data.join("pg_wal"))
+        .args(["-s", start])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines().count() == 1 && err.contains("expected at least 24, got 0"),
+        "pg_waldump: {err}"
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Stop a server cleanly (ours: SIGTERM; stock: pg_ctl stop -m fast).
+fn stop(bin: &Path, s: &mut Server) {
+    match s.child.take() {
+        Some(mut c) => {
+            let st = Command::new("kill")
+                .args(["-TERM", &c.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(st.success());
+            assert!(c.wait().unwrap().success());
+        }
+        None => {
+            let st = Command::new(bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(s.dir.join("data"))
+                .args(["-m", "fast", "-w", "stop"])
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+        }
+    }
+}
+
+/// Start a stopped server again on its folder.
+fn restart(bin: &Path, s: &mut Server, stock: bool) {
+    if stock {
+        let opts = format!("-p {} -k {} -c listen_addresses=", s.port, s.dir.display());
+        let st = Command::new(bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(s.dir.join("data"))
+            .args(["-w", "-o", &opts, "-l"])
+            .arg(s.dir.join("log"))
+            .arg("start")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        return;
+    }
+    s.child = Some(
+        Command::new(env!("CARGO_BIN_EXE_ferrogres"))
+            .arg("-D")
+            .arg(s.dir.join("data"))
+            .args(["-p", &s.port.to_string(), "-c", "listen_addresses=", "-k"])
+            .arg(&s.dir)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !s.socket().exists() {
+        assert!(Instant::now() < deadline, "ferrogres did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// P2-2: `sql/wal.sql` (DDL, heap writes, savepoints, btree/GIN/GiST
+/// indexes, TOAST, TRUNCATE, unlogged and temp tables, databases) on stock
+/// and on ferrogres, which is then killed with SIGKILL: no shutdown
+/// checkpoint, only our WAL. `pg_waldump` decodes all of it; stock's crash
+/// recovery replays it, after which `sql/wal_check.sql` (committed rows,
+/// amcheck of the btree and GIN indexes, index scans) shows what it shows
+/// on stock.
+#[test]
+fn stock_recovers_our_wal() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let want = stock.psql(&["-f", "wal.sql"]);
+    let got = ours.psql(&["-f", "wal.sql"]);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let data = ours.dir.join("data");
+    let redo = controldata(&bin, &data, "Latest checkpoint's REDO location");
+    let dump = waldump(&bin, &data, &redo);
+    for rec in [
+        "desc: INSERT ",
+        "desc: UPDATE ",
+        "desc: DELETE ",
+        "desc: INSERT_LEAF ",
+        "desc: SPLIT_",
+        "desc: NEWROOT ",
+        "desc: COMMIT ",
+        "desc: ABORT ",
+        "desc: CREATE ",
+        "desc: TRUNCATE ",
+        "desc: FPI ",
+    ] {
+        assert!(dump.contains(rec), "no {rec} record in our WAL");
+    }
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let check = |s: &Server| -> String {
+        (s.psql(&["-f", "wal_check.sql"]).lines())
+            .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let (want, got) = (check(&stock), check(&ours));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
+/// P2-2: the WAL records a few statements make, as `pg_waldump` shows them
+/// (rmgr, record and total length, record type), are stock's. Both start
+/// from a clean shutdown, so full-page images fall on the same records.
+/// Left out: stock's `FPI_FOR_HINT` (we set no hint bits) and
+/// `RUNNING_XACTS` (its bgwriter logs them now and then); stock's
+/// `HOT_UPDATE` is our `UPDATE` (no HOT yet; same layout).
+#[test]
+fn wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table t (a int primary key, b text)",
+        "-c",
+        "create table h (a int, b text)",
+        "-c",
+        "insert into t select g, 'x' from generate_series(1, 10) g",
+        "-c",
+        "insert into h values (1, 'one'), (2, 'two')",
+        "-c",
+        "select count(*) from t, h",
+    ];
+    let work = [
+        "-c",
+        "insert into t values (11, 'eleven')",
+        "-c",
+        "insert into h values (3, 'three')",
+        "-c",
+        "update h set b = 'zwei' where a = 2",
+        "-c",
+        "delete from h where a = 1",
+        "-c",
+        "begin; insert into h values (5, 'x'); rollback",
+        "-c",
+        "begin; insert into h values (6, 'y'); savepoint a; insert into h values (7, 'z'); release a; commit",
+        "-c",
+        "insert into t select g, 'y' from generate_series(12, 800) g",
+        "-c",
+        "delete from t where a < 5",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let records: String = (waldump(&bin, &data, &start).lines())
+            .filter(|l| !l.contains("FPI_FOR_HINT") && !l.contains("desc: RUNNING_XACTS"))
+            .map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                let kind = if kind == "HOT_UPDATE" { "UPDATE" } else { kind };
+                format!("{rmgr} {lens} {kind}\n")
+            })
+            .collect();
+        dumps.push(records);
+    }
+    assert!(dumps[1].contains("SPLIT_R"), "{}", dumps[1]);
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
