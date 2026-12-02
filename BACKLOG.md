@@ -865,7 +865,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `tid.sql`, `tidscan.sql`, `tidrangescan.sql`, `regproc.sql` core cases match stock.
 
 ### P1-115 extended statistics DDL + stats restore/clear functions
-- status: doing (agent p1-stats-ddl)
+- status: doing (slice 1 done; slice 2: pg_restore_extended_stats data, pg_ndistinct/pg_dependencies/pg_mcv_list I/O, pg_mcv_list_items, pg_stats_ext views — agent p1-stats-ext)
 - deps: P1-60, P1-51
 - owns: crates/query (statscmds, stats import fns), crates/catalog (pg_statistic, pg_statistic_ext, pg_statistic_ext_data writes), crates/types (pg_ndistinct, pg_dependencies, pg_mcv_list I/O)
 - do: CREATE STATISTICS [IF NOT EXISTS] name [(ndistinct, dependencies, mcv)] ON cols|exprs FROM t, ALTER STATISTICS (SET STATISTICS, RENAME, OWNER, SET SCHEMA), DROP STATISTICS — pg_statistic_ext rows/deps identical, stock's errors; psql `\dX` and `\d` "Statistics objects:" footer; `pg_restore_relation_stats`, `pg_clear_relation_stats`, `pg_restore_attribute_stats`, `pg_clear_attribute_stats`, `pg_restore_extended_stats`, `pg_clear_extended_stats` (PG18/19 `statistics/stat_utils.c`, `relation_stats.c`, `attribute_stats.c`, `extended_stats_funcs`) writing pg_class/pg_statistic/pg_statistic_ext_data exactly like stock incl. their WARNING-based validation; `pg_stats`, `pg_stats_ext`, `pg_stats_ext_exprs` views reading them; I/O for pg_ndistinct/pg_dependencies/pg_mcv_list (`pg_mcv_list_items`). Real ANALYZE collection stays in P2-9. (~280 regress errors: restore fns ~130, pg_dependencies/pg_ndistinct input ~100, CREATE STATISTICS 30.)
@@ -877,6 +877,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (rewrite target view for MERGE, exec merge on views, INSTEAD OF triggers for MERGE)
 - do: MERGE into auto-updatable views (rewriteTargetView for MERGE actions, CHECK OPTION WCOs per action, security_barrier/RLS quals on the target), MERGE into views with INSTEAD OF triggers (each action fires the matching INSTEAD OF INSERT/UPDATE/DELETE trigger, RETURNING via triggers), rule-based views refused like stock (`cannot execute MERGE on relation "%s"` + DETAIL), stock's errors for non-updatable columns/views; EXPLAIN and RETURNING old/new through views. (114 regress errors "MERGE on views is not supported yet".)
 - done when: the MERGE sections of updatable_views.sql, merge.sql and triggers.sql match stock.
+
+### P1-117 DROP … CASCADE notice lists match stock
+- status: todo
+- deps: P1-78
+- owns: crates/catalog (find_dependent_objects), crates/query (typecmds::perform_deletion reporting)
+- do: DROP SCHEMA/TABLE … CASCADE sometimes lists extra "drop cascades to column …" (and possibly other sub-object) lines that stock folds into their owning object (stock reports only objects not already covered by an owning object being dropped — `reportDependentObjects` with DEPFLAG_SUBOBJECT / object_address_present_add_flags); audit and match stock across the existing DROP tests plus stats objects and policies on columns.
+- done when: DROP … CASCADE NOTICE/DETAIL text matches stock across the suite's cascades.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -995,6 +1002,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-115 slice 1: CREATE/ALTER/DROP STATISTICS (rows/deps identical, COMMENT, DROP OWNED/REASSIGN, pg_describe/identify_object), pg_get_statisticsobjdef*, \d/\d+/\dX; pg_restore/clear_relation_stats, pg_restore/clear_attribute_stats (stock validation WARNINGs, MAINTAIN), pg_clear_extended_stats; anyarray output → pg_stats reads stored stats. `stats_ddl`, `stats_psql`, `stats_import` (upstream minus pg_locks/ANALYZE) 0 diffs. Seen: DROP SCHEMA CASCADE prints extra "drop cascades to column …" lines vs stock (→ P1-117).
 - P4-2 GiST slice 1 (`storage::gist`, `types::gist`): stock page format, sorted build byte-identical to stock (point, int4range, composite), insert build with stock split logic, scans + KNN in stock order; opclasses box/point/polygon/circle/range/multirange/inet/tsvector/tsquery/gist_trgm_ops (siglen); CREATE INDEX USING gist (fillfactor, buffering, INCLUDE), index/bitmap/KNN scans with gistcostestimate; EXCLUDE USING gist and PK/UNIQUE WITHOUT OVERLAPS (catalog rows + conflict checks like stock). Every GiST case in create_index/rangetypes/multirangetypes/inet/tsearch matches. Also: unlogged GIN/GiST init forks, areasel 0.005, pg_get_indexdef option quoting, index exprs folded before matching. `gist` + `exclude` stock tests 0 diffs.
 - P1-114: tid type (I/O, comparisons, bttidcmp, hash, ORDER BY ctid), Tid Scan / Tid Range Scan with stock costs + selectivity, CURRENT OF as TID scan, enable_tidscan; all reg* types (regproc … regdatabase) input/output with stock errors + to_reg*() + to_regtypemod; format_type typmods; pg_*_is_visible; pg_get_function_result/arguments/identity_arguments/functiondef/arg_default/sqlbody → psql \df \df+ \sf match. `tid_reg` (219 stmts) + `functions_psql` tests 0 diffs; regproc.sql matches.
 - P1-113: ALTER DEFAULT PRIVILEGES (all object kinds, FOR ROLE/IN SCHEMA, applied at CREATE; DROP OWNED/SCHEMA CASCADE/DROP ROLE details; \ddp) in `catalog/defacl.rs` + grantcmds; LOCK TABLE (modes, perms, ONLY/children, views recursive, xact-block check; locks tracked per xact in `pg_locks` via pg_lock_status, never wait) in `lockcmds.rs`; CLUSTER / REPACK / VACUUM FULL via the ALTER TABLE rewrite (`cluster.rs`: new relfilenode + TOAST, indexes rebuilt, stats, indisclustered, partitioned, CLUSTER;). 4 new stock tests 0 diffs.
