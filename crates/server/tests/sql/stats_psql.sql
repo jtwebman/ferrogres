@@ -25,3 +25,13 @@ CREATE STATISTICS stx.t_stats ON x, y FROM stx.t;
 SET search_path = stx, public;
 \dX
 \d t
+
+-- LIKE ... INCLUDING STATISTICS and rebuilt statistics objects
+CREATE TABLE stx_p1 (a int, b int, c text);
+CREATE STATISTICS stx_p1_s1 (ndistinct, dependencies) ON a, b FROM stx_p1;
+CREATE STATISTICS stx_p1_s2 ON (a+b), c FROM stx_p1;
+CREATE TABLE stx_p2 (LIKE stx_p1 INCLUDING STATISTICS);
+\d stx_p2
+ALTER TABLE stx_p1 ALTER COLUMN a TYPE bigint;
+\d stx_p1
+DROP TABLE stx_p1, stx_p2;

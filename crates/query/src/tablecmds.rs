@@ -389,6 +389,8 @@ enum Work<'a> {
         /// INHERIT (ADD CONSTRAINT refuses).
         set: bool,
     },
+    /// ALTER TYPE creates a statistics object again.
+    ReAddStatistics(crate::statscmds::Rebuild),
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
         attnum: i16,
@@ -508,6 +510,8 @@ struct Altered<'a> {
     gen_attnums: Vec<i16>,
     /// SET TABLESPACE: moved in phase 3.
     new_tablespace: Option<Oid>,
+    /// Statistics objects ALTER COLUMN TYPE drops and creates again.
+    stats_rebuild: Vec<crate::statscmds::Rebuild>,
 }
 
 /// `alter_table_type_to_string`.
@@ -1225,6 +1229,7 @@ fn alter_table_rec(
         gen_rewrite: false,
         gen_attnums: Vec::new(),
         new_tablespace,
+        stats_rebuild: Vec::new(),
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -1241,6 +1246,24 @@ fn alter_table_rec(
                 tab.cur = tab.cur.drop_not_null(ctx.xact, relid, attnum, true)?;
                 ctx.xact.command_counter_increment()?;
                 passes[OLD_CONSTR].push(Work::ReAddNotNull { attnum, name });
+            }
+            // the statistics objects are dropped now and made again
+            if !tab.stats_rebuild.is_empty() {
+                let cur = copy(&tab.cur);
+                let ccx = Cx {
+                    cat: &cur,
+                    sp: cx.sp,
+                    sql: cx.sql,
+                    dt: cx.dt,
+                    params: cx.params,
+                    warnings: Default::default(),
+                };
+                tab.cur =
+                    crate::statscmds::drop_for_rebuild(&ccx, ctx, &tab.stats_rebuild, notices)?;
+                ctx.xact.command_counter_increment()?;
+                for r in tab.stats_rebuild.drain(..) {
+                    passes[MISC].push(Work::ReAddStatistics(r));
+                }
             }
         }
     }
@@ -1812,6 +1835,20 @@ fn exec_cmd<'a>(
         Work::ReAddNotNull { attnum, name } => {
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
         }
+        Work::ReAddStatistics(r) => {
+            let cur = copy(&tab.cur);
+            let ccx = Cx {
+                cat: &cur,
+                sp: cx.sp,
+                sql: cx.sql,
+                dt: cx.dt,
+                params: cx.params,
+                warnings: Default::default(),
+            };
+            if let Some(n) = crate::statscmds::recreate(&ccx, ctx, &r, notices)? {
+                tab.cur = n;
+            }
+        }
         Work::Default { col, raw } => {
             let attnum = find(&tab.cur, col)?;
             if let Some(a) = tab.cur.attribute(relid, attnum)
@@ -2269,6 +2306,13 @@ fn exec_cmd<'a>(
                 ));
             }
             // RememberAllDependentForRebuilding
+            crate::statscmds::remember_for_rebuild(
+                ctx,
+                &tab.cur,
+                relid,
+                attnum,
+                &mut tab.stats_rebuild,
+            )?;
             if let Some(c) = tab.cur.not_null_constraint(relid, attnum) {
                 readd.push((attnum, c.conname.clone()));
             }

@@ -197,3 +197,31 @@ SELECT stxname FROM pg_statistic_ext WHERE stxname = 'stx_o_s';
 DROP ROLE stx_own1;
 DROP ROLE stx_own2;
 DROP TABLE stx_o;
+
+-- CREATE TABLE ... LIKE ... INCLUDING STATISTICS, and statistics objects
+-- rebuilt by ALTER COLUMN TYPE
+CREATE TABLE stx_l1 (a int, b int, c text);
+CREATE STATISTICS stx_l1_s1 (ndistinct, dependencies) ON a, b FROM stx_l1;
+CREATE STATISTICS stx_l1_s2 ON (a+b), c FROM stx_l1;
+COMMENT ON STATISTICS stx_l1_s2 IS 'two';
+CREATE TABLE stx_l2 (LIKE stx_l1 INCLUDING STATISTICS);
+CREATE TABLE stx_l3 (LIKE stx_l1 INCLUDING ALL);
+CREATE TABLE stx_l4 (LIKE stx_l1);
+SELECT stxrelid::regclass, stxname, stxkeys, stxkind, stxexprs,
+       obj_description(oid, 'pg_statistic_ext') FROM pg_statistic_ext
+  WHERE stxrelid::regclass::text LIKE 'stx_l%' ORDER BY 1, 2;
+ALTER TABLE stx_l1 ALTER COLUMN a TYPE bigint;
+ALTER TABLE stx_l1 ALTER COLUMN c TYPE varchar;
+SELECT stxrelid::regclass, stxname, stxkeys, stxkind, stxexprs,
+       obj_description(oid, 'pg_statistic_ext'), pg_get_statisticsobjdef(oid)
+  FROM pg_statistic_ext WHERE stxrelid = 'stx_l1'::regclass ORDER BY 1, 2;
+CREATE TABLE stx_l5 (LIKE stx_l1 INCLUDING STATISTICS INCLUDING COMMENTS, x int);
+SELECT stxname, pg_get_statisticsobjdef(oid), obj_description(oid, 'pg_statistic_ext')
+  FROM pg_statistic_ext WHERE stxrelid = 'stx_l5'::regclass ORDER BY 1;
+CREATE TABLE stx_l6 (LIKE stx_l1 INCLUDING STATISTICS) PARTITION BY RANGE (a);
+SELECT stxname FROM pg_statistic_ext WHERE stxrelid = 'stx_l6'::regclass ORDER BY 1;
+ALTER TABLE stx_l1 DROP COLUMN c;
+ALTER TABLE stx_l1 ALTER COLUMN b TYPE bigint;
+SELECT stxname, stxkeys, stxkind, pg_get_statisticsobjdef(oid)
+  FROM pg_statistic_ext WHERE stxrelid = 'stx_l1'::regclass ORDER BY 1;
+DROP TABLE stx_l1, stx_l2, stx_l3, stx_l4, stx_l5, stx_l6;

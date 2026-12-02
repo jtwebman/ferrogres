@@ -7,19 +7,20 @@
 //! Defaults are copied straight into the new column (stock adds them with
 //! ALTER TABLE right after the table; the result is the same); generation
 //! expressions are stored after the table exists ([`crate::generated`]).
-//! Not here: extended statistics (they don't exist yet), and
-//! STORAGE/COMPRESSION (no column can differ from its type's default yet).
+//! Not here: STORAGE/COMPRESSION (no column can differ from its type's default yet).
 
 use crate::QueryCtx;
 use crate::analyze::Cx;
 use crate::nodes::out::node_to_string;
 use crate::nodes::read::{string_to_list, string_to_node};
-use catalog::{ACL_SELECT, ACL_USAGE, CatalogSnapshot, ColumnDef, NewCheck, PgIndex};
+use catalog::{
+    ACL_SELECT, ACL_USAGE, CatalogSnapshot, ColumnDef, NewCheck, PG_STATISTIC_EXT, PgIndex,
+};
 use errors::{PgError, Result, error, sqlstate};
 use parser::ast::{
     self, CREATE_TABLE_LIKE_COMMENTS, CREATE_TABLE_LIKE_CONSTRAINTS, CREATE_TABLE_LIKE_DEFAULTS,
-    CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES, ObjectType,
-    SortByDir, SortByNulls, TableLikeClause,
+    CREATE_TABLE_LIKE_GENERATED, CREATE_TABLE_LIKE_IDENTITY, CREATE_TABLE_LIKE_INDEXES,
+    CREATE_TABLE_LIKE_STATISTICS, ObjectType, SortByDir, SortByNulls, TableLikeClause,
 };
 use storage::Oid;
 
@@ -340,7 +341,82 @@ pub(crate) fn expand(
             ctx.xact.command_counter_increment()?;
         }
     }
+    if opts & CREATE_TABLE_LIKE_STATISTICS != 0 {
+        for st in snap
+            .statexts_of(src)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let mut stmt = clone_statistics(&snap, &st, new, &map, &new_rv)?;
+            if opts & CREATE_TABLE_LIKE_COMMENTS != 0 {
+                stmt.0.stxcomment = snap.get_comment(ctx.xact, PG_STATISTIC_EXT, st.oid, 0)?;
+            }
+            let pcx = sub(cx, &snap);
+            let made = crate::statscmds::create_statistics_as(
+                &pcx,
+                ctx,
+                &stmt.0,
+                notices,
+                Some(stmt.1),
+                None,
+            )?;
+            if let Some(n) = made {
+                snap = n;
+            }
+            ctx.xact.command_counter_increment()?;
+        }
+    }
     Ok(snap)
+}
+
+/// `generateClonedExtStatsStmt`: a CREATE STATISTICS of `st` on the new
+/// table, with the expressions already mapped to its columns.
+fn clone_statistics(
+    snap: &CatalogSnapshot,
+    st: &catalog::PgStatisticExt,
+    new: Oid,
+    map: &[i16],
+    new_rv: &ast::RangeVar,
+) -> Result<(ast::CreateStatsStmt, Vec<Option<crate::nodes::Expr>>)> {
+    let mut stat_types = Vec::new();
+    for k in &st.stxkind {
+        match k {
+            b'd' => stat_types.push("ndistinct".to_string()),
+            b'f' => stat_types.push("dependencies".to_string()),
+            b'm' => stat_types.push("mcv".to_string()),
+            _ => {}
+        }
+    }
+    let mut exprs = Vec::new();
+    let mut cooked = Vec::new();
+    for &k in &st.stxkeys {
+        let name = snap
+            .attribute(new, map[k as usize - 1])
+            .map(|a| a.attname.clone());
+        exprs.push(ast::StatsElem { name, expr: None });
+        cooked.push(None);
+    }
+    if let Some(s) = &st.stxexprs {
+        for mut e in string_to_list(s)? {
+            crate::inherit::map_attnos(&mut e, map);
+            exprs.push(ast::StatsElem {
+                name: None,
+                expr: None,
+            });
+            cooked.push(Some(e));
+        }
+    }
+    let stmt = ast::CreateStatsStmt {
+        defnames: Vec::new(),
+        stat_types,
+        exprs,
+        relations: vec![ast::TableRef::RangeVar(new_rv.clone())],
+        stxcomment: None,
+        transformed: true,
+        if_not_exists: false,
+    };
+    Ok((stmt, cooked))
 }
 
 /// The comments of the copied columns and NOT NULL constraints (stock's
