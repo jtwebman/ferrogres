@@ -17,6 +17,30 @@ impl ParseState<'_> {
         mut agg: Aggref,
         fc: &ast::FuncCall,
     ) -> Result<Expr> {
+        if agg.aggkind != b'n' {
+            // An ordered-set aggregate: direct arguments, then one sorted
+            // aggregated argument per WITHIN GROUP key.
+            let mut args = std::mem::take(&mut agg.args);
+            let tail = args.split_off(args.len() - fc.agg_order.len());
+            agg.aggdirectargs = args.into_iter().map(|t| t.expr).collect();
+            let mut tlist: Vec<TargetEntry> = Vec::new();
+            let mut torder = Vec::new();
+            for (i, (t, sb)) in tail.into_iter().zip(&fc.agg_order).enumerate() {
+                tlist.push(TargetEntry {
+                    resno: i as i16 + 1,
+                    ..t
+                });
+                self.add_target_to_sort_list(i, &mut torder, &mut tlist, sb)?;
+            }
+            agg.aggargtypes = (agg.aggdirectargs.iter())
+                .chain(tlist.iter().map(|t| &t.expr))
+                .map(Expr::typ)
+                .collect();
+            agg.args = tlist;
+            agg.aggorder = torder;
+            self.check_agglevels_and_constraints(&mut agg)?;
+            return Ok(Expr::Aggref(Box::new(agg)));
+        }
         let mut tlist = std::mem::take(&mut agg.args);
         let torder = self.transform_sort_clause(&fc.agg_order, &mut tlist, true)?;
         let mut tdistinct = Vec::new();
@@ -690,6 +714,7 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
             .map(|g| &g.1)
             .collect(),
         func_grouped: Vec::new(),
+        in_direct: false,
     };
     for t in &q.target_list {
         c.check(&t.expr, 0)?;
@@ -906,6 +931,8 @@ struct Check<'a> {
     non_var: bool,
     /// Range table entries proven functionally dependent on the grouping.
     func_grouped: Vec<usize>,
+    /// Inside an ordered-set aggregate's direct arguments.
+    in_direct: bool,
 }
 
 impl Check<'_> {
@@ -914,7 +941,17 @@ impl Check<'_> {
     /// `e` is `depth` query levels below the grouped query.
     fn check(&mut self, e: &Expr, depth: u32) -> Result<()> {
         match e {
-            Expr::Aggref(a) if a.agglevelsup >= depth => return Ok(()),
+            Expr::Aggref(a) if a.agglevelsup == depth => {
+                // Direct arguments are evaluated per group.
+                let save = std::mem::replace(&mut self.in_direct, true);
+                let r = a
+                    .aggdirectargs
+                    .iter()
+                    .try_for_each(|d| self.check(d, depth));
+                self.in_direct = save;
+                return r;
+            }
+            Expr::Aggref(a) if a.agglevelsup > depth => return Ok(()),
             Expr::GroupingFunc(g) if g.agglevelsup >= depth => return Ok(()),
             _ if self.non_var && self.is_group(e, depth) => return Ok(()),
             Expr::Const(_) | Expr::Param(_) => return Ok(()),
@@ -982,12 +1019,20 @@ impl Check<'_> {
             _ => "tableoid",
         };
         let e = if depth == 0 {
-            error!(
+            let e = error!(
                 sqlstate::GROUPING_ERROR,
                 "column \"%s.%s\" must appear in the GROUP BY clause or be used in an aggregate function",
                 &rte.eref.aliasname,
                 attname
-            )
+            );
+            if self.in_direct {
+                e.detail(
+                    "Direct arguments of an ordered-set aggregate must use only grouped columns.",
+                    vec![],
+                )
+            } else {
+                e
+            }
         } else {
             error!(
                 sqlstate::GROUPING_ERROR,

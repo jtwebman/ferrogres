@@ -221,6 +221,49 @@ fn walk(cat: &CatalogSnapshot, e: &mut Expr) -> State {
                 ..State::leaf(te.expr.collation())
             });
         }
+    } else if let Expr::Aggref(a) = e
+        && a.aggkind != b'n'
+    {
+        // assign_ordered_set_collations / assign_hypothetical_collations
+        let merge = a.args.len() == 1 && cat.proc(a.aggfnoid).is_some_and(|p| p.provariadic == 0);
+        let extra = a.aggdirectargs.len().saturating_sub(a.args.len());
+        for (i, d) in a.aggdirectargs.iter_mut().enumerate() {
+            if a.aggkind == b'o' || i < extra {
+                loc.merge(walk(cat, d));
+            }
+        }
+        for (i, t) in a.args.iter_mut().enumerate() {
+            let mut st = walk(cat, &mut t.expr);
+            if a.aggkind == b'h'
+                && let Some(h) = a.aggdirectargs.get_mut(extra + i)
+            {
+                let mut pair = walk(cat, h);
+                pair.merge(st);
+                if pair.collation != 0
+                    && pair.strength != Strength::Conflict
+                    && pair.collation != t.expr.collation()
+                {
+                    let arg = t.expr.clone();
+                    t.expr = Expr::Relabel(RelabelType {
+                        resulttype: arg.typ(),
+                        resulttypmod: arg.typmod(),
+                        resultcollid: pair.collation,
+                        relabelformat: parser::ast::CoercionForm::ImplicitCast,
+                        location: Loc(-1),
+                        arg: Box::new(arg),
+                    });
+                }
+                st = pair;
+            }
+            if merge {
+                loc.merge(st);
+            } else {
+                loc.err = loc.err.or(st.err);
+            }
+        }
+        if let Some(f) = &mut a.aggfilter {
+            walk(cat, f);
+        }
     } else if let Expr::Aggref(a) = e {
         // assign_aggregate_collations: junk (ORDER BY) entries on their own.
         for t in &mut a.args {

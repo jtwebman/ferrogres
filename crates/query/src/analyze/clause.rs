@@ -786,7 +786,7 @@ impl ParseState<'_> {
     }
 
     /// `addTargetToSortList`.
-    fn add_target_to_sort_list(
+    pub(super) fn add_target_to_sort_list(
         &self,
         i: usize,
         sortlist: &mut Vec<SortGroupClause>,

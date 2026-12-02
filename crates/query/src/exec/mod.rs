@@ -589,6 +589,26 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 Some(s) => Some(agg::SetsRun::new(cat, s, group.len())?),
                 None => None,
             };
+            // Direct arguments read the group key columns (NULL where a
+            // grouping set leaves them out), not the ungrouped inputs.
+            let mut input_plan = &**child;
+            while let Plan::Sort { child, .. } = input_plan {
+                input_plan = child;
+            }
+            let aggs: Vec<crate::nodes::Aggref> = match input_plan {
+                Plan::Result { tlist, .. } if aggs.iter().any(|a| !a.aggdirectargs.is_empty()) => {
+                    let keys = &tlist[..group.len().min(tlist.len())];
+                    let mut aggs = aggs.clone();
+                    for a in &mut aggs {
+                        for d in &mut a.aggdirectargs {
+                            agg::group_refs(d, keys);
+                        }
+                    }
+                    aggs
+                }
+                _ => aggs.clone(),
+            };
+            let aggs = &aggs;
             Node::Agg(Box::new(agg::AggNode {
                 child: init(cx, child)?,
                 group: match (&hash, &sets) {
