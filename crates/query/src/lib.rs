@@ -109,6 +109,7 @@ pub mod preparecmds;
 pub(crate) mod rewrite;
 mod ri_triggers;
 mod rolecmds;
+mod rulecmds;
 pub mod ruleutils;
 mod schemacmds;
 mod seqcmds;
@@ -364,6 +365,19 @@ pub struct Prepared {
     /// The error constant folding raised, for [`prepare_for_bind`]'s
     /// caller to report at Bind (`plan` is then of the unfolded query).
     plan_error: Option<PgError>,
+    /// The other statements rules made of this one.
+    rules: RuleStmts,
+}
+
+/// What rules made of a statement besides `query` (`QueryRewrite`'s
+/// list): the statements to run before and after it, and whether it runs
+/// at all (no: no statement sets the tag, which is then the original
+/// command's with no rows).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuleStmts {
+    before: Vec<(Query, plan::Planned)>,
+    after: Vec<(Query, plan::Planned)>,
+    skip_main: Option<CmdType>,
 }
 
 impl Prepared {
@@ -462,29 +476,52 @@ pub(crate) fn prepare_full(
         params: pp.map(|p| p as &dyn analyze::ParamHooks),
         warnings: Default::default(),
     };
-    let mut query = analyze::analyze(&cx, &stmt.stmt)?;
+    let query = analyze::analyze(&cx, &stmt.stmt)?;
     if let Some(pp) = pp {
         pp.check(&cx, &query)?;
     }
     let warnings = cx.take_warnings();
     let mut perms = aclchk::collect(ctx.catalog, &query, Some(&stmt.stmt));
-    rewrite::rewrite(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
-    inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
-    aclchk::collect_funcs(&query, &mut perms);
-    let mut folded = query.clone();
-    let mut plan_error = None;
-    let folded_ok = match bound {
-        Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
-        None => plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded),
-    };
-    match folded_ok {
-        Ok(()) => query = folded,
-        Err(e) if defer => plan_error = Some(e),
-        Err(e) => return Err(e),
-    }
+    let orig_cmd = query.command_type;
+    let (queries, tag) = rewrite::query_rewrite(ctx.catalog, ctx.search_path, ctx.dt, query)?;
     let env = plan::indxpath::Env::from_guc(ctx.xact.cluster(), &ctx.guc.guc());
-    let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
+    let mut plan_error = None;
+    let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
+        inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
+        aclchk::collect_funcs(&query, &mut perms);
+        let mut folded = query.clone();
+        let folded_ok = match bound {
+            Some(b) => plan::clauses::fold_query_bound(&copy::bare_cx(ctx), &mut folded, b),
+            None => plan::clauses::fold_query(&copy::bare_cx(ctx), &mut folded),
+        };
+        match folded_ok {
+            Ok(()) => query = folded,
+            Err(e) if defer => plan_error = plan_error.take().or(Some(e)),
+            Err(e) => return Err(e),
+        }
+        let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
+        Ok((query, plan))
+    };
+    let mut rules = RuleStmts::default();
+    let mut main = None;
+    for (i, q) in queries.into_iter().enumerate() {
+        let planned = plan_one(q)?;
+        match tag {
+            Some(t) if t == i => main = Some(planned),
+            _ if main.is_none() => rules.before.push(planned),
+            _ => rules.after.push(planned),
+        }
+    }
+    let (query, plan) = match main {
+        Some(m) => m,
+        None => {
+            rules.skip_main = Some(orig_cmd);
+            plan_one(analyze::empty_query(CmdType::Select))?
+        }
+    };
+    let none = rules.skip_main.is_some();
     let tl = match query.command_type {
+        _ if none => None,
         CmdType::Select => Some(&query.target_list),
         _ if !query.returning_list.is_empty() => Some(&query.returning_list),
         _ => None,
@@ -515,6 +552,7 @@ pub(crate) fn prepare_full(
         columns,
         notices: RefCell::new(warnings),
         plan_error,
+        rules,
     })
 }
 
@@ -636,20 +674,102 @@ pub fn execute_params(
     sink: &mut dyn FnMut(Vec<Option<String>>, Vec<PgError>) -> Result<()>,
 ) -> Result<(String, Vec<PgError>)> {
     aclchk::check(ctx, &p.perms)?;
-    let mut cx = exec_cx(p, ctx);
-    cx.ext_params = ext.to_vec();
+    // PortalRunMulti: the rules' statements around the main one, each
+    // after a CommandCounterIncrement.
+    let mut snap = ctx.snapshot.clone();
+    let mut started = false;
+    let mut pending = Vec::new();
+    for (q, planned) in &p.rules.before {
+        pending.extend(run_rule_stmt(
+            ctx,
+            ext,
+            &mut snap,
+            &mut started,
+            q,
+            planned,
+        )?);
+    }
+    if let Some(cmd) = p.rules.skip_main {
+        for (q, planned) in &p.rules.after {
+            pending.extend(run_rule_stmt(
+                ctx,
+                ext,
+                &mut snap,
+                &mut started,
+                q,
+                planned,
+            )?);
+        }
+        let tag = match cmd {
+            CmdType::Insert => "INSERT 0 0".to_string(),
+            CmdType::Update => "UPDATE 0".into(),
+            CmdType::Delete => "DELETE 0".into(),
+            CmdType::Merge => "MERGE 0".into(),
+            CmdType::Select => "SELECT 0".into(),
+        };
+        let mut n = p.notices.take();
+        n.extend(pending);
+        return Ok((tag, n));
+    }
+    if started {
+        ctx.xact.command_counter_increment()?;
+        snap.curcid = ctx.xact.command_id(false);
+    }
     let cols = p.columns.as_deref().unwrap_or_default();
     let mut first = true;
-    let count = run_datums(&cx, p, &mut |r| {
-        let out = output_row(&cx.io, cols, r)?;
-        let mut n = Vec::new();
-        if first {
-            n = p.notices.take();
-            first = false;
+    let count;
+    if !p.rules.after.is_empty() {
+        // the main statement's rows wait for the statements after it
+        let mut rows = Vec::new();
+        {
+            let mut cx = exec_cx(p, ctx);
+            cx.snapshot = &snap;
+            cx.ext_params = ext.to_vec();
+            count = run_datums(&cx, p, &mut |r| {
+                rows.push(r);
+                Ok(())
+            })?;
+            pending.extend(cx.notices.take());
         }
-        n.extend(cx.notices.take());
-        sink(out, n)
-    })?;
+        let mut started = true;
+        for (q, planned) in &p.rules.after {
+            pending.extend(run_rule_stmt(
+                ctx,
+                ext,
+                &mut snap,
+                &mut started,
+                q,
+                planned,
+            )?);
+        }
+        let io = io_cx(ctx);
+        for r in rows {
+            let out = output_row(&io, cols, r)?;
+            let mut n = Vec::new();
+            if first {
+                n = p.notices.take();
+                n.append(&mut pending);
+                first = false;
+            }
+            sink(out, n)?;
+        }
+    } else {
+        let mut cx = exec_cx(p, ctx);
+        cx.snapshot = &snap;
+        cx.ext_params = ext.to_vec();
+        count = run_datums(&cx, p, &mut |r| {
+            let out = output_row(&cx.io, cols, r)?;
+            let mut n = Vec::new();
+            if first {
+                n = p.notices.take();
+                n.append(&mut pending);
+                first = false;
+            }
+            n.extend(cx.notices.take());
+            sink(out, n)
+        })?;
+        pending.extend(cx.notices.take());
+    }
     let tag = match p.query.command_type {
         CmdType::Select => format!("SELECT {count}"),
         CmdType::Insert => format!("INSERT 0 {count}"),
@@ -658,8 +778,44 @@ pub fn execute_params(
         CmdType::Merge => format!("MERGE {count}"),
     };
     let mut n = p.notices.take();
-    n.extend(cx.notices.take());
+    n.append(&mut pending);
     Ok((tag, n))
+}
+
+/// Run one of the statements rules added (`ProcessQuery`), after a
+/// CommandCounterIncrement unless it is the first; its WARNINGs.
+fn run_rule_stmt(
+    ctx: &QueryCtx,
+    ext: &[Option<types::Datum>],
+    snap: &mut storage::Snapshot,
+    started: &mut bool,
+    q: &Query,
+    planned: &plan::Planned,
+) -> Result<Vec<PgError>> {
+    if std::mem::replace(started, true) {
+        ctx.xact.command_counter_increment()?;
+        snap.curcid = ctx.xact.command_id(false);
+    }
+    let mut cx = exec::ExecCx::new(
+        ctx.xact.cluster(),
+        ctx.xact,
+        snap,
+        io_cx(ctx),
+        ctx.cancel,
+        planned,
+    );
+    cx.xact_snapshot = ctx.xact_snapshot;
+    cx.read_only = ctx.read_only;
+    cx.ext_params = ext.to_vec();
+    if let nodes::Plan::ModifyTable { .. } = planned.plan {
+        exec::modify::run(&cx, &planned.plan)?;
+    } else if q.command_type == CmdType::Select {
+        let mut node = exec::init(&cx, &planned.plan)?;
+        while node.next(&cx)?.is_some() {
+            cx.check_cancel()?;
+        }
+    }
+    Ok(cx.notices.take())
 }
 
 /// A row in text format (printtup.c), the columns `cols`; trailing

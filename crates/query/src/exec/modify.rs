@@ -46,9 +46,6 @@ pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relhasindex && rel.oid < storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Err(cannot_write(rel, "indexes"));
     }
-    if rel.relhasrules {
-        return Err(cannot_write(rel, "rules"));
-    }
     Ok(())
 }
 

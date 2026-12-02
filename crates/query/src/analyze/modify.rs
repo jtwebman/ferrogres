@@ -296,47 +296,65 @@ impl ParseState<'_> {
         }
         Ok(list)
     }
+}
 
-    /// The UPDATE/DELETE target list: every attribute (new value or the
-    /// old one) and then `ctid`.
-    fn whole_row(
-        &self,
-        rti: usize,
-        attrs: &[PgAttribute],
-        set: Vec<(i16, Expr)>,
-    ) -> Vec<TargetEntry> {
-        let mut tl: Vec<TargetEntry> = attrs
-            .iter()
-            .map(|a| {
-                let expr = if a.attisdropped {
-                    null_const(UNKNOWN)
-                } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
-                    e.clone()
-                } else {
-                    var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
-                };
-                TargetEntry {
-                    expr,
-                    resno: a.attnum,
-                    resname: Some(a.attname.clone()),
-                    ressortgroupref: 0,
-                    resorigtbl: 0,
-                    resorigcol: 0,
-                    resjunk: false,
-                }
-            })
-            .collect();
-        tl.push(TargetEntry {
-            expr: var(rti, -1, TID, -1, 0),
-            resno: tl.len() as i16 + 1,
-            resname: Some("ctid".into()),
+/// The UPDATE/DELETE target list the executor runs (`rewriteTargetListIU`
+/// + `preprocess_targetlist`): every column, `set`'s new values, then
+/// the row's ctid.
+pub(crate) fn whole_row(
+    rti: usize,
+    attrs: &[PgAttribute],
+    set: Vec<(i16, Expr)>,
+) -> Vec<TargetEntry> {
+    let mut tl: Vec<TargetEntry> = attrs
+        .iter()
+        .map(|a| {
+            let expr = if a.attisdropped {
+                null_const(UNKNOWN)
+            } else if let Some((_, e)) = set.iter().find(|s| s.0 == a.attnum) {
+                e.clone()
+            } else {
+                var(rti, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+            };
+            TargetEntry {
+                expr,
+                resno: a.attnum,
+                resname: Some(a.attname.clone()),
+                ressortgroupref: 0,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            }
+        })
+        .collect();
+    tl.push(TargetEntry {
+        expr: var(rti, -1, TID, -1, 0),
+        resno: tl.len() as i16 + 1,
+        resname: Some("ctid".into()),
+        ressortgroupref: 0,
+        resorigtbl: 0,
+        resorigcol: 0,
+        resjunk: true,
+    });
+    tl
+}
+
+/// An UPDATE's SET entries as written (a rule action's target list).
+fn set_entries(attrs: &[PgAttribute], set: Vec<(i16, Expr)>) -> Vec<TargetEntry> {
+    set.into_iter()
+        .map(|(attnum, expr)| TargetEntry {
+            expr,
+            resno: attnum,
+            resname: attrs
+                .iter()
+                .find(|a| a.attnum == attnum)
+                .map(|a| a.attname.clone()),
             ressortgroupref: 0,
             resorigtbl: 0,
             resorigcol: 0,
-            resjunk: true,
-        });
-        tl
-    }
+            resjunk: false,
+        })
+        .collect()
 }
 
 /// `get_assignment_input` (rewriteHandler.c).
@@ -499,8 +517,8 @@ fn current_of(
 }
 
 /// `transformUpdateStmt`.
-pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> Result<Query> {
-    let mut ps = ParseState::new(cx);
+pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Update);
     let target = ps.set_target_table(&stmt.relation)?;
     let rti = target.rtindex;
@@ -533,7 +551,11 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
         // Stored generated columns are recomputed on every update.
         return Err(default_not_supported(&a.attname));
     }
-    q.target_list = ps.whole_row(rti, &attrs, set);
+    q.target_list = if ps.rule_action {
+        set_entries(&attrs, set)
+    } else {
+        whole_row(rti, &attrs, set)
+    };
     q.result_relation = rti;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {
@@ -545,8 +567,8 @@ pub(crate) fn transform_update_stmt(cx: &super::Cx, stmt: &ast::UpdateStmt) -> R
 }
 
 /// `transformDeleteStmt`.
-pub(crate) fn transform_delete_stmt(cx: &super::Cx, stmt: &ast::DeleteStmt) -> Result<Query> {
-    let mut ps = ParseState::new(cx);
+pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Delete);
     let rti = ps.set_target_table(&stmt.relation)?.rtindex;
     let RteKind::Relation { relid, .. } = ps.rtable[rti - 1].kind else {
@@ -560,7 +582,9 @@ pub(crate) fn transform_delete_stmt(cx: &super::Cx, stmt: &ast::DeleteStmt) -> R
     };
     q.returning_list = ps.transform_returning(stmt.returning_clause.as_ref(), rti)?;
     let attrs = cx.cat.columns(relid).to_vec();
-    q.target_list = ps.whole_row(rti, &attrs, Vec::new());
+    if !ps.rule_action {
+        q.target_list = whole_row(rti, &attrs, Vec::new());
+    }
     q.result_relation = rti;
     q.rtable = ps.rtable;
     q.jointree = FromExpr {

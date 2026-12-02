@@ -35,6 +35,7 @@ mod jsontable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;
+pub(crate) use modify::whole_row;
 mod onconflict;
 mod relation;
 pub(crate) mod target;
@@ -599,6 +600,10 @@ pub(crate) struct ParseState<'a> {
     pub windowdefs: Vec<ast::WindowDef>,
     /// A window function call of this level was seen (`p_hasWindowFuncs`).
     pub has_window_funcs: bool,
+    /// A rule action (`transformRuleStmt`): INSERT/UPDATE/DELETE keep the
+    /// target list as written, without what the rewriter adds
+    /// (`rewriteTargetListIU`: defaults, unchanged columns, row identity).
+    pub rule_action: bool,
 }
 
 impl ParseState<'_> {
@@ -724,6 +729,7 @@ impl<'a> ParseState<'a> {
             resolve_unknowns: true,
             windowdefs: Vec::new(),
             has_window_funcs: false,
+            rule_action: false,
         }
     }
 
@@ -763,11 +769,18 @@ impl<'a> ParseState<'a> {
 
 /// `transformStmt`: analyze one statement. Only SELECT, VALUES and INSERT.
 pub fn analyze(cx: &Cx, stmt: &Stmt) -> Result<Query> {
+    analyze_in(ParseState::new(cx), stmt)
+}
+
+/// [`analyze`] in a parse state set up by the caller (a rule action's,
+/// holding OLD and NEW).
+pub(crate) fn analyze_in(ps: ParseState, stmt: &Stmt) -> Result<Query> {
+    let cx = ps.cx;
     match stmt {
-        Stmt::Select(s) => transform_select(ParseState::new(cx), s),
-        Stmt::Insert(i) => transform_insert_stmt(cx, i),
-        Stmt::Update(u) => modify::transform_update_stmt(cx, u),
-        Stmt::Delete(d) => modify::transform_delete_stmt(cx, d),
+        Stmt::Select(s) => transform_select(ps, s),
+        Stmt::Insert(i) => transform_insert_stmt(ps, i),
+        Stmt::Update(u) => modify::transform_update_stmt(ps, u),
+        Stmt::Delete(d) => modify::transform_delete_stmt(ps, d),
         Stmt::Merge(m) => merge::transform_merge_stmt(cx, m),
         Stmt::Return(r) => transform_return_stmt(ParseState::new(cx), r),
         Stmt::PLAssign(a) => transform_pl_assign_stmt(ParseState::new(cx), a),
@@ -1150,13 +1163,34 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
 }
 
 /// `transformInsertStmt`, minus ON CONFLICT.
-fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
-    let mut ps = ParseState::new(cx);
+fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Query> {
+    let cx = ps.cx;
     let mut q = empty_query(CmdType::Insert);
     let rel = &stmt.relation;
     let relid = ps.range_var_relid(rel)?;
     let relname = rel.relname.clone();
     let attrs = cx.cat.columns(relid).to_vec();
+    // A rule's OLD and NEW belong to the SELECT of INSERT ... SELECT
+    // (taken out before the target goes in).
+    let general_select = stmt.select_stmt.as_ref().is_some_and(|sel| {
+        sel.values_lists.is_empty()
+            || !sel.sort_clause.is_empty()
+            || sel.limit_count.is_some()
+            || sel.limit_offset.is_some()
+    });
+    let mut sub_rtable = None;
+    if general_select && !ps.rtable.is_empty() {
+        sub_rtable = Some((
+            std::mem::take(&mut ps.rtable),
+            std::mem::take(&mut ps.namespace),
+        ));
+    }
+    // The target is visible only to RETURNING (setTargetTable).
+    let target = ps.add_relation(rel)?;
+    let target_rti = target.rtindex;
+    if let RteKind::Relation { inh, .. } = &mut ps.rtable[target_rti - 1].kind {
+        *inh = false;
+    }
 
     let icolumns = ps.check_insert_targets(&stmt.cols, &relname, &attrs)?;
 
@@ -1216,7 +1250,15 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         }
         Some(sel) => {
             // A general SELECT becomes a subquery RTE.
-            let sub = parse_sub_analyze(&ps, sel, None, true)?;
+            let sub = match sub_rtable.take() {
+                Some((rtable, namespace)) => {
+                    let mut sub = ParseState::child(&ps);
+                    sub.rtable = rtable;
+                    sub.namespace = namespace;
+                    transform_select(sub, sel)?
+                }
+                None => parse_sub_analyze(&ps, sel, None, true)?,
+            };
             let mut colnames = Vec::new();
             let mut vars = Vec::new();
             for (i, te) in sub.target_list.iter().filter(|t| !t.resjunk).enumerate() {
@@ -1251,13 +1293,6 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
             ps.transform_insert_row(vars, &stmt.cols, &icolumns, &attrs, false)?
         }
     };
-    // The target is visible only to RETURNING.
-    let target = ps.add_relation(rel)?;
-    let target_rti = target.rtindex;
-    // setTargetTable(..., inh = false)
-    if let RteKind::Relation { inh, .. } = &mut ps.rtable[target_rti - 1].kind {
-        *inh = false;
-    }
     ps.namespace = vec![target.clone()];
     q.result_relation = target_rti;
     if let Some(oc) = &stmt.on_conflict_clause {
@@ -1300,9 +1335,21 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         quals: None,
     };
     collate::try_assign_query_collations(cx, &mut q)?;
-    identity::apply_insert(cx.cat, &mut q, &attrs, stmt.override_)?;
-    // rewriteTargetListIU: defaults for the columns not given, and the
-    // target list in attribute order.
+    if !ps.rule_action {
+        complete_insert(cx, &mut q, &attrs)?;
+    }
+    Ok(q)
+}
+
+/// `rewriteTargetListIU` for INSERT: identity columns, defaults for the
+/// columns not given, and the target list in attribute order.
+pub(crate) fn complete_insert(
+    cx: &Cx,
+    q: &mut Query,
+    attrs: &[catalog::PgAttribute],
+) -> Result<()> {
+    let ov = q.override_;
+    identity::apply_insert(cx.cat, q, attrs, ov)?;
     for a in attrs.iter().filter(|a| !a.attisdropped) {
         if !q.target_list.iter().any(|t| t.resno == a.attnum)
             && let Some(e) = cx.column_default_or_domain_null(a)?
@@ -1319,7 +1366,7 @@ fn transform_insert_stmt(cx: &Cx, stmt: &ast::InsertStmt) -> Result<Query> {
         }
     }
     q.target_list.sort_by_key(|t| t.resno);
-    Ok(q)
+    Ok(())
 }
 
 impl ParseState<'_> {

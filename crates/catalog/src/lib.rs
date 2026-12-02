@@ -77,6 +77,7 @@ pub use tsearch::{PG_TS_CONFIG, PG_TS_CONFIG_MAP, PG_TS_DICT, PG_TS_PARSER, PG_T
 pub use typecmds::basetype::BaseTypeDef;
 pub use typecmds::domain::DomainDef;
 pub use typecmds::{DropPlan, ObjAddr, RangeDef};
+pub use view::NewRule;
 
 use errors::{Result, error, sqlstate};
 use std::collections::HashMap;

@@ -332,6 +332,11 @@ enum Work<'a> {
         fires: u8,
         skip_system: bool,
     },
+    /// ENABLE/DISABLE RULE: `ev_enabled` `fires`.
+    Rule {
+        name: &'a str,
+        fires: u8,
+    },
     /// ATTACH PARTITION (`true`) or DETACH PARTITION.
     Partition(&'a ast::PartitionCmd, bool),
 }
@@ -385,6 +390,10 @@ fn cmd_name(t: T) -> &'static str {
         T::DisableTrigAll => "DISABLE TRIGGER ALL",
         T::EnableTrigUser => "ENABLE TRIGGER USER",
         T::DisableTrigUser => "DISABLE TRIGGER USER",
+        T::EnableRule => "ENABLE RULE",
+        T::EnableAlwaysRule => "ENABLE ALWAYS RULE",
+        T::EnableReplicaRule => "ENABLE REPLICA RULE",
+        T::DisableRule => "DISABLE RULE",
         _ => "ALTER TABLE",
     }
 }
@@ -509,6 +518,10 @@ fn alter_table_rec(
                         | T::DisableTrigAll
                         | T::EnableTrigUser
                         | T::DisableTrigUser
+                        | T::EnableRule
+                        | T::EnableAlwaysRule
+                        | T::EnableReplicaRule
+                        | T::DisableRule
                 )
                 || (cmd.subtype == T::AddConstraint
                     && matches!(&cmd.def, Some(Node::Constraint(c))
@@ -746,6 +759,15 @@ fn alter_table_rec(
                         skip_system,
                     },
                 )
+            }
+            T::EnableRule | T::EnableAlwaysRule | T::EnableReplicaRule | T::DisableRule => {
+                let fires = match cmd.subtype {
+                    T::EnableRule => b'O',
+                    T::EnableAlwaysRule => b'A',
+                    T::EnableReplicaRule => b'R',
+                    _ => b'D',
+                };
+                (MISC, Work::Rule { name: col, fires })
             }
             _ => return Err(not_supported("this ALTER TABLE subcommand")),
         };
@@ -1545,6 +1567,9 @@ fn exec_cmd<'a>(
             tab.cur =
                 crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
         }
+        Work::Rule { name, fires } => {
+            tab.cur = crate::rulecmds::enable_disable_rule(&tab.cur, ctx, relid, name, fires)?;
+        }
         Work::ValidateConstraint(name) => {
             tab.cur = crate::constraints::validate_constraint(
                 ctx,
@@ -2237,6 +2262,7 @@ pub(crate) fn create_table_as(
         columns: None,
         notices: Default::default(),
         plan_error: None,
+        rules: Default::default(),
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let mut ecx = crate::exec_cx(&p, ctx);

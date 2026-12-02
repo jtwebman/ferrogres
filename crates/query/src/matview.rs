@@ -266,6 +266,7 @@ fn run_query(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid) -> Result<Vec<Ro
         columns: None,
         notices: Default::default(),
         plan_error: None,
+        rules: Default::default(),
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let ecx = crate::exec_cx(&p, ctx);

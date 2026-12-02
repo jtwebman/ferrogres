@@ -18,6 +18,11 @@ pub(crate) struct Out<'a> {
     /// The GROUP entries' columns that grouping sets null: (level index,
     /// its rtindex, the attnos), innermost last.
     gnull: Vec<(usize, usize, Vec<i16>)>,
+    /// Writing a rule's actions: their OLD and NEW entries aren't in FROM.
+    rule: bool,
+    /// Columns of the next query's entries read elsewhere (a NOTHING
+    /// action shares its parse state with the rule's WHERE).
+    extra_selected: Vec<(usize, i16)>,
 }
 
 impl std::ops::Deref for Out<'_> {
@@ -1145,6 +1150,11 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
         true
     };
     walk_query(q, 0, &mut mark);
+    for (rti, a) in std::mem::take(&mut s.extra_selected) {
+        if let Some(c) = selected.get_mut(rti) {
+            c.push(a);
+        }
+    }
     let write = matches!(
         q.command_type,
         CmdType::Insert | CmdType::Update | CmdType::Delete
@@ -1185,8 +1195,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
             s.push_str(" :eref ");
             alias(s, &rte.eref);
             let target = write && rti == q.result_relation;
-            let in_from =
-                !target && !leaves.contains(&rti) && !matches!(rte.kind, RteKind::Group { .. });
+            let in_from = !target
+                && !leaves.contains(&rti)
+                && !matches!(rte.kind, RteKind::Group { .. })
+                && !(s.rule && rule_placeholder(q, rti));
             match &rte.kind {
                 RteKind::Relation {
                     relid,
@@ -1485,6 +1497,59 @@ pub fn body_to_string(cat: &catalog::CatalogSnapshot, qs: &[Query]) -> errors::R
         parts.push(query_to_string(cat, q, false)?);
     }
     Ok(format!("(({}))", parts.join(" ")))
+}
+
+/// Whether entry `rti` of a rule action is its OLD or NEW placeholder.
+pub(crate) fn rule_placeholder(q: &Query, rti: usize) -> bool {
+    let named = |i: usize, n: &str| {
+        q.rtable.get(i).is_some_and(|r| {
+            r.eref.aliasname == n && r.alias.as_ref().is_some_and(|a| a.aliasname == n)
+        })
+    };
+    rti <= 2 && named(0, "old") && named(1, "new")
+}
+
+/// `nodeToString` of a rule's actions (`pg_rewrite.ev_action`); `None`
+/// is a NOTHING action, holding just `old_new` and reading what the
+/// rule's `qual` reads.
+pub fn rule_actions_to_string(
+    cat: &catalog::CatalogSnapshot,
+    actions: &[Option<Query>],
+    old_new: &[RangeTblEntry],
+    qual: Option<&Expr>,
+) -> String {
+    let mut s = Out {
+        cat: Some(cat),
+        rule: true,
+        ..Out::default()
+    };
+    list(&mut s, actions, |s, a| match a {
+        Some(q) => query(s, q, false),
+        None => {
+            let mut q = crate::analyze::empty_query(CmdType::Select);
+            q.rtable = old_new.to_vec();
+            if let Some(e) = qual {
+                walk_expr(e, 0, &mut |e, d| {
+                    if let Expr::Var(v) = e
+                        && v.varlevelsup == d
+                    {
+                        s.extra_selected.push((v.varno, v.varattno));
+                    }
+                    true
+                });
+            }
+            let start = s.s.len();
+            query(s, &q, false);
+            let head = "{QUERY :commandType 1 :querySource 0 :canSetTag true";
+            if s.s[start..].starts_with(head) {
+                s.s.replace_range(
+                    start..start + head.len(),
+                    "{QUERY :commandType 7 :querySource 0 :canSetTag false",
+                );
+            }
+        }
+    });
+    s.s
 }
 
 /// `nodeToString` of a rule's action list (`pg_rewrite.ev_action`).

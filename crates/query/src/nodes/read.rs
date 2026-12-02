@@ -10,7 +10,11 @@ use errors::{PgError, Result, error, sqlstate};
 
 /// `stringToNode` of one expression.
 pub fn string_to_node(s: &str) -> Result<Expr> {
-    let mut r = Reader { s, pos: 0 };
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
     let e = r.node()?.ok_or_else(|| r.bad())?;
     r.end()?;
     Ok(e)
@@ -18,7 +22,11 @@ pub fn string_to_node(s: &str) -> Result<Expr> {
 
 /// `stringToNode` of a list of expressions (`pg_proc.proargdefaults`).
 pub fn string_to_list(s: &str) -> Result<Vec<Expr>> {
-    let mut r = Reader { s, pos: 0 };
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
     let l = r.list(Reader::expr)?;
     r.end()?;
     Ok(l)
@@ -26,7 +34,11 @@ pub fn string_to_list(s: &str) -> Result<Vec<Expr>> {
 
 /// `stringToNode` of `pg_class.relpartbound`.
 pub fn string_to_partbound(s: &str) -> Result<PartitionBoundSpec> {
-    let mut r = Reader { s, pos: 0 };
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
     r.expect("{")?;
     r.expect("PARTITIONBOUNDSPEC")?;
     let strategy = r.field("strategy")?.bytes().next().unwrap_or(0);
@@ -77,6 +89,8 @@ pub fn string_to_partbound(s: &str) -> Result<PartitionBoundSpec> {
 struct Reader<'a> {
     s: &'a str,
     pos: usize,
+    /// The last Query read was a rule's NOTHING action (`CMD_NOTHING`).
+    nothing: bool,
 }
 
 fn coercion_form(v: i32) -> Option<CoercionForm> {
@@ -962,7 +976,11 @@ impl<'a> Reader<'a> {
 /// `stringToNode` of a SQL function's `prosqlbody`: a Query (`RETURN`),
 /// or a List holding a List of Queries (BEGIN ATOMIC).
 pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
-    let mut r = Reader { s, pos: 0 };
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
     let out = if r.peek() == Some("(") {
         r.expect("(")?;
         let l = r.list(Reader::query)?;
@@ -975,9 +993,30 @@ pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
     Ok(out)
 }
 
+/// `stringToNode` of a rule's `pg_rewrite.ev_action`: `None` for a
+/// NOTHING action.
+pub fn string_to_rule_actions(s: &str) -> Result<Vec<Option<Query>>> {
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
+    let l = r.list(|r| {
+        r.nothing = false;
+        let q = r.query()?;
+        Ok((!r.nothing).then_some(q))
+    })?;
+    r.end()?;
+    Ok(l)
+}
+
 /// `stringToNode` of `pg_rewrite.ev_action`: a List of Queries.
 pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
-    let mut r = Reader { s, pos: 0 };
+    let mut r = Reader {
+        s,
+        pos: 0,
+        nothing: false,
+    };
     let l = r.list(Reader::query)?;
     r.end()?;
     Ok(l)
@@ -1535,6 +1574,10 @@ impl Reader<'_> {
             2 => CmdType::Update,
             3 => CmdType::Insert,
             4 => CmdType::Delete,
+            7 => {
+                self.nothing = true;
+                CmdType::Select
+            }
             _ => return Err(unsupported("commandType", "1 to 4")),
         };
         let mut q = crate::analyze::empty_query(cmd);

@@ -1,30 +1,658 @@
 //! The rewriter (src/backend/rewrite/rewriteHandler.c), run on an analyzed
-//! query before planning: each view in a range table becomes a subquery
+//! query before planning. [`query_rewrite`] (`QueryRewrite`) first fires
+//! the INSERT/UPDATE/DELETE rules of the target (`RewriteQuery`,
+//! `fireRules`, `rewriteRuleAction`): a statement may become several, or
+//! none. INSERT/UPDATE/DELETE on a view without INSTEAD rules go to its
+//! base table (`rewriteTargetView`), or stay on the view when it has an
+//! INSTEAD OF trigger for the command (the old rows then come from the
+//! view's query). Then each view in a range table becomes a subquery
 //! holding its `_RETURN` rule's action (`fireRIRrules`,
-//! `ApplyRetrieveRule`), then simple SQL functions are inlined
+//! `ApplyRetrieveRule`), and simple SQL functions are inlined
 //! ([`crate::inline`]; upstream does that in the planner).
-//!
-//! INSERT/UPDATE/DELETE on a view go to its base table
-//! (`rewriteTargetView`), or stay on the view when it has an INSTEAD OF
-//! trigger for the command (the old rows then come from the view's query).
-//!
-//! Not here yet: rules other than a view's `_RETURN` (`CREATE RULE`).
 
 use crate::analyze::Cx;
+use crate::nodes::read::{level_copy, map_query_vars, map_vars};
 use crate::nodes::*;
+use crate::rulecmds::{NEW_VARNO, OLD_VARNO};
 use catalog::{CatalogSnapshot, SearchPath};
 use errors::{Result, error, sqlstate};
 use storage::Oid;
 
-/// `QueryRewrite` for one analyzed statement (in place).
+/// `QueryRewrite` for one analyzed statement that must stay one
+/// statement (in place).
 pub(crate) fn rewrite(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
     dt: &types::DateTimeConfig,
     q: &mut Query,
 ) -> Result<()> {
-    fire_rir_rules(cat, sp, q, &mut Vec::new())?;
-    crate::inline::inline_query(cat, sp, dt, q)
+    let orig = std::mem::replace(q, crate::analyze::empty_query(CmdType::Select));
+    let (mut qs, tag) = query_rewrite(cat, sp, dt, orig)?;
+    if qs.len() != 1 || tag != Some(0) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "%s is not supported yet", "a statement that rules turn into other statements here"
+        ));
+    }
+    *q = qs.pop().unwrap();
+    Ok(())
+}
+
+/// `QueryRewrite`: the queries to run for `q`, in order, and which of
+/// them sets the command tag (none: the tag is `q`'s command with no
+/// rows).
+pub(crate) fn query_rewrite(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    dt: &types::DateTimeConfig,
+    q: Query,
+) -> Result<(Vec<Query>, Option<usize>)> {
+    let orig_cmd = q.command_type;
+    let list = rewrite_query(cat, sp, q, Source::Original, &mut Vec::new())?;
+    let (mut out, mut tag, mut last_instead) = (Vec::new(), None, None);
+    for (i, (mut q, src)) in list.into_iter().enumerate() {
+        fire_rir_rules(cat, sp, &mut q, &mut Vec::new())?;
+        crate::inline::inline_query(cat, sp, dt, &mut q)?;
+        match src {
+            Source::Original => tag = Some(i),
+            Source::Instead | Source::QualInstead if q.command_type == orig_cmd => {
+                last_instead = Some(i)
+            }
+            _ => {}
+        }
+        out.push(q);
+    }
+    Ok((out, tag.or(last_instead)))
+}
+
+/// Where a rewritten query came from (`QuerySource`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Original,
+    Instead,
+    QualInstead,
+    NonInstead,
+}
+
+/// A rule of the target relation (`RewriteRule`).
+struct Rule {
+    qual: Option<Expr>,
+    /// `None`: NOTHING.
+    actions: Vec<Option<Query>>,
+    instead: bool,
+}
+
+/// `matchLocks`: the enabled rules of `relid` for `q`'s command, by
+/// name, and whether it has an ON UPDATE rule.
+fn match_locks(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    relid: Oid,
+    q: &Query,
+) -> Result<(Vec<Rule>, bool)> {
+    let ev = match q.command_type {
+        CmdType::Update => b'2',
+        CmdType::Insert => b'3',
+        CmdType::Delete => b'4',
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    let mut has_update = false;
+    for r in cat.rules(relid) {
+        has_update |= r.ev_type == b'2';
+        // session_replication_role is origin: replica-only and disabled
+        // rules don't fire
+        if r.ev_type == b'1' || matches!(r.ev_enabled, b'R' | b'D') {
+            continue;
+        }
+        if q.command_type == CmdType::Merge {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot execute MERGE on relation \"%s\"",
+                cat.rel(relid).map_or("", |r| &r.relname)
+            )
+            .detail("MERGE is not supported for relations with rules.", vec![]));
+        }
+        if r.ev_type != ev {
+            continue;
+        }
+        let mut actions = crate::nodes::read::string_to_rule_actions(&r.ev_action)?;
+        for a in actions.iter_mut().flatten() {
+            expand_whole_row_vars(cat, a, &mut Vec::new());
+            complete(cat, sp, a)?;
+        }
+        let qual = match &*r.ev_qual {
+            "<>" => None,
+            s => Some(crate::nodes::read::string_to_node(s)?),
+        };
+        out.push(Rule {
+            qual,
+            actions,
+            instead: r.is_instead,
+        });
+    }
+    Ok((out, has_update))
+}
+
+/// `RewriteQuery`: fire the INSERT/UPDATE/DELETE rules on `q` (and on the
+/// queries they make), auto-update views; the resulting queries in order.
+/// `events`: the (relation, command) pairs being rewritten, outermost
+/// first.
+fn rewrite_query(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    mut q: Query,
+    src: Source,
+    events: &mut Vec<(Oid, CmdType)>,
+) -> Result<Vec<(Query, Source)>> {
+    // data-modifying WITH queries first
+    for i in 0..q.cte_list.len() {
+        if q.cte_list[i].query.command_type == CmdType::Select {
+            continue;
+        }
+        let cq = std::mem::replace(
+            &mut q.cte_list[i].query,
+            crate::analyze::empty_query(CmdType::Select),
+        );
+        let mut stuff = rewrite_query(cat, sp, cq, Source::Original, events)?;
+        let msg = match stuff.len() {
+            1 => {
+                q.cte_list[i].query = stuff.pop().unwrap().0;
+                continue;
+            }
+            0 => "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH",
+            _ if stuff.iter().any(|s| s.1 == Source::QualInstead) => {
+                "conditional DO INSTEAD rules are not supported for data-modifying statements in WITH"
+            }
+            _ if stuff.iter().any(|s| s.1 == Source::NonInstead) => {
+                "DO ALSO rules are not supported for data-modifying statements in WITH"
+            }
+            _ => {
+                "multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH"
+            }
+        };
+        return Err(errors::PgError::new(
+            errors::Severity::Error,
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            msg,
+            vec![],
+        ));
+    }
+    let event = q.command_type;
+    let has_ctes = !q.cte_list.is_empty();
+    let mut instead = false;
+    let mut qual_product = None;
+    let mut rewritten = Vec::new();
+    if event != CmdType::Select && q.result_relation > 0 {
+        let rti = q.result_relation;
+        let RteKind::Relation { relid, relkind, .. } = q.rtable[rti - 1].kind else {
+            unreachable!("result relation is a relation")
+        };
+        let relname = cat.rel(relid).map_or("", |r| &r.relname).to_string();
+        let has_returning = !q.returning_list.is_empty();
+        let has_on_conflict = q.on_conflict.is_some();
+        let (locks, has_update) = match_locks(cat, sp, relid, &q)?;
+        let mut returning = false;
+        let mut updatable_view = false;
+        let mut products = fire_rules(
+            cat,
+            sp,
+            &q,
+            rti,
+            &locks,
+            &mut instead,
+            &mut returning,
+            &mut qual_product,
+        )?;
+        let had_products = !products.is_empty();
+        if !instead && relkind == b'v' && !view_has_instead_trigger(cat, relid, event) {
+            if qual_product.is_some() {
+                return Err(not_updatable(
+                    cat,
+                    relid,
+                    event,
+                    "Views with conditional DO INSTEAD rules are not automatically updatable.",
+                ));
+            }
+            rewrite_target_view(cat, sp, &mut q, rti)?;
+            let pt = std::mem::replace(&mut q, crate::analyze::empty_query(event));
+            if event == CmdType::Insert {
+                products.insert(0, (pt, src));
+            } else {
+                products.push((pt, src));
+            }
+            instead = true;
+            returning = true;
+            updatable_view = true;
+        }
+        if !products.is_empty() {
+            if events.contains(&(relid, event)) {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "infinite recursion detected in rules for relation \"%s\"", &relname
+                ));
+            }
+            events.push((relid, event));
+            for (pt, s) in products {
+                let r = rewrite_query(cat, sp, pt, s, events);
+                match r {
+                    Ok(r) => rewritten.extend(r),
+                    Err(e) => {
+                        events.pop();
+                        return Err(e);
+                    }
+                }
+            }
+            events.pop();
+        }
+        if (instead || qual_product.is_some()) && has_returning && !returning {
+            let (msg, hint) = match event {
+                CmdType::Insert => (
+                    "cannot perform INSERT RETURNING on relation \"%s\"",
+                    "You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.",
+                ),
+                CmdType::Update => (
+                    "cannot perform UPDATE RETURNING on relation \"%s\"",
+                    "You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.",
+                ),
+                _ => (
+                    "cannot perform DELETE RETURNING on relation \"%s\"",
+                    "You need an unconditional ON DELETE DO INSTEAD rule with a RETURNING clause.",
+                ),
+            };
+            return Err(errors::PgError::new(
+                errors::Severity::Error,
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                msg,
+                errors::args![relname.as_str()],
+            )
+            .hint(hint, vec![]));
+        }
+        if has_on_conflict && (had_products || has_update) && !updatable_view {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules"
+            ));
+        }
+    }
+    // INSERT first, UPDATE and DELETE last (so the rule actions still
+    // see the old rows)
+    if !instead {
+        let q = qual_product.unwrap_or(q);
+        if q.command_type == CmdType::Insert {
+            rewritten.insert(0, (q, src));
+        } else {
+            rewritten.push((q, src));
+        }
+    }
+    if has_ctes && rewritten.len() > 1 {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "WITH cannot be used in a query that is rewritten by rules into multiple queries"
+        ));
+    }
+    Ok(rewritten)
+}
+
+/// `fireRules`: the actions of `locks` adjusted for `q` (whose target is
+/// `rti`). Sets `instead` for an unqualified INSTEAD rule, `returning`
+/// when an action took over the RETURNING list, and `qual_product` to
+/// `q` with the negated qualifications of the qualified INSTEAD rules.
+#[allow(clippy::too_many_arguments)]
+fn fire_rules(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    q: &Query,
+    rti: usize,
+    locks: &[Rule],
+    instead: &mut bool,
+    returning: &mut bool,
+    qual_product: &mut Option<Query>,
+) -> Result<Vec<(Query, Source)>> {
+    let mut out = Vec::new();
+    for rule in locks {
+        let src = match (rule.instead, &rule.qual) {
+            (true, Some(_)) => Source::QualInstead,
+            (true, None) => {
+                *instead = true;
+                Source::Instead
+            }
+            _ => Source::NonInstead,
+        };
+        if src == Source::QualInstead && !*instead {
+            let qp = qual_product.get_or_insert_with(|| q.clone());
+            add_inverted_qual(qp, rule.qual.as_ref().unwrap(), rti);
+        }
+        for a in rule.actions.iter().flatten() {
+            let a = rewrite_rule_action(cat, sp, q, a, rule.qual.as_ref(), rti, returning)?;
+            out.push((a, src));
+        }
+    }
+    Ok(out)
+}
+
+/// Is `rti` a top-level join tree item of `q`, or read by its quals?
+fn jointree_uses(q: &Query, rti: usize) -> bool {
+    fn walk(n: &JoinNode, rti: usize) -> bool {
+        match n {
+            JoinNode::Rel(r) => *r == rti,
+            JoinNode::Join(j) => {
+                j.rtindex == rti
+                    || walk(&j.larg, rti)
+                    || walk(&j.rarg, rti)
+                    || j.quals
+                        .as_ref()
+                        .is_some_and(|e| crate::rulecmds::expr_uses(e, rti))
+            }
+        }
+    }
+    q.jointree.fromlist.iter().any(|n| walk(n, rti))
+        || (q.jointree.quals.as_ref()).is_some_and(|e| crate::rulecmds::expr_uses(e, rti))
+}
+
+/// `AddQual`: AND `qual` into `q`'s WHERE.
+fn add_qual(q: &mut Query, qual: Expr) {
+    q.jointree.quals = Some(match q.jointree.quals.take() {
+        None => qual,
+        Some(w) => Expr::Bool(BoolExpr {
+            boolop: parser::ast::BoolExprType::And,
+            args: vec![w, qual],
+            location: Loc(-1),
+        }),
+    });
+}
+
+/// `ReplaceVarsFromTargetList`: Vars of `varno` (at the level they are
+/// found) become the expression of the target entry with their attnum;
+/// those without one become `nomatch`'s (a Var of that entry, or a NULL
+/// when `None`).
+fn replace_vars_from_tlist(
+    q_or_e: &mut dyn FnMut(&mut dyn FnMut(&Var, u32) -> Option<Expr>),
+    varno: usize,
+    tl: &[TargetEntry],
+    nomatch: Option<usize>,
+) {
+    q_or_e(&mut |v, d| {
+        if v.varno != varno || v.varlevelsup != d {
+            return None;
+        }
+        if let Some(t) = tl.iter().find(|t| t.resno == v.varattno && v.varattno > 0) {
+            return Some(level_copy(&t.expr, d));
+        }
+        Some(match nomatch {
+            Some(n) => Expr::Var(Var {
+                varno: n,
+                ..v.clone()
+            }),
+            None => Expr::Const(Const {
+                consttype: v.vartype,
+                consttypmod: v.vartypmod,
+                constcollid: v.varcollid,
+                constlen: -2,
+                value: None,
+                location: Loc(-1),
+            }),
+        })
+    });
+}
+
+/// `CopyAndAddInvertedQual`: `qual IS NOT TRUE` over `q`'s own target
+/// list (NEW) and target (OLD), ANDed into its WHERE.
+fn add_inverted_qual(q: &mut Query, qual: &Expr, rti: usize) {
+    let mut qual = qual.clone();
+    map_vars(&mut qual, 0, &mut |v, d| {
+        (v.varno == OLD_VARNO && v.varlevelsup == d).then(|| {
+            Expr::Var(Var {
+                varno: rti,
+                ..v.clone()
+            })
+        })
+    });
+    if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
+        let nomatch = (q.command_type == CmdType::Update).then_some(rti);
+        let tl = q.target_list.clone();
+        replace_vars_from_tlist(&mut |f| map_vars(&mut qual, 0, f), NEW_VARNO, &tl, nomatch);
+    }
+    add_qual(
+        q,
+        Expr::BooleanTest(BooleanTest {
+            arg: Box::new(qual),
+            booltesttype: parser::ast::BoolTestType::IsNotTrue,
+            location: Loc(-1),
+        }),
+    );
+}
+
+/// Map every range table index of `q`'s own level (Vars, the join tree,
+/// the result relation, set operation leaves) through `f`; `f` gives
+/// `None` to leave one alone.
+fn map_rtindexes(q: &mut Query, f: &dyn Fn(usize) -> Option<usize>) {
+    map_query_vars(q, 0, &mut |v, d| {
+        if v.varlevelsup != d || v.varno >= SETOP_VARNO {
+            return None;
+        }
+        f(v.varno).map(|n| {
+            Expr::Var(Var {
+                varno: n,
+                ..v.clone()
+            })
+        })
+    });
+    fn join(n: &mut JoinNode, f: &dyn Fn(usize) -> Option<usize>) {
+        match n {
+            JoinNode::Rel(r) => *r = f(*r).unwrap_or(*r),
+            JoinNode::Join(j) => {
+                j.rtindex = f(j.rtindex).unwrap_or(j.rtindex);
+                join(&mut j.larg, f);
+                join(&mut j.rarg, f);
+            }
+        }
+    }
+    for n in &mut q.jointree.fromlist {
+        join(n, f);
+    }
+    if q.result_relation > 0 {
+        q.result_relation = f(q.result_relation).unwrap_or(q.result_relation);
+    }
+    if let Some(oc) = &mut q.on_conflict
+        && oc.excl_rel_index > 0
+    {
+        oc.excl_rel_index = f(oc.excl_rel_index).unwrap_or(oc.excl_rel_index);
+    }
+    for l in &mut q.lateral {
+        *l = f(*l).unwrap_or(*l);
+    }
+    fn setop(c: &mut SetOpChild, f: &dyn Fn(usize) -> Option<usize>) {
+        match c {
+            SetOpChild::Leaf(r) => *r = f(*r).unwrap_or(*r),
+            SetOpChild::Op(o) => {
+                setop(&mut o.larg, f);
+                setop(&mut o.rarg, f);
+            }
+        }
+    }
+    if let Some(op) = &mut q.set_operations {
+        setop(&mut op.larg, f);
+        setop(&mut op.rarg, f);
+    }
+}
+
+/// `rewriteRuleAction`: rule action `action` (qualification `qual`) for
+/// query `q` whose target is `rti`: `q`'s range table, join tree, WHERE
+/// and WITH merged in, OLD and NEW replaced by the target and `q`'s new
+/// values, and the RETURNING list taken over.
+fn rewrite_rule_action(
+    cat: &CatalogSnapshot,
+    sp: &SearchPath,
+    q: &Query,
+    action: &Query,
+    qual: Option<&Expr>,
+    rti: usize,
+    returning: &mut bool,
+) -> Result<Query> {
+    let mut action = action.clone();
+    let rt_length = q.rtable.len();
+    let new_varno = NEW_VARNO + rt_length;
+    let event = q.command_type;
+    let is_sub = crate::rulecmds::insert_select_rti(&action).is_some();
+    let old = OLD_VARNO + rt_length;
+    let fix = |n: usize| -> usize {
+        match n + rt_length {
+            o if o == old => rti,
+            o => o,
+        }
+    };
+    let mut qual = qual.cloned();
+    if let Some(e) = &mut qual {
+        map_vars(e, 0, &mut |v, d| {
+            (v.varlevelsup == d && v.varno < SETOP_VARNO).then(|| {
+                Expr::Var(Var {
+                    varno: fix(v.varno),
+                    ..v.clone()
+                })
+            })
+        });
+    }
+    {
+        let sub = crate::rulecmds::sub_action_mut(&mut action);
+        map_rtindexes(sub, &|n| Some(fix(n)));
+        let tail = std::mem::take(&mut sub.rtable);
+        sub.rtable = q.rtable.clone();
+        sub.rtable.extend(tail);
+        // q's join tree, without the target unless the qualifications
+        // need it and the action doesn't join it already
+        let keeporig = !jointree_uses(sub, rti)
+            && (qual
+                .as_ref()
+                .is_some_and(|e| crate::rulecmds::expr_uses(e, rti))
+                || (q.jointree.quals.as_ref()).is_some_and(|e| crate::rulecmds::expr_uses(e, rti)));
+        let mut newjoin = q.jointree.fromlist.clone();
+        if !keeporig
+            && let Some(i) = newjoin
+                .iter()
+                .position(|n| matches!(n, JoinNode::Rel(r) if *r == rti))
+        {
+            newjoin.remove(i);
+        }
+        if !newjoin.is_empty() {
+            if sub.set_operations.is_some() {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "conditional UNION/INTERSECT/EXCEPT statements are not implemented"
+                ));
+            }
+            newjoin.append(&mut sub.jointree.fromlist);
+            sub.jointree.fromlist = newjoin;
+        }
+        if !q.cte_list.is_empty() {
+            for c in &q.cte_list {
+                if sub.cte_list.iter().any(|c2| c2.ctename == c.ctename) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "WITH query name \"%s\" appears in both a rule action and the query being rewritten",
+                        c.ctename.as_str()
+                    ));
+                }
+            }
+            sub.cte_list.extend(q.cte_list.iter().cloned());
+            if is_sub
+                && q.cte_list
+                    .iter()
+                    .any(|c| c.query.command_type != CmdType::Select)
+            {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "INSERT ... SELECT rule actions are not supported for queries having data-modifying statements in WITH"
+                ));
+            }
+        }
+        if let Some(e) = qual {
+            add_qual(sub, e);
+        }
+        if let Some(e) = q.jointree.quals.clone() {
+            add_qual(sub, e);
+        }
+        if matches!(event, CmdType::Insert | CmdType::Update) {
+            let nomatch = (event == CmdType::Update).then_some(rti);
+            replace_vars_from_tlist(
+                &mut |f| map_query_vars(sub, 0, f),
+                new_varno,
+                &q.target_list,
+                nomatch,
+            );
+        }
+    }
+    if q.returning_list.is_empty() {
+        action.returning_list.clear();
+    } else if !action.returning_list.is_empty() {
+        if *returning {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot have RETURNING lists in multiple rules"
+            ));
+        }
+        *returning = true;
+        let mut ret = q.returning_list.clone();
+        let mut missing = None;
+        for t in &mut ret {
+            map_vars(&mut t.expr, 0, &mut |v, d| {
+                if v.varno != q.result_relation || v.varlevelsup != d {
+                    return None;
+                }
+                match action.returning_list.iter().find(|r| r.resno == v.varattno) {
+                    Some(r) => Some(level_copy(&r.expr, d)),
+                    None => {
+                        missing.get_or_insert(v.varattno);
+                        None
+                    }
+                }
+            });
+        }
+        if let Some(a) = missing {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "could not find replacement targetlist entry for attno %d", a as i32
+            ));
+        }
+        action.returning_list = ret;
+    }
+    complete_target_list(cat, sp, &mut action)?;
+    Ok(action)
+}
+
+/// `rewriteTargetListIU` for a rule's action (stored as written): INSERT
+/// gets defaults and attribute order, UPDATE and DELETE the whole row
+/// and its ctid.
+fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -> Result<()> {
+    let rr = q.result_relation;
+    let Some(RteKind::Relation { relid, .. }) = q.rtable.get(rr.wrapping_sub(1)).map(|r| &r.kind)
+    else {
+        return Ok(());
+    };
+    let attrs = cat.columns(*relid).to_vec();
+    match q.command_type {
+        CmdType::Insert => {
+            let cx = Cx {
+                cat,
+                sp,
+                sql: "",
+                dt: crate::exec::typeio::default_dt(),
+                params: None,
+                warnings: Default::default(),
+            };
+            crate::analyze::complete_insert(&cx, q, &attrs)?;
+        }
+        CmdType::Update => {
+            let set = (q.target_list.iter())
+                .filter(|t| !t.resjunk)
+                .map(|t| (t.resno, t.expr.clone()))
+                .collect();
+            q.target_list = crate::analyze::whole_row(rr, &attrs, set);
+        }
+        CmdType::Delete => q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new()),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `fireRIRrules`: expand the views `q` and the queries nested in it read.
@@ -35,22 +663,18 @@ fn fire_rir_rules(
     q: &mut Query,
     active: &mut Vec<Oid>,
 ) -> Result<()> {
-    // RewriteQuery's view targets, base views first.
+    // A view target left by the rewriter has INSTEAD OF triggers.
     let mut instead = false;
-    while q.result_relation > 0
+    if q.result_relation > 0
         && let RteKind::Relation {
             relkind: b'v',
             relid,
             ..
         } = q.rtable[q.result_relation - 1].kind
+        && view_has_instead_trigger(cat, relid, q.command_type)
     {
-        if view_has_instead_trigger(cat, relid, q.command_type) {
-            instead_target(cat, q);
-            instead = true;
-            break;
-        }
-        let r = q.result_relation;
-        rewrite_target_view(cat, sp, q, r)?;
+        instead_target(cat, q);
+        instead = true;
     }
     for i in 0..q.rtable.len() {
         if instead && i + 1 == q.result_relation {
@@ -64,6 +688,10 @@ fn fire_rir_rules(
                 ..
             } => {
                 let relid = *relid;
+                // a rule action's OLD/NEW that nothing reads any more
+                if i + 1 != q.result_relation && !crate::rulecmds::rte_used(q, i + 1) {
+                    continue;
+                }
                 if active.contains(&relid) {
                     return Err(error!(
                         sqlstate::INVALID_OBJECT_DEFINITION,
@@ -244,7 +872,6 @@ fn view_has_instead_trigger(cat: &CatalogSnapshot, view: Oid, cmd: CmdType) -> b
 /// new range table entry, and the old row's columns replace the ctid as
 /// the junk columns at the end of the target list.
 fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
-    use crate::nodes::read::map_query_vars;
     if q.command_type == CmdType::Insert {
         return;
     }
@@ -340,7 +967,6 @@ fn rewrite_target_view(
     q: &mut Query,
     rti: usize,
 ) -> Result<()> {
-    use crate::nodes::read::{level_copy, map_query_vars, map_vars};
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
         unreachable!("view target is a relation")
     };
