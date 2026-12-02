@@ -1065,7 +1065,11 @@ fn rewrite_target_view(
         .filter(|oc| oc.action == OnConflictKind::Update)
         .flat_map(|oc| oc.set.iter().map(|s| s.0))
         .collect();
-    for attno in assigned.iter().map(|a| a.0).chain(conflict_set.iter().copied()) {
+    for attno in assigned
+        .iter()
+        .map(|a| a.0)
+        .chain(conflict_set.iter().copied())
+    {
         let attno = &attno;
         if let Err(why) = base_col(*attno) {
             let col = vcols[*attno as usize - 1].resname.as_deref().unwrap_or("");
@@ -1297,9 +1301,10 @@ fn rewrite_target_view(
             has_wco = true;
             cascaded = true;
         }
-        let do_conflict_check = q.on_conflict.as_ref().is_some_and(|oc| {
-            matches!(oc.action, OnConflictKind::Update | OnConflictKind::Select)
-        });
+        let do_conflict_check = q
+            .on_conflict
+            .as_ref()
+            .is_some_and(|oc| matches!(oc.action, OnConflictKind::Update | OnConflictKind::Select));
         let vqual = vq.jointree.quals.as_ref().map(to_new);
         if (has_wco || do_conflict_check) && (cascaded || vqual.is_some()) {
             if do_conflict_check && vqual.is_some() {

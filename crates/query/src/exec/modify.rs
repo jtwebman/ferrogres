@@ -611,7 +611,8 @@ fn conflict_view_check(cx: &ExecCx, c: &Conflict, old: &Row, excluded: &Row) -> 
         if !e.eval(&both, cx, None)?.is_some_and(|v| v.as_bool()) {
             return Err(error!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "conflicting row is not visible through view \"%s\"", view.as_str()
+                "conflicting row is not visible through view \"%s\"",
+                view.as_str()
             ));
         }
     }

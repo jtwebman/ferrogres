@@ -749,8 +749,15 @@ fn onconflict_views() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum =
-            difftest::compare(&mut a, &mut b, &script, "onconflict_views.sql", &opts, &mut out).unwrap();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "onconflict_views.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         assert!(sum.statements > 100, "{sum:?}");
         assert_eq!(
             sum.differ,
