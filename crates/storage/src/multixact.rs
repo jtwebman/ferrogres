@@ -92,7 +92,11 @@ impl Pages {
             p[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
         let m = multi as u64;
-        set(self.page(smgr, offsets_page(m / OFFSETS_PER_PAGE)), m % OFFSETS_PER_PAGE, offset);
+        set(
+            self.page(smgr, offsets_page(m / OFFSETS_PER_PAGE)),
+            m % OFFSETS_PER_PAGE,
+            offset,
+        );
         let next = next_multi(multi) as u64;
         let mut next_offset = offset + members.len() as u64;
         if next_offset == 0 {
