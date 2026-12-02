@@ -12,8 +12,7 @@ use crate::ddl::*;
 use crate::opcmds::owner_dep;
 use crate::tablecmds::swap_in;
 use crate::{
-    CatalogSnapshot, DropPlan, PgForeignDataWrapper, PgForeignServer, PgForeignTable,
-    PgUserMapping,
+    CatalogSnapshot, DropPlan, PgForeignDataWrapper, PgForeignServer, PgForeignTable, PgUserMapping,
 };
 use errors::Result;
 use storage::{Oid, Transaction};
@@ -163,17 +162,15 @@ impl CatalogSnapshot {
 
     /// ALTER SERVER ... RENAME TO.
     pub fn server_rename(&self, x: &Transaction, id: Oid, n: &str) -> Result<CatalogSnapshot> {
-        let new = self.update::<PgForeignServer>(
-            x,
-            |r| r.oid == id,
-            |_, e| e.set("srvname", name(n)),
-        )?;
+        let new =
+            self.update::<PgForeignServer>(x, |r| r.oid == id, |_, e| e.set("srvname", name(n)))?;
         let mut rows = self.rows.clone();
         swap_in(&mut rows.foreign_server, new, |r| r.oid);
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// `CreateForeignServer`'s row and dependencies.
+    #[allow(clippy::too_many_arguments)]
     pub fn server_insert(
         &self,
         x: &Transaction,

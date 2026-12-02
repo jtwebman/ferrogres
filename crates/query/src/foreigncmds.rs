@@ -201,7 +201,11 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
             }
             let _ = c;
         }
-        let e = error!(sqlstate::SYNTAX_ERROR, "invalid option \"%s\"", name.as_str());
+        let e = error!(
+            sqlstate::SYNTAX_ERROR,
+            "invalid option \"%s\"",
+            name.as_str()
+        );
         return Err(match (has_valid, best) {
             (true, Some((_, m))) => e.hint("Perhaps you meant the option \"%s\".", args![m]),
             (true, None) => e,
@@ -212,7 +216,12 @@ pub(crate) fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Resu
 }
 
 /// Call a validator function (`OidFunctionCall2(fdwvalidator, options, catalog)`).
-fn call_validator(cat: &CatalogSnapshot, validator: Oid, options: &[String], class: Oid) -> Result<()> {
+fn call_validator(
+    cat: &CatalogSnapshot,
+    validator: Oid,
+    options: &[String],
+    class: Oid,
+) -> Result<()> {
     let Some(p) = cat.proc(validator) else {
         return Ok(());
     };
@@ -287,7 +296,10 @@ fn fdw_missing(name: &str) -> PgError {
 }
 
 fn server_missing(name: &str) -> PgError {
-    error!(sqlstate::UNDEFINED_OBJECT, "server \"%s\" does not exist", name)
+    error!(
+        sqlstate::UNDEFINED_OBJECT,
+        "server \"%s\" does not exist", name
+    )
 }
 
 fn node_name(n: &Option<Node>) -> &str {
@@ -320,7 +332,12 @@ fn mapping_user_name(cat: &CatalogSnapshot, user: Oid) -> String {
 }
 
 /// `get_rolespec_oid` (0 for PUBLIC, which the user mapping commands take).
-fn mapping_user(cat: &CatalogSnapshot, ctx: &QueryCtx, r: &RoleSpec, missing_ok: bool) -> Result<Oid> {
+fn mapping_user(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    r: &RoleSpec,
+    missing_ok: bool,
+) -> Result<Oid> {
     if r.roletype == RoleSpecType::Public {
         return Ok(0);
     }
@@ -344,7 +361,10 @@ fn server_usage(ctx: &QueryCtx, server: Oid, role: Oid) -> bool {
 }
 
 fn fdw_usage(ctx: &QueryCtx, fdw: Oid, role: Oid) -> bool {
-    ctx.superuser || ctx.catalog.object_aclcheck(PG_FDW_RELID, fdw, role, ACL_USAGE)
+    ctx.superuser
+        || ctx
+            .catalog
+            .object_aclcheck(PG_FDW_RELID, fdw, role, ACL_USAGE)
 }
 
 fn check_can_set_role(ctx: &QueryCtx, role: Oid) -> Result<()> {
@@ -416,8 +436,9 @@ fn parse_func_options(cx: &Cx, opts: &[DefElem]) -> Result<FuncOptions> {
                     return Err(conflict(d));
                 }
                 r.connection = Some(if has {
-                    let f = crate::opcmds::lookup_func_name(cx, &names, &[OID, OID, INTERNAL], false)?
-                        .unwrap();
+                    let f =
+                        crate::opcmds::lookup_func_name(cx, &names, &[OID, OID, INTERNAL], false)?
+                            .unwrap();
                     if crate::opcmds::rettype(cx.cat, f) != TEXT {
                         return Err(error!(
                             sqlstate::WRONG_OBJECT_TYPE,
@@ -450,7 +471,10 @@ fn create_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateFdwStmt) -> Result<Catalog
             "permission denied to create foreign-data wrapper \"%s\"",
             s.fdwname.as_str()
         )
-        .hint("Must be superuser to create a foreign-data wrapper.", vec![]));
+        .hint(
+            "Must be superuser to create a foreign-data wrapper.",
+            vec![],
+        ));
     }
     if cat.fdw_by_name(&s.fdwname).is_some() {
         return Err(error!(
@@ -461,12 +485,9 @@ fn create_fdw(cx: &Cx, ctx: &QueryCtx, s: &ast::CreateFdwStmt) -> Result<Catalog
     }
     let f = parse_func_options(cx, &s.func_options)?;
     let validator = f.validator.unwrap_or(0);
-    let options = transform_generic_options(cat, PG_FOREIGN_DATA_WRAPPER, None, &s.options, validator)?;
-    let funcs = [
-        f.handler.unwrap_or(0),
-        validator,
-        f.connection.unwrap_or(0),
-    ];
+    let options =
+        transform_generic_options(cat, PG_FOREIGN_DATA_WRAPPER, None, &s.options, validator)?;
+    let funcs = [f.handler.unwrap_or(0), validator, f.connection.unwrap_or(0)];
     Ok(cat
         .fdw_insert(ctx.xact, &s.fdwname, ctx.role, funcs, &options)?
         .1)
@@ -563,13 +584,8 @@ fn create_server(
     if !fdw_usage(ctx, fdw.oid, ctx.role) {
         return Err(crate::aclchk::aclcheck_error(ObjectType::Fdw, &fdw.fdwname));
     }
-    let options = transform_generic_options(
-        cat,
-        PG_FOREIGN_SERVER,
-        None,
-        &s.options,
-        fdw.fdwvalidator,
-    )?;
+    let options =
+        transform_generic_options(cat, PG_FOREIGN_SERVER, None, &s.options, fdw.fdwvalidator)?;
     Ok(Some(
         cat.server_insert(
             ctx.xact,
@@ -584,7 +600,11 @@ fn create_server(
     ))
 }
 
-fn alter_server(cx: &Cx, ctx: &QueryCtx, s: &ast::AlterForeignServerStmt) -> Result<CatalogSnapshot> {
+fn alter_server(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    s: &ast::AlterForeignServerStmt,
+) -> Result<CatalogSnapshot> {
     let cat = cx.cat;
     let Some(srv) = cat.server_by_name(&s.servername) else {
         return Err(server_missing(&s.servername));
@@ -667,7 +687,8 @@ fn create_user_mapping(
     let options =
         transform_generic_options(cat, PG_USER_MAPPING, None, &s.options, fdw.fdwvalidator)?;
     Ok(Some(
-        cat.user_mapping_insert(ctx.xact, user, srv.oid, &options)?.1,
+        cat.user_mapping_insert(ctx.xact, user, srv.oid, &options)?
+            .1,
     ))
 }
 
@@ -843,7 +864,11 @@ fn rename(cx: &Cx, ctx: &QueryCtx, r: &ast::RenameStmt) -> Result<CatalogSnapsho
     }
 }
 
-fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Option<CatalogSnapshot>> {
+fn alter_owner(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    a: &ast::AlterOwnerStmt,
+) -> Result<Option<CatalogSnapshot>> {
     let cat = cx.cat;
     let name = node_name(&a.object);
     let new_owner = crate::tablecmds::role_oid(cat, ctx, &a.newowner)?;
@@ -855,8 +880,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Optio
         if !ctx.superuser {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to change owner of foreign-data wrapper \"%s\"",
-                name
+                "permission denied to change owner of foreign-data wrapper \"%s\"", name
             )
             .hint(
                 "Must be superuser to change owner of a foreign-data wrapper.",
@@ -866,8 +890,7 @@ fn alter_owner(cx: &Cx, ctx: &QueryCtx, a: &ast::AlterOwnerStmt) -> Result<Optio
         if !cat.is_superuser(new_owner) {
             return Err(error!(
                 sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to change owner of foreign-data wrapper \"%s\"",
-                name
+                "permission denied to change owner of foreign-data wrapper \"%s\"", name
             )
             .hint(
                 "The owner of a foreign-data wrapper must be a superuser.",
@@ -1076,7 +1099,10 @@ pub(crate) fn no_handler_error(fdwname: &str) -> PgError {
 pub(crate) fn call_handler(cat: &CatalogSnapshot, handler: Oid) -> PgError {
     match cat.proc(handler) {
         Some(p) if p.prosrc == "test_fdw_handler" => {
-            error!(sqlstate::INTERNAL_ERROR, "test_fdw_handler is not implemented")
+            error!(
+                sqlstate::INTERNAL_ERROR,
+                "test_fdw_handler is not implemented"
+            )
         }
         _ => not_supported("foreign-data wrapper handlers"),
     }

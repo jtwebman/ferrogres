@@ -883,3 +883,58 @@ DROP ROLE regress_foreign_data_user;
 SELECT fdwname, fdwhandler, fdwvalidator, fdwoptions FROM pg_foreign_data_wrapper;
 SELECT srvname, srvoptions FROM pg_foreign_server;
 SELECT * FROM pg_user_mapping;
+
+-- more foreign-data cases (P1-110): ACLs, user mapping visibility, catalog rows, DML errors
+create role fdw_u1;
+create role fdw_u2;
+create foreign data wrapper w1 validator postgresql_fdw_validator;
+create server sv1 foreign data wrapper w1 options (host 'h', dbname 'd');
+create user mapping for fdw_u1 server sv1 options (user 'x', password 'secret');
+create user mapping for public server sv1 options (user 'pub');
+select srvname, usename, umoptions from pg_user_mappings order by usename;
+select srvname, srvtype, srvversion, srvoptions, srvacl from pg_foreign_server;
+grant usage on foreign server sv1 to fdw_u1 with grant option;
+grant usage on foreign data wrapper w1 to fdw_u2;
+select srvacl from pg_foreign_server;
+select fdwacl from pg_foreign_data_wrapper;
+set role fdw_u1;
+select srvname, usename, umoptions from pg_user_mappings order by usename;
+reset role;
+create foreign data wrapper w2 options (a 'b');
+create server sv2 foreign data wrapper w2 options (x 'y');
+create foreign table ft_a (a int, b text options (column_name 'bb')) server sv2 options (table_name 't');
+select ftrelid::regclass, ftoptions from pg_foreign_table;
+select attname, attfdwoptions from pg_attribute where attrelid = 'ft_a'::regclass and attnum > 0;
+select relkind, relpersistence, relam, relhasindex, relreplident, relnatts from pg_class where relname = 'ft_a';
+select attname, attnum from pg_attribute where attrelid = 'ft_a'::regclass order by attnum;
+select deptype, refobjid::regclass from pg_depend where objid = 'ft_a'::regclass and refclassid = 'pg_class'::regclass;
+select classid::regclass, deptype, refclassid::regclass from pg_depend where objid in (select oid from pg_foreign_server);
+select classid::regclass, deptype, refclassid::regclass from pg_shdepend where classid in ('pg_foreign_server'::regclass, 'pg_user_mapping'::regclass, 'pg_foreign_data_wrapper'::regclass) order by 1,2,3;
+select pg_describe_object(classid, objid, 0) from pg_depend where refobjid = (select oid from pg_foreign_server);
+truncate ft_a;
+insert into ft_a values (1, 'x');
+update ft_a set a = 2;
+delete from ft_a;
+analyze ft_a;
+select * from information_schema.foreign_tables;
+select * from information_schema.foreign_table_options;
+select * from information_schema.column_options;
+alter foreign table ft_a alter column b options (set column_name 'cc');
+alter foreign table ft_a options (set table_name 'u');
+select attname, attfdwoptions from pg_attribute where attrelid = 'ft_a'::regclass and attnum > 0;
+alter foreign data wrapper w1 owner to fdw_u1;
+alter server sv1 owner to fdw_u2;
+drop owned by fdw_u2;
+drop role fdw_u1;
+revoke usage on foreign server sv1 from fdw_u1;
+drop server sv1 cascade;
+drop foreign data wrapper w2 cascade;
+drop foreign data wrapper w1 cascade;
+select * from pg_foreign_table;
+drop role fdw_u1;
+drop role fdw_u2;
+\dew
+\des
+\deu
+\det
+\det+

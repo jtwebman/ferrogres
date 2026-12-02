@@ -79,7 +79,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateSeq(s) => create_sequence(&cx, ctx, s, &mut notices)?.1,
         Stmt::AlterSeq(s) => alter_sequence(&cx, ctx, s, &mut notices)?,
         Stmt::Drop(d) => drop_sequences(&cx, ctx, d, &mut notices)?,
-        Stmt::AlterTable(a) if matches!(a.objtype, ObjectType::Table | ObjectType::ForeignTable) => {
+        Stmt::AlterTable(a)
+            if matches!(a.objtype, ObjectType::Table | ObjectType::ForeignTable) =>
+        {
             alter_table_identity(&cx, a, ctx, &mut notices)?
         }
         Stmt::AlterTable(a) => alter_sequence_cmds(&cx, a, ctx, &mut notices)?,
@@ -1392,7 +1394,7 @@ fn set_schema_sequence(
     };
     check_alter_target(cx, ctx, relid, true)?;
     // AlterTableNamespace: an owned sequence moves with its table only
-    for ty in [b'a', b'i'] {
+    for ty in *b"ai" {
         if let Some((tab, _)) = cx.cat.sequence_is_owned(ctx.xact, relid, ty)? {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

@@ -685,10 +685,10 @@ pub(crate) fn attach_partition(
     let mut idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
     if c.relkind == b'f' {
         // a foreign table gets no indexes, and can't be under a unique one
-        if idxs
-            .iter()
-            .any(|&i| snap.index(i).is_some_and(|x| x.indisunique || x.indisprimary))
-        {
+        if idxs.iter().any(|&i| {
+            snap.index(i)
+                .is_some_and(|x| x.indisunique || x.indisprimary)
+        }) {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "cannot attach foreign table \"%s\" as partition of partitioned table \"%s\"",

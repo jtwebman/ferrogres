@@ -49,7 +49,9 @@ fn check_row_type_unused(cat: &CatalogSnapshot, relid: Oid) -> Result<()> {
         if c.atttypid != rel.reltype || c.attrelid == relid || c.attisdropped || c.attnum <= 0 {
             continue;
         }
-        let Some(r) = cat.rel(c.attrelid) else { continue };
+        let Some(r) = cat.rel(c.attrelid) else {
+            continue;
+        };
         if matches!(r.relkind, b'r' | b'm' | b'p' | b'f') {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -774,10 +776,9 @@ fn alter_table_rec(
                 Work::AttOptions(col, def_elems(&cmd.def), cmd.subtype == T::ResetOptions),
             ),
             T::GenericOptions => (MISC, Work::FdwOptions(def_elems(&cmd.def))),
-            T::AlterColumnGenericOptions => (
-                MISC,
-                Work::ColumnFdwOptions(col, def_elems(&cmd.def)),
-            ),
+            T::AlterColumnGenericOptions => {
+                (MISC, Work::ColumnFdwOptions(col, def_elems(&cmd.def)))
+            }
             T::DropNotNull => (DROP, Work::DropNotNull(col)),
             T::SetExpression => {
                 let Some(raw) = cmd.def.as_ref() else {
@@ -2220,7 +2221,11 @@ fn exec_cmd<'a>(
             // transformRelOptions, then attribute_reloptions's validation
             // (without the reserved version item)
             let mut items: Vec<String> = (old.iter())
-                .filter(|o| !defs.iter().any(|d| d.defname == o.split('=').next().unwrap_or("")))
+                .filter(|o| {
+                    !defs
+                        .iter()
+                        .any(|d| d.defname == o.split('=').next().unwrap_or(""))
+                })
                 .cloned()
                 .collect();
             if !reset {
@@ -2242,7 +2247,11 @@ fn exec_cmd<'a>(
             if tab.recurse {
                 for child in tab.cur.inheritance_children(relid) {
                     let cmd = ast::AlterTableCmd {
-                        subtype: if reset { T::ResetOptions } else { T::SetOptions },
+                        subtype: if reset {
+                            T::ResetOptions
+                        } else {
+                            T::SetOptions
+                        },
                         name: Some(col.to_string()),
                         def: Some(Node::List(
                             defs.iter()
@@ -2658,7 +2667,10 @@ fn rename_constraint_rec(
     (recurse, recursing, expected_parents): (bool, bool, usize),
 ) -> Result<CatalogSnapshot> {
     let (old, new) = names;
-    let relname = cat.rel(relid).map_or("", |r| r.relname.as_str()).to_string();
+    let relname = cat
+        .rel(relid)
+        .map_or("", |r| r.relname.as_str())
+        .to_string();
     let Some(con) = cat
         .constraints_of(relid)
         .find(|k| k.conname == old && k.contypid == 0)
@@ -2708,10 +2720,7 @@ fn rename_constraint_rec(
         cur = cur.rename_relation(ctx.xact, con.conindid, new)?;
         ctx.xact.command_counter_increment()?;
     }
-    if cur
-        .constraint(con.oid)
-        .is_some_and(|k| k.conname != new)
-    {
+    if cur.constraint(con.oid).is_some_and(|k| k.conname != new) {
         cur = cur.rename_constraint(ctx.xact, con.oid, new)?;
     }
     Ok(cur)
@@ -2971,6 +2980,10 @@ pub(crate) fn truncate(
                 "cannot truncate relation \"%s\"", &rel.relname
             )
             .detail(relkind_detail(rel.relkind), vec![]));
+        }
+        if rel.relkind == b'f' {
+            // GetFdwRoutineByServerId: no wrapper supports TRUNCATE
+            return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
         }
         crate::aclchk::check_rel(ctx, relid, catalog::ACL_TRUNCATE)?;
         if is_system_class(cat, relid) {

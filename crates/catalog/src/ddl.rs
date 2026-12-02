@@ -1247,7 +1247,9 @@ impl CatalogSnapshot {
                 && g(3) == PG_CLASS
                 && deptype == b'n'
                 && g(1) != g(4)
-                && self.rel(g(1)).is_some_and(|r| matches!(r.relkind, b'r' | b'f'))
+                && self
+                    .rel(g(1))
+                    .is_some_and(|r| matches!(r.relkind, b'r' | b'f'))
             {
                 deps.entry(g(4)).or_default().push(g(1));
             }

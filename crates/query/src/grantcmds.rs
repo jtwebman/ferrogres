@@ -12,10 +12,9 @@ use crate::aclchk::aclcheck_error;
 use crate::analyze::Cx;
 use crate::utility::UtilityResult;
 use catalog::{
-    ACL_USAGE,
     ACL_ALL_RIGHTS_COLUMN, ACL_ALL_RIGHTS_FUNCTION, ACL_ALL_RIGHTS_RELATION, ACL_ALL_RIGHTS_SCHEMA,
-    ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_RIGHTS_TYPE, ACL_ID_PUBLIC, Acl, AclKind, AclMode, Behavior,
-    CatalogSnapshot, MaskHow, PG_ATTRIBUTE_RELID, PG_CLASS_RELID, PG_DATABASE_RELID,
+    ACL_ALL_RIGHTS_SEQUENCE, ACL_ALL_RIGHTS_TYPE, ACL_ID_PUBLIC, ACL_USAGE, Acl, AclKind, AclMode,
+    Behavior, CatalogSnapshot, MaskHow, PG_ATTRIBUTE_RELID, PG_CLASS_RELID, PG_DATABASE_RELID,
     PG_LANGUAGE_RELID, PG_NAMESPACE_RELID, PG_PROC_RELID, PG_TYPE_RELID, acl_default,
     grant_option_for, option_to_privs,
 };
@@ -957,7 +956,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             }
             ObjectType::Schema => gr.common(PG_NAMESPACE_RELID, o, ACL_ALL_RIGHTS_SCHEMA)?,
             ObjectType::Fdw => gr.common(catalog::PG_FDW_RELID, o, ACL_USAGE)?,
-            ObjectType::ForeignServer => gr.common(catalog::PG_FOREIGN_SERVER_RELID, o, ACL_USAGE)?,
+            ObjectType::ForeignServer => {
+                gr.common(catalog::PG_FOREIGN_SERVER_RELID, o, ACL_USAGE)?
+            }
             _ => unreachable!(),
         }
     }

@@ -1461,6 +1461,10 @@ fn copy_from(
     let ins = ROW | INSTEAD | INSERT;
     let view = rel.relkind == b'v';
     let instead = (cat.triggers(relid).iter()).any(|t| t.tgtype & ins == ins);
+    if rel.relkind == b'f' {
+        // CheckValidResultRel: the wrapper's routine
+        return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+    }
     relation_check_from(rel, instead)?;
     let partitioned = rel.relkind == b'p';
     if !view && !partitioned {

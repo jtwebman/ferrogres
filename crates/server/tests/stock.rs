@@ -811,8 +811,8 @@ fn foreign_data() {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let sum =
-            difftest::compare(&mut a, &mut b, &script, "foreign_data.sql", &opts, &mut out).unwrap();
+        let sum = difftest::compare(&mut a, &mut b, &script, "foreign_data.sql", &opts, &mut out)
+            .unwrap();
         assert!(sum.statements > 500, "{sum:?}");
         assert_eq!(
             sum.differ,

@@ -1013,7 +1013,9 @@ impl CatalogSnapshot {
                 && refd.0 == PG_CLASS
                 && refd.1 == relid
                 && matches!(ty, b'a' | b'i')
-                && self.rel(dep.1).is_some_and(|r| r.relkind == b'S' && r.relnamespace == old)
+                && self
+                    .rel(dep.1)
+                    .is_some_and(|r| r.relkind == b'S' && r.relnamespace == old)
                 && !seqs.contains(&dep.1)
             {
                 seqs.push(dep.1);
