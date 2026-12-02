@@ -227,6 +227,9 @@ pub struct Session {
     pub catalog_changed: Cell<bool>,
     /// Deferred trigger events and SET CONSTRAINTS state.
     pub(crate) deferred: RefCell<trigger::Deferred>,
+    /// The transition tables of the trigger calls running (`QueryEnv`),
+    /// innermost last.
+    pub(crate) enrs: RefCell<Vec<(String, std::rc::Rc<Vec<exec::expr::Row>>)>>,
     /// `CurrentExtensionObject`: the extension whose script is running
     /// (0 if none; `creating_extension`).
     pub(crate) creating_extension: Cell<Oid>,
@@ -304,6 +307,12 @@ impl Session {
             backend_pid,
             ..Default::default()
         }
+    }
+
+    /// The registered transition table `name` (the innermost call's).
+    pub(crate) fn enr(&self, name: &str) -> Option<std::rc::Rc<Vec<exec::expr::Row>>> {
+        let e = self.enrs.borrow();
+        e.iter().rev().find(|e| e.0 == name).map(|e| e.1.clone())
     }
 
     /// The session's temp namespace, if it has one that stands (the

@@ -696,6 +696,56 @@ impl ParseState<'_> {
         }))
     }
 
+    /// A FROM item naming a registered transition table
+    /// (`get_visible_ENR` + `addRangeTableEntryForENR`).
+    pub(super) fn enr_reference(&mut self, rv: &ast::RangeVar) -> Option<NsItem> {
+        if rv.schemaname.is_some() {
+            return None;
+        }
+        let cols = self.cx.params?.enr(&rv.relname)?;
+        let alias = rv.alias.as_ref().map(|a| Alias {
+            aliasname: a.aliasname.clone(),
+            colnames: a.colnames.clone(),
+        });
+        let mut eref = alias.clone().unwrap_or(Alias {
+            aliasname: rv.relname.clone(),
+            colnames: Vec::new(),
+        });
+        let naliases = eref.colnames.len().min(cols.len());
+        eref.colnames
+            .extend(cols[naliases..].iter().map(|c| c.0.clone()));
+        let rtindex = self.add_rte(RangeTblEntry {
+            kind: RteKind::Enr {
+                name: rv.relname.clone(),
+                coltypes: cols.iter().map(|c| c.1).collect(),
+                coltypmods: cols.iter().map(|c| c.2).collect(),
+            },
+            alias,
+            eref: eref.clone(),
+            security_barrier: false,
+            security_quals: Vec::new(),
+        });
+        let columns = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let coll = self.cx.cat.typ(c.1).map_or(0, |t| t.typcollation);
+                Some(super::var(rtindex, i as i16 + 1, c.1, c.2, coll))
+            })
+            .collect();
+        Some(NsItem {
+            rtindex,
+            names: eref,
+            columns,
+            rel_visible: true,
+            cols_visible: true,
+            lateral_only: false,
+            lateral_ok: true,
+            returning: Default::default(),
+            dontexpand: 0,
+        })
+    }
+
     /// `isFutureCTE`: a WITH item of an enclosing list not yet in scope.
     pub(super) fn is_future_cte(&self, name: &str) -> bool {
         let mut ps = Some(self);

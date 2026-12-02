@@ -734,6 +734,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         ctes: Vec::new(),
         worktables: Default::default(),
         instr: None,
+        cte_after: Default::default(),
     };
     st.eval(&[], &ecx, None).map(drop)
 }

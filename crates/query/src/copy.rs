@@ -1404,6 +1404,7 @@ pub(crate) fn bare_cx<'a>(ctx: &'a QueryCtx) -> ExecCx<'a> {
         ctes: Vec::new(),
         worktables: Default::default(),
         instr: None,
+        cte_after: Default::default(),
     }
 }
 
@@ -1935,6 +1936,9 @@ fn copy_from(
                         (None, Some(tid)),
                     )?;
                 }
+                if let Some(rt) = &trigs {
+                    after.capture(rt, INSERT, None, Some(&rr));
+                }
                 processed += 1;
                 continue;
             }
@@ -1965,6 +1969,9 @@ fn copy_from(
                     None,
                     (None, Some(tid)),
                 )?;
+            }
+            if let Some(rt) = &trigs {
+                after.capture(rt, INSERT, None, Some(&row));
             }
             processed += 1;
         }

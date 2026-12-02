@@ -1184,7 +1184,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                         self.values_def(lists);
                         self.buf.push(')');
                     }
-                    RteKind::Cte { ctename, .. } => self.buf.push_str(&quote(ctename)),
+                    RteKind::Cte { ctename, .. } | RteKind::Enr { name: ctename, .. } => {
+                        self.buf.push_str(&quote(ctename))
+                    }
                     RteKind::Join { .. } | RteKind::Group { .. } => self.buf.push_str("???"),
                 }
                 self.rte_alias(rte, *varno);
@@ -1250,7 +1252,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                 | RteKind::TableFunc(_)
                 | RteKind::Subquery(_)
                 | RteKind::Values { .. } => true,
-                RteKind::Cte { ctename, .. } => refname != *ctename,
+                RteKind::Cte { ctename, .. } | RteKind::Enr { name: ctename, .. } => {
+                    refname != *ctename
+                }
                 RteKind::Join { .. } | RteKind::Group { .. } => false,
             }
         };

@@ -670,6 +670,16 @@ pub(crate) fn attach_partition(
             ));
         }
     }
+    if let Some(t) = crate::trigger::incompatible_with_inheritance(cat, child) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "trigger \"%s\" prevents table \"%s\" from becoming a partition", t, &c.relname
+        )
+        .detail(
+            "ROW triggers with transition tables are not supported on partitions.",
+            vec![],
+        ));
+    }
     part::check_new_bound(&ps, ctx, &c.relname, &key, &desc, &spec)?;
     crate::inherit::merge_into_existing(cat, child, parent)?;
     let x = ctx.xact;

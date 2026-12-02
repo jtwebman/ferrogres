@@ -126,6 +126,11 @@ pub trait ParamHooks {
     ) -> Result<Option<Expr>> {
         Ok(None)
     }
+    /// `p_queryEnv`: a named transition table (`get_visible_ENR`), as its
+    /// (column name, type, typmod) list.
+    fn enr(&self, _name: &str) -> Option<Vec<(String, Oid, i32)>> {
+        None
+    }
 }
 
 /// The `$n` of PREPARE and Parse (parse_param.c `fixed_paramref_hook`,

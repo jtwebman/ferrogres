@@ -2686,6 +2686,42 @@ fn triggers() {
     }
 }
 
+/// P1-65 slice 2 scripts (transition tables, row triggers on partitioned
+/// tables, event triggers) through `difftest`, simple and extended
+/// protocol: zero differences.
+#[test]
+fn triggers2() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let scripts = [(
+        "trigger_transition.sql",
+        include_str!("sql/trigger_transition.sql"),
+    )];
+    for (name, text) in scripts {
+        let script = difftest::split::split(text);
+        for extended in [false, true] {
+            let (stock, ours) = both(&bin);
+            let mut a = difftest::Session::connect(config(&stock)).unwrap();
+            let mut b = difftest::Session::connect(config(&ours)).unwrap();
+            let opts = difftest::Options {
+                extended,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let sum = difftest::compare(&mut a, &mut b, &script, name, &opts, &mut out).unwrap();
+            assert_eq!(
+                sum.differ,
+                0,
+                "{name} extended={extended}:\n{}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(sum.statements > 20, "{name}: {sum:?}");
+        }
+    }
+}
+
 /// `sql/tsdicts.sql` (P1-57 slice 2: upstream tsdicts.sql plus text search
 /// DDL extras) through `difftest`: zero differences.
 #[test]

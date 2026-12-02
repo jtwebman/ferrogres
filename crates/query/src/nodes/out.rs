@@ -1376,6 +1376,10 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     s.push_str(" :colcollations ");
                     oids(s, 'o', &colls);
                 }
+                RteKind::Enr { .. } => {
+                    // (never stored: a transition table lives for one call)
+                    s.push_str(" :rtekind 7");
+                }
                 RteKind::Group { exprs } => {
                     s.push_str(" :rtekind 9 :groupexprs ");
                     *s.levels.last_mut().unwrap() = top.clone();

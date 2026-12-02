@@ -65,6 +65,10 @@ pub struct ExecCx<'a> {
     pub worktables: RefCell<Vec<Rc<Vec<Row>>>>,
     /// EXPLAIN ANALYZE's per-node statistics.
     pub instr: Option<instr::Instrumentation>,
+    /// Where the data-modifying WITH items of the ModifyTable running
+    /// queue their AFTER events: the same query's (its transition tables
+    /// are shared, and the events fire with the statement's).
+    pub(crate) cte_after: RefCell<Option<crate::trigger::AfterQueue>>,
 }
 
 /// A materialized WITH query: computed as its scans need rows, once.
@@ -101,6 +105,7 @@ impl<'a> ExecCx<'a> {
             ctes: p.ctes.iter().map(|_| Default::default()).collect(),
             worktables: RefCell::new((0..p.nworktables).map(|_| Rc::default()).collect()),
             instr: None,
+            cte_after: RefCell::new(None),
         }
     }
 
@@ -118,9 +123,17 @@ impl<'a> ExecCx<'a> {
         if self.ctes[id].borrow().done {
             return Ok(());
         }
-        // ponytail: AFTER triggers fire when the item is done, not at the
-        // end of the whole statement
-        let (_, rows) = modify::run(self, &self.cte_plans[id])?;
+        // (a WITH query of a SELECT, or one nested in another, fires its
+        // AFTER triggers when it is done)
+        let queue = self.cte_after.borrow_mut().take();
+        let (_, rows) = match queue {
+            Some(mut q) => {
+                let r = modify::run_into(self, &self.cte_plans[id], &mut q);
+                *self.cte_after.borrow_mut() = Some(q);
+                r?
+            }
+            None => modify::run(self, &self.cte_plans[id])?,
+        };
         let mut st = self.ctes[id].borrow_mut();
         st.rows = rows;
         st.done = true;
@@ -426,6 +439,8 @@ impl<'a> Input {
 enum FromCall {
     Set(expr::SetCall),
     Value(ExprState),
+    /// A registered transition table, by name.
+    Enr(String),
 }
 
 pub struct ProjectSet {
@@ -758,6 +773,13 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             let mut calls = Vec::new();
             for f in functions {
                 let call = match &f.funcexpr {
+                    crate::nodes::Expr::Const(c) if c.consttype == 25 && !f.coldefs.is_empty() => {
+                        // (RteKind::Enr: the call is the table's name)
+                        FromCall::Enr(
+                            String::from_utf8_lossy(c.value.as_ref().unwrap().as_bytes())
+                                .into_owned(),
+                        )
+                    }
                     crate::nodes::Expr::Func(fe)
                         if fe.funcretset
                             || expr::returns_rows(cat, fe)?
@@ -1109,6 +1131,17 @@ impl<'a> Node {
                             FromCall::Set(s) => s.start(&input, cx)?,
                             FromCall::Value(e) => {
                                 Box::new(std::iter::once(Ok(vec![e.eval(&input, cx, None)?])))
+                            }
+                            FromCall::Enr(name) => {
+                                let rows = (cx.io.env)
+                                    .and_then(|e| e.session.enr(name))
+                                    .ok_or_else(|| {
+                                        error!(
+                                            sqlstate::UNDEFINED_TABLE,
+                                            "relation \"%s\" does not exist", name
+                                        )
+                                    })?;
+                                Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone())))
                             }
                         };
                         rows.push(it.fuse());

@@ -1178,6 +1178,13 @@ pub enum RteKind {
     },
     /// JSON_TABLE (`RTE_TABLEFUNC`).
     TableFunc(Box<TableFunc>),
+    /// A trigger's transition table (`RTE_NAMEDTUPLESTORE`), read from
+    /// the session's registered ones at run time.
+    Enr {
+        name: String,
+        coltypes: Vec<Oid>,
+        coltypmods: Vec<i32>,
+    },
     /// A reference to WITH query `ctename` of the query `levelsup` levels
     /// up; `self_reference` inside its own recursive term.
     Cte {

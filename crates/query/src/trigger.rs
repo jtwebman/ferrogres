@@ -9,9 +9,10 @@
 //! COMMIT or SET CONSTRAINTS ... IMMEDIATE; RI triggers are
 //! [`crate::ri_triggers`].
 //!
-//! Not here yet: transition tables (REFERENCING: the catalog rows are
-//! made, firing such a trigger is an error), row triggers on partitioned
-//! tables, event triggers.
+//! Transition tables (REFERENCING): [`TransTables`] collect a statement's
+//! old and new rows per (table, event); the triggers' events share them,
+//! and the trigger function sees them as named relations
+//! ([`crate::Session::enr`], `RteKind::Enr`).
 
 use crate::QueryCtx;
 use crate::analyze::{Cx, ExprKind, ParseState, collate::assign_expr_collations, not_supported};
@@ -750,6 +751,14 @@ fn matches(tgtype: i16, level: i16, timing: i16, event: i16) -> bool {
     tgtype & (ROW | BEFORE | INSTEAD | event) == level | timing | event
 }
 
+/// `FindTriggerIncompatibleWithInheritance`: the name of a ROW trigger
+/// of `relid` with transition tables.
+pub(crate) fn incompatible_with_inheritance(cat: &CatalogSnapshot, relid: Oid) -> Option<&str> {
+    (cat.triggers(relid).iter())
+        .find(|t| t.tgtype & ROW != 0 && (t.tgoldtable.is_some() || t.tgnewtable.is_some()))
+        .map(|t| t.tgname.as_str())
+}
+
 /// One trigger, ready to fire.
 struct Trig {
     row: PgTrigger,
@@ -828,6 +837,14 @@ impl RelTriggers {
         })))
     }
 
+    /// Does an AFTER trigger on `event` name transition tables?
+    pub(crate) fn wants_transition(&self, event: i16) -> bool {
+        self.trigs.iter().any(|t| {
+            t.row.tgtype & (AFTER | INSTEAD | event) == AFTER | event
+                && (t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some())
+        })
+    }
+
     /// Any row trigger for `event` (BEFORE, AFTER or INSTEAD OF)?
     pub(crate) fn has_row(&self, event: i16) -> bool {
         self.trigs
@@ -888,9 +905,10 @@ impl RelTriggers {
         event: i16,
         old: Option<&Row>,
         new: Option<&Row>,
+        trans: Option<&TransTables>,
     ) -> Result<Option<Row>> {
         let t0 = std::time::Instant::now();
-        let r = self.call_func(cx, t, event, old, new)?;
+        let r = self.call_func(cx, t, event, old, new, trans)?;
         cx.trigger_fired(self.rel.oid, &t.row, t0.elapsed().as_secs_f64());
         Ok(r)
     }
@@ -902,10 +920,8 @@ impl RelTriggers {
         event: i16,
         old: Option<&Row>,
         new: Option<&Row>,
+        trans: Option<&TransTables>,
     ) -> Result<Option<Row>> {
-        if t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some() {
-            return Err(not_supported("triggers with transition tables"));
-        }
         let cat = cx.io.cat;
         let p = cat.proc(t.row.tgfoid).ok_or_else(|| {
             error!(
@@ -971,7 +987,25 @@ impl RelTriggers {
         if let Some(d) = depth {
             d.set(d.get() + 1);
         }
+        // SPI_register_trigger_data: the transition tables, by name
+        let mut registered = 0;
+        if let (Some(s), Some(tt)) = (session, trans) {
+            let mut enrs = s.enrs.borrow_mut();
+            tt.closed.set(true);
+            for (name, rows) in [(&t.row.tgoldtable, &tt.old), (&t.row.tgnewtable, &tt.new)] {
+                if let Some(n) = name {
+                    let rows = rows.borrow().iter().map(pick).collect();
+                    enrs.push((n.clone(), Rc::new(rows)));
+                    registered += 1;
+                }
+            }
+        }
         let out = pl.call_trigger(cx, &call);
+        if let Some(s) = session {
+            let mut enrs = s.enrs.borrow_mut();
+            let keep = enrs.len() - registered;
+            enrs.truncate(keep);
+        }
         if let Some(d) = depth {
             d.set(d.get() - 1);
         }
@@ -995,7 +1029,7 @@ impl RelTriggers {
             if matches(t.row.tgtype, 0, BEFORE, event)
                 && self.enabled(cx, t, event, updated, None, None)?
             {
-                self.call(cx, t, BEFORE | event, None, None)?;
+                self.call(cx, t, BEFORE | event, None, None, None)?;
             }
         }
         Ok(())
@@ -1020,7 +1054,7 @@ impl RelTriggers {
             {
                 continue;
             }
-            match self.call(cx, t, ROW | timing | event, old, new.as_deref())? {
+            match self.call(cx, t, ROW | timing | event, old, new.as_deref(), None)? {
                 None => return Ok(false),
                 Some(r) => {
                     if let Some(n) = &mut new {
@@ -1055,11 +1089,27 @@ pub(crate) struct AfterEvent {
     new: Option<Row>,
     /// The new row's tid (an RI check skips a row that is gone by then).
     new_tid: Option<storage::Tid>,
+    /// The statement's transition tables, for a trigger that names them.
+    trans: Option<Rc<TransTables>>,
     /// The subtransaction that queued it: rolling that back drops it.
     subid: storage::SubTransactionId,
 }
 
 impl AfterEvent {
+    /// `cancel_prior_stmt_triggers`: a queued statement-level event the
+    /// new set of the same table and operation replaces (it then fires
+    /// after the row events queued meanwhile, once).
+    fn superseded_by(&self, o: &AfterEvent) -> bool {
+        self.event & ROW == 0
+            && o.event & ROW == 0
+            && self.event & (INSERT | UPDATE | DELETE) == o.event & (INSERT | UPDATE | DELETE)
+            && self.rt.rel.oid == o.rt.rel.oid
+            && match (&self.trans, &o.trans) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                _ => true,
+            }
+    }
+
     /// What the SET CONSTRAINTS state is kept by: the trigger's
     /// constraint (the trigger itself for a plain one).
     fn key(&self) -> Oid {
@@ -1151,12 +1201,75 @@ pub(crate) fn has_deferred(session: &crate::Session) -> bool {
     !session.deferred.borrow().events.is_empty()
 }
 
+/// The rows a statement wrote to one table for one event, in the table's
+/// own columns: the OLD TABLE and NEW TABLE of its transition triggers
+/// (`AfterTriggerSaveEvent`'s tuplestores).
+#[derive(Default)]
+pub(crate) struct TransTables {
+    old: std::cell::RefCell<Vec<Row>>,
+    new: std::cell::RefCell<Vec<Row>>,
+    /// A trigger has seen these: more rows go to new tables.
+    closed: std::cell::Cell<bool>,
+}
+
 /// The AFTER trigger events of one statement, fired when it ends
 /// (`AfterTriggerEndQuery`), in the order they were queued.
 #[derive(Default)]
-pub(crate) struct AfterQueue(Vec<AfterEvent>);
+pub(crate) struct AfterQueue(Vec<AfterEvent>, Trans);
+
+/// A statement's transition tables, by (table, event).
+type Trans = Rc<std::cell::RefCell<Vec<((Oid, i16), Rc<TransTables>)>>>;
 
 impl AfterQueue {
+    /// The transition tables of `rel`'s `event` rows.
+    fn trans_for(&mut self, rel: Oid, event: i16) -> Rc<TransTables> {
+        let key = (rel, event & (INSERT | UPDATE | DELETE));
+        let mut all = self.1.borrow_mut();
+        if let Some(t) = all.iter().find(|t| t.0 == key && !t.1.closed.get()) {
+            return t.1.clone();
+        }
+        let t = Rc::<TransTables>::default();
+        all.push((key, t.clone()));
+        t
+    }
+
+    /// An empty queue over the same transition tables (the events a
+    /// cascaded statement or a WITH query queues, for the same query).
+    pub(crate) fn share(&self) -> AfterQueue {
+        AfterQueue(Vec::new(), self.1.clone())
+    }
+
+    /// Queue `other`'s events after these (the same query's).
+    pub(crate) fn append(&mut self, other: AfterQueue) {
+        for e in other.0 {
+            self.0.retain(|x| !x.superseded_by(&e));
+            self.0.push(e);
+        }
+    }
+
+    /// The transition-table half of `AfterTriggerSaveEvent`: keep a row
+    /// this statement wrote to `rt`'s table (given in its columns) for the
+    /// triggers that name the tables. A partition's or child's row goes to
+    /// the statement's table (`rt`) as that table's row.
+    pub(crate) fn capture(
+        &mut self,
+        rt: &RelTriggers,
+        event: i16,
+        old: Option<&Row>,
+        new: Option<&Row>,
+    ) {
+        if !rt.wants_transition(event) {
+            return;
+        }
+        let tt = self.trans_for(rt.rel.oid, event);
+        if let Some(o) = old {
+            tt.old.borrow_mut().push(o.clone());
+        }
+        if let Some(n) = new {
+            tt.new.borrow_mut().push(n.clone());
+        }
+    }
+
     /// `AfterTriggerSaveEvent`: queue the AFTER triggers of `level` (ROW
     /// or 0) and `event` that are enabled for these rows; `tids` are the
     /// old and new rows'. Deferred ones wait in the session for commit.
@@ -1198,6 +1311,8 @@ impl AfterQueue {
                 old: old.cloned(),
                 new: new.cloned(),
                 new_tid: tids.1,
+                trans: (t.row.tgoldtable.is_some() || t.row.tgnewtable.is_some())
+                    .then(|| self.trans_for(rt.rel.oid, event)),
                 subid: cx.xact.subid(),
             };
             if t.row.tgdeferrable
@@ -1209,6 +1324,7 @@ impl AfterQueue {
                     continue;
                 }
             }
+            self.0.retain(|x| !x.superseded_by(&ev));
             self.0.push(ev);
         }
         Ok(())
@@ -1217,11 +1333,12 @@ impl AfterQueue {
     /// `AfterTriggerEndQuery`: fire the queued events, then those the RI
     /// triggers' statements queued, until none are left.
     pub(crate) fn fire(self, cx: &ExecCx) -> Result<()> {
+        let trans = self.1;
         let mut q: std::collections::VecDeque<AfterEvent> = self.0.into();
         while let Some(e) = q.pop_front() {
             let t = &e.rt.trigs[e.trig];
             if let Some(f) = t.ri {
-                let mut spill = AfterQueue::default();
+                let mut spill = AfterQueue(Vec::new(), trans.clone());
                 let t0 = std::time::Instant::now();
                 crate::ri_triggers::fire(
                     cx,
@@ -1232,10 +1349,20 @@ impl AfterQueue {
                     &mut spill,
                 )?;
                 cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
-                q.extend(spill.0);
+                for n in spill.0 {
+                    q.retain(|x| !x.superseded_by(&n));
+                    q.push_back(n);
+                }
                 continue;
             }
-            e.rt.call(cx, t, e.event, e.old.as_ref(), e.new.as_ref())?;
+            e.rt.call(
+                cx,
+                t,
+                e.event,
+                e.old.as_ref(),
+                e.new.as_ref(),
+                e.trans.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -1264,7 +1391,7 @@ pub(crate) fn fire_deferred(cx: &ExecCx, all: bool) -> Result<()> {
         // ROLLBACK TO catches it they are due again (stock un-marks the
         // events fired in the failed subtransaction).
         let back: Vec<AfterEvent> = due.clone();
-        if let Err(e) = AfterQueue(due).fire(cx) {
+        if let Err(e) = AfterQueue(due, Trans::default()).fire(cx) {
             let mut d = deferred_state(env.session, cx.xact);
             let rest = std::mem::replace(&mut d.events, back);
             d.events.extend(rest);
