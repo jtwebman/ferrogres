@@ -9,7 +9,7 @@ mode=${1:-}; port=${2:-$((55000 + $(printf %s "$root" | cksum | cut -d' ' -f1) %
 cargo build -q --release -p server --manifest-path "$root/Cargo.toml"
 data="$build/ferro-$port"; sock="$build/fsock-$port"
 # A stock initdb data folder: ferrogres reads its postgresql.conf (and later its catalogs).
-rm -rf "$data" && mkdir -p "$sock"
+rm -rf "$data" "$sock/.s.PGSQL.$port" && mkdir -p "$sock"
 "$build/pg-install/bin/initdb" -D "$data" -U postgres -A trust --no-instructions > "$data.initdb.log" 2>&1 || { cat "$data.initdb.log"; exit 1; }
 "$root/target/release/ferrogres" -D "$data" -p "$port" -k "$sock" -h localhost > "$data.log" 2>&1 &
 pid=$!

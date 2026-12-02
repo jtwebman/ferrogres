@@ -521,7 +521,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `plpgsql.sql`/`plpgsql_transaction.sql` remaining non-trigger hunks match.
 
 ### P1-67 planner — subquery pull-up, qual pushdown, semi/anti joins
-- status: doing (agent p1-67, slice 1: pull_up_sublinks)
+- status: todo (slice 1 done: IN/=ANY/EXISTS/NOT EXISTS in a plain SELECT's WHERE → semi/anti joins; left: pull_up_simple_subquery for FROM subqueries, sublinks in JOIN/ON quals, VALUES→ANY, NOT IN, `innerrel_is_unique`, join-order restrictions (clauseless joins a semi/anti join needs are only tried when a level finds nothing else), unique-ify on expressions, derived equalities for correlated IN, constant-false subquery folded before pull-up; planner bugs → P1-120)
 - deps: P1-52
 - owns: crates/query (plan)
 - do: `prepjointree.c` pull_up_subqueries / pull_up_sublinks (IN/EXISTS → semi/anti join), qual pushdown into subqueries (`set_subquery_pathlist`), so EXPLAIN shapes and row order match stock.
@@ -899,6 +899,14 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: VACUUM FULL / CLUSTER / REPACK of system catalogs is a silent no-op today (`ponytail:` in cluster.rs) because rewriting `pg_class` moved it to a new file while every catalog reader kept opening `base/<db>/1259` — upstream vacuum.sql's `VACUUM FULL pg_class` then broke every later regression file (44 → 28). Do it like stock: mapped catalogs get their new relfilenode via `pg_filenode.map` (relmapper.c, written at commit), non-mapped catalogs via pg_class.relfilenode, and all catalog readers (bootstrap descs, TOAST lookups, raw pg_class scans) resolve locations through the map/snapshot.
 - done when: `VACUUM FULL pg_class; VACUUM FULL pg_database;` followed by normal queries works, and stock reads the folder afterwards.
 
+
+### P1-120 planner/EXPLAIN details seen in joins
+- status: todo
+- deps: P1-67
+- owns: crates/query (plan, explain)
+- do: (1) scan widths in joins count columns used only in the scan's own filter (stock: only columns needed above the scan, e.g. width=4 not 8) — affects many EXPLAINs; (2) nested-loop Join Filter / hash/merge conds keep the clause as written, stock rebuilds equality join clauses outer = inner (`sj1.a = sj3.c`); (3) hashed SubPlans (`hashed SubPlan N`) for IN under OR/NOT.
+- done when: the `explain` cases dropped from `tests/sql/sublink_join.sql` for these reasons are added back and match stock, plus join.sql examples of (1)/(2).
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
@@ -1038,6 +1046,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-67 slice 1 `plan/sublinks.rs` pull_up_sublinks: IN/=ANY → semi join (subquery's tables join directly), EXISTS → semi, NOT EXISTS → anti (stock's legality rules, plain SELECT WHERE only); semi/anti/right-semi/right-anti by nestloop/hash/merge with stock's labels and no-stats costs; unique-ify inner (HashAggregate / Sort+Unique) incl. cross-type IN; exec for all four. `parser::ast::JoinType` gained planner-only variants. 3-way EXISTS "failed to build any 3-way joins" fixed. `tests/sql/sublink_join.sql` ~90 stmts 0 diffs. Plans/row order of other IN/EXISTS queries changed → watch regress.
 - P2-3a crash recovery slice 1: `storage::xlogreader` (headers, CRC, prev-link, cross-page records, end-of-WAL) + `xlogrecovery` redo from the checkpoint's redo point (xlog/FPI, xact incl. subxacts, smgr, clog, dbase file-copy/drop, standby, heap, heap2 prune/freeze/multi-insert, btree insert/split/newroot/dedup/delete/vacuum), page-LSN skip, end-of-recovery checkpoint; `Cluster::startup` used by the server (refuse-to-start gone). `CHECKPOINT` statement added (query). Unknown records fail with stock's "cannot replay WAL record" msg. Tests `we_recover_our_wal`, `we_recover_stock_wal` (+ storage `we_recover_our_crash`/`we_recover_stock_crash`). Gaps → P2-3b.
 - P2-2 WAL slice 1: `storage::xlog` writes stock-format WAL (page/segment headers, CRC-32C, block refs, FPIs with hole compression) for xact/heap/heap2/btree/smgr/clog/nextoid/running-xacts/checkpoint; flush on commit, FPW after each checkpoint, time-driven online + shutdown checkpoints, plain fsync(2). Stock recovers our SIGKILLed folders (`stock_recovers_our_wal`), pg_waldump record types match stock (`wal_records_match_stock`). We don't redo ourselves yet: a folder needing recovery is refused (P2-3). CRC is a bytewise table (ponytail).
 - P1-118 (security) permission model like stock: per-RTE permission info (`RangeTblEntry::perm`, `aclchk::mark` after analysis, `aclchk::gather` after rewrite), relations under views checked as the view owner (security_invoker → invoker) transitively, rule actions/quals as the rule owner, writes through views map perms + columns to the base table; exact inserted/updated column sets; ON CONFLICT / FOR UPDATE need UPDATE; **SPI and SQL-function statements now permission-checked (they weren't), SECURITY DEFINER implemented** (fns + trigger fns run as owner); view perm errors at Bind. `tests/sql/view_acl.sql` 560 stmts of bypass attempts + upstream permission sections 0 diffs (both protocols).
