@@ -80,7 +80,7 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
 }
 
 /// Btree reloptions (reloptions.c, `RELOPT_KIND_BTREE`).
-fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
+pub(crate) fn btree_option(name: &str) -> Option<(u8, f64, f64)> {
     Some(match name {
         "fillfactor" => (b'i', 10.0, 100.0),
         "deduplicate_items" => (b'b', 0.0, 0.0),

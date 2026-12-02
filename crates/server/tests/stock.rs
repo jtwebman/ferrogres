@@ -2541,6 +2541,38 @@ fn stops_on_disconnect() {
     assert!(b - a < 0.05, "server still busy: {a} -> {b}");
 }
 
+/// `sql/altertable.sql` (P1-102: ALTER CONSTRAINT, REPLICA IDENTITY,
+/// SET STATISTICS/STORAGE/COMPRESSION, SET/DROP EXPRESSION, OF type,
+/// SET TABLESPACE/LOGGED, CLUSTER ON, reloptions) through `difftest`,
+/// simple and extended protocol: zero differences.
+#[test]
+fn altertable() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/altertable.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "altertable.sql", &opts, &mut out).unwrap();
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(sum.statements > 100, "{sum:?}");
+    }
+}
+
 /// `sql/fkeys.sql` (P2-4c: FOREIGN KEY constraints, their catalog rows
 /// and RI triggers, ON DELETE/UPDATE actions, deferred checks and SET
 /// CONSTRAINTS) through `difftest`, simple and extended protocol: zero differences.

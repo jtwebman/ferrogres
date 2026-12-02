@@ -125,6 +125,29 @@ impl Pool {
         Ok((blk, slot))
     }
 
+    /// Give `dst` copies of all of `src`'s blocks, ours in memory
+    /// included (`RelationCopyStorage`; ALTER TABLE SET TABLESPACE).
+    pub fn copy_rel(
+        &mut self,
+        smgr: &Smgr,
+        checksums: bool,
+        src: RelFileLocator,
+        dst: RelFileLocator,
+    ) -> Result<()> {
+        let mut buf: Page = Box::new([0; BLCKSZ]);
+        for fork in [Fork::Main, Fork::Fsm, Fork::Vm, Fork::Init] {
+            let n = self.nblocks(smgr, src, fork)?;
+            if n > 0 && fork != Fork::Main && !smgr.exists(&dst, fork) {
+                smgr.create(&dst, fork)?;
+            }
+            for blk in 0..n {
+                self.get(smgr, checksums, src, fork, blk, &mut buf)?;
+                self.extend(smgr, dst, fork, |p| p.copy_from_slice(&buf[..]))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop a relation's pages without writing them (`DropRelationBuffers`).
     pub fn forget(&mut self, rel: RelFileLocator) {
         self.pages.retain(|t, _| t.0 != rel);

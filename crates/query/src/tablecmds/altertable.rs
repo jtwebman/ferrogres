@@ -1,0 +1,958 @@
+//! The less common ALTER TABLE subcommands (tablecmds.c `ATExecAlterConstraint`,
+//! `ATExecReplicaIdentity`, `ATExecSetStatistics`/`SetStorage`/
+//! `SetCompression`, `ATExecClusterOn`/`DropCluster`), on top of the
+//! catalog rows of `catalog::altertable`.
+
+use super::*;
+use catalog::ConstraintChange;
+use errors::Arg;
+
+/// `ATSimplePermissions`: the relkinds a subcommand takes, where this
+/// module owns the rule (`None`: the generic check applies).
+pub(super) fn relkinds(t: T) -> Option<&'static [u8]> {
+    Some(match t {
+        T::SetStatistics => b"rpmiIf",
+        T::SetStorage => b"rpmf",
+        T::SetCompression => b"rpm",
+        T::ClusterOn | T::DropCluster => b"rm",
+        T::ReplicaIdentity => b"rpm",
+        T::AlterConstraint => b"rp",
+        T::SetRelOptions | T::ResetRelOptions | T::ReplaceRelOptions => b"rpmvi",
+        T::AddOf | T::DropOf => b"rp",
+        T::SetAccessMethod => b"rpm",
+        T::SetTableSpace => b"rpmiI",
+        _ => return None,
+    })
+}
+
+fn no_column(col: &str, rel: &str) -> PgError {
+    error!(
+        sqlstate::UNDEFINED_COLUMN,
+        "column \"%s\" of relation \"%s\" does not exist", col, rel
+    )
+}
+
+/// `TypeIsToastable`.
+fn toastable(cat: &CatalogSnapshot, typ: Oid) -> bool {
+    cat.typ(typ)
+        .is_some_and(|t| t.typlen == -1 && t.typstorage != b'p')
+}
+
+/// ALTER COLUMN SET STATISTICS / SET STORAGE / SET COMPRESSION on
+/// `relid` and (without ONLY) its inheritors.
+pub(super) fn column_options(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    w: ColOpt,
+    notices: &mut Vec<PgError>,
+) -> Result<()> {
+    let x = ctx.xact;
+    let relid = tab.relid;
+    let rels = match tab.cur.rel(relid).map(|r| r.relkind) {
+        Some(b'r' | b'p') if tab.recurse && w.recurses() => tab.cur.find_all_inheritors(relid),
+        _ => vec![relid],
+    };
+    for rel in rels {
+        let r = tab.cur.rel(rel).unwrap().clone();
+        let relname = r.relname.clone();
+        let is_index = matches!(r.relkind, b'i' | b'I');
+        let (col, num) = match &w {
+            ColOpt::Statistics { col, num, .. } => (*col, *num),
+            ColOpt::Storage(col, _) | ColOpt::Compression(col, _) => (Some(*col), 0),
+        };
+        if matches!(w, ColOpt::Statistics { .. }) && !is_index && col.is_none() {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot refer to non-index column by number"
+            ));
+        }
+        let (stat, storage, compression);
+        stat = match &w {
+            ColOpt::Statistics { target, .. } => Some(match target {
+                Some(t) if *t != -1 => {
+                    if *t < 0 {
+                        return Err(error!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "statistics target %d is too low", *t as i32
+                        ));
+                    }
+                    let mut t = *t;
+                    if t > 10000 {
+                        t = 10000;
+                        notices.push(report!(
+                            Warning,
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "lowering statistics target to %d",
+                            t as i32
+                        ));
+                    }
+                    Some(t as i16)
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        // The column.
+        let att = match col {
+            Some(c) => (tab.cur.attributes(rel).iter())
+                .find(|a| a.attname == c && !a.attisdropped)
+                .ok_or_else(|| no_column(c, &relname))?
+                .clone(),
+            None => (tab.cur.attributes(rel).iter())
+                .find(|a| a.attnum == num && !a.attisdropped)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column number %d of relation \"%s\" does not exist", num as i32, &relname
+                    )
+                })?
+                .clone(),
+        };
+        if att.attnum <= 0 {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot alter system column \"%s\"",
+                col.unwrap_or_default()
+            ));
+        }
+        if is_index && matches!(w, ColOpt::Statistics { .. }) {
+            let ind = tab.cur.index(rel).unwrap();
+            if att.attnum > ind.indnkeyatts {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter statistics on included column \"%s\" of index \"%s\"",
+                    &att.attname,
+                    &relname
+                ));
+            } else if ind.indkey[att.attnum as usize - 1] != 0 {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot alter statistics on non-expression column \"%s\" of index \"%s\"",
+                    &att.attname,
+                    &relname
+                )
+                .hint("Alter statistics on table column instead.", vec![]));
+            }
+        }
+        match &w {
+            ColOpt::Storage(_, s) => {
+                // GetAttributeStorage
+                let c = match s.to_ascii_lowercase().as_str() {
+                    "plain" => b'p',
+                    "external" => b'e',
+                    "extended" => b'x',
+                    "main" => b'm',
+                    "default" => tab.cur.typ(att.atttypid).map_or(b'p', |t| t.typstorage),
+                    _ => {
+                        return Err(error!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "invalid storage type \"%s\"", *s
+                        ));
+                    }
+                };
+                if !(c == b'p' || toastable(&tab.cur, att.atttypid)) {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "column data type %s can only have storage PLAIN",
+                        crate::analyze::format_type_be(&tab.cur, cx.sp, att.atttypid)
+                    ));
+                }
+                storage = Some(c);
+                compression = None;
+            }
+            ColOpt::Compression(_, m) => {
+                // GetAttributeCompression
+                let c = if *m == "default" {
+                    0
+                } else {
+                    if !toastable(&tab.cur, att.atttypid) {
+                        return Err(error!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "column data type %s does not support compression",
+                            crate::analyze::format_type_be(&tab.cur, cx.sp, att.atttypid)
+                        ));
+                    }
+                    match *m {
+                        "pglz" => b'p',
+                        "lz4" => b'l',
+                        _ => {
+                            return Err(error!(
+                                sqlstate::INVALID_PARAMETER_VALUE,
+                                "invalid compression method \"%s\"", *m
+                            ));
+                        }
+                    }
+                };
+                compression = Some(c);
+                storage = None;
+            }
+            _ => {
+                storage = None;
+                compression = None;
+            }
+        }
+        tab.cur = tab
+            .cur
+            .set_attribute_options(x, rel, att.attnum, stat, storage, compression)?;
+        x.command_counter_increment()?;
+        // The same for the simple index columns on it.
+        if storage.is_some() || compression.is_some() {
+            let ixs: Vec<_> = (tab.cur.indexes_of(rel))
+                .filter_map(|i| {
+                    (i.indkey.iter().position(|&k| k == att.attnum))
+                        .map(|p| (i.indexrelid, p as i16 + 1))
+                })
+                .collect();
+            for (ix, ixatt) in ixs {
+                tab.cur =
+                    tab.cur
+                        .set_attribute_options(x, ix, ixatt, None, storage, compression)?;
+                x.command_counter_increment()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A column option subcommand.
+pub(super) enum ColOpt<'a> {
+    Statistics {
+        col: Option<&'a str>,
+        num: i16,
+        target: Option<i64>,
+    },
+    Storage(&'a str, &'a str),
+    Compression(&'a str, &'a str),
+}
+
+impl ColOpt<'_> {
+    /// SET COMPRESSION never recurses.
+    fn recurses(&self) -> bool {
+        !matches!(self, ColOpt::Compression(..))
+    }
+}
+
+/// `ATExecReplicaIdentity`.
+pub(super) fn replica_identity(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    stmt: &ast::ReplicaIdentityStmt,
+) -> Result<()> {
+    let relid = tab.relid;
+    let x = ctx.xact;
+    let rel = tab.cur.rel(relid).unwrap().clone();
+    if stmt.identity_type != ast::REPLICA_IDENTITY_INDEX {
+        tab.cur = tab
+            .cur
+            .set_replica_identity(x, relid, stmt.identity_type, 0)?;
+        return Ok(());
+    }
+    let name = stmt.name.as_deref().unwrap_or_default();
+    let Some(ixrel) = tab.cur.rel_by_name(name, rel.relnamespace).cloned() else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "index \"%s\" for table \"%s\" does not exist", name, &rel.relname
+        ));
+    };
+    let ind = match tab.cur.index(ixrel.oid) {
+        Some(i) if i.indrelid == relid => i.clone(),
+        _ => {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"%s\" is not an index for table \"%s\"", &ixrel.relname, &rel.relname
+            ));
+        }
+    };
+    if !ind.indisunique {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot use non-unique index \"%s\" as replica identity", &ixrel.relname
+        ));
+    }
+    if !ind.indimmediate {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use non-immediate index \"%s\" as replica identity", &ixrel.relname
+        ));
+    }
+    if ind.indexprs.is_some() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use expression index \"%s\" as replica identity", &ixrel.relname
+        ));
+    }
+    if ind.indpred.is_some() {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use partial index \"%s\" as replica identity", &ixrel.relname
+        ));
+    }
+    for &attno in &ind.indkey[..ind.indnkeyatts as usize] {
+        if attno <= 0 {
+            return Err(error!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "index \"%s\" cannot be used as replica identity because column %d is a system column",
+                &ixrel.relname,
+                attno as i32
+            ));
+        }
+        let att = tab.cur.attribute(relid, attno).unwrap();
+        if !att.attnotnull {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "index \"%s\" cannot be used as replica identity because column \"%s\" is nullable",
+                &ixrel.relname,
+                &att.attname
+            ));
+        }
+        let nn = (tab.cur.constraints_of(relid))
+            .find(|c| c.contype == b'n' && c.conkey.as_deref().is_some_and(|k| k == [attno]));
+        if let Some(c) = nn
+            && !c.convalidated
+        {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot use index \"%s\" as replica identity", &ixrel.relname
+            )
+            .detail(
+                "The constraint \"%s\" on column \"%s\" is marked %s.",
+                vec![
+                    Arg::from(&c.conname),
+                    Arg::from(&att.attname),
+                    Arg::from("NOT VALID"),
+                ],
+            )
+            .hint(
+                "You might need to validate it using %s.",
+                vec![Arg::from("ALTER TABLE ... VALIDATE CONSTRAINT")],
+            ));
+        }
+    }
+    tab.cur = tab
+        .cur
+        .set_replica_identity(x, relid, stmt.identity_type, ind.indexrelid)?;
+    Ok(())
+}
+
+/// `ATExecClusterOn` (`name`) / `ATExecDropCluster`.
+pub(super) fn cluster_on(ctx: &QueryCtx, tab: &mut Altered, name: Option<&str>) -> Result<()> {
+    let relid = tab.relid;
+    let rel = tab.cur.rel(relid).unwrap().clone();
+    let mut index = 0;
+    if let Some(name) = name {
+        let Some(ixrel) = tab.cur.rel_by_name(name, rel.relnamespace).cloned() else {
+            return Err(error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "index \"%s\" for table \"%s\" does not exist", name, &rel.relname
+            ));
+        };
+        // check_index_is_clusterable
+        let ind = match tab.cur.index(ixrel.oid) {
+            Some(i) if i.indrelid == relid => i,
+            _ => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not an index for table \"%s\"", &ixrel.relname, &rel.relname
+                ));
+            }
+        };
+        if ind.indpred.is_some() {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot cluster on partial index \"%s\"", &ixrel.relname
+            ));
+        }
+        if !ind.indisvalid {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot cluster on invalid index \"%s\"", &ixrel.relname
+            ));
+        }
+        index = ixrel.oid;
+    }
+    tab.cur = tab.cur.set_index_clustered(ctx.xact, relid, index)?;
+    Ok(())
+}
+
+// --- ALTER CONSTRAINT ---
+
+/// The four triggers of a foreign key that follow its deferrability.
+const DEFERRABLE_TRIGGERS: [&str; 4] = [
+    "RI_FKey_noaction_del",
+    "RI_FKey_noaction_upd",
+    "RI_FKey_check_ins",
+    "RI_FKey_check_upd",
+];
+
+/// `ATExecAlterConstraint`.
+pub(super) fn alter_constraint(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    c: &ast::ATAlterConstraint,
+) -> Result<()> {
+    let relid = tab.relid;
+    let rel = tab.cur.rel(relid).unwrap().clone();
+    if rel.relkind == b'p' && !tab.recurse {
+        return Err(error!(
+            sqlstate::INVALID_TABLE_DEFINITION,
+            "constraint must be altered in child tables too"
+        )
+        .hint("Do not specify the ONLY keyword.", vec![]));
+    }
+    let Some(con) = (tab.cur.constraints_of(relid))
+        .find(|k| k.conname == c.conname && k.contypid == 0)
+        .cloned()
+    else {
+        return Err(error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "constraint \"%s\" of relation \"%s\" does not exist", &c.conname, &rel.relname
+        ));
+    };
+    if c.alter_deferrability && con.contype != b'f' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "constraint \"%s\" of relation \"%s\" is not a foreign key constraint",
+            &c.conname,
+            &rel.relname
+        ));
+    }
+    if c.alter_enforceability && !matches!(con.contype, b'f' | b'c') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot alter enforceability of constraint \"%s\" of relation \"%s\"",
+            &c.conname,
+            &rel.relname
+        )
+        .hint(
+            "Only foreign key and check constraints can change enforceability.",
+            vec![],
+        ));
+    }
+    if c.alter_inheritability && con.contype != b'n' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "constraint \"%s\" of relation \"%s\" is not a not-null constraint",
+            &c.conname,
+            &rel.relname
+        ));
+    }
+    if c.alter_inheritability && c.noinherit && rel.relkind == b'p' {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "not-null constraint \"%s\" on partitioned table \"%s\" cannot be NO INHERIT",
+            &c.conname,
+            &rel.relname
+        ));
+    }
+    if c.alter_inheritability && c.noinherit && con.coninhcount > 0 {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot alter inherited constraint \"%s\" on relation \"%s\"",
+            &con.conname,
+            &rel.relname
+        ));
+    }
+    if con.conparentid != 0 {
+        // The topmost constraint.
+        let mut top = tab.cur.constraint(con.conparentid);
+        while let Some(t) = top {
+            match tab.cur.constraint(t.conparentid) {
+                Some(next) if t.conparentid != 0 => top = Some(next),
+                _ => break,
+            }
+        }
+        let mut e = error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot alter constraint \"%s\" on relation \"%s\"", &c.conname, &rel.relname
+        );
+        if let Some(t) = top
+            && let Some(tr) = tab.cur.rel(t.conrelid)
+        {
+            e = e.detail(
+                "Constraint \"%s\" is derived from constraint \"%s\" of relation \"%s\".",
+                vec![
+                    Arg::from(&c.conname),
+                    Arg::from(&t.conname),
+                    Arg::from(&tr.relname),
+                ],
+            );
+        }
+        return Err(e.hint(
+            "You may alter the constraint it derives from instead.",
+            vec![],
+        ));
+    }
+    if c.alter_enforceability {
+        match con.contype {
+            b'f' => fk_enforceability(ctx, tab, &con, c.is_enforced)?,
+            _ => check_enforceability(ctx, tab, &con, c.is_enforced, false, &[])?,
+        }
+    } else if c.alter_deferrability
+        && (con.condeferrable != c.deferrable || con.condeferred != c.initdeferred)
+    {
+        let x = ctx.xact;
+        tab.cur = tab.cur.alter_constraint_entry(
+            x,
+            con.oid,
+            ConstraintChange {
+                deferrable: Some((c.deferrable, c.initdeferred)),
+                ..Default::default()
+            },
+        )?;
+        x.command_counter_increment()?;
+        tab.cur = tab.cur.set_fk_triggers_deferrable(
+            x,
+            con.oid,
+            &DEFERRABLE_TRIGGERS,
+            c.deferrable,
+            c.initdeferred,
+        )?;
+        x.command_counter_increment()?;
+    }
+    if c.alter_inheritability {
+        constraint_inheritability(ctx, tab, &con, c.noinherit)?;
+    }
+    Ok(())
+}
+
+/// `ATExecAlterFKConstrEnforceability` (no partitioned tables).
+fn fk_enforceability(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    con: &catalog::PgConstraint,
+    enforced: bool,
+) -> Result<()> {
+    let x = ctx.xact;
+    let changed = con.conenforced != enforced;
+    if changed {
+        tab.cur = tab.cur.alter_constraint_entry(
+            x,
+            con.oid,
+            ConstraintChange {
+                enforced: Some(enforced),
+                ..Default::default()
+            },
+        )?;
+        x.command_counter_increment()?;
+    }
+    if !enforced {
+        tab.cur = tab.cur.drop_constraint_triggers(x, con.oid)?;
+        x.command_counter_increment()?;
+    } else if changed {
+        let fk = catalog::NewForeignKey {
+            name: con.conname.clone(),
+            relid: con.conrelid,
+            fkattnum: con.conkey.clone().unwrap_or_default(),
+            pkrel: con.confrelid,
+            index: con.conindid,
+            pkattnum: con.confkey.clone().unwrap_or_default(),
+            pfeqop: con.conpfeqop.clone().unwrap_or_default(),
+            ppeqop: con.conppeqop.clone().unwrap_or_default(),
+            ffeqop: con.conffeqop.clone().unwrap_or_default(),
+            upd_action: con.confupdtype,
+            del_action: con.confdeltype,
+            match_type: con.confmatchtype,
+            del_set_cols: con.confdelsetcols.clone().unwrap_or_default(),
+            deferrable: con.condeferrable,
+            initdeferred: con.condeferred,
+            enforced: true,
+            validated: true,
+        };
+        tab.cur = tab.cur.create_fk_triggers(x, &fk, con.oid)?;
+        x.command_counter_increment()?;
+        tab.verify_fks.push(con.oid);
+    }
+    Ok(())
+}
+
+/// `ATExecAlterCheckConstrEnforceability`; `changing`: the constraints
+/// this command is changing to NOT ENFORCED (empty when not recursing).
+fn check_enforceability(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    con: &catalog::PgConstraint,
+    enforced: bool,
+    recursing: bool,
+    changing: &[Oid],
+) -> Result<()> {
+    let x = ctx.xact;
+    let rel = tab.cur.rel(con.conrelid).unwrap().clone();
+    let mut target = enforced;
+    // A parent that stays ENFORCED keeps the child ENFORCED.
+    if !enforced && (!recursing || !rel.relispartition) && con.coninhcount > 0 {
+        let parent = tab
+            .cur
+            .inheritance_parents(con.conrelid)
+            .into_iter()
+            .find_map(|p| {
+                (tab.cur.constraints_of(p))
+                    .find(|k| {
+                        k.conname == con.conname
+                            && k.contypid == 0
+                            && k.contype == b'c'
+                            && !k.connoinherit
+                            && k.conenforced
+                            && !changing.contains(&k.oid)
+                    })
+                    .map(|_| p)
+            });
+        if let Some(p) = parent {
+            if !recursing {
+                return Err(error!(
+                    sqlstate::INVALID_OBJECT_DEFINITION,
+                    "cannot mark inherited constraint \"%s\" as %s", &con.conname, "NOT ENFORCED"
+                )
+                .detail(
+                    "The matching constraint on parent table \"%s\" is %s.",
+                    vec![
+                        Arg::from(&tab.cur.rel(p).unwrap().relname),
+                        Arg::from("ENFORCED"),
+                    ],
+                ));
+            }
+            target = true;
+        }
+    }
+    if recursing && enforced && con.conenforced && !con.convalidated {
+        return Err(error!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "constraint \"%s\" conflicts with NOT VALID constraint on child table \"%s\"",
+            &con.conname,
+            &rel.relname
+        )
+        .hint(
+            "You may need to use %s on table \"%s\" first.",
+            vec![
+                Arg::from("ALTER TABLE ... VALIDATE CONSTRAINT"),
+                Arg::from(&rel.relname),
+            ],
+        ));
+    }
+    let changed = con.conenforced != target;
+    if changed {
+        tab.cur = tab.cur.alter_constraint_entry(
+            x,
+            con.oid,
+            ConstraintChange {
+                enforced: Some(target),
+                ..Default::default()
+            },
+        )?;
+        x.command_counter_increment()?;
+    }
+    if (!enforced || changed) && !recursing && !con.connoinherit {
+        let kids: Vec<Oid> = tab.cur.find_all_inheritors(con.conrelid);
+        let mut changing = changing.to_vec();
+        let mut kid_cons = Vec::new();
+        for &k in kids.iter().filter(|&&k| k != con.conrelid) {
+            if !tab.recurse {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "constraint must be altered on child tables too"
+                )
+                .hint("Do not specify the ONLY keyword.", vec![]));
+            }
+            let kc = (tab.cur.constraints_of(k))
+                .find(|c| c.conname == con.conname && c.contypid == 0)
+                .cloned();
+            if let Some(kc) = kc {
+                if !enforced {
+                    changing.push(kc.oid);
+                }
+                kid_cons.push(kc);
+            }
+        }
+        if !enforced {
+            changing.push(con.oid);
+        }
+        for kc in kid_cons {
+            let cur = tab.cur.constraint(kc.oid).unwrap().clone();
+            check_enforceability(ctx, tab, &cur, enforced, true, &changing)?;
+        }
+    }
+    // Phase 3 checks the rows against it.
+    if rel.relkind == b'r' && !con.conenforced && target {
+        let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
+        tab.verify.push((con.conrelid, con.conname.clone(), expr));
+    }
+    Ok(())
+}
+
+/// `ATExecAlterConstrInheritability` (children without NOT NULL
+/// propagation are not supported).
+fn constraint_inheritability(
+    ctx: &QueryCtx,
+    tab: &mut Altered,
+    con: &catalog::PgConstraint,
+    noinherit: bool,
+) -> Result<()> {
+    if noinherit == con.connoinherit {
+        return Ok(());
+    }
+    let x = ctx.xact;
+    tab.cur = tab.cur.alter_constraint_entry(
+        x,
+        con.oid,
+        ConstraintChange {
+            noinherit: Some(noinherit),
+            ..Default::default()
+        },
+    )?;
+    x.command_counter_increment()?;
+    if !tab.cur.inheritance_children(con.conrelid).is_empty() {
+        return Err(not_supported(
+            "ALTER CONSTRAINT ... [NO] INHERIT on a table with inheritance children",
+        ));
+    }
+    Ok(())
+}
+
+// --- OF type, NOT OF ---
+
+/// `ATExecAddOf`.
+pub(super) fn add_of(cx: &Cx, ctx: &QueryCtx, tab: &mut Altered, tn: &ast::TypeName) -> Result<()> {
+    let relid = tab.relid;
+    let cat = &tab.cur;
+    let rel = cat.rel(relid).unwrap().clone();
+    let names: Vec<&str> = tn.names.iter().map(String::as_str).collect();
+    let typid = cat.typename_type_id(cx.sp, &names, false)?;
+    let typ = cat.typ(typid).unwrap().clone();
+    let be = |t: Oid| crate::analyze::format_type_be(cat, cx.sp, t);
+    // check_of_type
+    if typ.typtype != b'c' {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "type %s is not a composite type",
+            be(typid)
+        ));
+    }
+    if cat.rel(typ.typrelid).is_none_or(|r| r.relkind != b'c') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "type %s is the row type of another table",
+            be(typid)
+        )
+        .detail(
+            "A typed table must use a stand-alone composite type created with CREATE TYPE.",
+            vec![],
+        ));
+    }
+    if !ctx.superuser && !cat.object_aclcheck(1247, typid, ctx.role, catalog::ACL_USAGE) {
+        return Err(crate::aclchk::aclcheck_error(ObjectType::Type, &be(typid)));
+    }
+    if !cat.inheritance_parents(relid).is_empty() {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "typed tables cannot inherit"
+        ));
+    }
+    // The columns must match, in order (attnotnull need not).
+    let live = |r: Oid| -> Vec<catalog::PgAttribute> {
+        (cat.attributes(r).iter())
+            .filter(|a| a.attnum > 0 && !a.attisdropped)
+            .cloned()
+            .collect()
+    };
+    let (tcols, rcols) = (live(typ.typrelid), live(relid));
+    for (i, t) in tcols.iter().enumerate() {
+        let Some(c) = rcols.get(i) else {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "table is missing column \"%s\"", &t.attname
+            ));
+        };
+        if c.attname != t.attname {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "table has column \"%s\" where type requires \"%s\"", &c.attname, &t.attname
+            ));
+        }
+        if c.atttypid != t.atttypid
+            || c.atttypmod != t.atttypmod
+            || c.attcollation != t.attcollation
+        {
+            return Err(error!(
+                sqlstate::DATATYPE_MISMATCH,
+                "table \"%s\" has different type for column \"%s\"", &rel.relname, &t.attname
+            ));
+        }
+    }
+    if let Some(c) = rcols.get(tcols.len()) {
+        return Err(error!(
+            sqlstate::DATATYPE_MISMATCH,
+            "table has extra column \"%s\"", &c.attname
+        ));
+    }
+    tab.cur = tab.cur.set_reloftype(ctx.xact, relid, typid)?;
+    Ok(())
+}
+
+/// `ATExecDropOf`.
+pub(super) fn drop_of(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
+    let rel = tab.cur.rel(tab.relid).unwrap();
+    if rel.reloftype == 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not a typed table", &rel.relname
+        ));
+    }
+    tab.cur = tab.cur.set_reloftype(ctx.xact, tab.relid, 0)?;
+    Ok(())
+}
+
+// --- SET ACCESS METHOD, SET TABLESPACE, SET LOGGED / UNLOGGED ---
+
+/// `ATPrepSetAccessMethod`: heap is the only table access method, so
+/// the only possible change is a catalog-only one for relations without
+/// storage, which we don't have yet.
+pub(super) fn prep_access_method(
+    cx: &Cx,
+    ctx: &QueryCtx,
+    rel: &catalog::PgClass,
+    amname: Option<&str>,
+) -> Result<()> {
+    let cat = cx.cat;
+    let default;
+    let name = match amname {
+        Some(n) => n,
+        None if rel.relkind == b'p' => return Ok(()),
+        None => {
+            default = ctx
+                .guc
+                .guc()
+                .get("default_table_access_method")
+                .unwrap_or_default();
+            &default
+        }
+    };
+    let am = cat.am_by_name(name).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "access method \"%s\" does not exist", name
+        )
+    })?;
+    if am.amtype != b't' {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access method \"%s\" is not of type %s", &am.amname, "TABLE"
+        ));
+    }
+    if rel.relam != am.oid {
+        return Err(not_supported("changing the access method of a relation"));
+    }
+    Ok(())
+}
+
+/// `ATPrepSetTableSpace`: the tablespace (0: the database's default).
+pub(super) fn prep_tablespace(cx: &Cx, ctx: &QueryCtx, name: &str) -> Result<Oid> {
+    crate::utility::relation_tablespace(cx, ctx, Some(name), b'p')
+}
+
+/// `ATExecSetTableSpace` / `ATExecSetTableSpaceNoStorage`
+/// (`CheckRelationTableSpaceMove` first).
+pub(super) fn set_tablespace(ctx: &QueryCtx, tab: &mut Altered, spc: Oid) -> Result<()> {
+    let relid = tab.relid;
+    let rel = tab.cur.rel(relid).unwrap().clone();
+    if spc == rel.reltablespace {
+        return Ok(());
+    }
+    if rel.relfilenode == 0 && !matches!(rel.relkind, b'p' | b'I') {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move system relation \"%s\"", &rel.relname
+        ));
+    }
+    if spc == storage::smgr::GLOBAL_TABLESPACE {
+        return Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "only shared relations can be placed in pg_global tablespace"
+        ));
+    }
+    if others_temp(&tab.cur, ctx, relid) {
+        return Err(error!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move temporary tables of other sessions"
+        ));
+    }
+    if matches!(rel.relkind, b'p' | b'I') {
+        return Err(not_supported("SET TABLESPACE of a partitioned relation"));
+    }
+    tab.cur = tab.cur.set_tablespace(ctx.xact, relid, spc)?;
+    Ok(())
+}
+
+/// `ATPrepChangePersistence`: `None` when there is nothing to do.
+pub(super) fn prep_persistence(
+    cat: &CatalogSnapshot,
+    rel: &catalog::PgClass,
+    relid: Oid,
+    to_logged: bool,
+) -> Result<Option<u8>> {
+    let schema = cat.namespace(rel.relnamespace).map(|n| n.nspname.clone());
+    match rel.relpersistence {
+        b't' => {
+            let mut e = error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot change logged status of table \"%s\" because it is temporary", &rel.relname
+            );
+            e.schema = schema;
+            e.table = Some(rel.relname.clone());
+            return Err(e);
+        }
+        b'p' if to_logged => return Ok(None),
+        b'u' if !to_logged => return Ok(None),
+        _ => {}
+    }
+    // Permanent tables cannot reference unlogged ones.
+    for con in cat.rows.constraint.iter().filter(|c| {
+        c.contype == b'f'
+            && if to_logged {
+                c.conrelid == relid
+            } else {
+                c.confrelid == relid
+            }
+    }) {
+        let other = if to_logged {
+            con.confrelid
+        } else {
+            con.conrelid
+        };
+        if other == relid {
+            continue;
+        }
+        let Some(o) = cat.rel(other) else { continue };
+        if (o.relpersistence == b'p') != to_logged {
+            continue;
+        }
+        let mut e = if to_logged {
+            error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "could not change table \"%s\" to logged because it references unlogged table \"%s\"",
+                &rel.relname,
+                &o.relname
+            )
+        } else {
+            error!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "could not change table \"%s\" to unlogged because it references logged table \"%s\"",
+                &rel.relname,
+                &o.relname
+            )
+        };
+        e.schema = schema;
+        e.table = Some(rel.relname.clone());
+        e.constraint = Some(con.conname.clone());
+        return Err(e);
+    }
+    Ok(Some(if to_logged { b'p' } else { b'u' }))
+}
+
+/// The catalog side of SET LOGGED / SET UNLOGGED; phase 3 rewrites the
+/// table and its indexes into new files of that persistence.
+pub(super) fn set_persistence(ctx: &QueryCtx, tab: &mut Altered, persistence: u8) -> Result<()> {
+    tab.cur = tab.cur.set_persistence(ctx.xact, tab.relid, persistence)?;
+    tab.rewrite = true;
+    tab.chg_persistence = true;
+    Ok(())
+}

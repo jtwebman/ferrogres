@@ -77,11 +77,10 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
             ObjectType::Table | ObjectType::View | ObjectType::Matview
         ),
         Stmt::AlterTable(a) => {
-            matches!(a.objtype, ObjectType::Table | ObjectType::Matview)
-                || (a.objtype == ObjectType::Index
-                    && a.cmds
-                        .iter()
-                        .all(|c| c.subtype == ast::AlterTableType::AttachPartition))
+            matches!(
+                a.objtype,
+                ObjectType::Table | ObjectType::Matview | ObjectType::Index
+            )
         }
         Stmt::Rename(r) => {
             matches!(
@@ -264,10 +263,15 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
         }
         Stmt::RefreshMatView(r) => (tag.to_string(), crate::matview::refresh(&cx, r, ctx, n)?),
         Stmt::CreateTableAs(_) | Stmt::Select(_) => tablecmds::ctas(&cx, stmt, ctx, n)?,
-        Stmt::AlterTable(a) if a.objtype == ObjectType::Index => (
-            tag.to_string(),
-            crate::partcmds::alter_index_attach(&cx, ctx, a)?,
-        ),
+        Stmt::AlterTable(a)
+            if a.objtype == ObjectType::Index
+                && (a.cmds.iter()).all(|c| c.subtype == ast::AlterTableType::AttachPartition) =>
+        {
+            (
+                tag.to_string(),
+                crate::partcmds::alter_index_attach(&cx, ctx, a)?,
+            )
+        }
         Stmt::AlterTable(a) => (tag.to_string(), tablecmds::alter_table(&cx, a, ctx, n)?),
         Stmt::Rename(r) => (tag.to_string(), tablecmds::rename(&cx, r, ctx, n)?),
         Stmt::AlterObjectSchema(a) => (tag.to_string(), tablecmds::set_schema(&cx, a, ctx, n)?),
