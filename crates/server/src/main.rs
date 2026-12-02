@@ -107,7 +107,8 @@ impl Catalogs {
     /// Commit `tx` and make its catalog changes what new statements see.
     /// `ddl`: database `db`'s catalogs changed from `base` to `ours`; if
     /// someone else's DDL committed since `base`, ours doesn't have it, so
-    /// the database reloads from disk (which has both) on next use.
+    /// the catalogs we changed are reread from disk (which has both) into
+    /// the current snapshot (`CatalogSnapshot::merge`).
     /// `shared`: shared catalogs changed, which every snapshot holds, so
     /// they all reload. Holding the lock across the commit keeps two
     /// committers from both thinking they're first.
@@ -140,9 +141,17 @@ impl Catalogs {
                 Some(cur) if Arc::ptr_eq(cur, &base) => {
                     m.insert(db, ours);
                 }
-                _ => {
-                    m.remove(&db);
-                }
+                // Reread only the catalogs we changed: a full reload here
+                // stalled every session after each concurrent DDL commit.
+                Some(cur) => match cur.merge(&self.cluster, &base, &ours) {
+                    Ok(new) => {
+                        m.insert(db, Arc::new(new));
+                    }
+                    Err(_) => {
+                        m.remove(&db);
+                    }
+                },
+                None => {}
             }
         }
         Ok(())

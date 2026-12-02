@@ -303,6 +303,170 @@ fn read<R: Row>(c: &Cluster, loc: RelFileLocator, desc: &[Attr], relname: &str) 
     Ok(out)
 }
 
+/// Read the catalogs of `db` into `rows` (`database` already there): all
+/// of them, or with `only = Some((base, ours))` just those that differ
+/// between the two (pg_database included then).
+fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> Result<()> {
+    // Every field, so that a new one isn't forgotten here.
+    let Rows {
+        database: _,
+        authid: _,
+        auth_members: _,
+        acls: _,
+        namespace: _,
+        class: _,
+        attribute: _,
+        typ: _,
+        proc: _,
+        aggregate: _,
+        operator: _,
+        cast: _,
+        attrdef: _,
+        constraint: _,
+        collation: _,
+        am: _,
+        opclass: _,
+        opfamily: _,
+        amop: _,
+        amproc: _,
+        db_role_setting: _,
+        language: _,
+        inherits: _,
+        partitioned_table: _,
+        range: _,
+        enums: _,
+        ts_parser: _,
+        ts_template: _,
+        ts_dict: _,
+        ts_config: _,
+        ts_config_map: _,
+        extension: _,
+        rewrite: _,
+        policy: _,
+        statistic_ext: _,
+        event_trigger: _,
+        default_acl: _,
+        publication: _,
+        publication_rel: _,
+        publication_namespace: _,
+        subscription: _,
+        subscription_rel: _,
+        fdw: _,
+        foreign_server: _,
+        user_mapping: _,
+        foreign_table: _,
+        trigger: _,
+        index: _,
+        sqlbody: _,
+        identity_seqs: _,
+        relmap_xid: _,
+    } = rows;
+    macro_rules! changed {
+        ($f:ident) => {
+            only.is_none_or(|(b, o)| b.$f != o.$f)
+        };
+    }
+    let boot = |relid| bootstrap::desc(relid).expect("bootstrap catalog");
+    if only.is_some() && changed!(database) {
+        let loc = c.locator(None, bootstrap::PG_DATABASE, "pg_database", 0, 0)?;
+        rows.database = read(c, loc, &boot(bootstrap::PG_DATABASE), "pg_database")?;
+    }
+    // pg_class and pg_attribute are mapped and have bootstrap
+    // descriptors; every other catalog is found and described by them.
+    let loc = |relid, name| c.locator(Some(db), relid, name, 0, 0);
+    if changed!(class) {
+        let desc = boot(bootstrap::PG_CLASS);
+        rows.class = read(c, loc(bootstrap::PG_CLASS, "pg_class")?, &desc, "pg_class")?;
+    }
+    if changed!(attribute) {
+        let desc = boot(bootstrap::PG_ATTRIBUTE);
+        let loc = loc(bootstrap::PG_ATTRIBUTE, "pg_attribute")?;
+        rows.attribute = read(c, loc, &desc, "pg_attribute")?;
+    }
+    let s = CatalogSnapshot::new(
+        db,
+        Rows {
+            database: rows.database.clone(),
+            class: rows.class.clone(),
+            attribute: rows.attribute.clone(),
+            ..Rows::default()
+        },
+    );
+    fn get<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
+        let name = &s
+            .rel(R::RELID)
+            .ok_or_else(|| lookup_failed(R::RELID))?
+            .relname;
+        read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
+    }
+    macro_rules! reload {
+        ($($f:ident),* $(,)?) => {$(
+            if changed!($f) {
+                rows.$f = get(c, &s)?;
+            }
+        )*};
+    }
+    reload!(
+        authid,
+        auth_members,
+        namespace,
+        typ,
+        proc,
+        aggregate,
+        operator,
+        cast,
+        attrdef,
+        constraint,
+        collation,
+        am,
+        opclass,
+        opfamily,
+        amop,
+        amproc,
+        db_role_setting,
+        language,
+        inherits,
+        partitioned_table,
+        range,
+        enums,
+        ts_parser,
+        ts_template,
+        ts_dict,
+        ts_config,
+        ts_config_map,
+        extension,
+        rewrite,
+        policy,
+        statistic_ext,
+        event_trigger,
+        default_acl,
+        publication,
+        publication_rel,
+        publication_namespace,
+        subscription_rel,
+        fdw,
+        foreign_server,
+        user_mapping,
+        foreign_table,
+        trigger,
+        index,
+    );
+    if changed!(acls) {
+        rows.acls = acl::read_acls(c, &s)?;
+    }
+    if changed!(subscription) {
+        rows.subscription = get(c, &s)?;
+        rows.subscription.retain(|s| s.subdbid == db.oid);
+    }
+    if changed!(proc) || changed!(sqlbody) {
+        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
+    }
+    if changed!(identity_seqs) {
+        rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
+    }
+    Ok(())
+}
+
 impl CatalogSnapshot {
     /// Load the catalogs of database `dbname` from a data folder.
     pub fn load(c: &Cluster, dbname: &str) -> Result<CatalogSnapshot> {
@@ -322,84 +486,29 @@ impl CatalogSnapshot {
             oid: me.oid,
             tablespace: me.dattablespace,
         };
-        // pg_class and pg_attribute are mapped and have bootstrap
-        // descriptors; every other catalog is found and described by them.
-        let loc = |relid, name| c.locator(Some(db), relid, name, 0, 0);
-        let class = read(
-            c,
-            loc(bootstrap::PG_CLASS, "pg_class")?,
-            &boot(bootstrap::PG_CLASS),
-            "pg_class",
-        )?;
-        let attribute = read(
-            c,
-            loc(bootstrap::PG_ATTRIBUTE, "pg_attribute")?,
-            &boot(bootstrap::PG_ATTRIBUTE),
-            "pg_attribute",
-        )?;
         let mut rows = Rows {
             database,
-            class,
-            attribute,
             ..Rows::default()
         };
-        let s = CatalogSnapshot::new(db, rows.clone());
-        fn get<R: Row>(c: &Cluster, s: &CatalogSnapshot) -> Result<Vec<R>> {
-            let name = &s
-                .rel(R::RELID)
-                .ok_or_else(|| lookup_failed(R::RELID))?
-                .relname;
-            read(c, s.locator(c, R::RELID)?, &s.tuple_desc(R::RELID), name)
-        }
-        rows.authid = get(c, &s)?;
-        rows.auth_members = get(c, &s)?;
-        rows.acls = acl::read_acls(c, &s)?;
-        rows.namespace = get(c, &s)?;
-        rows.typ = get(c, &s)?;
-        rows.proc = get(c, &s)?;
-        rows.aggregate = get(c, &s)?;
-        rows.operator = get(c, &s)?;
-        rows.cast = get(c, &s)?;
-        rows.attrdef = get(c, &s)?;
-        rows.constraint = get(c, &s)?;
-        rows.collation = get(c, &s)?;
-        rows.am = get(c, &s)?;
-        rows.opclass = get(c, &s)?;
-        rows.opfamily = get(c, &s)?;
-        rows.amop = get(c, &s)?;
-        rows.amproc = get(c, &s)?;
-        rows.db_role_setting = get(c, &s)?;
-        rows.language = get(c, &s)?;
-        rows.inherits = get(c, &s)?;
-        rows.partitioned_table = get(c, &s)?;
-        rows.range = get(c, &s)?;
-        rows.enums = get(c, &s)?;
-        rows.ts_parser = get(c, &s)?;
-        rows.ts_template = get(c, &s)?;
-        rows.ts_dict = get(c, &s)?;
-        rows.ts_config = get(c, &s)?;
-        rows.ts_config_map = get(c, &s)?;
-        rows.extension = get(c, &s)?;
-        rows.rewrite = get(c, &s)?;
-        rows.policy = get(c, &s)?;
-        rows.statistic_ext = get(c, &s)?;
-        rows.event_trigger = get(c, &s)?;
-        rows.default_acl = get(c, &s)?;
-        rows.publication = get(c, &s)?;
-        rows.publication_rel = get(c, &s)?;
-        rows.publication_namespace = get(c, &s)?;
-        rows.subscription = get(c, &s)?;
-        rows.subscription.retain(|s| s.subdbid == db.oid);
-        rows.subscription_rel = get(c, &s)?;
-        rows.fdw = get(c, &s)?;
-        rows.foreign_server = get(c, &s)?;
-        rows.user_mapping = get(c, &s)?;
-        rows.foreign_table = get(c, &s)?;
-        rows.trigger = get(c, &s)?;
-        rows.index = get(c, &s)?;
-        rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;
-        rows.identity_seqs = sequence::read_identity_seqs(c, &s)?;
+        fill(c, db, &mut rows, None)?;
         Ok(CatalogSnapshot::new(db, rows))
+    }
+
+    /// The catalogs after a DDL commit when someone else's DDL committed
+    /// since ours started: `self` (the latest published snapshot) with
+    /// fresh copies of the catalogs our transaction changed, i.e. those
+    /// that differ between `base` (what it started from) and `ours`.
+    /// Like stock's invalidation messages (inval.c), only what changed is
+    /// reread; the caller holds off other DDL commits meanwhile.
+    pub fn merge(
+        &self,
+        c: &Cluster,
+        base: &CatalogSnapshot,
+        ours: &CatalogSnapshot,
+    ) -> Result<CatalogSnapshot> {
+        let mut rows = self.rows.clone();
+        fill(c, self.db, &mut rows, Some((&base.rows, &ours.rows)))?;
+        Ok(CatalogSnapshot::new(self.db, rows))
     }
 
     /// Index `rows`. Cheap enough (a few ms) to redo after each DDL.
