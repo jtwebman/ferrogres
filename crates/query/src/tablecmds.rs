@@ -437,6 +437,8 @@ struct Altered<'a> {
     old: &'a CatalogSnapshot,
     cur: CatalogSnapshot,
     rewrite: bool,
+    /// `AT_REWRITE_*` bits, for the table_rewrite event.
+    rewrite_reason: i32,
     verify_not_null: bool,
     /// New column values for phase 3: (attnum, expression on the old row).
     newvals: Vec<(i16, Expr)>,
@@ -1158,6 +1160,7 @@ fn alter_table_rec(
         old: cat,
         cur: copy(cat),
         rewrite: false,
+        rewrite_reason: 0,
         verify_not_null: false,
         newvals: Vec::new(),
         recurse: stmt.relation.inh,
@@ -1505,6 +1508,7 @@ fn exec_cmd<'a>(
             if let Some(e) = &eff_default {
                 if is_volatile(&tab.cur, e) {
                     tab.rewrite = true;
+                    tab.rewrite_reason |= 2;
                     tab.gen_rewrite = true;
                 } else {
                     let r = run_plan(
@@ -1581,6 +1585,7 @@ fn exec_cmd<'a>(
                 )?;
                 if col.generated == b's' {
                     tab.rewrite = true;
+                    tab.rewrite_reason |= 2;
                     tab.gen_rewrite = true;
                     tab.gen_attnums.push(attnum);
                     tab.newvals.push((attnum, c.expr));
@@ -1599,6 +1604,7 @@ fn exec_cmd<'a>(
                 tab.newvals.push((attnum, e));
             } else if let Some(e) = domain_null {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 2;
                 tab.newvals.push((attnum, e));
             }
             if missing.is_none() && not_null {
@@ -1858,6 +1864,7 @@ fn exec_cmd<'a>(
             )?;
             if a.attgenerated == b's' {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 2;
                 tab.gen_rewrite = true;
                 tab.gen_attnums.push(a.attnum);
                 tab.newvals.push((a.attnum, c.expr));
@@ -2110,6 +2117,7 @@ fn exec_cmd<'a>(
             }
             if requires_rewrite(&transform, attnum) {
                 tab.rewrite = true;
+                tab.rewrite_reason |= 4;
             }
             // RememberAllDependentForRebuilding: a generated column using it.
             if let Some(g) = crate::generated::user_of(&tab.cur, relid, attnum) {
@@ -2495,6 +2503,7 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         return Ok(());
     }
     if tab.rewrite {
+        crate::evtrig::table_rewrite(ctx, relid, tab.rewrite_reason)?;
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
             && others_temp(tab.old, ctx, relid)
         {

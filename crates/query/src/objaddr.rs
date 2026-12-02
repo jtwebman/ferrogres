@@ -1,0 +1,359 @@
+//! Object identification (src/backend/catalog/objectaddress.c
+//! `getObjectTypeDescription`, `getObjectIdentityParts`,
+//! `pg_identify_object`, `pg_identify_object_as_address`,
+//! `pg_get_object_address`), for the classes this server has.
+
+use crate::analyze::format_type_be;
+use catalog::{CatalogSnapshot, SearchPath};
+use storage::Oid;
+
+pub(crate) type ObjAddr = (Oid, Oid, i32);
+
+/// What `pg_identify_object` and `pg_identify_object_as_address` report.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ident {
+    pub type_desc: String,
+    /// `schema` and `name` of `pg_identify_object`.
+    pub schema: Option<String>,
+    pub name: Option<String>,
+    pub identity: String,
+    pub names: Vec<String>,
+    pub args: Vec<String>,
+}
+
+fn q(s: &str) -> String {
+    guc::quote_identifier(s, false)
+}
+
+fn qq(schema: &str, name: &str) -> String {
+    format!("{}.{}", q(schema), q(name))
+}
+
+/// A search path that makes nothing visible: every name comes out qualified.
+fn nopath() -> SearchPath {
+    SearchPath {
+        path: Vec::new(),
+        creation: None,
+        temp_creation_pending: false,
+        temp: None,
+        role: 0,
+    }
+}
+
+/// `format_type_be_qualified`.
+pub(crate) fn type_q(cat: &CatalogSnapshot, t: Oid) -> String {
+    format_type_be(cat, &nopath(), t)
+}
+
+/// `get_namespace_name_or_temp`.
+fn nsp_name(cat: &CatalogSnapshot, temp: Option<Oid>, nsp: Oid) -> Option<String> {
+    if temp == Some(nsp) {
+        return Some("pg_temp".into());
+    }
+    cat.namespace(nsp).map(|n| n.nspname.clone())
+}
+
+/// `getRelationIdentity`: `(identity, [schema, name])`.
+fn relation_identity(
+    cat: &CatalogSnapshot,
+    temp: Option<Oid>,
+    relid: Oid,
+) -> Option<(String, Vec<String>)> {
+    let r = cat.rel(relid)?;
+    let s = nsp_name(cat, temp, r.relnamespace)?;
+    Some((qq(&s, &r.relname), vec![s, r.relname.clone()]))
+}
+
+fn opfamily_identity(
+    cat: &CatalogSnapshot,
+    temp: Option<Oid>,
+    f: Oid,
+) -> Option<(String, Vec<String>)> {
+    let o = cat.opfamily(f)?;
+    let am = cat.am(o.opfmethod)?;
+    let s = nsp_name(cat, temp, o.opfnamespace)?;
+    Some((
+        format!("{} USING {}", qq(&s, &o.opfname), q(&am.amname)),
+        vec![am.amname.clone(), s, o.opfname.clone()],
+    ))
+}
+
+/// `getObjectTypeDescription` and `getObjectIdentityParts` with the
+/// schema and name columns of `pg_identify_object`; `None` if the object
+/// doesn't exist or is of a class we don't know.
+pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> Option<Ident> {
+    use catalog::*;
+    let (class, obj, sub) = a;
+    let nsp = |n: Oid| nsp_name(cat, temp, n);
+    let mut id = Ident::default();
+    match class {
+        PG_CLASS_RELID => {
+            let r = cat.rel(obj)?;
+            let kind = match r.relkind {
+                b'r' | b'p' => "table",
+                b'i' | b'I' => "index",
+                b'S' => "sequence",
+                b't' => "toast table",
+                b'v' => "view",
+                b'm' => "materialized view",
+                b'c' => "composite type",
+                b'f' => "foreign table",
+                _ => "relation",
+            };
+            id.type_desc = if sub != 0 {
+                format!("{kind} column")
+            } else {
+                kind.to_string()
+            };
+            let attr = if sub != 0 {
+                Some(cat.attribute(obj, sub as i16)?.attname.clone())
+            } else {
+                None
+            };
+            let (mut ident, mut names) = relation_identity(cat, temp, obj)?;
+            if let Some(a) = attr {
+                ident = format!("{ident}.{}", q(&a));
+                names.push(a);
+            }
+            id.schema = nsp(r.relnamespace);
+            if sub == 0 {
+                id.name = Some(r.relname.clone());
+            }
+            id.identity = ident;
+            id.names = names;
+        }
+        PG_PROC_RELID => {
+            let p = cat.proc(obj)?;
+            id.type_desc = match p.prokind {
+                b'p' => "procedure",
+                b'a' => "aggregate",
+                _ => "function",
+            }
+            .into();
+            let s = nsp(p.pronamespace)?;
+            let args: Vec<String> = p.proargtypes.iter().map(|&t| type_q(cat, t)).collect();
+            id.identity = format!("{}({})", qq(&s, &p.proname), args.join(","));
+            id.schema = Some(s.clone());
+            id.names = vec![s, p.proname.clone()];
+            id.args = args;
+        }
+        PG_TYPE_RELID => {
+            let t = cat.typ(obj)?;
+            id.type_desc = "type".into();
+            id.identity = type_q(cat, obj);
+            id.names = vec![id.identity.clone()];
+            id.schema = nsp(t.typnamespace);
+            id.name = Some(t.typname.clone());
+        }
+        PG_CAST => {
+            let c = cat.rows.cast.iter().find(|c| c.oid == obj)?;
+            id.type_desc = "cast".into();
+            let (s, t) = (type_q(cat, c.castsource), type_q(cat, c.casttarget));
+            id.identity = format!("({s} AS {t})");
+            id.names = vec![s];
+            id.args = vec![t];
+        }
+        PG_COLLATION => {
+            let c = cat.collation(obj)?;
+            id.type_desc = "collation".into();
+            let s = nsp(c.collnamespace)?;
+            id.identity = qq(&s, &c.collname);
+            id.schema = Some(s.clone());
+            id.name = Some(c.collname.clone());
+            id.names = vec![s, c.collname.clone()];
+        }
+        PG_CONSTRAINT => {
+            let c = cat.constraint(obj)?;
+            if c.conrelid != 0 {
+                id.type_desc = "table constraint".into();
+                let (ri, mut names) = relation_identity(cat, temp, c.conrelid)?;
+                id.identity = format!("{} on {ri}", q(&c.conname));
+                names.push(c.conname.clone());
+                id.names = names;
+            } else {
+                id.type_desc = "domain constraint".into();
+                let d = identify(cat, temp, (PG_TYPE_RELID, c.contypid, 0))?;
+                id.identity = format!("{} on {}", q(&c.conname), d.identity);
+                id.names = d.names;
+                id.args = vec![c.conname.clone()];
+            }
+            id.schema = nsp(c.connamespace);
+        }
+        PG_ATTRDEF => {
+            let d = cat.rows.attrdef.iter().find(|d| d.oid == obj)?;
+            id.type_desc = "default value".into();
+            let col = identify(cat, temp, (PG_CLASS_RELID, d.adrelid, d.adnum as i32))?;
+            id.identity = format!("for {}", col.identity);
+            id.names = col.names;
+        }
+        PG_LANGUAGE_RELID => {
+            let l = cat.language(obj)?;
+            id.type_desc = "language".into();
+            id.identity = q(&l.lanname);
+            id.names = vec![l.lanname.clone()];
+            id.name = Some(l.lanname.clone());
+        }
+        PG_OPERATOR => {
+            let o = cat.oper(obj)?;
+            id.type_desc = "operator".into();
+            let s = nsp(o.oprnamespace)?;
+            let t = |t: Oid| {
+                if t == 0 {
+                    "NONE".to_string()
+                } else {
+                    type_q(cat, t)
+                }
+            };
+            let (l, r) = (t(o.oprleft), t(o.oprright));
+            id.identity = format!("{}.{}({l},{r})", q(&s), o.oprname);
+            id.schema = Some(s.clone());
+            id.names = vec![s, o.oprname.clone()];
+            id.args = vec![l, r];
+        }
+        PG_OPCLASS => {
+            let o = cat.opclass(obj)?;
+            let am = cat.am(o.opcmethod)?;
+            id.type_desc = "operator class".into();
+            let s = nsp(o.opcnamespace)?;
+            id.identity = format!("{} USING {}", qq(&s, &o.opcname), q(&am.amname));
+            id.schema = Some(s.clone());
+            id.name = Some(o.opcname.clone());
+            id.names = vec![am.amname.clone(), s, o.opcname.clone()];
+        }
+        PG_OPFAMILY => {
+            let o = cat.opfamily(obj)?;
+            id.type_desc = "operator family".into();
+            let (ident, names) = opfamily_identity(cat, temp, obj)?;
+            id.identity = ident;
+            id.names = names;
+            id.schema = nsp(o.opfnamespace);
+            id.name = Some(o.opfname.clone());
+        }
+        PG_AM => {
+            let am = cat.am(obj)?;
+            id.type_desc = "access method".into();
+            id.identity = q(&am.amname);
+            id.names = vec![am.amname.clone()];
+            id.name = Some(am.amname.clone());
+        }
+        PG_REWRITE_RELID => {
+            let r = cat.rows.rewrite.iter().find(|r| r.oid == obj)?;
+            id.type_desc = "rule".into();
+            let (ri, mut names) = relation_identity(cat, temp, r.ev_class)?;
+            id.identity = format!("{} on {ri}", q(&r.rulename));
+            names.push(r.rulename.clone());
+            id.names = names;
+        }
+        PG_TRIGGER => {
+            let t = cat.trigger(obj)?;
+            id.type_desc = "trigger".into();
+            let (ri, mut names) = relation_identity(cat, temp, t.tgrelid)?;
+            id.identity = format!("{} on {ri}", q(&t.tgname));
+            names.push(t.tgname.clone());
+            id.names = names;
+        }
+        PG_NAMESPACE_RELID => {
+            let n = nsp(obj)?;
+            id.type_desc = "schema".into();
+            id.identity = q(&n);
+            id.name = Some(cat.namespace(obj)?.nspname.clone());
+            id.names = vec![n];
+        }
+        PG_TS_PARSER | PG_TS_DICT | PG_TS_TEMPLATE | PG_TS_CONFIG => {
+            let (desc, n, name) = match class {
+                PG_TS_PARSER => {
+                    let r = cat.rows.ts_parser.iter().find(|r| r.oid == obj)?;
+                    ("text search parser", r.prsnamespace, r.prsname.clone())
+                }
+                PG_TS_DICT => {
+                    let r = cat.rows.ts_dict.iter().find(|r| r.oid == obj)?;
+                    ("text search dictionary", r.dictnamespace, r.dictname.clone())
+                }
+                PG_TS_TEMPLATE => {
+                    let r = cat.rows.ts_template.iter().find(|r| r.oid == obj)?;
+                    ("text search template", r.tmplnamespace, r.tmplname.clone())
+                }
+                _ => {
+                    let r = cat.rows.ts_config.iter().find(|r| r.oid == obj)?;
+                    ("text search configuration", r.cfgnamespace, r.cfgname.clone())
+                }
+            };
+            id.type_desc = desc.into();
+            let s = nsp(n)?;
+            id.identity = qq(&s, &name);
+            id.schema = Some(s.clone());
+            id.names = vec![s, name.clone()];
+            id.name = Some(name);
+        }
+        PG_FOREIGN_DATA_WRAPPER => {
+            let f = cat.fdw_by_oid(obj)?;
+            id.type_desc = "foreign-data wrapper".into();
+            id.identity = q(&f.fdwname);
+            id.names = vec![f.fdwname.clone()];
+            id.name = Some(f.fdwname.clone());
+        }
+        PG_FOREIGN_SERVER => {
+            let f = cat.server_by_oid(obj)?;
+            id.type_desc = "server".into();
+            id.identity = q(&f.srvname);
+            id.names = vec![f.srvname.clone()];
+            id.name = Some(f.srvname.clone());
+        }
+        PG_USER_MAPPING => {
+            let u = cat.user_mapping_by_oid(obj)?;
+            let srv = cat.server_by_oid(u.umserver)?;
+            id.type_desc = "user mapping".into();
+            let user = if u.umuser == 0 {
+                "public".to_string()
+            } else {
+                cat.authid(u.umuser)?.rolname.clone()
+            };
+            id.identity = format!("{} on server {}", q(&user), srv.srvname);
+            id.names = vec![user];
+            id.args = vec![srv.srvname.clone()];
+        }
+        PG_EXTENSION => {
+            let e = cat.extension_by_oid(obj)?;
+            id.type_desc = "extension".into();
+            id.identity = q(&e.extname);
+            id.names = vec![e.extname.clone()];
+            id.name = Some(e.extname.clone());
+        }
+        PG_EVENT_TRIGGER => {
+            let e = cat.event_trigger(obj)?;
+            id.type_desc = "event trigger".into();
+            id.identity = q(&e.evtname);
+            id.names = vec![e.evtname.clone()];
+            id.name = Some(e.evtname.clone());
+        }
+        PG_POLICY => {
+            let p = cat.rows.policy.iter().find(|p| p.oid == obj)?;
+            id.type_desc = "policy".into();
+            let (ri, mut names) = relation_identity(cat, temp, p.polrelid)?;
+            id.identity = format!("{} on {ri}", q(&p.polname));
+            names.push(p.polname.clone());
+            id.names = names;
+        }
+        1260 => {
+            let r = cat.authid(obj)?;
+            id.type_desc = "role".into();
+            id.identity = q(&r.rolname);
+            id.names = vec![r.rolname.clone()];
+            id.name = Some(r.rolname.clone());
+        }
+        PG_DATABASE_RELID => {
+            let d = cat.database(obj)?;
+            id.type_desc = "database".into();
+            id.identity = q(&d.datname);
+            id.names = vec![d.datname.clone()];
+            id.name = Some(d.datname.clone());
+        }
+        _ => return None,
+    }
+    Some(id)
+}
+
+const PG_REWRITE_RELID: Oid = 2618;
+const PG_CAST: Oid = 2605;
+const PG_CONSTRAINT: Oid = 2606;
+const PG_ATTRDEF: Oid = 2604;

@@ -66,6 +66,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::rulecmds::handles(stmt)
         || crate::policycmds::handles(stmt)
         || crate::foreigncmds::handles(stmt)
+        || crate::evtrig::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -206,8 +207,16 @@ fn command_name(stmt: &Stmt) -> &'static str {
     }
 }
 
-/// Run a table utility statement in `ctx.xact`.
+/// Run a utility statement in `ctx.xact`, with the event triggers around it.
 pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    if crate::evtrig::applies(stmt, ctx) {
+        return crate::evtrig::process(sql, stmt, ctx);
+    }
+    utility_inner(sql, stmt, ctx)
+}
+
+/// Run a table utility statement in `ctx.xact`.
+pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     if let Stmt::Explain(e) = stmt {
         return crate::explain::explain(sql, e, ctx);
     }
@@ -267,6 +276,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::foreigncmds::handles(stmt) {
         return crate::foreigncmds::run(sql, stmt, ctx);
+    }
+    if crate::evtrig::handles(stmt) {
+        return crate::evtrig::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;

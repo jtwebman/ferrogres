@@ -839,6 +839,9 @@ impl St<'_, '_> {
                 format!("foreign-data wrapper {}", cat.fdw_by_oid(objid)?.fdwname)
             }
             catalog::PG_FOREIGN_SERVER => format!("server {}", cat.server_by_oid(objid)?.srvname),
+            catalog::PG_EVENT_TRIGGER => {
+                format!("event trigger {}", cat.event_trigger(objid)?.evtname)
+            }
             catalog::PG_USER_MAPPING => {
                 let u = cat.user_mapping_by_oid(objid)?;
                 let name = if u.umuser == 0 {

@@ -580,6 +580,10 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         catalog::PG_FOREIGN_DATA_WRAPPER
         | catalog::PG_FOREIGN_SERVER
         | catalog::PG_USER_MAPPING => crate::foreigncmds::describe(cx, class, obj),
+        catalog::PG_EVENT_TRIGGER => Msg {
+            id: "event trigger %s",
+            args: args![cat.event_trigger(obj).map_or("", |e| e.evtname.as_str())],
+        },
         catalog::PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj);
             Msg {

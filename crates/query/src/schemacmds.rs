@@ -233,7 +233,10 @@ fn create_schema(
         if !crate::utility::handles_utility(e) {
             return Err(crate::analyze::not_supported("this CREATE SCHEMA element"));
         }
-        let r = crate::utility::utility(sql, e, &sub)?;
+        let was = crate::evtrig::set_subcommand(ctx.session, true);
+        let r = crate::utility::utility(sql, e, &sub);
+        crate::evtrig::set_subcommand(ctx.session, was);
+        let r = r?;
         notices.extend(r.notices);
         if let Some(c) = r.catalog {
             snap = c;

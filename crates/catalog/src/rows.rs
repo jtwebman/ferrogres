@@ -504,6 +504,12 @@ PgPolicy = 3256; {
     polwithcheck: Option<std::sync::Arc<str>>,
 });
 
+catalog_row!(/// `pg_event_trigger`.
+PgEventTrigger = 3466; {
+    oid: Oid, evtname: String, evtevent: String, evtowner: Oid, evtfoid: Oid,
+    evtenabled: u8, evttags: Option<Vec<String>>,
+});
+
 catalog_row!(/// `pg_foreign_data_wrapper` (`fdwacl` is in `Rows::acls`).
 PgForeignDataWrapper = 2328; {
     oid: Oid, fdwname: String, fdwowner: Oid, fdwhandler: Oid, fdwvalidator: Oid,

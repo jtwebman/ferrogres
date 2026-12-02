@@ -303,6 +303,21 @@ pub fn native(prosrc: &str) -> Option<Native> {
             // UPDATE and DELETE both.
             Ok(Some(Datum::from_bool(e & 20 == 20)))
         }),
+        // commands/event_trigger.c
+        "pg_event_trigger_ddl_commands" => Set(|cx, _| {
+            let rows = crate::evtrig::ddl_commands(cx.env()?.session)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_event_trigger_dropped_objects" => Set(|cx, _| {
+            let rows = crate::evtrig::dropped_objects(cx.env()?.session)?;
+            Ok(Box::new(rows.into_iter().map(Ok)))
+        }),
+        "pg_event_trigger_table_rewrite_oid" => Scalar(|cx, _| {
+            Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, false)?))
+        }),
+        "pg_event_trigger_table_rewrite_reason" => Scalar(|cx, _| {
+            Ok(Some(crate::evtrig::rewrite_info(cx.env()?.session, true)?))
+        }),
         "pg_my_temp_schema" => Scalar(|cx, _| {
             let t = cx.env()?.session.temp.get();
             Ok(Some(Datum::from_oid(t.map_or(0, |t| t.nsp))))

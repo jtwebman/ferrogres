@@ -37,6 +37,7 @@ mod constraint;
 mod database;
 mod ddl;
 mod extension;
+mod evtrig;
 mod foreign;
 mod index;
 mod namespace;
@@ -73,6 +74,7 @@ pub use opcmds::{
     FamilyMember, OpclassDef, PG_AM, PG_AMOP, PG_AMPROC, PG_OPCLASS, PG_OPERATOR, PG_OPFAMILY,
 };
 pub use partition::PartitionKeyDef;
+pub use evtrig::PG_EVENT_TRIGGER;
 pub use policy::{NewPolicy, PG_POLICY};
 pub use proc_ddl::{C_LANGUAGE_ID, ProcDef, SQL_LANGUAGE_ID};
 pub use roles::{NewRole, ShDep};
@@ -136,6 +138,7 @@ pub struct Rows {
     pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
+    pub event_trigger: Vec<PgEventTrigger>,
     pub fdw: Vec<PgForeignDataWrapper>,
     pub foreign_server: Vec<PgForeignServer>,
     pub user_mapping: Vec<PgUserMapping>,
@@ -355,6 +358,7 @@ impl CatalogSnapshot {
         rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
+        rows.event_trigger = get(c, &s)?;
         rows.fdw = get(c, &s)?;
         rows.foreign_server = get(c, &s)?;
         rows.user_mapping = get(c, &s)?;

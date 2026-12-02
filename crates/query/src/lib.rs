@@ -89,6 +89,8 @@ pub mod copy;
 pub mod domaincmds;
 pub mod exec;
 pub mod explain;
+mod evtrig;
+mod evtrig_tags;
 mod extension;
 mod fkeys;
 mod foreigncmds;
@@ -102,6 +104,7 @@ mod jsondeparse;
 mod likeclause;
 mod matview;
 pub mod nodes;
+mod objaddr;
 pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;
@@ -225,6 +228,8 @@ pub struct Session {
     /// `catalog_changed`).
     pub catalog: RefCell<Option<Arc<CatalogSnapshot>>>,
     pub catalog_changed: Cell<bool>,
+    /// Event trigger states (`currentEventTriggerState`).
+    pub(crate) evt: RefCell<evtrig::State>,
     /// Deferred trigger events and SET CONSTRAINTS state.
     pub(crate) deferred: RefCell<trigger::Deferred>,
     /// The transition tables of the trigger calls running (`QueryEnv`),
