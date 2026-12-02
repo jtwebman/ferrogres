@@ -697,6 +697,56 @@ fn views() {
     }
 }
 
+/// `sql/matview.sql` (P1-100: upstream's matview.sql core cases, CREATE /
+/// REFRESH [CONCURRENTLY] / DROP / ALTER MATERIALIZED VIEW, catalog rows)
+/// through `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn matview() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/matview.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "matview.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
+/// `sql/matview_psql.sql` (P1-100: psql's `\\d+` and `\\dm` on
+/// materialized views and the matview.sql cases around them) through psql
+/// on fresh stock and ferrogres folders: identical output.
+#[test]
+fn matview_psql() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-a", "-f", "matview_psql.sql"]));
+        let b = s.spawn(|| ours.psql(&["-a", "-f", "matview_psql.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.contains("Materialized view"), "stock:\n{a}");
+    assert!(a == b, "matview_psql.sql: {}", first_diff(&a, &b));
+}
+
 /// `sql/toast.sql` (P2-6: big values compressed and stored out of line,
 /// updated and deleted; a view with a rule over a page) through `difftest`,
 /// simple protocol, on fresh folders: zero differences.

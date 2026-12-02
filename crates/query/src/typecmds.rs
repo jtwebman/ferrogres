@@ -624,6 +624,7 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
             let id = match cat.rel(obj).map(|r| r.relkind) {
                 Some(b'c') => "composite type %s",
                 Some(b'v') => "view %s",
+                Some(b'm') => "materialized view %s",
                 Some(b'i' | b'I') => "index %s",
                 Some(b'S') => "sequence %s",
                 _ => "table %s",
