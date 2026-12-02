@@ -465,11 +465,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: every built-in pg_proc row with prosqlbody whose features we support can be called through the server (list the rest).
 
 ### P1-59 storage — TOAST lookup speed
-- status: doing (agent p1-59)
+- status: done (write path still scans pg_class per call; compressed slice decompression not done; index-path chunk reads skip checksum verify)
 - deps: P1-56, P2-4
 - owns: crates/storage (toast module)
 - do: fetch chunks via the `(chunk_id, chunk_seq)` btree instead of a seq scan of the TOAST table; a relcache so opening the TOAST rel doesn't scan pg_class per value; compressed slices in `fetch_datum_slice` (pglz/lz4 partial decompression) for substr.
 - done when: reading a table with many external values is O(values), not O(values × toast size).
+
+
+### P1-121 parallel-session throughput: smgr file handles, Catalogs mutex
+- status: todo
+- deps: P1-59
+- owns: crates/storage (smgr), crates/server (Catalogs), crates/catalog (snapshot load)
+- do: after P1-59 a 20-connection DDL-heavy group still takes ~95 s per test: `smgr::read_block` opens/closes the file per block (~7 opens per TOAST value) — keep a per-relation fd cache like md.c's `MdfdVec` (closed on unlink/truncate/drop, bounded like `max_files_per_process`); and every DDL commit makes the next session reload the whole `CatalogSnapshot` under the global `Catalogs` mutex while others wait — build the new snapshot outside the lock (or reload incrementally per catalog). Correctness work in the sense that the regress suite's parallel groups time out without it.
+- done when: P1-59's repro (test_setup + create_* group + 16-test group, 20 conns) runs in well under 108 s with 0 timeouts; regress count not lower.
 
 ### P1-60 VACUUM, ANALYZE, CREATE TABLESPACE (test_setup leftovers)
 - status: done (leftovers → P1-71)
@@ -1054,6 +1062,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-59 TOAST chunks fetched via the `(chunk_id, chunk_seq)` index (heaptoast.c `heap_fetch_toast_slice` keys), `Cluster::toast_rels` cache of toast rel/index pg_class positions (revalidated per use, bypassed during pg_class rewrite), aborted-inserter row versions skipped in pg_class lookups. Fetch 100 values from a 4000-value table 14.8 s → 53 ms; 20-conn DDL repro 543 s/4 timeouts → 108 s/0. Remaining throughput → P1-121.
 - P2-3b recovery slice 2: pglz/lz4 compressed FPIs (types crate decoders; zstd → stock's not-supported error), dbase CREATE_WAL_LOG, seq_redo, btree half-dead/unlink/META_CLEANUP, new `multixact.rs` (create id, zero pages, counters through checkpoints). Test `we_recover_stock_rmgrs`. Found: we write no sequence WAL → nextval values reused after a crash (P2-2b).
 - P1-119 VACUUM FULL/CLUSTER of system catalogs really rewrites them: mapped catalogs via `pg_filenode.map` (relmapper.c: seen by own xact at once, written at commit with `XLOG_RELMAP_UPDATE` before the commit record, discarded on abort, subxact change refused), non-mapped via pg_class.relfilenode, catalog TOAST swapped by content; all catalog readers resolve through the map; RELMAP redo in xlogrecovery. Also: `btoidvectorcmp`; heap.rs writes btree `name` keys up to the NUL (fixed corrupt index tuples for name + varlena keys). Test `catalog_rewrite`. Gaps (ponytail): copied rows get the rewriter's xid (crash between map write and commit leaves catalogs unreadable), TOASTed values get new OIDs (OID counter drifts after VACUUM FULL pg_proc/pg_type), relfrozenxid not updated.
 - Regress 44 → 38 with timeouts in ~100 files: `CatalogSnapshot::load` (under the `Catalogs` mutex) detoasts every TOASTed catalog value with a full TOAST-table scan, so each DDL commit's reload grows as catalogs fill (likely since P1-115's statistics data). Serial runs are fine. Fix = P1-59.
