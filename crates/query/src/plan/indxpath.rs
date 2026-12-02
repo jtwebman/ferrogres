@@ -183,6 +183,8 @@ pub(crate) struct ScanRel<'q> {
     pub total_table_pages: f64,
     /// UPDATE/DELETE target: quals implied by an index predicate stay.
     pub is_target: bool,
+    /// The relation's `securityQuals` (see `order_qual_clauses`).
+    pub security: &'q [Expr],
 }
 
 /// `IndexOptInfo`.
@@ -849,6 +851,12 @@ impl Rel<'_, '_> {
         ix.collation[col] == 0 || ix.collation[col] == coll
     }
 
+    /// A qual that may be an index condition: one that needn't wait for
+    /// a lower-security-level qual (`restriction_is_securely_promotable`).
+    fn promotable(&self, q: &Expr) -> bool {
+        super::securely_promotable(self.cat, self.r.security, q)
+    }
+
     /// `match_clause_to_index`: the first key column the clause matches.
     fn match_clause(&self, ix: &IndexOpt, clause: &Expr) -> Option<IClause> {
         (0..ix.nkeycolumns).find_map(|col| self.match_clause_to_col(ix, col, clause))
@@ -1145,7 +1153,7 @@ impl Rel<'_, '_> {
                 continue;
             }
             let mut set = vec![Vec::new(); ix.nkeycolumns];
-            let restrict: Vec<&Expr> = ix.restrict.iter().collect();
+            let restrict: Vec<&Expr> = ix.restrict.iter().filter(|q| self.promotable(q)).collect();
             self.match_clauses(ix, &restrict, &mut set);
             for ip in self.build_index_paths(i, &set, ix.pred_ok, false) {
                 let ip = Rc::new(ip);
@@ -1166,7 +1174,7 @@ impl Rel<'_, '_> {
                 );
             }
         }
-        let quals: Vec<&Expr> = self.r.quals.iter().collect();
+        let quals: Vec<&Expr> = self.r.quals.iter().filter(|q| self.promotable(q)).collect();
         bitindexpaths.extend(self.bitmap_or_paths(&quals, &[]));
         if !bitindexpaths.is_empty() {
             let bq = self.choose_bitmap_and(bitindexpaths);
@@ -1884,7 +1892,7 @@ impl Rel<'_, '_> {
                 scanrelid: r.rti,
                 relid: r.relid,
                 cols: r.cols.clone(),
-                qual: super::order_qual_clauses(self.cat, r.quals.clone()),
+                qual: super::order_qual_clauses(self.cat, r.quals.clone(), r.security),
             },
             Kind::Index(ip) => {
                 let ix = &self.indexes[ip.index];
@@ -1904,7 +1912,7 @@ impl Rel<'_, '_> {
                     scanrelid: r.rti,
                     relid: r.relid,
                     cols: r.cols.clone(),
-                    qual: super::order_qual_clauses(self.cat, qual),
+                    qual: super::order_qual_clauses(self.cat, qual, r.security),
                     index: Box::new(self.spec(ip)),
                     backward: ip.backward,
                     index_only: ip.only,
@@ -1924,7 +1932,7 @@ impl Rel<'_, '_> {
                     .cloned()
                     .collect();
                 let recheck = bqual.into_iter().filter(|q| !qual.contains(q)).collect();
-                let qual = super::order_qual_clauses(self.cat, qual);
+                let qual = super::order_qual_clauses(self.cat, qual, r.security);
                 Plan::BitmapHeapScan {
                     scanrelid: r.rti,
                     relid: r.relid,

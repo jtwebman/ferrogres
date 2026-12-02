@@ -1170,6 +1170,7 @@ impl Reader<'_> {
         let alias = self.alias()?;
         self.expect(":eref")?;
         let eref = self.alias()?.ok_or_else(|| self.bad())?;
+        let mut security_barrier = false;
         let kind = match self.int("rtekind")? {
             0 => {
                 let relid = self.oid("relid")?;
@@ -1187,7 +1188,7 @@ impl Reader<'_> {
             1 => {
                 self.expect(":subquery")?;
                 let q = self.query()?;
-                self.boolean("security_barrier")?;
+                security_barrier = self.boolean("security_barrier")?;
                 for f in ["relid", "inh", "relkind", "rellockmode", "perminfoindex"] {
                     self.skip_field(f)?;
                 }
@@ -1254,7 +1255,16 @@ impl Reader<'_> {
         self.boolean("inFromCl")?;
         self.fixed("securityQuals", "<>")?;
         self.expect("}")?;
-        Ok((RangeTblEntry { kind, alias, eref }, lateral))
+        Ok((
+            RangeTblEntry {
+                kind,
+                alias,
+                eref,
+                security_barrier,
+                security_quals: Vec::new(),
+            },
+            lateral,
+        ))
     }
 
     /// `_readTableFunc` (JSON_TABLE).

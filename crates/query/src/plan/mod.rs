@@ -119,6 +119,8 @@ pub struct RteName {
     pub ctename: Option<String>,
     /// The GROUP entry (never referenced by the plan).
     pub group: bool,
+    /// `securityQuals` (they order the scan's Filter).
+    pub security_quals: Vec<Expr>,
 }
 
 impl RteName {
@@ -139,6 +141,7 @@ impl RteName {
                 _ => None,
             },
             group: matches!(rte.kind, RteKind::Group { .. }),
+            security_quals: rte.security_quals.clone(),
         }
     }
 }
@@ -694,6 +697,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
+    for e in q.rtable.iter_mut().flat_map(|r| &mut r.security_quals) {
+        fold_consts(g.cat, e);
+    }
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -733,6 +739,22 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         )]
     } else {
         p.collect_needed();
+        // process_security_barrier_quals: a relation's securityQuals are
+        // its first scan quals.
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        for &r in &in_tree {
+            let mut cs = Vec::new();
+            for e in &q.rte(r).security_quals {
+                conjuncts(e.clone(), &mut cs);
+            }
+            if !cs.is_empty() {
+                p.pushed.entry(r).or_default().extend(cs);
+            }
+        }
         let mut top_quals = Vec::new();
         let search = p.join_search(&mut top_quals);
         if search.is_none()
@@ -746,8 +768,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
             for c in cs {
                 let rels: BTreeSet<usize> = c.vars().iter().map(|v| v.varno).collect();
-                match rels.iter().next() {
-                    Some(&r) if rels.len() == 1 && !nulls.contains(&r) => {
+                // A volatile qual without Vars isn't a one-time filter: it
+                // runs per row of the lone FROM item (distribute_qual_to_rels).
+                let lone = match q.jointree.fromlist.as_slice() {
+                    [JoinNode::Rel(r)]
+                        if rels.is_empty() && cost::func_volatility(cat, &c, b'v') =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                };
+                match rels.iter().next().or(lone.as_ref()) {
+                    Some(&r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
                         p.pushed.entry(r).or_default().push(c)
                     }
                     _ => top_quals.push(c),
@@ -1246,21 +1278,137 @@ fn has_subplan(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
 }
 
-/// `order_qual_clauses`: the order a scan evaluates its quals in,
-/// cheapest first (stable); SubPlans last (ponytail: their cost is
-/// EXPLAIN's to compute).
-pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>) -> Vec<Expr> {
+/// `order_qual_clauses`: the order a scan evaluates its quals in, by
+/// security level (`sec`: the relation's `securityQuals`), then cheapest
+/// first (stable); SubPlans last (ponytail: their cost is EXPLAIN's to
+/// compute).
+pub(crate) fn order_qual_clauses(
+    cat: &CatalogSnapshot,
+    mut qs: Vec<Expr>,
+    sec: &[Expr],
+) -> Vec<Expr> {
     let cp = cost::Params::default();
     let key = |e: &Expr| {
         let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
-        (has_subplan(e), c.per_tuple)
+        (
+            qual_security_level(cat, &cp, sec, e, c.per_tuple),
+            has_subplan(e),
+            c.per_tuple,
+        )
     };
     qs.sort_by(|a, b| {
         let (ka, kb) = (key(a), key(b));
-        ka.0.cmp(&kb.0)
-            .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+        (ka.0, ka.1)
+            .cmp(&(kb.0, kb.1))
+            .then(ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
     });
     qs
+}
+
+/// The security level `order_qual_clauses` sorts qual `e` (costing
+/// `cost` per row) at: the position of the `securityQuals` entry it's
+/// part of, else (a user qual) after all of them. A leakproof qual
+/// that's cheap (under 10 operators) may go first.
+pub(crate) fn qual_security_level(
+    cat: &CatalogSnapshot,
+    cp: &cost::Params,
+    sec: &[Expr],
+    e: &Expr,
+    cost: f64,
+) -> usize {
+    let level = security_level(sec, e);
+    if level > 0 && cost < 10.0 * cp.cpu_operator_cost && !clauses::contain_leaked_vars(cat, e) {
+        return 0;
+    }
+    level
+}
+
+/// `RestrictInfo.security_level` of qual `e` on a relation with
+/// `securityQuals` `sec`.
+pub(crate) fn security_level(sec: &[Expr], e: &Expr) -> usize {
+    fn part_of(s: &Expr, e: &Expr) -> bool {
+        s == e
+            || matches!(s, Expr::Bool(b) if b.boolop == BoolExprType::And
+                && b.args.iter().any(|a| part_of(a, e)))
+    }
+    sec.iter().position(|s| part_of(s, e)).unwrap_or(sec.len())
+}
+
+/// `restriction_is_securely_promotable`: qual `e` may run before the
+/// relation's other quals (as an index condition).
+pub(crate) fn securely_promotable(cat: &CatalogSnapshot, sec: &[Expr], e: &Expr) -> bool {
+    security_level(sec, e) == 0 || !clauses::contain_leaked_vars(cat, e)
+}
+
+/// `set_subquery_pathlist`'s qual pushdown for a security barrier
+/// subquery `sub` (range table entry `rti`): the quals of `qual` that are
+/// safe to run inside it (`qual_is_pushdown_safe` with `unsafeLeaky`: no
+/// leaky function sees its columns) become its WHERE quals; the others
+/// stay on the Subquery Scan.
+///
+/// ponytail: only barrier subqueries without grouping, set operations,
+/// LIMIT, DISTINCT or window functions; other subqueries keep every qual
+/// above (P1-67).
+fn push_into_barrier(
+    cat: &CatalogSnapshot,
+    rti: usize,
+    sub: &Query,
+    qual: Vec<Expr>,
+) -> (Query, Vec<Expr>) {
+    let mut sub = sub.clone();
+    if sub.set_operations.is_some()
+        || sub.has_aggs
+        || !sub.group_clause.is_empty()
+        || !sub.grouping_sets.is_empty()
+        || sub.having_qual.is_some()
+        || sub.limit_count.is_some()
+        || sub.limit_offset.is_some()
+        || !sub.distinct_clause.is_empty()
+        || sub.has_window_funcs
+    {
+        return (sub, qual);
+    }
+    let col = |a: i16| {
+        (a > 0)
+            .then(|| sub.target_list.get(a as usize - 1))
+            .flatten()
+            .filter(|t| {
+                !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v')
+            })
+    };
+    let mut above = Vec::new();
+    for c in qual {
+        let vars = c.vars();
+        let safe = !has_subplan(&c)
+            && !matches!(&c, Expr::SubLink(_))
+            && !has_sublink(&c)
+            && !clauses::contain_leaked_vars(cat, &c)
+            && vars
+                .iter()
+                .all(|v| v.varno == rti && v.varlevelsup == 0 && col(v.varattno).is_some());
+        if !safe {
+            above.push(c);
+            continue;
+        }
+        let mut c = c;
+        crate::nodes::read::map_vars(&mut c, 0, &mut |v, d| {
+            (d == 0 && v.varno == rti && v.varlevelsup == 0)
+                .then(|| sub.target_list[v.varattno as usize - 1].expr.clone())
+        });
+        sub.jointree.quals = Some(match sub.jointree.quals.take() {
+            None => c,
+            Some(w) => Expr::Bool(BoolExpr {
+                boolop: BoolExprType::And,
+                args: vec![w, c],
+                location: Loc(-1),
+            }),
+        });
+    }
+    (sub, above)
+}
+
+fn has_sublink(e: &Expr) -> bool {
+    matches!(e, Expr::SubLink(_)) || e.children().into_iter().any(has_sublink)
 }
 
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
@@ -2194,6 +2342,20 @@ impl Planner<'_, '_> {
                 }
             }
         }
+        // Inheritance children's copies of the parent's securityQuals
+        // (for EXPLAIN) aren't read above the scan either.
+        let mut in_tree = BTreeSet::new();
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
+        for (i, rte) in q.rtable.iter().enumerate() {
+            if !in_tree.contains(&(i + 1)) {
+                for v in rte.security_quals.iter().flat_map(|e| e.vars()) {
+                    *count.entry((v.varno, v.varattno)).or_default() -= 1;
+                }
+            }
+        }
         for ((varno, attno), n) in count {
             if n > 0 {
                 self.upper_needed.entry(varno).or_default().insert(attno);
@@ -2431,6 +2593,7 @@ impl Planner<'_, '_> {
                                 reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
                                 total_table_pages: self.total_table_pages,
                                 is_target: rti == self.q.result_relation,
+                                security: &self.q.rte(rti).security_quals,
                             };
                             let w = want.clone().unwrap_or_default();
                             if let Some(jw) = self.join_wants.get(&rti)
@@ -2450,7 +2613,11 @@ impl Planner<'_, '_> {
                             scanrelid: rti,
                             relid: *relid,
                             cols,
-                            qual: order_qual_clauses(self.cat, qual),
+                            qual: order_qual_clauses(
+                                self.cat,
+                                qual,
+                                &self.q.rte(rti).security_quals,
+                            ),
                         },
                     }
                 }
@@ -2505,7 +2672,12 @@ impl Planner<'_, '_> {
                 RteKind::Subquery(sub) => {
                     self.g
                         .choose_plan_name(&self.q.rte(rti).eref.aliasname, false);
-                    let (child, pp, level) = plan_child(self.g, sub)?;
+                    let (sub, qual) = if self.q.rte(rti).security_barrier {
+                        push_into_barrier(self.cat, rti, sub, qual)
+                    } else {
+                        ((**sub).clone(), qual)
+                    };
+                    let (child, pp, level) = plan_child(self.g, &sub)?;
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),

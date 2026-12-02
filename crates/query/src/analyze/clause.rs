@@ -93,6 +93,8 @@ impl ParseState<'_> {
                     kind: RteKind::Subquery(Box::new(sub)),
                     alias,
                     eref: eref.clone(),
+                    security_barrier: false,
+                    security_quals: Vec::new(),
                 });
                 let ns = NsItem {
                     rtindex,
@@ -256,6 +258,8 @@ impl ParseState<'_> {
                     .map_or("unnamed_join".into(), |a| a.aliasname.clone()),
                 colnames: res_colnames.clone(),
             },
+            security_barrier: false,
+            security_quals: Vec::new(),
         });
         if j.join_using_alias.is_some() {
             return Err(not_supported("JOIN USING aliases"));
@@ -1236,6 +1240,8 @@ impl ParseState<'_> {
             },
             alias,
             eref: eref.clone(),
+            security_barrier: false,
+            security_quals: Vec::new(),
         });
         let ns = NsItem {
             rtindex,

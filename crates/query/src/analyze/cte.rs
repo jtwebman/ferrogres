@@ -383,6 +383,8 @@ impl ParseState<'_> {
             },
             alias,
             eref: eref.clone(),
+            security_barrier: false,
+            security_quals: Vec::new(),
         });
         let columns = (0..cols.types.len())
             .map(|i| {

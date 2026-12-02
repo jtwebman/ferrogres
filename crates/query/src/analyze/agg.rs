@@ -758,6 +758,8 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
                 aliasname: "*GROUP*".into(),
                 colnames,
             },
+            security_barrier: false,
+            security_quals: Vec::new(),
         });
     }
     // Per spec, aggregates can't appear in a recursive term.

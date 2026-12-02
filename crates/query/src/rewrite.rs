@@ -731,6 +731,7 @@ fn fire_rir_rules(
                 active.pop();
                 r?;
                 q.rtable[i].kind = RteKind::Subquery(Box::new(view));
+                q.rtable[i].security_barrier = security_view(cat, relid);
             }
             _ => {}
         }
@@ -957,6 +958,12 @@ pub(crate) fn reloption_true(item: &str, name: &str) -> bool {
         .is_some_and(|(n, v)| n == name && crate::utility::guc_bool(v) == Some(true))
 }
 
+/// `RelationIsSecurityView`.
+fn security_view(cat: &CatalogSnapshot, relid: Oid) -> bool {
+    (cat.rel(relid).and_then(|r| r.reloptions.as_ref()))
+        .is_some_and(|o| o.iter().any(|x| reloption_true(x, "security_barrier")))
+}
+
 /// `error_view_not_updatable`.
 fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> errors::PgError {
     let name = cat.rel(relid).map_or("", |r| &r.relname);
@@ -993,8 +1000,6 @@ fn not_updatable(cat: &CatalogSnapshot, relid: Oid, cmd: CmdType, why: &str) -> 
 /// automatically updatable view now targets the view's base relation
 /// (appended to the range table); the view's columns become the
 /// expressions it computes them with, and UPDATE/DELETE get its WHERE.
-// ponytail: WITH CHECK OPTION isn't enforced (needs the executor's
-// WithCheckOption); security_barrier is ignored.
 fn rewrite_target_view(
     cat: &CatalogSnapshot,
     sp: &SearchPath,
@@ -1073,6 +1078,9 @@ fn rewrite_target_view(
             .detail("%s", vec![errors::Arg::from(why)]));
         }
     }
+    // The view entry's barrier quals (from views above it) now apply to
+    // the base relation.
+    q.rtable[new - 1].security_quals = std::mem::take(&mut q.rtable[rti - 1].security_quals);
     // ReplaceVarsFromTargetList over the whole query.
     let mut subst = |v: &Var, d: u32| -> Option<Expr> {
         if v.varno != rti || v.varlevelsup != d {
@@ -1120,23 +1128,21 @@ fn rewrite_target_view(
         && let Some(vqual) = &vq.jointree.quals
     {
         let vqual = to_new(vqual);
-        // A security barrier view's quals go first (its securityQuals).
-        // ponytail: kept first by position only; the planner doesn't know
-        // security levels, so it could still reorder them.
-        let barrier = (cat.rel(view).and_then(|r| r.reloptions.as_ref()))
-            .is_some_and(|o| o.iter().any(|x| reloption_true(x, "security_barrier")));
-        q.jointree.quals = Some(match q.jointree.quals.take() {
-            None => vqual,
-            Some(w) => Expr::Bool(BoolExpr {
-                boolop: parser::ast::BoolExprType::And,
-                args: if barrier {
-                    vec![vqual, w]
-                } else {
-                    vec![w, vqual]
-                },
-                location: Loc(-1),
-            }),
-        });
+        // A security barrier view's quals go in front of existing barrier
+        // quals (from an outer level of security barrier view), so they
+        // run first; a plain view's go after the WHERE (AddQual).
+        if security_view(cat, view) {
+            q.rtable[new - 1].security_quals.insert(0, vqual);
+        } else {
+            q.jointree.quals = Some(match q.jointree.quals.take() {
+                None => vqual,
+                Some(w) => Expr::Bool(BoolExpr {
+                    boolop: parser::ast::BoolExprType::And,
+                    args: vec![w, vqual],
+                    location: Loc(-1),
+                }),
+            });
+        }
     }
     // The target list over the base relation (rewriteTargetListIU).
     let attrs = cat.columns(base).to_vec();

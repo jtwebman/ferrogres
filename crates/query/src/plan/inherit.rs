@@ -92,12 +92,25 @@ pub(super) fn expand_inherited_tables(
                     aliasname: parent_name.clone(),
                     colnames,
                 },
+                security_barrier: false,
+                security_quals: Vec::new(),
             });
-            kids.push(InhChild {
+            let kid = InhChild {
                 rti: q.rtable.len(),
                 relid: child,
                 attmap,
-            });
+            };
+            // The parent's securityQuals, over the child (for EXPLAIN's
+            // qual order).
+            let sec: Vec<Expr> = (q.rte(rti).security_quals.iter())
+                .map(|e| {
+                    let mut e = e.clone();
+                    translate(&mut e, rti, &kid);
+                    e
+                })
+                .collect();
+            q.rtable.last_mut().unwrap().security_quals = sec;
+            kids.push(kid);
         }
         out.insert(rti, kids);
     }
@@ -230,7 +243,11 @@ impl Planner<'_, '_> {
             }
         };
         let whr = self.q.jointree.quals.as_ref();
+        let sec = &self.q.rte(rti).security_quals;
         for e in self.q.exprs() {
+            if sec.iter().any(|s| std::ptr::eq(s, e)) {
+                continue;
+            }
             if whr.is_some_and(|w| std::ptr::eq(w, e)) {
                 let mut cs = Vec::new();
                 super::conjuncts(e.clone(), &mut cs);
@@ -345,6 +362,7 @@ impl Planner<'_, '_> {
                 "whole-row references to an inheritance parent",
             ));
         }
+        let qual = super::order_qual_clauses(self.cat, qual, &self.q.rte(rti).security_quals);
         let children = self.inh[&rti]
             .iter()
             .map(|c| {
