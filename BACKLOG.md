@@ -760,11 +760,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `matview.sql` core cases match stock.
 
 ### P1-102 remaining ALTER TABLE subcommands
-- status: doing (agent p1-altertable)
+- status: done (SET/DROP EXPRESSION waits on P1-103; FK ALTER CONSTRAINT on partitioned tables, NOT NULL INHERIT with children, SET TABLESPACE on partitioned rels, CREATE TABLE … OF type left)
 - deps: P1-53, P1-30, P2-4c (FK part)
 - owns: crates/query (tablecmds), crates/catalog
 - do: from the last regress run's "this ALTER TABLE subcommand is not supported yet" (~260): ALTER CONSTRAINT (ENFORCED/NOT ENFORCED, [NOT] DEFERRABLE, INITIALLY …, [NO] INHERIT; FKs add/drop RI triggers — the P1-81/P1-89 items), REPLICA IDENTITY {DEFAULT|FULL|NOTHING|USING INDEX}, ALTER COLUMN SET STATISTICS / SET STORAGE / SET COMPRESSION / SET|DROP EXPRESSION / ADD|SET|DROP GENERATED, OF type / NOT OF, SET ACCESS METHOD heap, SET TABLESPACE, SET LOGGED/UNLOGGED, CLUSTER ON / SET WITHOUT CLUSTER, SET/RESET (reloptions) on tables and indexes, ALTER INDEX … ALTER COLUMN n SET STATISTICS. Catalog rows identical to stock; rewrites where stock rewrites. (ENABLE/FORCE ROW LEVEL SECURITY → RLS task; ENABLE/DISABLE RULE → P1-74.)
 - done when: those statements in alter_table.sql/constraints.sql/foreign_key.sql match stock.
+
+### P1-103 generated columns
+- status: doing (agent p1-generated)
+- deps: P1-53, P1-30
+- owns: crates/query (analyze/tablecmds/exec modify), crates/catalog (attgenerated, pg_attrdef, pg_depend)
+- do: `GENERATED ALWAYS AS (expr) STORED` and PG18+ `VIRTUAL` (the default in 18+: computed on read, attgenerated 'v') in CREATE TABLE / ADD COLUMN, attgenerated + pg_attrdef rows identical to stock, computed on INSERT/UPDATE/COPY (stored) or at scan (virtual), the restrictions and errors (`cannot insert a non-DEFAULT value into column "%s"`, no references to other generated columns/system columns/volatile fns, no generated in partition keys…), ALTER COLUMN SET/DROP EXPRESSION, ADD GENERATED via LIKE INCLUDING GENERATED, inheritance/partition rules, triggers seeing generated values, psql `\d`.
+- done when: `generated_stored.sql` and `generated_virtual.sql` core cases match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -883,6 +890,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-102 ALTER TABLE: ALTER CONSTRAINT (FK ENFORCED/NOT ENFORCED add/drop RI triggers + validate, DEFERRABLE/INITIALLY, CHECK enforceability through inheritance, NOT NULL [NO] INHERIT), REPLICA IDENTITY (all forms), CLUSTER ON / SET WITHOUT CLUSTER, ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION (+index columns), ALTER INDEX SET/RESET and ALTER COLUMN n SET STATISTICS, OF type / NOT OF + typed-table guards, SET LOGGED/UNLOGGED (rewrite), SET TABLESPACE (page copy via smgr), SET ACCESS METHOD heap/DEFAULT. `catalog::create_fk_triggers` split out. `tests/sql/altertable.sql` ~330 stmts 0 diffs (both protocols). Generated columns missing entirely → P1-103.
 - P1-66: COMMIT/ROLLBACK [AND CHAIN] in non-atomic CALL/DO (stock errors, cursor loops, SECURITY DEFINER atomic), SET/RESET/SET LOCAL/SET TRANSACTION/SHOW via SPI (`query/varcmds.rs`, search_path applies to later stmts, restored on rollback), PL composites (row assignment, RETURN row(...), composite args, `(f()).col`, coldef lists on PL record fns, `r.*`/`new.*` expansion). `tests/sql/plpgsql_xact.sql` 142 stmts 0 diffs (both protocols).
 - P1-99 grouped expressions rewritten at parse time like stock 19 (RTE_GROUP: GROUP BY exprs become GROUP Vars, flattened after preprocessing; nulled by grouping sets correctly; stored view trees with RTE_GROUP match stock). Fixed wrong results: nulled keys inside subqueries, a grouped subquery repeated in the select list, `not not a` vs a `not a` key. (First agent stopped by an API safeguard false positive; finished on Sonnet.)
 - P1-100 materialized views (`query/matview.rs`): CREATE (relkind m, heap + `_RETURN` rule, WITH [NO] DATA), REFRESH [CONCURRENTLY] (new relfilenode / diff by unique index, stock errors), unpopulated-scan error, DROP/CASCADE, ALTER RENAME/RENAME COLUMN/SET SCHEMA/OWNER, pg_matviews, viewdef, psql \d+/\dm, EXPLAIN [ANALYZE] CREATE MATVIEW/CTAS. `tests/sql/matview.sql` + `matview_psql.sql` 0 diffs (both protocols).
