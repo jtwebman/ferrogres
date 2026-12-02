@@ -370,17 +370,6 @@ impl ParseState<'_> {
         self.mark_target_list_origins(&mut list);
         self.resolve_target_list_unknowns(&mut list)?;
         for te in &list {
-            if let Some(v) = (te.expr.vars().into_iter())
-                // (a rule action's OLD and NEW are replaced when it fires)
-                .find(|v| {
-                    v.varno != rti && kind != super::ExprKind::MergeReturning && !self.rule_action
-                })
-            {
-                return Err(self.pos(
-                    not_supported("RETURNING of other tables' columns"),
-                    v.location.0,
-                ));
-            }
             // ctid and tableoid only (no xmin/cmin/... of the new row yet).
             if let Some(v) =
                 te.expr.vars().into_iter().find(|v| {
@@ -401,6 +390,7 @@ pub(crate) fn whole_row(
     rti: usize,
     attrs: &[PgAttribute],
     set: Vec<(i16, Expr)>,
+    returning: &[TargetEntry],
 ) -> Vec<TargetEntry> {
     let mut tl: Vec<TargetEntry> = attrs
         .iter()
@@ -435,7 +425,38 @@ pub(crate) fn whole_row(
         resorigcol: 0,
         resjunk: true,
     });
+    // RETURNING's columns of the other tables, after the row identity
+    // (the executor reads them back by [`returning_extras`]).
+    for v in returning_extras(rti, returning.iter().map(|t| &t.expr)) {
+        tl.push(TargetEntry {
+            expr: Expr::Var(v),
+            resno: tl.len() as i16 + 1,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: 0,
+            resorigcol: 0,
+            resjunk: true,
+        });
+    }
     tl
+}
+
+/// The Vars RETURNING reads from tables other than the target `rti` (the
+/// FROM/USING tables), first use first.
+pub(crate) fn returning_extras<'a>(rti: usize, ret: impl IntoIterator<Item = &'a Expr>) -> Vec<Var> {
+    let mut out: Vec<Var> = Vec::new();
+    for e in ret {
+        for v in e.vars() {
+            if v.varlevelsup == 0
+                && v.varno != rti
+                && v.varreturningtype == ReturningType::Default
+                && !out.iter().any(|o| (o.varno, o.varattno) == (v.varno, v.varattno))
+            {
+                out.push(v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// An UPDATE's SET entries as written (a rule action's target list).
@@ -665,7 +686,7 @@ pub(crate) fn transform_update_stmt(mut ps: ParseState, stmt: &ast::UpdateStmt) 
     q.target_list = if ps.rule_action {
         set_entries(&attrs, set)
     } else {
-        whole_row(rti, &attrs, set)
+        whole_row(rti, &attrs, set, &q.returning_list)
     };
     q.result_relation = rti;
     q.rtable = ps.rtable;
@@ -695,7 +716,7 @@ pub(crate) fn transform_delete_stmt(mut ps: ParseState, stmt: &ast::DeleteStmt) 
     q.returning_list = rc;
     let attrs = cx.cat.columns(relid).to_vec();
     if !ps.rule_action {
-        q.target_list = whole_row(rti, &attrs, Vec::new());
+        q.target_list = whole_row(rti, &attrs, Vec::new(), &q.returning_list);
     }
     q.result_relation = rti;
     q.rtable = ps.rtable;

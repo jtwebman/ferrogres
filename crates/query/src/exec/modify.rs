@@ -938,7 +938,15 @@ pub(crate) fn run_into(
         .collect();
     layout.insert((*rti, -1), attrs.len());
     layout.insert((*rti, -6), attrs.len() + 1);
-    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2);
+    // then the FROM/USING tables' columns RETURNING reads
+    let extras = match operation {
+        CmdType::Insert => Vec::new(),
+        _ => crate::analyze::returning_extras(*rti, returning),
+    };
+    for (i, v) in extras.iter().enumerate() {
+        layout.insert((v.varno, v.varattno), attrs.len() + 2 + i);
+    }
+    old_new_layout(&mut layout, *rti, attrs, attrs.len() + 2 + extras.len());
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
@@ -1032,6 +1040,7 @@ pub(crate) fn run_into(
     let (mut count, mut out) = (0u64, Vec::new());
     while let Some(input) = node.next(cx)? {
         cx.check_cancel()?;
+        let mut extra_row = Row::new();
         let (row, old, tableoid) = match operation {
             CmdType::Insert => {
                 let mut row: Row = vec![None; attrs.len()];
@@ -1042,6 +1051,7 @@ pub(crate) fn run_into(
             }
             _ => {
                 let mut row = input;
+                extra_row = row.split_off(row.len() - extras.len());
                 let ctid = row.pop().flatten().expect("ctid");
                 let tableoid = match children.is_empty() {
                     true => *relid,
@@ -1071,6 +1081,7 @@ pub(crate) fn run_into(
             }
             r.push(Some(tid_datum(tid)));
             r.push(Some(Datum::from_oid(toid)));
+            r.extend(extra_row);
             r.extend(ext);
             out.push(
                 ret.iter()

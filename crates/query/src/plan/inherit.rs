@@ -117,7 +117,12 @@ pub(super) fn expand_inherited_tables(
     if q.command_type != CmdType::Select && out.contains_key(&q.result_relation) {
         // Before the ctid, as preprocess_targetlist orders the row
         // identity columns.
-        let at = q.target_list.len() - 1;
+        let at = (q.target_list.iter())
+            .position(|t| {
+                t.resjunk
+                    && matches!(&t.expr, Expr::Var(v) if v.varno == q.result_relation && v.varattno == -1)
+            })
+            .unwrap();
         q.target_list.insert(
             at,
             TargetEntry {
@@ -130,8 +135,9 @@ pub(super) fn expand_inherited_tables(
                 resjunk: true,
             },
         );
-        let n = q.target_list.len() as i16;
-        q.target_list.last_mut().unwrap().resno = n;
+        for (i, t) in q.target_list.iter_mut().enumerate().skip(at + 1) {
+            t.resno = i as i16 + 1;
+        }
     }
     Ok(out)
 }
