@@ -742,7 +742,10 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         // process_security_barrier_quals: a relation's securityQuals are
         // its first scan quals.
         let mut in_tree = BTreeSet::new();
-        q.jointree.fromlist.iter().for_each(|n| rels_of(n, &mut in_tree));
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
         for &r in &in_tree {
             let mut cs = Vec::new();
             for e in &q.rte(r).security_quals {
@@ -1279,7 +1282,11 @@ fn has_subplan(e: &Expr) -> bool {
 /// security level (`sec`: the relation's `securityQuals`), then cheapest
 /// first (stable); SubPlans last (ponytail: their cost is EXPLAIN's to
 /// compute).
-pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>, sec: &[Expr]) -> Vec<Expr> {
+pub(crate) fn order_qual_clauses(
+    cat: &CatalogSnapshot,
+    mut qs: Vec<Expr>,
+    sec: &[Expr],
+) -> Vec<Expr> {
     let cp = cost::Params::default();
     let key = |e: &Expr| {
         let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
@@ -1365,7 +1372,9 @@ fn push_into_barrier(
         (a > 0)
             .then(|| sub.target_list.get(a as usize - 1))
             .flatten()
-            .filter(|t| !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v'))
+            .filter(|t| {
+                !t.resjunk && !has_srf(&t.expr) && !cost::func_volatility(cat, &t.expr, b'v')
+            })
     };
     let mut above = Vec::new();
     for c in qual {
@@ -2336,7 +2345,10 @@ impl Planner<'_, '_> {
         // Inheritance children's copies of the parent's securityQuals
         // (for EXPLAIN) aren't read above the scan either.
         let mut in_tree = BTreeSet::new();
-        q.jointree.fromlist.iter().for_each(|n| rels_of(n, &mut in_tree));
+        q.jointree
+            .fromlist
+            .iter()
+            .for_each(|n| rels_of(n, &mut in_tree));
         for (i, rte) in q.rtable.iter().enumerate() {
             if !in_tree.contains(&(i + 1)) {
                 for v in rte.security_quals.iter().flat_map(|e| e.vars()) {

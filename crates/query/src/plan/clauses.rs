@@ -889,11 +889,14 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         // Array and jsonb subscripting: fetching is leakproof (a bad
         // subscript gives NULL), assigning isn't.
         Expr::SubscriptingRef(s) => s.refassgnexpr.is_some() && has_var(e),
-        Expr::RowCompare(r) => r.opnos.iter().zip(r.largs.iter().zip(&r.rargs)).any(
-            |(&op, (l, r))| {
-                leaky(cat.oper(op).map_or(0, |o| o.oprcode)) && (has_var(l) || has_var(r))
-            },
-        ),
+        Expr::RowCompare(r) => {
+            r.opnos
+                .iter()
+                .zip(r.largs.iter().zip(&r.rargs))
+                .any(|(&op, (l, r))| {
+                    leaky(cat.oper(op).map_or(0, |o| o.oprcode)) && (has_var(l) || has_var(r))
+                })
+        }
         Expr::MinMax(m) => {
             let cmp = cat
                 .default_opclass(m.minmaxtype, crate::analyze::BTREE_AM_OID)
@@ -908,5 +911,8 @@ pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
         // Anything else might call a function on its input.
         _ => return true,
     };
-    here || e.children().into_iter().any(|c| contain_leaked_vars(cat, c))
+    here || e
+        .children()
+        .into_iter()
+        .any(|c| contain_leaked_vars(cat, c))
 }

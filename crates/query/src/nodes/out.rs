@@ -1225,9 +1225,7 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     } else {
                         " :security_barrier false"
                     });
-                    s.push_str(
-                        " :relid 0 :inh false :relkind <> :rellockmode 0 :perminfoindex 0",
-                    );
+                    s.push_str(" :relid 0 :inh false :relkind <> :rellockmode 0 :perminfoindex 0");
                 }
                 RteKind::Join {
                     jointype,
