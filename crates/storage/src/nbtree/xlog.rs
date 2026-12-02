@@ -1,8 +1,8 @@
 //! Btree replay (src/backend/access/nbtree/nbtxlog.c `btree_redo`): leaf,
-//! upper, metapage and posting-split inserts, page splits and new roots,
-//! what [`super::insert`] writes. DEDUP, VACUUM, DELETE, page deletion and
-//! META_CLEANUP (stock's deduplication and VACUUM) are not replayed: the
-//! caller names the record.
+//! upper, metapage and posting-split inserts, page splits and new roots
+//! (what [`super::insert`] writes), and stock's deduplication and
+//! simple/VACUUM deletion. Page deletion and META_CLEANUP (VACUUM) are not
+//! replayed: the caller names the record.
 
 use super::insert::swap_posting;
 use super::*;
@@ -15,7 +15,10 @@ const XLOG_BTREE_INSERT_META: u8 = 0x20;
 const XLOG_BTREE_SPLIT_L: u8 = 0x30;
 const XLOG_BTREE_SPLIT_R: u8 = 0x40;
 const XLOG_BTREE_INSERT_POST: u8 = 0x50;
+const XLOG_BTREE_DEDUP: u8 = 0x60;
+const XLOG_BTREE_DELETE: u8 = 0x70;
 const XLOG_BTREE_NEWROOT: u8 = 0xA0;
+const XLOG_BTREE_VACUUM: u8 = 0xC0;
 const XLOG_BTREE_REUSE_PAGE: u8 = 0xD0;
 
 fn fail(what: &'static str) -> errors::PgError {
@@ -212,6 +215,98 @@ fn newroot(redo: &mut Redo, r: &Rec) -> Result<()> {
     restore_meta(redo, r, 2)
 }
 
+/// `btree_xlog_dedup`: merge the items of each logged interval
+/// (`baseoff`, `nitems`) into a posting list, as `_bt_dedup_pass` did.
+fn dedup(redo: &mut Redo, r: &Rec) -> Result<()> {
+    let nint = u16_at(&r.main, 0) as usize;
+    let d = data(r, 0);
+    let interval = |k: usize| (u16_at(d, 4 * k), u16_at(d, 4 * k + 2) as usize);
+    let Some(p) = redo.page(r, 0)? else {
+        return Ok(());
+    };
+    let mut st = super::insert::Dedup::new(MAX_ITEM_SIZE);
+    let (minoff, maxoff) = (first_data_key(&p[..]), page::max_offset(&p[..]));
+    let mut np = new_page();
+    pageinit(&mut np[..]);
+    np[SPECIAL..].copy_from_slice(&p[SPECIAL..]);
+    if !is_rightmost(&p[..]) {
+        let hk = item(&p[..], P_HIKEY);
+        if !add_item(&mut np[..], hk, hk.len(), P_HIKEY) {
+            return Err(fail("deduplication failed to add highkey"));
+        }
+    }
+    let mut baseoff = minoff;
+    for off in minoff..=maxoff {
+        let t = item(&p[..], off);
+        if off == minoff {
+            st.start_pending(t);
+        } else if st.nintervals < nint
+            && interval(st.nintervals).0 == baseoff
+            && st.nitems < interval(st.nintervals).1
+        {
+            if !st.save_htid(t) {
+                return Err(fail(
+                    "deduplication failed to add heap tid to pending posting list",
+                ));
+            }
+        } else {
+            st.finish_pending(&mut np[..])?;
+            st.start_pending(t);
+            baseoff = off;
+        }
+    }
+    st.finish_pending(&mut np[..])?;
+    let f = opaque_flags(&np[..]);
+    set_flags(&mut np[..], f & !BTP_HAS_GARBAGE);
+    p.copy_from_slice(&np[..]);
+    Ok(())
+}
+
+/// `btree_xlog_delete` / `btree_xlog_vacuum`: posting lists lose some
+/// TIDs (`btree_xlog_updates`), whole items go (`PageIndexMultiDelete`).
+fn delete(redo: &mut Redo, r: &Rec, vacuum: bool) -> Result<()> {
+    // xl_btree_vacuum {ndeleted, nupdated}; xl_btree_delete has
+    // snapshotConflictHorizon first.
+    let at = if vacuum { 0 } else { 4 };
+    let (ndeleted, nupdated) = (
+        u16_at(&r.main, at) as usize,
+        u16_at(&r.main, at + 2) as usize,
+    );
+    let d = data(r, 0);
+    let Some(p) = redo.page(r, 0)? else {
+        return Ok(());
+    };
+    let deleted: Vec<u16> = (0..ndeleted).map(|i| u16_at(d, 2 * i)).collect();
+    let mut upd = 2 * (ndeleted + nupdated);
+    for i in 0..nupdated {
+        let off = u16_at(d, 2 * (ndeleted + i));
+        // xl_btree_update {ndeletedtids, offsets into the posting list}
+        let n = u16_at(d, upd) as usize;
+        let gone: Vec<usize> = (0..n)
+            .map(|k| u16_at(d, upd + 2 + 2 * k) as usize)
+            .collect();
+        upd += 2 + 2 * n;
+        let orig = item(&p[..], off).to_vec();
+        let keep: Vec<Tid> = (0..nposting(&orig))
+            .filter(|k| !gone.contains(k))
+            .map(|k| posting_tid(&orig, k))
+            .collect();
+        let t = form_posting(&orig, &keep);
+        if !overwrite_item(&mut p[..], off, &t) {
+            return Err(fail("failed to update partially dead item"));
+        }
+    }
+    if !deleted.is_empty() {
+        delete_items(&mut p[..], &deleted);
+    }
+    let f = opaque_flags(&p[..]);
+    set_flags(&mut p[..], f & !BTP_HAS_GARBAGE);
+    if vacuum {
+        set_cycleid(&mut p[..], 0);
+    }
+    Ok(())
+}
+
 /// `btree_redo`; `false` for a record it doesn't know.
 pub fn btree_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
     match r.op() {
@@ -221,6 +316,9 @@ pub fn btree_redo(redo: &mut Redo, r: &Rec) -> Result<bool> {
         XLOG_BTREE_SPLIT_L => split(redo, r, true)?,
         XLOG_BTREE_SPLIT_R => split(redo, r, false)?,
         XLOG_BTREE_INSERT_POST => insert(redo, r, true, false, true)?,
+        XLOG_BTREE_DEDUP => dedup(redo, r)?,
+        XLOG_BTREE_DELETE => delete(redo, r, false)?,
+        XLOG_BTREE_VACUUM => delete(redo, r, true)?,
         XLOG_BTREE_NEWROOT => newroot(redo, r)?,
         XLOG_BTREE_REUSE_PAGE => {} // hot standby only
         _ => return Ok(false),

@@ -18,6 +18,7 @@ insert into t values (100003, 'kept', '{3}', '(3,3)');
 release s2;
 commit;
 begin; insert into t values (100004, 'rolled back', '{4}', '(4,4)'); rollback;
+checkpoint;
 create table big (id int primary key, v text);
 insert into big select g, repeat(md5(g::text), 300) from generate_series(1, 30) g;
 update big set v = v || 'x' where id % 3 = 0;

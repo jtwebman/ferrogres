@@ -111,6 +111,8 @@ pub struct Cluster {
     pub(crate) clog: clog::Clog,
     pub(crate) subtrans: subtrans::Subtrans,
     pub(crate) transam: xact::Transam,
+    /// One checkpoint at a time (the checkpointer's and SQL CHECKPOINT's).
+    pub(crate) checkpointing: std::sync::Mutex<()>,
 }
 
 impl Cluster {
@@ -127,6 +129,7 @@ impl Cluster {
             clog: Default::default(),
             subtrans: Default::default(),
             transam,
+            checkpointing: Default::default(),
         })
     }
 

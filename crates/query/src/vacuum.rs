@@ -29,7 +29,7 @@ const MAX_PARALLEL_WORKER_LIMIT: i32 = 1024;
 pub(crate) fn handles(stmt: &Stmt) -> bool {
     matches!(
         stmt,
-        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_)
+        Stmt::Vacuum(_) | Stmt::CreateTableSpace(_) | Stmt::DropTableSpace(_) | Stmt::CheckPoint(_)
     )
 }
 
@@ -49,6 +49,7 @@ pub(crate) fn tag(stmt: &Stmt) -> &'static str {
         Stmt::Vacuum(v) if v.is_vacuumcmd => "VACUUM",
         Stmt::Vacuum(_) => "ANALYZE",
         Stmt::CreateTableSpace(_) => "CREATE TABLESPACE",
+        Stmt::CheckPoint(_) => "CHECKPOINT",
         _ => "DROP TABLESPACE",
     }
 }
@@ -63,8 +64,27 @@ pub(crate) fn run(
         Stmt::Vacuum(v) => exec_vacuum(cx, v, ctx, notices),
         Stmt::CreateTableSpace(c) => create_tablespace(cx, c, ctx, notices).map(|()| None),
         Stmt::DropTableSpace(d) => drop_tablespace(cx, d, ctx, notices).map(|()| None),
+        Stmt::CheckPoint(_) => checkpoint(ctx).map(|()| None),
         _ => unreachable!(),
     }
+}
+
+/// checkpointer.c `ExecCheckpoint`: an immediate online checkpoint.
+// ponytail: MODE/FLUSH_UNLOGGED options are accepted unchecked (every
+// checkpoint here is immediate and there is nothing unlogged to skip).
+fn checkpoint(ctx: &QueryCtx) -> Result<()> {
+    const ROLE_PG_CHECKPOINT: Oid = 4544;
+    if !ctx.superuser && !ctx.catalog.has_privs_of_role(ctx.role, ROLE_PG_CHECKPOINT) {
+        return Err(error!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "permission denied to execute %s command", "CHECKPOINT"
+        )
+        .detail(
+            "Only roles with privileges of the \"%s\" role may execute this command.",
+            args!["pg_checkpoint"],
+        ));
+    }
+    ctx.xact.cluster().checkpoint()
 }
 
 /// `defGetBoolean`.

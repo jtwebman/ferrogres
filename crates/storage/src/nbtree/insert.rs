@@ -1182,7 +1182,7 @@ impl Dedup {
     }
 
     /// `_bt_dedup_finish_pending`: add the pending item to `newpage`.
-    fn finish_pending(&mut self, newpage: &mut [u8]) -> Result<usize> {
+    pub(crate) fn finish_pending(&mut self, newpage: &mut [u8]) -> Result<usize> {
         let off = page::max_offset(newpage) + 1;
         let saving = if self.nitems == 1 {
             let n = tuple_size(&self.base);

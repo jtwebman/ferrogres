@@ -226,6 +226,7 @@ impl Cluster {
     /// Crash recovery then starts at the redo point. Does nothing if we
     /// haven't written since the last checkpoint.
     pub fn checkpoint(&self) -> Result<()> {
+        let _one = self.checkpointing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.buffers.wal_open() || !self.buffers.with_wal(false, |w, _| Ok(w.writing))? {
             return Ok(());
         }
