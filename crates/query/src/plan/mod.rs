@@ -189,6 +189,11 @@ struct Glob<'a> {
     /// The level of the MERGE being planned (its subqueries read
     /// `MERGE_ACTION()` from it as a parameter).
     merge_level: Option<usize>,
+    /// The MULTIEXPR subplans made so far, by (level, `sub_link_id`,
+    /// location): planned once, read by each of the SET columns.
+    // ponytail: the location tells apart MERGE actions' numbering (each
+    // starts at 1); rule-stored sublinks all have -1.
+    multiexpr: HashMap<(usize, usize, i32), SubPlan>,
 }
 
 impl Glob<'_> {
@@ -272,6 +277,7 @@ pub fn plan_with<'a>(
         subplan_names: Vec::new(),
         nsubplans: 0,
         merge_level: None,
+        multiexpr: HashMap::new(),
     };
     let (plan, _) = plan_query(&mut g, q)?;
     Ok(Planned {
@@ -299,10 +305,22 @@ fn plan_query(g: &mut Glob, q: &Query) -> Result<(Plan, usize)> {
     g.levels.pop();
     let ctes = g.level_ctes.pop().unwrap_or_default();
     let (plan, rtable) = r?;
-    g.done_levels.push(Level {
-        rtes: rtable.iter().map(RteName::of).collect(),
-        ctes,
-    });
+    let mut rtes: Vec<RteName> = rtable.iter().map(RteName::of).collect();
+    // replace_empty_jointree: SELECT without FROM reads an RTE_RESULT
+    if q.command_type == CmdType::Select
+        && q.set_operations.is_none()
+        && q.jointree.fromlist.is_empty()
+    {
+        rtes.push(RteName {
+            refname: None,
+            colnames: Vec::new(),
+            relid: 0,
+            ctename: None,
+            group: false,
+            security_quals: Vec::new(),
+        });
+    }
+    g.done_levels.push(Level { rtes, ctes });
     Ok((plan, g.done_levels.len() - 1))
 }
 
@@ -525,6 +543,17 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     let Expr::SubLink(s) = e else {
         return Ok(());
     };
+    let multi_key = (s.sub_link_type == SubLinkType::MultiExpr)
+        .then(|| (g.level(), s.sub_link_id, s.location.0));
+    if let Some(sp) = multi_key.and_then(|k| g.multiexpr.get(&k)) {
+        let mut sp = sp.clone();
+        sp.out_col = s.out_col;
+        sp.typ = s.typ;
+        sp.typmod = s.typmod;
+        sp.collid = s.collid;
+        *e = Expr::SubPlan(Box::new(sp));
+        return Ok(());
+    }
     let ctes_start = g.ctes.len();
     let plan_name = g.choose_plan_name(sublink_type_name(s.sub_link_type), true);
     let (plan, pp, level) = plan_child(g, &s.subselect)?;
@@ -557,10 +586,11 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
     for a in &mut args {
         convert_sublinks(g, a)?;
     }
-    *e = Expr::SubPlan(Box::new(SubPlan {
+    let sp = SubPlan {
         sub_link_type: s.sub_link_type,
         testexpr,
         param_ids,
+        out_col: 0,
         plan: std::sync::Arc::new(plan),
         par_params,
         args,
@@ -572,6 +602,18 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         typ: s.typ,
         typmod: s.typmod,
         collid: s.collid,
+    };
+    let out_col = s.out_col;
+    let (typ, typmod, collid) = (s.typ, s.typmod, s.collid);
+    if let Some(k) = multi_key {
+        g.multiexpr.insert(k, sp.clone());
+    }
+    *e = Expr::SubPlan(Box::new(SubPlan {
+        out_col,
+        typ,
+        typmod,
+        collid,
+        ..sp
     }));
     Ok(())
 }
@@ -584,6 +626,7 @@ fn sublink_type_name(t: SubLinkType) -> &'static str {
         SubLinkType::Any => "any",
         SubLinkType::RowCompare => "rowcompare",
         SubLinkType::Expr => "expr",
+        SubLinkType::MultiExpr => "multiexpr",
         SubLinkType::Array => "array",
     }
 }
@@ -676,6 +719,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
+    }
+    if q.command_type == CmdType::Update {
+        // read the MULTIEXPR sublinks' columns (setrefs.c)
+        let junk: Vec<Expr> = (q.target_list.iter())
+            .filter(|t| t.resjunk && matches!(&t.expr, Expr::SubLink(s) if s.sub_link_type == SubLinkType::MultiExpr))
+            .map(|t| t.expr.clone())
+            .collect();
+        if !junk.is_empty() {
+            for e in q.exprs_mut() {
+                crate::analyze::multiexpr_to_sublinks(e, &junk);
+            }
+        }
     }
     for e in q.exprs_mut() {
         replace_correlation(g, e);

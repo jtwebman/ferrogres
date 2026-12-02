@@ -448,7 +448,11 @@ pub(crate) fn is_init_plan(sp: &SubPlan) -> bool {
 
 /// The SubPlans in `e` (and in their arguments and test expressions).
 fn subplans<'e>(e: &'e Expr, out: &mut Vec<&'e SubPlan>) {
-    if let Expr::SubPlan(sp) = e {
+    if let Expr::SubPlan(sp) = e
+        // a MULTIEXPR subplan is one node however many columns read it
+        && !(sp.sub_link_type == SubLinkType::MultiExpr
+            && out.iter().any(|o| o.plan_id == sp.plan_id))
+    {
         out.push(sp);
     }
     for c in e.children() {
@@ -2420,6 +2424,10 @@ impl<'a> Estimator<'a> {
 
     /// The subplan's cost as an expression (`cost_subplan`).
     fn subplan_cost(&self, sp: &'a SubPlan) -> QualCost {
+        if sp.out_col > 0 {
+            // a column of a MULTIEXPR subplan: costed by the entry itself
+            return QualCost::default();
+        }
         let e = self.est(&sp.plan, sp.level);
         let mut c = self
             .cp

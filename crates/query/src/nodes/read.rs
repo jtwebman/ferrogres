@@ -801,6 +801,7 @@ impl<'a> Reader<'a> {
                     0 => ParamKind::Extern,
                     1 => ParamKind::Exec,
                     2 => ParamKind::Sublink,
+                    3 => ParamKind::MultiExpr,
                     _ => return Err(self.bad()),
                 };
                 Expr::Param(Param {
@@ -823,10 +824,11 @@ impl<'a> Reader<'a> {
                     2 => SubLinkType::Any,
                     3 => SubLinkType::RowCompare,
                     4 => SubLinkType::Expr,
+                    5 => SubLinkType::MultiExpr,
                     6 => SubLinkType::Array,
                     _ => return Err(unsupported("subLinkType", "0 to 4 or 6")),
                 };
-                self.int("subLinkId")?;
+                let sub_link_id = self.num("subLinkId")?;
                 let testexpr = self.node_field("testexpr")?;
                 self.skip_field("operName")?;
                 self.expect(":subselect")?;
@@ -841,10 +843,15 @@ impl<'a> Reader<'a> {
                     typmod = t.expr.typmod();
                     collid = t.expr.collation();
                 }
+                if sub_link_type == SubLinkType::MultiExpr {
+                    typ = catalog::pseudo::RECORD;
+                }
                 Expr::SubLink(Box::new(SubLink {
                     sub_link_type,
                     testexpr,
                     subselect: Box::new(subselect),
+                    sub_link_id,
+                    out_col: 0,
                     typ,
                     typmod,
                     collid,

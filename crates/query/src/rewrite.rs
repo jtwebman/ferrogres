@@ -713,7 +713,12 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
                 .filter(|t| !t.resjunk)
                 .map(|t| (t.resno, t.expr.clone()))
                 .collect();
-            q.target_list = crate::analyze::whole_row(rr, &attrs, set, &q.returning_list);
+            let junk = (q.target_list.iter())
+                .filter(|t| t.resjunk)
+                .map(|t| t.expr.clone())
+                .collect();
+            q.target_list =
+                crate::analyze::whole_row_junk(rr, &attrs, set, junk, &q.returning_list);
         }
         CmdType::Delete => {
             q.target_list = crate::analyze::whole_row(rr, &attrs, Vec::new(), &q.returning_list)

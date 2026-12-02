@@ -721,9 +721,13 @@ fn node(s: &mut Out, e: &Expr) {
                 SubLinkType::Any => 2,
                 SubLinkType::RowCompare => 3,
                 SubLinkType::Expr => 4,
+                SubLinkType::MultiExpr => 5,
                 SubLinkType::Array => 6,
             };
-            w!("{{SUBLINK :subLinkType {t} :subLinkId 0 :testexpr ");
+            w!(
+                "{{SUBLINK :subLinkType {t} :subLinkId {} :testexpr ",
+                l.sub_link_id
+            );
             opt(s, l.testexpr.as_ref());
             s.push_str(" :operName ");
             match (&l.testexpr, l.sub_link_type) {
@@ -759,6 +763,7 @@ fn param(s: &mut Out, p: &Param) {
         ParamKind::Extern => 0,
         ParamKind::Exec => 1,
         ParamKind::Sublink => 2,
+        ParamKind::MultiExpr => 3,
     };
     let _ = write!(
         s,

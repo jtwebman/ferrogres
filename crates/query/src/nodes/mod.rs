@@ -635,6 +635,10 @@ pub enum ParamKind {
     /// Output column `paramid` of the enclosing SubLink's subquery, in its
     /// `testexpr` (`PARAM_SUBLINK`; the planner turns these into `Exec`).
     Sublink,
+    /// Output column `paramid & 0xFFFF` of the MULTIEXPR SubLink numbered
+    /// `paramid >> 16` of the UPDATE's target list (`PARAM_MULTIEXPR`; the
+    /// planner turns these into the SubPlan's column).
+    MultiExpr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -656,6 +660,9 @@ pub enum SubLinkType {
     /// `(a, b) op (subquery)`.
     RowCompare,
     Expr,
+    /// `UPDATE SET (a, b) = (SELECT ...)`: a resjunk target entry whose
+    /// output columns the [`ParamKind::MultiExpr`] Params read.
+    MultiExpr,
     Array,
 }
 
@@ -666,6 +673,12 @@ pub struct SubLink {
     pub sub_link_type: SubLinkType,
     pub testexpr: Option<Expr>,
     pub subselect: Box<Query>,
+    /// MULTIEXPR: its number within the target list (from 1).
+    pub sub_link_id: usize,
+    /// MULTIEXPR read by ON CONFLICT/MERGE (and by the planner, in place of
+    /// its Params): the output column this stands for; 0 for the sublink
+    /// itself.
+    pub out_col: usize,
     /// Result type, typmod and collation (`exprType` etc.; fixed at
     /// analysis because ARRAY's can fail).
     pub typ: Oid,
@@ -683,6 +696,10 @@ pub struct SubPlan {
     pub sub_link_type: SubLinkType,
     pub testexpr: Option<Expr>,
     pub param_ids: Vec<usize>,
+    /// MULTIEXPR: 0 for the target list's own entry (evaluates to NULL),
+    /// else the output column this reads (stock reads them through Params
+    /// the entry sets; here each runs the subquery, cached if uncorrelated).
+    pub out_col: usize,
     pub plan: std::sync::Arc<Plan>,
     pub par_params: Vec<usize>,
     pub args: Vec<Expr>,

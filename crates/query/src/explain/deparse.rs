@@ -1241,6 +1241,19 @@ impl<'a> Ex<'a> {
     /// result becomes.
     fn subplan_ref(&self, buf: &mut String, sp: &SubPlan, ctx: &'a Plan, lvl: usize, prefix: bool) {
         let init = super::is_init_plan(sp);
+        if sp.sub_link_type == SubLinkType::MultiExpr {
+            let kind = if init { "InitPlan" } else { "SubPlan" };
+            match (sp.out_col, init) {
+                (0, true) => buf.push_str("NULL::record"),
+                (0, false) => {
+                    let _ = write!(buf, "(rescan SubPlan {})", sp.plan_name);
+                }
+                (c, _) => {
+                    let _ = write!(buf, "({kind} {}).col{c}", sp.plan_name);
+                }
+            }
+            return;
+        }
         if init && sp.testexpr.is_none() {
             let _ = write!(buf, "(InitPlan {}).col1", sp.plan_name);
             return;

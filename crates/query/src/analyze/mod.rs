@@ -35,7 +35,7 @@ mod jsontable;
 pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;
-pub(crate) use modify::{returning_extras, whole_row};
+pub(crate) use modify::{multiexpr_to_sublinks, returning_extras, whole_row, whole_row_junk};
 mod onconflict;
 mod relation;
 pub(crate) mod target;
