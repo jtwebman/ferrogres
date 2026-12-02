@@ -1132,18 +1132,6 @@ impl CatalogSnapshot {
             snap = snap.drop_policies(x, &pols)?;
             x.command_counter_increment()?;
         }
-        // columns first (dependents go before what they depend on)
-        for p in plan
-            .objects
-            .iter()
-            .filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0)
-        {
-            if ids(PG_CLASS).contains(&p.0.1) {
-                continue; // the whole table goes anyway
-            }
-            snap = snap.drop_column(x, p.0.1, p.0.2 as i16)?;
-            x.command_counter_increment()?;
-        }
         for p in &plan.objects {
             if !matches!(
                 p.0.0,
@@ -1184,6 +1172,19 @@ impl CatalogSnapshot {
                     "dropping dependent objects in catalog %u is not supported yet", p.0.0
                 ));
             }
+        }
+        // foreign keys between tables go before the tables (one on a kept
+        // table is dropped alone)
+        let fks: Vec<Oid> = ids(PG_CONSTRAINT)
+            .into_iter()
+            .filter(|c| {
+                snap.constraint(*c)
+                    .is_some_and(|k| k.contype == b'f' && k.conrelid != k.confrelid)
+            })
+            .collect();
+        for f in fks {
+            snap = snap.drop_constraint(x, f)?;
+            x.command_counter_increment()?;
         }
         let types = ids(PG_TYPE);
         let procs = ids(PG_PROC);
@@ -1241,6 +1242,18 @@ impl CatalogSnapshot {
                 }
             }
             pending = left;
+        }
+        // columns (after views that use them)
+        for p in plan
+            .objects
+            .iter()
+            .filter(|p| p.0.0 == PG_CLASS && p.0.2 > 0)
+        {
+            if ids(PG_CLASS).contains(&p.0.1) {
+                continue; // the whole table goes anyway
+            }
+            cur = cur.drop_column(x, p.0.1, p.0.2 as i16)?;
+            x.command_counter_increment()?;
         }
         for &p in &procs {
             if cur.proc(p).is_some() {

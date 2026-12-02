@@ -808,6 +808,12 @@ pub(crate) fn perform_deletion(
             .hint("You can drop %s instead.", vec![Arg::Msg(describe(cx, *o))]));
         }
     }
+    // a sub-object (a column) goes unreported with its whole object
+    // (DEPFLAG_SUBOBJECT in reportDependentObjects)
+    let blocked: Vec<_> = blocked
+        .into_iter()
+        .filter(|(o, _)| !(o.2 != 0 && plan.objects.iter().any(|p| p.0 == (o.0, o.1, 0))))
+        .collect();
     if !blocked.is_empty() {
         let first = roots[0];
         let mut detail: Option<Arg> = None;
@@ -928,7 +934,6 @@ pub(crate) fn perform_deletion(
             );
         }
     }
-    { use std::io::Write; let _ = writeln!(std::fs::OpenOptions::new().create(true).append(true).open("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a907d2fbaffad265a/build/scratch/plan.log").unwrap(), "PLAN {:?}", plan.objects); }
     let snap = cat.drop_type_objects(ctx.xact, &plan)?;
     ctx.xact.command_counter_increment()?;
     Ok(snap)
