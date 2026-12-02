@@ -63,6 +63,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::comment::handles(stmt)
         || crate::seqcmds::handles(stmt)
         || crate::trigger::handles(stmt)
+        || crate::rulecmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -79,7 +80,7 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
         Stmt::AlterTable(a) => {
             matches!(
                 a.objtype,
-                ObjectType::Table | ObjectType::Matview | ObjectType::Index
+                ObjectType::Table | ObjectType::Matview | ObjectType::Index | ObjectType::View
             )
         }
         Stmt::Rename(r) => {
@@ -149,6 +150,7 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::RefreshMatView(_) => "REFRESH MATERIALIZED VIEW",
         Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview => "CREATE MATERIALIZED VIEW",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Matview => "ALTER MATERIALIZED VIEW",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::View => "ALTER VIEW",
         Stmt::AlterObjectSchema(a) if a.object_type == ObjectType::Matview => {
             "ALTER MATERIALIZED VIEW"
         }
@@ -227,6 +229,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::trigger::handles(stmt) {
         return crate::trigger::run(sql, stmt, ctx);
+    }
+    if crate::rulecmds::handles(stmt) {
+        return crate::rulecmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;
@@ -1352,6 +1357,33 @@ fn drop_table(
             },
         })
     });
+    // Rules of other tables whose actions use them.
+    let mut rules: Vec<(Oid, Oid)> = Vec::new();
+    for (dep, refd, ty) in cat.all_deps(ctx.xact)? {
+        if dep.0 == 2618
+            && refd.0 == 1259
+            && ty == b'n'
+            && doomed.contains(&refd.1)
+            && !rules.iter().any(|r| r.0 == dep.1)
+            && (cat.rows.rewrite.iter()).any(|w| w.oid == dep.1 && !doomed.contains(&w.ev_class))
+        {
+            rules.push((dep.1, refd.1));
+        }
+    }
+    rules.sort_unstable();
+    let rule_lines = rules.iter().map(|&(r, t)| {
+        let rule = Arg::Msg(crate::typecmds::describe(cx, (2618, r, 0)));
+        Arg::Msg(match stmt.behavior {
+            ast::DropBehavior::Restrict => Msg {
+                id: "%s depends on %s",
+                args: vec![rule, table(t)],
+            },
+            _ => Msg {
+                id: "drop cascades to %s",
+                args: vec![rule],
+            },
+        })
+    });
     let lines: Vec<Arg> = (targets.iter().rev())
         .filter_map(|&(r, from)| {
             let from = from?;
@@ -1366,6 +1398,7 @@ fn drop_table(
                 },
             }))
         })
+        .chain(rule_lines)
         .chain(fk_lines)
         .collect();
     if let Some(first) = lines.first() {
@@ -1412,6 +1445,11 @@ fn drop_table(
         });
     }
     let mut snap: Option<CatalogSnapshot> = None;
+    if !rules.is_empty() {
+        let ids: Vec<Oid> = rules.iter().map(|r| r.0).collect();
+        snap = Some(cat.drop_rules(ctx.xact, &ids)?);
+        ctx.xact.command_counter_increment()?;
+    }
     for f in all_fks {
         let cur = snap.as_ref().unwrap_or(cat);
         snap = Some(cur.drop_constraint(ctx.xact, f)?);

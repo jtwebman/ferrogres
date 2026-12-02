@@ -697,6 +697,46 @@ fn views() {
     }
 }
 
+/// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
+/// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
+/// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through
+/// `difftest`, simple and extended protocol: zero differences.
+#[test]
+fn rules() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    for (name, sql, min) in [
+        ("rules.sql", include_str!("sql/rules.sql"), 450),
+        (
+            "check_option.sql",
+            include_str!("sql/check_option.sql"),
+            100,
+        ),
+    ] {
+        let script = difftest::split::split(sql);
+        for extended in [false, true] {
+            let (stock, ours) = both(&bin);
+            let mut a = difftest::Session::connect(config(&stock)).unwrap();
+            let mut b = difftest::Session::connect(config(&ours)).unwrap();
+            let opts = difftest::Options {
+                extended,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let sum = difftest::compare(&mut a, &mut b, &script, name, &opts, &mut out).unwrap();
+            assert!(sum.statements > min, "{name}: {sum:?}");
+            assert_eq!(
+                sum.differ,
+                0,
+                "{name} extended={extended}:\n{}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+}
+
 /// `sql/matview.sql` (P1-100: upstream's matview.sql core cases, CREATE /
 /// REFRESH [CONCURRENTLY] / DROP / ALTER MATERIALIZED VIEW, catalog rows)
 /// through `difftest`, simple and extended protocol: zero differences.

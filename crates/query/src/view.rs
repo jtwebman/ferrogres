@@ -56,6 +56,36 @@ fn view_options(defs: &[ast::DefElem]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// ALTER VIEW ... SET/RESET (...) (`ATExecSetRelOptions` for a view): the
+/// new `reloptions` from the old ones `have`.
+pub(crate) fn alter_view_options(
+    cx: &Cx,
+    cat: &CatalogSnapshot,
+    relid: Oid,
+    have: &[String],
+    defs: &[ast::DefElem],
+    reset: bool,
+) -> Result<Vec<String>> {
+    if !reset {
+        view_options(defs)?;
+    }
+    let opts = crate::utility::reloptions_for(have, defs, reset, |n| {
+        matches!(n, "security_barrier" | "security_invoker" | "check_option")
+            .then_some((b's', 0.0, 0.0))
+    })?;
+    if opts.iter().any(|o| o.starts_with("check_option=")) {
+        let vq = crate::rewrite::view_query(cat, cx.sp, relid)?;
+        if let Some(why) = not_auto_updatable(&vq, true) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "WITH CHECK OPTION is supported only on automatically updatable views"
+            )
+            .hint("%s", vec![Arg::from(why)]));
+        }
+    }
+    Ok(opts)
+}
+
 /// `view_query_is_auto_updatable`: why the view can't be updated
 /// automatically, `None` if it can.
 pub(crate) fn not_auto_updatable(q: &Query, check_cols: bool) -> Option<&'static str> {
@@ -183,8 +213,35 @@ pub(crate) fn find_relation(
 /// `(classid, objid, objsubid)`, sorted, a relation's whole-object entry
 /// dropped when some of its columns are listed.
 pub(crate) fn query_references(cat: &CatalogSnapshot, q: &Query) -> Result<Vec<(Oid, Oid, i32)>> {
+    queries_references(cat, &[q])
+}
+
+/// [`query_references`] of a list of queries (a rule's actions).
+pub(crate) fn queries_references(
+    cat: &CatalogSnapshot,
+    qs: &[&Query],
+) -> Result<Vec<(Oid, Oid, i32)>> {
     let mut out = Vec::new();
-    refs_query(cat, q, &mut Vec::new(), &mut out)?;
+    for q in qs {
+        refs_query(cat, q, &mut Vec::new(), &mut out)?;
+    }
+    Ok(eliminate_duplicates(out))
+}
+
+/// What expression `e` over `q`'s range table uses (`recordDependencyOnExpr`
+/// with a range table: a rule's WHERE).
+pub(crate) fn expr_references_in(
+    cat: &CatalogSnapshot,
+    e: &Expr,
+    q: &Query,
+) -> Result<Vec<(Oid, Oid, i32)>> {
+    let mut out = crate::utility::expr_references(cat, e)?;
+    refs_expr(cat, e, &mut vec![q], &mut out)?;
+    Ok(eliminate_duplicates(out))
+}
+
+/// `eliminate_duplicate_dependencies`.
+fn eliminate_duplicates(mut out: Vec<(Oid, Oid, i32)>) -> Vec<(Oid, Oid, i32)> {
     out.sort_unstable();
     out.dedup();
     let mut keep: Vec<(Oid, Oid, i32)> = Vec::new();
@@ -198,7 +255,7 @@ pub(crate) fn query_references(cat: &CatalogSnapshot, q: &Query) -> Result<Vec<(
         }
         keep.push(r);
     }
-    Ok(keep)
+    keep
 }
 
 fn refs_sort(l: &[SortGroupClause], out: &mut Vec<(Oid, Oid, i32)>) {
@@ -223,6 +280,17 @@ fn refs_query<'a>(
             RteKind::Relation { relid, .. } => out.push((PG_CLASS, *relid, 0)),
             RteKind::Subquery(sq) => refs_query(cat, sq, stack, out)?,
             _ => {}
+        }
+    }
+    // the target columns of INSERT and UPDATE
+    if matches!(q.command_type, CmdType::Insert | CmdType::Update)
+        && let Some(RteKind::Relation { relid, .. }) = q
+            .rtable
+            .get(q.result_relation.wrapping_sub(1))
+            .map(|r| &r.kind)
+    {
+        for t in q.target_list.iter().filter(|t| !t.resjunk) {
+            out.push((PG_CLASS, *relid, t.resno as i32));
         }
     }
     for c in &q.cte_list {
@@ -423,7 +491,10 @@ pub(crate) fn create_view(
     }
     let mut made = None;
     let (namespace, persistence) = crate::utility::creation_namespace(cx, ctx, &rv, &mut made)
-        .map_err(|e| cx.pos(e, rv.location))?;
+        .map_err(|e| match e.code {
+            sqlstate::INSUFFICIENT_PRIVILEGE => e,
+            _ => cx.pos(e, rv.location),
+        })?;
     let cat = made.as_ref().unwrap_or(cx.cat);
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = query_references(cat, &q)?;

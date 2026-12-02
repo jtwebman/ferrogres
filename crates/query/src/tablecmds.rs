@@ -334,6 +334,11 @@ enum Work<'a> {
         fires: u8,
         skip_system: bool,
     },
+    /// ENABLE/DISABLE RULE: `ev_enabled` `fires`.
+    Rule {
+        name: &'a str,
+        fires: u8,
+    },
     /// ATTACH PARTITION (`true`) or DETACH PARTITION.
     Partition(&'a ast::PartitionCmd, bool),
     AlterConstraint(&'a ast::ATAlterConstraint),
@@ -417,6 +422,10 @@ fn cmd_name(t: T) -> &'static str {
         T::DisableTrigAll => "DISABLE TRIGGER ALL",
         T::EnableTrigUser => "ENABLE TRIGGER USER",
         T::DisableTrigUser => "DISABLE TRIGGER USER",
+        T::EnableRule => "ENABLE RULE",
+        T::EnableAlwaysRule => "ENABLE ALWAYS RULE",
+        T::EnableReplicaRule => "ENABLE REPLICA RULE",
+        T::DisableRule => "DISABLE RULE",
         _ => "ALTER TABLE",
     }
 }
@@ -549,16 +558,27 @@ fn alter_table_rec(
                         | T::DisableTrigAll
                         | T::EnableTrigUser
                         | T::DisableTrigUser
+                        | T::EnableRule
+                        | T::EnableAlwaysRule
+                        | T::EnableReplicaRule
+                        | T::DisableRule
                 )
                 || (cmd.subtype == T::AddConstraint
                     && matches!(&cmd.def, Some(Node::Constraint(c))
                         if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
                             && c.indexname.is_none())));
         let kinds = altertable::relkinds(cmd.subtype);
+        // ATSimplePermissions: what views take.
+        let view_ok = rel.relkind == b'v' && matches!(cmd.subtype, T::ColumnDefault);
         if (part_cmd && rel.relkind != b'p')
             || match kinds {
                 Some(k) => !k.contains(&rel.relkind),
-                None => rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner,
+                None => {
+                    rel.relkind != b'r'
+                        && !partitioned_ok
+                        && !view_ok
+                        && cmd.subtype != T::ChangeOwner
+                }
             }
         {
             return Err(error!(
@@ -886,6 +906,15 @@ fn alter_table_rec(
                         skip_system,
                     },
                 )
+            }
+            T::EnableRule | T::EnableAlwaysRule | T::EnableReplicaRule | T::DisableRule => {
+                let fires = match cmd.subtype {
+                    T::EnableRule => b'O',
+                    T::EnableAlwaysRule => b'A',
+                    T::EnableReplicaRule => b'R',
+                    _ => b'D',
+                };
+                (MISC, Work::Rule { name: col, fires })
             }
             _ => return Err(not_supported("this ALTER TABLE subcommand")),
         };
@@ -1598,6 +1627,7 @@ fn exec_cmd<'a>(
         Work::Options { defs, reset } => {
             let have = tab.cur.reloptions(x, relid)?;
             let opts = match tab.cur.rel(relid).unwrap().relkind {
+                b'v' => crate::view::alter_view_options(cx, &tab.cur, relid, &have, &defs, reset)?,
                 b'i' | b'I' => crate::utility::reloptions_for(
                     &have,
                     &defs,
@@ -1719,6 +1749,9 @@ fn exec_cmd<'a>(
         }
         Work::SetPersistence(p) => altertable::set_persistence(ctx, tab, p)?,
         Work::Nothing => {}
+        Work::Rule { name, fires } => {
+            tab.cur = crate::rulecmds::enable_disable_rule(&tab.cur, ctx, relid, name, fires)?;
+        }
         Work::ValidateConstraint(name) => {
             tab.cur = crate::constraints::validate_constraint(
                 ctx,
@@ -2432,6 +2465,7 @@ pub(crate) fn create_table_as(
         columns: None,
         notices: Default::default(),
         plan_error: None,
+        rules: Default::default(),
     };
     crate::aclchk::check(ctx, &p.perms)?;
     let mut ecx = crate::exec_cx(&p, ctx);

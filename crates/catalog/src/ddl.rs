@@ -1249,6 +1249,7 @@ impl CatalogSnapshot {
                 && deptype == b'n'
                 && let Some(r) = self.rows.rewrite.iter().find(|r| r.oid == g(1))
                 && r.ev_class != g(4)
+                && r.ev_type == b'1'
             {
                 deps.entry(g(4)).or_default().push(r.ev_class);
             }

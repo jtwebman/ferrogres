@@ -933,7 +933,7 @@ pub struct DropPlan {
 
 impl CatalogSnapshot {
     /// All pg_depend rows: `(object, referenced, deptype)`.
-    fn all_deps(&self, x: &Transaction) -> Result<Vec<(ObjAddr, ObjAddr, u8)>> {
+    pub fn all_deps(&self, x: &Transaction) -> Result<Vec<(ObjAddr, ObjAddr, u8)>> {
         let desc = self.tuple_desc(PG_DEPEND);
         let snap = x.snapshot();
         let mut out = Vec::new();
@@ -1092,6 +1092,17 @@ impl CatalogSnapshot {
             let mut rows = snap.rows.clone();
             snap.delete_triggers(x, &mut rows, &trigs, &ids(PG_CONSTRAINT))?;
             snap = CatalogSnapshot::new(snap.db, rows);
+            x.command_counter_increment()?;
+        }
+        // rules other than a dropped view's (RemoveRewriteRuleById)
+        let rules: Vec<Oid> = (ids(2618).into_iter())
+            .filter(|r| {
+                (snap.rows.rewrite.iter())
+                    .any(|w| w.oid == *r && !ids(PG_CLASS).contains(&w.ev_class))
+            })
+            .collect();
+        if !rules.is_empty() {
+            snap = snap.drop_rules(x, &rules)?;
             x.command_counter_increment()?;
         }
         // columns first (dependents go before what they depend on)

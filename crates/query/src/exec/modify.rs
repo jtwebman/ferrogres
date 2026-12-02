@@ -46,9 +46,6 @@ pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relhasindex && rel.oid < storage::xact::FIRST_NORMAL_OBJECT_ID {
         return Err(cannot_write(rel, "indexes"));
     }
-    if rel.relhasrules {
-        return Err(cannot_write(rel, "rules"));
-    }
     Ok(())
 }
 
@@ -206,6 +203,40 @@ pub(crate) fn partition_error(
         .map(|n| n.nspname.clone());
     e.table = Some(rel.relname.clone());
     Ok(e)
+}
+
+/// `ExecWithCheckOptions(WCO_VIEW_CHECK)`: the written row `r` (its
+/// ctid and tableoid are what system columns read) must satisfy each
+/// view's check option.
+fn check_options(
+    cx: &ExecCx,
+    checks: &[(&str, ExprState)],
+    attrs: &[PgAttribute],
+    r: &mut Row,
+    tid: Tid,
+    toid: storage::Oid,
+) -> Result<()> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let n = r.len();
+    r.push(Some(tid_datum(tid)));
+    r.push(Some(Datum::from_oid(toid)));
+    for (view, e) in checks {
+        if !e.eval(r, cx, None)?.is_some_and(|v| v.as_bool()) {
+            r.truncate(n);
+            return Err(error!(
+                sqlstate::WITH_CHECK_OPTION_VIOLATION,
+                "new row violates check option for view \"%s\"", *view
+            )
+            .detail(
+                "Failing row contains %s.",
+                errors::args![row_description(cx, attrs, r)?],
+            ));
+        }
+    }
+    r.truncate(n);
+    Ok(())
 }
 
 /// `ExecConstraints`, NOT NULL part.
@@ -641,6 +672,7 @@ pub(crate) fn run_into(
         children,
         on_conflict,
         merge,
+        wcos,
     } = plan
     else {
         unreachable!("not a ModifyTable")
@@ -711,6 +743,10 @@ pub(crate) fn run_into(
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
+        .collect::<Result<_>>()?;
+    let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
+        .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;
     // Columns given new values, whose Datums must be in storage format,
     // and the columns UPDATE's SET names (for UPDATE OF triggers): those
@@ -802,6 +838,9 @@ pub(crate) fn run_into(
             continue;
         };
         count += 1;
+        if *operation != CmdType::Delete {
+            check_options(cx, &checks, attrs, &mut r, tid, toid)?;
+        }
         if !ret.is_empty() {
             r.push(Some(tid_datum(tid)));
             r.push(Some(Datum::from_oid(toid)));
@@ -1350,6 +1389,7 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
         attnums,
         returning,
         child,
+        wcos,
         ..
     } = plan
     else {
@@ -1372,6 +1412,10 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let ret: Vec<ExprState> = returning
         .iter()
         .map(|e| compile(cat, e, &layout))
+        .collect::<Result<_>>()?;
+    let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
+        .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
         .collect::<Result<_>>()?;
     let event = crate::trigger::event_of(*operation);
     rt.before_statement(cx, event, None)?;
@@ -1397,6 +1441,9 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
             continue;
         }
         count += 1;
+        if let Some(r) = new.as_mut() {
+            check_options(cx, &checks, attrs, r, (0, 0), *relid)?;
+        }
         if !ret.is_empty() {
             let mut row = new.or(old).unwrap();
             row.push(None);

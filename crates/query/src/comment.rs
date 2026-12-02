@@ -438,6 +438,24 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, r.relowner, O::Trigger, &r.relname)?;
             Ok((catalog::PG_TRIGGER, t.oid, 0))
         }
+        O::Rule => {
+            let mut ns = names(&c.object);
+            let name = ns.pop().unwrap_or("");
+            let relid = relation(cx, &ns)?;
+            let r = cat.rel(relid).unwrap();
+            let w = (cat.rules(relid).into_iter())
+                .find(|w| w.rulename == name)
+                .ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "rule \"%s\" for relation \"%s\" does not exist",
+                        name,
+                        r.relname.as_str()
+                    )
+                })?;
+            not_owner(ctx, r.relowner, O::Rule, &r.relname)?;
+            Ok((2618, w.oid, 0))
+        }
         O::Domconstraint => {
             let Node::List(l) = &c.object else {
                 return Err(not_supported("this COMMENT target"));
