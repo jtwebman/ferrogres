@@ -224,6 +224,18 @@ impl<'a, 'b> Dp<'a, 'b> {
         col_names_visible: bool,
         start_indent: i32,
     ) {
+        // The GROUP entry's Vars stand for the grouping expressions, and
+        // the entry itself isn't shown.
+        let flat;
+        let q = if q.group_rte().is_some() {
+            let mut f = q.clone();
+            f.flatten_group_vars();
+            f.rtable.pop();
+            flat = f;
+            &flat
+        } else {
+            q
+        };
         let saved = (
             self.varprefix,
             self.in_group_by,
@@ -922,7 +934,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                         self.buf.push(')');
                     }
                     RteKind::Cte { ctename, .. } => self.buf.push_str(&quote(ctename)),
-                    RteKind::Join { .. } => self.buf.push_str("???"),
+                    RteKind::Join { .. } | RteKind::Group { .. } => self.buf.push_str("???"),
                 }
                 self.rte_alias(rte, *varno);
                 self.column_alias_list(*varno);
@@ -988,7 +1000,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 | RteKind::Subquery(_)
                 | RteKind::Values { .. } => true,
                 RteKind::Cte { ctename, .. } => refname != *ctename,
-                RteKind::Join { .. } => false,
+                RteKind::Join { .. } | RteKind::Group { .. } => false,
             }
         };
         if printalias {

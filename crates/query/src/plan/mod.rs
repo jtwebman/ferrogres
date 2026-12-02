@@ -665,10 +665,6 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
         }
     }
-    having_to_where(g.cat, &mut q);
-    if q.grouping_sets.is_empty() {
-        q.group_clause = preprocess_groupclause(&q);
-    }
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
@@ -677,6 +673,14 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     for e in q.exprs_mut() {
         convert_sublinks(g, e)?;
+    }
+    // After preprocessing, so the GROUP BY expressions' subplans are made
+    // once (subquery_planner); then the projection above the grouping
+    // matches them again (setrefs.c).
+    q.flatten_group_vars();
+    having_to_where(g.cat, &mut q);
+    if q.grouping_sets.is_empty() {
+        q.group_clause = preprocess_groupclause(&q);
     }
     // DELETE reads the old row only for RETURNING.
     if q.command_type == CmdType::Delete && q.returning_list.is_empty() {
@@ -2548,7 +2552,9 @@ impl Planner<'_, '_> {
                     qual,
                     child: None,
                 },
-                RteKind::Join { .. } => unreachable!("join RTE in a scan position"),
+                RteKind::Join { .. } | RteKind::Group { .. } => {
+                    unreachable!("join or group RTE in a scan position")
+                }
             },
             Vec::new(),
         ))
