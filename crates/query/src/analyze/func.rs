@@ -1088,6 +1088,7 @@ impl Cx<'_> {
                 .collect();
             return Ok(Expr::Aggref(Box::new(Aggref {
                 aggfnoid: funcid,
+                aggdirectargs: Vec::new(),
                 aggtype: rettype,
                 aggcollid: 0,
                 inputcollid: 0,

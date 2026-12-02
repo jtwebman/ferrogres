@@ -8,7 +8,7 @@ use super::sort::sort_rows;
 use super::tuplehash::{Keys, SimpleHash};
 use super::typeio::IoCx;
 use super::{ExecCx, Node, compare};
-use crate::nodes::{Aggref, SortKey};
+use crate::nodes::{AggSets, Aggref, SortKey};
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
@@ -590,6 +590,49 @@ struct Group {
     rows: Vec<Row>,
 }
 
+/// Grouping sets at run time (nodeAgg.c phases): the sorted rollups in
+/// order (each after the first sorts the input again), then the hashed
+/// sets (filled from the input while the first phase reads it).
+pub struct SetsRun {
+    /// Per sorted rollup: its keys and each set's number of leading keys.
+    sorted: Vec<(Vec<(SortKey, Builtin)>, Vec<usize>)>,
+    /// Per hashed set: its keys, initial table size and key columns.
+    hashed: Vec<(Keys, u32, Vec<usize>)>,
+    /// The number of group key columns (the first input columns).
+    ngroup: usize,
+}
+
+impl SetsRun {
+    pub(super) fn new(cat: &CatalogSnapshot, s: &AggSets, ngroup: usize) -> Result<SetsRun> {
+        let f = |p| Ok(function(cat, p)?.0);
+        let mut run = SetsRun {
+            sorted: Vec::new(),
+            hashed: Vec::new(),
+            ngroup,
+        };
+        for r in &s.rollups {
+            match &r.hashed {
+                Some(h) => run.hashed.push((
+                    Keys(
+                        (r.keys.iter().zip(&h.procs))
+                            .map(|(k, &(hf, eq))| Ok((k.col, f(hf)?, f(eq)?)))
+                            .collect::<Result<_>>()?,
+                    ),
+                    h.nbuckets,
+                    r.keys.iter().map(|k| k.col).collect(),
+                )),
+                None => run.sorted.push((
+                    (r.keys.iter())
+                        .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
+                        .collect::<Result<_>>()?,
+                    r.lens.clone(),
+                )),
+            }
+        }
+        Ok(run)
+    }
+}
+
 /// The `Agg` node's run-time state.
 pub struct AggNode<'a> {
     pub(super) child: Node<'a>,
@@ -598,6 +641,9 @@ pub struct AggNode<'a> {
     pub(super) group: Vec<(SortKey, Builtin)>,
     /// Hashed aggregation: the keys and the initial table size.
     pub(super) hash: Option<(Keys, u32)>,
+    /// GROUPING() calls: their arguments' group key columns.
+    pub(super) grouping: Vec<Vec<usize>>,
+    pub(super) sets: Option<SetsRun>,
     /// Hashed aggregation's result rows, last first.
     pub(super) out: Option<Vec<Row>>,
     pub(super) aggs: Vec<AggRun>,
@@ -654,6 +700,112 @@ impl<'a> AggNode<'a> {
         Ok(())
     }
 
+    /// `prepare_projection_slot` + `finalize_aggregates`: `out` (the
+    /// group's first row, its group key columns not in grouping set `set`
+    /// NULL), the aggregates' results, then the GROUPING() values.
+    fn finish_set(
+        &self,
+        cx: &ExecCx<'a>,
+        mut out: Row,
+        groups: Vec<Group>,
+        set: &[usize],
+    ) -> Result<Row> {
+        let ngroup = self.sets.as_ref().map_or(0, |s| s.ngroup);
+        for (c, v) in out.iter_mut().enumerate().take(ngroup) {
+            if !set.contains(&c) {
+                *v = None;
+            }
+        }
+        let mut out = self.finish(cx, out, groups)?;
+        for g in &self.grouping {
+            let v = g.iter().fold(0, |v, c| (v << 1) | !set.contains(c) as i32);
+            out.push(Some(Datum::from_i32(v)));
+        }
+        Ok(out)
+    }
+
+    /// `finalize_aggregates` without grouping sets.
+    fn finish_all(&self, cx: &ExecCx<'a>, out: Row, groups: Vec<Group>) -> Result<Row> {
+        let mut out = self.finish(cx, out, groups)?;
+        out.extend(self.grouping.iter().map(|_| Some(Datum::from_i32(0))));
+        Ok(out)
+    }
+
+    /// `agg_retrieve_direct` over every phase, then the hashed sets
+    /// (`agg_retrieve_hash_table`): all output rows in stock's order.
+    fn run_sets(&mut self, cx: &ExecCx<'a>) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        while let Some(r) = self.child.next(cx)? {
+            cx.check_cancel()?;
+            rows.push(r);
+        }
+        let s = self.sets.as_ref().unwrap();
+        let mut out = Vec::new();
+        let mut hashed_out = Vec::new();
+        for (keys, nbuckets, cols) in &s.hashed {
+            let mut table = SimpleHash::new(*nbuckets);
+            let mut groups: Vec<(Row, Vec<Group>)> = Vec::new();
+            for r in &rows {
+                let h = keys.hash(r)?;
+                let (g, found) = table.insert(h, groups.len(), |g| keys.equal(&groups[g].0, r))?;
+                if !found {
+                    groups.push((r.clone(), self.new_groups()));
+                }
+                self.advance(&mut groups[g].1, r, cx)?;
+            }
+            for g in table.order() {
+                let (first, states) = std::mem::take(&mut groups[g]);
+                hashed_out.push(self.finish_set(cx, first, states, cols)?);
+            }
+        }
+        for (phase, (keys, lens)) in s.sorted.iter().enumerate() {
+            if phase > 0 {
+                rows = sort_rows(rows, keys)?;
+            }
+            let cols =
+                |i: usize| -> Vec<usize> { keys[..lens[i]].iter().map(|k| k.0.col).collect() };
+            if rows.is_empty() {
+                for _ in lens.iter().filter(|&&l| l == 0) {
+                    out.push(self.finish_set(
+                        cx,
+                        vec![None; self.width],
+                        self.new_groups(),
+                        &[],
+                    )?);
+                }
+                continue;
+            }
+            let mut states: Vec<Vec<Group>> = lens.iter().map(|_| self.new_groups()).collect();
+            let mut first = rows[0].clone();
+            for (n, r) in rows.iter().enumerate() {
+                cx.check_cancel()?;
+                if n > 0 && lens[0] > 0 && compare(&keys[..lens[0]], &first, r)? != Ordering::Equal
+                {
+                    // The sets whose group ends here, finest first.
+                    for i in 0..lens.len() {
+                        if i > 0
+                            && (lens[i] == 0
+                                || compare(&keys[..lens[i]], &first, r)? == Ordering::Equal)
+                        {
+                            break;
+                        }
+                        let st = std::mem::replace(&mut states[i], self.new_groups());
+                        out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+                    }
+                    first = r.clone();
+                }
+                for st in &mut states {
+                    self.advance(st, r, cx)?;
+                }
+            }
+            for (i, st) in states.into_iter().enumerate() {
+                out.push(self.finish_set(cx, first.clone(), st, &cols(i))?);
+            }
+        }
+        out.extend(hashed_out);
+        Ok(out)
+    }
+
     /// `finalize_aggregates`: `out` (the group's first row) and then the
     /// aggregates' results.
     fn finish(&self, cx: &ExecCx<'a>, mut out: Row, groups: Vec<Group>) -> Result<Row> {
@@ -703,12 +855,20 @@ impl<'a> AggNode<'a> {
         let mut out = Vec::with_capacity(groups.len());
         for g in table.order().into_iter().rev() {
             let (first, states) = std::mem::take(&mut groups[g]);
-            out.push(self.finish(cx, first, states)?);
+            out.push(self.finish_all(cx, first, states)?);
         }
         Ok(out)
     }
 
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
+        if self.sets.is_some() {
+            if self.out.is_none() {
+                let mut rows = self.run_sets(cx)?;
+                rows.reverse();
+                self.out = Some(rows);
+            }
+            return Ok(self.out.as_mut().unwrap().pop());
+        }
         if self.hash.is_some() {
             if self.out.is_none() {
                 self.out = Some(self.fill_hash_table(cx)?);
@@ -754,6 +914,6 @@ impl<'a> AggNode<'a> {
             self.done = true;
         }
         let out = first.unwrap_or_else(|| vec![None; self.width]);
-        Ok(Some(self.finish(cx, out, groups)?))
+        Ok(Some(self.finish_all(cx, out, groups)?))
     }
 }

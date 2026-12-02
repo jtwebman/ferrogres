@@ -849,6 +849,45 @@ impl<'a> Ex<'a> {
         self.out.text("Merge Cond", &s);
     }
 
+    /// `show_grouping_sets`: each rollup's sets (and its Sort Key when it
+    /// sorts again).
+    fn grouping_sets(&mut self, s: &'a AggSets, child: &'a Plan, lvl: usize) {
+        let text = self.out.format == Format::Text;
+        self.out
+            .open_group("Grouping Sets", Some("Grouping Sets"), false);
+        let top_hashed = matches!(s.strategy(), "Hashed" | "Mixed");
+        for (i, r) in s.rollups.iter().enumerate() {
+            let (key, keys) = if r.hashed.is_some() || (i == 0 && top_hashed) {
+                ("Hash Key", "Hash Keys")
+            } else {
+                ("Group Key", "Group Keys")
+            };
+            self.out.open_group("Grouping Set", None, true);
+            if r.sort {
+                let k = self.keys(child, lvl, r.keys.iter().map(|k| (k.col, Some(k))));
+                self.out.list("Sort Key", &k);
+                if text {
+                    self.out.indent += 1;
+                }
+            }
+            self.out.open_group(keys, Some(keys), false);
+            for &n in &r.lens {
+                let k = self.keys(child, lvl, r.keys[..n].iter().map(|k| (k.col, None)));
+                if k.is_empty() && text {
+                    self.out.text(key, "()");
+                } else {
+                    self.out.list_nested(key, &k);
+                }
+            }
+            self.out.close_group(keys, false);
+            if r.sort && text {
+                self.out.indent -= 1;
+            }
+            self.out.close_group("Grouping Set", true);
+        }
+        self.out.close_group("Grouping Sets", false);
+    }
+
     /// Sort or group keys of `child`'s output columns.
     fn keys(
         &self,
@@ -876,6 +915,7 @@ impl<'a> Ex<'a> {
                 // as that child's tlist has it (show_sort_group_keys)
                 Some(c)
                     if group
+                        && !matches!(child, Plan::Sort { .. })
                         && sk.is_none()
                         && (matches!(sh.p, Plan::Agg { .. })
                             || !matches!(*c.expr, Expr::Var(_))) =>
@@ -1063,6 +1103,12 @@ impl<'a> Ex<'a> {
                     ("Recursive Union".into(), "Recursive Union", None, None)
                 }
                 Plan::WindowAgg { .. } => ("WindowAgg".into(), "WindowAgg", None, None),
+                Plan::Agg { sets: Some(s), .. } => match s.strategy() {
+                    "Hashed" => ("HashAggregate".into(), "Aggregate", Some("Hashed"), None),
+                    "Mixed" => ("MixedAggregate".into(), "Aggregate", Some("Mixed"), None),
+                    "Plain" => ("Aggregate".into(), "Aggregate", Some("Plain"), None),
+                    _ => ("GroupAggregate".into(), "Aggregate", Some("Sorted"), None),
+                },
                 Plan::Agg { group, .. } if group.is_empty() => {
                     ("Aggregate".into(), "Aggregate", Some("Plain"), None)
                 }
@@ -1814,16 +1860,23 @@ impl<'a> Ex<'a> {
             Plan::Agg {
                 group,
                 hashed,
+                sets,
                 child,
                 ..
             } => {
-                if !group.is_empty() {
+                if let Some(s) = sets {
+                    self.grouping_sets(s, child, lvl);
+                } else if !group.is_empty() {
                     let k = self.keys(child, lvl, group.iter().map(|k| (k.col, None)));
                     self.out.list("Group Key", &k);
                 }
                 let has_qual = !merged.is_empty();
                 self.show_qual("Filter", &merged, upper);
                 // show_hashagg_info
+                let hashed = hashed.as_ref().or_else(|| {
+                    sets.as_ref()
+                        .and_then(|s| s.rollups.iter().find_map(|r| r.hashed.as_ref()))
+                });
                 if let Some(h) = hashed
                     && self.opts.costs
                     && (h.partitions > 0 || self.out.format != Format::Text)
@@ -2547,8 +2600,10 @@ impl<'a> Estimator<'a> {
                 group,
                 hashed,
                 aggs,
+                sets,
                 layout,
                 child,
+                ..
             } => {
                 let input = self.est(child, lvl);
                 let mut trans = QualCost::default();
@@ -2560,11 +2615,96 @@ impl<'a> Estimator<'a> {
                             fin.per_tuple += cp.function_cost(self.cat, ag.aggfinalfn);
                         }
                     }
-                    let ac = self.qual_cost(a.args.iter().map(|t| &t.expr).chain(&a.aggfilter));
+                    let ac = self.qual_cost(
+                        (a.aggdirectargs.iter())
+                            .chain(a.args.iter().map(|t| &t.expr))
+                            .chain(&a.aggfilter),
+                    );
                     trans.startup += ac.startup;
                     trans.per_tuple += ac.per_tuple;
                 }
-                if group.is_empty() {
+                if let Some(s) = sets {
+                    // create_groupingsets_path: cost_agg per rollup, each
+                    // with the HAVING quals.
+                    let qc = self.qual_cost(merged.iter().copied());
+                    let sel = if merged.is_empty() {
+                        1.0
+                    } else {
+                        self.selectivity(&merged, lvl)
+                    };
+                    let entry = self.hash_entry_size(aggs, input.width);
+                    let cost_agg = |strategy: &str, cols: usize, ng: f64, input: Est| -> Est {
+                        let (mut startup, mut total);
+                        if strategy == "Plain" {
+                            startup = input.total
+                                + trans.startup
+                                + trans.per_tuple * input.rows
+                                + fin.startup
+                                + fin.per_tuple;
+                            total = startup + cp.cpu_tuple_cost;
+                        } else if strategy != "Hashed" {
+                            startup = input.startup;
+                            total = input.total
+                                + trans.startup
+                                + trans.per_tuple * input.rows
+                                + cp.cpu_operator_cost * cols as f64 * input.rows
+                                + fin.startup
+                                + fin.per_tuple * ng
+                                + cp.cpu_tuple_cost * ng;
+                        } else {
+                            startup = input.total
+                                + trans.startup
+                                + trans.per_tuple * input.rows
+                                + cp.cpu_operator_cost * cols as f64 * input.rows
+                                + fin.startup;
+                            total = startup + fin.per_tuple * ng + cp.cpu_tuple_cost * ng;
+                        }
+                        let ng = if strategy == "Plain" { 1.0 } else { ng };
+                        if strategy == "Hashed" || strategy == "Mixed" {
+                            let (s, t) = cp.hashagg_spill(entry, ng, input.rows, input.width);
+                            startup += s;
+                            total += t;
+                        }
+                        let mut rows = ng;
+                        if !merged.is_empty() {
+                            startup += qc.startup;
+                            total += qc.startup + rows * qc.per_tuple;
+                            rows = clamp_row_est(rows * sel);
+                        }
+                        Est {
+                            startup,
+                            total,
+                            rows,
+                            width: 0,
+                        }
+                    };
+                    let r = &s.rollups;
+                    let mut e = cost_agg(s.strategy(), r[0].lens[0], r[0].num_groups, input);
+                    let mut seen_sorted = r[0].hashed.is_none();
+                    for x in &r[1..] {
+                        let zero = Est {
+                            startup: 0.0,
+                            total: 0.0,
+                            rows: input.rows,
+                            width: input.width,
+                        };
+                        let a = if x.hashed.is_some() || !seen_sorted {
+                            seen_sorted |= x.hashed.is_none();
+                            let strat = if x.hashed.is_some() {
+                                "Hashed"
+                            } else {
+                                "Sorted"
+                            };
+                            cost_agg(strat, x.lens[0], x.num_groups, zero)
+                        } else {
+                            let sorted = cp.sort(zero, None);
+                            cost_agg("Sorted", x.lens[0], x.num_groups, sorted)
+                        };
+                        e.total += a.total;
+                        e.rows += a.rows;
+                    }
+                    e
+                } else if group.is_empty() {
                     let startup = input.total
                         + trans.startup
                         + trans.per_tuple * input.rows
@@ -2797,6 +2937,7 @@ impl<'a> Estimator<'a> {
                 | Plan::NestLoop { .. }
                 | Plan::HashJoin { .. }
                 | Plan::MergeJoin { .. }
+                | Plan::Agg { sets: Some(_), .. }
         );
         if !quals_done && !merged.is_empty() {
             let qc = self.qual_cost(merged.iter().copied());

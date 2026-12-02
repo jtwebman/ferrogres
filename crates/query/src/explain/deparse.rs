@@ -45,6 +45,8 @@ enum Def<'a> {
     Expr(Col<'a>),
     Aggref(&'a Aggref, &'a Plan, usize),
     Window(&'a WindowFunc, &'a Plan, usize),
+    /// An Agg's GROUPING(): its arguments' columns of the Agg's input.
+    Grouping(&'a [usize], &'a Plan, usize),
 }
 
 /// The plan's children at the same query level.
@@ -148,10 +150,18 @@ impl<'a> Ex<'a> {
         let a = attno as usize;
         if varno == AGG_VARNO {
             if let Some(Plan::Agg {
-                group, aggs, child, ..
+                group,
+                aggs,
+                grouping,
+                child,
+                ..
             }) = find(ctx, &|p| matches!(p, Plan::Agg { .. }))
             {
-                if a <= group.len() {
+                if attno < 0 {
+                    if let Some(g) = grouping.get((-1 - attno) as usize) {
+                        return Def::Grouping(g, child, lvl);
+                    }
+                } else if a <= group.len() {
                     if let Some(c) = out_col(child, a - 1, lvl) {
                         return Def::Expr(c);
                     }
@@ -208,7 +218,7 @@ impl<'a> Ex<'a> {
         let paren = match &*c.expr {
             Expr::Var(v) => matches!(
                 self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
-                Def::Aggref(..) | Def::Window(..)
+                Def::Aggref(..) | Def::Window(..) | Def::Grouping(..)
             ),
             _ => true,
         };
@@ -362,6 +372,18 @@ impl<'a> Ex<'a> {
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
             Def::Aggref(a, ctx, lvl) => self.aggref(buf, a, ctx, lvl, prefix),
             Def::Window(w, ctx, lvl) => self.window_func(buf, w, ctx, lvl, prefix),
+            Def::Grouping(cols, ctx, lvl) => {
+                buf.push_str("GROUPING(");
+                for (i, &c) in cols.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
+                    }
+                    if let Some(c) = out_col(ctx, c, lvl) {
+                        self.expr(buf, &c.expr, c.ctx, c.lvl, prefix, true);
+                    }
+                }
+                buf.push(')');
+            }
             Def::Rte(lvl, varno) => {
                 let rte = self
                     .p
@@ -428,7 +450,11 @@ impl<'a> Ex<'a> {
         if !a.aggdistinct.is_empty() {
             buf.push_str("DISTINCT ");
         }
-        if a.aggstar {
+        if a.aggkind != b'n' {
+            self.list(buf, &a.aggdirectargs, ctx, lvl, prefix);
+            buf.push_str(") WITHIN GROUP (ORDER BY ");
+            self.orderby(buf, &a.aggorder, &a.args, ctx, lvl, prefix);
+        } else if a.aggstar {
             buf.push('*');
         } else {
             for (i, t) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
@@ -445,7 +471,7 @@ impl<'a> Ex<'a> {
                 self.expr(buf, &t.expr, ctx, lvl, prefix, true);
             }
         }
-        if !a.aggorder.is_empty() {
+        if !a.aggorder.is_empty() && a.aggkind == b'n' {
             buf.push_str(" ORDER BY ");
             self.orderby(buf, &a.aggorder, &a.args, ctx, lvl, prefix);
         }
@@ -657,6 +683,11 @@ impl<'a> Ex<'a> {
                 }
             }
             Expr::Aggref(a) => self.aggref(buf, a, ctx, lvl, prefix),
+            Expr::GroupingFunc(g) => {
+                buf.push_str("GROUPING(");
+                self.list(buf, &g.args, ctx, lvl, prefix);
+                buf.push(')');
+            }
             Expr::WindowFunc(w) => self.window_func(buf, w, ctx, lvl, prefix),
             Expr::Func(f) => match f.funcformat {
                 CoercionForm::ImplicitCast if !showimplicit => {

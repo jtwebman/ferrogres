@@ -126,6 +126,7 @@ impl<'a> WindowNode<'a> {
             let kind = if w.winagg {
                 let a = Aggref {
                     aggfnoid: w.winfnoid,
+                    aggdirectargs: Vec::new(),
                     aggtype: w.wintype,
                     aggcollid: w.wincollid,
                     inputcollid: w.inputcollid,

@@ -1026,6 +1026,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }
             Expr::Aggref(a) => self.aggref(a),
+            Expr::GroupingFunc(g) => {
+                self.buf.push_str("GROUPING(");
+                self.list(&g.args);
+                self.buf.push(')');
+            }
             Expr::WindowFunc(w) => self.window_func(w),
             Expr::SubLink(s) => self.sublink(e, s),
             Expr::MergeSupportFunc(_) => self.buf.push_str("MERGE_ACTION()"),

@@ -254,6 +254,7 @@ impl ParseState<'_> {
                 }))
             }
             Node::AIndirection(ind) => self.transform_indirection(ind),
+            Node::GroupingFunc(g) => self.transform_grouping_func(g),
             Node::MergeSupportFunc(f) => {
                 // transformMergeSupportFunc
                 let mut p = Some(&*self);

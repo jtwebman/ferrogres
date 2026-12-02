@@ -622,7 +622,9 @@ fn node(s: &mut Out, e: &Expr) {
                 a.inputcollid
             );
             oids(s, 'o', &a.aggargtypes);
-            s.push_str(" :aggdirectargs <> :args ");
+            s.push_str(" :aggdirectargs ");
+            list(s, &a.aggdirectargs, node);
+            s.push_str(" :args ");
             list(s, &a.args, target_entry);
             s.push_str(" :aggorder ");
             list(s, &a.aggorder, sort_clause);
@@ -637,6 +639,17 @@ fn node(s: &mut Out, e: &Expr) {
                 b(a.aggstar),
                 a.aggkind as char,
                 a.agglevelsup
+            );
+        }
+        Expr::GroupingFunc(g) => {
+            s.push_str("{GROUPINGFUNC :args ");
+            list(s, &g.args, node);
+            s.push_str(" :refs ");
+            oids(s, 'i', &g.refs);
+            w!(
+                " :agglevelsup {} :location {}}}",
+                g.agglevelsup,
+                g.location.0
             );
         }
         Expr::WindowFunc(wf) => {

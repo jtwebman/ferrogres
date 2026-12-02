@@ -566,10 +566,12 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
             group,
             hashed,
             aggs,
+            grouping,
+            sets,
             layout,
             child,
         } => {
-            let width = layout.len() - aggs.len();
+            let width = layout.len() - aggs.len() - grouping.len();
             let input = layout_of(&layout[..width]);
             let f = |p| Ok(expr::function(cat, p)?.0);
             let hash = match hashed {
@@ -583,16 +585,22 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node<'a>> {
                 )),
                 None => None,
             };
+            let sets = match sets {
+                Some(s) => Some(agg::SetsRun::new(cat, s, group.len())?),
+                None => None,
+            };
             Node::Agg(Box::new(agg::AggNode {
                 child: init(cx, child)?,
-                group: match hash {
-                    Some(_) => Vec::new(),
-                    None => group
+                group: match (&hash, &sets) {
+                    (Some(_), _) | (_, Some(_)) => Vec::new(),
+                    _ => group
                         .iter()
                         .map(|k| Ok((k.clone(), f(k.cmp_proc)?)))
                         .collect::<Result<_>>()?,
                 },
                 hash,
+                grouping: grouping.clone(),
+                sets,
                 out: None,
                 aggs: aggs
                     .iter()

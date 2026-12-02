@@ -136,6 +136,30 @@ impl Out {
         }
     }
 
+    /// `ExplainPropertyListNested`: an unlabeled list in JSON and YAML.
+    pub fn list_nested(&mut self, label: &str, data: &[String]) {
+        let open = match self.format {
+            Format::Text | Format::Xml => return self.list(label, data),
+            Format::Json => {
+                self.json_line_ending();
+                self.spaces(self.indent * 2);
+                "["
+            }
+            Format::Yaml => {
+                self.yaml_line_starting();
+                "- ["
+            }
+        };
+        self.buf.push_str(open);
+        for (i, d) in data.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            escape_json(&mut self.buf, d);
+        }
+        self.buf.push(']');
+    }
+
     /// `ExplainProperty`.
     fn property(&mut self, label: &str, unit: Option<&str>, value: &str, numeric: bool) {
         match self.format {

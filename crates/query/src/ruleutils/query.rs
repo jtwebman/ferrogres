@@ -986,7 +986,11 @@ impl<'a, 'b> Dp<'a, 'b> {
                 "DISTINCT "
             }
         );
-        if a.aggstar {
+        if a.aggkind != b'n' {
+            self.list(&a.aggdirectargs);
+            self.buf.push_str(") WITHIN GROUP (ORDER BY ");
+            self.orderby(&a.aggorder, &a.args, false);
+        } else if a.aggstar {
             self.buf.push('*');
         } else {
             for (i, tle) in a.args.iter().filter(|t| !t.resjunk).enumerate() {
@@ -1003,7 +1007,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.expr(&tle.expr, true);
             }
         }
-        if !a.aggorder.is_empty() {
+        if !a.aggorder.is_empty() && a.aggkind == b'n' {
             self.buf.push_str(" ORDER BY ");
             self.orderby(&a.aggorder, &a.args, false);
         }

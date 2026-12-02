@@ -978,6 +978,12 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
                 "Aggref found in non-Agg plan node"
             ));
         }
+        Expr::GroupingFunc(_) => {
+            return Err(error!(
+                sqlstate::INTERNAL_ERROR,
+                "GroupingFunc found in non-Agg plan node"
+            ));
+        }
         Expr::WindowFunc(_) => {
             return Err(error!(
                 sqlstate::INTERNAL_ERROR,

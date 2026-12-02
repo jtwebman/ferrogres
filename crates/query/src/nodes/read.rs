@@ -834,7 +834,7 @@ impl<'a> Reader<'a> {
                 let inputcollid = self.oid("inputcollid")?;
                 self.oid("aggtranstype")?;
                 let aggargtypes = self.num_list("aggargtypes")?;
-                self.fixed("aggdirectargs", "<>")?;
+                let aggdirectargs = self.list_field("aggdirectargs", Reader::expr)?;
                 let args = self.list_field("args", Reader::target_entry)?;
                 let aggorder = self.list_field("aggorder", Reader::sort_clause)?;
                 let aggdistinct = self.list_field("aggdistinct", Reader::sort_clause)?;
@@ -849,6 +849,7 @@ impl<'a> Reader<'a> {
                 self.int("aggtransno")?;
                 Expr::Aggref(Box::new(Aggref {
                     aggfnoid,
+                    aggdirectargs,
                     aggtype,
                     aggcollid,
                     inputcollid,
@@ -861,6 +862,16 @@ impl<'a> Reader<'a> {
                     aggkind,
                     aggpresorted,
                     agglevelsup,
+                    location: self.location()?,
+                }))
+            }
+            "GROUPINGFUNC" => {
+                let args = self.list_field("args", Reader::expr)?;
+                let refs = self.num_list("refs")?;
+                Expr::GroupingFunc(Box::new(GroupingFunc {
+                    args,
+                    refs,
+                    agglevelsup: self.num("agglevelsup")?,
                     location: self.location()?,
                 }))
             }

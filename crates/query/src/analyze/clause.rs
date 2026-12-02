@@ -441,14 +441,139 @@ impl ParseState<'_> {
         })
     }
 
-    /// `transformGroupClause` (no grouping sets: the parser has none).
+    /// `transformGroupClause`: the flat list of grouped expressions and
+    /// the grouping sets tree (empty without GROUPING SETS / ROLLUP /
+    /// CUBE / `()`).
     pub fn transform_group_clause(
         &mut self,
         items: &[ast::Node],
         tlist: &mut Vec<TargetEntry>,
         sort: &[SortGroupClause],
-    ) -> Result<Vec<SortGroupClause>> {
-        self.transform_group_clause_kind(items, tlist, sort, ExprKind::GroupBy)
+    ) -> Result<(Vec<SortGroupClause>, Vec<GroupingSet>)> {
+        self.with_kind(ExprKind::GroupBy, |ps| {
+            let mut has_sets = false;
+            let mut flat = flatten_list(items, true, &mut has_sets);
+            if flat.is_empty() && has_sets {
+                flat.push(Flat::Set(
+                    ast::GroupingSetKind::Empty,
+                    Vec::new(),
+                    items.first().map_or(-1, |n| n.location()),
+                ));
+            }
+            let mut out = Vec::new();
+            let mut gsets = Vec::new();
+            let mut seen = Vec::new();
+            for f in &flat {
+                match f {
+                    Flat::Set(ast::GroupingSetKind::Empty, _, loc) => gsets.push(GroupingSet {
+                        kind: ast::GroupingSetKind::Empty,
+                        content: Vec::new(),
+                        refs: Vec::new(),
+                        location: Loc(*loc),
+                    }),
+                    Flat::Set(..) => {
+                        gsets.push(ps.transform_grouping_set(f, &mut out, tlist, sort)?);
+                    }
+                    Flat::Expr(e) => {
+                        let r =
+                            ps.group_clause_expr(e, Some(&seen), &mut out, tlist, sort, true)?;
+                        if r > 0 {
+                            seen.push(r);
+                            if has_sets {
+                                gsets.push(simple_set(vec![r], e.location()));
+                            }
+                        }
+                    }
+                    Flat::List(_) => unreachable!("lists are flattened at the top level"),
+                }
+            }
+            Ok((out, gsets))
+        })
+    }
+
+    /// `transformGroupingSet`: SIMPLE sets of sortgrouprefs.
+    fn transform_grouping_set(
+        &mut self,
+        f: &Flat,
+        out: &mut Vec<SortGroupClause>,
+        tlist: &mut Vec<TargetEntry>,
+        sort: &[SortGroupClause],
+    ) -> Result<GroupingSet> {
+        let Flat::Set(kind, items, loc) = f else {
+            unreachable!()
+        };
+        let mut content = Vec::new();
+        for n in items {
+            content.push(match n {
+                Flat::List(l) => {
+                    // transformGroupClauseList: duplicates dropped locally
+                    let mut refs = Vec::new();
+                    for e in l {
+                        let Flat::Expr(e) = e else { unreachable!() };
+                        let r = self.group_clause_expr(e, Some(&refs), out, tlist, sort, false)?;
+                        if r > 0 {
+                            refs.push(r);
+                        }
+                    }
+                    let loc = l.iter().find_map(|e| match e {
+                        Flat::Expr(e) if e.location() >= 0 => Some(e.location()),
+                        _ => None,
+                    });
+                    simple_set(refs, loc.unwrap_or(-1))
+                }
+                Flat::Set(..) => self.transform_grouping_set(n, out, tlist, sort)?,
+                Flat::Expr(e) => {
+                    let r = self.group_clause_expr(e, None, out, tlist, sort, false)?;
+                    simple_set(vec![r], e.location())
+                }
+            });
+        }
+        if *kind == ast::GroupingSetKind::Cube && content.len() > 12 {
+            return Err(self.pos(
+                error!(sqlstate::TOO_MANY_COLUMNS, "CUBE is limited to 12 elements"),
+                *loc,
+            ));
+        }
+        Ok(GroupingSet {
+            kind: *kind,
+            content,
+            refs: Vec::new(),
+            location: Loc(*loc),
+        })
+    }
+
+    /// `transformGroupClauseExpr`: the expression's sortgrouprefs (0 for a
+    /// duplicate in `seen`), adding it to the target list and `out`.
+    fn group_clause_expr(
+        &mut self,
+        g: &ast::Node,
+        seen: Option<&[u32]>,
+        out: &mut Vec<SortGroupClause>,
+        tlist: &mut Vec<TargetEntry>,
+        sort: &[SortGroupClause],
+        toplevel: bool,
+    ) -> Result<u32> {
+        let i = self.find_target_list_entry_sql92(g, tlist, "GROUP BY")?;
+        let r = tlist[i].ressortgroupref;
+        if r > 0 {
+            if seen.is_some_and(|s| s.contains(&r)) {
+                return Ok(0);
+            }
+            if out.iter().any(|s| s.tle_sort_group_ref == r) {
+                return Ok(r);
+            }
+            if let Some(sc) = sort.iter().find(|s| s.tle_sort_group_ref == r) {
+                // Take on the ORDER BY's operators (NULLS LAST in a set).
+                let mut sc = sc.clone();
+                if !toplevel {
+                    sc.nulls_first = false;
+                }
+                out.push(sc);
+                return Ok(r);
+            }
+        }
+        self.add_target_to_group_list(i, out, tlist, g.location())?;
+        Ok(tlist[i].ressortgroupref)
     }
 
     /// [`transform_group_clause`](Self::transform_group_clause) as
@@ -1534,5 +1659,74 @@ impl ParseState<'_> {
             ));
         }
         Ok((e, func))
+    }
+}
+
+/// A GROUP BY item after `flatten_grouping_sets`.
+pub(super) enum Flat<'a> {
+    Expr(&'a ast::Node),
+    /// An implicit row `(a, b)`: expressions only.
+    List(Vec<Flat<'a>>),
+    Set(ast::GroupingSetKind, Vec<Flat<'a>>, i32),
+}
+
+fn simple_set(refs: Vec<u32>, location: i32) -> GroupingSet {
+    GroupingSet {
+        kind: ast::GroupingSetKind::Simple,
+        content: Vec::new(),
+        refs,
+        location: Loc(location),
+    }
+}
+
+/// `flatten_grouping_sets` on a list: nested lists are concatenated,
+/// top-level empty sets dropped.
+fn flatten_list<'a>(items: &'a [ast::Node], toplevel: bool, has: &mut bool) -> Vec<Flat<'a>> {
+    let mut out = Vec::new();
+    for n in items {
+        match flatten(n, toplevel, has) {
+            Some(Flat::List(v)) => out.extend(v),
+            Some(f) => out.push(f),
+            None => {}
+        }
+    }
+    out
+}
+
+/// `flatten_grouping_sets` (parse_clause.c); `None` is NIL.
+fn flatten<'a>(n: &'a ast::Node, toplevel: bool, has: &mut bool) -> Option<Flat<'a>> {
+    match n {
+        ast::Node::RowExpr(r) if r.row_format == CoercionForm::ImplicitCast => {
+            Some(Flat::List(flatten_list(&r.args, false, &mut false)))
+        }
+        ast::Node::GroupingSet(g) => {
+            if toplevel {
+                *has = true;
+            }
+            if toplevel && g.kind == ast::GroupingSetKind::Empty {
+                return None;
+            }
+            let mut set = Vec::new();
+            for c in &g.content {
+                let f = flatten(c, false, &mut false);
+                match (c, f) {
+                    (
+                        ast::Node::GroupingSet(ast::GroupingSet {
+                            kind: ast::GroupingSetKind::Sets,
+                            ..
+                        }),
+                        Some(Flat::List(v)),
+                    ) => set.extend(v),
+                    (_, Some(f)) => set.push(f),
+                    (_, None) => {}
+                }
+            }
+            if toplevel || g.kind != ast::GroupingSetKind::Sets {
+                Some(Flat::Set(g.kind, set, g.location))
+            } else {
+                Some(Flat::List(set))
+            }
+        }
+        _ => Some(Flat::Expr(n)),
     }
 }

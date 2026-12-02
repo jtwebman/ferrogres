@@ -34,6 +34,7 @@ fn figure_colname_internal(n: &Node) -> Option<(String, u8)> {
             .or_else(|| figure_colname_internal(&ind.arg)),
         Node::FuncCall(f) => s(f.funcname.last().unwrap(), 2),
         Node::MergeSupportFunc(_) => s("merge_action", 2),
+        Node::GroupingFunc(_) => s("grouping", 2),
         Node::JsonObjectConstructor(_) => s("json_object", 2),
         Node::JsonArrayConstructor(_) | Node::JsonArrayQueryConstructor(_) => s("json_array", 2),
         Node::JsonArrayAgg(_) => s("json_arrayagg", 2),
