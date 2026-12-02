@@ -119,6 +119,8 @@ pub struct RteName {
     pub ctename: Option<String>,
     /// The GROUP entry (never referenced by the plan).
     pub group: bool,
+    /// `securityQuals` (they order the scan's Filter).
+    pub security_quals: Vec<Expr>,
 }
 
 impl RteName {
@@ -139,6 +141,7 @@ impl RteName {
                 _ => None,
             },
             group: matches!(rte.kind, RteKind::Group { .. }),
+            security_quals: rte.security_quals.clone(),
         }
     }
 }
@@ -2257,6 +2260,17 @@ impl Planner<'_, '_> {
         for qs in self.pushed.values() {
             for e in qs {
                 for v in e.vars() {
+                    *count.entry((v.varno, v.varattno)).or_default() -= 1;
+                }
+            }
+        }
+        // Inheritance children's copies of the parent's securityQuals
+        // (for EXPLAIN) aren't read above the scan either.
+        let mut in_tree = BTreeSet::new();
+        q.jointree.fromlist.iter().for_each(|n| rels_of(n, &mut in_tree));
+        for (i, rte) in q.rtable.iter().enumerate() {
+            if !in_tree.contains(&(i + 1)) {
+                for v in rte.security_quals.iter().flat_map(|e| e.vars()) {
                     *count.entry((v.varno, v.varattno)).or_default() -= 1;
                 }
             }

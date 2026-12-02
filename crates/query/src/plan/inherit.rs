@@ -243,7 +243,11 @@ impl Planner<'_, '_> {
             }
         };
         let whr = self.q.jointree.quals.as_ref();
+        let sec = &self.q.rte(rti).security_quals;
         for e in self.q.exprs() {
+            if sec.iter().any(|s| std::ptr::eq(s, e)) {
+                continue;
+            }
             if whr.is_some_and(|w| std::ptr::eq(w, e)) {
                 let mut cs = Vec::new();
                 super::conjuncts(e.clone(), &mut cs);

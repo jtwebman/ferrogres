@@ -845,6 +845,18 @@ impl<'a> Ex<'a> {
             .unwrap_or_else(|| format!("w{winref}"))
     }
 
+    /// The `securityQuals` of the relation table scan `p` reads.
+    fn scan_security(&self, p: &Plan, lvl: usize) -> &'a [Expr] {
+        match p {
+            Plan::SeqScan { scanrelid, .. }
+            | Plan::IndexScan { scanrelid, .. }
+            | Plan::BitmapHeapScan { scanrelid, .. } => (self.p.levels.get(lvl))
+                .and_then(|l| l.rtes.get(scanrelid - 1))
+                .map_or(&[], |r| &r.security_quals[..]),
+            _ => &[],
+        }
+    }
+
     /// `show_qual`: `quals` as one AND, labeled.
     fn show_qual(&mut self, label: &str, quals: &[At<'a>], prefix: bool) {
         self.show_qual_sorted(label, quals, prefix, true);
@@ -856,17 +868,26 @@ impl<'a> Ex<'a> {
         if quals.is_empty() {
             return;
         }
-        // order_qual_clauses: cheapest first (stable).
+        // order_qual_clauses: by security level, then cheapest first
+        // (stable).
         let mut quals = quals.to_vec();
+        // (quals merged in from above the scan are user quals)
+        let sec = (quals.iter())
+            .map(|q| self.scan_security(q.1, q.2))
+            .find(|s| !s.is_empty())
+            .unwrap_or(&[]);
         quals.sort_by(|a, b| {
             if !sort {
                 return std::cmp::Ordering::Equal;
             }
-            let (ca, cb) = (
-                self.qual_cost([a.0]).per_tuple,
-                self.qual_cost([b.0]).per_tuple,
-            );
-            ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
+            let key = |q: &At<'a>| {
+                let c = self.qual_cost([q.0]).per_tuple;
+                let l = crate::plan::qual_security_level(self.cat, &self.cp, sec, q.0, c);
+                (l, c)
+            };
+            let (ka, kb) = (key(a), key(b));
+            ka.0.cmp(&kb.0)
+                .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
         });
         let parts: Vec<String> = quals
             .iter()
