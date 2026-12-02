@@ -353,7 +353,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `rowtypes.sql` core cases match stock.
 
 ### P1-43 query — data-modifying WITH, SEARCH/CYCLE
-- status: todo
+- status: done via P1-109 (data-modifying WITH); SEARCH/CYCLE → P1-111
 - deps: P1-18, P1-24
 - owns: crates/query
 - do: INSERT/UPDATE/DELETE inside WITH (with RETURNING feeding the outer query, snapshot rules), SEARCH DEPTH/BREADTH FIRST, CYCLE.
@@ -809,7 +809,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `rowsecurity.sql` core cases match stock (~190 regress errors are CREATE POLICY / ENABLE ROW LEVEL SECURITY).
 
 ### P1-109 RETURNING other tables' columns; data-modifying WITH
-- status: todo
+- status: done (left: join-shape EXPLAIN VERBOSE column order, rule-rewritten DML EXPLAIN, RETURNING foo_f composite type; SEARCH/CYCLE + MULTIEXPR → P1-111)
 - deps: P1-107, P1-43
 - owns: crates/query (analyze RETURNING, exec modify, plan)
 - do: RETURNING of columns from FROM/USING tables in UPDATE … FROM and DELETE … USING (and rule actions returning NEW/OLD columns they don't write); EXPLAIN VERBOSE of UPDATE/DELETE like stock (target-table lines, junk columns); folds in P1-43's data-modifying WITH (INSERT/UPDATE/DELETE/MERGE in CTEs with RETURNING feeding the outer query, snapshot rules) if it fits.
@@ -821,6 +821,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (foreigncmds), crates/catalog (pg_foreign_data_wrapper/server/table, pg_user_mapping)
 - do: CREATE/ALTER/DROP FOREIGN DATA WRAPPER (HANDLER/VALIDATOR/OPTIONS), SERVER (TYPE/VERSION/OPTIONS), USER MAPPING (FOR role|USER|CURRENT_USER|PUBLIC), FOREIGN TABLE (columns, constraints, OPTIONS, inheritance/partitions), IMPORT FOREIGN SCHEMA errors, options validation via the validator (e.g. postgresql_fdw_validator), ownership/ACLs (USAGE on FDW/server, GRANT/REVOKE), `pg_user_mappings` view (password hiding), information_schema foreign views, DROP OWNED/CASCADE, psql `\des \dew \deu \det`; rows identical to stock (`commands/foreigncmds.c`). Scanning a foreign table without a real FDW errors like stock. ~250 regress errors.
 - done when: `foreign_data.sql` core cases match stock.
+
+### P1-111 UPDATE SET (a, b) = (SELECT …), SEARCH/CYCLE, small leftovers
+- status: todo
+- deps: P1-109
+- owns: crates/query (analyze UPDATE/CTE, exec)
+- do: multi-column assignment `UPDATE … SET (a, b) = (SELECT …)` / `= ROW(…)` / `= (x, y)` incl. in ON CONFLICT DO UPDATE and MERGE (MULTIEXPR sublinks, `parse_target.c`/`nodeSubplan.c`); recursive CTE `SEARCH DEPTH|BREADTH FIRST BY … SET col` and `CYCLE … SET … USING …` (rewrite into the recursive query like `rewriteSearchCycle.c`, viewdef deparse); RETURNING of system columns (xmin…); self-referencing FK in CREATE TEMP TABLE fails; unused subquery outputs still executed (`more than one row returned by a subquery`).
+- done when: those cases of update.sql/with.sql match stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -939,6 +946,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-109 RETURNING other tables' columns in UPDATE … FROM / DELETE … USING (+ rule actions, joinview); stock-shaped UPDATE/DELETE target lists (SET values, ctid, other tables' ctids) and EXPLAIN VERBOSE for single-table/inheritance targets; data-modifying WITH (INSERT/UPDATE/DELETE/MERGE … RETURNING in CTEs, stock errors, run-once even if unreferenced, shared snapshot, UPDATE/DELETE accept WITH; CTE AFTER triggers fire at CTE end — `ponytail:`). `tests/sql/returning_from.sql` 159 + `with_dml.sql` 164 stmts 0 diffs. UPDATE OF triggers on virtual generated cols fire only when a dependency changes.
 - Remaining "query execution is not implemented yet" (1,691 in the 43/243 run), by statement: foreign data wrappers/servers/user mappings/foreign tables ~250 (→ P1-110), publications/subscriptions ~200, event triggers ~45, CLUSTER 39, CREATE STATISTICS 30 (+ pg_restore_*_stats ~130), ALTER DEFAULT PRIVILEGES 21, LOCK TABLE 18. Other top errors: non-btree index AMs 158, MERGE on views 114, custom-opclass partitioning 89, WITHOUT OVERLAPS 77, transition-table triggers 76, tid input 76.
 - P1-108 row-level security (`query/rowsecurity.rs`): CREATE/ALTER/DROP POLICY, ENABLE/DISABLE/FORCE RLS, pg_policy/pg_depend/pg_shdepend identical, DROP OWNED/cascades, pg_policies, \d Policies, \dp; USING as security quals (ahead of barrier-view quals), stock policy order, default deny, owner/BYPASSRLS/FORCE, row_security=off error, views as owner unless security_invoker, recursion check; WITH CHECK before constraints (INSERT/UPDATE/ON CONFLICT/MERGE), hidden failing-row/key DETAILs; replan on user/row_security change; row_security_active; COPY rules; EXPLAIN checks perms. Fixed `btnamecmp` (name index lookups found nothing). Drop order now stock's; user quals above all security levels; constant-false restriction → Result/Replaces. `tests/sql/rowsecurity.sql` (upstream, 44 stmts cut) 1287 stmts 0 diffs (both protocols) + `rowsecurity_psql`.
 - P1-107 RETURNING old/new: `old.*`/`new.*`, `WITH (OLD AS o, NEW AS n)`, per-command NULL sides (INSERT/UPDATE/DELETE, ON CONFLICT variants, MERGE actions), through views/rules/INSTEAD OF triggers, generated cols, partitions; `varreturningtype` + `ReturningExpr` in stored trees, ruleutils/EXPLAIN VERBOSE deparse; restored old/new cases in merge.sql/onconflict_views.sql. `tests/sql/returning.sql` 0 diffs (both protocols). EXPLAIN/pg_get_ruledef print `pg_temp` like stock.
