@@ -735,6 +735,17 @@ pub fn fetch(f: &FetchStmt, ctx: &QueryCtx) -> Result<(UtilityResult, bool)> {
     Ok((res, binary))
 }
 
+/// FETCH's result columns (`UtilityTupleDescriptor`): the cursor's, none
+/// for MOVE or a cursor that doesn't exist.
+pub fn fetch_columns(f: &FetchStmt, ctx: &QueryCtx) -> Option<Vec<crate::Column>> {
+    if f.ismove {
+        return None;
+    }
+    prune(ctx.session, ctx.xact);
+    let map = ctx.session.cursors.borrow();
+    map.get(&f.portalname)?.portal.columns().map(<[_]>::to_vec)
+}
+
 /// `PerformPortalClose`.
 pub fn close(c: &ClosePortalStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
     prune(ctx.session, ctx.xact);

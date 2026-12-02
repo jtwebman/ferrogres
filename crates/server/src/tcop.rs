@@ -1388,6 +1388,8 @@ impl Session {
             } else if let Stmt::Call(c) = &raw.stmt {
                 result = self
                     .with_query_ctx(|ctx| query::funccmds::call_columns(sql, &c.funccall, ctx))?;
+            } else if let Stmt::Fetch(f) = &raw.stmt {
+                result = self.with_query_ctx(|ctx| Ok(query::portalcmds::fetch_columns(f, ctx)))?;
             } else if let Stmt::Explain(e) = &raw.stmt {
                 result = Some(query::explain::result_columns(sql, e)?);
             } else if query::handles(&raw.stmt) {
@@ -1630,9 +1632,8 @@ impl Session {
         if !started {
             self.flags.cancel.store(false, Ordering::SeqCst);
             let d = match &plan {
-                // ponytail: only an unlimited Execute streams; a row limit
-                // buffers the rest in the portal (resuming a live executor
-                // needs a self-referential Node), memory O(result).
+                // SELECTs with a row limit went to execute_live; INSERT ...
+                // RETURNING runs to completion first (PORTAL_ONE_RETURNING).
                 Some(p) if max_rows <= 0 => {
                     let (d, n) = self.stream_plan(p, &ext, &formats, false, out, io)?;
                     streamed = Some(n);
@@ -1681,9 +1682,11 @@ impl Session {
                 // nothing), a utility statement's can't (PORTAL_UTIL_SELECT
                 // and PORTAL_ONE_SELECT vs PORTAL_MULTI_QUERY).
                 p.done = p.stmt.result.is_none();
-                // SELECT's tag counts this Execute's rows (PortalRun).
-                let tag = if tag.starts_with("SELECT") && p.stmt.result.is_some() {
-                    format!("SELECT {n}")
+                // SELECT's and FETCH's tag counts this Execute's rows
+                // (PortalRun).
+                let verb = tag.split(' ').next().unwrap_or_default();
+                let tag = if matches!(verb, "SELECT" | "FETCH") && p.stmt.result.is_some() {
+                    format!("{verb} {n}")
                 } else {
                     tag.clone()
                 };

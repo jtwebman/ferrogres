@@ -228,10 +228,13 @@ pub fn explain(sql: &str, stmt: &ExplainStmt, ctx: &QueryCtx) -> Result<UtilityR
         };
         let mut p = crate::prepare(sql, &raw, ctx)?;
         if scroll && !crate::portalcmds::supports_backward(&p.plan.plan) {
-            let child = std::mem::replace(&mut p.plan.plan, Plan::Dummy {
-                layout: Vec::new(),
-                relids: Vec::new(),
-            });
+            let child = std::mem::replace(
+                &mut p.plan.plan,
+                Plan::Dummy {
+                    layout: Vec::new(),
+                    relids: Vec::new(),
+                },
+            );
             p.plan.plan = Plan::Material {
                 child: Box::new(child),
                 for_merge: false,

@@ -2806,12 +2806,24 @@ fn limited_execute() {
         msgs.push(F::Sync);
         msgs.extend(parse_bind("SELECT i FROM generate_series(1, 3) i"));
         msgs.extend([execute(2), execute(0), F::Sync]);
+        // FETCH through the extended protocol: Describe gives the
+        // cursor's columns.
+        msgs.push(F::Query(
+            "BEGIN; DECLARE c CURSOR FOR SELECT i, i * 2 AS d FROM generate_series(1, 4) i".into(),
+        ));
+        msgs.extend(parse_bind("FETCH 3 FROM c"));
+        msgs.insert(msgs.len() - 1, F::Describe(wire::Target::Statement, vec![]));
+        msgs.extend([execute(0), execute(0), F::Sync]);
+        msgs.extend(parse_bind("MOVE 1 IN c"));
+        msgs.insert(msgs.len() - 1, F::Describe(wire::Target::Statement, vec![]));
+        msgs.extend([execute(0), F::Sync, F::Query("COMMIT".into())]);
         for m in msgs {
             m.write(&mut s).unwrap();
         }
         let mut out = until_ready(&mut r);
-        out.extend(until_ready(&mut r));
-        out.extend(until_ready(&mut r));
+        for _ in 0..6 {
+            out.extend(until_ready(&mut r));
+        }
         out.into_iter().map(comparable).collect::<Vec<_>>()
     };
     let a = run(&stock);

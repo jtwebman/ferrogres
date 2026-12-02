@@ -53,8 +53,9 @@
 //!
 //! For the extended protocol, [`prepare`] analyzes and plans once
 //! (Parse; [`Prepared::columns`] answers Describe) and [`execute`] runs it
-//! (Execute). Results are materialized: send `rows[..n]` and
-//! PortalSuspended for an Execute with a row limit.
+//! (Execute). An Execute with a row limit runs a
+//! [`portalcmds::Portal`], which keeps its executor between calls (SQL
+//! cursors are portals too).
 //!
 //! Errors carry upstream's message, detail, hint and cursor position
 //! (1-based characters into `sql`, which must be the whole query string the
