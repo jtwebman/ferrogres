@@ -354,6 +354,7 @@ PgConstraint = 2606; {
     coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>,
     confkey: Option<Vec<i16>>, conpfeqop: Option<Vec<Oid>>, conppeqop: Option<Vec<Oid>>,
     conffeqop: Option<Vec<Oid>>, confdelsetcols: Option<Vec<i16>>, conbin: Option<String>,
+    conperiod: bool, conexclop: Option<Vec<Oid>>,
 });
 
 catalog_row!(/// `pg_range`.

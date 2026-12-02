@@ -410,9 +410,7 @@ pub(crate) fn define_index_with(
             "cannot create indexes on temporary tables of other sessions"
         ));
     }
-    if !stmt.exclude_op_names.is_empty() || stmt.iswithoutoverlaps {
-        return Err(not_supported("exclusion constraints"));
-    }
+    let exclusion = !stmt.exclude_op_names.is_empty() || stmt.iswithoutoverlaps;
     let namespace = rel.relnamespace;
     let tablespace = crate::utility::relation_tablespace(
         cx,
@@ -426,6 +424,14 @@ pub(crate) fn define_index_with(
         None if stmt.primary => {
             choose_relation_name(cat, &rel.relname, "", "pkey", namespace, true)
         }
+        None if !stmt.exclude_op_names.is_empty() => choose_relation_name(
+            cat,
+            &rel.relname,
+            &index_name_addition(&colnames),
+            "excl",
+            namespace,
+            true,
+        ),
         None if stmt.isconstraint => choose_relation_name(
             cat,
             &rel.relname,
@@ -457,7 +463,28 @@ pub(crate) fn define_index_with(
             "index access methods other than btree, gin and gist",
         ));
     }
-    if gist && stmt.unique {
+    let no_support = |m: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            m,
+            errors::args![am],
+        )
+    };
+    if exclusion && gin {
+        return Err(no_support(
+            "access method \"%s\" does not support exclusion constraints",
+        ));
+    }
+    if stmt.iswithoutoverlaps && !gist {
+        return Err(no_support(
+            "access method \"%s\" does not support WITHOUT OVERLAPS constraints",
+        ));
+    }
+    if exclusion && !gist {
+        return Err(not_supported("exclusion constraints on btree indexes"));
+    }
+    if gist && stmt.unique && !stmt.iswithoutoverlaps {
         return Err(PgError::new(
             errors::Severity::Error,
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -527,6 +554,7 @@ pub(crate) fn define_index_with(
     )?;
     // ComputeIndexAttrs
     let mut columns = Vec::new();
+    let mut exclop: Vec<Oid> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
     for (i, elem) in all.iter().enumerate() {
         let iskey = i < nkey;
@@ -686,6 +714,22 @@ pub(crate) fn define_index_with(
                     loc,
                 ));
             }
+            if stmt.iswithoutoverlaps
+                && i + 1 == nkey
+                && !matches!(
+                    cat.typ(cat.base_type(typid)).map(|t| t.typtype),
+                    Some(b'r' | b'm')
+                )
+            {
+                return Err(ps.pos(
+                    error!(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "column \"%s\" in WITHOUT OVERLAPS is not a range or multirange type",
+                        elem.name.as_deref().unwrap_or("")
+                    ),
+                    loc,
+                ));
+            }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
             if gin || gist {
                 let no = |m: &'static str| {
@@ -705,6 +749,9 @@ pub(crate) fn define_index_with(
                         "access method \"%s\" does not support NULLS FIRST/LAST options",
                     ));
                 }
+            }
+            if exclusion {
+                exclop.push(exclusion_op(cx, &ps, stmt, i, nkey, opclass, typid, loc)?);
             }
             if elem.ordering == SortByDir::Using {
                 return Err(not_supported("USING in index columns"));
@@ -855,12 +902,118 @@ pub(crate) fn define_index_with(
             primary: stmt.primary,
             deferrable: stmt.deferrable,
             initdeferred: stmt.initdeferred,
+            exclop: exclusion.then_some(exclop),
+            period: stmt.iswithoutoverlaps,
         }),
         partitioned: rel.relkind == b'p',
         parent: None,
     };
     let (snap, _) = create_index_tree(ctx, cat, def, rv.inh)?;
     Ok(Some(snap))
+}
+
+/// ComputeIndexAttrs' exclusion operator of key column `i` (of `nkey`):
+/// the one named, or for WITHOUT OVERLAPS the opclass's equality (or, on
+/// the last column, overlaps) operator (`GetOperatorFromCompareType`).
+#[allow(clippy::too_many_arguments)]
+fn exclusion_op(
+    cx: &Cx,
+    ps: &ParseState,
+    stmt: &ast::IndexStmt,
+    i: usize,
+    nkey: usize,
+    opclass: Oid,
+    typid: Oid,
+    loc: i32,
+) -> Result<Oid> {
+    let cat = cx.cat;
+    let oc = cat.opclass(opclass).unwrap();
+    let fam = oc.opcfamily;
+    let famname = || {
+        cat.opfamily(fam)
+            .map_or(String::new(), |f| f.opfname.clone())
+    };
+    if let Some(opname) = stmt.exclude_op_names.get(i) {
+        let op = cx.oper(opname, Some(typid), typid, loc)?;
+        let opid = op.oid;
+        if op.oprcom != opid {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "operator %s is not commutative",
+                    crate::opcmds::format_operator(cx, opid)
+                )
+                .detail(
+                    "Only commutative operators can be used in exclusion constraints.",
+                    vec![],
+                ),
+                loc,
+            ));
+        }
+        if !cat
+            .amops_of(opid)
+            .any(|a| a.amopfamily == fam && a.amoppurpose == b's')
+        {
+            return Err(ps.pos(
+                error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "operator %s is not a member of operator family \"%s\"",
+                    crate::opcmds::format_operator(cx, opid),
+                    famname()
+                )
+                .detail(
+                    "The exclusion operator must be related to the index operator class for the constraint.",
+                    vec![],
+                ),
+                loc,
+            ));
+        }
+        return Ok(opid);
+    }
+    // gist_translate_cmptype_common: COMPARE_EQ = RTEqual, COMPARE_OVERLAP = RTOverlap
+    let (strat, cmptype, what) = if i + 1 == nkey {
+        (3, 7, "overlaps")
+    } else {
+        (18, 3, "equality")
+    };
+    let t = oc.opcintype;
+    let tname = cx.format_type(t);
+    let msg = |e: errors::PgError| e;
+    match cat.amop(fam, t, t, strat) {
+        Some(a) => Ok(a.amopopr),
+        None if cat.amproc(fam, 2276, 2276, 12).is_none() => Err(msg(
+            if what == "equality" {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not identify an equality operator for type %s", tname
+                )
+            } else {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not identify an overlaps operator for type %s", tname
+                )
+            }
+            .detail(
+                "Could not translate compare type %d for operator family \"%s\" of access method \"%s\".",
+                errors::args![cmptype, famname(), "gist"],
+            ),
+        )),
+        None => Err(if what == "equality" {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "could not identify an equality operator for type %s", tname
+            )
+        } else {
+            error!(
+                sqlstate::UNDEFINED_OBJECT,
+                "could not identify an overlaps operator for type %s", tname
+            )
+        }
+        .detail(
+            "There is no suitable operator in operator family \"%s\" for access method \"%s\".",
+            errors::args![famname(), "gist"],
+        )),
+    }
 }
 
 /// `DefineIndex`'s check that a unique index on a partitioned table has
@@ -1192,6 +1345,8 @@ fn clone_index(
             primary: c.contype == b'p',
             deferrable: c.condeferrable,
             initdeferred: c.condeferred,
+            exclop: c.conexclop.clone(),
+            period: c.conperiod,
         }),
         partitioned: crel.relkind == b'p',
         parent: Some((parent_index, pcon.map(|c| c.oid))),
@@ -1205,6 +1360,8 @@ pub(crate) struct IndexInfo {
     pub gin: Option<crate::ginutil::GinInfo>,
     /// A GiST index's state (`bt` then only names the index).
     pub gist: Option<storage::gist::GistIndex>,
+    /// An exclusion constraint's operators (`ii_ExclusionOps`).
+    excl: Option<Excl>,
     /// The index's pg_class OID.
     pub oid: Oid,
     /// Per index column: the heap column, or 0 for the next expression.
@@ -1216,6 +1373,15 @@ pub(crate) struct IndexInfo {
     /// Output types of the key columns (`rd_opcintype`).
     key_types: Vec<Oid>,
     schema: Option<String>,
+}
+
+/// `ii_ExclusionOps` / `ii_ExclusionStrats` / `ii_WithoutOverlaps`.
+struct Excl {
+    ops: Vec<Oid>,
+    strats: Vec<u16>,
+    /// WITHOUT OVERLAPS: the last key column's name and base `typtype`.
+    period: Option<(String, u8)>,
+    heap: Oid,
 }
 
 /// The layout of a heap row: the table's columns, in order, as range
@@ -1341,7 +1507,38 @@ fn index_info(
         .rel(heap)
         .and_then(|r| cat.namespace(r.relnamespace))
         .map(|n| n.nspname.clone());
+    let excl = cat
+        .constraints_of(heap)
+        .find(|c| c.conindid == index && c.conexclop.is_some())
+        .map(|c| {
+            let ops = c.conexclop.clone().unwrap();
+            let strats = ops
+                .iter()
+                .enumerate()
+                .map(|(i, &op)| {
+                    let fam = cat.opclass(ind.indclass[i]).map_or(0, |o| o.opcfamily);
+                    cat.amops_of(op)
+                        .find(|a| a.amopfamily == fam && a.amoppurpose == b's')
+                        .map_or(0, |a| a.amopstrategy as u16)
+                })
+                .collect();
+            let period = c.conperiod.then(|| {
+                let a = cat.attribute(heap, ind.indkey[nkey - 1]);
+                (
+                    a.map_or(String::new(), |a| a.attname.clone()),
+                    a.and_then(|a| cat.typ(cat.base_type(a.atttypid)))
+                        .map_or(0, |t| t.typtype),
+                )
+            });
+            Excl {
+                ops,
+                strats,
+                period,
+                heap,
+            }
+        });
     Ok(IndexInfo {
+        excl,
         oid: index,
         attnums: ind.indkey.clone(),
         exprs: exprs
@@ -1435,6 +1632,7 @@ pub(crate) fn insert_entries(
         }
         if let Some(g) = &ix.gist {
             storage::gist::insert::insert(cx.cluster, g, &values, tid)?;
+            check_exclusion(cx, heap, ix, &values, Some(tid), false)?;
             continue;
         }
         let dup = || {
@@ -1459,6 +1657,161 @@ pub(crate) fn insert_entries(
     Ok(())
 }
 
+/// `check_exclusion_or_unique_constraint` for an exclusion constraint:
+/// fail if a row the dirty snapshot sees conflicts with `values` (the
+/// row at `tid`, if any, is the one being checked). `new_index`: the
+/// errors of `IndexCheckExclusion`.
+fn check_exclusion(
+    cx: &ExecCx,
+    heap: RelFileLocator,
+    ix: &IndexInfo,
+    values: &[Option<Datum>],
+    tid: Option<Tid>,
+    new_index: bool,
+) -> Result<()> {
+    use storage::gist::scan::{KeyTest, Mode, ScanKey, search};
+    let (Some(ex), Some(g)) = (&ix.excl, &ix.gist) else {
+        return Ok(());
+    };
+    let cat = cx.io.cat;
+    let nkey = ex.ops.len();
+    if let Some((attname, typtype)) = &ex.period
+        && let Some(v) = &values[nkey - 1]
+    {
+        let empty = match typtype {
+            b'm' => types::multirange::range_count(v.as_bytes()) == 0,
+            _ => types::range::range_flags(v.as_bytes()) & types::range::RANGE_EMPTY != 0,
+        };
+        if empty {
+            return Err(error!(
+                sqlstate::CHECK_VIOLATION,
+                "empty WITHOUT OVERLAPS value found in column \"%s\" in relation \"%s\"",
+                attname,
+                &ix.bt.heap_name
+            ));
+        }
+    }
+    if values[..nkey].iter().any(Option::is_none) {
+        return Ok(());
+    }
+    let keys: Vec<ScanKey> = (0..nkey)
+        .map(|i| ScanKey {
+            attno: i + 1,
+            test: KeyTest::Op {
+                strategy: ex.strats[i],
+                subtype: 0,
+                arg: values[i].clone().unwrap(),
+            },
+        })
+        .collect();
+    let desc = cat.tuple_desc(ex.heap);
+    let cols = cat.columns(ex.heap);
+    for h in search(cx.cluster, g, &keys, &[], Mode::Tuples { want_itup: false })? {
+        if Some(h.tid) == tid {
+            continue;
+        }
+        let Some(t) = storage::heapam::read_tuple(cx.cluster, heap, h.tid)? else {
+            continue;
+        };
+        if storage::heap::satisfies_dirty(&t, cx.xact)?.is_none() {
+            continue;
+        }
+        let row: Row = (t.deform(cx.cluster, &desc)?.into_iter().enumerate())
+            .map(|(i, v)| match v {
+                None if i >= t.natts() => cols[i].missing_value(),
+                v => v,
+            })
+            .collect();
+        let Some(existing) = ix.values(cx, &row)? else {
+            continue;
+        };
+        if h.recheck {
+            // index_recheck_constraint
+            let mut conflict = true;
+            for i in 0..nkey {
+                let Some(e) = &existing[i] else {
+                    conflict = false;
+                    break;
+                };
+                if !op_holds(
+                    cx,
+                    ex.ops[i],
+                    ix.key_types[i],
+                    e,
+                    values[i].as_ref().unwrap(),
+                )? {
+                    conflict = false;
+                    break;
+                }
+            }
+            if !conflict {
+                continue;
+            }
+        }
+        let new = ix.describe(cx, &values[..ix.key_types.len()]);
+        let old = ix.describe(cx, &existing[..ix.key_types.len()]);
+        let mut e = if new_index {
+            error!(
+                sqlstate::EXCLUSION_VIOLATION,
+                "could not create exclusion constraint \"%s\"", &ix.bt.name
+            )
+        } else {
+            error!(
+                sqlstate::EXCLUSION_VIOLATION,
+                "conflicting key value violates exclusion constraint \"%s\"", &ix.bt.name
+            )
+        };
+        e = match (new, old) {
+            (Ok(n), Ok(o)) if new_index => {
+                e.detail("Key %s conflicts with key %s.", errors::args![n, o])
+            }
+            (Ok(n), Ok(o)) => e.detail(
+                "Key %s conflicts with existing key %s.",
+                errors::args![n, o],
+            ),
+            _ if new_index => e.detail("Key conflicts exist.", vec![]),
+            _ => e.detail("Key conflicts with existing key.", vec![]),
+        };
+        return Err(ix.constraint_error(e));
+    }
+    Ok(())
+}
+
+/// `a op b` for an exclusion operator.
+fn op_holds(cx: &ExecCx, opno: Oid, typ: Oid, a: &Datum, b: &Datum) -> Result<bool> {
+    let cat = cx.io.cat;
+    let o = cat.oper(opno).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for operator %u", opno
+        )
+    })?;
+    let len = cat.typ(typ).map_or(-1, |t| t.typlen);
+    let k = |d: &Datum| {
+        Expr::Const(crate::nodes::Const {
+            consttype: typ,
+            consttypmod: -1,
+            constcollid: 0,
+            constlen: len,
+            value: Some(d.clone()),
+            location: crate::nodes::Loc(-1),
+        })
+    };
+    let e = Expr::Op(crate::nodes::OpExpr {
+        kind: crate::nodes::OpKind::Op,
+        opno,
+        opfuncid: o.oprcode,
+        opresulttype: types::typoid::BOOL,
+        opretset: false,
+        opcollid: 0,
+        inputcollid: 0,
+        args: vec![k(a), k(b)],
+        location: crate::nodes::Loc(-1),
+    });
+    let st = compile(cat, &e, &Layout::new())?;
+    Ok(st.eval(&[], cx, None)?.is_some_and(|d| d.as_bool()))
+}
+
 /// `index_build`: fill index `index` (empty, or a new file of REINDEX)
 /// from its table and update both relations' stats. Returns the catalogs.
 pub(crate) fn build_index(
@@ -1480,6 +1833,7 @@ pub(crate) fn build_index(
     let mut tuples = Vec::new();
     let mut gin_rows = Vec::new();
     let mut gist_rows = Vec::new();
+    let mut live = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
         let row = t.deform(c, &desc)?;
@@ -1496,6 +1850,9 @@ pub(crate) fn build_index(
                     entries: crate::ginutil::entries(g, &values)?,
                 }),
                 None if info.gist.is_some() => {
+                    if alive {
+                        live.push((tid, values.clone()));
+                    }
                     gist_rows.push(storage::gist::build::BuildRow { tid, values })
                 }
                 None => tuples.push(nbtree::build::BuildTuple { tid, values, alive }),
@@ -1523,6 +1880,14 @@ pub(crate) fn build_index(
         }
         _ => nbtree::build::build(c, &info.bt, allequalimage, tuples, &dup)?,
     };
+    // IndexCheckExclusion
+    if info.excl.is_some() {
+        let heap_loc = cat.locator(c, heap)?;
+        for (tid, values) in &live {
+            ctx_check_cancel(ctx)?;
+            check_exclusion(&ecx, heap_loc, &info, values, Some(*tid), true)?;
+        }
+    }
 
     let autovacuum = ctx
         .guc

@@ -169,7 +169,10 @@ impl CatalogSnapshot {
                 "indisprimary",
                 boolean(def.constraint.as_ref().is_some_and(|c| c.primary)),
             ),
-            ("indisexclusion", boolean(false)),
+            (
+                "indisexclusion",
+                boolean(def.constraint.as_ref().is_some_and(|c| c.exclop.is_some())),
+            ),
             (
                 "indimmediate",
                 boolean(def.constraint.as_ref().is_none_or(|c| !c.deferrable)),
@@ -208,7 +211,13 @@ impl CatalogSnapshot {
                 con,
                 &c.name,
                 heap.relnamespace,
-                if c.primary { b'p' } else { b'u' },
+                if c.primary {
+                    b'p'
+                } else if def.unique {
+                    b'u'
+                } else {
+                    b'x'
+                },
                 (c.deferrable, c.initdeferred),
                 (true, true),
                 def.heap,
@@ -223,6 +232,18 @@ impl CatalogSnapshot {
             if let Some(pc) = parent_con {
                 for v in vals.iter_mut().filter(|v| v.0 == "conparentid") {
                     v.1 = oid(pc);
+                }
+            }
+            for v in vals.iter_mut() {
+                match v.0 {
+                    "conperiod" => v.1 = boolean(c.period),
+                    "conexclop" => {
+                        v.1 = c.exclop.as_ref().map(|ops| {
+                            let d: Vec<Datum> = ops.iter().map(|&o| Datum::from_oid(o)).collect();
+                            make_array(26, 1, &d, 4, b'i')
+                        })
+                    }
+                    _ => {}
                 }
             }
             rows.constraint.push(w.insert_row(vals)?);

@@ -2299,6 +2299,33 @@ fn gist() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
+/// constraints: catalog rows, deparsing, checks, errors) through
+/// `difftest`: zero differences.
+#[test]
+fn exclude() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/exclude.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "exclude.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements >= 70, "{sum:?}");
+}
+
 /// `sql/gin.sql` (P4-1: GIN indexes for array_ops, jsonb_ops,
 /// jsonb_path_ops, tsvector_ops and gin_trgm_ops; plans with and without
 /// costs, and results) through `difftest`: zero differences.
