@@ -1115,6 +1115,8 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
             aliasname: "*VALUES*".into(),
             colnames: colnames.clone(),
         },
+        security_barrier: false,
+        security_quals: Vec::new(),
     });
     let columns: Vec<Option<Expr>> = (0..ncols)
         .map(|i| {
@@ -1244,6 +1246,8 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                         aliasname: "*VALUES*".into(),
                         colnames: (1..=n).map(|i| format!("column{i}")).collect(),
                     },
+                    security_barrier: false,
+                    security_quals: Vec::new(),
                 });
                 ps.joinlist.push(JoinNode::Rel(rti));
                 let vars = (0..n)
@@ -1287,6 +1291,8 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                     aliasname: name.into(),
                     colnames,
                 },
+                security_barrier: false,
+                security_quals: Vec::new(),
             });
             for v in &mut vars {
                 if let Expr::Var(v) = v {

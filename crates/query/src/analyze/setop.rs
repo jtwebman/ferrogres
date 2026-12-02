@@ -110,6 +110,8 @@ pub(super) fn transform_set_operation_stmt(
             aliasname: "unnamed_join".into(),
             colnames: names.clone(),
         },
+        security_barrier: false,
+        security_quals: Vec::new(),
     });
     let sv_namespace = std::mem::replace(
         &mut ps.namespace,
@@ -204,6 +206,8 @@ impl ParseState<'_> {
                     aliasname: "unnamed_subquery".into(),
                     colnames,
                 },
+                security_barrier: false,
+                security_quals: Vec::new(),
             });
             return Ok((SetOpChild::Leaf(rti), cols));
         }

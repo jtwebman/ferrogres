@@ -75,6 +75,8 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
             aliasname: "*MERGE*".into(),
             colnames: Vec::new(),
         },
+        security_barrier: false,
+        security_quals: Vec::new(),
     });
     let joinrti = q.rtable.len();
     let rti = q.result_relation;

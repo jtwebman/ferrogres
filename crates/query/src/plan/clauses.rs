@@ -851,3 +851,62 @@ impl Ece<'_, '_> {
         })
     }
 }
+
+/// `contain_leaked_vars` (clauses.c): whether `e` passes a Var to a
+/// function that isn't leakproof (one that could reveal its argument,
+/// e.g. in an error message), or contains a node that might.
+pub(crate) fn contain_leaked_vars(cat: &CatalogSnapshot, e: &Expr) -> bool {
+    let leaky = |f: Oid| !cat.proc(f).is_some_and(|p| p.proleakproof);
+    let has_var = |e: &Expr| !e.vars().is_empty();
+    let here = match e {
+        Expr::Var(_)
+        | Expr::Const(_)
+        | Expr::Param(_)
+        | Expr::Array(_)
+        | Expr::FieldSelect(_)
+        | Expr::NamedArg(_)
+        | Expr::Bool(_)
+        | Expr::Relabel(_)
+        | Expr::Collate(_)
+        | Expr::Case(_)
+        | Expr::CaseTest(_)
+        | Expr::Row(_)
+        | Expr::SqlValueFunction(_)
+        | Expr::NullTest(_)
+        | Expr::BooleanTest(_)
+        | Expr::NextValue(_) => false,
+        Expr::Func(f) => leaky(f.funcid) && has_var(e),
+        Expr::Op(o) => leaky(o.opfuncid) && has_var(e),
+        Expr::ScalarArrayOp(o) => leaky(o.opfuncid) && has_var(e),
+        Expr::CoerceViaIO(c) => {
+            let input = cat.typ(c.resulttype).map_or(0, |t| t.typinput);
+            let output = cat.typ(c.arg.typ()).map_or(0, |t| t.typoutput);
+            (leaky(input) || leaky(output)) && has_var(e)
+        }
+        // check_functions_in_node has nothing for it; the element
+        // expression below is checked on its own.
+        Expr::ArrayCoerce(_) => false,
+        // Array and jsonb subscripting: fetching is leakproof (a bad
+        // subscript gives NULL), assigning isn't.
+        Expr::SubscriptingRef(s) => s.refassgnexpr.is_some() && has_var(e),
+        Expr::RowCompare(r) => r.opnos.iter().zip(r.largs.iter().zip(&r.rargs)).any(
+            |(&op, (l, r))| {
+                leaky(cat.oper(op).map_or(0, |o| o.oprcode)) && (has_var(l) || has_var(r))
+            },
+        ),
+        Expr::MinMax(m) => {
+            let cmp = cat
+                .default_opclass(m.minmaxtype, crate::analyze::BTREE_AM_OID)
+                .ok()
+                .flatten()
+                .and_then(|o| cat.opclass(o))
+                .and_then(|o| cat.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
+                .map_or(0, |p| p.amproc);
+            leaky(cmp) && has_var(e)
+        }
+        Expr::CurrentOf(_) => return false,
+        // Anything else might call a function on its input.
+        _ => return true,
+    };
+    here || e.children().into_iter().any(|c| contain_leaked_vars(cat, c))
+}

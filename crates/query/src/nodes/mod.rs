@@ -1283,6 +1283,27 @@ pub struct RangeTblEntry {
     pub kind: RteKind,
     pub alias: Option<Alias>,
     pub eref: Alias,
+    /// A subquery from a `security_barrier` view: not pulled up, and only
+    /// leakproof quals are pushed into it.
+    pub security_barrier: bool,
+    /// `securityQuals`: quals that must run before any other qual on this
+    /// relation that isn't leakproof, innermost (lowest security level)
+    /// first: a security_barrier view's WHERE on its base relation, and
+    /// later row-level security policies.
+    pub security_quals: Vec<Expr>,
+}
+
+impl RangeTblEntry {
+    /// An entry with no security barrier quals.
+    pub fn new(kind: RteKind, alias: Option<Alias>, eref: Alias) -> Self {
+        RangeTblEntry {
+            kind,
+            alias,
+            eref,
+            security_barrier: false,
+            security_quals: Vec::new(),
+        }
+    }
 }
 
 /// A node of the join tree (`RangeTblRef` or `JoinExpr`).
@@ -1496,6 +1517,7 @@ impl Query {
             out.extend(w.start_offset.iter().chain(&w.end_offset));
         }
         for rte in &self.rtable {
+            out.extend(&rte.security_quals);
             match &rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter().map(|f| &f.funcexpr))
@@ -1542,6 +1564,7 @@ impl Query {
             out.extend(w.start_offset.iter_mut().chain(&mut w.end_offset));
         }
         for rte in &mut self.rtable {
+            out.extend(&mut rte.security_quals);
             match &mut rte.kind {
                 RteKind::Function { functions, .. } => {
                     out.extend(functions.iter_mut().map(|f| &mut f.funcexpr))

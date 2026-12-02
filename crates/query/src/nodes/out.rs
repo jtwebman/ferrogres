@@ -1220,9 +1220,13 @@ fn query(s: &mut Out, q: &Query, is_return: bool) {
                     s.push_str(" :rtekind 1 :subquery ");
                     *s.levels.last_mut().unwrap() = Vec::new();
                     query(s, sq, false);
+                    s.push_str(if rte.security_barrier {
+                        " :security_barrier true"
+                    } else {
+                        " :security_barrier false"
+                    });
                     s.push_str(
-                        " :security_barrier false :relid 0 :inh false :relkind <> \
-                         :rellockmode 0 :perminfoindex 0",
+                        " :relid 0 :inh false :relkind <> :rellockmode 0 :perminfoindex 0",
                     );
                 }
                 RteKind::Join {

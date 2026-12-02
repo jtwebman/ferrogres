@@ -694,6 +694,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     }
     let merge =
         (q.command_type == CmdType::Merge).then(|| merge::transform_merge_to_join(g.cat, &mut q));
+    for e in q.rtable.iter_mut().flat_map(|r| &mut r.security_quals) {
+        fold_consts(g.cat, e);
+    }
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -733,6 +736,19 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         )]
     } else {
         p.collect_needed();
+        // process_security_barrier_quals: a relation's securityQuals are
+        // its first scan quals.
+        let mut in_tree = BTreeSet::new();
+        q.jointree.fromlist.iter().for_each(|n| rels_of(n, &mut in_tree));
+        for &r in &in_tree {
+            let mut cs = Vec::new();
+            for e in &q.rte(r).security_quals {
+                conjuncts(e.clone(), &mut cs);
+            }
+            if !cs.is_empty() {
+                p.pushed.entry(r).or_default().extend(cs);
+            }
+        }
         let mut top_quals = Vec::new();
         let search = p.join_search(&mut top_quals);
         if search.is_none()
@@ -746,8 +762,18 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             }
             for c in cs {
                 let rels: BTreeSet<usize> = c.vars().iter().map(|v| v.varno).collect();
-                match rels.iter().next() {
-                    Some(&r) if rels.len() == 1 && !nulls.contains(&r) => {
+                // A volatile qual without Vars isn't a one-time filter: it
+                // runs per row of the lone FROM item (distribute_qual_to_rels).
+                let lone = match q.jointree.fromlist.as_slice() {
+                    [JoinNode::Rel(r)]
+                        if rels.is_empty() && cost::func_volatility(cat, &c, b'v') =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                };
+                match rels.iter().next().or(lone.as_ref()) {
+                    Some(&r) if (rels.len() == 1 || lone.is_some()) && !nulls.contains(&r) => {
                         p.pushed.entry(r).or_default().push(c)
                     }
                     _ => top_quals.push(c),
@@ -1246,21 +1272,62 @@ fn has_subplan(e: &Expr) -> bool {
     matches!(e, Expr::SubPlan(_)) || e.children().into_iter().any(has_subplan)
 }
 
-/// `order_qual_clauses`: the order a scan evaluates its quals in,
-/// cheapest first (stable); SubPlans last (ponytail: their cost is
-/// EXPLAIN's to compute).
-pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>) -> Vec<Expr> {
+/// `order_qual_clauses`: the order a scan evaluates its quals in, by
+/// security level (`sec`: the relation's `securityQuals`), then cheapest
+/// first (stable); SubPlans last (ponytail: their cost is EXPLAIN's to
+/// compute).
+pub(crate) fn order_qual_clauses(cat: &CatalogSnapshot, mut qs: Vec<Expr>, sec: &[Expr]) -> Vec<Expr> {
     let cp = cost::Params::default();
     let key = |e: &Expr| {
         let c = cp.qual_cost(cat, [e], &|_| cost::QualCost::default());
-        (has_subplan(e), c.per_tuple)
+        (
+            qual_security_level(cat, &cp, sec, e, c.per_tuple),
+            has_subplan(e),
+            c.per_tuple,
+        )
     };
     qs.sort_by(|a, b| {
         let (ka, kb) = (key(a), key(b));
-        ka.0.cmp(&kb.0)
-            .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+        (ka.0, ka.1)
+            .cmp(&(kb.0, kb.1))
+            .then(ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
     });
     qs
+}
+
+/// The security level `order_qual_clauses` sorts qual `e` (costing
+/// `cost` per row) at: the position of the `securityQuals` entry it's
+/// part of, else (a user qual) after all of them. A leakproof qual
+/// that's cheap (under 10 operators) may go first.
+pub(crate) fn qual_security_level(
+    cat: &CatalogSnapshot,
+    cp: &cost::Params,
+    sec: &[Expr],
+    e: &Expr,
+    cost: f64,
+) -> usize {
+    let level = security_level(sec, e);
+    if level > 0 && cost < 10.0 * cp.cpu_operator_cost && !clauses::contain_leaked_vars(cat, e) {
+        return 0;
+    }
+    level
+}
+
+/// `RestrictInfo.security_level` of qual `e` on a relation with
+/// `securityQuals` `sec`.
+pub(crate) fn security_level(sec: &[Expr], e: &Expr) -> usize {
+    fn part_of(s: &Expr, e: &Expr) -> bool {
+        s == e
+            || matches!(s, Expr::Bool(b) if b.boolop == BoolExprType::And
+                && b.args.iter().any(|a| part_of(a, e)))
+    }
+    sec.iter().position(|s| part_of(s, e)).unwrap_or(sec.len())
+}
+
+/// `restriction_is_securely_promotable`: qual `e` may run before the
+/// relation's other quals (as an index condition).
+pub(crate) fn securely_promotable(cat: &CatalogSnapshot, sec: &[Expr], e: &Expr) -> bool {
+    security_level(sec, e) == 0 || !clauses::contain_leaked_vars(cat, e)
 }
 
 /// Split an AND tree into its conjuncts (`make_ands_implicit`).
@@ -2431,6 +2498,7 @@ impl Planner<'_, '_> {
                                 reltarget: self.upper_needed.get(&rti).unwrap_or(&empty),
                                 total_table_pages: self.total_table_pages,
                                 is_target: rti == self.q.result_relation,
+                                security: &self.q.rte(rti).security_quals,
                             };
                             let w = want.clone().unwrap_or_default();
                             if let Some(jw) = self.join_wants.get(&rti)
@@ -2450,7 +2518,11 @@ impl Planner<'_, '_> {
                             scanrelid: rti,
                             relid: *relid,
                             cols,
-                            qual: order_qual_clauses(self.cat, qual),
+                            qual: order_qual_clauses(
+                                self.cat,
+                                qual,
+                                &self.q.rte(rti).security_quals,
+                            ),
                         },
                     }
                 }

@@ -131,6 +131,8 @@ impl ParseState<'_> {
             kind: RteKind::TableFunc(Box::new(tf)),
             alias,
             eref: eref.clone(),
+            security_barrier: false,
+            security_quals: Vec::new(),
         });
         let ns = NsItem {
             rtindex,
