@@ -954,6 +954,8 @@ struct Mt<'c, 'p, 'a> {
     /// The row-level security checks of new rows (and MERGE's of target
     /// rows), over the statement's table's columns.
     rls: Checks<'p>,
+    /// MERGE: the view check options of rows INSERT and UPDATE actions write.
+    view_checks: Vec<(&'p str, ExprState)>,
     /// INSERT ... ON CONFLICT DO UPDATE: routed partitions must allow UPDATE.
     on_conflict_update: bool,
 }
@@ -1046,7 +1048,10 @@ pub(crate) fn run_into(
         ));
     }
     if cat.rel(*relid).is_some_and(|r| r.relkind == b'v') {
-        return run_view(cx, plan);
+        return match merge {
+            Some(m) => run_view_merge(cx, plan, m),
+            None => run_view(cx, plan),
+        };
     }
     let main = Rc::new(target(cx, *relid, *operation, None)?);
     // The inheritance children, by OID (ExecInitModifyTable).
@@ -1106,6 +1111,16 @@ pub(crate) fn run_into(
         compile_checks(cat, wcos, &kinds, &layout)?
     };
     if let Some(m) = merge {
+        let mut layout: Layout = (attrs.iter().enumerate())
+            .map(|(i, a)| ((*rti, a.attnum), i))
+            .collect();
+        layout.insert((*rti, -1), attrs.len());
+        layout.insert((*rti, -6), attrs.len() + 1);
+        let view_checks = (wcos.iter())
+            .filter(|w| w.kind == WcoKind::ViewCheck)
+            .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
+            .map(|(n, e)| Ok((n, compile(cat, e, &layout)?)))
+            .collect::<Result<_>>()?;
         let mut mt = Mt {
             cx,
             relid: *relid,
@@ -1122,6 +1137,7 @@ pub(crate) fn run_into(
             want_old: uses_old_new(returning),
             old: None,
             rls,
+            view_checks,
             on_conflict_update,
         };
         let key = super::instr::key(plan);
@@ -1255,6 +1271,7 @@ pub(crate) fn run_into(
         want_old: uses_old_new(returning),
         old: None,
         rls,
+        view_checks: Vec::new(),
         on_conflict_update,
     };
     let mut node = init(cx, child)?;
@@ -1510,6 +1527,9 @@ fn run_merge(
             };
             count += 1;
             counts[slot] += 1.0;
+            if op != CmdType::Delete {
+                check_options(cx, &mt.view_checks, attrs, &mut r, tid, toid)?;
+            }
             if !ret.is_empty() {
                 r.push(Some(tid_datum(tid)));
                 r.push(Some(Datum::from_oid(toid)));
@@ -2117,6 +2137,195 @@ fn run_view(cx: &ExecCx, plan: &Plan) -> Result<(u64, Vec<Row>)> {
     let mut after = AfterQueue::default();
     after.add(cx, &rt, 0, event, None, None, None, (None, None))?;
     after.fire(cx)?;
+    Ok((count, out))
+}
+
+/// MERGE into a view with INSTEAD OF triggers (`ExecMergeMatched` and
+/// `ExecMergeNotMatched` with `ExecIR*Triggers`): each action fires the
+/// matching trigger, which does the writing. The input rows start with the
+/// target (the expanded view) columns, as for a table.
+fn run_view_merge(
+    cx: &ExecCx,
+    plan: &Plan,
+    m: &crate::nodes::MergePlan,
+) -> Result<(u64, Vec<Row>)> {
+    use parser::ast::{CmdType as Cmd, MergeMatchKind as K};
+    let Plan::ModifyTable {
+        relid,
+        rti,
+        returning,
+        child,
+        wcos,
+        ..
+    } = plan
+    else {
+        unreachable!("not a ModifyTable")
+    };
+    let cat = cx.io.cat;
+    // no triggers: every action is DO NOTHING (checked by the rewriter)
+    let rt = RelTriggers::load(cx, *relid)?;
+    let attrs = cat.columns(*relid);
+    let natts = attrs.len();
+    let mut jl: Layout = (attrs.iter().enumerate())
+        .map(|(i, a)| ((m.target_rti, a.attnum), i))
+        .collect();
+    for (i, k) in m.cols.iter().enumerate() {
+        jl.insert(*k, natts + i);
+    }
+    let marker = m.source_present.as_ref().map(|_| natts + m.cols.len());
+    let join_cond = (m.join_condition.as_ref())
+        .map(|e| compile(cat, e, &jl))
+        .transpose()?;
+    let mut actions = Vec::new();
+    for a in &m.actions {
+        let set = (a.target_list.iter())
+            .map(|t| Ok((t.resno as usize - 1, compile(cat, &t.expr, &jl)?)))
+            .collect::<Result<Vec<_>>>()?;
+        actions.push((
+            a,
+            a.qual.as_ref().map(|e| compile(cat, e, &jl)).transpose()?,
+            set,
+        ));
+    }
+    // RETURNING: the written row, its ctid and tableoid, the action's
+    // name, then the child row.
+    let base = natts + 3;
+    let mut rl: Layout = (attrs.iter().enumerate())
+        .map(|(i, a)| ((*rti, a.attnum), i))
+        .collect();
+    for (i, k) in m.cols.iter().enumerate() {
+        rl.insert(*k, base + natts + i);
+    }
+    rl.insert((*rti, -1), natts);
+    rl.insert((*rti, -6), natts + 1);
+    rl.insert((0, 0), natts + 2);
+    let input_len = natts + m.cols.len() + usize::from(marker.is_some());
+    old_new_layout(&mut rl, *rti, attrs, base + input_len);
+    let ret: Vec<ExprState> = returning
+        .iter()
+        .map(|e| compile(cat, e, &rl))
+        .collect::<Result<_>>()?;
+    let mut cl: Layout = (attrs.iter().enumerate())
+        .map(|(i, a)| ((*rti, a.attnum), i))
+        .collect();
+    cl.insert((*rti, -1), natts);
+    cl.insert((*rti, -6), natts + 1);
+    let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter(|w| w.kind == WcoKind::ViewCheck)
+        .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
+        .map(|(n, e)| Ok((n, compile(cat, e, &cl)?)))
+        .collect::<Result<_>>()?;
+    let has = |c: Cmd| m.actions.iter().any(|a| a.command == c);
+    let mut upd_cols = vec![false; natts];
+    for (a, _, set) in actions.iter().filter(|a| a.0.command == Cmd::Update) {
+        let _ = a;
+        for (i, _) in set {
+            upd_cols[*i] = true;
+        }
+    }
+    if let Some(rt) = &rt {
+        if has(Cmd::Insert) {
+            rt.before_statement(cx, INSERT, None)?;
+        }
+        if has(Cmd::Update) {
+            rt.before_statement(cx, UPDATE, Some(&upd_cols))?;
+        }
+        if has(Cmd::Delete) {
+            rt.before_statement(cx, DELETE, None)?;
+        }
+    }
+    let mut node = init(cx, child)?;
+    let (mut count, mut out) = (0u64, Vec::new());
+    let mut counts = [0f64; 3];
+    while let Some(mut input) = node.next(cx)? {
+        cx.check_cancel()?;
+        let ctid = input.pop().flatten();
+        let kind = match &ctid {
+            None => K::NotMatchedByTarget,
+            Some(_) => {
+                let present = match (marker, &join_cond) {
+                    (Some(i), _) => input[i].is_some(),
+                    (None, Some(c)) => c.eval(&input, cx, None)?.is_some_and(|v| v.as_bool()),
+                    (None, None) => true,
+                };
+                if present {
+                    K::Matched
+                } else {
+                    K::NotMatchedBySource
+                }
+            }
+        };
+        for (a, qual, set) in actions.iter().filter(|a| a.0.match_kind == kind) {
+            if let Some(q) = qual
+                && !q.eval(&input, cx, None)?.is_some_and(|v| v.as_bool())
+            {
+                continue;
+            }
+            let (event, name, slot) = match a.command {
+                Cmd::Insert => (INSERT, "INSERT", 0),
+                Cmd::Update => (UPDATE, "UPDATE", 1),
+                Cmd::Delete => (DELETE, "DELETE", 2),
+                _ => break,
+            };
+            let old: Option<Row> = (event != INSERT).then(|| input[..natts].to_vec());
+            let mut new: Option<Row> = match event {
+                INSERT => Some(vec![None; natts]),
+                UPDATE => old.clone(),
+                _ => None,
+            };
+            if let Some(row) = new.as_mut() {
+                for (i, e) in set {
+                    row[*i] = e.eval(&input, cx, None)?;
+                }
+            }
+            let rt = rt
+                .as_ref()
+                .expect("INSTEAD OF trigger of a data-modifying action");
+            if !rt.before_row(cx, INSTEAD, event, old.as_ref(), new.as_mut(), None)? {
+                break;
+            }
+            count += 1;
+            counts[slot] += 1.0;
+            if let Some(r) = new.as_mut() {
+                check_options(cx, &checks, attrs, r, (0, 0), *relid)?;
+            }
+            if !ret.is_empty() {
+                fn side(r: &Option<Row>, relid: storage::Oid) -> Side<'_> {
+                    r.as_ref().map(|r| (r.as_slice(), None, relid))
+                }
+                let mut row = new.clone().or(old.clone()).unwrap();
+                row.push(None);
+                row.push(Some(Datum::from_oid(*relid)));
+                row.push(Some(Datum::from_bytes(name.as_bytes().to_vec())));
+                row.extend(input.iter().cloned());
+                let mut ext = Row::new();
+                push_old_new(&mut ext, natts, side(&old, *relid), side(&new, *relid));
+                row.extend(ext);
+                out.push(
+                    ret.iter()
+                        .map(|e| e.eval(&row, cx, None))
+                        .collect::<Result<Row>>()?,
+                );
+            }
+            break;
+        }
+    }
+    if let Some(instr) = &cx.instr {
+        instr.with(super::instr::key(plan), |i| i.merged = counts);
+    }
+    if let Some(rt) = &rt {
+        let mut after = AfterQueue::default();
+        if has(Cmd::Delete) {
+            after.add(cx, rt, 0, DELETE, None, None, None, (None, None))?;
+        }
+        if has(Cmd::Update) {
+            after.add(cx, rt, 0, UPDATE, None, None, Some(&upd_cols), (None, None))?;
+        }
+        if has(Cmd::Insert) {
+            after.add(cx, rt, 0, INSERT, None, None, None, (None, None))?;
+        }
+        after.fire(cx)?;
+    }
     Ok((count, out))
 }
 

@@ -48,6 +48,61 @@ fn source_marker(q: &mut Query, n: &JoinNode) -> Option<Expr> {
     }
 }
 
+/// The view the INSTEAD OF MERGE writes (the unexpanded result entry).
+fn relid_of(q: &Query) -> storage::Oid {
+    match q.rte(q.result_relation).kind {
+        RteKind::Relation { relid, .. } => relid,
+        _ => unreachable!("MERGE result relation"),
+    }
+}
+
+/// A column of the expanded view a MERGE reads as its target (INSTEAD OF
+/// triggers), non-NULL exactly when a target row joined; where `ctid` is
+/// for a table. A view without set operations or junk columns gets a
+/// `true` column; any other is wrapped in a subquery that adds one.
+fn view_marker(cat: &catalog::CatalogSnapshot, q: &mut Query, rti: usize) -> Expr {
+    if let Some(m) = source_marker(q, &JoinNode::Rel(rti)) {
+        return m;
+    }
+    let attrs = cat.columns(relid_of(q));
+    let outer = &mut q.rtable[rti - 1];
+    let RteKind::Subquery(inner) = std::mem::replace(
+        &mut outer.kind,
+        RteKind::Values {
+            lists: Vec::new(),
+            coltypes: Vec::new(),
+            coltypmods: Vec::new(),
+        },
+    ) else {
+        unreachable!("an expanded view")
+    };
+    let mut w = crate::analyze::empty_query(crate::nodes::CmdType::Select);
+    w.rtable.push(RangeTblEntry::new(
+        RteKind::Subquery(inner),
+        None,
+        outer.eref.clone(),
+    ));
+    w.jointree.fromlist.push(JoinNode::Rel(1));
+    for a in attrs {
+        w.target_list.push(TargetEntry {
+            resjunk: false,
+            ..junk(
+                var(1, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+                a.attnum as usize,
+                &a.attname,
+            )
+        });
+    }
+    let n = attrs.len() + 1;
+    w.target_list.push(TargetEntry {
+        resjunk: false,
+        ..junk(crate::plan::clauses::bool_const(Some(true)), n, "?column?")
+    });
+    outer.kind = RteKind::Subquery(Box::new(w));
+    outer.eref.colnames.push(String::new());
+    var(rti, n as i16, BOOL, -1, 0)
+}
+
 /// Join the target to the source (outer joins for NOT MATCHED actions)
 /// and make the target list the ModifyTable reads (see [`MergePlan`]).
 pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Query) -> MergePlan {
@@ -79,7 +134,7 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
         security_quals: Vec::new(),
     });
     let joinrti = q.rtable.len();
-    let rti = q.result_relation;
+    let rti = q.merge_target();
     let source = q.jointree.fromlist.remove(0);
     let marker = if by_source {
         source_marker(q, &source)
@@ -102,10 +157,11 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
 
     // The target's columns, every other Var the actions and RETURNING
     // read, the source marker, then the target's ctid.
-    let RteKind::Relation { relid, .. } = q.rte(rti).kind else {
-        unreachable!()
+    let attrs: Vec<catalog::PgAttribute> = match &q.rte(rti).kind {
+        RteKind::Relation { relid, .. } => cat.columns(*relid).to_vec(),
+        // an expanded view: the columns of the view's entry
+        _ => cat.columns(relid_of(q)).to_vec(),
     };
-    let attrs = cat.columns(relid);
     let mut tl: Vec<TargetEntry> = attrs
         .iter()
         .map(|a| TargetEntry {
@@ -130,7 +186,10 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
     for e in exprs {
         for v in e.vars() {
             let key = (v.varno, v.varattno);
-            if v.varlevelsup != 0 || (v.varno == rti && v.varattno > 0) || cols.contains(&key) {
+            if v.varlevelsup != 0
+                || ((v.varno == rti || v.varno == q.result_relation) && v.varattno > 0)
+                || cols.contains(&key)
+            {
                 continue;
             }
             cols.push(key);
@@ -142,12 +201,17 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
     if let Some(m) = &marker {
         tl.push(junk(m.clone(), tl.len() + 1, "?column?"));
     }
-    tl.push(junk(var(rti, -1, TID, -1, 0), tl.len() + 1, "ctid"));
+    let ctid = match q.rte(rti).kind {
+        RteKind::Subquery(_) => view_marker(cat, q, rti),
+        _ => var(rti, -1, TID, -1, 0),
+    };
+    tl.push(junk(ctid, tl.len() + 1, "ctid"));
     q.target_list = tl;
     MergePlan {
         actions,
         cols,
         source_present: marker,
         join_condition,
+        target_rti: rti,
     }
 }

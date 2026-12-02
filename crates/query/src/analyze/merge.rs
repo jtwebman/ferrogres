@@ -6,9 +6,7 @@
 //!
 //! Not here: views as the target, RETURNING `old`/`new`.
 
-use super::{
-    ExprKind, ParseState, collate, empty_query, identity, modify, not_supported, null_const,
-};
+use super::{ExprKind, ParseState, collate, empty_query, identity, modify, null_const};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::{CmdType, FromExpr, MergeAction, Query, RteKind, TargetEntry};
 use errors::{Result, error, sqlstate};
@@ -65,9 +63,6 @@ pub(crate) fn transform_merge_stmt(mut ps: ParseState, stmt: &ast::MergeStmt) ->
             "cannot execute MERGE on relation \"%s\"", &rel.relname
         )
         .detail(crate::tablecmds::relkind_detail(relkind), vec![]));
-    }
-    if relkind == b'v' {
-        return Err(not_supported("MERGE on views"));
     }
     let relname = rel.relname.clone();
     let attrs = cx.cat.columns(relid).to_vec();
