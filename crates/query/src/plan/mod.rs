@@ -117,6 +117,8 @@ pub struct RteName {
     pub relid: storage::Oid,
     /// The WITH query a CTE entry reads.
     pub ctename: Option<String>,
+    /// The GROUP entry (never referenced by the plan).
+    pub group: bool,
 }
 
 impl RteName {
@@ -136,6 +138,7 @@ impl RteName {
                 RteKind::Cte { ctename, .. } => Some(ctename.clone()),
                 _ => None,
             },
+            group: matches!(rte.kind, RteKind::Group { .. }),
         }
     }
 }
