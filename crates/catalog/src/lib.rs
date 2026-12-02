@@ -30,6 +30,7 @@
 
 mod acl;
 mod aclcheck;
+mod altertable;
 mod castagg;
 mod collation;
 mod constraint;
@@ -54,6 +55,7 @@ mod view;
 
 pub use acl::*;
 pub use aclcheck::*;
+pub use altertable::ConstraintChange;
 pub use castagg::AggDef;
 pub use collation::{NewCollation, PG_COLLATION};
 pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};

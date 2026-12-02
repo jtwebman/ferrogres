@@ -166,7 +166,7 @@ impl CatalogSnapshot {
         })
     }
 
-    fn update_atts(
+    pub(crate) fn update_atts(
         &self,
         x: &Transaction,
         rows: &mut crate::Rows,

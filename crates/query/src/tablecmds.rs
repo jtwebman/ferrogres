@@ -270,6 +270,8 @@ fn requires_rewrite(e: &Expr, attnum: i16) -> bool {
 
 // --- ALTER TABLE ---
 
+mod altertable;
+
 /// One phase-2 work item (`AlterTableCmd` after phase 1).
 enum Work<'a> {
     AddColumn {
@@ -334,6 +336,18 @@ enum Work<'a> {
     },
     /// ATTACH PARTITION (`true`) or DETACH PARTITION.
     Partition(&'a ast::PartitionCmd, bool),
+    AlterConstraint(&'a ast::ATAlterConstraint),
+    ReplicaIdentity(&'a ast::ReplicaIdentityStmt),
+    ColumnOption(altertable::ColOpt<'a>),
+    /// CLUSTER ON index / SET WITHOUT CLUSTER.
+    ClusterOn(Option<&'a str>),
+    AddOf(&'a ast::TypeName),
+    DropOf,
+    /// A partitioned table's `relam` (catalog only).
+    SetAccessMethod(Oid),
+    /// SET LOGGED (`b'p'`) or SET UNLOGGED (`b'u'`).
+    SetPersistence(u8),
+    Nothing,
 }
 
 /// ALTER TABLE's state across passes (`AlteredTableInfo`).
@@ -355,6 +369,10 @@ struct Altered<'a> {
     verify: Vec<(Oid, String, Expr)>,
     /// New FOREIGN KEY constraints the rows must satisfy.
     verify_fks: Vec<Oid>,
+    /// SET LOGGED / UNLOGGED: the rewrite also rebuilds the indexes.
+    chg_persistence: bool,
+    /// SET TABLESPACE: moved in phase 3.
+    new_tablespace: Option<Oid>,
 }
 
 /// `alter_table_type_to_string`.
@@ -372,6 +390,20 @@ fn cmd_name(t: T) -> &'static str {
         T::AddConstraint => "ADD CONSTRAINT",
         T::DropConstraint => "DROP CONSTRAINT",
         T::ValidateConstraint => "VALIDATE CONSTRAINT",
+        T::AlterConstraint => "ALTER CONSTRAINT",
+        T::ReplicaIdentity => "REPLICA IDENTITY",
+        T::SetStatistics => "ALTER COLUMN ... SET STATISTICS",
+        T::SetStorage => "ALTER COLUMN ... SET STORAGE",
+        T::SetCompression => "ALTER COLUMN ... SET COMPRESSION",
+        T::ClusterOn => "CLUSTER ON",
+        T::DropCluster => "SET WITHOUT CLUSTER",
+        T::ReplaceRelOptions => "SET",
+        T::AddOf => "OF",
+        T::DropOf => "NOT OF",
+        T::SetLogged => "SET LOGGED",
+        T::SetUnLogged => "SET UNLOGGED",
+        T::SetAccessMethod => "SET ACCESS METHOD",
+        T::SetTableSpace => "SET TABLESPACE",
         T::AddInherit => "INHERIT",
         T::DropInherit => "NO INHERIT",
         T::AttachPartition => "ATTACH PARTITION",
@@ -467,6 +499,12 @@ fn alter_table_rec(
     };
     let cat = cx.cat;
     let rel = cat.rel(relid).unwrap().clone();
+    if stmt.objtype == ObjectType::Index && !matches!(rel.relkind, b'i' | b'I') {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"%s\" is not an index", &rel.relname
+        ));
+    }
     if others_temp(cat, ctx, relid) {
         return Err(error!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -486,6 +524,8 @@ fn alter_table_rec(
     const ADD_OTHERCONSTR: usize = 10;
     const MISC: usize = 11;
     let mut ps = ParseState::new(cx);
+    let mut chg_persistence = false;
+    let mut new_tablespace: Option<Oid> = None;
     for cmd in &stmt.cmds {
         let part_cmd = matches!(
             cmd.subtype,
@@ -514,8 +554,12 @@ fn alter_table_rec(
                     && matches!(&cmd.def, Some(Node::Constraint(c))
                         if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
                             && c.indexname.is_none())));
+        let kinds = altertable::relkinds(cmd.subtype);
         if (part_cmd && rel.relkind != b'p')
-            || (rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner)
+            || match kinds {
+                Some(k) => !k.contains(&rel.relkind),
+                None => rel.relkind != b'r' && !partitioned_ok && cmd.subtype != T::ChangeOwner,
+            }
         {
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -545,6 +589,12 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ADD COLUMN"));
                 };
+                if rel.reloftype != 0 && !recursing {
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot add column to typed table"
+                    ));
+                }
                 if rel.relispartition && !recursing {
                     return Err(error!(
                         sqlstate::WRONG_OBJECT_TYPE,
@@ -645,6 +695,12 @@ fn alter_table_rec(
                 },
             ),
             T::ValidateConstraint => (MISC, Work::ValidateConstraint(col)),
+            T::DropColumn if rel.reloftype != 0 && !recursing => {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot drop column from typed table"
+                ));
+            }
             T::DropColumn => (
                 DROP,
                 Work::DropColumn {
@@ -657,6 +713,13 @@ fn alter_table_rec(
                 let Some(Node::ColumnDef(def)) = &cmd.def else {
                     return Err(not_supported("this ALTER COLUMN TYPE"));
                 };
+                if rel.reloftype != 0 && !recursing {
+                    let e = error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot alter column type of typed table"
+                    );
+                    return Err(ps.pos(e, def.location));
+                }
                 let (attnum, t, transform) = prep_alter_type(&mut ps, relid, col, def)?;
                 if !recursing
                     && cat
@@ -710,6 +773,83 @@ fn alter_table_rec(
                     },
                 )
             }
+            T::AlterConstraint => match &cmd.def {
+                Some(Node::ATAlterConstraint(c)) => (MISC, Work::AlterConstraint(c)),
+                _ => return Err(not_supported("this ALTER CONSTRAINT")),
+            },
+            T::ReplicaIdentity => match &cmd.def {
+                Some(Node::ReplicaIdentityStmt(r)) => (MISC, Work::ReplicaIdentity(r)),
+                _ => return Err(not_supported("this REPLICA IDENTITY")),
+            },
+            T::SetStatistics => {
+                let target = match &cmd.def {
+                    Some(Node::Integer(i)) => Some(*i as i64),
+                    _ => None,
+                };
+                (
+                    MISC,
+                    Work::ColumnOption(altertable::ColOpt::Statistics {
+                        col: cmd.name.as_deref(),
+                        num: cmd.num,
+                        target,
+                    }),
+                )
+            }
+            T::SetStorage | T::SetCompression => {
+                let Some(Node::String(s)) = &cmd.def else {
+                    return Err(not_supported("this ALTER COLUMN option"));
+                };
+                (
+                    MISC,
+                    Work::ColumnOption(if cmd.subtype == T::SetStorage {
+                        altertable::ColOpt::Storage(col, s)
+                    } else {
+                        altertable::ColOpt::Compression(col, s)
+                    }),
+                )
+            }
+            T::AddOf => match &cmd.def {
+                Some(Node::TypeName(t)) => (MISC, Work::AddOf(t)),
+                _ => return Err(not_supported("this OF type")),
+            },
+            T::DropOf => (MISC, Work::DropOf),
+            T::SetLogged | T::SetUnLogged => {
+                let logged = cmd.subtype == T::SetLogged;
+                if chg_persistence {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot change persistence setting twice"
+                    ));
+                }
+                match altertable::prep_persistence(cat, &rel, relid, logged)? {
+                    None => (MISC, Work::Nothing),
+                    Some(p) => {
+                        chg_persistence = true;
+                        (MISC, Work::SetPersistence(p))
+                    }
+                }
+            }
+            T::SetAccessMethod => {
+                let am = altertable::prep_access_method(cx, ctx, &rel, cmd.name.as_deref())?;
+                if rel.relam == am {
+                    (MISC, Work::Nothing)
+                } else {
+                    (MISC, Work::SetAccessMethod(am))
+                }
+            }
+            T::SetTableSpace => {
+                let spc = altertable::prep_tablespace(cx, ctx, col)?;
+                if new_tablespace.is_some() {
+                    return Err(error!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cannot have multiple SET TABLESPACE subcommands"
+                    ));
+                }
+                new_tablespace = Some(spc);
+                (MISC, Work::Nothing)
+            }
+            T::ClusterOn => (MISC, Work::ClusterOn(Some(col))),
+            T::DropCluster => (MISC, Work::ClusterOn(None)),
             T::AddInherit | T::DropInherit => match &cmd.def {
                 Some(Node::RangeVar(rv)) => (MISC, Work::Inherit(rv, cmd.subtype == T::AddInherit)),
                 _ => return Err(not_supported("this ALTER TABLE subcommand")),
@@ -764,6 +904,8 @@ fn alter_table_rec(
         recursing,
         verify: Vec::new(),
         verify_fks: Vec::new(),
+        chg_persistence: false,
+        new_tablespace,
     };
     // Phase 2 (ATRewriteCatalogs).
     for pass in 0..passes.len() {
@@ -1455,7 +1597,28 @@ fn exec_cmd<'a>(
         }
         Work::Options { defs, reset } => {
             let have = tab.cur.reloptions(x, relid)?;
-            let opts = reloptions(&have, &defs, reset)?;
+            let opts = match tab.cur.rel(relid).unwrap().relkind {
+                b'i' | b'I' => crate::utility::reloptions_for(
+                    &have,
+                    &defs,
+                    reset,
+                    crate::indexcmds::btree_option,
+                )?,
+                b'p' => {
+                    if !defs.is_empty() && !reset {
+                        return Err(error!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "cannot specify storage parameters for a partitioned table"
+                        )
+                        .hint(
+                            "Specify storage parameters for its leaf partitions instead.",
+                            vec![],
+                        ));
+                    }
+                    have.clone()
+                }
+                _ => reloptions(&have, &defs, reset)?,
+            };
             tab.cur = tab.cur.set_reloptions(x, relid, &opts)?;
         }
         Work::AddCheck(c) => {
@@ -1545,6 +1708,17 @@ fn exec_cmd<'a>(
             tab.cur =
                 crate::trigger::enable_disable(ctx, &tab.cur, relid, name, fires, skip_system)?;
         }
+        Work::AlterConstraint(c) => altertable::alter_constraint(ctx, tab, c)?,
+        Work::ReplicaIdentity(r) => altertable::replica_identity(ctx, tab, r)?,
+        Work::ColumnOption(o) => altertable::column_options(cx, ctx, tab, o, notices)?,
+        Work::ClusterOn(n) => altertable::cluster_on(ctx, tab, n)?,
+        Work::AddOf(t) => altertable::add_of(cx, ctx, tab, t)?,
+        Work::DropOf => altertable::drop_of(ctx, tab)?,
+        Work::SetAccessMethod(am) => {
+            tab.cur = tab.cur.set_relam(ctx.xact, relid, am)?;
+        }
+        Work::SetPersistence(p) => altertable::set_persistence(ctx, tab, p)?,
+        Work::Nothing => {}
         Work::ValidateConstraint(name) => {
             tab.cur = crate::constraints::validate_constraint(
                 ctx,
@@ -1577,7 +1751,7 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 "cannot rewrite temporary tables of other sessions"
             ));
         }
-        if tab.old.rel(relid).is_some_and(|r| r.relhasindex) {
+        if !tab.chg_persistence && tab.old.rel(relid).is_some_and(|r| r.relhasindex) {
             return Err(not_supported("rewriting a table with indexes"));
         }
         // The new row: kept columns read from the old row, changed and
@@ -1620,6 +1794,17 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
             heapam::insert(x, st.new, &desc, &vals)?;
         }
         note_new_files(ctx, relid)?;
+        if tab.chg_persistence {
+            // finish_heap_swap's reindex_relation
+            x.command_counter_increment()?;
+            let mut ixs: Vec<Oid> = (tab.cur.indexes_of(relid)).map(|i| i.indexrelid).collect();
+            ixs.sort_unstable();
+            for ix in ixs {
+                let next = tab.cur.reindex_new_file(x, ix)?;
+                x.command_counter_increment()?;
+                tab.cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
+            }
+        }
     } else if tab.verify_not_null {
         let cols: Vec<_> = (tab.cur.columns(relid).iter())
             .filter(|a| a.attnotnull && !a.attisdropped)
@@ -1634,6 +1819,10 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
                 return Err(null_values(&tab.cur, relid, &cols[i].attname, &tab.relname));
             }
         }
+    }
+    if let Some(spc) = tab.new_tablespace {
+        x.command_counter_increment()?;
+        altertable::set_tablespace(ctx, tab, spc)?;
     }
     // New CHECK constraints against the rows as they are now.
     if !tab.verify.is_empty() {
@@ -1806,6 +1995,12 @@ fn rename_att(
     expected_parents: i16,
 ) -> Result<CatalogSnapshot> {
     let rel = cat.rel(relid).unwrap();
+    if rel.reloftype != 0 && expected_parents == 0 {
+        return Err(error!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot rename column of typed table"
+        ));
+    }
     if !crate::aclchk::owns(ctx, rel.relowner) {
         return Err(not_owner(rel.relkind, &rel.relname));
     }

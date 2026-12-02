@@ -645,6 +645,13 @@ impl Transaction {
             })
     }
 
+    /// Copy every block of `src` to `dst`, whose main fork exists
+    /// (`RelationCopyStorage`).
+    pub fn copy_storage(&self, src: RelFileLocator, dst: RelFileLocator) -> Result<()> {
+        let c = &self.cluster;
+        c.buffers.lock().copy_rel(&c.smgr, c.checksums(), src, dst)
+    }
+
     /// Create the init fork of an unlogged relation (`smgrcreate(...,
     /// INIT_FORKNUM)`); it goes with the relation's other files.
     pub fn create_init_fork(&self, rel: RelFileLocator) -> Result<()> {

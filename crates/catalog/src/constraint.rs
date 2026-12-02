@@ -238,10 +238,22 @@ impl CatalogSnapshot {
         for d in normal {
             w.depend(me, d, b'n')?;
         }
-        let mut snap = CatalogSnapshot::new(self.db, rows);
+        let snap = CatalogSnapshot::new(self.db, rows);
         if !fk.enforced {
             return Ok((con, snap));
         }
+        Ok((con, snap.create_fk_triggers(x, fk, con)?))
+    }
+
+    /// `createForeignKeyActionTriggers` + `createForeignKeyCheckTriggers`
+    /// for constraint `con` (also ALTER CONSTRAINT ... ENFORCED).
+    pub fn create_fk_triggers(
+        &self,
+        x: &Transaction,
+        fk: &NewForeignKey,
+        con: Oid,
+    ) -> Result<CatalogSnapshot> {
+        let mut snap = CatalogSnapshot::new(self.db, self.rows.clone());
         // trigger.h TRIGGER_TYPE_ROW, _INSERT, _DELETE, _UPDATE (AFTER = 0)
         const ROW: i16 = 1;
         const INSERT: i16 = 4;
@@ -341,7 +353,7 @@ impl CatalogSnapshot {
             snap = snap.create_trigger(x, &t)?.1;
             x.command_counter_increment()?;
         }
-        Ok((con, snap))
+        Ok(snap)
     }
 
     /// Change a constraint's inheritance state and flags (what merging a
