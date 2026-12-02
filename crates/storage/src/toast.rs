@@ -15,7 +15,8 @@
 
 use crate::clog::INVALID_XID;
 use crate::heap::{
-    HEADER_LEN, HEAP_HASNULL, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HeapScan, Vis, xmax_locked_only,
+    HEADER_LEN, HEAP_HASNULL, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HeapScan, Vis,
+    xmax_locked_only,
 };
 use crate::smgr::DEFAULT_TABLESPACE;
 use crate::{Cluster, Db, Oid, RelFileLocator, bootstrap};

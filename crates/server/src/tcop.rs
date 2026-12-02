@@ -291,6 +291,23 @@ fn to_binary(
     )?))
 }
 
+/// [`to_binary`], with the OID alias types (regclass...) sent by
+/// `query::alias_send`, which needs the catalogs and search path.
+fn to_binary_ctx(
+    ctx: &query::QueryCtx,
+    cat: &catalog::CatalogSnapshot,
+    dt: &types::DateTimeConfig,
+    typ: u32,
+    text: &[u8],
+) -> Result<Vec<u8>, PgError> {
+    if query::is_alias_type(typ)
+        && let Some(b) = query::alias_send(ctx, typ, &String::from_utf8_lossy(text))?
+    {
+        return Ok(b);
+    }
+    to_binary(cat, dt, typ, text)
+}
+
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -453,15 +470,7 @@ impl Session {
                         if let Some(t) = v
                             && format(formats, i) == 1
                         {
-                            *t = match query::alias_send(
-                                p,
-                                ctx,
-                                c.type_oid,
-                                &String::from_utf8_lossy(t),
-                            )? {
-                                Some(b) => b,
-                                None => to_binary(&cat, &dt, c.type_oid, t)?,
-                            };
+                            *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
                         }
                     }
                 }
@@ -919,6 +928,27 @@ impl Session {
                     binary: false,
                 })
             }
+            Stmt::DeclareCursor(d) if self.portal(d.portalname.as_bytes()).is_some() => {
+                Err(error!(
+                    sqlstate::DUPLICATE_CURSOR,
+                    "cursor \"%s\" already exists",
+                    d.portalname.as_str()
+                ))
+            }
+            // CLOSE reaches protocol portals too (PerformPortalClose)
+            Stmt::ClosePortal(c) if c.portalname.is_none() => {
+                self.portals.clear();
+                self.run_utility(sql, stmt)
+            }
+            Stmt::ClosePortal(c)
+                if c.portalname
+                    .as_ref()
+                    .is_some_and(|n| self.portal(n.as_bytes()).is_some()) =>
+            {
+                self.portals
+                    .remove(c.portalname.as_ref().unwrap().as_bytes());
+                Ok(Done::tag("CLOSE CURSOR"))
+            }
             Stmt::DeclareCursor(d)
                 if d.options & parser::ast::CURSOR_OPT_HOLD == 0 && !self.xact.in_block() =>
             {
@@ -940,21 +970,25 @@ impl Session {
         let (r, binary) = self.with_query_ctx(|ctx| query::portalcmds::fetch(f, ctx))?;
         self.notices.extend(r.notices);
         let dt = self.datetime_config();
+        let cat = self.catalog.clone();
         let mut rows = None;
         if let Some((cols, text)) = r.rows {
-            let mut out = Vec::with_capacity(text.len());
-            for row in text {
-                let mut o: Row = Vec::with_capacity(row.len());
-                for (v, c) in row.into_iter().zip(&cols) {
-                    o.push(match v {
-                        Some(t) if binary => {
-                            Some(to_binary(&self.catalog, &dt, c.type_oid, t.as_bytes())?)
-                        }
-                        v => v.map(String::into_bytes),
-                    });
+            let out = self.with_query_ctx(|ctx| {
+                let mut out = Vec::with_capacity(text.len());
+                for row in text {
+                    let mut o: Row = Vec::with_capacity(row.len());
+                    for (v, c) in row.into_iter().zip(&cols) {
+                        o.push(match v {
+                            Some(t) if binary => {
+                                Some(to_binary_ctx(ctx, &cat, &dt, c.type_oid, t.as_bytes())?)
+                            }
+                            v => v.map(String::into_bytes),
+                        });
+                    }
+                    out.push(o);
                 }
-                out.push(o);
-            }
+                Ok(out)
+            })?;
             rows = Some((cols, out));
         }
         Ok(Done {
@@ -1464,7 +1498,13 @@ impl Session {
         {
             return Err(aborted());
         }
-        if !portal.is_empty() && self.portal(&portal).is_some() {
+        // protocol portals and SQL cursors share one name space (portalmem.c)
+        if !portal.is_empty()
+            && (self.portal(&portal).is_some()
+                || self.with_query_ctx(|ctx| {
+                    Ok(query::portalcmds::cursor_exists(ctx, &lossy(&portal)))
+                })?)
+        {
             return Err(error!(
                 sqlstate::DUPLICATE_CURSOR,
                 "cursor \"%s\" already exists",
@@ -1649,15 +1689,19 @@ impl Session {
                 && formats.contains(&1)
             {
                 let dt = self.datetime_config();
-                for r in &mut rows {
-                    for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
-                        if let Some(t) = v
-                            && format(&formats, i) == 1
-                        {
-                            *t = to_binary(&self.catalog, &dt, c.type_oid, t)?;
+                let cat = self.catalog.clone();
+                self.with_query_ctx(|ctx| {
+                    for r in &mut rows {
+                        for (i, (v, c)) in r.iter_mut().zip(cols).enumerate() {
+                            if let Some(t) = v
+                                && format(&formats, i) == 1
+                            {
+                                *t = to_binary_ctx(ctx, &cat, &dt, c.type_oid, t)?;
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             if let Some(p) = self.portal(name) {
                 p.ran = Some((d.tag, rows));

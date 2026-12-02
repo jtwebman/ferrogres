@@ -528,7 +528,11 @@ fn stored_form(
     Ok(Some(match c {
         Some(c) if 8 + c.len() < n.saturating_sub(2) => {
             // still too big: external, the pointer's stored size (tcinfo + data)
-            let size = if 8 + c.len() > 2000 { 4 + c.len() } else { 8 + c.len() };
+            let size = if 8 + c.len() > 2000 {
+                4 + c.len()
+            } else {
+                8 + c.len()
+            };
             (size, Some(method))
         }
         _ => (n, None),
