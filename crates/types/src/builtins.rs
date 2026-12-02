@@ -853,7 +853,8 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "bttextcmp" => f2!(memcmp), "bttext_pattern_cmp" => f2!(memcmp), "byteacmp" => f2!(memcmp),
         "bpcharcmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
         "btbpchar_pattern_cmp" => f2!(|x: &[u8], y: &[u8]| memcmp(&x[..bpchartruelen(x)], &y[..bpchartruelen(y)])),
-        "btnamecmp" => f2!(memcmp), // strncmp of NUL-padded names
+        // strncmp of NUL-padded names (index keys are cstrings: name_ops' opckeytype)
+        "btnamecmp" => f2!(|x: &[u8], y: &[u8]| memcmp(name_str(x), name_str(y))),
     }
 
     // geometric types: geo_ops.c (geo.rs); prosrc = Rust name. The
