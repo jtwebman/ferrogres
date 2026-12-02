@@ -2197,7 +2197,7 @@ fn copy_to(
 ) -> Result<u64> {
     let cat = ctx.catalog;
     // The rows as text, from the relation or the query.
-    let (names, rows, force_quote, types) = if let Some(rv) = &stmt.relation {
+    let (names, prep, no_cols, force_quote, types) = if let Some(rv) = &stmt.relation {
         let mut ps = ParseState::new(cx);
         let nsitem = ps.add_relation(rv)?;
         let RteKind::Relation { relid, .. } = ps.rtable[nsitem.rtindex - 1].kind else {
@@ -2264,16 +2264,11 @@ fn copy_to(
         );
         let mut notices = Vec::new();
         let mut raws = parser::raw_parser(&sql, Default::default(), &mut notices)?;
-        let r = crate::run(&sql, &raws.remove(0), ctx)?;
+        let prep = crate::prepare(&sql, &raws.remove(0), ctx)?;
         let names = attnums.iter().map(|&i| attrs[i].attname.clone()).collect();
         let types: Vec<storage::Oid> = attnums.iter().map(|&i| attrs[i].atttypid).collect();
         let fq: Vec<bool> = attnums.iter().map(|&i| fq[i]).collect();
-        let rows = if attnums.is_empty() {
-            r.rows.into_iter().map(|_| Vec::new()).collect()
-        } else {
-            r.rows
-        };
-        (names, rows, fq, types)
+        (names, prep, attnums.is_empty(), fq, types)
     } else {
         let q = stmt.query.as_ref().unwrap();
         let raw = RawStmt {
@@ -2296,9 +2291,8 @@ fn copy_to(
         };
         let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
         let types: Vec<storage::Oid> = cols.iter().map(|c| c.type_oid).collect();
-        let r = crate::execute(&p, ctx)?;
         let fq = force_flags_query(&o.force_quote, &names)?;
-        (names, r.rows, fq, types)
+        (names, p, false, fq, types)
     };
     let csv = o.format == Fmt::Csv;
     let binary = o.format == Fmt::Binary;
@@ -2308,6 +2302,7 @@ fn copy_to(
         }
     }
     let json = o.format == Fmt::Json;
+    crate::aclchk::check(ctx, &prep.perms)?;
     let mut sink = match &stmt.filename {
         None => {
             fe.copy_out_start(binary, if json { 1 } else { names.len() })?;
@@ -2368,7 +2363,7 @@ fn copy_to(
     // The binary header goes out with the first row (or the trailer).
     let mut bin_head = binary;
     let bcx = bare_cx(ctx);
-    for r in &rows {
+    let mut emit = |r: &[Option<String>]| -> Result<()> {
         cancel_check(ctx)?;
         line.clear();
         if binary {
@@ -2390,7 +2385,7 @@ fn copy_to(
             }
             sink.send(&line)?;
             count += 1;
-            continue;
+            return Ok(());
         }
         if json {
             if o.force_array {
@@ -2400,7 +2395,7 @@ fn copy_to(
             line.push(b'\n');
             sink.send(&line)?;
             count += 1;
-            continue;
+            return Ok(());
         }
         for (i, v) in r.iter().enumerate() {
             if i > 0 {
@@ -2415,7 +2410,11 @@ fn copy_to(
         line.push(b'\n');
         sink.send(&line)?;
         count += 1;
-    }
+        Ok(())
+    };
+    crate::execute_with(&prep, ctx, &mut |r, _| {
+        if no_cols { emit(&[]) } else { emit(&r) }
+    })?;
     if json && o.force_array {
         sink.send(b"]\n")?;
     }
