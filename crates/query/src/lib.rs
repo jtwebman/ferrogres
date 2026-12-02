@@ -585,7 +585,14 @@ pub(crate) fn prepare_full(
     let mut rls_used = false;
     let mut plan_one = |mut query: Query| -> Result<(Query, plan::Planned)> {
         inline::inline_query(ctx.catalog, ctx.search_path, ctx.dt, &mut query)?;
-        aclchk::gather(&query, &mut perms);
+        let mut mine = aclchk::Perms::default();
+        aclchk::gather(&query, &mut mine);
+        // subquery_planner checks the views first thing (stock plans at
+        // Bind: [`check_view_permissions`] there)
+        if !defer {
+            aclchk::check(ctx, &views_of(ctx.catalog, &mine))?;
+        }
+        perms.rels.append(&mut mine.rels);
         aclchk::collect_funcs(&query, &mut perms);
         perms.rels.extend(std::mem::take(&mut query.rls_perms));
         rls_used |= query.has_row_security;
@@ -747,14 +754,19 @@ pub fn check_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
 /// (`subquery_planner`: selectivity estimation reads the tables under them
 /// as their owner), which stock does at Bind for every statement.
 pub fn check_view_permissions(p: &Prepared, ctx: &QueryCtx) -> Result<()> {
-    let views = aclchk::Perms {
-        rels: (p.perms.rels.iter())
-            .filter(|r| !r.excluded && ctx.catalog.rel(r.relid).is_some_and(|c| c.relkind == b'v'))
+    aclchk::check(ctx, &views_of(ctx.catalog, &p.perms))
+}
+
+/// The view entries of `p` (not ON CONFLICT's EXCLUDED, a composite type
+/// entry in stock).
+fn views_of(cat: &catalog::CatalogSnapshot, p: &aclchk::Perms) -> aclchk::Perms {
+    aclchk::Perms {
+        rels: (p.rels.iter())
+            .filter(|r| !r.excluded && cat.rel(r.relid).is_some_and(|c| c.relkind == b'v'))
             .cloned()
             .collect(),
         funcs: Vec::new(),
-    };
-    aclchk::check(ctx, &views)
+    }
 }
 
 /// Run a prepared statement.
