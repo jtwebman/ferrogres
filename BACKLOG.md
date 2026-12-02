@@ -864,6 +864,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: `tid` input/output/send/recv, comparison operators + `bttidcmp` (ORDER BY ctid), `currtid`-style fns; TidScan (`WHERE ctid = …`, `= ANY`, `CURRENT OF` already) and TidRangeScan (`ctid > '(1,0)'`) plan nodes with stock's costs/EXPLAIN; regproc/regprocedure/regoper/regoperator/regclass/regtype/regrole/regnamespace/regconfig/regdictionary/regcollation input+output everywhere incl. `to_regproc()` & friends (`utils/adt/regproc.c`, stock's ambiguity/does-not-exist errors); `pg_get_function_result`, `pg_get_function_arguments`, `pg_get_function_identity_arguments`, `pg_get_functiondef` (ruleutils). (~170 regress errors: tid input 76, regproc input 52, pg_get_function_result 44.)
 - done when: `tid.sql`, `tidscan.sql`, `tidrangescan.sql`, `regproc.sql` core cases match stock.
 
+### P1-115 extended statistics DDL + stats restore/clear functions
+- status: doing (agent p1-stats-ddl)
+- deps: P1-60, P1-51
+- owns: crates/query (statscmds, stats import fns), crates/catalog (pg_statistic, pg_statistic_ext, pg_statistic_ext_data writes), crates/types (pg_ndistinct, pg_dependencies, pg_mcv_list I/O)
+- do: CREATE STATISTICS [IF NOT EXISTS] name [(ndistinct, dependencies, mcv)] ON cols|exprs FROM t, ALTER STATISTICS (SET STATISTICS, RENAME, OWNER, SET SCHEMA), DROP STATISTICS — pg_statistic_ext rows/deps identical, stock's errors; psql `\dX` and `\d` "Statistics objects:" footer; `pg_restore_relation_stats`, `pg_clear_relation_stats`, `pg_restore_attribute_stats`, `pg_clear_attribute_stats`, `pg_restore_extended_stats`, `pg_clear_extended_stats` (PG18/19 `statistics/stat_utils.c`, `relation_stats.c`, `attribute_stats.c`, `extended_stats_funcs`) writing pg_class/pg_statistic/pg_statistic_ext_data exactly like stock incl. their WARNING-based validation; `pg_stats`, `pg_stats_ext`, `pg_stats_ext_exprs` views reading them; I/O for pg_ndistinct/pg_dependencies/pg_mcv_list (`pg_mcv_list_items`). Real ANALYZE collection stays in P2-9. (~280 regress errors: restore fns ~130, pg_dependencies/pg_ndistinct input ~100, CREATE STATISTICS 30.)
+- done when: `stats_import.sql` and the DDL parts of `stats_ext.sql` match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
