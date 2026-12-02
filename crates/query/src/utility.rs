@@ -59,6 +59,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::collationcmds::handles(stmt)
         || crate::grantcmds::handles(stmt)
         || crate::lockcmds::handles(stmt)
+        || crate::cluster::handles(stmt)
         || crate::rolecmds::handles(stmt)
         || crate::schemacmds::handles(stmt)
         || crate::comment::handles(stmt)
@@ -155,6 +156,7 @@ pub fn changes_shared_catalogs(stmt: &Stmt) -> bool {
 /// in a transaction block or a function (VACUUM, CREATE/DROP TABLESPACE).
 pub fn top_level_only(stmt: &Stmt, cat: &CatalogSnapshot) -> Option<&'static str> {
     crate::vacuum::top_level_only(stmt)
+        .or_else(|| crate::cluster::top_level_only(stmt, cat))
         .or_else(|| crate::subscriptioncmds::top_level_only(stmt, cat))
 }
 
@@ -259,6 +261,9 @@ pub(crate) fn utility_inner(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<Ut
     }
     if crate::lockcmds::handles(stmt) {
         return crate::lockcmds::run(sql, stmt, ctx);
+    }
+    if crate::cluster::handles(stmt) {
+        return crate::cluster::run(sql, stmt, ctx);
     }
     if crate::rolecmds::handles(stmt) {
         return crate::rolecmds::run(sql, stmt, ctx);

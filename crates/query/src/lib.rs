@@ -82,6 +82,7 @@ pub mod aclchk;
 pub mod analyze;
 mod basetype;
 mod castagg;
+mod cluster;
 mod collationcmds;
 mod comment;
 mod constraints;

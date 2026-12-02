@@ -3892,3 +3892,10 @@ fn default_privs_psql() {
 fn lock() {
     difftest_file("lock.sql", include_str!("sql/lock.sql"), 100);
 }
+
+/// `sql/cluster.sql` (P1-113: CLUSTER and REPACK of tables, partitions and
+/// toast tables, indisclustered, permissions, expression indexes, errors).
+#[test]
+fn cluster() {
+    difftest_file("cluster.sql", include_str!("sql/cluster.sql"), 150);
+}
