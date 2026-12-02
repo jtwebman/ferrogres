@@ -30,6 +30,8 @@ pub fn is_ctid(e: &Expr) -> bool {
 enum TidArg {
     One(ExprState),
     Array(ExprState),
+    /// `CURRENT OF cursor` on table (oid).
+    Current(String, storage::Oid),
 }
 
 pub struct TidNode {
@@ -47,6 +49,8 @@ pub struct TidNode {
     /// A bound was NULL: no rows.
     empty: bool,
     started: bool,
+    relid: storage::Oid,
+    last: Option<Tid>,
 }
 
 impl TidNode {
@@ -94,6 +98,7 @@ impl TidNode {
                         args.push(TidArg::One(e));
                     }
                 }
+                Expr::CurrentOf(c) => args.push(TidArg::Current(c.cursor_name.clone(), c.relid)),
                 Expr::ScalarArrayOp(s) => args.push(TidArg::Array(compile(cat, &s.args[1], &l)?)),
                 // an OR arm that is an AND: its first usable qual was
                 // chosen by the planner, so the arm is the qual itself
@@ -115,7 +120,14 @@ impl TidNode {
             hi: None,
             empty: false,
             started: false,
+            relid: *relid,
+            last: None,
         })
+    }
+
+    /// The table row returned last, for `WHERE CURRENT OF`.
+    pub fn current_tid(&self) -> Option<(storage::Oid, Tid)> {
+        self.last.map(|t| (self.relid, t))
     }
 
     fn start(&mut self, cx: &ExecCx) -> Result<()> {
@@ -163,6 +175,11 @@ impl TidNode {
                         tids.push(tid_of(&d));
                     }
                 }
+                TidArg::Current(name, relid) => {
+                    if let Some((_, t)) = crate::portalcmds::current_of_tid(&cx.io, name, *relid)? {
+                        tids.push(t);
+                    }
+                }
                 TidArg::Array(e) => {
                     if let Some(d) = e.eval(&[], cx, None)? {
                         let arr = types::array::Array::decode(d.as_bytes(), &elem)?;
@@ -185,6 +202,7 @@ impl TidNode {
         }
         loop {
             cx.check_cancel()?;
+            self.last = None;
             if self.range {
                 let Some(scan) = self.scan.as_mut() else {
                     return Ok(None);
@@ -200,6 +218,7 @@ impl TidNode {
                 }
                 let row = self.heap.row(cx, &t)?;
                 if qual(&self.filter, &row, cx)? {
+                    self.last = Some(t.tid);
                     return Ok(Some(row));
                 }
                 continue;
@@ -211,6 +230,7 @@ impl TidNode {
                 continue;
             };
             if qual(&self.filter, &row, cx)? {
+                self.last = Some(tid);
                 return Ok(Some(row));
             }
         }

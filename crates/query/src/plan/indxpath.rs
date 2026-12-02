@@ -394,7 +394,10 @@ fn rel_paths<T>(
     let seq = rel.seqscan();
     rel.add_path(&mut paths, seq);
     rel.index_paths(&mut paths);
-    rel.tid_paths(&mut paths);
+    if rel.tid_paths(&mut paths) {
+        // WHERE CURRENT OF: the TID scan is the only path that works
+        paths.retain(|p| matches!(p.kind, Kind::Tid(..)));
+    }
     Ok(f(&rel, paths))
 }
 
@@ -951,13 +954,21 @@ impl Rel<'_, '_> {
     }
 
     /// `create_tidscan_paths` (unparameterized paths).
-    fn tid_paths(&self, paths: &mut Vec<Path>) {
+    /// True if WHERE CURRENT OF forces the TID scan.
+    fn tid_paths(&self, paths: &mut Vec<Path>) -> bool {
         use crate::exec::tidscan::{TID_GE, TID_GT, TID_LE, TID_LT};
-        if !self.en.tidscan {
-            return;
-        }
         let quals: Vec<&Expr> = self.r.quals.iter().collect();
-        let tidquals = self.tid_quals_from(&quals);
+        let cur = quals.iter().find(|q| {
+            matches!(q, Expr::CurrentOf(c) if c.args.first().is_some_and(|a| self.is_ctid(a)))
+                && self.promotable(q)
+        });
+        if !self.en.tidscan && cur.is_none() {
+            return false;
+        }
+        let tidquals = match cur {
+            Some(q) => vec![(*q).clone()],
+            None => self.tid_quals_from(&quals),
+        };
         let (cp, rows) = (&self.cp, self.rows);
         let all = self.qual_cost(&self.r.quals);
         if !tidquals.is_empty() {
@@ -985,6 +996,9 @@ impl Rel<'_, '_> {
                     tag: 0,
                 },
             );
+            if cur.is_some() {
+                return true;
+            }
         }
         // TidRangeQualFromRestrictInfoList
         let rangequals: Vec<Expr> = self
@@ -1022,6 +1036,7 @@ impl Rel<'_, '_> {
                 },
             );
         }
+        false
     }
 
     // --- clause matching ---

@@ -1023,6 +1023,7 @@ impl<'a> Node {
         match self {
             Node::SeqScan { relid, last, .. } => last.map(|t| (*relid, t)),
             Node::IndexScan(n) => n.current_tid(),
+            Node::TidScan(n) => n.current_tid(),
             Node::Result { child: Some(c), .. } => c.current_tid(),
             Node::Limit { child, .. } | Node::Subquery { child, .. } => child.current_tid(),
             Node::Append { children, cur } => children.get(*cur)?.current_tid(),
