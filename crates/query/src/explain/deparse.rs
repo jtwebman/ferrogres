@@ -215,6 +215,19 @@ impl<'a> Ex<'a> {
         if paren { format!("({s})") } else { s }
     }
 
+    /// A top-level tlist entry: a bare ProjectSet result is the SRF call
+    /// itself (stock puts the final tlist on the ProjectSet), no parens.
+    pub(super) fn deparse_top(&self, e: &Expr, ctx: &'a Plan, lvl: usize, prefix: bool) -> String {
+        if let Expr::Var(v) = e
+            && v.varno > WINDOW_VARNO
+            && v.varno <= PROJSET_VARNO
+            && let Def::Expr(c) = self.resolve(v.varno, v.varattno, ctx, lvl)
+        {
+            return self.deparse(&c.expr, c.ctx, c.lvl, prefix, false);
+        }
+        self.deparse(e, ctx, lvl, prefix, false)
+    }
+
     /// `deparse_expression(expr, context, useprefix, showimplicit)`.
     pub(super) fn deparse(
         &self,

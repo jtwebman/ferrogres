@@ -724,6 +724,33 @@ fn toast_writes() {
     assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
 }
 
+/// P1-98: `sql/smallbugs.sql` (TOAST reads in the creating transaction,
+/// bit-string constants, pg_column_*, ProjectSet over Result, cursor and
+/// portal names) through `difftest`: zero differences.
+#[test]
+fn smallbugs() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/smallbugs.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "smallbugs.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(sum.statements > 15, "{sum:?}");
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+}
+
 /// `sql/inherit.sql` (table inheritance, P1-61) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
 #[test]
@@ -2865,6 +2892,85 @@ fn limited_execute() {
     };
     let a = run(&stock);
     assert!(a.contains(&B::PortalSuspended), "{a:?}");
+    assert_eq!(a, run(&ours));
+}
+
+/// P1-98: protocol portals and SQL cursors share one name space (Bind and
+/// DECLARE collide, CLOSE ALL and CLOSE name reach protocol portals), and
+/// binary results of reg* types are sent through the extended protocol,
+/// limited Executes and BINARY cursors: messages like stock's.
+#[test]
+fn portal_names() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, ours) = both(&bin);
+    let bind = |sql: &str, portal: &str, formats: Vec<i16>| {
+        [
+            F::Parse {
+                name: vec![],
+                query: sql.into(),
+                param_types: vec![],
+            },
+            F::Bind {
+                portal: portal.as_bytes().to_vec(),
+                statement: vec![],
+                param_formats: vec![],
+                params: vec![],
+                result_formats: formats,
+            },
+        ]
+    };
+    let ex = |portal: &str, n| F::Execute {
+        portal: portal.as_bytes().to_vec(),
+        max_rows: n,
+    };
+    let q = |s: &str| F::Query(s.into());
+    let run = |srv: &Server| {
+        let (mut s, mut r) = srv.connect();
+        until_ready(&mut r);
+        let mut msgs = vec![q("BEGIN; DECLARE c CURSOR FOR SELECT 1; SAVEPOINT s")];
+        msgs.extend(bind("SELECT 2", "c", vec![]));
+        msgs.push(F::Sync);
+        msgs.push(q("ROLLBACK TO s"));
+        msgs.extend(bind("SELECT 3", "p", vec![]));
+        msgs.push(F::Sync);
+        msgs.push(q("SAVEPOINT s2; DECLARE p CURSOR FOR SELECT 4"));
+        msgs.push(q("ROLLBACK TO s2"));
+        msgs.push(q("CLOSE ALL"));
+        msgs.extend([ex("p", 0), F::Sync]);
+        msgs.push(q("ROLLBACK TO s2"));
+        msgs.push(q("COMMIT"));
+        // CLOSE of a protocol portal by name
+        msgs.push(q("BEGIN"));
+        msgs.extend(bind("SELECT 5", "p", vec![]));
+        msgs.push(F::Sync);
+        msgs.push(q("CLOSE p"));
+        msgs.push(q("CLOSE p"));
+        msgs.push(q("ROLLBACK"));
+        msgs.extend(bind(
+            "SELECT 'pg_class'::regclass, 'int4'::regtype FROM generate_series(1, 3)",
+            "p",
+            vec![1],
+        ));
+        msgs.extend([ex("p", 1), ex("p", 0), F::Sync]);
+        msgs.push(q(
+            "BEGIN; DECLARE b BINARY CURSOR FOR SELECT 'pg_class'::regclass, 'int4'::regtype, 'pg_catalog'::regnamespace; FETCH b; COMMIT",
+        ));
+        for m in msgs {
+            m.write(&mut s).unwrap();
+        }
+        let mut out = Vec::new();
+        for _ in 0..17 {
+            out.extend(until_ready(&mut r));
+        }
+        out.into_iter().map(comparable).collect::<Vec<_>>()
+    };
+    let a = run(&stock);
+    let dbg = format!("{a:?}");
+    // Bind and DECLARE collisions, Execute and CLOSE of a closed portal
+    assert_eq!(dbg.matches("ErrorResponse").count(), 4, "{dbg}");
     assert_eq!(a, run(&ours));
 }
 

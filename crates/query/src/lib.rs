@@ -519,7 +519,21 @@ pub(crate) fn prepare_full(
 
 /// The executor state for running `p` in `ctx`.
 fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
-    let io = IoCx {
+    let mut cx = exec::ExecCx::new(
+        ctx.xact.cluster(),
+        ctx.xact,
+        ctx.snapshot,
+        io_cx(ctx),
+        ctx.cancel,
+        &p.plan,
+    );
+    cx.xact_snapshot = ctx.xact_snapshot;
+    cx.read_only = ctx.read_only;
+    cx
+}
+
+fn io_cx<'a>(ctx: &'a QueryCtx) -> IoCx<'a> {
+    IoCx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         cfg: ctx.output,
@@ -533,18 +547,7 @@ fn exec_cx<'a>(p: &'a Prepared, ctx: &'a QueryCtx) -> exec::ExecCx<'a> {
             read_only: ctx.read_only,
             cancel: ctx.cancel,
         }),
-    };
-    let mut cx = exec::ExecCx::new(
-        ctx.xact.cluster(),
-        ctx.xact,
-        ctx.snapshot,
-        io,
-        ctx.cancel,
-        &p.plan,
-    );
-    cx.xact_snapshot = ctx.xact_snapshot;
-    cx.read_only = ctx.read_only;
-    cx
+    }
 }
 
 /// Run `p` to completion: the row count and the rows as datums.
@@ -669,7 +672,7 @@ fn output_row(io: &IoCx, cols: &[Column], r: exec::expr::Row) -> Result<Vec<Opti
 /// `type_io` since their text form needs the catalogs; `None` for others.
 // ponytail: text round trip like the server's to_binary; once rows carry
 // Datums this goes away.
-pub fn alias_send(p: &Prepared, ctx: &QueryCtx, typ: Oid, text: &str) -> Result<Option<Vec<u8>>> {
+pub fn alias_send(ctx: &QueryCtx, typ: Oid, text: &str) -> Result<Option<Vec<u8>>> {
     use exec::typeio::oid::*;
     if !matches!(
         typ,
@@ -684,9 +687,24 @@ pub fn alias_send(p: &Prepared, ctx: &QueryCtx, typ: Oid, text: &str) -> Result<
     ) {
         return Ok(None);
     }
-    let cx = exec_cx(p, ctx);
-    let d = typeio::input(&cx.io, typ, text, -1)?;
+    let d = typeio::input(&io_cx(ctx), typ, text, -1)?;
     Ok(Some(d.as_oid().to_be_bytes().to_vec()))
+}
+
+/// Whether [`alias_send`] handles `typ`.
+pub fn is_alias_type(typ: Oid) -> bool {
+    use exec::typeio::oid::*;
+    matches!(
+        typ,
+        REGPROC
+            | REGPROCEDURE
+            | REGCLASS
+            | REGROLE
+            | REGNAMESPACE
+            | REGTYPE
+            | REGCONFIG
+            | REGDICTIONARY
+    )
 }
 
 /// Analyze, plan and run `stmt` (which came from the query string `sql`).

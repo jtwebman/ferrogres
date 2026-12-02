@@ -412,6 +412,13 @@ fn prune(session: &Session, x: &Transaction) {
         .retain(|_, c| c.held || c.xact_gen == g && x.subid_live(c.subid));
 }
 
+/// Whether a SQL cursor named `name` is open (`GetPortalByName`), for
+/// protocol portals sharing its name space.
+pub fn cursor_exists(ctx: &QueryCtx, name: &str) -> bool {
+    prune(ctx.session, ctx.xact);
+    ctx.session.cursors.borrow().contains_key(name)
+}
+
 fn does_not_exist(name: &str) -> PgError {
     error!(
         sqlstate::UNDEFINED_CURSOR,

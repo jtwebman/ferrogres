@@ -165,6 +165,17 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 Ok(Some(text(types::similar_escape(p.as_bytes(), esc)?)))
             }
         }),
+        // matches src/backend/utils/adt/varlena.c pg_column_size,
+        // pg_column_compression, pg_column_toast_chunk_id
+        "pg_column_size" => Scalar(|cx, a| column_size(cx, a, true)),
+        "pg_column_size_mem" => Scalar(|cx, a| column_size(cx, a, false)),
+        "pg_column_compression" => Scalar(|cx, a| match stored_form(cx, a, true)? {
+            Some((_, Some(m))) => Ok(Some(text(m.into()))),
+            _ => Ok(None),
+        }),
+        // ponytail: values are detoasted before expressions see them, so the
+        // TOAST chunk id is gone; NULL as for an inline value.
+        "pg_column_toast_chunk_id" => Scalar(|_, _| Ok(None)),
         "pg_typeof" => Scalar(|cx, _| Ok(Some(Datum::from_oid(cx.argtypes[0])))),
         // matches src/backend/commands/collationcmds.c pg_collation_actual_version
         "pg_collation_actual_version" => Scalar(|cx, a| match &a[0] {
@@ -468,6 +479,68 @@ pub fn sql_value_function(op: parser::ast::SqlValueFunctionOp) -> Option<ScalarF
         Some(Native::Scalar(f)) => Some(f),
         _ => None,
     }
+}
+
+/// What storing the varlena payload of `a[0]` (a column) would give: its
+/// stored size and compression method. Values are detoasted when a tuple
+/// is read, so the stored form is recomputed with the TOAST write path's
+/// rules for a lone column.
+/// ponytail: assumes EXTENDED storage, the session's default compression
+/// and a tuple holding only this value; threshold 2000 stands for
+/// TOAST_TUPLE_THRESHOLD less the header. Carry the stored form from
+/// `HeapTuple::deform` to be exact.
+fn stored_form(
+    cx: &FnCx,
+    a: &[Option<Datum>],
+    stored: bool,
+) -> Result<Option<(usize, Option<&'static str>)>> {
+    let Some(d) = &a[0] else { return Ok(None) };
+    let len = cx.io.cat.typ(cx.argtypes[0]).map_or(-1, |t| t.typlen);
+    if len >= 0 {
+        return Ok(Some((len as usize, None)));
+    }
+    let payload = d.as_bytes();
+    let n = payload.len();
+    if len == -2 {
+        return Ok(Some((n + 1, None)));
+    }
+    let plain = if stored && types::varlena::can_make_short(n) {
+        1 + n
+    } else {
+        4 + n
+    };
+    if !stored || plain <= 2000 {
+        return Ok(Some((plain, None)));
+    }
+    let lz4 = cx
+        .env()?
+        .guc
+        .guc()
+        .show_opt("default_toast_compression")
+        .is_none_or(|v| v != "pglz");
+    let c = if lz4 {
+        types::lz4::compress_default(payload).filter(|d| !d.is_empty())
+    } else {
+        types::pglz::compress(payload)
+    };
+    let method = if lz4 { "lz4" } else { "pglz" };
+    // toast_compress_datum keeps it if it saves more than 2 bytes
+    Ok(Some(match c {
+        Some(c) if 8 + c.len() < n.saturating_sub(2) => {
+            // still too big: external, the pointer's stored size (tcinfo + data)
+            let size = if 8 + c.len() > 2000 {
+                4 + c.len()
+            } else {
+                8 + c.len()
+            };
+            (size, Some(method))
+        }
+        _ => (n, None),
+    }))
+}
+
+fn column_size(cx: &FnCx, a: &[Option<Datum>], stored: bool) -> Result<Option<Datum>> {
+    Ok(stored_form(cx, a, stored)?.map(|(n, _)| Datum::from_i32(n as i32)))
 }
 
 fn text(b: Vec<u8>) -> Datum {
