@@ -90,6 +90,7 @@ const FUNCTION: &[(&str, AclMode)] = &[("EXECUTE", ACL_EXECUTE)];
 const LANGUAGE: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
 const SCHEMA: &[(&str, AclMode)] = &[("CREATE", ACL_CREATE), ("USAGE", ACL_USAGE)];
 const TYPE: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
+const USAGE_ONLY: &[(&str, AclMode)] = &[("USAGE", ACL_USAGE)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -102,6 +103,8 @@ enum Kind {
     Language,
     Schema,
     Type,
+    Fdw,
+    Server,
 }
 
 fn role_oid(cx: &FnCx, d: &Datum, by_name: bool) -> Result<Oid> {
@@ -132,6 +135,8 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
             Kind::Language => cat.rows.language.iter().any(|l| l.oid == o),
             Kind::Schema => cat.namespace(o).is_some(),
             Kind::Type => cat.typ(o).is_some(),
+            Kind::Fdw => cat.fdw_by_oid(o).is_some(),
+            Kind::Server => cat.server_by_oid(o).is_some(),
         };
         return Ok(exists.then_some(o));
     }
@@ -179,6 +184,26 @@ fn object_oid(cx: &FnCx, kind: Kind, d: &Datum, by_name: bool) -> Result<Option<
                 return Err(error!(
                     sqlstate::UNDEFINED_SCHEMA,
                     "schema \"%s\" does not exist",
+                    n.as_str()
+                ));
+            }
+        },
+        Kind::Fdw => match cat.fdw_by_name(&n) {
+            Some(f) => f.oid,
+            None => {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "foreign-data wrapper \"%s\" does not exist",
+                    n.as_str()
+                ));
+            }
+        },
+        Kind::Server => match cat.server_by_name(&n) {
+            Some(f) => f.oid,
+            None => {
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "server \"%s\" does not exist",
                     n.as_str()
                 ));
             }
@@ -287,6 +312,14 @@ fn call(cx: &FnCx, kind: Kind, variant: &str, a: &[Option<Datum>]) -> Result<Opt
         Kind::Type => {
             let mode = parse(&privs, TYPE)?;
             cat.object_aclcheck(PG_TYPE_RELID, obj, user, mode)
+        }
+        Kind::Fdw => {
+            let mode = parse(&privs, USAGE_ONLY)?;
+            cat.object_aclcheck(PG_FDW_RELID, obj, user, mode)
+        }
+        Kind::Server => {
+            let mode = parse(&privs, USAGE_ONLY)?;
+            cat.object_aclcheck(PG_FOREIGN_SERVER_RELID, obj, user, mode)
         }
     };
     Ok(Some(Datum::from_bool(ok)))
@@ -532,6 +565,18 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "has_schema_privilege_id_id" => has!(Kind::Schema, "id_id"),
         "has_schema_privilege_name" => has!(Kind::Schema, "name"),
         "has_schema_privilege_id" => has!(Kind::Schema, "id"),
+        "has_foreign_data_wrapper_privilege_name_name" => has!(Kind::Fdw, "name_name"),
+        "has_foreign_data_wrapper_privilege_name_id" => has!(Kind::Fdw, "name_id"),
+        "has_foreign_data_wrapper_privilege_id_name" => has!(Kind::Fdw, "id_name"),
+        "has_foreign_data_wrapper_privilege_id_id" => has!(Kind::Fdw, "id_id"),
+        "has_foreign_data_wrapper_privilege_name" => has!(Kind::Fdw, "name"),
+        "has_foreign_data_wrapper_privilege_id" => has!(Kind::Fdw, "id"),
+        "has_server_privilege_name_name" => has!(Kind::Server, "name_name"),
+        "has_server_privilege_name_id" => has!(Kind::Server, "name_id"),
+        "has_server_privilege_id_name" => has!(Kind::Server, "id_name"),
+        "has_server_privilege_id_id" => has!(Kind::Server, "id_id"),
+        "has_server_privilege_name" => has!(Kind::Server, "name"),
+        "has_server_privilege_id" => has!(Kind::Server, "id"),
         "has_type_privilege_name_name" => has!(Kind::Type, "name_name"),
         "has_type_privilege_name_id" => has!(Kind::Type, "name_id"),
         "has_type_privilege_id_name" => has!(Kind::Type, "id_name"),

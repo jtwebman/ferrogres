@@ -1085,7 +1085,7 @@ impl CatalogSnapshot {
                 },
             ))?);
         }
-        if matches!(kind, b'r' | b'm' | b'p') {
+        if matches!(kind, b'r' | b'm' | b'p' | b'f') {
             system_columns(&w, &mut rows, relid)?;
         }
 
@@ -1247,7 +1247,9 @@ impl CatalogSnapshot {
                 && g(3) == PG_CLASS
                 && deptype == b'n'
                 && g(1) != g(4)
-                && self.rel(g(1)).is_some_and(|r| r.relkind == b'r')
+                && self
+                    .rel(g(1))
+                    .is_some_and(|r| matches!(r.relkind, b'r' | b'f'))
             {
                 deps.entry(g(4)).or_default().push(g(1));
             }
@@ -1314,7 +1316,7 @@ impl CatalogSnapshot {
                 "permission denied: \"%s\" is a system catalog", &relname
             ));
         }
-        if !matches!(rel.relkind, b'r' | b'v' | b'm' | b'S' | b'p') {
+        if !matches!(rel.relkind, b'r' | b'v' | b'm' | b'S' | b'p' | b'f') {
             // ponytail: no "Use DROP ... to remove" hint (DropErrorMsgWrongType's table).
             return Err(error!(
                 sqlstate::WRONG_OBJECT_TYPE,
@@ -1412,7 +1414,7 @@ impl CatalogSnapshot {
         for r in &rels {
             if self
                 .rel(*r)
-                .is_some_and(|c| !matches!(c.relkind, b'v' | b'p' | b'I'))
+                .is_some_and(|c| !matches!(c.relkind, b'v' | b'p' | b'I' | b'f'))
             {
                 x.drop_storage(self.locator(x.cluster(), *r)?);
             }
@@ -1422,6 +1424,7 @@ impl CatalogSnapshot {
         self.delete_where(x, PG_INDEX, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, crate::PG_SEQUENCE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_STATISTIC, 1, |v| rels.contains(&o(v, 0)))?;
+        self.delete_where(x, crate::PG_FOREIGN_TABLE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_INHERITS, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_PARTITIONED_TABLE, 1, |v| rels.contains(&o(v, 0)))?;
         self.delete_where(x, PG_TYPE, 1, |v| types.contains(&o(v, 0)))?;
@@ -1458,6 +1461,7 @@ impl CatalogSnapshot {
             .retain(|k, _| !(matches!(k.0, PG_CLASS | PG_ATTRIBUTE) && rels.contains(&k.1)));
         rows.typ.retain(|t| !types.contains(&t.oid));
         rows.inherits.retain(|i| !rels.contains(&i.inhrelid));
+        rows.foreign_table.retain(|f| !rels.contains(&f.ftrelid));
         rows.constraint.retain(|c| !cons.contains(&c.oid));
         rows.attrdef.retain(|d| !defs.contains(&d.oid));
         rows.rewrite.retain(|r| !rules.contains(&r.oid));

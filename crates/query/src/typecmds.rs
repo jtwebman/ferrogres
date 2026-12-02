@@ -577,6 +577,9 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 ],
             }
         }
+        catalog::PG_FOREIGN_DATA_WRAPPER
+        | catalog::PG_FOREIGN_SERVER
+        | catalog::PG_USER_MAPPING => crate::foreigncmds::describe(cx, class, obj),
         catalog::PG_POLICY => {
             let p = cat.rows.policy.iter().find(|p| p.oid == obj);
             Msg {
@@ -637,6 +640,7 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 Some(b'm') => "materialized view %s",
                 Some(b'i' | b'I') => "index %s",
                 Some(b'S') => "sequence %s",
+                Some(b'f') => "foreign table %s",
                 _ => "table %s",
             };
             Msg {

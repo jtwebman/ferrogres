@@ -971,17 +971,28 @@ pub(crate) fn drop_constraint_rec(
         ));
     }
     // Children first: their copies lose a parent or go.
-    let children = if con.contype == b'c' && !con.connoinherit {
+    let children = if matches!(con.contype, b'c' | b'n') && !con.connoinherit {
         cat.inheritance_children(relid)
     } else {
         Vec::new()
     };
+    // a not-null constraint is the child's own, found by column
+    let nn_col = (con.contype == b'n')
+        .then(|| con.conkey.as_ref().and_then(|k| k.first()).copied())
+        .flatten()
+        .and_then(|a| cat.attribute(relid, a).map(|a| a.attname.clone()));
     for child in children {
-        let Some(cc) = cat
-            .constraints_of(child)
-            .find(|k| k.conname == name && k.contypid == 0)
-            .cloned()
-        else {
+        let found = match &nn_col {
+            Some(col) => cat
+                .attribute_by_name(child, col)
+                .and_then(|a| cat.not_null_constraint(child, a.attnum))
+                .cloned(),
+            None => cat
+                .constraints_of(child)
+                .find(|k| k.conname == name && k.contypid == 0)
+                .cloned(),
+        };
+        let Some(cc) = found else {
             continue;
         };
         if cc.coninhcount <= 0 {
@@ -992,7 +1003,15 @@ pub(crate) fn drop_constraint_rec(
         }
         if recurse {
             if cc.coninhcount == 1 && !cc.conislocal {
-                cat = drop_constraint_rec(ctx, &cat, child, name, (true, true), false, notices)?;
+                cat = drop_constraint_rec(
+                    ctx,
+                    &cat,
+                    child,
+                    &cc.conname,
+                    (true, true),
+                    false,
+                    notices,
+                )?;
             } else {
                 cat = cat.set_constraint_state(
                     ctx.xact,
@@ -1096,7 +1115,10 @@ pub(crate) fn validate_constraint(
         }
     }
     let expr = string_to_node(con.conbin.as_deref().unwrap_or_default())?;
-    verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
+    // a foreign table has no rows to check
+    if cat.rel(relid).is_some_and(|r| r.relkind != b'f') {
+        verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
+    }
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
     ctx.xact.command_counter_increment()?;
     Ok(next)

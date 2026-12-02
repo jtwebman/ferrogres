@@ -254,6 +254,32 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             not_owner(ctx, e.extowner, O::Extension, n)?;
             Ok((catalog::PG_EXTENSION, e.oid, 0))
         }
+        O::Fdw | O::ForeignServer => {
+            let Node::String(n) = &c.object else {
+                return Err(not_supported("this COMMENT target"));
+            };
+            if c.objtype == O::Fdw {
+                let f = cat.fdw_by_name(n).ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "foreign-data wrapper \"%s\" does not exist",
+                        n.as_str()
+                    )
+                })?;
+                not_owner(ctx, f.fdwowner, O::Fdw, n)?;
+                Ok((catalog::PG_FOREIGN_DATA_WRAPPER, f.oid, 0))
+            } else {
+                let f = cat.server_by_name(n).ok_or_else(|| {
+                    error!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "server \"%s\" does not exist",
+                        n.as_str()
+                    )
+                })?;
+                not_owner(ctx, f.srvowner, O::ForeignServer, n)?;
+                Ok((catalog::PG_FOREIGN_SERVER, f.oid, 0))
+            }
+        }
         O::Schema => {
             let Node::String(n) = &c.object else {
                 return Err(not_supported("this COMMENT target"));

@@ -433,6 +433,10 @@ fn exec_vacuum(
             if !va_cols.is_empty() {
                 validate_va_cols(cat, relid, &r.relname, va_cols)?;
             }
+            if r.relkind == b'f' {
+                // analyze_rel: the wrapper's AnalyzeForeignTable hook
+                return Err(crate::foreigncmds::fdw_routine_error(cat, relid));
+            }
             if matches!(r.relkind, b'r' | b'm') {
                 // ponytail: relallvisible/relallfrozen as VACUUM (or a
                 // former one) left them: there is no visibility map to count.

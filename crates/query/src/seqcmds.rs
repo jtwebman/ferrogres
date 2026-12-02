@@ -26,7 +26,7 @@ pub fn handles(stmt: &Stmt) -> bool {
         Stmt::Discard(d) => d.target == ast::DiscardMode::Sequences,
         Stmt::AlterTable(a) => match a.objtype {
             ObjectType::Sequence => true,
-            ObjectType::Table => a.cmds.iter().any(identity_cmd),
+            ObjectType::Table | ObjectType::ForeignTable => a.cmds.iter().any(identity_cmd),
             _ => false,
         },
         Stmt::Rename(r) => r.rename_type == ObjectType::Sequence,
@@ -42,6 +42,7 @@ fn tag(stmt: &Stmt) -> &'static str {
         Stmt::AlterSeq(_) => "ALTER SEQUENCE",
         Stmt::Discard(_) => "DISCARD SEQUENCES",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Table => "ALTER TABLE",
+        Stmt::AlterTable(a) if a.objtype == ObjectType::ForeignTable => "ALTER FOREIGN TABLE",
         Stmt::AlterTable(_) | Stmt::Rename(_) | Stmt::AlterObjectSchema(_) => "ALTER SEQUENCE",
         _ => "DROP SEQUENCE",
     }
@@ -78,7 +79,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
         Stmt::CreateSeq(s) => create_sequence(&cx, ctx, s, &mut notices)?.1,
         Stmt::AlterSeq(s) => alter_sequence(&cx, ctx, s, &mut notices)?,
         Stmt::Drop(d) => drop_sequences(&cx, ctx, d, &mut notices)?,
-        Stmt::AlterTable(a) if a.objtype == ObjectType::Table => {
+        Stmt::AlterTable(a)
+            if matches!(a.objtype, ObjectType::Table | ObjectType::ForeignTable) =>
+        {
             alter_table_identity(&cx, a, ctx, &mut notices)?
         }
         Stmt::AlterTable(a) => alter_sequence_cmds(&cx, a, ctx, &mut notices)?,
@@ -1390,6 +1393,22 @@ fn set_schema_sequence(
         return Ok(None);
     };
     check_alter_target(cx, ctx, relid, true)?;
+    // AlterTableNamespace: an owned sequence moves with its table only
+    for ty in *b"ai" {
+        if let Some((tab, _)) = cx.cat.sequence_is_owned(ctx.xact, relid, ty)? {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot move an owned sequence into another schema"
+            )
+            .detail(
+                "Sequence \"%s\" is linked to table \"%s\".",
+                errors::args![
+                    &rv.relname,
+                    cx.cat.rel(tab).map_or("", |r| r.relname.as_str())
+                ],
+            ));
+        }
+    }
     crate::tablecmds::set_schema(cx, stmt, ctx, notices)
 }
 
@@ -1414,7 +1433,7 @@ fn alter_table_identity(
     let Some(relid) = lookup_rel(cx, &stmt.relation, stmt.missing_ok)? else {
         return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
     };
-    if cx.cat.rel(relid).unwrap().relkind != b'r' {
+    if !matches!(cx.cat.rel(relid).unwrap().relkind, b'r' | b'f') {
         return crate::tablecmds::alter_table(cx, stmt, ctx, notices);
     }
     // Only statements that touch identity or serial columns run step by
@@ -1449,7 +1468,7 @@ fn alter_table_identity(
         let one = |cmd: ast::AlterTableCmd| ast::AlterTableStmt {
             relation: stmt.relation.clone(),
             cmds: vec![cmd],
-            objtype: ObjectType::Table,
+            objtype: stmt.objtype,
             missing_ok: stmt.missing_ok,
         };
         let colname = cmd.name.clone().unwrap_or_default();

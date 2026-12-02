@@ -91,6 +91,7 @@ pub mod exec;
 pub mod explain;
 mod extension;
 mod fkeys;
+mod foreigncmds;
 pub mod funccmds;
 mod generated;
 mod grantcmds;
@@ -559,7 +560,17 @@ pub(crate) fn prepare_full(
             Err(e) if defer => plan_error = plan_error.take().or(Some(e)),
             Err(e) => return Err(e),
         }
-        let plan = plan::plan_with(ctx.catalog, &query, Some(&env))?;
+        let plan = match plan::plan_with(ctx.catalog, &query, Some(&env)) {
+            Ok(p) => p,
+            // stock plans at Bind: the error comes from there (a stand-in
+            // plan is never run)
+            Err(e) if defer => {
+                plan_error = plan_error.take().or(Some(e));
+                let dummy = analyze::empty_query(CmdType::Select);
+                plan::plan_with(ctx.catalog, &dummy, Some(&env))?
+            }
+            Err(e) => return Err(e),
+        };
         Ok((query, plan))
     };
     let mut rules = RuleStmts::default();

@@ -1065,7 +1065,8 @@ impl CatalogSnapshot {
     /// columns), with their pg_depend rows. Other classes are an error.
     pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
         let mut snap = (self.drop_op_objects(x, plan)?.drop_ts_objects(x, plan)?)
-            .drop_collation_objects(x, plan)?;
+            .drop_collation_objects(x, plan)?
+            .drop_foreign_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1141,6 +1142,9 @@ impl CatalogSnapshot {
                     | crate::PG_POLICY
                     | 2615 // pg_namespace
                     | crate::PG_EXTENSION
+                    | crate::PG_FOREIGN_DATA_WRAPPER
+                    | crate::PG_FOREIGN_SERVER
+                    | crate::PG_USER_MAPPING
             ) {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1173,7 +1177,7 @@ impl CatalogSnapshot {
                     cur = cur.drop_composite_class(x, r)?;
                 } else if cur
                     .rel(r)
-                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S'))
+                    .is_some_and(|c| matches!(c.relkind, b'r' | b'v' | b'm' | b'S' | b'f'))
                 {
                     // (TOAST tables and indexes go with their table)
                     match cur.drop_table(x, r) {

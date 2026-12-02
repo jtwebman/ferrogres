@@ -504,6 +504,26 @@ PgPolicy = 3256; {
     polwithcheck: Option<std::sync::Arc<str>>,
 });
 
+catalog_row!(/// `pg_foreign_data_wrapper` (`fdwacl` is in `Rows::acls`).
+PgForeignDataWrapper = 2328; {
+    oid: Oid, fdwname: String, fdwowner: Oid, fdwhandler: Oid, fdwvalidator: Oid,
+    fdwconnection: Oid, fdwoptions: Option<Vec<String>>,
+});
+
+catalog_row!(/// `pg_foreign_server` (`srvacl` is in `Rows::acls`).
+PgForeignServer = 1417; {
+    oid: Oid, srvname: String, srvowner: Oid, srvfdw: Oid, srvtype: Option<String>,
+    srvversion: Option<String>, srvoptions: Option<Vec<String>>,
+});
+
+catalog_row!(/// `pg_user_mapping`; `umuser` 0 is PUBLIC.
+PgUserMapping = 1418; {
+    oid: Oid, umuser: Oid, umserver: Oid, umoptions: Option<Vec<String>>,
+});
+
+catalog_row!(/// `pg_foreign_table`.
+PgForeignTable = 3118; { ftrelid: Oid, ftserver: Oid, ftoptions: Option<Vec<String>> });
+
 catalog_row!(/// `pg_ts_parser`.
 PgTsParser = 3601; { oid: Oid, prsname: String, prsnamespace: Oid });
 

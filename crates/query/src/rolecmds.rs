@@ -835,6 +835,22 @@ impl St<'_, '_> {
                 let t = self.object_description(1259, p.polrelid, 0)?;
                 format!("policy {} on {t}", p.polname)
             }
+            catalog::PG_FOREIGN_DATA_WRAPPER => {
+                format!("foreign-data wrapper {}", cat.fdw_by_oid(objid)?.fdwname)
+            }
+            catalog::PG_FOREIGN_SERVER => format!("server {}", cat.server_by_oid(objid)?.srvname),
+            catalog::PG_USER_MAPPING => {
+                let u = cat.user_mapping_by_oid(objid)?;
+                let name = if u.umuser == 0 {
+                    "public".to_string()
+                } else {
+                    cat.role_name(u.umuser)
+                };
+                format!(
+                    "user mapping for {name} on server {}",
+                    cat.server_by_oid(u.umserver)?.srvname
+                )
+            }
             2612 => format!(
                 "language {}",
                 cat.rows.language.iter().find(|l| l.oid == objid)?.lanname
@@ -1266,6 +1282,7 @@ impl St<'_, '_> {
         let mut members: Vec<Oid> = Vec::new();
         let mut tables: Vec<Oid> = Vec::new();
         let mut doomed_pols: Vec<Oid> = Vec::new();
+        let mut foreign: Vec<catalog::ObjAddr> = Vec::new();
         for &r in &ids {
             if CatalogSnapshot::role_is_pinned(r) {
                 return Err(self.pinned_error(r, true));
@@ -1291,6 +1308,16 @@ impl St<'_, '_> {
                     (b'r', catalog::PG_POLICY) => {
                         if !self.remove_role_from_policy(r, d.2)? && !doomed_pols.contains(&d.2) {
                             doomed_pols.push(d.2);
+                        }
+                    }
+                    (
+                        b'o',
+                        c @ (catalog::PG_FOREIGN_DATA_WRAPPER
+                        | catalog::PG_FOREIGN_SERVER
+                        | catalog::PG_USER_MAPPING),
+                    ) => {
+                        if !foreign.contains(&(c, d.2, 0)) {
+                            foreign.push((c, d.2, 0));
                         }
                     }
                     (b'o', _) => {
@@ -1325,6 +1352,26 @@ impl St<'_, '_> {
                 let snap = self.cat().drop_table(self.ctx.xact, t)?;
                 self.cur = Some(snap);
             }
+        }
+        if !foreign.is_empty() {
+            let cx = Cx {
+                cat: self.cat(),
+                sp: self.ctx.search_path,
+                dt: self.ctx.dt,
+                sql: self.cx.sql,
+                params: None,
+                warnings: Default::default(),
+            };
+            let mut notices = Vec::new();
+            let snap = crate::typecmds::perform_deletion(
+                &cx,
+                self.ctx,
+                &foreign,
+                s.behavior == DropBehavior::Cascade,
+                &mut notices,
+            )?;
+            self.notices.extend(notices);
+            self.cur = Some(snap);
         }
         Ok(())
     }
@@ -1401,6 +1448,9 @@ impl St<'_, '_> {
                     2615 => self
                         .cat()
                         .change_namespace_owner(self.ctx.xact, d.2, newrole)?,
+                    c @ (catalog::PG_FOREIGN_DATA_WRAPPER | catalog::PG_FOREIGN_SERVER) => self
+                        .cat()
+                        .foreign_set_owner(self.ctx.xact, c, d.2, newrole)?,
                     1255 => self.cat().alter_proc(
                         self.ctx.xact,
                         d.2,

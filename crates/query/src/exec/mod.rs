@@ -5,6 +5,7 @@ pub mod aclfuncs;
 pub mod agg;
 pub mod arrayfuncs;
 pub mod expr;
+pub mod fdwfuncs;
 pub mod funcs;
 pub(crate) mod hashjoin;
 mod indexscan;

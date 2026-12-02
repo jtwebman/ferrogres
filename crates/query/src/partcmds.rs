@@ -83,7 +83,23 @@ pub(crate) fn define_partitioning(
     if stmt.partbound.is_some() {
         let parent = snap.inheritance_parents(relid)[0];
         let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+        let foreign = snap.rel(relid).is_some_and(|r| r.relkind == b'f');
         for i in idxs {
+            if foreign {
+                // No indexes on foreign tables: skip, or fail for a unique one.
+                if snap.index(i).is_some_and(|x| x.indisunique) {
+                    let pname = snap.rel(parent).map_or("", |r| r.relname.as_str());
+                    return Err(error!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "cannot create foreign partition of partitioned table \"%s\"", pname
+                    )
+                    .detail(
+                        "Table \"%s\" contains indexes that are unique.",
+                        errors::args![pname],
+                    ));
+                }
+                continue;
+            }
             snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, relid)?;
         }
     }
@@ -666,7 +682,26 @@ pub(crate) fn attach_partition(
     )?;
     x.command_counter_increment()?;
     // AttachPartitionEnsureIndexes
-    let idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+    let mut idxs: Vec<Oid> = snap.indexes_of(parent).map(|i| i.indexrelid).collect();
+    if c.relkind == b'f' {
+        // a foreign table gets no indexes, and can't be under a unique one
+        if idxs.iter().any(|&i| {
+            snap.index(i)
+                .is_some_and(|x| x.indisunique || x.indisprimary)
+        }) {
+            return Err(error!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot attach foreign table \"%s\" as partition of partitioned table \"%s\"",
+                &c.relname,
+                &p.relname
+            )
+            .detail(
+                "Partitioned table \"%s\" contains unique indexes.",
+                errors::args![&p.relname],
+            ));
+        }
+        idxs.clear();
+    }
     for i in idxs {
         snap = crate::indexcmds::attach_or_clone_index(ctx, &snap, i, child)?;
     }

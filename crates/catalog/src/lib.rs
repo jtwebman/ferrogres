@@ -37,6 +37,7 @@ mod constraint;
 mod database;
 mod ddl;
 mod extension;
+mod foreign;
 mod index;
 mod namespace;
 mod opcmds;
@@ -63,6 +64,9 @@ pub use constraint::{IndexConstraint, NewCheck, NewForeignKey};
 pub use database::{CreateDatabase, encoding_by_name, encoding_name, valid_server_encoding};
 pub use ddl::{ColumnDef, CreateTable};
 pub use extension::PG_EXTENSION;
+pub use foreign::{
+    FdwAlter, PG_FOREIGN_DATA_WRAPPER, PG_FOREIGN_SERVER, PG_FOREIGN_TABLE, PG_USER_MAPPING,
+};
 pub use index::{CreateIndex, INDOPTION_DESC, INDOPTION_NULLS_FIRST, IndexColumn};
 pub use namespace::{FuncCandidate, FuncOpts, SearchPath, fgc};
 pub use opcmds::{
@@ -132,6 +136,10 @@ pub struct Rows {
     pub extension: Vec<PgExtension>,
     pub rewrite: Vec<PgRewrite>,
     pub policy: Vec<PgPolicy>,
+    pub fdw: Vec<PgForeignDataWrapper>,
+    pub foreign_server: Vec<PgForeignServer>,
+    pub user_mapping: Vec<PgUserMapping>,
+    pub foreign_table: Vec<PgForeignTable>,
     pub trigger: Vec<PgTrigger>,
     pub index: Vec<PgIndex>,
     /// `pg_proc.prosqlbody` by function, for those that have one; `None`
@@ -347,6 +355,10 @@ impl CatalogSnapshot {
         rows.extension = get(c, &s)?;
         rows.rewrite = get(c, &s)?;
         rows.policy = get(c, &s)?;
+        rows.fdw = get(c, &s)?;
+        rows.foreign_server = get(c, &s)?;
+        rows.user_mapping = get(c, &s)?;
+        rows.foreign_table = get(c, &s)?;
         rows.trigger = get(c, &s)?;
         rows.index = get(c, &s)?;
         rows.sqlbody = proc_ddl::read_sqlbodies(c, &s)?;

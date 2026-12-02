@@ -10,6 +10,8 @@ pub const PG_ATTRIBUTE_RELID: Oid = 1249;
 pub const PG_PROC_RELID: Oid = 1255;
 pub const PG_TYPE_RELID: Oid = 1247;
 pub const PG_LANGUAGE_RELID: Oid = 2612;
+pub const PG_FDW_RELID: Oid = 2328;
+pub const PG_FOREIGN_SERVER_RELID: Oid = 1417;
 pub const PG_NAMESPACE_RELID: Oid = 2615;
 pub const PG_DATABASE_RELID: Oid = 1262;
 pub const PG_TABLESPACE_RELID: Oid = 1213;
@@ -29,6 +31,8 @@ impl CatalogSnapshot {
             PG_TYPE_RELID => self.typ(objid)?.typowner,
             PG_LANGUAGE_RELID => self.rows.language.iter().find(|l| l.oid == objid)?.lanowner,
             PG_DATABASE_RELID => self.database(objid)?.datdba,
+            PG_FDW_RELID => self.fdw_by_oid(objid)?.fdwowner,
+            PG_FOREIGN_SERVER_RELID => self.server_by_oid(objid)?.srvowner,
             _ => return None,
         })
     }
@@ -49,6 +53,8 @@ impl CatalogSnapshot {
             PG_TYPE_RELID => AclKind::Type,
             PG_LANGUAGE_RELID => AclKind::Language,
             PG_DATABASE_RELID => AclKind::Database,
+            PG_FDW_RELID => AclKind::Fdw,
+            PG_FOREIGN_SERVER_RELID => AclKind::ForeignServer,
             _ => return None,
         })
     }
