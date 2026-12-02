@@ -685,6 +685,62 @@ fn simple_values(sq: &Query) -> Option<RangeTblEntry> {
     simple.then(|| rte.clone())
 }
 
+/// `remove_unused_subquery_outputs` (allpaths.c): a FROM subquery's
+/// output columns nothing reads become NULL, so they aren't computed (and
+/// can't raise errors). Kept: sort/group columns, volatile or set-returning
+/// ones; nothing is done to set operations, DISTINCT and whole-row uses.
+fn remove_unused_subquery_outputs(g: &Glob, q: &mut Query) {
+    let cat = g.cat;
+    let mut used: Vec<Option<BTreeSet<i16>>> = vec![Some(BTreeSet::new()); q.rtable.len()];
+    let mut mark = |e: &Expr, depth: u32| {
+        if let Expr::Var(v) = e
+            && v.varlevelsup == depth
+            && let Some(u) = used.get_mut(v.varno.wrapping_sub(1))
+        {
+            match (u.as_mut(), v.varattno) {
+                (Some(_), 0) => *u = None,
+                (Some(s), a) => {
+                    s.insert(a);
+                }
+                (None, _) => {}
+            }
+        }
+        true
+    };
+    walk_query(q, 0, &mut mark);
+    // join alias Vars and the like read their inputs whole
+    for rte in &q.rtable {
+        if let RteKind::Join { aliasvars, .. } = &rte.kind {
+            for e in aliasvars {
+                walk_expr(e, 0, &mut mark);
+            }
+        }
+    }
+    for (i, rte) in q.rtable.iter_mut().enumerate() {
+        let (RteKind::Subquery(sq), Some(used)) = (&mut rte.kind, &used[i]) else {
+            continue;
+        };
+        if sq.set_operations.is_some() || !sq.distinct_clause.is_empty() || sq.has_distinct_on {
+            continue;
+        }
+        for t in &mut sq.target_list {
+            if t.resjunk || t.ressortgroupref != 0 || used.contains(&t.resno) {
+                continue;
+            }
+            let mut keep = has_srf(&t.expr) || cost::func_volatility(cat, &t.expr, b'v');
+            walk_expr(&t.expr, 0, &mut |e, _| {
+                if let Expr::SubLink(s) = e {
+                    keep |= has_volatile(cat, &s.subselect);
+                }
+                !keep
+            });
+            if !keep {
+                t.expr = crate::analyze::null_const(t.expr.typ());
+            }
+        }
+    }
+}
+
 /// Plan one level: preprocessing (WITH, outer references, sublinks), then
 /// the set operation or the join tree, then the upper steps.
 fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
@@ -720,6 +776,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     if q.command_type == CmdType::Merge {
         g.merge_level = Some(g.level());
     }
+    remove_unused_subquery_outputs(g, &mut q);
     if q.command_type == CmdType::Update {
         // read the MULTIEXPR sublinks' columns (setrefs.c)
         let junk: Vec<Expr> = (q.target_list.iter())

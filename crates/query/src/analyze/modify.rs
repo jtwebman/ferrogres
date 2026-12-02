@@ -370,16 +370,6 @@ impl ParseState<'_> {
         }
         self.mark_target_list_origins(&mut list);
         self.resolve_target_list_unknowns(&mut list)?;
-        for te in &list {
-            // ctid and tableoid only (no xmin/cmin/... of the new row yet).
-            if let Some(v) =
-                te.expr.vars().into_iter().find(|v| {
-                    v.varno == rti && v.varattno <= 0 && v.varattno != -1 && v.varattno != -6
-                })
-            {
-                return Err(self.pos(not_supported("RETURNING of system columns"), v.location.0));
-            }
-        }
         Ok(list)
     }
 }
