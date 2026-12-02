@@ -56,6 +56,7 @@ pub mod bufmgr;
 pub mod clog;
 pub mod control;
 pub mod gin;
+pub mod gist;
 pub mod heap;
 pub mod heapam;
 pub mod nbtree;

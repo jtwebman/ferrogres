@@ -677,7 +677,7 @@ pub(crate) fn add_item(p: &mut [u8], item: &[u8], size: usize, off: u16) -> bool
 }
 
 /// `PageIndexTupleOverwrite`.
-fn overwrite_item(p: &mut [u8], off: u16, new: &[u8]) -> bool {
+pub(crate) fn overwrite_item(p: &mut [u8], off: u16, new: &[u8]) -> bool {
     let id = page::item_id(p, off);
     let (offset, oldsize) = (id.off as usize, maxalign(id.len as usize));
     let alignednew = maxalign(new.len());
