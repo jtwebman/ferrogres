@@ -3,14 +3,15 @@
 //! copyfromparse.c `CopyReadLineText`, `CopyReadAttributesText/CSV`;
 //! copyto.c `BeginCopyTo`/`CopyAttributeOutText/CSV`).
 //!
-//! Text and CSV formats, `COPY rel FROM/TO file|PROGRAM|STDIN|STDOUT` and
-//! `COPY (query) TO`. The client side of the wire protocol (CopyInResponse
-//! and friends) is the caller's [`Frontend`].
+//! Text, CSV, BINARY and JSON (output only) formats, `COPY rel FROM/TO
+//! file|PROGRAM|STDIN|STDOUT` and `COPY (query) TO`, FREEZE's checks,
+//! ENCODING for UTF8/SQL_ASCII/LATIN1, partitioned targets. The client side
+//! of the wire protocol (CopyInResponse and friends) is the caller's
+//! [`Frontend`].
 //!
-//! Not here yet: BINARY and JSON formats, FREEZE's checks, ENCODING other
-//! than UTF8, COPY FROM into tables with indexes/triggers/rules (as for
-//! INSERT), partitioned targets, row-level security, privilege checks other
-//! than "superuser for files and programs".
+//! Not here yet: other ENCODINGs, row-level security, privilege checks other
+//! than "superuser for files and programs", binary I/O for composites,
+//! ranges and enums.
 
 use crate::analyze::{Cx, ParseState};
 use crate::exec::expr::{ExprState, Layout, Row, compile};
@@ -2206,10 +2207,16 @@ fn json_str(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-/// `composite_to_json` for one row of text values.
-// ponytail: scalars by type OID only; arrays, composites and timestamptz
-// come out as strings.
-fn json_row(names: &[String], types: &[storage::Oid], row: &[Option<String>], out: &mut Vec<u8>) {
+/// `composite_to_json` for one row of text values: each through the
+/// column type's input function and `datum_to_json` (arrays, composites,
+/// timestamps and the rest as `to_json` makes them).
+fn json_row(
+    io: &IoCx,
+    names: &[String],
+    types: &[storage::Oid],
+    row: &[Option<String>],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     out.push(b'{');
     for (i, (n, v)) in names.iter().zip(row).enumerate() {
         if i > 0 {
@@ -2221,19 +2228,17 @@ fn json_row(names: &[String], types: &[storage::Oid], row: &[Option<String>], ou
             out.extend_from_slice(b"null");
             continue;
         };
-        match types[i] {
-            16 => out.extend_from_slice(if v == "t" { b"true" } else { b"false" }),
-            20 | 21 | 23 | 26 | 700 | 701 | 1700
-                if v.parse::<f64>().is_ok_and(|f| f.is_finite()) =>
-            {
-                out.extend_from_slice(v.as_bytes())
+        // ponytail: a type with no input function here is sent as a string.
+        match typeio::input(io, types[i], v, -1) {
+            Ok(d) => {
+                let h = crate::exec::jsonfuncs::Hooks(io);
+                out.extend_from_slice(types::json::to_json(&d, types[i], &h)?.as_bytes());
             }
-            114 | 3802 => out.extend_from_slice(v.as_bytes()),
-            1114 => json_str(&v.replacen(' ', "T", 1), out),
-            _ => json_str(v, out),
+            Err(_) => json_str(v, out),
         }
     }
     out.push(b'}');
+    Ok(())
 }
 
 fn quote_ident(s: &str) -> String {
@@ -2446,7 +2451,7 @@ fn copy_to(
             if o.force_array {
                 line.push(if count == 0 { b' ' } else { b',' });
             }
-            json_row(&names, &types, r, &mut line);
+            json_row(&bcx.io, &names, &types, r, &mut line)?;
             line.push(b'\n');
             if o.latin1 {
                 to_latin1(&mut line)?;
@@ -2670,7 +2675,12 @@ fn read_bin_header(inp: &mut Input) -> Result<()> {
 
 /// `CopyReadBinaryAttribute`'s framing: one field's bytes, `Null` for -1.
 fn read_bin_field(inp: &mut Input) -> Result<Field> {
-    let eof = || error!(sqlstate::BAD_COPY_FILE_FORMAT, "unexpected EOF in COPY data");
+    let eof = || {
+        error!(
+            sqlstate::BAD_COPY_FILE_FORMAT,
+            "unexpected EOF in COPY data"
+        )
+    };
     let b = inp.bin_read(4)?;
     if b.len() != 4 {
         return Err(eof());

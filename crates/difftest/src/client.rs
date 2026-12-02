@@ -234,9 +234,7 @@ impl Client {
                     }
                     self.send(&out).map_err(|e| e.to_string())?;
                 }
-                B::ErrorResponse(_) | B::CommandComplete(_) | B::EmptyQueryResponse
-                    if !synced =>
-                {
+                B::ErrorResponse(_) | B::CommandComplete(_) | B::EmptyQueryResponse if !synced => {
                     let mut out = Vec::new();
                     F::Sync.encode(&mut out);
                     self.send(&out).map_err(|e| e.to_string())?;

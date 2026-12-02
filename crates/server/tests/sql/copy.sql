@@ -1,5 +1,5 @@
--- COPY (P1-40): text/csv FROM/TO, options, errors with CONTEXT. Simple protocol only
--- (COPY in the extended protocol is not supported). Left out: BINARY, FREEZE, views.
+-- COPY (P1-40, P1-64): text/csv/binary/json FROM/TO, options, errors with CONTEXT,
+-- FREEZE, ENCODING, partitions. Runs in both protocols. Left out: views.
 create table t (a int, b text, c float8 default 1.5);
 copy t (a,b) from stdin;
 1	foo
@@ -240,3 +240,42 @@ copy en to program 'od -c' (encoding 'latin1');
 copy en to stdout (encoding 'utf8');
 copy en to program 'od -c' (encoding 'sql_ascii');
 copy (select 'a' || chr(8364)) to program 'od -c' (encoding 'latin1');
+-- partitioned targets, defaults, constraints, triggers
+create table pp (a int, b text default 'dflt', c int check (c > 0)) partition by list (a);
+create table pp1 partition of pp for values in (1);
+create table pp2 partition of pp for values in (2, 3);
+create table pp3 (like pp);
+alter table pp attach partition pp3 default;
+copy pp (a, c) from stdin;
+1	5
+2	6
+3	7
+9	8
+\.
+copy pp from stdin;
+1	x	0
+\.
+copy pp from stdin;
+\N	x	1
+\.
+select tableoid::regclass, * from pp order by a;
+copy pp to stdout;
+copy pp1 from stdin;
+2	x	1
+\.
+create function pp_trig() returns trigger language plpgsql as $$ begin new.b := 'trig'; return new; end $$;
+create trigger pp_t before insert on pp2 for each row execute function pp_trig();
+copy pp from stdin;
+3	y	4
+1	z	4
+\.
+select tableoid::regclass, * from pp order by a, b;
+copy (select * from pp where a = 3) to stdout (format binary);
+-- JSON output of arrays, composites, timestamps
+create type jc as (x int, y text);
+create table js (a int[], b jc, c timestamptz, d timestamp, e date, f numeric, g bool, h jsonb, i text[], j interval, k float8, l bytea);
+insert into js values ('{1,2,NULL}', '(1,"a b")', '2020-01-02 03:04:05+00', '2020-01-02 03:04:05', '2020-01-02', 1.50, true, '{"a": [1, 2]}', '{"x y","z\"q"}', '1 day', 'NaN', '\xdead');
+insert into js values (null, null, null, null, null, null, null, null, null, null, 1.5e300, null);
+copy js to stdout (format json);
+copy js to stdout (format json, force_array);
+copy (select row(1, 'x')::jc as r, array[row(1,'y')::jc] as ra, now() > now() - interval '1 day' as t) to stdout (format json);
