@@ -95,6 +95,9 @@ struct Dp<'a, 'b> {
     target_list: Vec<TargetEntry>,
     window_clause: Vec<WindowClause>,
     wrap_column: i32,
+    /// A SQL-body function's name and input argument names, which
+    /// `$n` parameters print as (`deparse_namespace.argnames`).
+    funcargs: Option<(String, Vec<Option<String>>)>,
 }
 
 impl<'a, 'b> Dp<'a, 'b> {
@@ -113,6 +116,7 @@ impl<'a, 'b> Dp<'a, 'b> {
             target_list: Vec::new(),
             window_clause: Vec::new(),
             wrap_column: 0,
+            funcargs: None,
         }
     }
 }
@@ -1040,7 +1044,16 @@ impl<'a, 'b> Dp<'a, 'b> {
             Expr::Param(p) => {
                 // get_parameter: only external parameters are named.
                 if p.paramkind == ParamKind::Extern {
-                    let _ = write!(self.buf, "${}", p.paramid);
+                    let named = self.funcargs.as_ref().and_then(|(_, a)| {
+                        a.get((p.paramid as usize).wrapping_sub(1))
+                            .and_then(|n| n.as_deref())
+                    });
+                    match named {
+                        Some(n) => self.buf.push_str(&quote(n)),
+                        None => {
+                            let _ = write!(self.buf, "${}", p.paramid);
+                        }
+                    }
                 } else {
                     self.buf.push_str("???");
                 }
@@ -1665,10 +1678,14 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
 }
 
 mod field;
+mod funcdef;
 mod query;
 
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
     use crate::exec::funcs::Native::Scalar;
+    if let Some(f) = funcdef::native(prosrc) {
+        return Some(f);
+    }
     Some(match prosrc {
         // matches catalog/objectaddress.c pg_describe_object
         "pg_describe_object" => Scalar(|cx, a| {

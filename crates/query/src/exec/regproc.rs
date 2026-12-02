@@ -342,18 +342,32 @@ fn quote(s: &str) -> String {
     guc::quote_identifier(s, false)
 }
 
+/// `FunctionIsVisible`: found first by name and argument types.
+fn function_is_visible(cx: &IoCx, p: &catalog::PgProc) -> bool {
+    cx.sp
+        .path
+        .iter()
+        .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
+        .is_some_and(|f| f.oid == p.oid)
+}
+
+/// `OperatorIsVisible`.
+fn operator_is_visible(cx: &IoCx, o: &catalog::PgOperator) -> bool {
+    cx.sp
+        .path
+        .iter()
+        .filter(|&&n| Some(n) != cx.sp.temp)
+        .find_map(|&n| cx.cat.oper_by_key(&o.oprname, o.oprleft, o.oprright, n))
+        .is_some_and(|f| f.oid == o.oid)
+}
+
 /// `format_procedure`: `name(argtypes)`, the name qualified if the
 /// function isn't visible.
 pub fn format_procedure(cx: &IoCx, oid: Oid) -> String {
     let Some(p) = cx.cat.proc(oid) else {
         return oid.to_string();
     };
-    let visible = cx
-        .sp
-        .path
-        .iter()
-        .find_map(|&n| cx.cat.proc_by_signature(&p.proname, &p.proargtypes, n))
-        .is_some_and(|f| f.oid == oid);
+    let visible = function_is_visible(cx, p);
     let name = if visible {
         quote(&p.proname)
     } else {
@@ -374,13 +388,7 @@ pub fn format_operator(cx: &IoCx, oid: Oid) -> String {
     let Some(o) = cx.cat.oper(oid) else {
         return oid.to_string();
     };
-    let visible = cx
-        .sp
-        .path
-        .iter()
-        .filter(|&&n| Some(n) != cx.sp.temp)
-        .find_map(|&n| cx.cat.oper_by_key(&o.oprname, o.oprleft, o.oprright, n))
-        .is_some_and(|f| f.oid == oid);
+    let visible = operator_is_visible(cx, o);
     let mut s = String::new();
     if !visible {
         let nsp = cx
@@ -469,6 +477,22 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "to_regrole" => reg!(REGROLE),
         "to_regnamespace" => reg!(REGNAMESPACE),
         "to_regdatabase" => reg!(REGDATABASE),
+        // namespace.c: found first by its unqualified name (and arguments)
+        "pg_function_is_visible" => Scalar(|cx, a| {
+            let p = a[0].as_ref().and_then(|d| cx.io.cat.proc(d.as_oid()));
+            Ok(p.map(|p| Datum::from_bool(function_is_visible(cx.io, p))))
+        }),
+        "pg_operator_is_visible" => Scalar(|cx, a| {
+            let o = a[0].as_ref().and_then(|d| cx.io.cat.oper(d.as_oid()));
+            Ok(o.map(|o| Datum::from_bool(operator_is_visible(cx.io, o))))
+        }),
+        "pg_type_is_visible" => Scalar(|cx, a| {
+            let t = a[0].as_ref().and_then(|d| cx.io.cat.typ(d.as_oid()));
+            Ok(t.map(|t| {
+                let found = cx.io.cat.typename_get_typid(cx.io.sp, &t.typname);
+                Datum::from_bool(found == Some(t.oid))
+            }))
+        }),
         "to_regtypemod" => Scalar(|cx, a| {
             if a[0].is_none() {
                 return Ok(None);
