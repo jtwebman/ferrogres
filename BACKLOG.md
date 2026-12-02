@@ -759,6 +759,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: CREATE MATERIALIZED VIEW [IF NOT EXISTS] … AS … [WITH [NO] DATA] (relkind 'm', pg_rewrite `_RETURN` rule + heap storage, rows identical to stock, `matview.c`/`createas.c`), REFRESH MATERIALIZED VIEW [CONCURRENTLY] [WITH [NO] DATA] (concurrently needs a unique index; diff-based refresh like stock), scanning an unpopulated matview errors (`materialized view "%s" has not been populated` + HINT), DROP/ALTER MATERIALIZED VIEW (RENAME, SET SCHEMA, OWNER, indexes on matviews), `pg_matviews` view, psql `\d+`, pg_get_viewdef of matviews, dependencies (DROP TABLE CASCADE drops the matview).
 - done when: `matview.sql` core cases match stock.
 
+### P1-102 remaining ALTER TABLE subcommands
+- status: doing (agent p1-altertable)
+- deps: P1-53, P1-30, P2-4c (FK part)
+- owns: crates/query (tablecmds), crates/catalog
+- do: from the last regress run's "this ALTER TABLE subcommand is not supported yet" (~260): ALTER CONSTRAINT (ENFORCED/NOT ENFORCED, [NOT] DEFERRABLE, INITIALLY …, [NO] INHERIT; FKs add/drop RI triggers — the P1-81/P1-89 items), REPLICA IDENTITY {DEFAULT|FULL|NOTHING|USING INDEX}, ALTER COLUMN SET STATISTICS / SET STORAGE / SET COMPRESSION / SET|DROP EXPRESSION / ADD|SET|DROP GENERATED, OF type / NOT OF, SET ACCESS METHOD heap, SET TABLESPACE, SET LOGGED/UNLOGGED, CLUSTER ON / SET WITHOUT CLUSTER, SET/RESET (reloptions) on tables and indexes, ALTER INDEX … ALTER COLUMN n SET STATISTICS. Catalog rows identical to stock; rewrites where stock rewrites. (ENABLE/FORCE ROW LEVEL SECURITY → RLS task; ENABLE/DISABLE RULE → P1-74.)
+- done when: those statements in alter_table.sql/constraints.sql/foreign_key.sql match stock.
+
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
 - deps: P1-8
