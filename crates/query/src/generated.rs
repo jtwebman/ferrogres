@@ -16,6 +16,7 @@ use crate::nodes::*;
 use catalog::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
 use parser::ast::{self, ConstrType};
+use std::collections::BTreeSet;
 use storage::Oid;
 
 /// `FirstUnpinnedObjectId`.
@@ -362,6 +363,14 @@ pub(crate) fn with_collation(e: Expr, attcollation: Oid) -> Expr {
 }
 
 /// `expand_generated_columns_in_query` over the whole tree of `q`.
+///
+/// Stock expands in the planner (prepjointree.c
+/// `expand_virtual_generated_columns`) and wraps an expansion read above
+/// an outer join that nulls its table in a PlaceHolderVar evaluated at the
+/// table's scan, unless NULL input makes it NULL anyway
+/// (`pullup_replace_vars_callback`). Here such a reference stays a Var of
+/// the VIRTUAL column and the planner computes that column at the scan
+/// (`Planner::virtual_scan`), so the outer join's NULL row nulls it too.
 pub(crate) fn expand_virtual(cat: &CatalogSnapshot, q: &mut Query) {
     if !cat.rows.attribute.iter().any(|a| a.attgenerated == b'v') {
         return;
@@ -369,8 +378,28 @@ pub(crate) fn expand_virtual(cat: &CatalogSnapshot, q: &mut Query) {
     expand_query(cat, q, &mut Vec::new());
 }
 
-fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Virt>) {
-    stack.push(virt_of(cat, q));
+/// One query level: its tables' VIRTUAL columns, and the range table
+/// entries nulled by an outer join where the walk is.
+struct Level {
+    virt: Virt,
+    nulled: BTreeSet<usize>,
+}
+
+fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Level>) {
+    let mut nulled = BTreeSet::new();
+    for n in &q.jointree.fromlist {
+        crate::plan::nullable(n, &mut nulled);
+    }
+    stack.push(Level {
+        virt: virt_of(cat, q),
+        nulled,
+    });
+    // A join's quals see only the outer joins below it.
+    let mut from = std::mem::take(&mut q.jointree.fromlist);
+    for n in &mut from {
+        expand_join(cat, n, stack);
+    }
+    q.jointree.fromlist = from;
     for e in q.exprs_mut() {
         expand_expr(cat, e, stack);
     }
@@ -395,13 +424,35 @@ fn expand_query(cat: &CatalogSnapshot, q: &mut Query, stack: &mut Vec<Virt>) {
     stack.pop();
 }
 
-fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Virt>) {
+fn expand_join(cat: &CatalogSnapshot, n: &mut JoinNode, stack: &mut Vec<Level>) {
+    let JoinNode::Join(j) = n else { return };
+    expand_join(cat, &mut j.larg, stack);
+    expand_join(cat, &mut j.rarg, stack);
+    if let Some(e) = &mut j.quals {
+        let mut below = BTreeSet::new();
+        crate::plan::nullable(&j.larg, &mut below);
+        crate::plan::nullable(&j.rarg, &mut below);
+        let top = stack.len() - 1;
+        let saved = std::mem::replace(&mut stack[top].nulled, below);
+        expand_expr(cat, e, stack);
+        stack[top].nulled = saved;
+    }
+}
+
+fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Level>) {
     if let Expr::Var(v) = e
         && v.varattno > 0
         && (v.varlevelsup as usize) < stack.len()
-        && let Some(Some(cols)) = stack[stack.len() - 1 - v.varlevelsup as usize].get(v.varno - 1)
+        && let lvl = &stack[stack.len() - 1 - v.varlevelsup as usize]
+        && let Some(Some(cols)) = lvl.virt.get(v.varno - 1)
         && let Some((_, t)) = cols.iter().find(|c| c.0 == v.varattno)
     {
+        // Nulled, and not strict in the table's columns: left for the scan.
+        if lvl.nulled.contains(&v.varno)
+            && (t.vars().is_empty() || crate::inline::has_nonstrict(cat, t))
+        {
+            return;
+        }
         let mut r = t.clone();
         retarget(&mut r, v.varno, v.varlevelsup);
         *e = r;
@@ -415,7 +466,7 @@ fn expand_expr(cat: &CatalogSnapshot, e: &mut Expr, stack: &mut Vec<Virt>) {
     }
 }
 
-fn retarget(e: &mut Expr, varno: usize, levels: u32) {
+pub(crate) fn retarget(e: &mut Expr, varno: usize, levels: u32) {
     if let Expr::Var(v) = e {
         v.varno = varno;
         v.varlevelsup = levels;
@@ -436,8 +487,12 @@ pub(crate) fn expand_in_expr_at(cat: &CatalogSnapshot, relid: Oid, e: &mut Expr,
     let Some(cols) = virtual_columns(cat, relid) else {
         return;
     };
-    let mut level: Virt = vec![None; rt_index - 1];
-    level.push(Some(cols));
+    let mut virt: Virt = vec![None; rt_index - 1];
+    virt.push(Some(cols));
+    let level = Level {
+        virt,
+        nulled: BTreeSet::new(),
+    };
     expand_expr(cat, e, &mut vec![level]);
 }
 

@@ -142,7 +142,7 @@ pub(crate) fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
 }
 
 /// `contain_nonstrict_functions`.
-fn has_nonstrict(cat: &CatalogSnapshot, e: &Expr) -> bool {
+pub(crate) fn has_nonstrict(cat: &CatalogSnapshot, e: &Expr) -> bool {
     let strict = |f: Oid| cat.proc(f).is_some_and(|p| p.proisstrict);
     let mut found = false;
     walk_expr(e, 0, &mut |e, _| {

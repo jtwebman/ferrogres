@@ -207,6 +207,17 @@ impl<'a> Ex<'a> {
             && let Some(c) = out_col(child, a - 1, level.unwrap_or(lvl))
         {
             return Def::Expr(c);
+        } else if let Some(Plan::Append { children, cols, .. }) = find(
+            ctx,
+            &|p| matches!(p, Plan::Append { apprelid, cols, .. } if *apprelid == varno && cols.contains(&attno)),
+        ) && let [child] = children.as_slice()
+            && let Some(i) = cols.iter().position(|&c| c == attno)
+            && let Some(c) = out_col(child, i, lvl)
+            && !matches!(&*c.expr, Expr::Var(_))
+        {
+            // A VIRTUAL column computed at its scan (`virtual_scan`):
+            // stock's PlaceHolderVar, shown as its expression.
+            return Def::Expr(c);
         }
         Def::Rte(lvl, varno)
     }
