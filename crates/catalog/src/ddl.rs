@@ -1012,6 +1012,12 @@ impl CatalogSnapshot {
         rows.typ
             .push(w.insert_row(type_vals(&rowtype, &common(def.owner)))?);
         if composite {
+            // TypeCreate: the type depends on its schema (the class on the type)
+            w.depend(
+                (PG_TYPE, type_oid, 0),
+                (PG_NAMESPACE, def.namespace, 0),
+                b'n',
+            )?;
             w.depend((PG_CLASS, relid, 0), (PG_TYPE, type_oid, 0), b'i')?;
         } else {
             w.depend((PG_TYPE, type_oid, 0), (PG_CLASS, relid, 0), b'i')?;
