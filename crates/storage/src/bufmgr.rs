@@ -127,6 +127,17 @@ impl Pool {
         Ok(p)
     }
 
+    /// Whether a block was changed under the current guard and not logged
+    /// since.
+    pub fn has_unlogged(&self, rel: RelFileLocator, fork: Fork, blk: u32) -> bool {
+        let tag = (rel, fork, blk);
+        match (self.touched.get(&tag), self.pages.get(&tag)) {
+            (Some(Some(before)), Some(p)) => before[..] != p[..],
+            (Some(None), Some(p)) => !page::is_new(&p[..]),
+            _ => false,
+        }
+    }
+
     /// `RelationNeedsWAL` for a relation's files: not temporary, and not
     /// unlogged (an unlogged relation has an init fork, which is logged).
     pub fn needs_wal(&mut self, smgr: &Smgr, rel: RelFileLocator, fork: Fork) -> bool {

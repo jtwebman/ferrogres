@@ -216,6 +216,7 @@ impl<'a> BtScan<'a> {
                 pool: &mut pool,
                 c: &self.c,
                 ix: &self.ix,
+                xid: 0,
             };
             r.search(&key)?
         };
