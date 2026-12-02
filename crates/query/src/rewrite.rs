@@ -1061,7 +1061,12 @@ fn rewrite_target_view(
             .collect(),
         _ => Vec::new(),
     };
-    for (attno, _) in &assigned {
+    let conflict_set: Vec<i16> = (q.on_conflict.iter())
+        .filter(|oc| oc.action == OnConflictKind::Update)
+        .flat_map(|oc| oc.set.iter().map(|s| s.0))
+        .collect();
+    for attno in assigned.iter().map(|a| a.0).chain(conflict_set.iter().copied()) {
+        let attno = &attno;
         if let Err(why) = base_col(*attno) {
             let col = vcols[*attno as usize - 1].resname.as_deref().unwrap_or("");
             return Err(if q.command_type == CmdType::Insert {
@@ -1095,6 +1100,47 @@ fn rewrite_target_view(
         })
     };
     map_query_vars(q, 0, &mut subst);
+    // INSERT ... ON CONFLICT: EXCLUDED becomes the base relation's, its
+    // columns the view's expressions over it.
+    if let Some(excl) = q.on_conflict.as_ref().map(|oc| oc.excl_rel_index)
+        && excl > 0
+    {
+        let base_kind = q.rtable[new - 1].kind.clone();
+        q.rtable[excl - 1].kind = base_kind;
+        q.rtable[excl - 1].eref.colnames = q.rtable[new - 1].eref.colnames.clone();
+        if let RteKind::Relation { inh, .. } = &mut q.rtable[excl - 1].kind {
+            *inh = false;
+        }
+        let mut subst_excl = |v: &Var, d: u32| -> Option<Expr> {
+            if v.varno != excl || v.varlevelsup != d {
+                return None;
+            }
+            Some(match exprs.get((v.varattno as usize).wrapping_sub(1)) {
+                Some(e) if v.varattno > 0 => {
+                    let mut e = e.clone();
+                    map_vars(&mut e, 0, &mut |x, dd| {
+                        (x.varno == new && x.varlevelsup == dd).then(|| {
+                            Expr::Var(Var {
+                                varno: excl,
+                                ..x.clone()
+                            })
+                        })
+                    });
+                    level_copy(&e, d)
+                }
+                _ => Expr::Var(Var {
+                    varno: excl,
+                    ..v.clone()
+                }),
+            })
+        };
+        map_query_vars(q, 0, &mut subst_excl);
+    }
+    if let Some(oc) = &mut q.on_conflict {
+        for s in &mut oc.set {
+            s.0 = base_col(s.0).unwrap_or(s.0);
+        }
+    }
     let assigned: Vec<(i16, Expr)> = (assigned.into_iter())
         .map(|(a, mut e)| {
             map_vars(&mut e, 0, &mut subst);
@@ -1235,7 +1281,10 @@ fn rewrite_target_view(
     q.target_list = tl;
     q.result_relation = new;
     // WITH CHECK OPTION (this view's, or a CASCADED one of a view above),
-    // checked innermost first.
+    // checked innermost first. INSERT ... ON CONFLICT DO SELECT/UPDATE also
+    // gets the view's quals as a check on the existing row, view option or
+    // not (rewriteTargetView: WCO_VIEW_CONFLICT_CHECK, prepended first so a
+    // real check option stays at the head).
     if matches!(q.command_type, CmdType::Insert | CmdType::Update) {
         let opt = |o: &str| {
             cat.rel(view)
@@ -1248,16 +1297,33 @@ fn rewrite_target_view(
             has_wco = true;
             cascaded = true;
         }
+        let do_conflict_check = q.on_conflict.as_ref().is_some_and(|oc| {
+            matches!(oc.action, OnConflictKind::Update | OnConflictKind::Select)
+        });
         let vqual = vq.jointree.quals.as_ref().map(to_new);
-        if has_wco && (cascaded || vqual.is_some()) {
-            q.with_check_options.insert(
-                0,
-                WithCheckOption {
-                    relname: vname.clone(),
-                    qual: vqual,
-                    cascaded,
-                },
-            );
+        if (has_wco || do_conflict_check) && (cascaded || vqual.is_some()) {
+            if do_conflict_check && vqual.is_some() {
+                q.with_check_options.insert(
+                    0,
+                    WithCheckOption {
+                        relname: vname.clone(),
+                        qual: vqual.clone(),
+                        cascaded: false,
+                        conflict: true,
+                    },
+                );
+            }
+            if has_wco {
+                q.with_check_options.insert(
+                    0,
+                    WithCheckOption {
+                        relname: vname.clone(),
+                        qual: vqual,
+                        cascaded,
+                        conflict: false,
+                    },
+                );
+            }
         }
     }
     // The view's own entry stays (Vars no longer point at it) but isn't
