@@ -292,7 +292,7 @@ pub struct Transaction {
     /// a stock build with lz4).
     toast_compression: Cell<u8>,
     /// `xactStartTimestamp`: microseconds since 2000-01-01 (a timestamptz).
-    start_time: i64,
+    start_time: Cell<i64>,
 }
 
 /// One level of a transaction (`TransactionStateData`'s xid parts).
@@ -343,7 +343,7 @@ impl Transaction {
             pending_deletes: RefCell::default(),
             done: Cell::new(false),
             toast_compression: Cell::new(b'l'),
-            start_time,
+            start_time: Cell::new(start_time),
         }
     }
 
@@ -359,7 +359,7 @@ impl Transaction {
 
     /// `GetCurrentTransactionStartTimestamp`: a timestamptz.
     pub fn start_timestamp(&self) -> i64 {
-        self.start_time
+        self.start_time.get()
     }
 
     pub fn cluster(&self) -> &Arc<Cluster> {
@@ -750,6 +750,24 @@ impl Transaction {
             }
         }
         Ok(())
+    }
+
+    /// A procedure's COMMIT or ROLLBACK (`SPI_commit`/`SPI_rollback`): end
+    /// the transaction and start the next one in place, so borrowers of
+    /// this object carry on in the new transaction.
+    pub fn restart(&self, commit: bool, start_time: i64) -> Result<()> {
+        let r = self.finish(commit);
+        *self.levels.borrow_mut() = vec![Level {
+            subid: 1,
+            ..Level::default()
+        }];
+        self.last_subid.set(1);
+        self.cid.set(FIRST_COMMAND_ID);
+        self.cid_used.set(false);
+        *self.combos.borrow_mut() = Combos::default();
+        self.done.set(false);
+        self.start_time.set(start_time);
+        r
     }
 
     /// `CommitTransaction`. Not durable until `Cluster::shutdown` (no WAL).

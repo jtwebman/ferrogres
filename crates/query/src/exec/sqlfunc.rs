@@ -368,6 +368,9 @@ pub struct SqlFnCall {
     pub strict: bool,
     pub args: Vec<ExprState>,
     pub argtypes: Vec<Oid>,
+    /// A procedure called by a top-level CALL (or one non-atomic code
+    /// CALLs): it may end transactions.
+    pub nonatomic: bool,
     body: OnceCell<Rc<Body>>,
 }
 
@@ -387,6 +390,7 @@ impl SqlFnCall {
             strict,
             args,
             argtypes,
+            nonatomic: false,
             body: OnceCell::new(),
         }
     }
@@ -571,6 +575,7 @@ impl SqlFnCall {
             rettype: self.rettype,
             inputcollid: self.inputcollid,
             argtypes: &self.argtypes,
+            nonatomic: self.nonatomic,
         };
         h.call(cx, &f, vals, all)
     }

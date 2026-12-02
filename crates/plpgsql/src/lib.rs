@@ -103,6 +103,7 @@ impl ProcLanguage for Plpgsql {
             ));
         };
         let func = compiled(&spi, cat, p, f, false)?;
+        spi.nonatomic.set(f.nonatomic);
         exec::exec_function(&func, spi, args, set)
     }
 
@@ -124,6 +125,7 @@ impl ProcLanguage for Plpgsql {
 
     fn inline(&self, ctx: &QueryCtx, sql: &str, source: &str) -> Result<()> {
         let spi = Spi::from_ctx(ctx);
+        spi.nonatomic.set(ctx.session.nonatomic.get());
         let check = guc_bool(ctx.guc, "check_function_bodies", true);
         let opts = comp::Options::from_guc(ctx.guc);
         let func = comp::compile_inline(
@@ -160,6 +162,7 @@ impl ProcLanguage for Plpgsql {
             rettype: comp::TRIGGER,
             inputcollid: 0,
             argtypes: &[t.rel.oid],
+            nonatomic: false,
         };
         let func = compiled(&spi, cat, p, &call, true)?;
         exec::exec_trigger(&func, spi, t)
@@ -188,7 +191,7 @@ fn compiled(
     let opts = comp::Options::from_guc(spi.env.guc);
     let func = Rc::new(comp::compile(
         cat,
-        spi.sp,
+        spi.sp(),
         p,
         (!trigger).then_some(f),
         None,

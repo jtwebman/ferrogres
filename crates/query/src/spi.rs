@@ -69,6 +69,8 @@ pub struct FnCall<'a> {
     pub inputcollid: Oid,
     /// The actual argument types.
     pub argtypes: &'a [Oid],
+    /// A procedure that may end transactions (`!atomic`).
+    pub nonatomic: bool,
 }
 
 /// The handler for `prolang`, if it is a language the session has one for.
@@ -192,19 +194,25 @@ pub struct SubXact {
 /// A connection to the executor for procedural code (`SPI_connect`).
 pub struct Spi<'a> {
     pub xact: &'a Transaction,
-    pub xact_snapshot: bool,
+    pub xact_snapshot: Cell<bool>,
     /// `transaction_read_only`.
     pub read_only: bool,
     /// The caller isn't volatile: no CommandCounterIncrement or new
     /// snapshots, and no writes.
     pub readonly_func: bool,
-    pub sp: &'a SearchPath,
+    sp: Cell<&'a SearchPath>,
     pub cfg: OutputConfig,
     pub dt: &'a types::DateTimeConfig,
     pub env: Env<'a>,
     pub cancel: &'a AtomicBool,
     snapshot: RefCell<Snapshot>,
     fresh: Cell<bool>,
+    /// The caller may end transactions (`_SPI_current->atomic` is false):
+    /// a CALL or DO it runs may too.
+    pub nonatomic: Cell<bool>,
+    /// A snapshot was taken in this transaction (`FirstSnapshotSet`);
+    /// false after a procedure's COMMIT until its next query.
+    snapshot_set: Cell<bool>,
 }
 
 impl<'a> Spi<'a> {
@@ -212,16 +220,18 @@ impl<'a> Spi<'a> {
     pub fn from_exec(cx: &ExecCx<'a>, readonly_func: bool) -> Option<Spi<'a>> {
         Some(Spi {
             xact: cx.xact,
-            xact_snapshot: cx.xact_snapshot,
+            xact_snapshot: Cell::new(cx.xact_snapshot),
             read_only: cx.read_only,
             readonly_func,
-            sp: cx.io.sp,
+            sp: Cell::new(cx.io.sp),
             cfg: cx.io.cfg,
             dt: cx.io.dt,
             env: cx.io.env?,
             cancel: cx.cancel,
             snapshot: RefCell::new(cx.snapshot.clone()),
             fresh: Cell::new(false),
+            nonatomic: Cell::new(false),
+            snapshot_set: Cell::new(true),
         })
     }
 
@@ -233,16 +243,18 @@ impl<'a> Spi<'a> {
         snap.curcid = env.xact.command_id(false);
         Some(Spi {
             xact: env.xact,
-            xact_snapshot: false,
+            xact_snapshot: Cell::new(false),
             read_only: env.read_only,
             readonly_func: true,
-            sp: io.sp,
+            sp: Cell::new(io.sp),
             cfg: io.cfg,
             dt: io.dt,
             env,
             cancel: env.cancel,
             snapshot: RefCell::new(snap),
             fresh: Cell::new(false),
+            nonatomic: Cell::new(false),
+            snapshot_set: Cell::new(true),
         })
     }
 
@@ -250,10 +262,10 @@ impl<'a> Spi<'a> {
     pub fn from_ctx(ctx: &QueryCtx<'a>) -> Spi<'a> {
         Spi {
             xact: ctx.xact,
-            xact_snapshot: ctx.xact_snapshot,
+            xact_snapshot: Cell::new(ctx.xact_snapshot),
             read_only: ctx.read_only,
             readonly_func: false,
-            sp: ctx.search_path,
+            sp: Cell::new(ctx.search_path),
             cfg: ctx.output,
             dt: ctx.dt,
             env: Env {
@@ -268,7 +280,50 @@ impl<'a> Spi<'a> {
             cancel: ctx.cancel,
             snapshot: RefCell::new(ctx.snapshot.clone()),
             fresh: Cell::new(false),
+            nonatomic: Cell::new(false),
+            snapshot_set: Cell::new(true),
         }
+    }
+
+    /// The search path now in force.
+    pub fn sp(&self) -> &'a SearchPath {
+        self.sp.get()
+    }
+
+    /// Pick up settings procedural code may have changed (SET, a
+    /// transaction or subtransaction rolling back): the search path and
+    /// the isolation level.
+    pub fn refresh_settings(&self) {
+        let s = self.session();
+        let (setting, iso) = {
+            let g = self.env.guc.guc();
+            (
+                g.get("search_path").unwrap_or_default(),
+                g.get("transaction_isolation"),
+            )
+        };
+        self.xact_snapshot.set(matches!(
+            iso.as_deref(),
+            Some("repeatable read" | "serializable")
+        ));
+        let Ok(cat) = self.catalog() else { return };
+        let temp = s.temp_namespace(self.xact);
+        let Ok(sp) = cat.search_path(&setting, self.env.role, temp) else {
+            return;
+        };
+        if sp == *self.sp.get() {
+            return;
+        }
+        let mut known = s.sp_intern.borrow_mut();
+        let r = match known.iter().find(|k| ***k == sp) {
+            Some(k) => *k,
+            None => {
+                let k: &'static SearchPath = Box::leak(Box::new(sp));
+                known.push(k);
+                k
+            }
+        };
+        self.sp.set(r);
     }
 
     pub fn session(&self) -> &'a Session {
@@ -288,7 +343,7 @@ impl<'a> Spi<'a> {
     pub fn io<'c>(&'c self, cat: &'c CatalogSnapshot) -> IoCx<'c> {
         IoCx {
             cat,
-            sp: self.sp,
+            sp: self.sp(),
             cfg: self.cfg,
             dt: self.dt,
             env: Some(self.env),
@@ -322,7 +377,78 @@ impl<'a> Spi<'a> {
         self.env.guc.guc().end_nest_level(false, sub.guc_level);
         *s.catalog.borrow_mut() = sub.catalog;
         s.catalog_changed.set(sub.catalog_changed);
-        self.xact.abort_sub()
+        let r = self.xact.abort_sub();
+        self.refresh_settings();
+        r
+    }
+
+    /// `SPI_commit`/`SPI_rollback` (and the `_and_chain` forms): end the
+    /// transaction and start the next one. The caller has checked that
+    /// this is allowed (non-atomic, no subtransaction open).
+    pub fn end_transaction(&self, commit: bool, chain: bool) -> Result<()> {
+        let s = self.session();
+        let Some(end) = &s.xact_end else {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "transaction control needs a server"
+            ));
+        };
+        if commit && s.has_on_commit() {
+            // PreCommit: deferred triggers, holdable cursors, ON COMMIT.
+            if let Some(c) = self.with_ctx(crate::utility::pre_commit)? {
+                s.set_catalog(Arc::new(c));
+            }
+        }
+        const CHARS: [&str; 3] = [
+            "transaction_isolation",
+            "transaction_read_only",
+            "transaction_deferrable",
+        ];
+        let gc = self.env.guc;
+        let saved = CHARS.map(|n| gc.guc().get(n).unwrap_or_default());
+        gc.guc().end_nest_level(commit, 1);
+        let ours = s.catalog.borrow().clone();
+        let base = s.catalog_base.borrow().clone();
+        let ddl = match (base, ours) {
+            (Some(b), Some(o)) if commit && !Arc::ptr_eq(&b, &o) => Some((b, o)),
+            _ => None,
+        };
+        let latest = end.end(self.xact, commit, ddl, types::datetime::current_timestamp());
+        // The next transaction: AND CHAIN keeps the characteristics.
+        {
+            let mut g = gc.guc();
+            g.start_transaction();
+            for (n, v) in CHARS.iter().zip(saved) {
+                let v = if chain {
+                    Some(v)
+                } else {
+                    g.get(&format!("default_{n}"))
+                };
+                let _ = g.set(
+                    n,
+                    v.as_deref(),
+                    guc::Context::Suset,
+                    guc::Source::Session,
+                    guc::Action::Set,
+                );
+            }
+            let lz4 = g
+                .get("default_toast_compression")
+                .is_none_or(|v| v != "pglz");
+            self.xact
+                .set_default_toast_compression(if lz4 { b'l' } else { b'p' });
+        }
+        let latest = latest?;
+        s.catalog_changed.set(false);
+        *s.catalog.borrow_mut() = Some(latest.clone());
+        *s.catalog_base.borrow_mut() = Some(latest);
+        s.xact_gen.set(s.xact_gen.get() + 1);
+        s.xact_restarts.set(s.xact_restarts.get() + 1);
+        self.fresh.set(false);
+        self.snapshot_set.set(false);
+        self.refresh_settings();
+        *self.snapshot.borrow_mut() = self.xact.snapshot();
+        Ok(())
     }
 
     /// Queue a notice (RAISE) to go to the client.
@@ -331,7 +457,7 @@ impl<'a> Spi<'a> {
     }
 
     pub fn format_type(&self, cat: &CatalogSnapshot, t: Oid) -> String {
-        format_type_be(cat, self.sp, t)
+        format_type_be(cat, self.sp(), t)
     }
 
     /// `SPI_prepare_extended`: parse `sql` in `mode` and analyze and plan
@@ -366,7 +492,7 @@ impl<'a> Spi<'a> {
     ) -> Result<SpiStmt> {
         let cx = Cx {
             cat,
-            sp: self.sp,
+            sp: self.sp(),
             dt: self.dt,
             sql,
             params: hooks,
@@ -399,7 +525,7 @@ impl<'a> Spi<'a> {
             .extend(cx.take_warnings());
         let mut query = analyzed?;
         crate::analyze::collate::assign_query_collations(cat, &mut query);
-        crate::rewrite::rewrite(cat, self.sp, self.dt, &mut query)?;
+        crate::rewrite::rewrite(cat, self.sp(), self.dt, &mut query)?;
         let planned = crate::plan::plan(cat, &query)?;
         let tl = match query.command_type {
             CmdType::Select => Some(&query.target_list),
@@ -430,10 +556,11 @@ impl<'a> Spi<'a> {
         if !self.readonly_func {
             self.xact.command_counter_increment()?;
             let mut snap = self.snapshot.borrow_mut();
-            if !self.fresh.get() && !self.xact_snapshot {
+            if !self.fresh.get() && !self.xact_snapshot.get() {
                 *snap = self.xact.snapshot();
             }
             self.fresh.set(true);
+            self.snapshot_set.set(true);
             snap.curcid = self.xact.command_id(false);
         }
         Ok(self.snapshot.borrow().clone())
@@ -476,8 +603,10 @@ impl<'a> Spi<'a> {
             } => (query, planned, columns),
             SpiStmt::Utility(raw) => return self.utility(cat, sql, raw),
             SpiStmt::Call { func, columns, .. } => {
-                let (row, notices) =
-                    self.with_ctx(|ctx| crate::funccmds::run_call(ctx, func, params))?;
+                let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
+                let r = self.with_ctx(|ctx| crate::funccmds::run_call(ctx, func, params));
+                self.session().nonatomic.set(nonatomic);
+                let (row, notices) = r?;
                 self.session().notices.borrow_mut().extend(notices);
                 let columns = columns.clone().unwrap_or_default();
                 let rows: Vec<Row> = if columns.is_empty() {
@@ -514,7 +643,7 @@ impl<'a> Spi<'a> {
             self.cancel,
             planned,
         );
-        cx.xact_snapshot = self.xact_snapshot;
+        cx.xact_snapshot = self.xact_snapshot.get();
         cx.read_only = self.read_only;
         cx.ext_params = params.to_vec();
         let kind = match query.command_type {
@@ -566,16 +695,27 @@ impl<'a> Spi<'a> {
     /// Run `f` as a top-level statement of the session (next snapshot).
     fn with_ctx<R>(&self, f: impl FnOnce(&QueryCtx) -> Result<R>) -> Result<R> {
         let snap = self.next_snapshot()?;
+        self.ctx_with(&snap, f)
+    }
+
+    /// Like [`Self::with_ctx`] for statements that need no snapshot
+    /// (SET, SHOW).
+    fn with_ctx_nosnap<R>(&self, f: impl FnOnce(&QueryCtx) -> Result<R>) -> Result<R> {
+        let snap = self.snapshot.borrow().clone();
+        self.ctx_with(&snap, f)
+    }
+
+    fn ctx_with<R>(&self, snap: &Snapshot, f: impl FnOnce(&QueryCtx) -> Result<R>) -> Result<R> {
         let cat = self.catalog()?;
         let ctx = QueryCtx {
             xact: self.xact,
-            snapshot: &snap,
-            xact_snapshot: self.xact_snapshot,
+            snapshot: snap,
+            xact_snapshot: self.xact_snapshot.get(),
             read_only: self.read_only,
             role: self.env.role,
             superuser: self.env.superuser,
             catalog: &cat,
-            search_path: self.sp,
+            search_path: self.sp(),
             output: self.cfg,
             cancel: self.cancel,
             guc: self.env.guc,
@@ -586,6 +726,45 @@ impl<'a> Spi<'a> {
     }
 
     fn utility(&self, cat: &CatalogSnapshot, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
+        match &raw.stmt {
+            Stmt::VariableSet(v) => {
+                self.with_ctx_nosnap(|ctx| crate::varcmds::set(ctx, v, self.snapshot_set.get()))?;
+                self.refresh_settings();
+                return Ok(SpiResult {
+                    kind: SpiKind::Utility,
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    processed: 0,
+                });
+            }
+            Stmt::VariableShow(v) => {
+                let (cols, rows) =
+                    self.with_ctx_nosnap(|ctx| crate::varcmds::show(ctx, &v.name))?;
+                let columns: Vec<SpiColumn> = cols
+                    .into_iter()
+                    .map(|name| SpiColumn {
+                        name,
+                        typ: 25,
+                        typmod: -1,
+                    })
+                    .collect();
+                let rows = rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|t| Some(Datum::from_bytes(types::textin(&t))))
+                            .collect()
+                    })
+                    .collect::<Vec<Row>>();
+                return Ok(SpiResult {
+                    kind: SpiKind::Select,
+                    processed: rows.len() as u64,
+                    columns,
+                    rows,
+                });
+            }
+            _ => {}
+        }
         if !crate::utility::handles_utility(&raw.stmt) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -606,7 +785,10 @@ impl<'a> Spi<'a> {
                 crate::funccmds::tag(&raw.stmt)
             ));
         }
-        let r = self.with_ctx(|ctx| crate::utility::utility(sql, &raw.stmt, ctx))?;
+        let nonatomic = self.session().nonatomic.replace(self.nonatomic.get());
+        let r = self.with_ctx(|ctx| crate::utility::utility(sql, &raw.stmt, ctx));
+        self.session().nonatomic.set(nonatomic);
+        let r = r?;
         self.session().notices.borrow_mut().extend(r.notices);
         if let Some(c) = r.catalog {
             self.session().set_catalog(Arc::new(c));
@@ -657,7 +839,7 @@ impl<'a> Spi<'a> {
     ) -> Result<Option<ExprState>> {
         let cx = Cx {
             cat,
-            sp: self.sp,
+            sp: self.sp(),
             dt: self.dt,
             sql: "",
             params: None,

@@ -324,6 +324,11 @@ fn run<S: Read + Write>(
     let _proc = ProcSlot(shared, proc);
     let mut query = query::Session::new(pid);
     query.proc_number = proc;
+    query.xact_end = Some(Box::new(crate::EndHook {
+        catalogs: shared.catalogs.clone(),
+        db: db.oid,
+        dbname: database.clone(),
+    }));
     let mut sess = Session {
         pid,
         superuser,

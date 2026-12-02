@@ -111,12 +111,20 @@ struct Estate<'f, 'a> {
     opts: crate::comp::Options,
     /// The USING values of the last EXECUTE (`format_preparedparamsdata`).
     dyn_params: Vec<(Option<Datum>, Oid)>,
+    /// `estate->atomic`: false only for a top-level CALL or DO (and what
+    /// they call), which may COMMIT and ROLLBACK.
+    atomic: bool,
+    /// The error being passed up gets no SQL statement context line.
+    skip_spi_ctx: bool,
+    /// How many FOR loops over a DML statement's RETURNING rows run.
+    dml_loops: u32,
 }
 
 impl<'f, 'a> Estate<'f, 'a> {
     fn new(func: &'f Function, spi: Spi<'a>) -> Result<Self> {
         let cat = spi.catalog()?;
         let opts = crate::comp::Options::from_guc(spi.env.guc);
+        let atomic = !spi.nonatomic.get();
         Ok(Estate {
             func,
             spi,
@@ -139,6 +147,9 @@ impl<'f, 'a> Estate<'f, 'a> {
             unnamed_bound: Vec::new(),
             opts,
             dyn_params: Vec::new(),
+            atomic,
+            skip_spi_ctx: false,
+            dml_loops: 0,
         })
     }
 }
@@ -287,8 +298,9 @@ impl<'f, 'a> Estate<'f, 'a> {
         if let Ok(c) = self.spi.catalog() {
             self.cat = c;
         }
+        let skip = std::mem::take(&mut self.skip_spi_ctx);
         r.map_err(|e| {
-            if spi_ctx {
+            if spi_ctx && !skip {
                 spi_error(e, mode, query)
             } else {
                 e
@@ -508,7 +520,7 @@ impl<'f, 'a> Estate<'f, 'a> {
             if g.typ != want.typ || (g.typmod != want.typmod && want.typmod >= 0) {
                 let cx = Cx {
                     cat: &self.cat,
-                    sp: self.spi.sp,
+                    sp: self.spi.sp(),
                     dt: self.spi.dt,
                     sql: "",
                     params: None,
@@ -906,6 +918,14 @@ impl<'f, 'a> Estate<'f, 'a> {
         let e = &self.func.exprs[id];
         let (mode, q) = (e.mode, e.query.clone());
         let p = self.spi_call(mode, &q, true, |s| s.plan(id))?;
+        if p.plan.stmts.iter().any(|st| {
+            matches!(st, query::spi::SpiStmt::Utility(raw) if matches!(raw.stmt, ast::Stmt::Transaction(_)))
+        }) {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "unsupported transaction command in PL/pgSQL"
+            ));
+        }
         let params = self.param_values(&p)?;
         // A simple expression already being evaluated up the stack
         // (recursion) runs through SPI (exec_eval_simple_expr).
@@ -1136,7 +1156,11 @@ impl<'f, 'a> Estate<'f, 'a> {
                         )
                     }));
                 }
-                self.for_query(label.as_deref(), *var, r.columns, r.rows, body)?
+                let dml = r.kind != SpiKind::Select;
+                self.dml_loops += u32::from(dml);
+                let rc = self.for_query(label.as_deref(), *var, r.columns, r.rows, body);
+                self.dml_loops -= u32::from(dml);
+                rc?
             }
             StmtKind::DynForS {
                 label,
@@ -1291,15 +1315,47 @@ impl<'f, 'a> Estate<'f, 'a> {
                 }
                 Rc_::Ok
             }
-            StmtKind::Commit { .. } | StmtKind::Rollback { .. } => {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "transaction control in PL/pgSQL is not supported yet"
-                ));
+            StmtKind::Commit { chain } | StmtKind::Rollback { chain } => {
+                self.exec_end_xact(matches!(&s.kind, StmtKind::Commit { .. }), *chain)?;
+                Rc_::Ok
             }
         };
         self.err_stmt = save;
         Ok(rc)
+    }
+
+    /// `exec_stmt_commit` / `exec_stmt_rollback`: `SPI_commit` and friends.
+    fn exec_end_xact(&mut self, commit: bool, chain: bool) -> Result<()> {
+        // matches src/backend/executor/spi.c _SPI_commit
+        if self.atomic {
+            return Err(error!(
+                sqlstate::INVALID_TRANSACTION_TERMINATION,
+                "invalid transaction termination"
+            ));
+        }
+        if self.spi.xact.nest_level() > 0 {
+            return Err(if commit {
+                error!(
+                    sqlstate::INVALID_TRANSACTION_TERMINATION,
+                    "cannot commit while a subtransaction is active"
+                )
+            } else {
+                error!(
+                    sqlstate::INVALID_TRANSACTION_TERMINATION,
+                    "cannot roll back while a subtransaction is active"
+                )
+            });
+        }
+        // HoldPinnedPortals
+        if self.dml_loops > 0 {
+            return Err(error!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot perform transaction commands inside a cursor loop that is not read-only"
+            ));
+        }
+        self.spi.end_transaction(commit, chain)?;
+        self.cat = self.spi.catalog()?;
+        Ok(())
     }
 
     /// `LOOP_RC_PROCESSING`: `Some(rc)` ends the loop with `rc`.
@@ -2211,19 +2267,35 @@ impl<'f, 'a> Estate<'f, 'a> {
         }
         self.dyn_params = vals.iter().cloned().zip(types.iter().copied()).collect();
         let hooks = FixedParams { types };
-        self.spi_call(RawParseMode::Default, &sql, true, |s| {
-            let plan = s.spi.prepare(&sql, RawParseMode::Default, Some(&hooks))?;
+        // EXECUTE doesn't allow transaction control in what it runs.
+        let nonatomic = self.spi.nonatomic.replace(false);
+        let r = self.dynamic_run(&sql, &hooks, &vals, limit, must_return_tuples);
+        self.spi.nonatomic.set(nonatomic);
+        r
+    }
+
+    fn dynamic_run(
+        &mut self,
+        sql: &str,
+        hooks: &FixedParams,
+        vals: &[Option<Datum>],
+        limit: u64,
+        must_return_tuples: bool,
+    ) -> Result<SpiResult> {
+        self.spi_call(RawParseMode::Default, sql, true, |s| {
+            let plan = s.spi.prepare(sql, RawParseMode::Default, Some(hooks))?;
             for st in &plan.stmts {
                 if let query::spi::SpiStmt::Utility(raw) = st
                     && matches!(raw.stmt, ast::Stmt::Transaction(_))
                 {
+                    s.skip_spi_ctx = true;
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
                         "EXECUTE of transaction commands is not implemented"
                     ));
                 }
                 if let query::spi::SpiStmt::Planned { .. } = st
-                    && is_select_into(&sql)
+                    && is_select_into(sql)
                 {
                     return Err(error!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -2242,7 +2314,7 @@ impl<'f, 'a> Estate<'f, 'a> {
                     command_tag(&plan)
                 ));
             }
-            s.spi.execute(&plan, &vals, limit)
+            s.spi.execute(&plan, vals, limit)
         })
     }
 

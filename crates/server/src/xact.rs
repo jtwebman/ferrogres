@@ -244,6 +244,24 @@ impl Xact {
         }
     }
 
+    /// The committed catalogs this transaction's own started from
+    /// (`current` if it did no DDL yet).
+    pub fn catalog_base(&self, current: &Arc<CatalogSnapshot>) -> Arc<CatalogSnapshot> {
+        self.ddl
+            .as_ref()
+            .map_or(current.clone(), |(b, _)| b.clone())
+    }
+
+    /// Procedural code ended `n` transactions and started new ones
+    /// inside the running statement (SPI_commit).
+    pub fn restarted(&mut self, n: u32) {
+        self.generation += u64::from(n);
+        self.snapshot = None;
+        self.ddl = None;
+        self.shared_ddl = false;
+        self.pipelining = false;
+    }
+
     /// A statement changed shared catalogs (CREATE/DROP/ALTER DATABASE).
     pub fn shared_catalogs_changed(&mut self) {
         self.shared_ddl = true;
@@ -590,6 +608,12 @@ impl Xact {
     /// false outside a block.
     pub fn in_block(&self) -> bool {
         self.is_block() || self.is_sub()
+    }
+
+    /// `IsTransactionBlock` is false: a top-level CALL or DO may end
+    /// transactions.
+    pub fn not_in_block(&self) -> bool {
+        self.block() == Started
     }
 
     /// `PreventInTransactionBlock` (top level).
