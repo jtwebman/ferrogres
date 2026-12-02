@@ -21,6 +21,10 @@ pub(super) fn relkinds(t: T) -> Option<&'static [u8]> {
         T::AddOf | T::DropOf => b"rp",
         T::SetAccessMethod => b"rpm",
         T::SetTableSpace => b"rpmiI",
+        T::EnableRowSecurity
+        | T::DisableRowSecurity
+        | T::ForceRowSecurity
+        | T::NoForceRowSecurity => b"rp",
         _ => return None,
     })
 }

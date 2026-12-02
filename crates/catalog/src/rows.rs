@@ -496,6 +496,14 @@ PgRewrite = 2618; {
     ev_qual: std::sync::Arc<str>, ev_action: std::sync::Arc<str>,
 });
 
+catalog_row!(/// `pg_policy`. `polqual` and `polwithcheck` are `nodeToString` text;
+/// `polroles` holds 0 for PUBLIC.
+PgPolicy = 3256; {
+    oid: Oid, polname: String, polrelid: Oid, polcmd: u8, polpermissive: bool,
+    polroles: Vec<Oid>, polqual: Option<std::sync::Arc<str>>,
+    polwithcheck: Option<std::sync::Arc<str>>,
+});
+
 catalog_row!(/// `pg_ts_parser`.
 PgTsParser = 3601; { oid: Oid, prsname: String, prsnamespace: Oid });
 

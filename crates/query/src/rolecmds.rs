@@ -830,6 +830,11 @@ impl St<'_, '_> {
                 crate::analyze::format_type_be(cat, self.ctx.search_path, objid)
             ),
             1262 => format!("database {}", cat.database(objid)?.datname),
+            3256 => {
+                let p = cat.rows.policy.iter().find(|p| p.oid == objid)?;
+                let t = self.object_description(1259, p.polrelid, 0)?;
+                format!("policy {} on {t}", p.polname)
+            }
             2612 => format!(
                 "language {}",
                 cat.rows.language.iter().find(|l| l.oid == objid)?.lanname

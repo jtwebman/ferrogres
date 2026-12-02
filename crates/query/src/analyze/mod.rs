@@ -524,6 +524,7 @@ pub(crate) enum ExprKind {
     IndexPredicate,
     CheckConstraint,
     TriggerWhen,
+    Policy,
     PartitionBound,
     PartitionExpression,
     GeneratedColumn,
@@ -556,6 +557,7 @@ impl ExprKind {
             ExprKind::IndexPredicate => "index predicate",
             ExprKind::CheckConstraint => "CHECK",
             ExprKind::TriggerWhen => "WHEN",
+            ExprKind::Policy => "POLICY",
             ExprKind::PartitionBound => "partition bound",
             ExprKind::PartitionExpression => "PARTITION BY",
             ExprKind::GeneratedColumn => "GENERATED AS",
@@ -682,6 +684,10 @@ impl ParseState<'_> {
             ExprKind::TriggerWhen => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "set-returning functions are not allowed in trigger WHEN conditions"
+            ),
+            ExprKind::Policy => error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "set-returning functions are not allowed in policy expressions"
             ),
             ExprKind::MergeWhen => error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

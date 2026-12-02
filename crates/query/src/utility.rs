@@ -64,6 +64,7 @@ pub fn handles_utility(stmt: &Stmt) -> bool {
         || crate::seqcmds::handles(stmt)
         || crate::trigger::handles(stmt)
         || crate::rulecmds::handles(stmt)
+        || crate::policycmds::handles(stmt)
         || handles_table_utility(stmt)
 }
 
@@ -232,6 +233,9 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     }
     if crate::rulecmds::handles(stmt) {
         return crate::rulecmds::run(sql, stmt, ctx);
+    }
+    if crate::policycmds::handles(stmt) {
+        return crate::policycmds::run(sql, stmt, ctx);
     }
     if let Stmt::ConstraintsSet(s) = stmt {
         crate::trigger::set_constraints(ctx, s)?;

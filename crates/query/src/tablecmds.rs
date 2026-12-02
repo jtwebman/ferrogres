@@ -357,6 +357,12 @@ enum Work<'a> {
         fires: u8,
         skip_system: bool,
     },
+    /// [NO] FORCE / ENABLE / DISABLE ROW LEVEL SECURITY
+    /// (`ATExecSetRowSecurity`, `ATExecForceNoForceRowSecurity`).
+    RowSecurity {
+        force: bool,
+        on: bool,
+    },
     /// ENABLE/DISABLE RULE: `ev_enabled` `fires`.
     Rule {
         name: &'a str,
@@ -455,6 +461,10 @@ fn cmd_name(t: T) -> &'static str {
         T::EnableAlwaysRule => "ENABLE ALWAYS RULE",
         T::EnableReplicaRule => "ENABLE REPLICA RULE",
         T::DisableRule => "DISABLE RULE",
+        T::EnableRowSecurity => "ENABLE ROW SECURITY",
+        T::DisableRowSecurity => "DISABLE ROW SECURITY",
+        T::ForceRowSecurity => "FORCE ROW SECURITY",
+        T::NoForceRowSecurity => "NO FORCE ROW SECURITY",
         _ => "ALTER TABLE",
     }
 }
@@ -990,6 +1000,16 @@ fn alter_table_rec(
                 };
                 (MISC, Work::Rule { name: col, fires })
             }
+            T::EnableRowSecurity
+            | T::DisableRowSecurity
+            | T::ForceRowSecurity
+            | T::NoForceRowSecurity => (
+                MISC,
+                Work::RowSecurity {
+                    force: matches!(cmd.subtype, T::ForceRowSecurity | T::NoForceRowSecurity),
+                    on: matches!(cmd.subtype, T::EnableRowSecurity | T::ForceRowSecurity),
+                },
+            ),
             _ => return Err(not_supported("this ALTER TABLE subcommand")),
         };
         passes[pass].push(w);
@@ -1872,6 +1892,7 @@ fn exec_cmd<'a>(
             if (tab.cur.triggers(relid).iter())
                 .any(|t| t.tgattr.contains(&a.attnum) || t.tgqual.is_some())
                 || crate::generated::used_by_generated(&tab.cur, relid, a.attnum)
+                || !tab.cur.rows.policy.is_empty()
             {
                 let cur = copy(&tab.cur);
                 let ccx = Cx {
@@ -2142,6 +2163,9 @@ fn exec_cmd<'a>(
         }
         Work::SetPersistence(p) => altertable::set_persistence(ctx, tab, p)?,
         Work::Nothing => {}
+        Work::RowSecurity { force, on } => {
+            tab.cur = tab.cur.set_row_security(ctx.xact, relid, force, on)?;
+        }
         Work::Rule { name, fires } => {
             tab.cur = crate::rulecmds::enable_disable_rule(&tab.cur, ctx, relid, name, fires)?;
         }

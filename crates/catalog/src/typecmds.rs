@@ -1015,22 +1015,13 @@ impl CatalogSnapshot {
                     })
                     .map(|&(dep, _, ty)| (dep, ty))
                     .collect();
-                // Stock reaches the columns of one table in column order,
-                // though the tables latest first.
-                let mut i = 0;
-                while i < kids.len() {
-                    let mut j = i + 1;
-                    while kids[i].0.2 > 0
-                        && j < kids.len()
-                        && kids[j].0.0 == kids[i].0.0
-                        && kids[j].0.1 == kids[i].0.1
-                        && kids[j].0.2 > 0
-                    {
-                        j += 1;
-                    }
-                    kids[i..j].reverse();
-                    i = j;
-                }
+                // object_address_comparator: OID descending, then catalog,
+                // then sub-ID (unsigned)
+                kids.sort_by(|a, b| {
+                    (b.0.1.cmp(&a.0.1))
+                        .then(a.0.0.cmp(&b.0.0))
+                        .then((a.0.2 as u32).cmp(&(b.0.2 as u32)))
+                });
                 for (dep, ty) in kids {
                     self.visit(dep, Some(obj), ty);
                 }
@@ -1105,6 +1096,17 @@ impl CatalogSnapshot {
             snap = snap.drop_rules(x, &rules)?;
             x.command_counter_increment()?;
         }
+        // policies other than a dropped table's (RemovePolicyById)
+        let pols: Vec<Oid> = (ids(crate::PG_POLICY).into_iter())
+            .filter(|p| {
+                (snap.rows.policy.iter())
+                    .any(|w| w.oid == *p && !ids(PG_CLASS).contains(&w.polrelid))
+            })
+            .collect();
+        if !pols.is_empty() {
+            snap = snap.drop_policies(x, &pols)?;
+            x.command_counter_increment()?;
+        }
         // columns first (dependents go before what they depend on)
         for p in plan
             .objects
@@ -1138,6 +1140,7 @@ impl CatalogSnapshot {
                     | crate::PG_COLLATION
                     | 2618 // pg_rewrite
                     | crate::PG_TRIGGER
+                    | crate::PG_POLICY
                     | 2615 // pg_namespace
                     | crate::PG_EXTENSION
             ) {

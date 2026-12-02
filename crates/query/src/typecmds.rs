@@ -577,6 +577,16 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
                 ],
             }
         }
+        catalog::PG_POLICY => {
+            let p = cat.rows.policy.iter().find(|p| p.oid == obj);
+            Msg {
+                id: "policy %s on %s",
+                args: vec![
+                    Arg::from(p.map_or("", |p| p.polname.as_str())),
+                    Arg::Msg(describe(cx, (PG_CLASS, p.map_or(0, |p| p.polrelid), 0))),
+                ],
+            }
+        }
         PG_REWRITE => {
             let r = cat.rows.rewrite.iter().find(|r| r.oid == obj);
             Msg {
