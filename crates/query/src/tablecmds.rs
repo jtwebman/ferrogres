@@ -290,6 +290,12 @@ enum Work<'a> {
     AddNotNull {
         col: String,
         name: Option<String>,
+        /// SET NOT NULL or ADD CONSTRAINT: the children get it too
+        /// (inherited), unless ONLY.
+        propagate: bool,
+        /// SET NOT NULL: ONLY on a table with children makes it NO
+        /// INHERIT (ADD CONSTRAINT refuses).
+        set: bool,
     },
     /// ALTER TYPE re-adds a column's NOT NULL constraint by name.
     ReAddNotNull {
@@ -570,6 +576,7 @@ fn alter_table_rec(
                     cmd.subtype,
                     T::AddColumn
                         | T::ColumnDefault
+                        | T::SetNotNull
                         | T::SetExpression
                         | T::DropExpression
                         | T::DropColumn
@@ -590,7 +597,7 @@ fn alter_table_rec(
                 )
                 || (cmd.subtype == T::AddConstraint
                     && matches!(&cmd.def, Some(Node::Constraint(c))
-                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary)
+                        if matches!(c.contype, ConstrType::Check | ConstrType::Unique | ConstrType::Primary | ConstrType::NotNull)
                             && c.indexname.is_none())));
         let kinds = altertable::relkinds(cmd.subtype);
         // ATSimplePermissions: what views take.
@@ -616,12 +623,7 @@ fn alter_table_rec(
         }
         let col = cmd.name.as_deref().unwrap_or_default();
         // ponytail: these don't recurse to inheritance children yet.
-        let is_nn =
-            matches!(&cmd.def, Some(Node::Constraint(c)) if c.contype == ConstrType::NotNull);
-        if (matches!(
-            cmd.subtype,
-            T::AlterColumnType | T::SetNotNull | T::DropNotNull
-        ) || (cmd.subtype == T::AddConstraint && is_nn))
+        if matches!(cmd.subtype, T::AlterColumnType | T::DropNotNull)
             && !cat.inheritance_children(relid).is_empty()
         {
             return Err(not_supported(match cmd.subtype {
@@ -707,6 +709,8 @@ fn alter_table_rec(
                 Work::AddNotNull {
                     col: col.to_string(),
                     name: None,
+                    propagate: true,
+                    set: true,
                 },
             ),
             T::AddConstraint => match &cmd.def {
@@ -715,6 +719,8 @@ fn alter_table_rec(
                     Work::AddNotNull {
                         col: c.keys.first().cloned().unwrap_or_default(),
                         name: c.conname.clone(),
+                        propagate: !c.is_no_inherit,
+                        set: false,
                     },
                 ),
                 Some(Node::Constraint(c)) => match c.contype {
@@ -742,7 +748,12 @@ fn alter_table_rec(
                                 let ind = cat.index(ix).unwrap();
                                 for &k in &ind.indkey[..ind.indnkeyatts as usize] {
                                     let col = cat.attribute(relid, k).unwrap().attname.clone();
-                                    passes[COL_ATTRS].push(Work::AddNotNull { col, name: None });
+                                    passes[COL_ATTRS].push(Work::AddNotNull {
+                                        col,
+                                        name: None,
+                                        propagate: false,
+                                        set: false,
+                                    });
                                 }
                             }
                             (ADD_INDEX, Work::UsingIndex((**c).clone(), ix))
@@ -753,6 +764,8 @@ fn alter_table_rec(
                                     passes[COL_ATTRS].push(Work::AddNotNull {
                                         col: col.clone(),
                                         name: None,
+                                        propagate: false,
+                                        set: false,
                                     });
                                 }
                             }
@@ -1404,7 +1417,8 @@ fn exec_cmd<'a>(
             if missing.is_none() && not_null {
                 tab.verify_not_null = true;
             }
-            if not_null {
+            // The children get the parent's (inherited) constraint.
+            if not_null && !tab.recursing {
                 let name = def
                     .constraints
                     .iter()
@@ -1413,6 +1427,8 @@ fn exec_cmd<'a>(
                 passes[7].push(Work::AddNotNull {
                     col: def.colname.clone(),
                     name,
+                    propagate: true,
+                    set: false,
                 });
             }
             // CHECK, PRIMARY KEY and UNIQUE of the column definition (the
@@ -1435,6 +1451,8 @@ fn exec_cmd<'a>(
                         passes[7].push(Work::AddNotNull {
                             col: def.colname.clone(),
                             name: None,
+                            propagate: false,
+                            set: false,
                         });
                     }
                     let stmt = crate::constraints::index_stmt(cx, c, &rv, None)?;
@@ -1454,10 +1472,55 @@ fn exec_cmd<'a>(
                 }
             }
         }
-        Work::AddNotNull { col, name } => {
+        Work::AddNotNull {
+            col,
+            name,
+            propagate,
+            set,
+        } => {
             let attnum = find(&tab.cur, &col)?;
-            if tab.cur.not_null_constraint(relid, attnum).is_some() {
+            // ATExecSetNotNull: an existing constraint is only adjusted.
+            if let Some(con) = tab.cur.not_null_constraint(relid, attnum).cloned() {
+                if !propagate {
+                    return Ok(());
+                }
+                if con.connoinherit && tab.recurse {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot change NO INHERIT status of NOT NULL constraint \"%s\" on relation \"%s\"",
+                        &con.conname,
+                        &relname
+                    ));
+                }
+                let state = if tab.recursing {
+                    (con.conislocal, con.coninhcount + 1, con.connoinherit)
+                } else {
+                    (true, con.coninhcount, con.connoinherit)
+                };
+                if state != (con.conislocal, con.coninhcount, con.connoinherit) {
+                    tab.cur = tab.cur.set_constraint_state(x, con.oid, state, None)?;
+                }
                 return Ok(());
+            }
+            let children = if propagate {
+                tab.cur.inheritance_children(relid)
+            } else {
+                Vec::new()
+            };
+            // ONLY: SET NOT NULL makes it NO INHERIT, except on a
+            // partitioned table.
+            let no_inherit = !tab.recurse && !children.is_empty();
+            if no_inherit {
+                let e = error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "constraint must be added to child tables too"
+                );
+                if !set {
+                    return Err(e);
+                }
+                if tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
+                    return Err(e.hint("Do not specify the ONLY keyword.", vec![]));
+                }
             }
             let nsp = tab.cur.rel(relid).unwrap().relnamespace;
             let name = match name {
@@ -1470,6 +1533,33 @@ fn exec_cmd<'a>(
             tab.cur = tab.cur.add_not_null(x, relid, attnum, &name)?;
             if !had {
                 tab.verify_not_null = true;
+            }
+            if propagate && (tab.recursing || no_inherit) {
+                let con = tab.cur.not_null_constraint(relid, attnum).unwrap().oid;
+                let state = if no_inherit {
+                    (true, 0, true)
+                } else {
+                    (false, 1, false)
+                };
+                x.command_counter_increment()?;
+                tab.cur = tab.cur.set_constraint_state(x, con, state, None)?;
+            }
+            if propagate && tab.recurse {
+                for child in children {
+                    let cmd = ast::AlterTableCmd {
+                        subtype: T::AddConstraint,
+                        def: Some(Node::Constraint(Box::new(ast::Constraint {
+                            contype: ConstrType::NotNull,
+                            conname: Some(name.clone()),
+                            keys: vec![col.clone()],
+                            initially_valid: true,
+                            ..Default::default()
+                        }))),
+                        ..Default::default()
+                    };
+                    x.command_counter_increment()?;
+                    tab.cur = recurse_child(cx, ctx, &tab.cur, child, cmd, notices)?;
+                }
             }
         }
         Work::ReAddNotNull { attnum, name } => {
@@ -2068,15 +2158,38 @@ fn exec_cmd<'a>(
     Ok(())
 }
 
+/// New CHECK constraints of `tab` and its children (`tab.verify`) against
+/// their rows as they are now.
+fn verify_new_checks(ctx: &QueryCtx, tab: &Altered) -> Result<()> {
+    if tab.verify.is_empty() {
+        return Ok(());
+    }
+    ctx.xact.command_counter_increment()?;
+    let mut done: Vec<Oid> = Vec::new();
+    for (rel, _, _) in &tab.verify {
+        if done.contains(rel) {
+            continue;
+        }
+        done.push(*rel);
+        let quals: Vec<(String, Expr)> = (tab.verify.iter())
+            .filter(|v| v.0 == *rel)
+            .map(|v| (v.1.clone(), v.2.clone()))
+            .collect();
+        crate::constraints::verify_checks(&tab.cur, ctx, *rel, &quals)?;
+    }
+    Ok(())
+}
+
 /// Phase 3: rewrite the table into a new file computing the new values,
 /// or check the rows against new NOT NULL constraints.
 fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
     let relid = tab.relid;
     let x = ctx.xact;
     // ATRewriteTables: a partitioned table has no rows of its own (its
-    // partitions were altered and checked themselves).
+    // partitions were altered and checked themselves, but the CHECK
+    // constraints added through it are checked here).
     if tab.old.rel(relid).is_some_and(|r| r.relkind == b'p') {
-        return Ok(());
+        return verify_new_checks(ctx, tab);
     }
     if tab.rewrite {
         if tab.old.rel(relid).is_some_and(|r| r.relpersistence == b't')
@@ -2172,22 +2285,7 @@ fn phase3(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
         x.command_counter_increment()?;
         altertable::set_tablespace(ctx, tab, spc)?;
     }
-    // New CHECK constraints against the rows as they are now.
-    if !tab.verify.is_empty() {
-        x.command_counter_increment()?;
-        let mut done: Vec<Oid> = Vec::new();
-        for (rel, _, _) in &tab.verify {
-            if done.contains(rel) {
-                continue;
-            }
-            done.push(*rel);
-            let quals: Vec<(String, Expr)> = (tab.verify.iter())
-                .filter(|v| v.0 == *rel)
-                .map(|v| (v.1.clone(), v.2.clone()))
-                .collect();
-            crate::constraints::verify_checks(&tab.cur, ctx, *rel, &quals)?;
-        }
-    }
+    verify_new_checks(ctx, tab)?;
     // Foreign keys are checked in a final pass.
     for &con in &tab.verify_fks {
         x.command_counter_increment()?;

@@ -3367,3 +3367,43 @@ fn generated_protocols() {
         );
     }
 }
+
+/// P1-105: `sql/nulled_virtual.sql` (VIRTUAL columns read from the
+/// null-extended side of outer joins, incl. EXPLAIN VERBOSE; CHECK and NOT
+/// NULL added through partitioned and inheritance parents checked against
+/// every child's rows) through `difftest`, simple and extended protocol:
+/// zero differences.
+#[test]
+fn nulled_virtual() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/nulled_virtual.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum = difftest::compare(
+            &mut a,
+            &mut b,
+            &script,
+            "nulled_virtual.sql",
+            &opts,
+            &mut out,
+        )
+        .unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

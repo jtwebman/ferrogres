@@ -464,7 +464,8 @@ pub(crate) fn verify_checks(
     relid: Oid,
     quals: &[(String, Expr)],
 ) -> Result<()> {
-    if quals.is_empty() {
+    // A partitioned table has no rows of its own.
+    if quals.is_empty() || cat.rel(relid).is_some_and(|r| r.relkind == b'p') {
         return Ok(());
     }
     let cols = (cat.columns(relid).iter())

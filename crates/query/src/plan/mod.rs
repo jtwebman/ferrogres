@@ -715,6 +715,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         total_table_pages: 0.0,
         join_wants: HashMap::new(),
         scan_paths: HashMap::new(),
+        virt: HashMap::new(),
     };
     let cat = p.cat;
 
@@ -1163,7 +1164,14 @@ struct Planner<'a, 'g> {
     join_wants: HashMap<usize, indxpath::Want>,
     /// The scan paths of such a relation (`indxpath::scan_paths`).
     scan_paths: HashMap<usize, indxpath::ScanPaths>,
+    /// Per relation: its output columns and the VIRTUAL ones among them
+    /// that its scan computes ([`Planner::virtual_scan`]).
+    virt: HashMap<usize, VirtScan>,
 }
+
+/// A scan's output attnums, and the VIRTUAL columns among them with their
+/// expressions.
+type VirtScan = (Vec<i16>, Vec<(i16, Expr)>);
 
 /// A bit of `eval_const_expressions`: immutable built-in functions and
 /// operators of constants, relabeled constants and ARRAY[...] of
@@ -1450,7 +1458,7 @@ fn rels_of(n: &JoinNode, out: &mut BTreeSet<usize>) {
 }
 
 /// Relations on the nullable side of some outer join.
-fn nullable(n: &JoinNode, out: &mut BTreeSet<usize>) {
+pub(crate) fn nullable(n: &JoinNode, out: &mut BTreeSet<usize>) {
     if let JoinNode::Join(j) = n {
         nullable(&j.larg, out);
         nullable(&j.rarg, out);
@@ -2434,6 +2442,67 @@ impl Planner<'_, '_> {
         for (varno, attno) in needed {
             self.needed.entry(varno).or_default().insert(attno);
         }
+        // VIRTUAL columns the rewriter left as Vars (read above an outer
+        // join that nulls them): computed at the scan from the columns
+        // they use, like stock's PlaceHolderVars.
+        for (&rti, set) in &mut self.needed {
+            let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
+                continue;
+            };
+            let Some(cols) = crate::generated::virtual_columns(self.cat, relid) else {
+                continue;
+            };
+            let out: Vec<i16> = set.iter().copied().collect();
+            let mut exprs = Vec::new();
+            for (a, mut e) in cols {
+                if set.remove(&a) {
+                    crate::generated::retarget(&mut e, rti, 0);
+                    set.extend(e.vars().iter().map(|v| v.varattno));
+                    exprs.push((a, e));
+                }
+            }
+            if !exprs.is_empty() {
+                self.virt.insert(rti, (out, exprs));
+            }
+        }
+    }
+
+    /// A scan of `rti` that also computes the VIRTUAL columns read above
+    /// it (`self.virt`): an Append of one projection over the scan, which
+    /// EXPLAIN shows as the scan with those expressions in its output.
+    fn virtual_scan(&self, rti: usize, scan: Plan) -> Plan {
+        let Some((out, exprs)) = self.virt.get(&rti) else {
+            return scan;
+        };
+        let RteKind::Relation { relid, .. } = self.q.rte(rti).kind else {
+            return scan;
+        };
+        let tlist = out
+            .iter()
+            .map(|&a| match exprs.iter().find(|e| e.0 == a) {
+                Some((_, e)) => e.clone(),
+                None => {
+                    let att = self.cat.attribute(relid, a);
+                    crate::analyze::var(
+                        rti,
+                        a,
+                        att.map_or(0, |a| a.atttypid),
+                        att.map_or(-1, |a| a.atttypmod),
+                        att.map_or(0, |a| a.attcollation),
+                    )
+                }
+            })
+            .collect();
+        Plan::Append {
+            children: vec![Plan::Result {
+                tlist,
+                qual: Vec::new(),
+                child: Some(Box::new(scan)),
+            }],
+            apprelid: rti,
+            cols: out.clone(),
+            prune: None,
+        }
     }
 
     /// A join tree node's plan and the parameters (LATERAL references)
@@ -2478,6 +2547,20 @@ impl Planner<'_, '_> {
     }
 
     fn scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
+        let (plan, params) = self.rel_scan(rti)?;
+        if self.virt.contains_key(&rti) {
+            if let Some(mut paths) = self.scan_paths.remove(&rti) {
+                for p in &mut paths {
+                    p.0 = self.virtual_scan(rti, p.0.clone());
+                }
+                self.scan_paths.insert(rti, paths);
+            }
+            return Ok((self.virtual_scan(rti, plan), params));
+        }
+        Ok((plan, params))
+    }
+
+    fn rel_scan(&mut self, rti: usize) -> Result<(Plan, Vec<(usize, Expr)>)> {
         let qual = self.pushed.remove(&rti).unwrap_or_default();
         if let RteKind::Relation { relid, relkind, .. } = self.q.rte(rti).kind
             && self.inh.contains_key(&rti)
