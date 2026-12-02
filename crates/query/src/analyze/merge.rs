@@ -6,9 +6,7 @@
 //!
 //! Not here: views as the target, RETURNING `old`/`new`.
 
-use super::{
-    ExprKind, ParseState, collate, empty_query, identity, modify, null_const,
-};
+use super::{ExprKind, ParseState, collate, empty_query, identity, modify, null_const};
 use crate::exec::typeio::oid::UNKNOWN;
 use crate::nodes::{CmdType, FromExpr, MergeAction, Query, RteKind, TargetEntry};
 use errors::{Result, error, sqlstate};

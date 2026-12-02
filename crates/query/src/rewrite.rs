@@ -1037,22 +1037,27 @@ fn instead_target(cat: &CatalogSnapshot, q: &mut Query) {
     if q.command_type == CmdType::Merge {
         // ExecMerge reads the expanded view (merge_target_relation) and
         // writes through an unexpanded copy; RETURNING reads the new rows.
-        let mut rte = q.rtable[rti - 1].clone();
-        rte.alias = None;
+        let rte = q.rtable[rti - 1].clone();
         q.rtable.push(rte);
         let new = q.rtable.len();
         q.merge_target_relation = rti;
         q.result_relation = new;
-        for t in &mut q.returning_list {
-            map_vars(&mut t.expr, 0, &mut |v, d| {
+        let to_new = |e: &mut Expr| {
+            map_vars(e, 0, &mut |v, d| {
                 (v.varno == rti && v.varlevelsup == d).then(|| {
                     Expr::Var(Var {
                         varno: new,
                         ..v.clone()
                     })
                 })
-            });
-        }
+            })
+        };
+        (q.returning_list.iter_mut().map(|t| &mut t.expr)).for_each(to_new);
+        // check options of the views above are over the written row
+        (q.with_check_options
+            .iter_mut()
+            .filter_map(|w| w.qual.as_mut()))
+        .for_each(to_new);
         return;
     }
     let RteKind::Relation { relid: view, .. } = q.rtable[rti - 1].kind else {
@@ -1492,10 +1497,16 @@ fn rewrite_target_view(
                         });
                     }
                     let e = match e {
-                        Some(e) => {
-                            Some(crate::analyze::identity_assigned(cat, at, insert, a.override_, e)?)
+                        Some(e) => Some(crate::analyze::identity_assigned(
+                            cat,
+                            at,
+                            insert,
+                            a.override_,
+                            e,
+                        )?),
+                        None if insert && !at.attisdropped => {
+                            cx.column_default_or_domain_null(at)?
                         }
-                        None if insert && !at.attisdropped => cx.column_default_or_domain_null(at)?,
                         None => None,
                     };
                     if let Some(e) = e {

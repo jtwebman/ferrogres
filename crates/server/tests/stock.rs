@@ -882,6 +882,37 @@ fn onconflict_views() {
     }
 }
 
+/// `sql/merge_views.sql` (P1-116: MERGE into auto-updatable views, views
+/// with INSTEAD OF triggers, check options, security barriers, RLS, rules)
+/// through `difftest`, simple and extended protocol.
+#[test]
+fn merge_views() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/merge_views.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "merge_views.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 100, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/rules.sql` (P1-74: CREATE/DROP/ALTER RULE with stock's pg_rewrite
 /// and pg_depend rows, rule firing, pg_rules, and upstream's rules.sql
 /// core cases) and `sql/check_option.sql` (WITH CHECK OPTION) through

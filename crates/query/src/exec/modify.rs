@@ -2155,6 +2155,7 @@ fn run_view_merge(
         rti,
         returning,
         child,
+        wcos,
         ..
     } = plan
     else {
@@ -2162,9 +2163,7 @@ fn run_view_merge(
     };
     let cat = cx.io.cat;
     // no triggers: every action is DO NOTHING (checked by the rewriter)
-    let Some(rt) = RelTriggers::load(cx, *relid)? else {
-        return Ok((0, Vec::new()));
-    };
+    let rt = RelTriggers::load(cx, *relid)?;
     let attrs = cat.columns(*relid);
     let natts = attrs.len();
     let mut jl: Layout = (attrs.iter().enumerate())
@@ -2206,6 +2205,16 @@ fn run_view_merge(
         .iter()
         .map(|e| compile(cat, e, &rl))
         .collect::<Result<_>>()?;
+    let mut cl: Layout = (attrs.iter().enumerate())
+        .map(|(i, a)| ((*rti, a.attnum), i))
+        .collect();
+    cl.insert((*rti, -1), natts);
+    cl.insert((*rti, -6), natts + 1);
+    let checks: Vec<(&str, ExprState)> = (wcos.iter())
+        .filter(|w| w.kind == WcoKind::ViewCheck)
+        .filter_map(|w| Some((w.relname.as_str(), w.qual.as_ref()?)))
+        .map(|(n, e)| Ok((n, compile(cat, e, &cl)?)))
+        .collect::<Result<_>>()?;
     let has = |c: Cmd| m.actions.iter().any(|a| a.command == c);
     let mut upd_cols = vec![false; natts];
     for (a, _, set) in actions.iter().filter(|a| a.0.command == Cmd::Update) {
@@ -2214,14 +2223,16 @@ fn run_view_merge(
             upd_cols[*i] = true;
         }
     }
-    if has(Cmd::Insert) {
-        rt.before_statement(cx, INSERT, None)?;
-    }
-    if has(Cmd::Update) {
-        rt.before_statement(cx, UPDATE, Some(&upd_cols))?;
-    }
-    if has(Cmd::Delete) {
-        rt.before_statement(cx, DELETE, None)?;
+    if let Some(rt) = &rt {
+        if has(Cmd::Insert) {
+            rt.before_statement(cx, INSERT, None)?;
+        }
+        if has(Cmd::Update) {
+            rt.before_statement(cx, UPDATE, Some(&upd_cols))?;
+        }
+        if has(Cmd::Delete) {
+            rt.before_statement(cx, DELETE, None)?;
+        }
     }
     let mut node = init(cx, child)?;
     let (mut count, mut out) = (0u64, Vec::new());
@@ -2267,11 +2278,17 @@ fn run_view_merge(
                     row[*i] = e.eval(&input, cx, None)?;
                 }
             }
+            let rt = rt
+                .as_ref()
+                .expect("INSTEAD OF trigger of a data-modifying action");
             if !rt.before_row(cx, INSTEAD, event, old.as_ref(), new.as_mut(), None)? {
                 break;
             }
             count += 1;
             counts[slot] += 1.0;
+            if let Some(r) = new.as_mut() {
+                check_options(cx, &checks, attrs, r, (0, 0), *relid)?;
+            }
             if !ret.is_empty() {
                 fn side(r: &Option<Row>, relid: storage::Oid) -> Side<'_> {
                     r.as_ref().map(|r| (r.as_slice(), None, relid))
@@ -2296,17 +2313,19 @@ fn run_view_merge(
     if let Some(instr) = &cx.instr {
         instr.with(super::instr::key(plan), |i| i.merged = counts);
     }
-    let mut after = AfterQueue::default();
-    if has(Cmd::Delete) {
-        after.add(cx, &rt, 0, DELETE, None, None, None, (None, None))?;
+    if let Some(rt) = &rt {
+        let mut after = AfterQueue::default();
+        if has(Cmd::Delete) {
+            after.add(cx, rt, 0, DELETE, None, None, None, (None, None))?;
+        }
+        if has(Cmd::Update) {
+            after.add(cx, rt, 0, UPDATE, None, None, Some(&upd_cols), (None, None))?;
+        }
+        if has(Cmd::Insert) {
+            after.add(cx, rt, 0, INSERT, None, None, None, (None, None))?;
+        }
+        after.fire(cx)?;
     }
-    if has(Cmd::Update) {
-        after.add(cx, &rt, 0, UPDATE, None, None, Some(&upd_cols), (None, None))?;
-    }
-    if has(Cmd::Insert) {
-        after.add(cx, &rt, 0, INSERT, None, None, None, (None, None))?;
-    }
-    after.fire(cx)?;
     Ok((count, out))
 }
 

@@ -186,7 +186,10 @@ pub(super) fn transform_merge_to_join(cat: &catalog::CatalogSnapshot, q: &mut Qu
     for e in exprs {
         for v in e.vars() {
             let key = (v.varno, v.varattno);
-            if v.varlevelsup != 0 || ((v.varno == rti || v.varno == q.result_relation) && v.varattno > 0) || cols.contains(&key) {
+            if v.varlevelsup != 0
+                || ((v.varno == rti || v.varno == q.result_relation) && v.varattno > 0)
+                || cols.contains(&key)
+            {
                 continue;
             }
             cols.push(key);
