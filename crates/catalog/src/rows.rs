@@ -504,6 +504,14 @@ PgPolicy = 3256; {
     polwithcheck: Option<std::sync::Arc<str>>,
 });
 
+catalog_row!(/// `pg_statistic_ext`. `stxexprs` is `nodeToString` text (a list of expressions
+/// over varno 1); `stxkeys` an int2vector, `stxkind` a `"char"[]`.
+PgStatisticExt = 3381; {
+    oid: Oid, stxrelid: Oid, stxname: String, stxnamespace: Oid, stxowner: Oid,
+    stxkeys: Vec<i16>, stxstattarget: Option<i16>, stxkind: Vec<u8>,
+    stxexprs: Option<std::sync::Arc<str>>,
+});
+
 catalog_row!(/// `pg_event_trigger`.
 PgEventTrigger = 3466; {
     oid: Oid, evtname: String, evtevent: String, evtowner: Oid, evtfoid: Oid,

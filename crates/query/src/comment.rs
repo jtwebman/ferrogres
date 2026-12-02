@@ -555,6 +555,18 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
             type_owner(cx, ctx, typid)?;
             Ok((PG_CONSTRAINT, k.oid, 0))
         }
+        O::StatisticExt => {
+            let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
+            let id = crate::statscmds::lookup(cx, &ns, false)?.unwrap();
+            let st = cx.cat.statext(id).unwrap();
+            if !crate::aclchk::owns(ctx, st.stxowner) {
+                return Err(crate::aclchk::not_owner_error(
+                    ObjectType::StatisticExt,
+                    &ns.join("."),
+                ));
+            }
+            Ok((catalog::PG_STATISTIC_EXT, id, 0))
+        }
         O::TsDictionary | O::TsConfiguration | O::TsParser | O::TsTemplate => {
             let ns: Vec<String> = names(&c.object).iter().map(|s| s.to_string()).collect();
             let (class, id) = crate::tsearchcmds::comment_target(cx, ctx, c.objtype, &ns)?;

@@ -127,6 +127,7 @@ mod schemacmds;
 mod searchcycle;
 mod seqcmds;
 pub mod spi;
+mod statscmds;
 mod subscriptioncmds;
 mod tablecmds;
 pub(crate) mod trigger;

@@ -1084,12 +1084,15 @@ impl CatalogSnapshot {
     /// type relations, functions, casts and columns of tables (dropped as
     /// columns), with their pg_depend rows. Other classes are an error.
     pub fn drop_type_objects(&self, x: &Transaction, plan: &DropPlan) -> Result<CatalogSnapshot> {
-        let mut snap = (self.drop_op_objects(x, plan)?.drop_ts_objects(x, plan)?)
-            .drop_collation_objects(x, plan)?
-            .drop_foreign_objects(x, plan)?
-            .drop_event_trigger_objects(x, plan)?
-            .drop_default_acl_objects(x, plan)?
-            .drop_publication_objects(x, plan)?;
+        let mut snap = (self
+            .drop_op_objects(x, plan)?
+            .drop_ts_objects(x, plan)?
+            .drop_statext_objects(x, plan)?)
+        .drop_collation_objects(x, plan)?
+        .drop_foreign_objects(x, plan)?
+        .drop_event_trigger_objects(x, plan)?
+        .drop_default_acl_objects(x, plan)?
+        .drop_publication_objects(x, plan)?;
         let ids = |class: Oid| -> Vec<Oid> {
             plan.objects
                 .iter()
@@ -1163,6 +1166,7 @@ impl CatalogSnapshot {
                     | 2618 // pg_rewrite
                     | crate::PG_TRIGGER
                     | crate::PG_POLICY
+                    | crate::PG_STATISTIC_EXT
                     | 2615 // pg_namespace
                     | crate::PG_EXTENSION
                     | crate::PG_FOREIGN_DATA_WRAPPER
