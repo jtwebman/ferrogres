@@ -364,3 +364,140 @@ MERGE INTO ret_nn USING (VALUES (2), (3)) AS src(a) ON ret_nn.a = src.a
   RETURNING merge_action(), old.a IS NULL, new.a IS NULL;
 
 DROP TABLE ret_nn;
+
+--
+-- ferrogres additions
+--
+
+-- "old" and "new" as ordinary table names or aliases mask the OLD/NEW names
+CREATE TABLE old (a int, b text);
+INSERT INTO old VALUES (1, 'x') RETURNING old.*, new.*;
+UPDATE old SET b = 'y' RETURNING old.a, old.b, new.b, b;
+UPDATE old SET b = 'z' RETURNING WITH (OLD AS o, NEW AS n) old.b, o.b, n.b;
+UPDATE old AS new SET b = 'w' RETURNING new.b, old.b, old;
+DELETE FROM old RETURNING old.*, new.*, old.a;
+DROP TABLE old;
+CREATE TABLE tt2 (a int, b int);
+INSERT INTO tt2 VALUES (1, 10);
+UPDATE tt2 AS t SET b = b + 1 RETURNING t.b, old.b, new.b, tt2.b;
+UPDATE tt2 AS t SET b = b + 1 RETURNING WITH (OLD AS t) *;
+UPDATE tt2 SET b = b + 1 RETURNING WITH (OLD AS tt2) *;
+UPDATE tt2 SET b = b + 1 RETURNING WITH (OLD AS n, NEW AS n) *;
+UPDATE tt2 SET b = b + 1 RETURNING WITH (OLD AS o) o.b, old.b, new.b;
+UPDATE tt2 SET b = b + 1 RETURNING WITH (NEW AS o) o.b, old.b, new.b;
+UPDATE tt2 SET b = b + 1 RETURNING old.nosuch;
+UPDATE tt2 SET b = b + 1 RETURNING old.ctid, new.ctid, ctid;
+
+-- which side is NULL: INSERT ... ON CONFLICT DO NOTHING / DO SELECT / DO UPDATE
+CREATE TABLE oc (a int PRIMARY KEY, b text);
+INSERT INTO oc VALUES (1, 'one') RETURNING old.*, new.*, old IS NULL, new IS NULL;
+INSERT INTO oc VALUES (1, 'uno') ON CONFLICT DO NOTHING RETURNING old.*, new.*;
+INSERT INTO oc VALUES (1, 'uno'), (2, 'two') ON CONFLICT DO NOTHING RETURNING old.*, new.*;
+INSERT INTO oc VALUES (1, 'uno'), (3, 'three') ON CONFLICT (a) DO SELECT RETURNING old.*, new.*;
+INSERT INTO oc VALUES (1, 'uno'), (4, 'four')
+  ON CONFLICT (a) DO UPDATE SET b = oc.b || '+' || excluded.b
+  RETURNING old.*, new.*, old.b IS NULL AS old_null, new.b = 'uno+uno' AS same;
+INSERT INTO oc VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y' WHERE false
+  RETURNING old.*, new.*;
+SELECT * FROM oc ORDER BY a;
+
+-- MERGE: OLD and NEW per action
+MERGE INTO oc USING (VALUES (1, 'u'), (2, 'd'), (5, 'i')) AS s(a, b) ON oc.a = s.a
+  WHEN MATCHED AND s.b = 'u' THEN UPDATE SET b = s.b
+  WHEN MATCHED THEN DELETE
+  WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b)
+  RETURNING merge_action(), old.*, new.*, oc.*, s.b, old IS NULL AS old_null, new IS NULL AS new_null;
+MERGE INTO oc USING (VALUES (1), (9)) AS s(a) ON oc.a = s.a
+  WHEN MATCHED THEN UPDATE SET b = oc.b || '!'
+  RETURNING merge_action(), old.b, new.b;
+MERGE INTO oc USING (VALUES (3)) AS s(a) ON oc.a = s.a
+  WHEN NOT MATCHED BY SOURCE AND oc.a = 4 THEN UPDATE SET b = 'orphan'
+  WHEN NOT MATCHED BY SOURCE AND oc.a = 5 THEN DELETE
+  RETURNING merge_action(), old.*, new.*;
+DROP TABLE oc;
+
+-- BEFORE and AFTER triggers: NEW is the row as written
+CREATE TABLE trg (a int, b text);
+CREATE FUNCTION trg_before() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN NEW.b := coalesce(NEW.b, '-') || ' (before)'; NEW.a := NEW.a + 100; RETURN NEW; END $$;
+CREATE TRIGGER trg_b BEFORE INSERT OR UPDATE ON trg
+  FOR EACH ROW EXECUTE FUNCTION trg_before();
+CREATE FUNCTION trg_after() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN UPDATE trg SET b = b || ' (touched)' WHERE false; RETURN NULL; END $$;
+CREATE TRIGGER trg_a AFTER INSERT OR UPDATE OR DELETE ON trg
+  FOR EACH ROW EXECUTE FUNCTION trg_after();
+INSERT INTO trg VALUES (1, 'one') RETURNING old.*, new.*, trg.*;
+UPDATE trg SET b = 'uno' RETURNING old.*, new.*, trg.*;
+DELETE FROM trg RETURNING old.*, new.*, trg.*;
+-- a BEFORE trigger that skips the row
+CREATE FUNCTION trg_skip() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN RETURN NULL; END $$;
+DROP TRIGGER trg_b ON trg;
+CREATE TRIGGER trg_s BEFORE INSERT OR UPDATE OR DELETE ON trg
+  FOR EACH ROW EXECUTE FUNCTION trg_skip();
+INSERT INTO trg VALUES (1, 'one') RETURNING old.*, new.*;
+DROP TABLE trg;
+DROP FUNCTION trg_before(), trg_after(), trg_skip();
+
+-- generated columns
+CREATE TABLE gen (a int, s int GENERATED ALWAYS AS (a * 2) STORED,
+                  v int GENERATED ALWAYS AS (a * 3) VIRTUAL);
+INSERT INTO gen (a) VALUES (1) RETURNING old.*, new.*, old.s, new.v, *;
+UPDATE gen SET a = 5 RETURNING old.*, new.*, old.s + old.v AS old_sum, new.s + new.v AS new_sum;
+DELETE FROM gen RETURNING old.*, new.*, old.v, new.v, new.s IS NULL;
+INSERT INTO gen (a) VALUES (2), (3);
+UPDATE gen SET a = a + 1 RETURNING old, new, old.v * new.v;
+DROP TABLE gen;
+
+-- inheritance and partitions
+CREATE TABLE par (a int, b text);
+CREATE TABLE par_c1 (c int) INHERITS (par);
+CREATE TABLE par_c2 (b text, a int, d int) INHERITS (par);
+INSERT INTO par VALUES (1, 'p');
+INSERT INTO par_c1 VALUES (2, 'c1', 20);
+INSERT INTO par_c2 VALUES (3, 'c2', 30);
+UPDATE par SET b = b || '!' RETURNING old.tableoid::regclass, old.*, new.tableoid::regclass, new.*, tableoid::regclass;
+DELETE FROM par WHERE a > 1 RETURNING old.tableoid::regclass, old.*, new.*;
+DROP TABLE par CASCADE;
+
+CREATE TABLE pt (a int, b text) PARTITION BY RANGE (a);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10);
+CREATE TABLE pt2 (b text, a int);
+ALTER TABLE pt ATTACH PARTITION pt2 FOR VALUES FROM (10) TO (20);
+INSERT INTO pt VALUES (1, 'one'), (11, 'eleven')
+  RETURNING old.tableoid::regclass, old.*, new.tableoid::regclass, new.*;
+UPDATE pt SET a = a + 10, b = b || '>' WHERE a = 1
+  RETURNING old.tableoid::regclass, old.*, new.tableoid::regclass, new.*, tableoid::regclass;
+UPDATE pt SET b = b || '.' RETURNING old.tableoid::regclass, old.*, new.tableoid::regclass, new.*;
+DELETE FROM pt WHERE a = 11 RETURNING old.tableoid::regclass, old.*, new.*;
+DROP TABLE pt;
+
+-- PL/pgSQL
+DO $$
+DECLARE
+  o text; n text; x int;
+BEGIN
+  CREATE TEMP TABLE pl (a int, b text);
+  INSERT INTO pl VALUES (1, 'one') RETURNING new.b INTO n;
+  UPDATE pl SET b = 'uno' RETURNING old.b, new.b INTO o, n;
+  RAISE NOTICE 'o=% n=%', o, n;
+  DELETE FROM pl RETURNING old.a INTO x;
+  RAISE NOTICE 'x=%', x;
+END $$;
+
+-- prepared statements and views over OLD/NEW expressions
+CREATE TABLE prep (a int, b text);
+INSERT INTO prep VALUES (1, 'one');
+PREPARE pu(text) AS UPDATE prep SET b = $1 RETURNING old.b AS before, new.b AS after, old, new;
+EXECUTE pu('uno');
+EXECUTE pu('eins');
+DEALLOCATE pu;
+CREATE VIEW prep_v AS SELECT a, b, upper(b) AS ub, a + 1 AS a1 FROM prep;
+UPDATE prep_v SET b = 'v' WHERE a = 1 RETURNING old.ub, new.ub, old.a1, new.a1, old, new;
+INSERT INTO prep_v (a, b) VALUES (2, 'two') RETURNING old.ub, new.ub, old, new, old.*;
+DELETE FROM prep_v WHERE a = 2 RETURNING old.ub, new.ub, old.a1, new.a1, new;
+CREATE VIEW prep_v2 AS SELECT * FROM prep_v WHERE a > 0;
+UPDATE prep_v2 SET b = 'w' RETURNING old.ub, new.ub, old.*, new.*;
+DROP VIEW prep_v2;
+DROP VIEW prep_v;
+DROP TABLE prep;
