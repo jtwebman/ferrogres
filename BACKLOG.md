@@ -514,7 +514,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `triggers.sql` core cases and the trigger sections of `plpgsql.sql` match stock.
 
 ### P1-66 PL/pgSQL leftovers
-- status: doing (agent p1-plpgsql-left)
+- status: todo (core done; left: proconfig in catalog snapshot (SET-clause procs refuse COMMIT), transaction_timestamp/DateStyle refresh after COMMIT inside a procedure, SET ROLE/SESSION AUTHORIZATION via SPI, nested record subfield assignment, record system columns, ALTER TYPE in PL, coldef wrong column count PANICS (→ error), refcursors shared with SQL FETCH, CURRENT OF $n, dedupe varcmds.rs vs tcop.rs)
 - deps: P1-55
 - owns: crates/plpgsql, crates/query (SPI), crates/server
 - do: COMMIT/ROLLBACK in procedures and DO (non-atomic SPI), SET/SET LOCAL and other server-side utility (COMMENT…) via SPI, SQL-level FETCH/MOVE on PL/pgSQL cursors, WHERE CURRENT OF, composite values once P1-42 lands, exception blocks with real subtransactions once P2-7 lands.
@@ -876,6 +876,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-66: COMMIT/ROLLBACK [AND CHAIN] in non-atomic CALL/DO (stock errors, cursor loops, SECURITY DEFINER atomic), SET/RESET/SET LOCAL/SET TRANSACTION/SHOW via SPI (`query/varcmds.rs`, search_path applies to later stmts, restored on rollback), PL composites (row assignment, RETURN row(...), composite args, `(f()).col`, coldef lists on PL record fns, `r.*`/`new.*` expansion). `tests/sql/plpgsql_xact.sql` 142 stmts 0 diffs (both protocols).
 - P1-99 grouped expressions rewritten at parse time like stock 19 (RTE_GROUP: GROUP BY exprs become GROUP Vars, flattened after preprocessing; nulled by grouping sets correctly; stored view trees with RTE_GROUP match stock). Fixed wrong results: nulled keys inside subqueries, a grouped subquery repeated in the select list, `not not a` vs a `not a` key. (First agent stopped by an API safeguard false positive; finished on Sonnet.)
 - P1-100 materialized views (`query/matview.rs`): CREATE (relkind m, heap + `_RETURN` rule, WITH [NO] DATA), REFRESH [CONCURRENTLY] (new relfilenode / diff by unique index, stock errors), unpopulated-scan error, DROP/CASCADE, ALTER RENAME/RENAME COLUMN/SET SCHEMA/OWNER, pg_matviews, viewdef, psql \d+/\dm, EXPLAIN [ANALYZE] CREATE MATVIEW/CTAS. `tests/sql/matview.sql` + `matview_psql.sql` 0 diffs (both protocols).
 - P1-64 COPY leftovers: COPY in the extended protocol (Parse/Bind/Execute, no stray ReadyForQuery; difftest sends Sync after copy data), BINARY in/out (stock header/errors; scalars, arrays, OID aliases), streaming COPY TO, FREEZE checks (`Transaction::storage_made_here`), ENCODING (UTF8/SQL_ASCII/LATIN1), JSON via to_json. copy/domain/triggers/fkeys/indexes/numeric_cols/extension_pg_trgm stock tests now run in both protocols.
