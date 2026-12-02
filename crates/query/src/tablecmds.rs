@@ -304,11 +304,56 @@ fn strip_implicit(e: Expr) -> Expr {
     }
 }
 
-/// `ATColumnChangeRequiresRewrite`.
-fn requires_rewrite(e: &Expr, attnum: i16) -> bool {
+/// `ATColumnChangeRequiresRewrite`: the transform expression keeps the
+/// column's stored form (a plain column, a relabel, or a length or
+/// precision change numeric_support / varchar_support simplify away,
+/// given the column's old typmod).
+// ponytail: no other support functions (the timestamp ones).
+fn requires_rewrite(
+    cat: &CatalogSnapshot,
+    tz: &types::datetime::tz::Tz,
+    e: &Expr,
+    attnum: i16,
+    old: i32,
+) -> bool {
     match e {
         Expr::Var(v) => v.varattno != attnum,
-        Expr::Relabel(r) => requires_rewrite(&r.arg, attnum),
+        Expr::Relabel(r) => requires_rewrite(cat, tz, &r.arg, attnum, old),
+        // TimestampTimestampTzRequiresRewrite
+        Expr::Func(f)
+            if f.args.len() == 1
+                && cat.proc(f.funcid).is_some_and(|p| {
+                    matches!(p.prosrc.as_str(), "timestamptz_timestamp" | "timestamp_timestamptz")
+                }) =>
+        {
+            tz.fixed_offset() != Some(0) || requires_rewrite(cat, tz, &f.args[0], attnum, old)
+        }
+        Expr::Func(f) if f.args.len() >= 2 => {
+            let (Some(p), Expr::Var(v), Expr::Const(c)) =
+                (cat.proc(f.funcid), &f.args[0], &f.args[1])
+            else {
+                return true;
+            };
+            let Some(new) = c.value.as_ref().map(|d| d.as_i32()) else {
+                return true;
+            };
+            if p.prosupport == 0 || v.varattno != attnum {
+                return true;
+            }
+            let ok = match p.proname.as_str() {
+                // is_valid_numeric_typmod, numeric_typmod_precision/scale
+                "numeric" => {
+                    let valid = |t: i32| t >= 4;
+                    let prec = |t: i32| ((t - 4) >> 16) & 0xffff;
+                    let scale = |t: i32| (((t - 4) & 0x7ff) ^ 0x400) - 0x400;
+                    !valid(new)
+                        || (valid(old) && scale(new) == scale(old) && prec(new) >= prec(old))
+                }
+                "varchar" => new < 0 || (old >= 0 && old <= new),
+                _ => false,
+            };
+            !ok
+        }
         _ => true,
     }
 }
@@ -2115,7 +2160,7 @@ fn exec_cmd<'a>(
                     "cannot alter type of column \"%s\" twice", col
                 ));
             }
-            if requires_rewrite(&transform, attnum) {
+            if requires_rewrite(&tab.cur, &ctx.dt.timezone, &transform, attnum, was.atttypmod) {
                 tab.rewrite = true;
                 tab.rewrite_reason |= 4;
             }

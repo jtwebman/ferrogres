@@ -18,7 +18,7 @@
 use crate::QueryCtx;
 use crate::analyze::Cx;
 use crate::evtrig_tags::TAGS;
-use crate::objaddr::{Ident, ObjAddr, identify};
+use crate::objaddr::{Ident, ObjAddr, identify, object_namespace};
 use crate::utility::UtilityResult;
 use catalog::{CatalogSnapshot, PG_EVENT_TRIGGER};
 use errors::{PgError, Result, error, report, sqlstate};
@@ -51,6 +51,8 @@ pub(crate) struct Dropped {
 pub(crate) struct Frame {
     tag: String,
     cmds: Vec<Cmd>,
+    /// Commands stock runs after the rest of a CREATE SCHEMA's elements.
+    deferred: Vec<Cmd>,
     dropped: Vec<Dropped>,
     in_sql_drop: bool,
     rewrite: Option<(Oid, i32)>,
@@ -692,6 +694,10 @@ pub(crate) fn process(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityR
     let pre_set = (want_drops || want_cmds).then(|| all_objects(pre));
     let start_len = s.evt.borrow().frames.last().map_or(0, |f| f.cmds.len());
     let mut r = crate::utility::utility_inner(sql, stmt, ctx1)?;
+    // the command's notices come before the triggers' (and survive their errors)
+    if have_frame && !sub {
+        s.notices.borrow_mut().append(&mut r.notices);
+    }
     // what the command did
     if have_frame {
         let post: &CatalogSnapshot = r.catalog.as_ref().unwrap_or(pre);
@@ -699,22 +705,39 @@ pub(crate) fn process(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityR
         let temp = s.temp.get().map(|t| t.nsp);
         if let (Some(a), Some(b)) = (&pre_set, &post_set) {
             if want_drops {
-                let d = dropped(pre, temp, a, b, pre_deps.as_deref().unwrap_or(&[]));
+                let d = dropped(pre, post, temp, a, b, pre_deps.as_deref().unwrap_or(&[]));
                 if let Some(f) = s.evt.borrow_mut().frames.last_mut() {
                     f.dropped.extend(d);
                 }
             }
             if want_cmds {
                 let in_ext = s.creating_extension.get() != 0;
-                let c = collected(ctx, stmt, &tag, pre, post, temp, a, b, in_ext);
+                let mut c = collected(ctx, stmt, &tag, pre, post, temp, a, b, in_ext);
                 let mut e = s.evt.borrow_mut();
                 if let Some(f) = e.frames.last_mut() {
                     if matches!(stmt, Stmt::CreateSchema(_)) {
-                        // the schema goes before its elements
+                        // the schema goes before its elements, the ALTERs
+                        // for their foreign keys after them
                         for (i, x) in c.into_iter().enumerate() {
                             f.cmds.insert(start_len + i, x);
                         }
+                        let d = std::mem::take(&mut f.deferred);
+                        f.cmds.extend(d);
                     } else {
+                        // a table's foreign keys are added by an ALTER TABLE after it
+                        if has_foreign_key(stmt)
+                            && let Some(t) = c.iter().find(|x| x.tag == "CREATE TABLE").cloned()
+                        {
+                            let alter = Cmd {
+                                tag: "ALTER TABLE".into(),
+                                ..t
+                            };
+                            if sub {
+                                f.deferred.push(alter);
+                            } else {
+                                c.push(alter);
+                            }
+                        }
                         f.cmds.extend(c);
                     }
                 }
@@ -835,6 +858,7 @@ const PG_CAST: Oid = 2605;
 /// dropped object) with what the old pg_depend rows say goes along.
 fn dropped(
     pre: &CatalogSnapshot,
+    post: &CatalogSnapshot,
     temp: Option<Oid>,
     a: &HashSet<ObjAddr>,
     b: &HashSet<ObjAddr>,
@@ -847,6 +871,33 @@ fn dropped(
     // the columns of dropped tables go with them
     let rels: HashSet<Oid> = gone.iter().filter(|g| g.0 == 1259 && g.2 == 0).map(|g| g.1).collect();
     gone.retain(|g| !(g.0 == 1259 && g.2 != 0 && rels.contains(&g.1)));
+    // a relation is in its schema (normal), as pg_depend should say
+    let mut deps = deps.to_vec();
+    let have: HashSet<Oid> = (deps.iter())
+        .filter(|d| d.0.0 == 1259 && d.0.2 == 0 && d.1.0 == 2615)
+        .map(|d| d.0.1)
+        .collect();
+    for c in &pre.rows.class {
+        if !have.contains(&c.oid) && matches!(c.relkind, b'r' | b'p' | b'v' | b'm' | b'S' | b'f' | b'c') {
+            deps.push(((1259, c.oid, 0), (2615, c.relnamespace, 0), b'n'));
+        }
+    }
+    let deps = &deps[..];
+    let relnames: HashSet<(Oid, String)> = gone
+        .iter()
+        .filter(|g| g.0 == 1259 && g.2 == 0)
+        .filter_map(|g| pre.rel(g.1).map(|r| (r.relnamespace, r.relname.clone())))
+        .collect();
+    // a constraint ALTER COLUMN TYPE made anew is still there
+    gone.retain(|g| {
+        g.0 != PG_CONSTRAINT
+            || !pre.constraint(g.1).is_some_and(|c| {
+                post.rows
+                    .constraint
+                    .iter()
+                    .any(|n| n.conrelid == c.conrelid && n.conname == c.conname && c.conrelid != 0)
+            })
+    });
     gone.sort_unstable();
     let goneset: HashSet<ObjAddr> = gone.iter().copied().collect();
     let is_gone = |o: ObjAddr| goneset.contains(&o) || (o.2 == 0 && goneset.contains(&o));
@@ -859,16 +910,36 @@ fn dropped(
                 .any(|d| d.0 == g && d.1 != g && (is_gone(d.1) || (d.1.2 != 0 && goneset.contains(&(d.1.0, d.1.1, 0)))))
         })
         .collect();
-    // a whole table's column entry never roots
-    roots.retain(|r| !(r.0 == 1259 && r.2 != 0 && rels.contains(&r.1)));
+    // a whole table's column entry never roots, nor do a table's row type
+    // and its array (whatever pg_depend says)
+    roots.retain(|r| {
+        !(r.0 == 1259 && r.2 != 0 && rels.contains(&r.1))
+            && !(r.0 == 1247
+                && pre.typ(r.1).is_some_and(|t| {
+                    (t.typrelid != 0 && rels.contains(&t.typrelid))
+                        || relnames.contains(&(t.typnamespace, t.typname.clone()))
+                        || (t.typelem != 0
+                            && t.typcategory == b'A'
+                            && goneset.contains(&(1247, t.typelem, 0)))
+                }))
+    });
     let (plan, _) = CatalogSnapshot::find_dependent_objects_in(deps, &roots, true);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let inplan: HashSet<ObjAddr> = plan.objects.iter().map(|p| p.0).collect();
     for (addr, _from, kind) in &plan.objects {
         if !goneset.contains(addr) || !seen.insert(*addr) {
             continue;
         }
-        if let Some(d) = describe_dropped(pre, temp, *addr, roots.contains(addr), matches!(kind, b'n' | b'I')) {
+        // DEPFLAG_NORMAL is ORed over every way the object was reached
+        let normal = *kind == b'I'
+            || deps.iter().any(|d| {
+                d.0 == *addr
+                    && d.2 == b'n'
+                    && (inplan.contains(&d.1)
+                        || (d.1.2 != 0 && inplan.contains(&(d.1.0, d.1.1, 0))))
+            });
+        if let Some(d) = describe_dropped(pre, temp, *addr, roots.contains(addr), normal) {
             out.push(d);
         }
     }
@@ -893,18 +964,8 @@ fn describe_dropped(
 ) -> Option<Dropped> {
     let mut ident = identify(pre, temp, addr)?;
     // a default, trigger or policy is in its table's schema
-    let table = match addr.0 {
-        2604 => pre.rows.attrdef.iter().find(|d| d.oid == addr.1).map(|d| d.adrelid),
-        catalog::PG_TRIGGER => pre.trigger(addr.1).map(|t| t.tgrelid),
-        catalog::PG_POLICY => pre.rows.policy.iter().find(|p| p.oid == addr.1).map(|p| p.polrelid),
-        _ => None,
-    };
-    let nsp_of = match (table, addr.0) {
-        (Some(t), _) => pre.rel(t).map(|r| r.relnamespace),
-        (None, 1259) => pre.rel(addr.1).map(|r| r.relnamespace),
-        _ => None,
-    };
-    if table.is_some() {
+    let nsp_of = object_namespace(pre, addr);
+    if matches!(addr.0, PG_ATTRDEF | catalog::PG_TRIGGER | catalog::PG_POLICY) {
         ident.schema = nsp_of.and_then(|n| pre.namespace(n)).map(|n| n.nspname.clone());
         ident.name = None;
     }
@@ -946,6 +1007,32 @@ fn own_tag(cat: &CatalogSnapshot, a: ObjAddr, ident: &Ident) -> String {
     format!("CREATE {name}")
 }
 
+/// Whether a CREATE TABLE has FOREIGN KEY constraints (stock adds them by
+/// ALTER TABLE after the table).
+fn has_foreign_key(stmt: &Stmt) -> bool {
+    let Stmt::Create(c) = stmt else { return false };
+    let fk = |k: &ast::Constraint| k.contype == ast::ConstrType::Foreign;
+    c.table_elts.iter().any(|e| match e {
+        ast::TableElt::ColumnDef(d) => d.constraints.iter().any(fk),
+        ast::TableElt::Constraint(k) => fk(k),
+        _ => false,
+    })
+}
+
+/// The index entries a table's CREATE doesn't report: a partition's are
+/// attached from its parent's, a TOAST table's are internal.
+fn skip_index(stmt: &Stmt, cat: &CatalogSnapshot, idx: Oid) -> bool {
+    if matches!(stmt, Stmt::Create(c) if c.partbound.is_some()) {
+        return true;
+    }
+    cat.rows
+        .index
+        .iter()
+        .find(|i| i.indexrelid == idx)
+        .and_then(|i| cat.rel(i.indrelid))
+        .is_some_and(|r| r.relkind == b't')
+}
+
 /// The commands `stmt` collected for ddl_command_end.
 #[allow(clippy::too_many_arguments)]
 fn collected(
@@ -959,7 +1046,6 @@ fn collected(
     b: &HashSet<ObjAddr>,
     in_extension: bool,
 ) -> Vec<Cmd> {
-    let _ = pre;
     let mk = |addr: ObjAddr, tag: String| -> Option<Cmd> {
         Some(Cmd {
             addr,
@@ -968,12 +1054,50 @@ fn collected(
             in_extension,
         })
     };
+    let rel_of = |rv: &ast::RangeVar| {
+        post.range_var_get_relid(
+            ctx.search_path,
+            rv.catalogname.as_deref(),
+            rv.schemaname.as_deref(),
+            &rv.relname,
+            true,
+        )
+        .ok()
+        .flatten()
+    };
     if tag.starts_with("CREATE ") || tag == "SELECT INTO" {
         let mut new: Vec<ObjAddr> = b.difference(a).copied().filter(|x| x.2 == 0).collect();
-        new.sort_by_key(|x| (x.0, x.1));
+        // an operator family comes before its class
+        let rank = |c: Oid| match c {
+            catalog::PG_OPCLASS => catalog::PG_OPFAMILY,
+            catalog::PG_OPFAMILY => catalog::PG_OPCLASS,
+            c => c,
+        };
+        new.sort_by_key(|x| (rank(x.0), x.1));
+        // CREATE OR REPLACE of what is there: the object, again
+        let mut mid = Vec::new();
+        let mut again = 0;
+        match stmt {
+            Stmt::CreateFunction(f) if f.replace => {
+                for p in &post.rows.proc {
+                    if pre.proc(p.oid).is_some_and(|o| o != p) {
+                        mid.push((catalog::PG_PROC_RELID, p.oid, 0));
+                    }
+                }
+            }
+            Stmt::View(v) if v.replace && new.is_empty() => {
+                if let Some(r) = rel_of(&v.view) {
+                    mid.push((catalog::PG_CLASS_RELID, r, 0));
+                    // more columns: stock alters the view first
+                    if post.columns(r).len() > pre.columns(r).len() {
+                        again = 1;
+                    }
+                }
+            }
+            _ => {}
+        }
         let schema_only = matches!(stmt, Stmt::CreateSchema(_));
         let mut seqs = Vec::new();
-        let mut mid = Vec::new();
         let mut idx = Vec::new();
         for x in new {
             if schema_only && x.0 != catalog::PG_NAMESPACE_RELID {
@@ -986,14 +1110,18 @@ fn collected(
                         b't' => {}
                         b'c' if post.typ(r.reltype).is_some() => {}
                         b'S' => seqs.push(x),
-                        b'i' | b'I' => idx.push(x),
+                        b'i' | b'I' => {
+                            if !skip_index(stmt, post, x.1) {
+                                idx.push(x)
+                            }
+                        }
                         _ => mid.push(x),
                     }
                 }
                 catalog::PG_TYPE_RELID => {
                     let Some(t) = post.typ(x.1) else { continue };
-                    let rel_composite = t.typrelid != 0
-                        && post.rel(t.typrelid).is_some_and(|r| r.relkind == b'c');
+                    let rel_composite =
+                        t.typrelid != 0 && post.rel(t.typrelid).is_some_and(|r| r.relkind == b'c');
                     let auto_array = t.typcategory == b'A' && t.typelem != 0;
                     if t.typtype == b'm' || auto_array || (t.typrelid != 0 && !rel_composite) {
                         continue;
@@ -1006,7 +1134,12 @@ fn collected(
                     }
                 }
                 2618 => {
-                    if post.rows.rewrite.iter().any(|r| r.oid == x.1 && r.rulename != "_RETURN") {
+                    if post
+                        .rows
+                        .rewrite
+                        .iter()
+                        .any(|r| r.oid == x.1 && r.rulename != "_RETURN")
+                    {
                         mid.push(x)
                     }
                 }
@@ -1033,24 +1166,54 @@ fn collected(
         let table_like = tag == "CREATE TABLE";
         let mut out = Vec::new();
         for &x in seqs.iter().chain(&mid).chain(&idx) {
-            let Some(id) = identify(post, temp, x) else { continue };
+            let Some(id) = identify(post, temp, x) else {
+                continue;
+            };
             let own = own_tag(post, x, &id);
-            let t = if own == tag || (own == "CREATE TABLE" && matches!(tag, "CREATE TABLE AS" | "SELECT INTO")) {
+            let t = if own == tag
+                || (own == "CREATE TABLE" && matches!(tag, "CREATE TABLE AS" | "SELECT INTO"))
+            {
                 tag.to_string()
             } else {
                 own
             };
-            out.push(Cmd {
-                addr: x,
-                tag: t,
-                ident: id,
-                in_extension,
-            });
+            for _ in 0..=again {
+                out.push(Cmd {
+                    addr: x,
+                    tag: t.clone(),
+                    ident: id.clone(),
+                    in_extension,
+                });
+            }
         }
         if table_like {
             out.extend(seqs.iter().filter_map(|&x| mk(x, "ALTER SEQUENCE".into())));
         }
         return out;
+    }
+    if tag == "REINDEX" {
+        let Stmt::Reindex(r) = stmt else {
+            return Vec::new();
+        };
+        let Some(rv) = &r.relation else {
+            return Vec::new();
+        };
+        let Some(rel) = rel_of(rv) else {
+            return Vec::new();
+        };
+        let idxs: Vec<Oid> = match r.kind {
+            ast::ReindexObjectType::Index => vec![rel],
+            ast::ReindexObjectType::Table => {
+                let mut v: Vec<Oid> = post.indexes_of(rel).map(|i| i.indexrelid).collect();
+                v.sort_unstable();
+                v
+            }
+            _ => Vec::new(),
+        };
+        return idxs
+            .into_iter()
+            .filter_map(|i| mk((catalog::PG_CLASS_RELID, i, 0), "REINDEX".into()))
+            .collect();
     }
     // ALTER on a relation: the relation
     if tag.starts_with("ALTER ") || tag == "REFRESH MATERIALIZED VIEW" {
@@ -1063,17 +1226,7 @@ fn collected(
             Stmt::RefreshMatView(r) => Some(&r.relation),
             _ => None,
         };
-        let relid = rv.and_then(|rv| {
-            post.range_var_get_relid(
-                ctx.search_path,
-                rv.catalogname.as_deref(),
-                rv.schemaname.as_deref(),
-                &rv.relname,
-                true,
-            )
-            .ok()
-            .flatten()
-        });
+        let relid = rv.and_then(rel_of);
         // a renamed or moved relation is found by its new name
         let relid = relid.or_else(|| match stmt {
             Stmt::Rename(r) if r.rename_type != ObjectType::Column => {
@@ -1090,17 +1243,43 @@ fn collected(
             }
             Stmt::AlterObjectSchema(o) => {
                 let rv = o.relation.as_ref()?;
-                post.range_var_get_relid(ctx.search_path, None, Some(&o.newschema), &rv.relname, true)
-                    .ok()
-                    .flatten()
+                post.range_var_get_relid(
+                    ctx.search_path,
+                    None,
+                    Some(&o.newschema),
+                    &rv.relname,
+                    true,
+                )
+                .ok()
+                .flatten()
             }
             _ => None,
         });
+        let mut out = Vec::new();
+        if let (Some(r), Stmt::AlterTable(at)) = (relid, stmt) {
+            // a new column type goes on to an identity column's sequence
+            for c in &at.cmds {
+                if c.subtype == ast::AlterTableType::AlterColumnType
+                    && let Some(col) = c.name.as_deref()
+                    && let Some(att) = post.columns(r).iter().find(|x| x.attname == col)
+                    && att.attidentity != 0
+                    && let Some(&(seq, _, _)) = post
+                        .rows
+                        .identity_seqs
+                        .iter()
+                        .find(|s| s.1 == r && s.2 == att.attnum)
+                    && let Some(c) = mk((catalog::PG_CLASS_RELID, seq, 0), "ALTER SEQUENCE".into())
+                {
+                    out.push(c);
+                }
+            }
+        }
         if let Some(r) = relid
             && let Some(c) = mk((catalog::PG_CLASS_RELID, r, 0), tag.to_string())
         {
-            return vec![c];
+            out.push(c);
         }
+        return out;
     }
     Vec::new()
 }

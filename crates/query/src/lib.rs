@@ -105,6 +105,7 @@ mod likeclause;
 mod matview;
 pub mod nodes;
 mod objaddr;
+mod objaddr_sql;
 pub mod opcmds;
 pub(crate) mod partcmds;
 pub(crate) mod partition;

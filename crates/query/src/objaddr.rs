@@ -141,6 +141,15 @@ pub(crate) fn identify(cat: &CatalogSnapshot, temp: Option<Oid>, a: ObjAddr) -> 
             let t = cat.typ(obj)?;
             id.type_desc = "type".into();
             id.identity = type_q(cat, obj);
+            // get_namespace_name_or_temp
+            if let Some(tn) = temp.and_then(|t| cat.namespace(t))
+                && t.typnamespace == tn.oid
+            {
+                let pre = format!("{}.", q(&tn.nspname));
+                if let Some(rest) = id.identity.strip_prefix(&pre) {
+                    id.identity = format!("pg_temp.{rest}");
+                }
+            }
             id.names = vec![id.identity.clone()];
             id.schema = nsp(t.typnamespace);
             id.name = Some(t.typname.clone());
@@ -357,3 +366,28 @@ const PG_REWRITE_RELID: Oid = 2618;
 const PG_CAST: Oid = 2605;
 const PG_CONSTRAINT: Oid = 2606;
 const PG_ATTRDEF: Oid = 2604;
+
+/// The namespace of an object (`get_object_attnum_namespace`, and for the
+/// defaults, triggers and policies of a table, the table's).
+pub(crate) fn object_namespace(cat: &CatalogSnapshot, a: ObjAddr) -> Option<Oid> {
+    use catalog::*;
+    let rel = |r: Oid| cat.rel(r).map(|r| r.relnamespace);
+    match a.0 {
+        PG_CLASS_RELID => rel(a.1),
+        PG_PROC_RELID => cat.proc(a.1).map(|p| p.pronamespace),
+        PG_TYPE_RELID => cat.typ(a.1).map(|t| t.typnamespace),
+        PG_COLLATION => cat.collation(a.1).map(|c| c.collnamespace),
+        PG_CONSTRAINT => cat.constraint(a.1).map(|c| c.connamespace),
+        PG_OPERATOR => cat.oper(a.1).map(|o| o.oprnamespace),
+        PG_OPCLASS => cat.opclass(a.1).map(|o| o.opcnamespace),
+        PG_OPFAMILY => cat.opfamily(a.1).map(|o| o.opfnamespace),
+        PG_TS_PARSER => cat.rows.ts_parser.iter().find(|r| r.oid == a.1).map(|r| r.prsnamespace),
+        PG_TS_DICT => cat.rows.ts_dict.iter().find(|r| r.oid == a.1).map(|r| r.dictnamespace),
+        PG_TS_TEMPLATE => cat.rows.ts_template.iter().find(|r| r.oid == a.1).map(|r| r.tmplnamespace),
+        PG_TS_CONFIG => cat.rows.ts_config.iter().find(|r| r.oid == a.1).map(|r| r.cfgnamespace),
+        PG_ATTRDEF => cat.rows.attrdef.iter().find(|d| d.oid == a.1).and_then(|d| rel(d.adrelid)),
+        PG_TRIGGER => cat.trigger(a.1).and_then(|t| rel(t.tgrelid)),
+        PG_POLICY => cat.rows.policy.iter().find(|p| p.oid == a.1).and_then(|p| rel(p.polrelid)),
+        _ => None,
+    }
+}

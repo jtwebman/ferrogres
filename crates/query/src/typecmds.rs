@@ -521,13 +521,14 @@ pub(crate) fn describe(cx: &Cx, (class, obj, sub): ObjAddr) -> Msg {
         let Some(r) = cat.rel(relid) else {
             return relid.to_string();
         };
+        let q = |s: &str| guc::quote_identifier(s, false);
         if cat.relation_is_visible(cx.sp, relid) {
-            r.relname.clone()
+            q(&r.relname)
         } else {
             let nsp = cat
                 .namespace(r.relnamespace)
                 .map_or("", |n| n.nspname.as_str());
-            format!("{nsp}.{}", r.relname)
+            format!("{}.{}", q(nsp), q(&r.relname))
         }
     };
     match class {

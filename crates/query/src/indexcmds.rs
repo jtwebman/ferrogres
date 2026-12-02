@@ -1618,12 +1618,23 @@ fn reindex(
                 v.extend(cat.indexes_of(rel.reltoastrelid).map(|i| i.indexrelid));
             }
             if v.is_empty() {
-                notices.push(report!(
-                    Notice,
-                    sqlstate::SUCCESSFUL_COMPLETION,
-                    "table \"%s\" has no indexes to reindex",
-                    &rel.relname
-                ));
+                let conc = stmt.params.iter().any(|p| p.defname == "concurrently")
+                    && rel.relpersistence != b't';
+                notices.push(if conc {
+                    report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "table \"%s\" has no indexes that can be reindexed concurrently",
+                        &rel.relname
+                    )
+                } else {
+                    report!(
+                        Notice,
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        "table \"%s\" has no indexes to reindex",
+                        &rel.relname
+                    )
+                });
                 return Ok(None);
             }
             v
