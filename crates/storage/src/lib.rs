@@ -119,6 +119,8 @@ pub struct Cluster {
     pub(crate) relmap_pending: std::sync::Mutex<Vec<relmap::Pending>>,
     /// One map file writer at a time (`RelationMappingLock`).
     pub(crate) relmap_write: std::sync::Mutex<()>,
+    /// Where TOAST tables' `pg_class` rows are ([`toast`]'s relcache).
+    pub(crate) toast_rels: toast::RelCache,
 }
 
 impl Cluster {
@@ -138,6 +140,7 @@ impl Cluster {
             checkpointing: Default::default(),
             relmap_pending: Default::default(),
             relmap_write: Default::default(),
+            toast_rels: Default::default(),
         })
     }
 

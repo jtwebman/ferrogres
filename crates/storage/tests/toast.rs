@@ -162,3 +162,145 @@ fn compressed_and_external_values_read_plain() {
     assert_eq!(n, 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fetching a value costs the same whatever the TOAST table's size: 100
+/// values read from a table with 100 external values and from one with
+/// 4,000 take about as long (a scan per value would be ~40 times slower).
+/// Also reads slices through the `(chunk_id, chunk_seq)` index.
+#[test]
+fn toast_fetch_cost_does_not_grow_with_table() {
+    let Some(bin) = bin_dir() else {
+        eprintln!("skipping: stock binaries not found");
+        return;
+    };
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = tmp.join(format!("storage-toastn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(Command::new(bin.join("initdb"))
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--no-instructions",
+            "-D",
+        ])
+        .arg(&dir));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    run(Command::new(bin.join("pg_ctl"))
+        .args(["start", "-w", "-l"])
+        .arg(dir.join("server.log"))
+        .arg("-o")
+        .arg(format!(
+            "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c autovacuum=off"
+        ))
+        .arg("-D")
+        .arg(&dir));
+    let psql = |q: &str| {
+        run(Command::new(bin.join("psql"))
+            .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
+            .args(["-p", &port, "-U", "postgres", "-d", "postgres", "-c", q]))
+    };
+    // 5,000 bytes, uncompressed: 3 chunks per value.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ids = Vec::new();
+        for (t, n) in [("small", 100), ("big", 4000)] {
+            psql(&format!(
+                "create table {t} (id int, v text storage external); \
+                 insert into {t} select g, repeat(lpad(g::text, 8, '0'), 625) \
+                 from generate_series(1, {n}) g"
+            ));
+            ids.push(psql(&format!(
+                "select oid || ',' || relfilenode from pg_class where relname = '{t}'"
+            )));
+        }
+        psql("checkpoint");
+        ids
+    }));
+    let _ = Command::new(bin.join("pg_ctl"))
+        .args(["stop", "-w", "-m", "fast", "-D"])
+        .arg(&dir)
+        .output();
+    let ids = result.unwrap();
+
+    let c = Cluster::open(&dir).unwrap();
+    let db = Db {
+        oid: 5,
+        tablespace: 1663,
+    };
+    let desc = [
+        Attr {
+            name: "id".into(),
+            typid: 23,
+            len: 4,
+            byval: true,
+            align: b'i',
+            storage: b'p',
+        },
+        Attr {
+            name: "v".into(),
+            typid: 25,
+            len: -1,
+            byval: false,
+            align: b'i',
+            storage: b'e',
+        },
+    ];
+    let want = |id: i32| format!("{id:08}").repeat(625);
+    let locs: Vec<_> = (ids.iter())
+        .zip(["small", "big"])
+        .map(|(s, name)| {
+            let v: Vec<u32> = s.trim().split(',').map(|s| s.parse().unwrap()).collect();
+            c.locator(Some(db), v[0], name, v[1], 0).unwrap()
+        })
+        .collect();
+    // Best of 3: the first 100 values of each table.
+    let time = |loc| {
+        (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                for t in c.scan(loc).unwrap().take(100) {
+                    let v = t.unwrap().deform(&c, &desc).unwrap();
+                    let id = v[0].as_ref().unwrap().as_i32();
+                    assert!(v[1].as_ref().unwrap().as_bytes() == want(id).as_bytes());
+                }
+                t0.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, big) = (time(locs[0]), time(locs[1]));
+    eprintln!("100 values: {small:?} (100 in table), {big:?} (4000 in table)");
+    assert!(
+        big < small * 5 + std::time::Duration::from_millis(20),
+        "fetch cost grows with the TOAST table: {small:?} vs {big:?}"
+    );
+
+    // Slices: one chunk, a chunk range, past the end.
+    let t = c.scan(locs[1]).unwrap().nth(41).unwrap().unwrap();
+    let id = t.deform(&c, &desc).unwrap()[0].as_ref().unwrap().as_i32();
+    let mut ptr = None;
+    t.deform_with(&desc, &mut |p| {
+        ptr = Some(*p);
+        Ok(Vec::new())
+    })
+    .unwrap();
+    let (ptr, w) = (ptr.unwrap(), want(id));
+    for (off, len) in [(10, 5), (1990, 2100), (3000, -1), (4990, 50), (6000, 5)] {
+        let got = storage::toast::fetch_datum_slice(&c, locs[1], &ptr, off, len).unwrap();
+        let end = if len < 0 {
+            w.len()
+        } else {
+            (off + len) as usize
+        }
+        .min(w.len());
+        let exp = w.as_bytes().get(off as usize..end).unwrap_or(&[]);
+        assert!(got == exp, "slice {off}+{len}: {} bytes", got.len());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
