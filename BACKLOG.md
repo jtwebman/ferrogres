@@ -507,7 +507,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `copy.sql`/`copy2.sql` COPY statements (not blocked by other features) match stock.
 
 ### P1-65 triggers (CREATE TRIGGER + PL/pgSQL trigger functions)
-- status: todo (slice 1 done; slice 2: transition tables (REFERENCING) via named tuplestores, deferred constraint triggers at commit + SET CONSTRAINTS, row triggers on partitioned tables, event triggers, `old.*` as whole-row in WHEN/PL (tgqual), extended-protocol COPY, WHEN on system columns)
+- status: doing (slice 2: transition tables + event triggers, agent p1-triggers2)
 - deps: P1-55
 - owns: crates/catalog (pg_trigger), crates/query (trigger firing in ModifyTable, `trigger.c`), crates/plpgsql (trigger entry, NEW/OLD/TG_*)
 - do: CREATE/DROP/ALTER TRIGGER, BEFORE/AFTER/INSTEAD OF, ROW/STATEMENT, WHEN, transition tables, constraint triggers later with FKs; PL/pgSQL trigger functions; event triggers separate. (CREATE TRIGGER ~251 errors across the suite.)
@@ -823,11 +823,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: `foreign_data.sql` core cases match stock.
 
 ### P1-111 UPDATE SET (a, b) = (SELECT …), SEARCH/CYCLE, small leftovers
-- status: todo
+- status: done (correlated multi-assign subquery runs once per column — `ponytail:`; SEARCH/CYCLE plan-shape/row-order diffs come from join choice)
 - deps: P1-109
 - owns: crates/query (analyze UPDATE/CTE, exec)
 - do: multi-column assignment `UPDATE … SET (a, b) = (SELECT …)` / `= ROW(…)` / `= (x, y)` incl. in ON CONFLICT DO UPDATE and MERGE (MULTIEXPR sublinks, `parse_target.c`/`nodeSubplan.c`); recursive CTE `SEARCH DEPTH|BREADTH FIRST BY … SET col` and `CYCLE … SET … USING …` (rewrite into the recursive query like `rewriteSearchCycle.c`, viewdef deparse); RETURNING of system columns (xmin…); self-referencing FK in CREATE TEMP TABLE fails; unused subquery outputs still executed (`more than one row returned by a subquery`).
 - done when: those cases of update.sql/with.sql match stock.
+
+### P2-12a GIN, slice 1
+- status: doing (agent p2-gin)
+- deps: P2-4a, P1-86
+- owns: crates/storage (new gin module), crates/query (CREATE INDEX USING gin, planner/executor bitmap scans for GIN), crates/contrib (pg_trgm gin support fns)
+- do: GIN with stock's on-disk format (metapage, entry tree, posting lists/trees with varbyte-encoded item pointers, `ginbtree.c`/`ginentrypage.c`/`gindatapage.c`/`ginpostinglist.c`, fastupdate pending list or `fastupdate=off` first), build + insert + bitmap scan via the opclass support fns (extractValue/extractQuery/consistent/triConsistent/compare); opclasses array_ops, jsonb_ops, jsonb_path_ops, tsvector_ops, pg_trgm gin_trgm_ops; planner: GIN index paths are bitmap-only, with stock's `gincostestimate`; EXPLAIN `Bitmap Index Scan on …`. Oracle test: stock reads our GIN index (amcheck `gin_index_check` if available) and we read stock's.
+- done when: GIN cases of create_index.sql / jsonb / tsearch / pg_trgm index sections give the same results and EXPLAIN as stock.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -946,6 +953,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-111 multi-column UPDATE SET (a,b) = (SELECT …)/ROW()/(x,y) incl. ON CONFLICT/MERGE/rules/views (MULTIEXPR; EXPLAIN + ruleutils like stock), recursive CTE SEARCH/CYCLE (`query/searchcycle.rs`, stored + viewdef; record[] eq/cmp/hash), RETURNING system columns, self-ref FK on first temp table, unused subquery outputs pruned before folding. `tests/sql/multiassign.sql` 116 stmts 0 diffs.
 - P1-110 foreign data: CREATE/ALTER/DROP FOREIGN DATA WRAPPER/SERVER/USER MAPPING/FOREIGN TABLE (all OPTIONS forms, RENAME, OWNER, partitions/inheritance), postgresql_fdw_validator, GRANT/REVOKE + USAGE checks + has_server/fdw_privilege, DROP/REASSIGN OWNED, COMMENT, pg_user_mappings, information_schema foreign_* (pg_options_to_table), handler-less scans/DML error like stock. Also: ALTER COLUMN TYPE / DROP NOT NULL recurse to children, owned sequences move with SET SCHEMA, planner errors deferred to Bind in extended protocol. Full upstream `foreign_data.sql` matches stock (`foreign_data` + `foreign_data_psql` tests).
 - P1-109 RETURNING other tables' columns in UPDATE … FROM / DELETE … USING (+ rule actions, joinview); stock-shaped UPDATE/DELETE target lists (SET values, ctid, other tables' ctids) and EXPLAIN VERBOSE for single-table/inheritance targets; data-modifying WITH (INSERT/UPDATE/DELETE/MERGE … RETURNING in CTEs, stock errors, run-once even if unreferenced, shared snapshot, UPDATE/DELETE accept WITH; CTE AFTER triggers fire at CTE end — `ponytail:`). `tests/sql/returning_from.sql` 159 + `with_dml.sql` 164 stmts 0 diffs. UPDATE OF triggers on virtual generated cols fire only when a dependency changes.
 - Remaining "query execution is not implemented yet" (1,691 in the 43/243 run), by statement: foreign data wrappers/servers/user mappings/foreign tables ~250 (→ P1-110), publications/subscriptions ~200, event triggers ~45, CLUSTER 39, CREATE STATISTICS 30 (+ pg_restore_*_stats ~130), ALTER DEFAULT PRIVILEGES 21, LOCK TABLE 18. Other top errors: non-btree index AMs 158, MERGE on views 114, custom-opclass partitioning 89, WITHOUT OVERLAPS 77, transition-table triggers 76, tid input 76.
