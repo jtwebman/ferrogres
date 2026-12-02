@@ -256,7 +256,8 @@ PgAttribute = 1249; {
     atttypmod: i32, attndims: i16, attbyval: bool, attalign: u8, attstorage: u8,
     attcompression: u8, attnotnull: bool, atthasdef: bool, atthasmissing: bool,
     attidentity: u8, attgenerated: u8, attisdropped: bool, attislocal: bool,
-    attinhcount: i16, attcollation: Oid, attmissingval: Option<Datum>,
+    attinhcount: i16, attcollation: Oid, attoptions: Option<Vec<String>>,
+    attmissingval: Option<Datum>,
 });
 
 impl PgAttribute {
@@ -354,6 +355,7 @@ PgConstraint = 2606; {
     coninhcount: i16, connoinherit: bool, conkey: Option<Vec<i16>>,
     confkey: Option<Vec<i16>>, conpfeqop: Option<Vec<Oid>>, conppeqop: Option<Vec<Oid>>,
     conffeqop: Option<Vec<Oid>>, confdelsetcols: Option<Vec<i16>>, conbin: Option<String>,
+    conperiod: bool, conexclop: Option<Vec<Oid>>,
 });
 
 catalog_row!(/// `pg_range`.

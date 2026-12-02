@@ -1876,6 +1876,8 @@ impl<'a> Ex<'a> {
                 if !iq.is_empty() {
                     self.show_count("Rows Removed by Index Recheck", 2, sh);
                 }
+                let ob: Vec<At<'a>> = index.orderbys.iter().map(|(_, e)| (e, p, lvl)).collect();
+                self.show_qual_sorted("Order By", &ob, prefix, false);
                 let mut q = own(qual);
                 q.extend(merged);
                 self.show_qual("Filter", &q, prefix);
@@ -2315,6 +2317,7 @@ impl<'a> Estimator<'a> {
             | Plan::WorkTableScan { qual, .. } => own(qual, &mut v),
             Plan::IndexScan { qual, index, .. } => {
                 v.extend(index.quals.iter().map(|(_, e)| (e, p, lvl)));
+                v.extend(index.orderbys.iter().map(|(_, e)| (e, p, lvl)));
                 own(qual, &mut v);
             }
             Plan::BitmapIndexScan { index, .. } => {

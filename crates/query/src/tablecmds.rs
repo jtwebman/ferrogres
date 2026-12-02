@@ -966,9 +966,15 @@ fn alter_table_rec(
                         }
                     }
                     ConstrType::Foreign => (ADD_OTHERCONSTR, Work::AddForeignKey((**c).clone())),
-                    ConstrType::Exclusion => {
-                        return Err(not_supported("exclusion constraints"));
-                    }
+                    ConstrType::Exclusion => (
+                        ADD_INDEX,
+                        Work::AddIndex(crate::constraints::index_stmt(
+                            cx,
+                            c,
+                            &crate::constraints::rangevar_of(cat, relid),
+                            None,
+                        )?),
+                    ),
                     _ => return Err(not_supported("this ADD CONSTRAINT")),
                 },
                 _ => return Err(not_supported("this ADD CONSTRAINT")),

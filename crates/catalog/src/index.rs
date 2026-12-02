@@ -42,6 +42,8 @@ pub struct IndexColumn {
     pub opclass: Oid,
     /// `indoption` bits (key columns).
     pub option: i16,
+    /// Operator class options (`attoptions`, `name=value`).
+    pub attoptions: Vec<String>,
 }
 
 /// CREATE INDEX, resolved by the analyzer.
@@ -143,7 +145,11 @@ impl CatalogSnapshot {
                     hasdef: false,
                     generated: 0,
                     collation: c.collation,
-                    options: None,
+                    options: if c.attoptions.is_empty() {
+                        None
+                    } else {
+                        text_array(&c.attoptions)
+                    },
                     islocal: true,
                     inhcount: 0,
                 },
@@ -169,7 +175,10 @@ impl CatalogSnapshot {
                 "indisprimary",
                 boolean(def.constraint.as_ref().is_some_and(|c| c.primary)),
             ),
-            ("indisexclusion", boolean(false)),
+            (
+                "indisexclusion",
+                boolean(def.constraint.as_ref().is_some_and(|c| c.exclop.is_some())),
+            ),
             (
                 "indimmediate",
                 boolean(def.constraint.as_ref().is_none_or(|c| !c.deferrable)),
@@ -208,7 +217,13 @@ impl CatalogSnapshot {
                 con,
                 &c.name,
                 heap.relnamespace,
-                if c.primary { b'p' } else { b'u' },
+                if c.primary {
+                    b'p'
+                } else if def.unique {
+                    b'u'
+                } else {
+                    b'x'
+                },
                 (c.deferrable, c.initdeferred),
                 (true, true),
                 def.heap,
@@ -223,6 +238,18 @@ impl CatalogSnapshot {
             if let Some(pc) = parent_con {
                 for v in vals.iter_mut().filter(|v| v.0 == "conparentid") {
                     v.1 = oid(pc);
+                }
+            }
+            for v in vals.iter_mut() {
+                match v.0 {
+                    "conperiod" => v.1 = boolean(c.period),
+                    "conexclop" => {
+                        v.1 = c.exclop.as_ref().map(|ops| {
+                            let d: Vec<Datum> = ops.iter().map(|&o| Datum::from_oid(o)).collect();
+                            make_array(26, 1, &d, 4, b'i')
+                        })
+                    }
+                    _ => {}
                 }
             }
             rows.constraint.push(w.insert_row(vals)?);
@@ -310,7 +337,12 @@ impl CatalogSnapshot {
             x.create_init_fork(loc)?;
         }
         let snap = CatalogSnapshot::new(self.db, rows);
-        if heap.relpersistence == b'u' {
+        // ambuildempty
+        if heap.relpersistence == b'u' && def.am == storage::gist::GIST_AM_OID {
+            storage::gist::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
+            storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' {
             let all = snap.index_allequalimage(ioid);
             storage::heapam::init_block(x.cluster(), loc, storage::Fork::Init, |p| {
                 btree_metapage(p, all)

@@ -1011,6 +1011,7 @@ fn pl_assign_target(ps: &mut ParseState, tl: &mut [TargetEntry], a: Assign) -> R
             attislocal: true,
             attinhcount: 0,
             attcollation: a.target.collation(),
+            attoptions: None,
             attmissingval: None,
         };
         let tloc = a.target.location();

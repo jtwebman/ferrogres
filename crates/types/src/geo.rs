@@ -25,25 +25,25 @@ use errors::{error, sqlstate};
 
 pub const EPSILON: f64 = 1.0E-06;
 
-fn fp_zero(a: f64) -> bool {
+pub fn fp_zero(a: f64) -> bool {
     a.abs() <= EPSILON
 }
-fn fp_eq(a: f64, b: f64) -> bool {
+pub fn fp_eq(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= EPSILON
 }
-fn fp_ne(a: f64, b: f64) -> bool {
+pub fn fp_ne(a: f64, b: f64) -> bool {
     a != b && (a - b).abs() > EPSILON
 }
-fn fp_lt(a: f64, b: f64) -> bool {
+pub fn fp_lt(a: f64, b: f64) -> bool {
     a + EPSILON < b
 }
-fn fp_le(a: f64, b: f64) -> bool {
+pub fn fp_le(a: f64, b: f64) -> bool {
     a <= b + EPSILON
 }
-fn fp_gt(a: f64, b: f64) -> bool {
+pub fn fp_gt(a: f64, b: f64) -> bool {
     a > b + EPSILON
 }
-fn fp_ge(a: f64, b: f64) -> bool {
+pub fn fp_ge(a: f64, b: f64) -> bool {
     a + EPSILON >= b
 }
 

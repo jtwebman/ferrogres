@@ -98,6 +98,7 @@ mod foreigncmds;
 pub mod funccmds;
 mod generated;
 mod ginutil;
+mod gistutil;
 mod grantcmds;
 mod indexcmds;
 mod inherit;

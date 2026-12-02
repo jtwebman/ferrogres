@@ -6,8 +6,8 @@ mod citext;
 mod pg_trgm;
 
 pub use pg_trgm::{
-    GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, SET_LIMIT_GUC, ThresholdFn, TrgmGin,
-    guc_fn as trgm_guc_fn,
+    GIN_LIMIT_GUCS as TRGM_GIN_LIMIT_GUCS, GIST_SIGLEN_DEFAULT as TRGM_GIST_SIGLEN_DEFAULT,
+    SET_LIMIT_GUC, ThresholdFn, TrgmGin, TrgmGist, guc_fn as trgm_guc_fn,
 };
 
 use types::Builtin;

@@ -509,8 +509,30 @@ pub(crate) fn index_stmt(
     rv: &ast::RangeVar,
     known: Option<&[String]>,
 ) -> Result<ast::IndexStmt> {
-    if c.without_overlaps {
-        return Err(cx.pos(not_supported("WITHOUT OVERLAPS"), c.location));
+    if c.contype == ConstrType::Exclusion {
+        return Ok(ast::IndexStmt {
+            idxname: c.conname.clone(),
+            relation: Some(rv.clone()),
+            access_method: Some(c.access_method.clone().unwrap_or_else(|| "btree".into())),
+            table_space: c.indexspace.clone(),
+            index_params: c.exclusions.iter().map(|(e, _)| e.clone()).collect(),
+            index_including_params: c
+                .including
+                .iter()
+                .map(|n| ast::IndexElem {
+                    name: Some(n.clone()),
+                    location: -1,
+                    ..Default::default()
+                })
+                .collect(),
+            exclude_op_names: c.exclusions.iter().map(|(_, o)| o.clone()).collect(),
+            options: c.options.clone(),
+            where_clause: c.where_clause.clone(),
+            isconstraint: true,
+            deferrable: c.deferrable,
+            initdeferred: c.initdeferred,
+            ..Default::default()
+        });
     }
     let primary = c.contype == ConstrType::Primary;
     let elem = |n: &str| ast::IndexElem {
@@ -546,6 +568,18 @@ pub(crate) fn index_stmt(
         }
         params.push(elem(key));
     }
+    if c.without_overlaps {
+        if c.keys.len() < 2 {
+            return Err(error!(
+                sqlstate::SYNTAX_ERROR,
+                "constraint using WITHOUT OVERLAPS needs at least two columns"
+            ));
+        }
+        // DefineIndex checks the type, at the constraint
+        if let Some(p) = params.last_mut() {
+            p.location = c.location;
+        }
+    }
     let mut including = Vec::new();
     for key in &c.including {
         let exists = known.is_none_or(|k| k.contains(key));
@@ -563,11 +597,16 @@ pub(crate) fn index_stmt(
     Ok(ast::IndexStmt {
         idxname: c.conname.clone(),
         relation: Some(rv.clone()),
-        access_method: c.access_method.clone(),
         table_space: c.indexspace.clone(),
         index_params: params,
         index_including_params: including,
         options: c.options.clone(),
+        access_method: if c.without_overlaps {
+            Some("gist".into())
+        } else {
+            c.access_method.clone()
+        },
+        iswithoutoverlaps: c.without_overlaps,
         unique: true,
         nulls_not_distinct: c.nulls_not_distinct,
         primary,
@@ -599,6 +638,9 @@ pub(crate) fn dedup_index_stmts(stmts: Vec<ast::IndexStmt>) -> Vec<ast::IndexStm
                 && incl(p) == incl(&s)
                 && p.access_method == s.access_method
                 && p.nulls_not_distinct == s.nulls_not_distinct
+                && p.exclude_op_names.is_empty()
+                && s.exclude_op_names.is_empty()
+                && p.iswithoutoverlaps == s.iswithoutoverlaps
                 && p.deferrable == s.deferrable
                 && p.initdeferred == s.initdeferred
         }) {
@@ -622,11 +664,10 @@ pub(crate) fn collect_table(
 ) -> Result<()> {
     match c.contype {
         ConstrType::Check => out.checks.push(c.clone()),
-        ConstrType::Primary | ConstrType::Unique => out.index_cons.push(c.clone()),
-        ConstrType::Foreign => out.fkeys.push(c.clone()),
-        ConstrType::Exclusion => {
-            return Err(cx.pos(not_supported("exclusion constraints"), c.location));
+        ConstrType::Primary | ConstrType::Unique | ConstrType::Exclusion => {
+            out.index_cons.push(c.clone())
         }
+        ConstrType::Foreign => out.fkeys.push(c.clone()),
         _ => return Err(cx.pos(not_supported("table constraints"), c.location)),
     }
     Ok(())
@@ -862,6 +903,7 @@ pub(crate) fn constraint_using_index(
         primary,
         deferrable: c.deferrable,
         initdeferred: c.initdeferred,
+        ..Default::default()
     };
     // The rename already happened; the constraint takes the new name.
     let snap = cur.constraint_using_index(ctx.xact, ixoid, &ic)?;

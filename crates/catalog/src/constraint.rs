@@ -33,13 +33,18 @@ pub struct NewCheck {
     pub validated: bool,
 }
 
-/// A PRIMARY KEY or UNIQUE constraint on a new or existing index.
-#[derive(Clone, Debug, PartialEq)]
+/// A PRIMARY KEY, UNIQUE or EXCLUDE constraint on a new or existing
+/// index.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct IndexConstraint {
     pub name: String,
     pub primary: bool,
     pub deferrable: bool,
     pub initdeferred: bool,
+    /// `conexclop`: the operator per key column (EXCLUDE, WITHOUT OVERLAPS).
+    pub exclop: Option<Vec<Oid>>,
+    /// `conperiod`: WITHOUT OVERLAPS.
+    pub period: bool,
 }
 
 /// A FOREIGN KEY constraint, checked and resolved by the caller

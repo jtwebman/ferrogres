@@ -1362,6 +1362,35 @@ pub(crate) fn get_indexdef(
     attrs_only: bool,
     pretty: Pretty,
 ) -> Result<Option<String>> {
+    get_indexdef_worker(io, indexrelid, colno, attrs_only, pretty, None)
+}
+
+/// `generate_operator_name` for an operator on `typ` both sides.
+fn index_op_name(io: &IoCx, opno: Oid) -> String {
+    let cat = io.cat;
+    let Some(o) = cat.oper(opno) else {
+        return "???".into();
+    };
+    if o.oprnamespace == PG_CATALOG_NSP || io.sp.path.contains(&o.oprnamespace) {
+        o.oprname.clone()
+    } else {
+        let n = cat
+            .namespace(o.oprnamespace)
+            .map_or("???", |n| n.nspname.as_str());
+        format!("OPERATOR({}.{})", quote(n), o.oprname)
+    }
+}
+
+/// `pg_get_indexdef_worker`; `exclude`: an exclusion constraint's
+/// operators (the EXCLUDE clause is printed).
+fn get_indexdef_worker(
+    io: &IoCx,
+    indexrelid: Oid,
+    colno: i32,
+    attrs_only: bool,
+    pretty: Pretty,
+    exclude: Option<&[Oid]>,
+) -> Result<Option<String>> {
     let cat = io.cat;
     let (Some(idx), Some(idxrel)) = (cat.index(indexrelid), cat.rel(indexrelid)) else {
         return Ok(None);
@@ -1378,18 +1407,25 @@ pub(crate) fn get_indexdef(
     };
     let mut exprs = exprs.iter();
     let mut buf = String::new();
-    if !attrs_only {
+    if !attrs_only && exclude.is_some() {
+        let _ = write!(buf, "EXCLUDE USING {} (", quote(&am.amname));
+    } else if !attrs_only {
         let nsp = cat
             .namespace(tbl.relnamespace)
             .map_or("", |n| n.nspname.as_str());
+        // PRETTYFLAG_SCHEMA: generate_relation_name, else qualified
+        let table = if pretty.schema && cat.relation_is_visible(io.sp, idx.indrelid) {
+            quote(&tbl.relname)
+        } else {
+            format!("{}.{}", quote(nsp), quote(&tbl.relname))
+        };
         let _ = write!(
             buf,
-            "CREATE {}INDEX {} ON {}{}.{} USING {} (",
+            "CREATE {}INDEX {} ON {}{} USING {} (",
             if idx.indisunique { "UNIQUE " } else { "" },
             quote(&idxrel.relname),
             if idxrel.relkind == b'I' { "ONLY " } else { "" },
-            quote(nsp),
-            quote(&tbl.relname),
+            table,
             quote(&am.amname)
         );
     }
@@ -1440,10 +1476,15 @@ pub(crate) fn get_indexdef(
                     generate_collation_name(cat, io.sp, indcoll)
                 );
             }
-            // get_opclass_name
+            // get_opclass_name (always, with options)
             let opc = idx.indclass[keyno];
+            let attopts = cat
+                .columns(indexrelid)
+                .get(keyno)
+                .and_then(|a| a.attoptions.clone())
+                .filter(|o| !o.is_empty());
             if let Some(oc) = cat.opclass(opc)
-                && cat.default_opclass(keytype, oc.opcmethod)? != Some(opc)
+                && (attopts.is_some() || cat.default_opclass(keytype, oc.opcmethod)? != Some(opc))
             {
                 if oc.opcnamespace == PG_CATALOG_NSP || io.sp.path.contains(&oc.opcnamespace) {
                     let _ = write!(buf, " {}", quote(&oc.opcname));
@@ -1453,6 +1494,9 @@ pub(crate) fn get_indexdef(
                         .map_or("", |n| n.nspname.as_str());
                     let _ = write!(buf, " {}.{}", quote(n), quote(&oc.opcname));
                 }
+            }
+            if let Some(o) = &attopts {
+                let _ = write!(buf, " ({})", flatten_reloptions(o));
             }
             // amcanorder: btree only here
             if am.amname == "btree" {
@@ -1464,6 +1508,9 @@ pub(crate) fn get_indexdef(
                 } else if opt & 2 != 0 {
                     buf.push_str(" NULLS FIRST");
                 }
+            }
+            if let Some(ops) = exclude {
+                let _ = write!(buf, " WITH {}", index_op_name(io, ops[keyno]));
             }
         }
     }
@@ -1477,11 +1524,12 @@ pub(crate) fn get_indexdef(
         }
         if let Some(p) = &idx.indpred {
             let node = crate::nodes::read::string_to_node(p)?;
-            let _ = write!(
-                buf,
-                " WHERE {}",
-                deparse_expression(io, &node, idx.indrelid, pretty)
-            );
+            let s = deparse_expression(io, &node, idx.indrelid, pretty);
+            if exclude.is_some() {
+                let _ = write!(buf, " WHERE ({s})");
+            } else {
+                let _ = write!(buf, " WHERE {s}");
+            }
         }
     }
     Ok(Some(buf))
@@ -1493,9 +1541,8 @@ fn flatten_reloptions(opts: &[String]) -> String {
     opts.iter()
         .map(|o| {
             let (k, v) = o.split_once('=').unwrap_or((o, ""));
-            let simple = !v.is_empty()
-                && v.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+            // get_reloptions: bare only when quote_identifier leaves it
+            let simple = quote(v) == v;
             let mut s = format!("{}=", quote(k));
             if simple {
                 s.push_str(v);
@@ -1566,7 +1613,16 @@ pub(crate) fn get_constraintdef(
                 buf.push_str("NULLS NOT DISTINCT ");
             }
             let keys = con.conkey.clone().unwrap_or_default();
-            let _ = write!(buf, "({})", cols(&keys).join(", "));
+            let _ = write!(
+                buf,
+                "({}{})",
+                cols(&keys).join(", "),
+                if con.conperiod {
+                    " WITHOUT OVERLAPS"
+                } else {
+                    ""
+                }
+            );
             if let Some(i) = idx
                 && i.indnatts as usize > keys.len()
             {
@@ -1652,7 +1708,13 @@ pub(crate) fn get_constraintdef(
                 let _ = write!(buf, " ({})", cols(c).join(", "));
             }
         }
-        // ponytail: exclusion constraints print as nothing.
+        b'x' => {
+            let ops = con.conexclop.clone().unwrap_or_default();
+            match get_indexdef_worker(io, con.conindid, 0, false, pretty, Some(&ops))? {
+                Some(s) => buf.push_str(&s),
+                None => return Ok(None),
+            }
+        }
         _ => return Ok(None),
     }
     if con.condeferrable {
