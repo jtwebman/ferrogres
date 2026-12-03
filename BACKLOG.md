@@ -932,7 +932,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from constraints, foreign_key, triggers, truncate run individually; stock test 0 diffs + stock reads our folder; regress count not lower.
 
 ### P1-143 constraint gaps
-- status: doing (agent p1-143)
+- status: done (FKs on partitioned tables + other leftovers → P1-143b)
 - deps: —
 - owns: crates/query (tablecmds constraints, ri_triggers), crates/catalog (pg_constraint)
 - do: "table constraints is not supported yet" (alter_table, constraints, generated_stored, generated_virtual, inherit — find which constraint forms); "exclusion constraints on btree indexes" (alter_table, constraints, index_including, inherit); "foreign keys on partitioned tables" (constraints, foreign_key, triggers, truncate); "PRIMARY KEY on a table with inheritance children" (alter_table, constraints, inherit); ALTER CONSTRAINT ... [NO] INHERIT with children (constraints, inherit).
@@ -1293,6 +1293,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-143: table-level NOT NULL [NO INHERIT] (named, from LIKE/parents, stock's conflict errors); EXCLUDE USING btree checked on insert/update/ON CONFLICT/build (full-table scan, `ponytail:`); PRIMARY KEY on tables with inheritance children (children get NOT NULL, refuses NO INHERIT/NOT VALID ones); ALTER CONSTRAINT [NO] INHERIT with children. constraints 513→239, inherit 1127→912, alter_table 870→731 diff lines. Stock test constraint_gaps.
 - P1-142: INSERT/UPDATE subfield + nested subscript assignment (FieldStore, merged per column before execution so rules keep them; pg_get_ruledef/EXPLAIN like stock); (expr).* / (expr).field on ROW(...) and OUT-param/RETURNS TABLE function records; composite FROM functions over row types with dropped columns (hidden slots, view deps on columns). Stock test record_gaps. Also: stock-test harness masks the port only as a whole token (the hash_index_files flake, P4-3b).
 - P4-5b BRIN bloom + minmax-multi: opclass options (support proc 5, attoptions, stock bounds errors), all bloom and minmax-multi opclasses + 17 distance fns, pg_brin_bloom_summary / pg_brin_minmax_multi_summary output; BRIN insert page choice like brin_getinsertbuffer (target block, FSM); brin_vacuum_scan before summarizing. bo_bloom/bo_multi pages byte-identical to stock in brin_index_files.
 - P1-140 stall: CREATE DATABASE copied ~300 files and fsynced each with F_FULLFSYNC (std sync_all) under the global buffer-pool lock, freezing every session's page reads; now copies under the lock and fsyncs after with plain fsync (Smgr::sync_dir), redo too. Fast shutdown and DROP DATABASE FORCE now also cancel a running statement (FATAL like stock). Stock test createdb_no_stall.
