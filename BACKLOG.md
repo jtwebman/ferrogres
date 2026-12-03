@@ -917,11 +917,19 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P1-120 planner/EXPLAIN details seen in joins
-- status: doing (agent p1-120)
+- status: done (left → P1-123)
 - deps: P1-67
 - owns: crates/query (plan, explain)
 - do: (1) scan widths in joins count columns used only in the scan's own filter (stock: only columns needed above the scan, e.g. width=4 not 8) — affects many EXPLAINs; (2) nested-loop Join Filter / hash/merge conds keep the clause as written, stock rebuilds equality join clauses outer = inner (`sj1.a = sj3.c`); (3) hashed SubPlans (`hashed SubPlan N`) for IN under OR/NOT.
 - done when: the `explain` cases dropped from `tests/sql/sublink_join.sql` for these reasons are added back and match stock, plus join.sql examples of (1)/(2).
+
+
+### P1-123 planner — equivalence classes, outer-join reduction, parameterized index scans
+- status: todo
+- deps: P1-120
+- owns: crates/query (plan)
+- do: real EquivalenceClass generation (equivclass.c: derived join clauses like `sj1.a = sj2.a` from `a = b AND b = c`, `generate_base_implied_equalities` filters such as `Filter: (c = a)`), LEFT JOIN → inner reduction when a WHERE qual is strict on the nullable side (prepjointree.c `reduce_outer_joins`), parameterized inner index scans on nested loops, Material over unhashed uncorrelated SubPlans.
+- done when: the 3-way join / correlated-IN explain cases noted in P1-67 and P1-120 match stock in `sublink_join.sql`, plus join.sql examples for outer-join reduction and parameterized index scans.
 
 ### P1-25 query — analyze/plan split and constant folding
 - status: done (leftovers → P1-83)
@@ -1070,6 +1078,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-120 scan `width=` from the rel's reltarget only; inner-join equalities rebuilt per equivalence class like `generate_join_implied_equalities` (range-table order, first member, one per class; hash/merge conds outer = inner); hashed SubPlans (`subplan_is_hashable`, hash-table probe with 3-valued NULL semantics, stock cost/EXPLAIN); SubPlan default selectivity 0.5. 42 EXPLAIN-containing stock tests 0 diffs. Left → P1-123.
 - P1-121 `CatalogSnapshot::merge`: a DDL commit after someone else's rereads only the catalogs that changed (inval.c idea) instead of a full reload under the `Catalogs` mutex (1,307 loads × 54 ms per repro before); `smgr` open-file LRU (fd.c VFD, 1000 files, EMFILE retry, handles dropped on unlink/truncate/replace/dropdb). Repro 85–97 s → 30 s, 0 timeouts. Found the VACUUM FULL pg_class vs CREATE TABLE race → P1-122.
 - P2-5 slice 1: `storage::lmgr::Wait` (XactLockTableWait: condvar per xid, subxacts, cancel/statement_timeout/lock_timeout with stock's CONTEXT) used by `heapam::update_wait`/`delete_wait` and `nbtree::insert_wait`; `heapam::lock_tuple` (heap_lock_tuple, 4 strengths, NOWAIT, SKIP LOCKED, XLOG_HEAP_LOCK); planner rowmarks + LockRows node (EXPLAIN matches); RR serialization errors; RC skips deleted rows, updated rows still error (no EPQ). Use `lmgr::Wait` / `*_wait` for anything else that waits on an xid. Tests `row_lock_waits`, `row_locks`.
 - P2-2b sequences write `XLOG_SEQ_LOG` like sequence.c (log 32 ahead, log on first fetch after a checkpoint, xid assigned so commit flushes; setval/CREATE/ALTER/RESTART log; unlogged init fork; temp none); nextval read-modify-write under one pool lock (fixed two sessions getting the same value). After SIGKILL no value is handed out twice (`we_recover_our_wal`); records match stock. Regress 47/243 after P1-59 (25 min run, 9 files still time out → P1-121).
