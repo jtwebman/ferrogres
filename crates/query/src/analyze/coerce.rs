@@ -849,8 +849,7 @@ impl Cx<'_> {
         }
     }
 
-    /// `check_generic_type_consistency`. ponytail: the anycompatiblerange
-    /// family never matches.
+    /// `check_generic_type_consistency`.
     pub fn check_generic_type_consistency(&self, actual: &[Oid], declared: &[Oid]) -> bool {
         let mut elem: Oid = 0;
         let mut array: Oid = 0;
@@ -858,6 +857,7 @@ impl Cx<'_> {
         let (mut have_anynonarray, mut have_anyenum, mut have_anycompatible_nonarray) =
             (false, false, false);
         let mut anycompatible: Vec<Oid> = Vec::new();
+        let (mut acr, mut acr_elem, mut acm, mut acm_range) = (0, 0, 0, 0);
         for (&decl, &act) in declared.iter().zip(actual) {
             match decl {
                 ANYELEMENT | ANYNONARRAY | ANYENUM => {
@@ -896,11 +896,40 @@ impl Cx<'_> {
                     }
                     *slot = act;
                 }
-                ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
+                ANYCOMPATIBLERANGE => {
                     if act == UNKNOWN {
                         continue;
                     }
-                    return false;
+                    let act = self.cat.base_type(act);
+                    if acr != 0 {
+                        if acr != act {
+                            return false;
+                        }
+                    } else {
+                        acr = act;
+                        acr_elem = self.cat.get_range_subtype(act);
+                        if acr_elem == 0 {
+                            return false;
+                        }
+                        anycompatible.push(acr_elem);
+                    }
+                }
+                ANYCOMPATIBLEMULTIRANGE => {
+                    if act == UNKNOWN {
+                        continue;
+                    }
+                    let act = self.cat.base_type(act);
+                    if acm != 0 {
+                        if acm != act {
+                            return false;
+                        }
+                    } else {
+                        acm = act;
+                        acm_range = self.cat.get_multirange_range(act);
+                        if acm_range == 0 {
+                            return false;
+                        }
+                    }
                 }
                 ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => {
                     have_anycompatible_nonarray |= decl == ANYCOMPATIBLENONARRAY;
@@ -961,6 +990,20 @@ impl Cx<'_> {
         if have_anyenum && self.cat.typ(elem).is_none_or(|t| t.typtype != b'e') {
             return false;
         }
+        if acm != 0 {
+            if acr != 0 {
+                if acm_range != acr {
+                    return false;
+                }
+            } else {
+                acr = acm_range;
+                acr_elem = self.cat.get_range_subtype(acr);
+                if acr_elem == 0 {
+                    return false;
+                }
+                anycompatible.push(acr_elem);
+            }
+        }
         if !anycompatible.is_empty() {
             let Ok(t) = self.select_common_type_from_oids(&anycompatible, true) else {
                 return false;
@@ -969,6 +1012,9 @@ impl Cx<'_> {
                 return false;
             }
             if have_anycompatible_nonarray && self.is_array_domain(t) {
+                return false;
+            }
+            if acr_elem != 0 && acr_elem != t {
                 return false;
             }
         }
@@ -1006,20 +1052,15 @@ impl Cx<'_> {
         let mut have_anymultirange = rettype == ANYMULTIRANGE;
         let mut anycompatible_t: Oid = 0;
         let mut anycompatible_array: Oid = 0;
+        let (mut acr, mut acr_elem, mut acm, mut acm_range) = (0, 0, 0, 0);
+        let mut have_acr = rettype == ANYCOMPATIBLERANGE;
+        let mut have_acm = rettype == ANYCOMPATIBLEMULTIRANGE;
         let mut have_anynonarray = rettype == ANYNONARRAY;
         let mut have_anyenum = rettype == ANYENUM;
         let mut have_anycompatible_nonarray = rettype == ANYCOMPATIBLENONARRAY;
         let mut have_anycompatible_array = rettype == ANYCOMPATIBLEARRAY;
         let mut n_poly = 0;
         let mut anycompatible: Vec<Oid> = Vec::new();
-        let range_err = |name: &str, t: Oid| {
-            error!(
-                sqlstate::DATATYPE_MISMATCH,
-                "argument declared %s is not a range type but type %s",
-                name,
-                fmt(t)
-            )
-        };
         for (&decl, &act) in declared.iter().zip(actual) {
             match decl {
                 ANYELEMENT | ANYNONARRAY | ANYENUM => {
@@ -1126,13 +1167,55 @@ impl Cx<'_> {
                 }
                 ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
                     have_poly_anycompatible = true;
+                    let is_range = decl == ANYCOMPATIBLERANGE;
+                    let (name, kind) = if is_range {
+                        have_acr = true;
+                        ("anycompatiblerange", "a range")
+                    } else {
+                        have_acm = true;
+                        ("anycompatiblemultirange", "a multirange")
+                    };
                     if act == UNKNOWN {
                         continue;
                     }
                     if allow_poly && decl == act {
                         continue;
                     }
-                    return Err(range_err("anycompatiblerange", act));
+                    let act = self.cat.base_type(act);
+                    let slot = if is_range { &mut acr } else { &mut acm };
+                    if *slot != 0 {
+                        if *slot != act {
+                            return mismatch(
+                                error!(
+                                    sqlstate::DATATYPE_MISMATCH,
+                                    "arguments declared \"%s\" are not all alike", name
+                                )
+                                .detail("%s versus %s", errors::args![fmt(*slot), fmt(act)]),
+                            );
+                        }
+                        continue;
+                    }
+                    *slot = act;
+                    let sub = if is_range {
+                        self.cat.get_range_subtype(act)
+                    } else {
+                        self.cat.get_multirange_range(act)
+                    };
+                    if sub == 0 {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "argument declared %s is not %s type but type %s",
+                            name,
+                            kind,
+                            fmt(act)
+                        ));
+                    }
+                    if is_range {
+                        acr_elem = sub;
+                        anycompatible.push(sub);
+                    } else {
+                        acm_range = sub;
+                    }
                 }
                 _ => {}
             }
@@ -1251,6 +1334,42 @@ impl Cx<'_> {
             }
         }
         if have_poly_anycompatible {
+            if acm != 0 {
+                if acr != 0 {
+                    if acm_range != acr {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "argument declared %s is not consistent with argument declared %s",
+                            "anycompatiblemultirange",
+                            "anycompatiblerange"
+                        )
+                        .detail("%s versus %s", errors::args![fmt(acm), fmt(acr)]));
+                    }
+                } else {
+                    acr = acm_range;
+                    acr_elem = self.cat.get_range_subtype(acr);
+                    if acr_elem == 0 {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "argument declared %s is not a multirange type but type %s",
+                            "anycompatiblemultirange",
+                            fmt(acm)
+                        ));
+                    }
+                    have_acr = true;
+                    anycompatible.push(acr_elem);
+                }
+            } else if have_acm && acr != 0 {
+                acm = self.cat.get_range_multirange(acr);
+            }
+            let unknown_err = |name: &str| {
+                error!(
+                    sqlstate::DATATYPE_MISMATCH,
+                    "could not determine polymorphic type %s because input has type %s",
+                    name,
+                    "unknown"
+                )
+            };
             if !anycompatible.is_empty() {
                 anycompatible_t = self.select_common_type_from_oids(&anycompatible, false)?;
                 if !self.verify_common_type_from_oids(anycompatible_t, &anycompatible) {
@@ -1269,6 +1388,32 @@ impl Cx<'_> {
                         ));
                     }
                 }
+                if have_acr {
+                    if acr == 0 {
+                        return Err(unknown_err("anycompatiblerange"));
+                    }
+                    if acr_elem != anycompatible_t {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "anycompatiblerange type %s does not match anycompatible type %s",
+                            fmt(acr),
+                            fmt(anycompatible_t)
+                        ));
+                    }
+                }
+                if have_acm {
+                    if acm == 0 {
+                        return Err(unknown_err("anycompatiblemultirange"));
+                    }
+                    if acr_elem != anycompatible_t {
+                        return Err(error!(
+                            sqlstate::DATATYPE_MISMATCH,
+                            "anycompatiblemultirange type %s does not match anycompatible type %s",
+                            fmt(acm),
+                            fmt(anycompatible_t)
+                        ));
+                    }
+                }
                 if have_anycompatible_nonarray && self.is_array_domain(anycompatible_t) {
                     return Err(error!(
                         sqlstate::DATATYPE_MISMATCH,
@@ -1279,14 +1424,24 @@ impl Cx<'_> {
             } else if allow_poly {
                 anycompatible_t = ANYCOMPATIBLE;
                 anycompatible_array = ANYCOMPATIBLEARRAY;
+                acr = ANYCOMPATIBLERANGE;
+                acm = ANYCOMPATIBLEMULTIRANGE;
             } else {
                 anycompatible_t = TEXT;
                 anycompatible_array = TEXTARRAY;
+                if have_acr {
+                    return Err(unknown_err("anycompatiblerange"));
+                }
+                if have_acm {
+                    return Err(unknown_err("anycompatiblemultirange"));
+                }
             }
             for d in declared.iter_mut() {
                 match *d {
                     ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => *d = anycompatible_t,
                     ANYCOMPATIBLEARRAY => *d = anycompatible_array,
+                    ANYCOMPATIBLERANGE => *d = acr,
+                    ANYCOMPATIBLEMULTIRANGE => *d = acm,
                     _ => {}
                 }
             }
@@ -1364,9 +1519,8 @@ impl Cx<'_> {
             }
             ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY => anycompatible_t,
             ANYCOMPATIBLEARRAY => anycompatible_array,
-            ANYCOMPATIBLERANGE | ANYCOMPATIBLEMULTIRANGE => {
-                return Err(super::not_supported("range types"));
-            }
+            ANYCOMPATIBLERANGE => acr,
+            ANYCOMPATIBLEMULTIRANGE => acm,
             t => t,
         })
     }
