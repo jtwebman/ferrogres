@@ -814,6 +814,12 @@ fn column_size(cx: &FnCx, a: &[Option<Datum>], stored: bool) -> Result<Option<Da
 pub fn io_in(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
     let s = String::from_utf8_lossy(bytes(&a[0])).into_owned();
     let typmod = a.get(2).and_then(|d| d.as_ref()).map_or(-1, |d| d.as_i32());
+    // array_in: the element type is its second argument.
+    if cx.rettype == typeio::oid::ANYARRAY
+        && let Some(Some(e)) = a.get(1)
+    {
+        return typeio::array_input(cx.io, e.as_oid(), &s, typmod).map(Some);
+    }
     typeio::input(cx.io, cx.rettype, &s, typmod).map(Some)
 }
 
