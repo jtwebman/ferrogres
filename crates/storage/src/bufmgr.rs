@@ -346,6 +346,9 @@ impl Buffers {
             w.insert(smgr, bytes)
         })?;
         for b in &rec.blocks {
+            if b.flags & xlog::REGBUF_NO_CHANGE != 0 {
+                continue;
+            }
             let tag = (b.rel, b.fork, b.blk);
             let p = pool.pages.get_mut(&tag).unwrap();
             if !page::is_new(&p[..]) {

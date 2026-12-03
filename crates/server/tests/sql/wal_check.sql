@@ -19,6 +19,11 @@ set enable_bitmapscan = off;
 select count(*) from t where a between 100 and 200;
 select count(*) from t where b > 'v39';
 select count(*) from t where p <@ box '(0,0),(10,10)';
+select count(*), sum(a) from hw where a = 7;
+select count(*) from hw where a = 5;
+select count(*) from hw where a = 8;
+select count(*) from hw where a = 9;
+select a from hw where b = md5('4321');
 set enable_bitmapscan = on;
 select count(*) from t where arr @> '{3}';
 \c waldb

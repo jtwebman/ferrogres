@@ -300,6 +300,7 @@ impl<'a> Redo<'a> {
             xlog::RM_HEAP_ID => crate::heapam_xlog::heap_redo(self, r)?,
             xlog::RM_HEAP2_ID => crate::heapam_xlog::heap2_redo(self, r)?,
             xlog::RM_BTREE_ID => crate::nbtree::xlog::btree_redo(self, r)?,
+            xlog::RM_HASH_ID => crate::hash::xlog::hash_redo(self, r)?,
             xlog::RM_SEQ_ID => crate::sequence::seq_redo(self, r)?,
             _ => false,
         };

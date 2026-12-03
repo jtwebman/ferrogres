@@ -58,6 +58,7 @@ pub mod control;
 mod fsync;
 pub mod gin;
 pub mod gist;
+pub mod hash;
 pub mod heap;
 pub mod heapam;
 mod heapam_xlog;

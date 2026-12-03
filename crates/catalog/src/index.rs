@@ -340,6 +340,9 @@ impl CatalogSnapshot {
         // ambuildempty
         if heap.relpersistence == b'u' && def.am == storage::gist::GIST_AM_OID {
             storage::gist::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' && def.am == storage::hash::HASH_AM_OID {
+            let ix = snap.hash_index(ioid, loc);
+            storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' {
@@ -540,6 +543,24 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         crate::tablecmds::swap_in(&mut rows.index, new, |r| r.indexrelid);
         Ok(CatalogSnapshot::new(self.db, rows))
+    }
+
+    /// Hash index `index` stored at `loc` (its hash function's OID and
+    /// fillfactor, for `hashbuildempty`).
+    pub fn hash_index(&self, index: Oid, loc: RelFileLocator) -> storage::hash::HashIndex {
+        let rel = self.rel(index);
+        let procid = (self.index(index))
+            .and_then(|i| self.opclass(*i.indclass.first()?))
+            .and_then(|o| self.amproc(o.opcfamily, o.opcintype, o.opcintype, 1))
+            .map_or(0, |p| p.amproc);
+        storage::hash::HashIndex {
+            loc,
+            name: rel.map_or(String::new(), |r| r.relname.clone()),
+            procid,
+            fillfactor: (rel.iter().flat_map(|r| r.reloptions.iter().flatten()))
+                .find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok())
+                .unwrap_or(storage::hash::HASH_DEFAULT_FILLFACTOR),
+        }
     }
 
     /// `_bt_allequalimage`: whether every key column's opclass says equal

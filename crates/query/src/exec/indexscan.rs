@@ -505,11 +505,20 @@ impl GistNode {
     }
 }
 
+/// A hash index scan: the candidate TIDs (fetched at the first row) and
+/// the conditions every row is rechecked against.
+struct HashNode {
+    keys: crate::hashutil::HashKeys,
+    recheck: Vec<ExprState>,
+    tids: Option<std::vec::IntoIter<Tid>>,
+}
+
 /// `IndexScanState` (and `IndexOnlyScanState`).
 pub struct IndexScanNode {
     heap: HeapCols,
     keys: Option<IndexKeys>,
     gist: Option<Box<GistNode>>,
+    hash: Option<Box<HashNode>>,
     backward: bool,
     filter: Vec<ExprState>,
     started: bool,
@@ -539,9 +548,19 @@ impl<'a> IndexScanNode {
         let is_gist = cat
             .rel(index.indexid)
             .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID);
+        let hash = match cat.rel(index.indexid) {
+            Some(r) if r.relam == storage::hash::HASH_AM_OID => Some(Box::new(HashNode {
+                keys: crate::hashutil::HashKeys::new(cx, index)?,
+                recheck: (index.quals.iter())
+                    .map(|(_, e)| compile(cat, e, &l))
+                    .collect::<Result<_>>()?,
+                tids: None,
+            })),
+            _ => None,
+        };
         Ok(IndexScanNode {
             heap: HeapCols::new(cx, *relid, cols)?,
-            keys: if is_gist {
+            keys: if is_gist || hash.is_some() {
                 None
             } else {
                 Some(IndexKeys::new(cx, index, &l)?)
@@ -551,6 +570,7 @@ impl<'a> IndexScanNode {
             } else {
                 None
             },
+            hash,
             backward: *backward,
             filter: q
                 .iter()
@@ -576,6 +596,30 @@ impl<'a> IndexScanNode {
                     return Ok(None);
                 };
                 if qual(&self.filter, &row, cx)? {
+                    self.last = Some(tid);
+                    return Ok(Some(row));
+                }
+            }
+        }
+        if let Some(h) = &mut self.hash {
+            self.last = None;
+            if h.tids.is_none() {
+                let (mut t, n) = h.keys.tids(cx)?;
+                cx.instr(|i| i.searches += n as f64);
+                if self.backward {
+                    t.reverse();
+                }
+                h.tids = Some(t.into_iter());
+            }
+            loop {
+                cx.check_cancel()?;
+                let Some(tid) = h.tids.as_mut().unwrap().next() else {
+                    return Ok(None);
+                };
+                let Some(row) = self.heap.fetch(cx, tid)? else {
+                    continue;
+                };
+                if super::expr::qual_n(&h.recheck, &row, cx, 2)? && qual(&self.filter, &row, cx)? {
                     self.last = Some(tid);
                     return Ok(Some(row));
                 }
@@ -637,6 +681,7 @@ enum BitmapTree {
     Index(usize, IndexKeys),
     Gin(usize, crate::ginutil::GinKeys),
     Gist(usize, crate::gistutil::GistKeys),
+    Hash(usize, crate::hashutil::HashKeys),
     And(usize, Vec<BitmapTree>),
     Or(usize, Vec<BitmapTree>),
 }
@@ -666,6 +711,18 @@ impl BitmapTree {
                 BitmapTree::Gist(
                     super::instr::key(p),
                     crate::gistutil::GistKeys::new(cx, index)?,
+                )
+            }
+            Plan::BitmapIndexScan { index, .. }
+                if cx
+                    .io
+                    .cat
+                    .rel(index.indexid)
+                    .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID) =>
+            {
+                BitmapTree::Hash(
+                    super::instr::key(p),
+                    crate::hashutil::HashKeys::new(cx, index)?,
                 )
             }
             Plan::BitmapIndexScan { index, .. } => {
@@ -711,6 +768,10 @@ impl BitmapTree {
                 let mut s = BTreeSet::new();
                 let n = g.tids(cx, &mut s)?;
                 (*k, n, s)
+            }
+            BitmapTree::Hash(k, h) => {
+                let (t, n) = h.tids(cx)?;
+                (*k, n, t.into_iter().collect())
             }
 
             BitmapTree::And(k, cs) => {

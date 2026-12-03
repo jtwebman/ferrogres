@@ -23,6 +23,16 @@ select nextval('s0');
 checkpoint;
 -- first nextval after a checkpoint logs again (page LSN before the redo point)
 select nextval('s0');
+-- hash indexes: build, splits, overflow pages, VACUUM's deletes and squeeze
+create table hw (a int, b text);
+create index hw_a on hw using hash (a);
+insert into hw select g % 300, md5(g::text) from generate_series(1, 6000) g;
+create index hw_b on hw using hash (b);
+insert into hw select 7, 'seven' from generate_series(1, 800) g;
+delete from hw where a = 5;
+begin; insert into hw select 8, 'eight' from generate_series(1, 900) g; rollback;
+vacuum hw;
+insert into hw select 9, 'nine' from generate_series(1, 300) g;
 create table big (id int primary key, v text);
 insert into big select g, repeat(md5(g::text), 300) from generate_series(1, 30) g;
 update big set v = v || 'x' where id % 3 = 0;
@@ -34,6 +44,7 @@ alter table pop add column c int default 7;
 update pop set c = 8 where a < 10;
 create unlogged table ul (a int primary key);
 insert into ul select generate_series(1, 100);
+create index ul_h on ul using hash (a);
 create temp table tt (a int primary key);
 insert into tt select generate_series(1, 100);
 create sequence s;

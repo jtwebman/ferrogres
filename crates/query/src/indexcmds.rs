@@ -100,6 +100,11 @@ pub(crate) fn gist_option(name: &str) -> Option<(u8, f64, f64)> {
     })
 }
 
+/// Hash reloptions (reloptions.c, `RELOPT_KIND_HASH`).
+pub(crate) fn hash_option(name: &str) -> Option<(u8, f64, f64)> {
+    (name == "fillfactor").then_some((b'i', 10.0, 100.0))
+}
+
 /// GIN reloptions (reloptions.c, `RELOPT_KIND_GIN`).
 pub(crate) fn gin_option(name: &str) -> Option<(u8, f64, f64)> {
     Some(match name {
@@ -466,9 +471,10 @@ pub(crate) fn define_index_with(
     };
     let gin = am_oid == crate::ginutil::GIN_AM_OID;
     let gist = am_oid == crate::gistutil::GIST_AM_OID;
-    if am != "btree" && !gin && !gist {
+    let hash = am_oid == storage::hash::HASH_AM_OID;
+    if am != "btree" && !gin && !gist && !hash {
         return Err(not_supported(
-            "index access methods other than btree, gin and gist",
+            "index access methods other than btree, gin, gist and hash",
         ));
     }
     let no_support = |m: &'static str| {
@@ -500,8 +506,9 @@ pub(crate) fn define_index_with(
             errors::args![am],
         ));
     }
-    if gin {
-        // DefineIndex: what the AM can't do (amcanunique, amcaninclude)
+    if gin || hash {
+        // DefineIndex: what the AM can't do (amcanunique, amcaninclude,
+        // amcanmulticol)
         let no = |m: &'static str| {
             PgError::new(
                 errors::Severity::Error,
@@ -515,6 +522,11 @@ pub(crate) fn define_index_with(
         }
         if !stmt.index_including_params.is_empty() {
             return Err(no("access method \"%s\" does not support included columns"));
+        }
+        if hash && nkey > 1 {
+            return Err(no(
+                "access method \"%s\" does not support multicolumn indexes",
+            ));
         }
     }
     // transformIndexStmt: the predicate and the expressions, against the
@@ -556,6 +568,8 @@ pub(crate) fn define_index_with(
             gin_option
         } else if gist {
             gist_option
+        } else if hash {
+            hash_option
         } else {
             btree_option
         },
@@ -740,7 +754,7 @@ pub(crate) fn define_index_with(
                 ));
             }
             opclass = resolve_opclass_am(cx, &elem.opclass, typid, am_oid, am)?;
-            if gin || gist {
+            if gin || gist || hash {
                 let no = |m: &'static str| {
                     let e = PgError::new(
                         errors::Severity::Error,
@@ -821,6 +835,12 @@ pub(crate) fn define_index_with(
                 o.opckeytype
             }
         });
+        // amkeytype: hash index tuples hold an int4 hash code
+        let keytype = if keytype == 0 && hash && i < nkey {
+            types::typoid::INT4
+        } else {
+            keytype
+        };
         if keytype != 0
             && keytype != col.typid
             && let Some(kt) = cat.typ(keytype)
@@ -1422,6 +1442,8 @@ pub(crate) struct IndexInfo {
     pub gin: Option<crate::ginutil::GinInfo>,
     /// A GiST index's state (`bt` then only names the index).
     pub gist: Option<storage::gist::GistIndex>,
+    /// A hash index's state (`bt` then only names the index).
+    pub hash: Option<crate::hashutil::HashInfo>,
     /// An exclusion constraint's operators (`ii_ExclusionOps`).
     excl: Option<Excl>,
     /// The index's pg_class OID.
@@ -1495,10 +1517,22 @@ fn index_info(
     } else {
         None
     };
-    let (bt, gin) = if let Some(g) = &gist {
+    let hash = if cat
+        .rel(index)
+        .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID)
+    {
+        Some(crate::hashutil::hash_index(cat, c, index)?)
+    } else {
+        None
+    };
+    let named = gist
+        .as_ref()
+        .map(|g| (g.loc, g.name.clone()))
+        .or_else(|| hash.as_ref().map(|h| (h.ix.loc, h.ix.name.clone())));
+    let (bt, gin) = if let Some((loc, name)) = named {
         let bt = BtIndex {
-            loc: g.loc,
-            name: g.name.clone(),
+            loc,
+            name,
             heap_name: cat
                 .rel(ind.indrelid)
                 .map_or(String::new(), |r| r.relname.clone()),
@@ -1632,6 +1666,7 @@ fn index_info(
         bt,
         gin,
         gist,
+        hash,
         schema,
     })
 }
@@ -1715,6 +1750,14 @@ pub(crate) fn insert_entries(
         if let Some(g) = &ix.gin {
             let e = crate::ginutil::entries(g, &values)?;
             storage::gin::build::insert(cx.cluster, &g.ix, &e, tid)?;
+            continue;
+        }
+        if let Some(h) = &ix.hash {
+            // hashinsert: NULLs aren't indexed
+            if let Some(Some(v)) = values.first() {
+                let key = crate::hashutil::hashkey(h.hash, v)?;
+                storage::hash::insert::insert(cx.xact, &h.ix, key, tid)?;
+            }
             continue;
         }
         if let Some(g) = &ix.gist {
@@ -1971,6 +2014,7 @@ pub(crate) fn build_index(
     let mut tuples = Vec::new();
     let mut gin_rows = Vec::new();
     let mut gist_rows = Vec::new();
+    let mut hash_rows = Vec::new();
     let mut live = Vec::new();
     let stats = nbtree::build::heap_scan(x, heap_loc, &heap_name, |tid, t, alive| {
         ctx_check_cancel(ctx)?;
@@ -1987,6 +2031,12 @@ pub(crate) fn build_index(
                     tid,
                     entries: crate::ginutil::entries(g, &values)?,
                 }),
+                None if info.hash.is_some() => {
+                    if let Some(Some(v)) = values.first() {
+                        let h = info.hash.as_ref().unwrap().hash;
+                        hash_rows.push((crate::hashutil::hashkey(h, v)?, tid));
+                    }
+                }
                 None if info.gist.is_some() => {
                     if alive {
                         live.push((tid, values.clone()));
@@ -2012,6 +2062,24 @@ pub(crate) fn build_index(
         info.constraint_error(e)
     };
     let ntuples = match (&info.gin, &info.gist) {
+        _ if info.hash.is_some() => {
+            // hashbuild: buckets for estimate_rel_size's tuple count; sorted
+            // when there are more than fit in memory or the buffers
+            let n = c.nblocks(heap_loc)?;
+            let (_, est) = crate::plan::cost::rel_size(cat, heap, n);
+            let g = ctx.guc.guc();
+            let mut threshold =
+                g.int("maintenance_work_mem") as u64 * 1024 / storage::BLCKSZ as u64;
+            let temp = cat.rel(index).is_some_and(|r| r.relpersistence == b't');
+            let bufs = g.int(if temp {
+                "temp_buffers"
+            } else {
+                "shared_buffers"
+            });
+            threshold = threshold.min(bufs as u64);
+            let h = info.hash.as_ref().unwrap();
+            storage::hash::insert::build(x, &h.ix, hash_rows, est, threshold)?
+        }
         (Some(g), _) => storage::gin::build::build(c, &g.ix, gin_rows)?,
         (_, Some(g)) => {
             storage::gist::build::build(c, g, gist_rows, crate::gistutil::options(cat, index))?

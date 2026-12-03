@@ -220,6 +220,8 @@ struct IndexOpt {
     gin: Option<GinPlan>,
     /// A GiST index (unordered, `amcanorderbyop`, NULL tests).
     gist: bool,
+    /// A hash index (`=` only, unordered, no `amoptionalkey`).
+    hash: bool,
     /// Per column: `amcanreturn`.
     canreturn: Vec<bool>,
 }
@@ -716,10 +718,13 @@ impl Rel<'_, '_> {
             let is_gist = cat
                 .rel(id)
                 .is_some_and(|c| c.relam == crate::gistutil::GIST_AM_OID);
+            let is_hash = cat
+                .rel(id)
+                .is_some_and(|c| c.relam == storage::hash::HASH_AM_OID);
             if !ind.indisvalid
                 || cat
                     .rel(id)
-                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin && !is_gist)
+                    .is_none_or(|c| c.relam != BTREE_AM_OID && !is_gin && !is_gist && !is_hash)
             {
                 continue;
             }
@@ -727,7 +732,7 @@ impl Rel<'_, '_> {
             if is_gist && crate::gistutil::gist_index(cat, env.cluster, id).is_err() {
                 continue;
             }
-            let bt = if is_gin || is_gist {
+            let bt = if is_gin || is_gist || is_hash {
                 None
             } else {
                 let Ok(bt) = cat.btree(env.cluster, id) else {
@@ -811,7 +816,8 @@ impl Rel<'_, '_> {
                 None
             };
             let pred_ok = !pred.is_empty() && implied_by_list(cat, &pred, &self.r.quals);
-            let restrict = if pred.is_empty() || self.r.is_target {
+            // a !amoptionalkey index keeps the implied quals
+            let restrict = if pred.is_empty() || self.r.is_target || is_hash {
                 self.r.quals.clone()
             } else {
                 self.r
@@ -842,8 +848,9 @@ impl Rel<'_, '_> {
                 restrict,
                 gin,
                 gist: is_gist,
+                hash: is_hash,
                 canreturn: (0..ind.indnatts as usize)
-                    .map(|i| !is_gist || crate::gistutil::can_return(cat, id, i))
+                    .map(|i| !is_hash && (!is_gist || crate::gistutil::can_return(cat, id, i)))
                     .collect(),
             });
         }
@@ -1117,6 +1124,11 @@ impl Rel<'_, '_> {
         if ix.gist && !matches!(clause, Expr::Op(_) | Expr::NullTest(_)) {
             return None;
         }
+        // hash: operators, and = ANY for bitmap scans only (no
+        // amsearcharray, amsearchnulls)
+        if ix.hash && !matches!(clause, Expr::Op(_) | Expr::ScalarArrayOp(_)) {
+            return None;
+        }
         if (BOOL_FAMILIES.contains(&fam) || self.op_in_family(BOOLEAN_EQUAL_OPERATOR, fam))
             && let Some(c) = self.match_boolean(ix, col, clause)
         {
@@ -1299,7 +1311,7 @@ impl Rel<'_, '_> {
     /// `build_index_pathkeys`.
     fn index_pathkeys(&self, ix: &IndexOpt, backward: bool) -> Vec<PathKey> {
         let mut out: Vec<PathKey> = Vec::new();
-        if ix.gin.is_some() || ix.gist {
+        if ix.gin.is_some() || ix.gist || ix.hash {
             return out;
         }
         for col in 0..ix.nkeycolumns {
@@ -1379,6 +1391,10 @@ impl Rel<'_, '_> {
     ) -> Vec<IndexPath> {
         let ix = &self.indexes[ixno];
         let clauses: Vec<IClause> = set.iter().flatten().cloned().collect();
+        // !amoptionalkey
+        if ix.hash && clauses.is_empty() {
+            return Vec::new();
+        }
         let useful_possible =
             !bitmap && !(self.want.pathkeys.is_empty() && self.want.merge.is_empty());
         let mut orderbys = Vec::new();
@@ -1415,7 +1431,21 @@ impl Rel<'_, '_> {
             let mut set = vec![Vec::new(); ix.nkeycolumns];
             let restrict: Vec<&Expr> = ix.restrict.iter().filter(|q| self.promotable(q)).collect();
             self.match_clauses(ix, &restrict, &mut set);
-            for ip in self.build_index_paths(i, &set, ix.pred_ok, false) {
+            // skip_nonnative_saop: `= ANY` only in bitmap scans of a hash index
+            let mut nonnative = Vec::new();
+            let plain = if ix.hash {
+                let saop = |c: &IClause| matches!(c.rinfo, Expr::ScalarArrayOp(_));
+                let s: Vec<Vec<IClause>> = (set.iter())
+                    .map(|cs| cs.iter().filter(|c| !saop(c)).cloned().collect())
+                    .collect();
+                if set.iter().flatten().any(saop) {
+                    nonnative = self.build_index_paths(i, &set, false, true);
+                }
+                s
+            } else {
+                set.clone()
+            };
+            for ip in self.build_index_paths(i, &plain, ix.pred_ok, false) {
                 let ip = Rc::new(ip);
                 if ip.pathkeys.is_empty() || ip.indexselectivity < 1.0 {
                     bitindexpaths.push(Bitmap::Index(ip.clone()));
@@ -1437,6 +1467,7 @@ impl Rel<'_, '_> {
                     },
                 );
             }
+            bitindexpaths.extend(nonnative.into_iter().map(|p| Bitmap::Index(Rc::new(p))));
         }
         let quals: Vec<&Expr> = self.r.quals.iter().filter(|q| self.promotable(q)).collect();
         bitindexpaths.extend(self.bitmap_or_paths(&quals, &[]));
@@ -1601,6 +1632,10 @@ impl Rel<'_, '_> {
                 };
                 if let Some((nonconst, opno)) = side {
                     'ix: for (n, ix) in self.indexes.iter().enumerate() {
+                        // !amsearcharray
+                        if ix.hash {
+                            continue;
+                        }
                         for col in 0..ix.nkeycolumns {
                             if self.matches_col(ix, col, nonconst) {
                                 e = (n as i64, col as i64, opno, o.inputcollid, i, i);
@@ -1657,6 +1692,8 @@ impl Rel<'_, '_> {
             self.gincostestimate(ix, &clauses)
         } else if ix.gist {
             self.gistcostestimate(ix, &clauses, &orderbys)
+        } else if ix.hash {
+            self.hashcostestimate(ix, &clauses)
         } else {
             self.btcostestimate(ix, &clauses)
         };
@@ -1897,6 +1934,60 @@ impl Rel<'_, '_> {
         startup += d;
         total += d;
         (startup, total, isel)
+    }
+
+    /// `hashcostestimate`: `genericcostestimate` with the metapage as the
+    /// one non-leaf page.
+    fn hashcostestimate(&self, ix: &IndexOpt, clauses: &[IClause]) -> (f64, f64, f64) {
+        let cp = &self.cp;
+        let quals: Vec<&Expr> = clauses.iter().flat_map(|c| &c.quals).collect();
+        let mut sel_quals = self.pred_extra(ix, &quals);
+        sel_quals.extend(quals.iter().copied());
+        let isel = self.selectivity(&sel_quals);
+        let mut num_sa_scans = 1.0;
+        for q in &quals {
+            if let Expr::ScalarArrayOp(s) = q {
+                let n = cost::estimate_array_length(&s.args[1]);
+                if n > 1.0 {
+                    num_sa_scans *= n;
+                }
+            }
+        }
+        let nit = (isel * self.tuples / num_sa_scans)
+            .round_ties_even()
+            .min(ix.tuples)
+            .max(1.0);
+        let num_pages = if ix.pages > 1.0 && ix.tuples > 1.0 {
+            (nit * (ix.pages - 1.0) / ix.tuples).ceil()
+        } else {
+            1.0
+        };
+        let io = if num_sa_scans > 1.0 {
+            let fetched = index_pages_fetched(
+                num_pages * num_sa_scans,
+                ix.pages,
+                ix.pages,
+                self.r.total_table_pages,
+                cp.effective_cache_size,
+            );
+            fetched * cp.random_page_cost
+        } else {
+            num_pages * cp.random_page_cost
+        };
+        // index_other_operands_eval_cost
+        let mut arg_cost = 0.0;
+        for q in &quals {
+            let other = match q {
+                Expr::Op(o) => &o.args[1],
+                Expr::ScalarArrayOp(s) => &s.args[1],
+                _ => continue,
+            };
+            let c = self.qual_cost([other]);
+            arg_cost += c.startup + c.per_tuple;
+        }
+        let op_cost = cp.cpu_operator_cost * quals.len() as f64;
+        let total = io + arg_cost + nit * num_sa_scans * (cp.cpu_index_tuple_cost + op_cost);
+        (arg_cost, total, isel)
     }
 
     /// `match_pathkeys_to_index`: the leading ORDER BY keys the index can
