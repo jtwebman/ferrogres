@@ -82,8 +82,8 @@ struct Opts {
     force_null: ColSel,
     convert_select: ColSel,
     encoding: Option<String>,
-    /// The file is LATIN1 (the one encoding transcoded besides UTF8).
-    latin1: bool,
+    /// The file's encoding when it is transcoded (not UTF8 or SQL_ASCII).
+    conv: Option<&'static str>,
     force_array: bool,
     on_error: OnError,
     /// 0 = silent, 1 = default, 2 = verbose
@@ -184,7 +184,7 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
         force_null: ColSel::None,
         convert_select: ColSel::None,
         encoding: None,
-        latin1: false,
+        conv: None,
         force_array: false,
         on_error: OnError::Stop,
         log_verbosity: 1,
@@ -264,7 +264,6 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                     return Err(conflicting(d));
                 }
                 let name = def_string(d)?;
-                // PG_UTF8, PG_SQL_ASCII, PG_LATIN1: what convert_from/to do.
                 match catalog::encoding_by_name(&name) {
                     e if e < 0 => {
                         return Err(pos(
@@ -277,7 +276,9 @@ fn process_options(cx: &Cx, is_from: bool, options: &[DefElem]) -> Result<Opts> 
                         ));
                     }
                     0 | 6 => {}
-                    8 => o.latin1 = true,
+                    e if types::mb::supported(catalog::encoding_name(e)) => {
+                        o.conv = Some(catalog::encoding_name(e));
+                    }
                     e => {
                         return Err(error!(
                             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -860,7 +861,10 @@ struct Input<'a> {
     /// The current line without its terminator.
     line: Vec<u8>,
     lineno: u64,
-    latin1: bool,
+    /// The file's encoding if not UTF8, and the bytes read but not yet
+    /// converted (an incomplete character at the end of a chunk).
+    conv: Option<&'static str>,
+    pending: Vec<u8>,
 }
 
 impl Input<'_> {
@@ -878,11 +882,17 @@ impl Input<'_> {
             Src::File(f) => read_chunk(f, &mut self.buf, &mut self.eof)?,
             Src::Prog(c) => read_chunk(c.stdout.as_mut().unwrap(), &mut self.buf, &mut self.eof)?,
         }
-        if self.latin1 {
-            // LATIN1 to UTF8 (latin12utf8)
-            let tail = self.buf.split_off(start);
-            let s: String = tail.iter().map(|&b| b as char).collect();
-            self.buf.extend_from_slice(s.as_bytes());
+        if let Some(enc) = self.conv {
+            // CopyConvertBuf: to UTF8, holding back a split character
+            let mut tail = std::mem::take(&mut self.pending);
+            tail.extend(self.buf.split_off(start));
+            let n = if self.eof {
+                tail.len()
+            } else {
+                types::mb::complete_prefix(enc, &tail)
+            };
+            self.pending = tail.split_off(n);
+            self.buf.extend(types::mb::to_utf8(enc, &tail)?);
         }
         Ok(())
     }
@@ -1644,7 +1654,8 @@ fn copy_from(
         eol: Eol::Unknown,
         line: Vec::new(),
         lineno: 0,
-        latin1: o.latin1 && !binary,
+        conv: o.conv.filter(|_| !binary),
+        pending: Vec::new(),
     };
     let mut wh = Where {
         rel: rel.relname.clone(),
@@ -2501,8 +2512,8 @@ fn copy_to(
             }
         }
         line.push(b'\n');
-        if o.latin1 {
-            to_latin1(&mut line)?;
+        if let Some(enc) = o.conv {
+            line = types::mb::from_utf8(enc, &line)?;
         }
         sink.send(&line)?;
     }
@@ -2546,8 +2557,8 @@ fn copy_to(
             }
             json_row(&bcx.io, &names, &types, r, &mut line)?;
             line.push(b'\n');
-            if o.latin1 {
-                to_latin1(&mut line)?;
+            if let Some(enc) = o.conv {
+                line = types::mb::from_utf8(enc, &line)?;
             }
             sink.send(&line)?;
             count += 1;
@@ -2564,8 +2575,8 @@ fn copy_to(
             }
         }
         line.push(b'\n');
-        if o.latin1 {
-            to_latin1(&mut line)?;
+        if let Some(enc) = o.conv {
+            line = types::mb::from_utf8(enc, &line)?;
         }
         sink.send(&line)?;
         count += 1;
@@ -2798,37 +2809,6 @@ fn read_bin_field(inp: &mut Input) -> Result<Field> {
     Ok(Field::Val(v))
 }
 
-/// UTF8 to LATIN1 for a line of COPY TO output (utf82latin1).
-fn to_latin1(line: &mut Vec<u8>) -> Result<()> {
-    if line.is_ascii() {
-        return Ok(());
-    }
-    let s = String::from_utf8_lossy(line).into_owned();
-    let mut out = Vec::with_capacity(line.len());
-    for c in s.chars() {
-        match u8::try_from(c as u32) {
-            Ok(b) => out.push(b),
-            Err(_) => {
-                let mut buf = [0; 4];
-                let hex: Vec<String> = c
-                    .encode_utf8(&mut buf)
-                    .bytes()
-                    .map(|b| format!("0x{b:02x}"))
-                    .collect();
-                return Err(error!(
-                    sqlstate::UNTRANSLATABLE_CHARACTER,
-                    "character with byte sequence %s in encoding \"%s\" has no equivalent in encoding \"%s\"",
-                    hex.join(" "),
-                    "UTF8",
-                    "LATIN1"
-                ));
-            }
-        }
-    }
-    *line = out;
-    Ok(())
-}
-
 fn force_flags_query(sel: &ColSel, names: &[String]) -> Result<Vec<bool>> {
     Ok(match sel {
         ColSel::None => vec![false; names.len()],
@@ -2873,7 +2853,14 @@ pub fn run(
         opened: Default::default(),
     };
     check_file_privs(stmt, ctx)?;
-    let o = process_options(&cx, stmt.is_from, &stmt.options)?;
+    let mut o = process_options(&cx, stmt.is_from, &stmt.options)?;
+    if o.encoding.is_none() {
+        // the file is in the client encoding
+        let e = catalog::encoding_by_name(ctx.guc.guc().str("client_encoding"));
+        if e > 0 && e != 6 && types::mb::supported(catalog::encoding_name(e)) {
+            o.conv = Some(catalog::encoding_name(e));
+        }
+    }
     let mut notices = Vec::new();
     let n = match (&stmt.relation, stmt.is_from) {
         (Some(rv), true) => copy_from(&cx, ctx, stmt, rv, &o, fe, &mut notices)?,

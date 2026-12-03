@@ -450,31 +450,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::ByVal(0)))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_from
-        // ponytail: only UTF8/SQL_ASCII (no conversion) and LATIN1.
         "pg_convert_from" => Scalar(|_, a| {
-            let (b, enc) = (
-                bytes(&a[0]),
-                String::from_utf8_lossy(bytes(&a[1])).to_string(),
-            );
-            let enc = enc
-                .trim_end_matches('\0')
-                .to_ascii_lowercase()
-                .replace(['-', '_'], "");
-            match enc.as_str() {
-                "utf8" | "unicode" | "sqlascii" => {
-                    types::verify_utf8(b)?;
-                    Ok(Some(text(b.to_vec())))
-                }
-                "latin1" | "iso88591" => {
-                    let s: String = b.iter().map(|&c| c as char).collect();
-                    Ok(Some(text(s.into_bytes())))
-                }
-                _ => Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "invalid source encoding name \"%s\"",
-                    String::from_utf8_lossy(bytes(&a[1])).trim_end_matches('\0')
-                )),
-            }
+            let enc = enc_arg(&a[1], sqlstate::UNDEFINED_OBJECT, "invalid source encoding name")?;
+            Ok(Some(text(types::mb::convert(enc, "UTF8", bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c PG_encoding_to_char
         "PG_encoding_to_char" => Scalar(|_, a| {
@@ -482,58 +460,15 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(name(catalog::encoding_name(e))))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert
-        // ponytail: no conversion tables; names are validated, and identical
-        // encodings and ASCII-only input pass through.
         "pg_convert" => Scalar(|_, a| {
-            let nm = |d: &Option<Datum>| {
-                String::from_utf8_lossy(bytes(d))
-                    .trim_end_matches('\0')
-                    .to_string()
-            };
-            let (src, dst) = (nm(&a[1]), nm(&a[2]));
-            let (se, de) = (
-                catalog::encoding_by_name(&src),
-                catalog::encoding_by_name(&dst),
-            );
-            if se < 0 {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "invalid source encoding name \"%s\"", &src
-                ));
-            }
-            if de < 0 {
-                return Err(error!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "invalid destination encoding name \"%s\"", &dst
-                ));
-            }
-            let b = bytes(&a[0]);
-            if se == de || b.is_ascii() {
-                return Ok(Some(text(b.to_vec())));
-            }
-            Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "conversion between %s and %s is not supported", &src, &dst
-            ))
+            let src = enc_arg(&a[1], sqlstate::INVALID_PARAMETER_VALUE, "invalid source encoding name")?;
+            let dst = enc_arg(&a[2], sqlstate::INVALID_PARAMETER_VALUE, "invalid destination encoding name")?;
+            Ok(Some(text(types::mb::convert(src, dst, bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_to
         "pg_convert_to" => Scalar(|_, a| {
-            let (b, enc) = (
-                bytes(&a[0]),
-                String::from_utf8_lossy(bytes(&a[1])).to_string(),
-            );
-            let enc = enc
-                .trim_end_matches('\0')
-                .to_ascii_lowercase()
-                .replace(['-', '_'], "");
-            match enc.as_str() {
-                "utf8" | "unicode" | "sqlascii" => Ok(Some(text(b.to_vec()))),
-                _ => Err(error!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "invalid destination encoding name \"%s\"",
-                    String::from_utf8_lossy(bytes(&a[1])).trim_end_matches('\0')
-                )),
-            }
+            let enc = enc_arg(&a[1], sqlstate::UNDEFINED_OBJECT, "invalid destination encoding name")?;
+            Ok(Some(text(types::mb::convert("UTF8", enc, bytes(&a[0]))?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
         // ponytail: every existing operator class validates (btvalidate,
@@ -1218,6 +1153,16 @@ pub(crate) fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
     let r = f(&mut p);
     cell.set(Some(p.0));
     Ok(r)
+}
+
+/// An encoding name argument as `pg_encoding_to_char` spells it.
+fn enc_arg(d: &Option<Datum>, code: errors::SqlState, msg: &'static str) -> Result<&'static str> {
+    let given = String::from_utf8_lossy(bytes(d));
+    let given = given.trim_end_matches('\0');
+    match catalog::encoding_by_name(given) {
+        e if e < 0 => Err(error!(code, "%s \"%s\"", msg, given)),
+        e => Ok(catalog::encoding_name(e)),
+    }
 }
 
 fn check_bounds(ok: bool) -> Result<()> {
