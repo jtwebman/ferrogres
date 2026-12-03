@@ -12,11 +12,10 @@
 //! `addFkRecurseReferencing`, `CloneForeignKeyConstraints`,
 //! `DetachPartitionFinalize`).
 //!
-//! Not here: PERIOD (temporal) keys, keeping a constraint across ALTER
-//! COLUMN TYPE (`old_check_ok`).
+//! Not here: keeping a constraint across ALTER COLUMN TYPE (`old_check_ok`).
 
 use crate::QueryCtx;
-use crate::analyze::{CoercionContext, Cx, format_type_be, not_supported};
+use crate::analyze::{CoercionContext, Cx, format_type_be};
 use crate::typecmds::describe;
 use catalog::{CatalogSnapshot, FkSide, MaskHow, NewForeignKey, PgConstraint};
 use errors::{Arg, Msg, PgError, Result, error, report, sqlstate};
@@ -63,8 +62,8 @@ fn indexes(cat: &CatalogSnapshot, relid: Oid) -> Vec<&catalog::PgIndex> {
 }
 
 /// `transformFkeyGetPrimaryKey`: the index, its columns' names and
-/// opclasses.
-fn primary_key(cat: &CatalogSnapshot, pkrel: Oid) -> Result<(Oid, Vec<String>, Vec<Oid>)> {
+/// opclasses, whether it is WITHOUT OVERLAPS.
+fn primary_key(cat: &CatalogSnapshot, pkrel: Oid) -> Result<(Oid, Vec<String>, Vec<Oid>, bool)> {
     let pkname = &cat.rel(pkrel).unwrap().relname;
     let Some(ind) = indexes(cat, pkrel)
         .into_iter()
@@ -88,12 +87,19 @@ fn primary_key(cat: &CatalogSnapshot, pkrel: Oid) -> Result<(Oid, Vec<String>, V
                 .map_or(String::new(), |a| a.attname.clone())
         })
         .collect();
-    Ok((ind.indexrelid, names, ind.indclass[..n].to_vec()))
+    let opc = ind.indclass[..n].to_vec();
+    Ok((ind.indexrelid, names, opc, ind.indisexclusion))
 }
 
-/// `transformFkeyCheckAttrs`: a unique index on exactly these columns
-/// (in any order); the opclass of each.
-fn unique_index(cat: &CatalogSnapshot, pkrel: Oid, attnums: &[i16]) -> Result<(Oid, Vec<Oid>)> {
+/// `transformFkeyCheckAttrs`: a unique index (`with_period`: a WITHOUT
+/// OVERLAPS one, the period last) on exactly these columns (in any
+/// order); the opclass of each, whether it is WITHOUT OVERLAPS.
+fn unique_index(
+    cat: &CatalogSnapshot,
+    pkrel: Oid,
+    attnums: &[i16],
+    with_period: bool,
+) -> Result<(Oid, Vec<Oid>, bool)> {
     let pkname = &cat.rel(pkrel).unwrap().relname;
     for (i, a) in attnums.iter().enumerate() {
         if attnums[i + 1..].contains(a) {
@@ -106,8 +112,12 @@ fn unique_index(cat: &CatalogSnapshot, pkrel: Oid, attnums: &[i16]) -> Result<(O
     let mut found_deferrable = false;
     for ind in indexes(cat, pkrel) {
         let n = ind.indnkeyatts as usize;
+        let kind_ok = match with_period {
+            true => ind.indisexclusion,
+            false => ind.indisunique,
+        };
         if n != attnums.len()
-            || !ind.indisunique
+            || !kind_ok
             || !ind.indisvalid
             || ind.indpred.is_some()
             || ind.indexprs.is_some()
@@ -124,11 +134,15 @@ fn unique_index(cat: &CatalogSnapshot, pkrel: Oid, attnums: &[i16]) -> Result<(O
             })
             .collect();
         let Some(opc) = opc else { continue };
+        // The last column must be the PERIOD part.
+        if with_period && attnums.last() != ind.indkey.get(n - 1) {
+            continue;
+        }
         if !ind.indimmediate {
             found_deferrable = true;
             continue;
         }
-        return Ok((ind.indexrelid, opc));
+        return Ok((ind.indexrelid, opc, ind.indisexclusion));
     }
     Err(if found_deferrable {
         error!(
@@ -153,6 +167,69 @@ fn opfamily_member(cat: &CatalogSnapshot, fam: Oid, l: Oid, r: Oid, strategy: i1
                 && a.amopstrategy == strategy
         })
         .map_or(0, |a| a.amopopr)
+}
+
+/// `IndexAmTranslateCompareType`: the strategy of compare type `cmptype`
+/// (3 COMPARE_EQ, 7 COMPARE_OVERLAP, 8 COMPARE_CONTAINED_BY) in opfamily
+/// `fam` of access method `am`, or 0.
+fn translate_cmptype(cat: &CatalogSnapshot, am: Oid, fam: Oid, cmptype: i16) -> i16 {
+    const GIST_AM: Oid = 783;
+    match (am, cmptype) {
+        (BTREE_AM, 3) => 3,
+        (HASH_AM, 3) => 1,
+        // gist_translate_cmptype_common (support function 12)
+        (GIST_AM, _) if cat.amproc(fam, 2276, 2276, 12).is_some() => match cmptype {
+            3 => 18,
+            7 => 3,
+            8 => 8,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// `FindFKPeriodOpers` (pg_constraint.c): for the PERIOD part's opclass,
+/// its `<@` operator, the `<@` with a multirange on the right (for
+/// `range_agg`), and the intersection operator.
+pub(crate) fn find_period_opers(cat: &CatalogSnapshot, opclass: Oid) -> Result<(Oid, Oid, Oid)> {
+    const ANYRANGE: Oid = 3831;
+    const ANYMULTIRANGE: Oid = 4537;
+    let opc = cat.opclass(opclass).ok_or_else(|| {
+        error!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for opclass %u", opclass
+        )
+    })?;
+    let t = opc.opcintype;
+    let intersect = match t {
+        ANYRANGE => 3900,
+        ANYMULTIRANGE => 4394,
+        _ => {
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "invalid type for PERIOD part of foreign key"
+            )
+            .detail("Only range and multirange are supported.", vec![]));
+        }
+    };
+    // GetOperatorFromCompareType(COMPARE_CONTAINED_BY)
+    let strat = translate_cmptype(cat, opc.opcmethod, opc.opcfamily, 8);
+    let op = |r: Oid| {
+        cat.amop(opc.opcfamily, t, r, strat)
+            .map(|a| a.amopopr)
+            .ok_or_else(|| {
+                error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not identify a contained-by operator for type %s",
+                    if t == ANYRANGE {
+                        "anyrange"
+                    } else {
+                        "anymultirange"
+                    }
+                )
+            })
+    };
+    Ok((op(t)?, op(ANYMULTIRANGE)?, intersect))
 }
 
 /// ALTER TABLE [ONLY] ADD CONSTRAINT ... FOREIGN KEY on `relid` (in
@@ -271,8 +348,19 @@ pub(crate) fn add_foreign_key(
         _ => {}
     }
     let fks = columns(cat, relid, &c.fk_attrs)?;
-    if c.fk_with_period || c.pk_with_period {
-        return Err(not_supported("foreign keys with PERIOD"));
+    let with_period = c.fk_with_period || c.pk_with_period;
+    let period_err = |m: &'static str| {
+        PgError::new(
+            errors::Severity::Error,
+            sqlstate::INVALID_FOREIGN_KEY,
+            m,
+            Vec::new(),
+        )
+    };
+    const PERIOD_ON_PK_ONLY: &str =
+        "foreign key uses PERIOD on the referenced table but not the referencing table";
+    if with_period && !c.fk_with_period {
+        return Err(period_err(PERIOD_ON_PK_ONLY));
     }
     let mut del_set: Vec<i16> = Vec::new();
     for (k, (a, _, _)) in columns(cat, relid, &c.fk_del_set_cols)?
@@ -290,16 +378,29 @@ pub(crate) fn add_foreign_key(
             del_set.push(a);
         }
     }
-    let (index, pk_names, pks, opclasses) = if c.pk_attrs.is_empty() {
-        let (ix, names, opc) = primary_key(cat, pkrel)?;
+    let (index, pk_names, pks, opclasses, pk_period) = if c.pk_attrs.is_empty() {
+        let (ix, names, opc, wo) = primary_key(cat, pkrel)?;
         let pks = columns(cat, pkrel, &names)?;
-        (ix, names, pks, opc)
+        if wo && !c.fk_with_period {
+            return Err(period_err(PERIOD_ON_PK_ONLY));
+        }
+        (ix, names, pks, opc, wo)
     } else {
         let pks = columns(cat, pkrel, &c.pk_attrs)?;
+        if with_period && !c.pk_with_period {
+            return Err(period_err(
+                "foreign key uses PERIOD on the referencing table but not the referenced table",
+            ));
+        }
         let attnums: Vec<i16> = pks.iter().map(|p| p.0).collect();
-        let (ix, opc) = unique_index(cat, pkrel, &attnums)?;
-        (ix, c.pk_attrs.clone(), pks, opc)
+        let (ix, opc, wo) = unique_index(cat, pkrel, &attnums, with_period)?;
+        (ix, c.pk_attrs.clone(), pks, opc, wo)
     };
+    if pk_period && !with_period {
+        return Err(period_err(
+            "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS",
+        ));
+    }
     // checkFkeyPermissions: REFERENCES on the table or each column.
     if !ctx.superuser
         && cat.pg_class_aclmask(pkrel, ctx.role, catalog::ACL_REFERENCES, MaskHow::Any) == 0
@@ -338,6 +439,20 @@ pub(crate) fn add_foreign_key(
             ));
         }
     }
+    // Some actions are unsupported for foreign keys using PERIOD.
+    if c.fk_with_period {
+        for (a, what) in [
+            (c.fk_upd_action, "ON UPDATE"),
+            (c.fk_del_action, "ON DELETE"),
+        ] {
+            if matches!(a, b'r' | b'c' | b'n' | b'd') {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "unsupported %s action for foreign key constraint using PERIOD", what
+                ));
+            }
+        }
+    }
     if fks.len() != pks.len() {
         return Err(error!(
             sqlstate::INVALID_FOREIGN_KEY,
@@ -355,16 +470,31 @@ pub(crate) fn add_foreign_key(
             )
         })?;
         let (fam, intype) = (opc.opcfamily, opc.opcintype);
-        let strategy = match opc.opcmethod {
-            BTREE_AM => 3,
-            HASH_AM => 1,
-            _ => {
-                return Err(error!(
+        // IndexAmTranslateCompareType: COMPARE_EQ, or the period's COMPARE_OVERLAP
+        let for_overlaps = with_period && i == pks.len() - 1;
+        let strategy = translate_cmptype(cat, opc.opcmethod, fam, if for_overlaps { 7 } else { 3 });
+        if strategy == 0 {
+            let am = cat
+                .am(opc.opcmethod)
+                .map_or(String::new(), |a| a.amname.clone());
+            let famname = cat
+                .opfamily(fam)
+                .map_or(String::new(), |f| f.opfname.clone());
+            return Err(match for_overlaps {
+                true => error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "could not identify an overlaps operator for foreign key"
+                ),
+                false => error!(
                     sqlstate::UNDEFINED_OBJECT,
                     "could not identify an equality operator for foreign key"
-                ));
+                ),
             }
-        };
+            .detail(
+                "Could not translate compare type %d for operator family \"%s\" of access method \"%s\".",
+                errors::args![if for_overlaps { 7 } else { 3 }, famname, am],
+            ));
+        }
         let ppeq = opfamily_member(cat, fam, intype, intype, strategy);
         if ppeq == 0 {
             return Err(error!(
@@ -423,6 +553,10 @@ pub(crate) fn add_foreign_key(
         pp.push(ppeq);
         ff.push(ffeq);
     }
+    // The period operators the RI checks look up later must exist.
+    if with_period {
+        find_period_opers(cat, opclasses[pks.len() - 1])?;
+    }
     let fk = NewForeignKey {
         name,
         relid,
@@ -441,6 +575,7 @@ pub(crate) fn add_foreign_key(
         initdeferred: c.initdeferred,
         enforced: c.is_enforced,
         validated: c.initially_valid,
+        period: with_period,
         ..Default::default()
     };
     let x = ctx.xact;

@@ -78,6 +78,8 @@ pub struct NewForeignKey {
     pub parent: Oid,
     /// Which side a copy is for (tablecmds.c `addFkConstraintSides`).
     pub side: FkSide,
+    /// `conperiod`: the last key column is a PERIOD.
+    pub period: bool,
 }
 
 /// tablecmds.c `addFkConstraintSides`.
@@ -112,6 +114,7 @@ impl NewForeignKey {
             validated: c.convalidated,
             parent: c.conparentid,
             side: FkSide::Both,
+            period: c.conperiod,
         }
     }
 }
@@ -255,6 +258,7 @@ impl CatalogSnapshot {
                 "conppeqop" => oids(&fk.ppeqop),
                 "conffeqop" => oids(&fk.ffeqop),
                 "confdelsetcols" if !fk.del_set_cols.is_empty() => int2s(&fk.del_set_cols),
+                "conperiod" => boolean(fk.period),
                 _ => continue,
             };
         }

@@ -8,7 +8,7 @@
 //!
 //! Not here: running the statements as the table owner
 //! (we don't check permissions on them at all), nondeterministic
-//! collations, temporal (PERIOD) keys, the fast path that probes the
+//! collations, the fast path that probes the
 //! index directly, moving a referenced row to another partition (stock
 //! fires the root's triggers instead).
 
@@ -101,6 +101,9 @@ struct Info<'a> {
     pk: Vec<i16>,
     pf: Vec<Oid>,
     pp: Vec<Oid>,
+    /// PERIOD keys: the `<@`, `<@ range_agg(..)` and `*` operators
+    /// (`FindFKPeriodOpers`).
+    period: Option<(Oid, Oid, Oid)>,
 }
 
 fn info(cat: &CatalogSnapshot, con: Oid) -> Result<Info<'_>> {
@@ -116,7 +119,18 @@ fn info(cat: &CatalogSnapshot, con: Oid) -> Result<Info<'_>> {
             "constraint %u is not a foreign key constraint", con
         ));
     }
+    let period = match c.conperiod {
+        true => {
+            let n = c.conkey.as_ref().map_or(0, |k| k.len());
+            let opc = (cat.index(c.conindid))
+                .and_then(|i| i.indclass.get(n.wrapping_sub(1)).copied())
+                .unwrap_or(0);
+            Some(crate::fkeys::find_period_opers(cat, opc)?)
+        }
+        false => None,
+    };
     Ok(Info {
+        period,
         con: c,
         fk: c.conkey.clone().unwrap_or_default(),
         pk: c.confkey.clone().unwrap_or_default(),
@@ -258,6 +272,7 @@ pub(crate) enum Who {
 }
 
 const KEY_SHARE: &str = " FOR KEY SHARE OF x";
+const ANYMULTIRANGE: Oid = 4537;
 
 /// `ri_PerformCheck`'s execution (`SPI_execute_snapshot` without firing
 /// triggers): run `sql` with `vals` as `$1..`, of `types`. `fresh`: a new
@@ -669,9 +684,20 @@ fn check(
         Nulls::None => {}
     }
     let pk_rel = i.con.confrelid;
-    let mut sql = format!("SELECT 1 FROM {}{} x", only(cat, pk_rel), qrel(cat, pk_rel));
+    let n = i.fk.len();
+    // PERIOD: the referencing range must be covered by the referenced
+    // rows' ranges together.
+    let mut sql = match i.period {
+        Some(_) => format!(
+            "SELECT 1 FROM (SELECT {} AS r FROM {}{} x",
+            qname(&att(cat, pk_rel, i.pk[n - 1]).0),
+            only(cat, pk_rel),
+            qrel(cat, pk_rel)
+        ),
+        None => format!("SELECT 1 FROM {}{} x", only(cat, pk_rel), qrel(cat, pk_rel)),
+    };
     let mut types = Vec::new();
-    for k in 0..i.fk.len() {
+    for k in 0..n {
         let (pname, pt) = att(cat, pk_rel, i.pk[k]);
         let ft = att(cat, fk_rel, i.fk[k]).1;
         let sep = if k == 0 { "WHERE" } else { "AND" };
@@ -686,6 +712,13 @@ fn check(
         types.push(ft);
     }
     sql.push_str(" FOR KEY SHARE OF x");
+    if let Some((_, agged, _)) = i.period {
+        sql.push_str(") x1 HAVING ");
+        let p = format!("${n}");
+        let agg = ("pg_catalog.range_agg", ANYMULTIRANGE);
+        qual(cat, &mut sql, "", (&p, types[n - 1]), agged, agg);
+        sql.push_str("(x1.r)");
+    }
     let who = Who::Owner(pk_rel, true);
     let (n, _) = run(cx, &sql, (&types, key_vals(new, &i.fk)), false, who, spill)?;
     if n == 0 {
@@ -712,7 +745,8 @@ fn restrict(
     let cat = cx.io.cat;
     let (fk_rel, pk_rel) = (i.con.conrelid, i.con.confrelid);
     let vals = key_vals(old, &i.pk);
-    if no_action {
+    // PERIOD: the main query looks for replacement rows itself.
+    if no_action && i.period.is_none() {
         // ri_Check_Pk_Match
         let mut sql = format!("SELECT 1 FROM {}{} x", only(cat, pk_rel), qrel(cat, pk_rel));
         let mut types = Vec::new();
@@ -744,6 +778,57 @@ fn restrict(
         }
     }
     let (mut sql, types) = fk_where(cat, i, format!("SELECT 1 FROM {} x", fkrel(cat, i)), 1);
+    // PERIOD (NO ACTION): only the part of a referencing range within the
+    // old row's range counts, and only if the remaining referenced rows
+    // don't cover it:
+    //   AND NOT coalesce((x.fkperiod * $n) <@ (SELECT range_agg(r) FROM
+    //     (SELECT y.pkperiod r FROM pk y WHERE $1 = y.pkatt1 [AND ...]
+    //      FOR KEY SHARE OF y) y2), false)
+    if let (Some((_, agged, intersect)), true) = (i.period, no_action) {
+        let n = i.pk.len();
+        let p = format!("${n}");
+        let pk_period = att(cat, pk_rel, i.pk[n - 1]);
+        let fk_period = att(cat, fk_rel, i.fk[n - 1]);
+        sql.push_str(" AND NOT coalesce(");
+        let mut inter = String::from("(");
+        qual(
+            cat,
+            &mut inter,
+            "",
+            (&qname(&fk_period.0), fk_period.1),
+            intersect,
+            (&p, pk_period.1),
+        );
+        inter.push(')');
+        let mut repl = format!(
+            "(SELECT pg_catalog.range_agg(r) FROM (SELECT y.{} r FROM {}{} y",
+            qname(&pk_period.0),
+            only(cat, pk_rel),
+            qrel(cat, pk_rel)
+        );
+        for k in 0..n {
+            let (pname, pt) = att(cat, pk_rel, i.pk[k]);
+            let sep = if k == 0 { "WHERE" } else { "AND" };
+            qual(
+                cat,
+                &mut repl,
+                sep,
+                (&format!("${}", k + 1), pt),
+                i.pp[k],
+                (&qname(&pname), pt),
+            );
+        }
+        repl.push_str(" FOR KEY SHARE OF y) y2)");
+        qual(
+            cat,
+            &mut sql,
+            "",
+            (&inter, fk_period.1),
+            agged,
+            (&repl, ANYMULTIRANGE),
+        );
+        sql.push_str(", false)");
+    }
     sql.push_str(" FOR KEY SHARE OF x");
     if run(
         cx,
@@ -773,6 +858,10 @@ pub(crate) fn initial_check(cx: &ExecCx, con: Oid) -> Result<()> {
     let i = info(cat, con)?;
     let (fk_rel, pk_rel) = (i.con.conrelid, i.con.confrelid);
     let fk_names: Vec<(String, Oid)> = i.fk.iter().map(|&a| att(cat, fk_rel, a)).collect();
+    // No outer join for PERIOD keys (validateForeignKeyConstraint).
+    if i.period.is_some() {
+        return check_each(cx, &i, &fk_names);
+    }
     let mut sql = String::from("SELECT ");
     for (k, (n, _)) in fk_names.iter().enumerate() {
         let sep = if k == 0 { "" } else { ", " };

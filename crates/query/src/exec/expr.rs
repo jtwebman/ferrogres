@@ -802,6 +802,81 @@ pub(crate) fn domain_constraints(
     Ok((notnull, out))
 }
 
+/// `domain_check` with no session to run expressions in: the checks
+/// constant-folded over `v` (built-in immutable functions only).
+fn domain_check_folded(
+    io: &super::typeio::IoCx,
+    typ: Oid,
+    notnull: bool,
+    checks: Vec<(String, Expr)>,
+    v: Option<Datum>,
+) -> Result<()> {
+    fn subst(e: &mut Expr, v: &Option<Datum>) {
+        if let Expr::CoerceToDomainValue(c) = e {
+            *e = Expr::Const(Const {
+                consttype: c.type_id,
+                consttypmod: c.type_mod,
+                constcollid: c.collation,
+                constlen: -1,
+                value: v.clone(),
+                location: c.location,
+            });
+            return;
+        }
+        for c in e.children_mut() {
+            subst(c, v);
+        }
+    }
+    let with_type = |mut e: errors::PgError, con: Option<&String>| {
+        if let Some(t) = io.cat.typ(typ) {
+            e.schema = io.cat.namespace(t.typnamespace).map(|n| n.nspname.clone());
+            e.datatype = Some(t.typname.clone());
+        }
+        e.constraint = con.cloned();
+        e
+    };
+    let name = || crate::analyze::format_type_be(io.cat, io.sp, typ);
+    if notnull && v.is_none() {
+        return Err(with_type(
+            error!(
+                sqlstate::NOT_NULL_VIOLATION,
+                "domain %s does not allow null values",
+                name()
+            ),
+            None,
+        ));
+    }
+    for (con, mut chk) in checks {
+        subst(&mut chk, &v);
+        crate::plan::fold_consts(io.cat, &mut chk);
+        match chk {
+            Expr::Const(c) if c.value.as_ref().is_some_and(|b| !b.as_bool()) => {
+                return Err(with_type(
+                    error!(
+                        sqlstate::CHECK_VIOLATION,
+                        "value for domain %s violates check constraint \"%s\"",
+                        name(),
+                        &con
+                    ),
+                    Some(&con),
+                ));
+            }
+            Expr::Const(_) => {}
+            _ => {
+                let t = io
+                    .cat
+                    .typ(typ)
+                    .map_or(typ.to_string(), |t| t.typname.clone());
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "input of type %s is not supported yet", t
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `domain_check`: `v` against the constraints of domain `typ`, where there
 /// is no plan to hold a `CoerceToDomain` (type input, COPY).
 pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>) -> Result<()> {
@@ -815,7 +890,7 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
         consttypmod: -1,
         constcollid: 0,
         constlen: -1,
-        value: v,
+        value: v.clone(),
         location: Loc(-1),
     });
     let e = Expr::CoerceToDomain(CoerceToDomain {
@@ -828,14 +903,9 @@ pub(crate) fn domain_check(io: &super::typeio::IoCx, typ: Oid, v: Option<Datum>)
     });
     let st = compile(io.cat, &e, &Layout::new())?;
     let Some(env) = io.env else {
-        let name = io
-            .cat
-            .typ(typ)
-            .map_or(typ.to_string(), |t| t.typname.clone());
-        return Err(error!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "input of type %s is not supported yet", name
-        ));
+        // Parse analysis (a domain inside a range or array literal): each
+        // check folded over the value, if it folds.
+        return domain_check_folded(io, typ, notnull, checks, v);
     };
     let snapshot = env.xact.snapshot();
     let ecx = super::ExecCx {
