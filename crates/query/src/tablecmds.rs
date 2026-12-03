@@ -2818,8 +2818,13 @@ fn exec_cmd<'a>(
                         );
                     }
                     // ponytail: no 100-line cap on the DETAIL here (perform_deletion has one)
-                    tab.cur =
-                        crate::typecmds::perform_deletion(&ccx, ctx, &direct, true, &mut Vec::new())?;
+                    tab.cur = crate::typecmds::perform_deletion(
+                        &ccx,
+                        ctx,
+                        &direct,
+                        true,
+                        &mut Vec::new(),
+                    )?;
                 }
             }
             tab.cur = crate::constraints::drop_constraint_rec(

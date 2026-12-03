@@ -269,7 +269,11 @@ fn node(s: &mut Out, e: &Expr) {
                 v.varlevelsup,
                 v.varreturningtype as u8,
                 if v.varsyn.0 > 0 { v.varsyn.0 } else { v.varno },
-                if v.varsyn.0 > 0 { v.varsyn.1 } else { v.varattno }
+                if v.varsyn.0 > 0 {
+                    v.varsyn.1
+                } else {
+                    v.varattno
+                }
             );
         }
         Expr::Const(c) => {

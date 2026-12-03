@@ -209,7 +209,8 @@ impl Names<'_> {
         let mut i = 0;
         let (mut lmerged, mut rmerged) = (vec![], vec![]);
         while i < nold && c.leftattnos[i] != 0 && c.rightattnos[i] != 0 {
-            c.new_colnames.push(c.colnames[i].clone().unwrap_or_default());
+            c.new_colnames
+                .push(c.colnames[i].clone().unwrap_or_default());
             c.is_new_col.push(false);
             lmerged.push(c.leftattnos[i]);
             rmerged.push(c.rightattnos[i]);
@@ -326,7 +327,10 @@ impl<'a, 'b> Dp<'a, 'b> {
                     .map(|a| (!a.attisdropped).then(|| a.attname.clone()))
                     .collect(),
                 // expandRTE with dropped columns of a composite result
-                RteKind::Function { functions, ordinality } if !functions.is_empty() => {
+                RteKind::Function {
+                    functions,
+                    ordinality,
+                } if !functions.is_empty() => {
                     let mut real = Vec::new();
                     let mut at = 0;
                     for f in functions {

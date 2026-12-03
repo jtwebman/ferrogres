@@ -1140,14 +1140,11 @@ impl Check<'_> {
     /// primary key columns are all plain GROUP BY columns.
     fn functional_grouping(&self, relid: storage::Oid, varno: usize) -> Option<storage::Oid> {
         // get_primary_key_attnos(deferrableOk = false)
-        let Some(pk) = self
+        let pk = self
             .cx
             .cat
             .constraints_of(relid)
-            .find(|c| c.contype == b'p')
-        else {
-            return None;
-        };
+            .find(|c| c.contype == b'p')?;
         if pk.condeferrable {
             return None;
         }

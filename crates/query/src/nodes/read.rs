@@ -1774,7 +1774,10 @@ impl Reader<'_> {
         self.expect("FROMEXPR")?;
         q.jointree.fromlist = self.list_field("fromlist", Reader::join_node)?;
         q.jointree.quals = self.node_field("quals")?;
-        fn fill(n: &mut JoinNode, cols: &mut std::collections::HashMap<usize, (usize, Vec<usize>, Vec<usize>)>) {
+        fn fill(
+            n: &mut JoinNode,
+            cols: &mut std::collections::HashMap<usize, (usize, Vec<usize>, Vec<usize>)>,
+        ) {
             if let JoinNode::Join(j) = n {
                 if let Some((m, l, r)) = cols.remove(&j.rtindex) {
                     (j.info.mergedcols, j.info.leftcols, j.info.rightcols) = (m, l, r);

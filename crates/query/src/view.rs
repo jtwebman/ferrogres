@@ -459,9 +459,11 @@ pub(crate) fn create_view(
         ));
     }
     // find_temp_object over what the query depends on
-    let temp = query_references(cx.cat, &q)?.into_iter().find_map(|(c, o, _)| {
-        (c == PG_CLASS && cx.cat.rel(o).is_some_and(|r| r.relpersistence == b't')).then_some(o)
-    });
+    let temp = query_references(cx.cat, &q)?
+        .into_iter()
+        .find_map(|(c, o, _)| {
+            (c == PG_CLASS && cx.cat.rel(o).is_some_and(|r| r.relpersistence == b't')).then_some(o)
+        });
     if rv.relpersistence == b'p'
         && let Some(t) = temp
     {
