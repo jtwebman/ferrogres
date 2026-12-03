@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-150 aggregate and window-function gaps
+- status: doing (agent p1-150)
+- deps: —
+- owns: crates/query (aggregate/window executor, CREATE AGGREGATE, polymorphic resolution for aggregates), crates/types (built-in aggregate support fns)
+- do: regression aggregates (float8_regr_accum/float8_regr_combine + regr_*/corr/covar_* finals, float8_accum family) — aggregates; user-defined aggregates whose transition/final/combine functions are SQL or PL/pgSQL (aggfns_trans "not implemented yet"), polymorphic aggregates (anyelement/anyarray/anycompatible transition types, "could not find array type for data type anyelement", "return type of transition function ... is not ...") — aggregates, polymorphism, create_aggregate; moving-aggregate parameters (msfunc/minvfunc/mstype/mfinalfunc, inverse transitions in window frames like nodeWindowAgg.c) — create_aggregate, window; in_range support functions for RANGE frames with offsets (all built-in types) — window; ordered-set / hypothetical-set aggregate gaps found on the way.
+- done when: those hunks gone from aggregates, window, polymorphism, create_aggregate run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-149 near-pass sweep from the 106/243 run
 - status: doing (agent p1-149)
 - deps: —
