@@ -2443,7 +2443,13 @@ pub(crate) fn run_call(
     };
     let cat = ctx.catalog;
     // ExecuteCallStmt
-    if !ctx.superuser && !cat.object_aclcheck(catalog::PG_PROC_RELID, f.funcid, ctx.role, catalog::ACL_EXECUTE)
+    if !ctx.superuser
+        && !cat.object_aclcheck(
+            catalog::PG_PROC_RELID,
+            f.funcid,
+            ctx.role,
+            catalog::ACL_EXECUTE,
+        )
     {
         return Err(crate::aclchk::aclcheck_error(
             ObjectType::Procedure,

@@ -341,7 +341,7 @@ fn path_query(cx: &FnCx, a: &[Option<Datum>], tz: bool) -> Result<Rows> {
     let silent = arg(a, 3).as_bool();
     let items =
         types::jsonpath::exec::path_query(arg(a, 0), arg(a, 1), arg(a, 2), silent, tz, cx.io.dt);
-    super::typeio::drain_dt_warnings(&cx.io);
+    super::typeio::drain_dt_warnings(cx.io);
     let items = items?;
     rows(
         items

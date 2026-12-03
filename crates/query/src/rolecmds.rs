@@ -391,7 +391,12 @@ impl St<'_, '_> {
             )?;
             self.cci()?;
             // createrole_self_grant (assign_createrole_self_grant)
-            let setting = self.ctx.guc.guc().get("createrole_self_grant").unwrap_or_default();
+            let setting = self
+                .ctx
+                .guc
+                .guc()
+                .get("createrole_self_grant")
+                .unwrap_or_default();
             let (mut inherit, mut set) = (false, false);
             for t in setting.split(',') {
                 match t.trim().to_ascii_lowercase().as_str() {
@@ -407,7 +412,15 @@ impl St<'_, '_> {
                     inherit,
                     set,
                 };
-                self.add_role_mems(me, &s.role, roleid, std::slice::from_ref(&cur), &[me], me, ps)?;
+                self.add_role_mems(
+                    me,
+                    &s.role,
+                    roleid,
+                    std::slice::from_ref(&cur),
+                    &[me],
+                    me,
+                    ps,
+                )?;
                 self.cci()?;
             }
         }

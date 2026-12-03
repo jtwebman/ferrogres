@@ -803,7 +803,12 @@ impl CatalogSnapshot {
         if self.database(db).is_some_and(|d| d.dathasloginevt == on) {
             return Ok(());
         }
-        self.update_cols(x, PG_DATABASE, &[("oid", db as i64)], &[("dathasloginevt", boolean(on))])?;
+        self.update_cols(
+            x,
+            PG_DATABASE,
+            &[("oid", db as i64)],
+            &[("dathasloginevt", boolean(on))],
+        )?;
         x.command_counter_increment()
     }
 

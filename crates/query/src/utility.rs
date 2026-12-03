@@ -233,7 +233,11 @@ pub fn utility(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> 
     // (RestrictSearchPath in vacuum.c, analyze.c, indexcmds.c, matview.c, repack.c).
     let restricted = matches!(
         stmt,
-        Stmt::Vacuum(_) | Stmt::RefreshMatView(_) | Stmt::Index(_) | Stmt::Reindex(_) | Stmt::Repack(_)
+        Stmt::Vacuum(_)
+            | Stmt::RefreshMatView(_)
+            | Stmt::Index(_)
+            | Stmt::Reindex(_)
+            | Stmt::Repack(_)
     ) || matches!(stmt, Stmt::CreateTableAs(c) if c.objtype == ObjectType::Matview);
     let level = restricted.then(|| {
         let mut g = ctx.guc.guc();

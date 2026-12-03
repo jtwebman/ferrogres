@@ -1373,7 +1373,11 @@ impl ExprState {
                     match (&a, b) {
                         (Some(x), Some(y)) => {
                             let r = call.eval_vals(vec![Some(x.clone()), Some(y)], cx)?;
-                            if r.is_some_and(|d| d.as_bool()) { None } else { a }
+                            if r.is_some_and(|d| d.as_bool()) {
+                                None
+                            } else {
+                                a
+                            }
                         }
                         _ => a,
                     }

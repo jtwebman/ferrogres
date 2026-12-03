@@ -1037,24 +1037,32 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     // preprocess_rowmarks + preprocess_targetlist: SELECT ... FOR UPDATE
     // reads each locked row's ctid. ponytail: plain tables only (no
     // inheritance children, views or subqueries in FROM).
-    if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
-        let cat = g.cat;
-        // CheckValidRowMarkRel (execMain.c)
-        for m in &q.row_marks {
-            if let RteKind::Relation { relkind, relid, .. } = q.rtable[m.rti - 1].kind {
+    if q.command_type == CmdType::Select {
+        // CheckValidRowMarkRel (execMain.c); `locked` are the relations a
+        // locked view's query reads (markQueryForLocking)
+        for rti in q
+            .row_marks
+            .iter()
+            .map(|m| m.rti)
+            .chain(q.locked.iter().copied())
+        {
+            if let RteKind::Relation { relkind, relid, .. } = q.rtable[rti - 1].kind {
                 let what = match relkind {
                     b'S' => "sequence",
                     b't' => "TOAST relation",
                     b'm' => "materialized view",
                     _ => continue,
                 };
-                let name = cat.rel(relid).map_or("", |r| r.relname.as_str());
+                let name = g.cat.rel(relid).map_or("", |r| r.relname.as_str());
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "cannot lock rows in %s \"%s\"", what, name
                 ));
             }
         }
+    }
+    if q.command_type == CmdType::Select && !q.row_marks.is_empty() {
+        let cat = g.cat;
         q.row_marks.retain(|m| {
             matches!(q.rtable[m.rti - 1].kind, RteKind::Relation { relkind: b'r', relid, inh, .. }
                 if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
@@ -1257,35 +1265,32 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                 !has_agg
             });
         }
-        let cands = if q.has_aggs
-            && !has_agg
-            && q.group_clause.is_empty()
-            && q.grouping_sets.is_empty()
-        {
-            vec![(
-                Plan::Result {
-                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-                    qual: q.having_qual.iter().cloned().collect(),
-                    child: None,
-                },
-                Some(Vec::new()),
-            )]
-        } else if q.has_aggs
-            || !q.group_clause.is_empty()
-            || q.having_qual.is_some()
-            || !q.grouping_sets.is_empty()
-        {
-            p.agg(child, top_quals)?
-        } else {
-            vec![(
-                Plan::Result {
-                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
-                    qual: top_quals,
-                    child: child.map(Box::new),
-                },
-                Some(Vec::new()),
-            )]
-        };
+        let cands =
+            if q.has_aggs && !has_agg && q.group_clause.is_empty() && q.grouping_sets.is_empty() {
+                vec![(
+                    Plan::Result {
+                        tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                        qual: q.having_qual.iter().cloned().collect(),
+                        child: None,
+                    },
+                    Some(Vec::new()),
+                )]
+            } else if q.has_aggs
+                || !q.group_clause.is_empty()
+                || q.having_qual.is_some()
+                || !q.grouping_sets.is_empty()
+            {
+                p.agg(child, top_quals)?
+            } else {
+                vec![(
+                    Plan::Result {
+                        tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                        qual: top_quals,
+                        child: child.map(Box::new),
+                    },
+                    Some(Vec::new()),
+                )]
+            };
         let mut out = Vec::new();
         for (mut plan, hashed) in cands {
             if q.has_window_funcs {

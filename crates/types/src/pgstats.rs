@@ -629,7 +629,8 @@ pub fn pg_dependencies_out(b: &[u8]) -> String {
                 // port/snprintf.c prints %f of non-finite values like float8out
                 match i.degree {
                     d if d.is_nan() => "NaN".to_string(),
-                    d if d.is_infinite() => (if d < 0.0 { "-Infinity" } else { "Infinity" }).to_string(),
+                    d if d.is_infinite() =>
+                        (if d < 0.0 { "-Infinity" } else { "Infinity" }).to_string(),
                     d => format!("{d:.6}"),
                 }
             )

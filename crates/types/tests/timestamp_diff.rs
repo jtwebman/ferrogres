@@ -286,6 +286,7 @@ fn random_against_stock() {
             xact_start: 0,
             stmt_start: 0,
             max_stack_depth_kb: 2048,
+            warnings: Default::default(),
         };
         for _ in 0..n {
             let (t1, t2, i1, i2) = (rng.ts(), rng.ts(), rng.iv(), rng.iv());

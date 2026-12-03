@@ -600,7 +600,10 @@ fn lookup_operator(cx: &Cx, f: &ObjectWithArgs) -> Result<Oid> {
     cx.cat.oper_get_oprid(cx.sp, &ns, l, r)?.ok_or_else(|| {
         if r == 0 {
             // matches src/backend/parser/parse_oper.c LookupOperName
-            return error!(sqlstate::SYNTAX_ERROR, "postfix operators are not supported");
+            return error!(
+                sqlstate::SYNTAX_ERROR,
+                "postfix operators are not supported"
+            );
         }
         error!(
             sqlstate::UNDEFINED_FUNCTION,

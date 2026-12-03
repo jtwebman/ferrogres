@@ -146,8 +146,12 @@ pub(crate) fn volatility(cat: &CatalogSnapshot, e: &Expr) -> u8 {
 fn context_dependent(e: &Expr, ok: bool) -> bool {
     match e {
         Expr::CaseTest(_) => !ok,
-        Expr::Case(c) if c.arg.is_some() => e.children().into_iter().any(|c| context_dependent(c, true)),
-        Expr::ArrayCoerce(a) => context_dependent(&a.arg, ok) || context_dependent(&a.elemexpr, true),
+        Expr::Case(c) if c.arg.is_some() => {
+            e.children().into_iter().any(|c| context_dependent(c, true))
+        }
+        Expr::ArrayCoerce(a) => {
+            context_dependent(&a.arg, ok) || context_dependent(&a.elemexpr, true)
+        }
         _ => e.children().into_iter().any(|c| context_dependent(c, ok)),
     }
 }
