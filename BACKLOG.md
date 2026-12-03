@@ -925,6 +925,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-171 138 run: stray int4_tbl row (polymorphism) and tablesample plan regression
+- status: doing (agent, branch p1-171)
+- deps: —
+- owns: whatever the root cause needs (likely crates/storage or crates/query exec for (1); crates/query plan grouping paths for (2))
+- do: (1) correctness: in the full parallel regress run, polymorphism's `select f1, sql_if(..) from int4_tbl` returns an extra row f1=1 (passes run alone). Something in its parallel group (plancache limit plpgsql copy2 temp domain rangefuncs prepare conversion truncate alter_table sequence polymorphism rowtypes returning largeobject with xml) makes a row visible in int4_tbl that stock never has: suspect temp-table relfilenode/buffer collision, rolled-back/aborted-subxact insert visible, or a DML targeting the wrong relation. Reproduce, root-cause, fix. (2) tablesample `group by pct order by pct` over a full join + LATERAL TABLESAMPLE: since P1-158 we pick Sort over HashAggregate, stock GroupAggregate over Sort (`Group Key: (COALESCE((0), (100)))`); passed before P1-158.
+- done when: polymorphism and tablesample pass in a full parallel regress run (lead verifies); root cause of (1) named in the Done log; stock test 0 diffs.
+
+### P1-172 P1-170 follow-ups: ANALYZE panic on zero-column table, ALTER TYPE vs statistics objects
+- status: doing (agent, branch p1-172)
+- deps: —
+- owns: crates/query (extstats_build.rs, analyzestats.rs, tablecmds ALTER TYPE dependency checks)
+- do: (1) join: `create temp table onerow(); insert into onerow default values; analyze onerow;` panics at extstats_build.rs:470 ("index out of bounds: the len is 0 but the index is 0"); match stock (no error). Check other degenerate inputs there too (no sample rows, all-null columns). (2) alter_column_type: `ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE` must fail with "cannot alter type \"%s\" because statistics object %s uses it" (tablecmds.c find_composite_type_dependencies / ATPrepAlterColumnType for statistic-ext deps); today it succeeds and the next read of pg_statistic_ext_data.stxdexpr errors "row type of datum tuple was altered after the datum's creation".
+- done when: join's onerow hunk and the alter_column_type hunk gone run individually; no panic in the server log; stock test 0 diffs.
+
 ### P1-170 extended statistics, slice 1: ANALYZE builds pg_statistic_ext_data
 - status: done (left: sorts use the type's default btree order, not column collation; virtual generated columns in stats expressions not expanded; slice 2 = use the stats in selectivity/estimate_num_groups, needs a task)
 - deps: —
