@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-169 planner cost gaps exposed by real subquery estimates
+- status: todo
+- deps: —
+- owns: crates/query (plan: joins, cost, analyzejoins; explain estimator)
+- do: from P1-159: innerrel_is_unique / rel_is_distinct_for for DISTINCT/GROUP BY subqueries (hash join costs 3-6 high), mergejoinscansel (needs histograms, P2-9b), unused subquery output columns kept (as NULL) in widths/costs like stock, rescan cost of a subquery whose plan ends in Sort (stock charges full cost), CTE scan width without projection, GROUP BY/Agg using a sorted subquery's order, CTE pathkeys carried to merge joins.
+- done when: matching hunks gone in join, subselect, with, union (run individually); stock test 0 diffs; regress count not lower.
+
 ### P1-168 polymorphic range/multirange resolution and unknown literals
 - status: doing (agent, branch p1-168)
 - deps: —
@@ -996,7 +1003,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: the ~6 aggregates hunks with a full Sort over presorted input gone, the select_distinct hunk gone (run individually); stock test 0 diffs; regress count not lower.
 
 ### P1-159 column statistics through subqueries
-- status: doing (agent, branch p1-159)
+- status: done (left → P1-169: innerrel_is_unique for DISTINCT/GROUP BY subqueries, mergejoinscansel, unused subquery output columns in widths/costs, rescan cost of subqueries ending in Sort, CTE scan width without projection, GROUP BY over sorted subquery; with: CTE sort order not carried to joins; union: INTERSECT alias order tenk1/tenk1_1; security-barrier views looked through for stats)
 - deps: —
 - owns: crates/query (plan: selfuncs / examine_variable)
 - do: upstream selfuncs.c examine_simple_variable for a Var of a subquery RTE: look through to the subquery's target column (when it's a plain Var of a base rel and no grouping/DISTINCT/set-op blocks it) and use that relation's stats, so row and ndistinct estimates match stock (incremental_sort merge-join query: we say 2,500 rows, stock 12.5M). Re-add the `enable_incremental_sort = off` merge-join case to the incremental_sort stock test.
@@ -1476,6 +1483,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-159: column stats through subquery/CTE scans (examine_simple_variable RTE_SUBQUERY/RTE_CTE; DISTINCT/GROUP BY → unique, set ops/grouping sets punt), one stats lookup shared by selectivity/join/group/hash-bucket estimation in explain/mod.rs, subquery column widths, set-op inputs' group estimates. incremental_sort merge-join estimate 7→4274 rows (= stock); subselect 1423→1365, join 4961→4928. Stock test subquery_stats; incremental_sort enable_incremental_sort=off case back.
 - P1-166: %TYPE in CREATE FUNCTION arg/return types (NOTICE "type reference %s converted to %s"), functional notation (rel.col → col(rel), name(composite) → column, (x).name → function), ALTER TABLE ADD CONSTRAINT/identity/ATTACH on partitioned relations pass ATSimplePermissions, EXCLUDE partition-key check, index partitions have no partition qual. misc 0 diffs, indexing 223→165, plpgsql 254→229 (individual runs). Stock test pcttype_partalter.
 - P1-165: Datum panics — Vars over composite-returning FROM functions checked against the current row type at executor start ("attribute %d of type record has wrong type"/"has been dropped"; exec/record.rs check_function_vars); ALTER COLUMN TYPE drops the column's pg_statistic from the snapshot and dependent pg_statistic_ext_data. Stock test datum_panics. Full server tests: run with `--test-threads=4` or so (shared memory runs out otherwise).
 - P1-164: near-pass sweep — DROP … CASCADE drops dependent indexes (oidjoins dangling pg_class/pg_attribute/pg_index rows after DROP COLLATION CASCADE), copy (matview msgids, COPY TO populated matview, FREEZE on foreign table, overlong constant default), CLUSTER on expression index sorts a heap scan (namespace), Parse rejects undetermined parameter types, REINDEX CONCURRENTLY top-level only (psql_pipeline), alter type index/partition-key deps. oidjoins, copy, namespace, psql_pipeline pass individually. Stock test near_pass_126.
