@@ -238,7 +238,10 @@ pub fn verify(enc: &str, s: &[u8]) -> Result<()> {
             crate::verify_utf8(s)?;
         }
         _ if enc.starts_with("EUC")
-            || matches!(enc, "JOHAB" | "SJIS" | "SHIFT_JIS_2004" | "BIG5" | "GBK" | "UHC" | "GB18030") =>
+            || matches!(
+                enc,
+                "JOHAB" | "SJIS" | "SHIFT_JIS_2004" | "BIG5" | "GBK" | "UHC" | "GB18030"
+            ) =>
         {
             let mut p = 0;
             while p < s.len() {
@@ -295,7 +298,13 @@ pub fn to_utf8(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
             verify(enc, s)?;
             return Ok(s.to_vec());
         }
-        "LATIN1" => return Ok(s.iter().map(|&c| c as char).collect::<String>().into_bytes()),
+        "LATIN1" => {
+            return Ok(s
+                .iter()
+                .map(|&c| c as char)
+                .collect::<String>()
+                .into_bytes());
+        }
         _ => {}
     }
     let m = map(enc).ok_or_else(|| unsupported(enc, "UTF8"))?;
@@ -332,7 +341,11 @@ pub fn from_utf8(enc: &str, s: &[u8]) -> Result<Vec<u8>> {
                     Ok(b) => out.push(b),
                     Err(_) => {
                         let mut buf = [0; 4];
-                        return Err(untranslatable("UTF8", enc, ch.encode_utf8(&mut buf).as_bytes()));
+                        return Err(untranslatable(
+                            "UTF8",
+                            enc,
+                            ch.encode_utf8(&mut buf).as_bytes(),
+                        ));
                     }
                 }
             }

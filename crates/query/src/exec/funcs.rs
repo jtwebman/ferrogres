@@ -451,7 +451,11 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_from
         "pg_convert_from" => Scalar(|_, a| {
-            let enc = enc_arg(&a[1], sqlstate::UNDEFINED_OBJECT, "invalid source encoding name")?;
+            let enc = enc_arg(
+                &a[1],
+                sqlstate::UNDEFINED_OBJECT,
+                "invalid source encoding name",
+            )?;
             Ok(Some(text(types::mb::convert(enc, "UTF8", bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c PG_encoding_to_char
@@ -461,13 +465,25 @@ pub fn native(prosrc: &str) -> Option<Native> {
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert
         "pg_convert" => Scalar(|_, a| {
-            let src = enc_arg(&a[1], sqlstate::INVALID_PARAMETER_VALUE, "invalid source encoding name")?;
-            let dst = enc_arg(&a[2], sqlstate::INVALID_PARAMETER_VALUE, "invalid destination encoding name")?;
+            let src = enc_arg(
+                &a[1],
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid source encoding name",
+            )?;
+            let dst = enc_arg(
+                &a[2],
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "invalid destination encoding name",
+            )?;
             Ok(Some(text(types::mb::convert(src, dst, bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_to
         "pg_convert_to" => Scalar(|_, a| {
-            let enc = enc_arg(&a[1], sqlstate::UNDEFINED_OBJECT, "invalid destination encoding name")?;
+            let enc = enc_arg(
+                &a[1],
+                sqlstate::UNDEFINED_OBJECT,
+                "invalid destination encoding name",
+            )?;
             Ok(Some(text(types::mb::convert("UTF8", enc, bytes(&a[0]))?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
@@ -501,7 +517,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
             Ok(Some(Datum::from_i64(prng(cx, |s| s.int64_range(lo, hi))?)))
         }),
         "date_random" => Scalar(|cx, a| {
-            let (lo, hi) = (a[0].as_ref().unwrap().as_i32(), a[1].as_ref().unwrap().as_i32());
+            let (lo, hi) = (
+                a[0].as_ref().unwrap().as_i32(),
+                a[1].as_ref().unwrap().as_i32(),
+            );
             check_bounds(lo <= hi)?;
             if lo == i32::MIN || hi == i32::MAX {
                 return Err(error!(
@@ -538,6 +557,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 .or_else(|| super::dbsizefuncs::native(prosrc))
                 .or_else(|| crate::brinutil::native(prosrc))
                 .or_else(|| super::lofuncs::native(prosrc))
+                .or_else(|| super::genfile::native(prosrc))
                 .or_else(|| super::xidfuncs::native(prosrc))
                 .or_else(|| super::statfuncs::native(prosrc))
                 .or_else(|| super::regproc::native(prosrc))

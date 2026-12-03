@@ -180,7 +180,8 @@ fn form_from_string(f: &[u8]) -> Result<Form> {
         _ => {
             return Err(error!(
                 sqlstate::INVALID_PARAMETER_VALUE,
-                "invalid normalization form: %s", f.as_ref()
+                "invalid normalization form: %s",
+                f.as_ref()
             ));
         }
     })

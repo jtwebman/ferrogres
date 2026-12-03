@@ -576,7 +576,10 @@ pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
                 .proc(funcid)
                 .is_some_and(|p| types::builtin(&p.prosrc).is_some()) =>
         {
-            Ok((types::builtin(&cat.proc(funcid).unwrap().prosrc).unwrap(), strict))
+            Ok((
+                types::builtin(&cat.proc(funcid).unwrap().prosrc).unwrap(),
+                strict,
+            ))
         }
         // range and enum comparisons: the catalog-free versions
         (_, strict)
