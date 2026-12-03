@@ -925,6 +925,20 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-176 join removal and semijoin reduction
+- status: todo
+- deps: —
+- owns: crates/query (plan: analyzejoins.rs, joins)
+- do: upstream analyzejoins.c remove_useless_joins / join_is_removable (left joins to a provably unique inner rel whose columns aren't used above; ~20 join hunks, reuse rel_is_distinct_for in analyzejoins.rs), reduce_unique_semijoins, self-join elimination (remove_useless_self_joins, enable_self_join_elimination); EXPLAIN shows the removed rels as stock does.
+- done when: those join hunks gone run individually; stock test 0 diffs; regress count not lower.
+
+### P1-177 set operations: qual pushdown into set-op subqueries, Merge Append
+- status: todo
+- deps: —
+- owns: crates/query (plan: allpaths set-op subqueries, prepunion)
+- do: from P1-169: union/subselect hunks: pushing quals into UNION/INTERSECT/EXCEPT subqueries (allpaths.c subquery_is_safe / qual_is_pushdown_safe / recurse_pushdown_safe), Merge Append for ordered UNION ALL / set ops (prepunion.c generate_union_paths with sorted paths), UNION ALL parameterized append under Memoize.
+- done when: those union and subselect hunks gone run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-175 near-pass sweep from the 138/243 run (non-planner)
 - status: doing (agent, branch p1-175)
 - deps: —
@@ -968,7 +982,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats_ext hunks that show pg_stats_ext / pg_statistic_ext_data contents or the serialized types match stock run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-169 planner cost gaps exposed by real subquery estimates
-- status: doing (agent, branch p1-169)
+- status: done (left: unused subquery output columns in widths/costs, rescan cost of subquery ending in Sort, CTE scan width without projection, CTE pathkeys to merge joins, merge joins in recursive unions, reduce_unique_semijoins, unique expression indexes in innerrel_is_unique)
 - deps: —
 - owns: crates/query (plan: joins, cost, analyzejoins; explain estimator)
 - do: from P1-159 (GROUP BY over a sorted subquery done in P1-158): innerrel_is_unique / rel_is_distinct_for for DISTINCT/GROUP BY subqueries (hash join costs 3-6 high), mergejoinscansel (needs histograms, P2-9b), unused subquery output columns kept (as NULL) in widths/costs like stock, rescan cost of a subquery whose plan ends in Sort (stock charges full cost), CTE scan width without projection, GROUP BY/Agg using a sorted subquery's order, CTE pathkeys carried to merge joins.
@@ -1525,6 +1539,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-169: plan/analyzejoins.rs innerrel_is_unique (unique indexes, DISTINCT/GROUP BY/agg/set-op subqueries), Inner Unique in EXPLAIN, first-match join costs, memoize rules; mergejoinscansel + initial_cost_mergejoin scaling. join individual 7885→7720; subselect/union/with unchanged (their gaps are join removal, set-op qual pushdown, Merge Append). Stock test planner_costs.
 - P1-174: CatalogSnapshot::am_kind/rel_am map user AMs to the built-in AM by amhandler (index build, opclass DDL, scans, vacuum, cluster, planner relation_info); table AMs: CREATE ... USING / parent relam / default_table_access_method (check msgids), relam pg_depend, toast takes parent's relam, SET ACCESS METHOD rewrite (reason 8). create_am 348→0, event_trigger 12→0 individually. Stock test access_methods.
 - P1-173: toast. reloptions on the toast rel's pg_class (CREATE/CTAS/matview/ALTER SET/RESET, kept across rewrites), namespace/duplicate errors, toast-only option set, vacuum_index_cleanup boolean spellings, in_vacuum recursion error, parallel temp-table WARNING, VACUUM/ANALYZE expand partitions/children unless ONLY. reloptions individual 133→0. Stock test reloptions_toast.
 - P1-171: (1) not a concurrency bug: select_into's `INSERT INTO int4_tbl SELECT 1 INTO f` really inserted (misplaced INTO ignored); now "SELECT ... INTO is not allowed here" / "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT" (analyze.c). (2) tablesample: pullup guard limited to inheritance parents, SampleScanGetSampleSize/cost_samplescan estimates, fillfactor in unanalyzed density, COALESCE of a leading constant folds. Cases in stock tests ddl, from_items.
