@@ -963,11 +963,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: no "index out of bounds" / "variable not found in subplan target list" in a regress run; stock test with the minimal repros 0 diffs; regress count not lower.
 
 ### P1-127 ALTER TABLE rewrites of indexed tables, ALTER COLUMN TYPE with constraints/indexes
-- status: doing (agent p1-127)
+- status: done (left: P1-129 row-type-use refusals; btree EXCLUDE; FKs on partitioned tables; re-added FK skip-validation (ponytail in rebuild.rs); table_rewrite event triggers for typed tables after ALTER TYPE CASCADE; catalog writes "indexes are not supported yet" → P2-4c)
 - deps: P2-4a, P1-122
 - owns: crates/query (tablecmds.rs), crates/catalog (index rebuild, constraint re-add)
 - do: today `tablecmds.rs` refuses "rewriting a table with indexes" (11 regress files), ALTER COLUMN TYPE "cannot be performed on relation X" (8) and "of a column used by a constraint" (6), and some writes say "cannot write to table X: indexes are not supported yet" (6). Do it like tablecmds.c: ATRewriteTables rebuilds every index (reindex into new relfilenodes), ALTER COLUMN TYPE re-creates dependent indexes/constraints from their definitions (`ATPostAlterTypeParse`: pg_get_indexdef/constraintdef-equivalent re-parse), changes typed indexes' opclasses, refuses where stock refuses (views/rules depending on the column → stock's errors), and the stock rewrite-vs-no-rewrite decisions (binary-coercible changes skip the rewrite but may rebuild indexes). Also ALTER TABLE SET ACCESS METHOD/SET TABLESPACE/SET LOGGED|UNLOGGED if they hit the same refusal.
 - done when: none of those errors in a regress run; a stock test (`tests/sql/alter_rewrite.sql`) covering rewrites with btree/hash/gin/gist indexes, PK/UNIQUE/CHECK/FK on the altered column, partitioned tables, 0 diffs; stock opens the folder and indexes pass amcheck; regress count not lower.
+
+### P1-129 refuse altering a table whose row type is used elsewhere (correctness)
+- status: todo
+- deps: P1-127
+- owns: crates/query (tablecmds), crates/catalog (dependency lookups)
+- do: stock raises `cannot alter table "%s" because column "%s.%s" uses its row type` (tablecmds.c `find_composite_type_dependencies`) for ALTER COLUMN TYPE / ADD COLUMN with rewrite / DROP COLUMN on tables, composite types and domains whose row type is stored in another table's column, used in an index expression, a constraint or a view; we don't, so those statements now succeed and leave stored composite values in the old layout (silent corruption). Also `cannot alter type "%s" because column "%s.%s" uses it`.
+- done when: alter_column_type.sql's row-type cases match stock; stock test with stored composites 0 diffs.
 
 ### P1-128 btree opclasses for record/range/enum/arrays, partitioning by them
 - status: doing (agent p1-128)
@@ -1132,6 +1139,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-127 `tablecmds/rebuild.rs`: every ALTER TABLE rewrite rebuilds all indexes into new files (finish_heap_swap); ALTER COLUMN TYPE saves/drops/re-parses dependent indexes and PK/UNIQUE/EXCLUDE/CHECK/FK (both sides), keeps comments/CLUSTER ON/replica identity/tablespace, reuses the index file when `CheckIndexCompatible` passes (`storage::xact::preserve_storage`); stock's refusals for view/rule/trigger/policy/function deps; partitioned tables. Tests `alter_rewrite` (172 stmts), `alter_rewrite_files` (stock recovers our WAL, amcheck clean). **Gap: row-type-use refusals missing → P1-129 (correctness).**
 - P1-126 composite results in FROM split into columns + `tupledesc_match` errors, named-composite exprs allowed in FROM, setof record coerced to coldef list, polymorphic OUT params outside FROM, window fn default/named args, ON CONFLICT on reordered partitions (WHERE/SET mapped, RETURNING from parent), hash clause orientation only for EC-built clauses (fixed "variable not found in subplan target list" in join/join_hash), RLS write checks get ctid/tableoid, tableoid in CHECK, system cols in index exprs → stock error, INSTEAD OF trigger RETURNING sees FROM cols. Test `panic_repros`; 67 EXPLAIN stock tests pass.
 - P4-3 hash AM `storage::hash` (stock on-disk format, sorted build, splits, overflow, squeeze, bulk delete, all 14 hash WAL records + redo), opclass support fn 1 hashing, `=` Index/Bitmap scans, `hashcostestimate`, stock's hash restriction errors, int4 key columns in catalog rows like stock (stock crashed on our text hash index before). uuid, macaddr, macaddr8, cluster match fully. Tests `hash_index`, `hash_index_files`, `hash_wal_records_match_stock`. Left → P4-3b.
 - P1-124 (part) ALTER TYPE (RENAME [VALUE|ATTRIBUTE], OWNER, SET SCHEMA, ADD/DROP/ALTER ATTRIBUTE, SET (…), typed-table recursion), DROP CAST, DROP/ALTER AGGREGATE, ALTER INDEX RENAME/SET/RESET, SECURITY LABEL (stock's no-provider errors), CREATE/DROP ACCESS METHOD, CREATE/ALTER/DROP LANGUAGE (`catalog::misccmds`, `query::misccmds`). Test `utility_more`. Regress 47/243 after P1-122 (foreign_data back); `tests/passlist.txt` seeded.
