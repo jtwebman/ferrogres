@@ -669,6 +669,10 @@ pub(crate) struct Ex<'a> {
     /// Levels with MIN/MAX InitPlans: their childless `Result` is the
     /// one made for them (`RESULT_TYPE_MINMAX`).
     minmax_levels: HashSet<usize>,
+    /// The input of the WindowAgg being shown (else null): a window
+    /// function it computes prints bare, one from below parenthesized
+    /// (get_variable).
+    cur_window: std::cell::Cell<*const Plan>,
     windows: HashMap<u32, String>,
     ctx: &'a QueryCtx<'a>,
     /// EXPLAIN ANALYZE's numbers.
@@ -745,6 +749,7 @@ impl<'a> Ex<'a> {
             params: RefCell::default(),
             printed: HashSet::new(),
             minmax_levels: HashSet::new(),
+            cur_window: std::cell::Cell::new(std::ptr::null()),
             windows: HashMap::new(),
             ctx,
             stats: None,
@@ -1249,6 +1254,10 @@ impl<'a> Ex<'a> {
         let est = self.est(raw, lvl);
         let top = top || sh.lvl != lvl;
         let (p, lvl) = (sh.p, sh.lvl);
+        self.cur_window.set(match p {
+            Plan::WindowAgg { child, .. } => &**child,
+            _ => std::ptr::null(),
+        });
         if top {
             let mut inits = Vec::new();
             self.init_plans(raw, lvl, &mut inits);

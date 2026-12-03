@@ -252,7 +252,7 @@ impl<'a> Ex<'a> {
         let paren = match &*c.expr {
             Expr::Var(v) => matches!(
                 self.resolve(v.varno, v.varattno, c.ctx, c.lvl),
-                Def::Aggref(..) | Def::Window(..) | Def::Grouping(..)
+                Def::Aggref(..) | Def::Grouping(..)
             ),
             _ => true,
         };
@@ -480,7 +480,17 @@ impl<'a> Ex<'a> {
             // column is parenthesized.
             Def::Expr(c) => buf.push_str(&self.deparse_ref(&c, prefix, false)),
             Def::Aggref(a, ctx, lvl) => self.aggref(buf, a, ctx, lvl, prefix),
-            Def::Window(w, ctx, lvl) => self.window_func(buf, w, ctx, lvl, prefix),
+            Def::Window(w, wctx, wlvl) => {
+                // computed by the node shown, or below it (parenthesized)
+                let own = std::ptr::eq(self.cur_window.get(), wctx);
+                if !own {
+                    buf.push('(');
+                }
+                self.window_func(buf, w, wctx, wlvl, prefix);
+                if !own {
+                    buf.push(')');
+                }
+            }
             Def::Grouping(cols, ctx, lvl) => {
                 buf.push_str("GROUPING(");
                 for (i, &c) in cols.iter().enumerate() {
