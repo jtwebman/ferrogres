@@ -6,10 +6,12 @@ circle
 cluster
 collate.windows.win1252
 comments
+create_function_c
 create_misc
 date
 dbsize
 delete
+drop_if_exists
 drop_operator
 float4
 foreign_data
@@ -50,4 +52,5 @@ timestamp
 timetz
 tsdicts
 uuid
+vacuum_parallel
 varchar
