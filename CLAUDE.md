@@ -75,6 +75,10 @@ Tasks marked `doing` may have unmerged work in `.claude/worktrees/agent-*` (bran
 
 The lead session coordinates; agents do the tasks in git worktrees.
 
+- **Picking tasks:** by regression impact, not phase label. After a regress run, group the
+  failing files by their main error in `regression.diffs`, map the groups to backlog tasks,
+  and brief the ones that fix the most files. Correctness bugs (data loss, crash safety) go first.
+
 - Up to 2 agents at once, each in its own worktree (`isolation: worktree`). Agents never
   start sub-agents.
 - **Model per task:** Sonnet for well-specified work (type ports, built-in functions,
