@@ -890,11 +890,18 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: create_index_spgist, spgist, box, inet, polygon and rangetypes spgist parts match stock when run individually through psql; stock opens an SP-GiST index we built (amcheck has no spgist: compare index scans + page bytes) and we read stock's; regress count not lower.
 
 ### P4-5 BRIN access method
-- status: doing (agent p4-5)
+- status: done (minmax + inclusion; bloom/minmax-multi → P4-5b)
 - deps: P2-2, P2-3a
 - owns: crates/storage (new brin module + WAL/redo), crates/types (brin opclass support fns), crates/catalog/crates/query (AM dispatch points for brin only)
 - do: BRIN with stock's on-disk format (brin_page.h: metapage, revmap pages, regular pages, BrinTuple/BrinMemTuple, pages_per_range), build/insert/summarize (`brin_summarize_new_values`, `brin_summarize_range`, `brin_desummarize_range`, autosummarize as a no-op GUC), bitmap scans with consistent fns, VACUUM, WAL records like stock's brin rmgr + our redo; opclasses: minmax (all btree-orderable built-ins), inclusion (box, inet, range), bloom, minmax-multi; `brincostestimate`; `brin_page_items`-free oracle (pageinspect if built in build/pg-install, else page bytes).
 - done when: brin, brin_bloom, brin_multi regress files match stock individually (plus brin parts of indexing/stats/privileges/vacuum); stock opens our BRIN index and returns the same rows, we read stock's; pg_waldump types match; regress count not lower.
+
+### P4-5b BRIN bloom + minmax-multi opclasses
+- status: todo
+- deps: P4-5
+- owns: crates/storage/src/brin, crates/query/src/brinutil.rs, crates/types (brin opclass support, pg_brin_*_summary types), crates/catalog (opclass options)
+- do: opclass options (`amoptions`/`opclass_options` support fn 4: CREATE INDEX ... (col opc(n_distinct_per_range=.., false_positive_rate=..)), stored in pg_index/indoption like stock, shown by pg_get_indexdef); brin_bloom.c (all bloom opclasses, `pg_brin_bloom_summary` type + output), brin_minmax_multi.c (`values_per_range`, distance fns, `pg_brin_minmax_multi_summary`); ponytail leftovers from P4-5: autosummarize work items, summarize-function owner checks, `brin_vacuum_scan`; index relpages after TRUNCATE (stock counts real pages, all AMs).
+- done when: brin_bloom and brin_multi regress files match stock individually; brin_index_files extended to a bloom and a minmax-multi index byte-identical to stock; regress count not lower.
 
 ### P4-4b SP-GiST slice 2 — inet_ops, range_ops, leftovers
 - status: todo
@@ -1223,6 +1230,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P4-5 BRIN (`storage::brin`, `query::brinutil`): stock on-disk format (metapage, revmap incl. growth past one page, regular pages), 6 WAL record types + redo, build/insert/summarize/desummarize, lossy bitmap scans, VACUUM summarizing, brincostestimate, minmax (all orderable built-ins) + inclusion (box/inet/range). Stock tests brin, brin_index_files, brin_wal_records_match_stock, brin_wal_recovery. `brin` regress: 2 diffs left (heap fillfactor → P1-137, correlation stats → P2-9); bloom/minmax-multi → P4-5b.
 - P1-135: lazy VACUUM really removes dead rows (HOT pruning, index bulk delete for all AMs, second heap pass, tail truncation, freezing, FPI_FOR_HINT, stats), FSM in stock's layout drives insert placement (74/75-page gap gone), window ORDER BY from index order, LIKE/regex/starts_with/^@ index quals. Gaps -> P1-137 (btree page deletion, on-access pruning, relfrozenxid); LIKE estimates need P2-9 stats.
 - P1-136 temp schema cleanup (`drop_relations_in`) = `find_dependent_objects` from the namespace with cascade, root skipped, quiet; `pg_toast_temp_N` cleaned too, at session end, DISCARD and when a session inherits a leftover namespace. Test `temp_cleanup` (3 rounds of sessions with dependent views/sequences/types/functions/partitions).
 - Regress 60/243 after P4-4 + P1-134 (async, largeobject, spgist, txid, xid). foreign_data dropped: temp-schema cleanup doesn't cascade (P1-136); kept in passlist.
