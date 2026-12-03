@@ -198,8 +198,11 @@ impl Build<'_> {
             self.lat.get(l).is_some_and(|(refs, sub)| {
                 r.iter().all(|x| x == l || refs.contains(x))
                     // (else a Filter on its scan, with parameters)
-                    && (!super::subquery_pushdown_safe(sub)
-                        || super::qual_pushdown_safe(self.cat, *l, sub, c, false))
+                    && if super::subquery_pushdown_safe(sub) {
+                        super::qual_pushdown_safe(self.cat, *l, sub, c, false)
+                    } else {
+                        sub.set_operations.is_none()
+                    }
             })
         })
     }

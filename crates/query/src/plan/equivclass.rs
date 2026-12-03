@@ -157,7 +157,9 @@ impl Ecs {
             return Err(c);
         }
         let (r1, r2) = (level0(&i1), level0(&i2));
-        if r1.is_empty() && r2.is_empty() {
+        // (make_restrictinfo's can_join: sides of overlapping relations,
+        // like `t1.x = s.y + t1.x`, aren't mergejoinable)
+        if r1.is_empty() && r2.is_empty() || !r1.is_disjoint(&r2) {
             return Err(c);
         }
         let Some(op) = cat.oper(o.opno) else {

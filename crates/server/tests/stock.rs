@@ -6897,6 +6897,13 @@ fn memoize_lateral() {
     );
 }
 
+/// `sql/pullup.sql` (P1-123 slice 4: FROM subqueries pulled up, one-row
+/// VALUES, LATERAL join clauses as Subquery Scan filters, nested IN).
+#[test]
+fn pullup() {
+    difftest_file("pullup.sql", include_str!("sql/pullup.sql"), 20);
+}
+
 /// P1-143b: foreign keys on partitioned tables (both sides, ATTACH /
 /// PARTITION OF / DETACH, ENFORCED, VALIDATE, actions, cross-partition
 /// updates, TRUNCATE, SET CONSTRAINTS) through `difftest` on both
