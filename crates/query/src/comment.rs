@@ -588,7 +588,7 @@ pub(crate) fn resolve(cx: &Cx, ctx: &QueryCtx, c: &ast::CommentStmt) -> Result<A
 }
 
 /// `LookupOperWithArgs`.
-fn lookup_operator(cx: &Cx, f: &ObjectWithArgs) -> Result<Oid> {
+pub(crate) fn lookup_operator(cx: &Cx, f: &ObjectWithArgs) -> Result<Oid> {
     let side = |i: usize| -> Result<Oid> {
         match f.objargs.get(i) {
             Some(Some(t)) => type_oid(cx, t),

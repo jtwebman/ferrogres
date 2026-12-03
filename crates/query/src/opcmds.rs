@@ -1160,7 +1160,7 @@ struct AmProps {
 }
 
 /// `get_index_am_oid`.
-fn index_am_oid(cx: &Cx, amname: &str) -> Result<Oid> {
+pub(crate) fn index_am_oid(cx: &Cx, amname: &str) -> Result<Oid> {
     let Some(am) = cx.cat.am_by_name(amname) else {
         return Err(error!(
             sqlstate::UNDEFINED_OBJECT,
@@ -1218,7 +1218,7 @@ fn ns_name(cat: &CatalogSnapshot, ns: Oid) -> String {
 /// `OpfamilynameGetOpfid` / `OpclassnameGetOpcid` and the explicit-schema
 /// lookups of `OpFamilyCacheLookup` / `OpClassCacheLookup`: `names` is the
 /// possibly-qualified name; `Ok(None)` if missing and `missing_ok`.
-fn lookup_opcf(
+pub(crate) fn lookup_opcf(
     cx: &Cx,
     class: Oid,
     am: Oid,
