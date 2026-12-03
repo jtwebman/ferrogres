@@ -511,6 +511,12 @@ impl Transaction {
         crate::BLCKSZ * (100 - ff as usize) / 100
     }
 
+    /// A number no other transaction of this cluster has had (its lock
+    /// owner id): tells transactions apart where addresses get reused.
+    pub fn serial(&self) -> u64 {
+        self.lock_owner
+    }
+
     /// `GetCurrentTransactionStartTimestamp`: a timestamptz.
     pub fn start_timestamp(&self) -> i64 {
         self.start_time.get()

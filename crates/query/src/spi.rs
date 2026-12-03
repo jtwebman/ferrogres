@@ -646,13 +646,7 @@ impl<'a> Spi<'a> {
                 });
             }
         };
-        if self.readonly_func && query.command_type != CmdType::Select {
-            let what = match query.command_type {
-                CmdType::Insert => "INSERT",
-                CmdType::Update => "UPDATE",
-                CmdType::Merge => "MERGE",
-                _ => "DELETE",
-            };
+        if self.readonly_func && let Some(what) = query.not_read_only() {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "%s is not allowed in a non-volatile function", what
