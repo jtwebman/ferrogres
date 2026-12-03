@@ -673,6 +673,20 @@ fn column_size(cx: &FnCx, a: &[Option<Datum>], stored: bool) -> Result<Option<Da
     Ok(stored_form(cx, a, stored)?.map(|(n, _)| Datum::from_i32(n as i32)))
 }
 
+/// A type's input function called by name (`int4in('1')`): `typinput`
+/// of the call's result type. The optional third argument is the typmod.
+pub fn io_in(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let s = String::from_utf8_lossy(bytes(&a[0])).into_owned();
+    let typmod = a.get(2).and_then(|d| d.as_ref()).map_or(-1, |d| d.as_i32());
+    typeio::input(cx.io, cx.rettype, &s, typmod).map(Some)
+}
+
+/// A type's output function called by name (`int4out(1)`).
+pub fn io_out(cx: &FnCx, a: &[Option<Datum>]) -> Result<Option<Datum>> {
+    let s = typeio::output(cx.io, cx.argtypes[0], a[0].as_ref().unwrap())?;
+    Ok(Some(text(s.into_bytes())))
+}
+
 fn text(b: Vec<u8>) -> Datum {
     Datum::from_bytes(b)
 }

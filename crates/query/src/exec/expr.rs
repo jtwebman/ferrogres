@@ -516,6 +516,16 @@ fn implementation_in(cat: &CatalogSnapshot, funcid: Oid, ctx: bool) -> Result<(I
         Some(f) => f,
         None => match super::funcs::native(&p.prosrc) {
             Some(n) if p.prolang == catalog::INTERNAL_LANGUAGE_ID => Impl::Native(n),
+            // typinput / typoutput of a built-in type, called by name
+            _ if p.prosrc.ends_with("in")
+                && p.proargtypes.first() == Some(&2275)
+                && p.prorettype != 2275 =>
+            {
+                Impl::Native(Native::Scalar(super::funcs::io_in))
+            }
+            _ if p.prosrc.ends_with("out") && p.prorettype == 2275 && p.proargtypes.len() == 1 => {
+                Impl::Native(Native::Scalar(super::funcs::io_out))
+            }
             _ => {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
