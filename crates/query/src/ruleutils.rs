@@ -1899,7 +1899,7 @@ pub(crate) fn get_constraintdef(
         b'f' => {
             let keys = con.conkey.clone().unwrap_or_default();
             let fkeys = con.confkey.clone().unwrap_or_default();
-            let fcols: Vec<String> = (fkeys.iter())
+            let mut fcols: Vec<String> = (fkeys.iter())
                 .map(|&k| {
                     quote(
                         cat.attribute(con.confrelid, k)
@@ -1907,6 +1907,13 @@ pub(crate) fn get_constraintdef(
                     )
                 })
                 .collect();
+            let mut kcols = cols(&keys);
+            // decompile_column_index_array's withPeriod
+            if con.conperiod {
+                for c in [kcols.last_mut(), fcols.last_mut()].into_iter().flatten() {
+                    c.insert_str(0, "PERIOD ");
+                }
+            }
             // generate_relation_name
             let pk = cat.rel(con.confrelid);
             let nsp = pk
@@ -1919,7 +1926,7 @@ pub(crate) fn get_constraintdef(
             let _ = write!(
                 buf,
                 "FOREIGN KEY ({}) REFERENCES {}({})",
-                cols(&keys).join(", "),
+                kcols.join(", "),
                 quote_qualified(nsp.as_deref(), pk.map_or("???", |r| r.relname.as_str())),
                 fcols.join(", ")
             );
