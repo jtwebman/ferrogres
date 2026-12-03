@@ -45,7 +45,12 @@ fn range_box(b: &GeoBox) -> RangeBox {
 }
 
 fn rect_datum(r: &RectBox) -> Datum {
-    Datum::from_bytes(r.iter().flatten().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+    Datum::from_bytes(
+        r.iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
 }
 
 fn rect_of(d: &Datum) -> RectBox {

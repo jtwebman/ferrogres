@@ -1367,9 +1367,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 colnames.push(te.resname.clone().unwrap_or_default());
                 // an unknown-type literal or Param is used as is, to be
                 // coerced to its column
-                if matches!(te.expr, Expr::Const(_) | Expr::Param(_))
-                    && te.expr.typ() == UNKNOWN
-                {
+                if matches!(te.expr, Expr::Const(_) | Expr::Param(_)) && te.expr.typ() == UNKNOWN {
                     vars.push(te.expr.clone());
                     continue;
                 }

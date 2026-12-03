@@ -131,7 +131,9 @@ impl SpgOpclass for TextOps {
             .enumerate()
             .map(|(i, d)| (d.as_bytes().get(common).map_or(-1, |&b| b as i16), i))
             .collect();
-        crate::tsearch::pg_qsort(&mut nodes, &mut |a, b| (a.0 as i32).cmp(&(b.0 as i32)) as i32);
+        crate::tsearch::pg_qsort(&mut nodes, &mut |a, b| {
+            (a.0 as i32).cmp(&(b.0 as i32)) as i32
+        });
         let mut labels = Vec::new();
         let mut map = vec![0; datums.len()];
         let mut leaf_datums = vec![Datum::ByVal(0); datums.len()];
@@ -154,7 +156,9 @@ impl SpgOpclass for TextOps {
 
     fn inner_consistent(&self, i: &InnerIn) -> Result<Vec<InnerNode>> {
         let level = i.level as usize;
-        let mut recon: Vec<u8> = i.reconstructed.map_or(Vec::new(), |r| r.as_bytes().to_vec());
+        let mut recon: Vec<u8> = i
+            .reconstructed
+            .map_or(Vec::new(), |r| r.as_bytes().to_vec());
         recon.truncate(level);
         if let Some(p) = i.prefix {
             recon.extend_from_slice(p.as_bytes());
@@ -209,7 +213,9 @@ impl SpgOpclass for TextOps {
 
     fn leaf_consistent(&self, i: &LeafIn) -> Result<LeafOut> {
         let level = i.level as usize;
-        let mut full: Vec<u8> = i.reconstructed.map_or(Vec::new(), |r| r.as_bytes().to_vec());
+        let mut full: Vec<u8> = i
+            .reconstructed
+            .map_or(Vec::new(), |r| r.as_bytes().to_vec());
         full.truncate(level);
         full.extend_from_slice(i.leaf.as_bytes());
         let mut res = true;
@@ -257,10 +263,19 @@ mod tests {
 
     #[test]
     fn picksplit_and_choose() {
-        let ds: Vec<Datum> = ["abc", "abd", "ab"].iter().map(|s| text(s.as_bytes())).collect();
+        let ds: Vec<Datum> = ["abc", "abd", "ab"]
+            .iter()
+            .map(|s| text(s.as_bytes()))
+            .collect();
         let p = TextOps.picksplit(&ds, 0).unwrap();
         assert_eq!(p.prefix.unwrap().as_bytes(), b"ab");
-        let l: Vec<i16> = p.labels.as_ref().unwrap().iter().map(Datum::as_i16).collect();
+        let l: Vec<i16> = p
+            .labels
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(Datum::as_i16)
+            .collect();
         assert_eq!(l, [-1, b'c' as i16, b'd' as i16]);
         assert_eq!(p.map, [1, 2, 0]);
         let d = text(b"abq");
