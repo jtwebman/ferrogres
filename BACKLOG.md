@@ -910,6 +910,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P1-140 whole parallel group stalls ~5 s under the regress schedule (correctness)
+- status: doing (agent p1-140)
+- deps: —
+- owns: whatever the cause is in (likely crates/catalog snapshot/reread, crates/query analyze/stats or lock waits); keep the fix small
+- do: in the 85/243 run (after P2-4c, P2-9, P1-139, P1-138, P4-5 merged) every file of the parallel group `unicode comments euc_kr misc_sanity mvcc expressions tstypes geometry pg_ndistinct database pg_dependencies xid oid8 horology regex opr_sanity encoding type_sanity stats_import` hit one `statement_timeout` (5 s) on trivial statements at the same moment, so horology and xid stopped passing. Something holds a global lock (catalog mutex, catalog snapshot merge/reread, stats cache, relation lock) for seconds. Reproduce with `FERRO_SCHEDULE` (scripts/regress.sh) on that group, bisect which file triggers it, find the lock, fix. Also seen: ferrogres with no clients didn't exit on SIGTERM within 3 minutes (stock smart shutdown exits at once) — check.
+- done when: that group runs with no statement timeouts; horology and xid pass again; a stock or unit test that would catch the stall; regress count ≥ 85.
+
 ### P1-139 partition opclasses, DROP OWNED/role deps, typed-table WITH OPTIONS
 - status: done (left: plpgsql/volatile SQL partition support fns; satisfies_hash_partition variadic + arg types into native fns (hash_part); create_function_sql random() runtime error; object_address ~460 lines (most object kinds in pg_get_object_address, TRANSFORM, amop/amproc); privileges type-privilege checks in ALTER TABLE ADD COLUMN/functions + pg_get_acl; subscription→server dep + pg_stat_*_subscription_stats; tablespace REINDEX (TABLESPACE), pg_tablespace_location)
 - deps: —
