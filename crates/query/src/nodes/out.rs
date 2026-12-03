@@ -480,6 +480,15 @@ fn node(s: &mut Out, e: &Expr) {
                 f.resultcollid
             );
         }
+        Expr::FieldStore(f) => {
+            s.push_str("{FIELDSTORE :arg ");
+            node(s, &f.arg);
+            s.push_str(" :newvals ");
+            list(s, &f.newvals, node);
+            s.push_str(" :fieldnums ");
+            oids(s, 'i', &f.fieldnums);
+            w!(" :resulttype {}}}", f.resulttype);
+        }
         Expr::RowCompare(r) => {
             w!("{{ROWCOMPARE :cmptype {} :opnos ", r.rctype);
             oids(s, 'o', &r.opnos);

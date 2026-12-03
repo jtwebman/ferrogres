@@ -716,6 +716,7 @@ fn complete_target_list(cat: &CatalogSnapshot, sp: &SearchPath, q: &mut Query) -
             crate::analyze::complete_insert(&cx, q, &attrs)?;
         }
         CmdType::Update => {
+            crate::analyze::merge_matched(&mut q.target_list)?;
             let set = (q.target_list.iter())
                 .filter(|t| !t.resjunk)
                 .map(|t| (t.resno, t.expr.clone()))

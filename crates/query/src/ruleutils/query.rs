@@ -352,6 +352,7 @@ impl<'a, 'b> Dp<'a, 'b> {
         if !q.target_list.is_empty() {
             self.buf.push('(');
         }
+        let mut stripped = Vec::new();
         for (i, t) in tl.iter().enumerate() {
             if i > 0 {
                 self.buf.push_str(", ");
@@ -362,6 +363,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 .attribute(relid, t.resno)
                 .map_or(String::new(), |a| a.attname.clone());
             self.buf.push_str(&quote(&col));
+            stripped.push(self.process_indirection(&t.expr));
         }
         if !q.target_list.is_empty() {
             self.buf.push_str(") ");
@@ -379,11 +381,11 @@ impl<'a, 'b> Dp<'a, 'b> {
             self.values_def(lists);
         } else if !tl.is_empty() {
             self.keyword("VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
-            for (i, t) in tl.iter().enumerate() {
+            for (i, e) in stripped.iter().enumerate() {
                 if i > 0 {
                     self.buf.push_str(", ");
                 }
-                self.expr(&t.expr, false);
+                self.expr(e, false);
             }
             self.buf.push(')');
         } else {
@@ -451,8 +453,9 @@ impl<'a, 'b> Dp<'a, 'b> {
                 self.sublink(&Expr::SubLink(Box::new(s.clone())), s);
                 continue;
             }
+            let e = self.process_indirection(&t.expr);
             self.buf.push_str(" = ");
-            self.expr(&t.expr, false);
+            self.expr(e, false);
         }
         self.clause_from(q, " FROM ");
         if let Some(w) = &q.jointree.quals {

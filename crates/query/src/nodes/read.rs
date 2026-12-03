@@ -726,6 +726,12 @@ impl<'a> Reader<'a> {
                 resulttypmod: self.int("resulttypmod")?,
                 resultcollid: self.oid("resultcollid")?,
             })),
+            "FIELDSTORE" => Expr::FieldStore(Box::new(FieldStore {
+                arg: *self.expr_field("arg")?,
+                newvals: self.list_field("newvals", Reader::expr)?,
+                fieldnums: self.num_list("fieldnums")?,
+                resulttype: self.oid("resulttype")?,
+            })),
             "ROWCOMPARE" => Expr::RowCompare(Box::new(RowCompareExpr {
                 rctype: self.int("cmptype")? as i16,
                 opnos: self.num_list("opnos")?,

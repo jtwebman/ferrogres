@@ -36,7 +36,9 @@ pub(crate) use identity::assigned as identity_assigned;
 mod merge;
 mod modify;
 pub(crate) use clause::sort_group_ops;
-pub(crate) use modify::{multiexpr_to_sublinks, returning_extras, whole_row, whole_row_junk};
+pub(crate) use modify::{
+    merge_matched, multiexpr_to_sublinks, returning_extras, whole_row, whole_row_junk,
+};
 mod onconflict;
 mod relation;
 pub(crate) mod target;
@@ -1426,13 +1428,8 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
         ps.namespace = vec![target];
     }
     q.override_ = stmt.override_;
+    // assignments to one column merge in complete_insert
     for (e, (name, attnum, _)) in exprs.into_iter().zip(&icolumns) {
-        // process_matched_tle
-        if let Some(t) = q.target_list.iter_mut().find(|t| t.resno == *attnum) {
-            let prior = std::mem::replace(&mut t.expr, null_const(UNKNOWN));
-            t.expr = modify::merge_assignment(prior, e, name)?;
-            continue;
-        }
         q.target_list.push(TargetEntry {
             expr: e,
             resno: *attnum,
@@ -1471,6 +1468,7 @@ pub(crate) fn complete_insert(
     q: &mut Query,
     attrs: &[catalog::PgAttribute],
 ) -> Result<()> {
+    modify::merge_matched(&mut q.target_list)?;
     let ov = q.override_;
     identity::apply_insert(cx.cat, q, attrs, ov)?;
     for a in attrs.iter().filter(|a| !a.attisdropped) {
@@ -1655,14 +1653,21 @@ impl ParseState<'_> {
             });
             let mut e = self.transform_assigned_target(e, name, a, ind, base, *loc)?;
             if strip {
-                while let Expr::SubscriptingRef(r) = e {
-                    match r.refassgnexpr {
-                        Some(v) => e = v,
-                        None => {
-                            e = Expr::SubscriptingRef(r);
-                            break;
-                        }
+                // transformInsertRow: strip the top FieldStore /
+                // SubscriptingRef assignments (under domain coercions)
+                loop {
+                    let mut sub = &mut e;
+                    while let Expr::CoerceToDomain(d) = sub {
+                        sub = &mut d.arg;
                     }
+                    let v = match sub {
+                        Expr::FieldStore(f) => f.newvals.swap_remove(0),
+                        Expr::SubscriptingRef(r) if r.refassgnexpr.is_some() => {
+                            r.refassgnexpr.take().unwrap()
+                        }
+                        _ => break,
+                    };
+                    e = v;
                 }
             }
             out.push(e);
