@@ -2392,6 +2392,15 @@ fn copy_to(
             stmt_location: 0,
             stmt_len: 0,
         };
+        if matches!(&raw.stmt, Stmt::CreateTableAs(_))
+            || matches!(&raw.stmt, Stmt::Select(s) if s.into_clause.is_some())
+        {
+            // matches src/backend/commands/copyto.c BeginCopy
+            return Err(error!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY (SELECT INTO) is not supported"
+            ));
+        }
         if !crate::handles(&raw.stmt) {
             return Err(error!(
                 sqlstate::FEATURE_NOT_SUPPORTED,

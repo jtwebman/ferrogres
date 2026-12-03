@@ -1423,7 +1423,33 @@ fn create_function(
         None => cat.create_proc(ctx.xact, &def)?,
     };
     ctx.xact.command_counter_increment()?;
-    validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0))?;
+    // matches src/backend/catalog/pg_proc.c ProcedureCreate: the validator runs with the
+    // function's SET items applied at a new GUC nest level.
+    let level = match &def.config {
+        Some(items) if ctx.guc.guc().bool("check_function_bodies") => {
+            let mut g = ctx.guc.guc();
+            let level = g.new_nest_level();
+            let sc = if ctx.superuser {
+                guc::Context::Suset
+            } else {
+                guc::Context::Userset
+            };
+            for it in items {
+                let (n, v) = it.split_once('=').unwrap_or((it, ""));
+                if let Err(e) = g.set(n, Some(v), sc, guc::Source::Session, guc::Action::Save) {
+                    g.end_nest_level(false, level);
+                    return Err(e);
+                }
+            }
+            Some(level)
+        }
+        _ => None,
+    };
+    let r = validate(cx, ctx, &snap, oid, body_queries.as_ref().map(|b| &b.0));
+    if let Some(level) = level {
+        ctx.guc.guc().end_nest_level(false, level);
+    }
+    r?;
     Ok(snap)
 }
 
@@ -1794,13 +1820,11 @@ pub(crate) fn lookup_func_with_args(
             Some(o) => argoids.push(o),
             None if missing_ok => return Ok(None),
             None => {
-                return Err(cx.pos(
-                    error!(
-                        sqlstate::UNDEFINED_OBJECT,
-                        "type \"%s\" does not exist",
-                        type_name_to_string(t)
-                    ),
-                    t.location,
+                // LookupTypeNameOid(NULL, ...): no pstate, so no error position
+                return Err(error!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "type \"%s\" does not exist",
+                    type_name_to_string(t)
                 ));
             }
         }

@@ -103,17 +103,31 @@ pub fn oidin(s: &str) -> Result<Oid> {
 /// `uint32in_subr` (strtoul with base 0, then the minus-sign compatibility
 /// rule: "-1" is 4294967295).
 pub fn uint32in_subr(s: &str, typname: &str) -> Result<u32> {
-    let cvt = uint64in_subr(s, typname)?;
+    uint32in_scan(s, typname, true).map(|(v, _)| v)
+}
+
+/// `uint32in_subr` with `endloc`: parses a leading number and returns it with
+/// the byte offset where it ended (no trailing-garbage check).
+pub fn uint32in_prefix(s: &str, typname: &str) -> Result<(u32, usize)> {
+    uint32in_scan(s, typname, false)
+}
+
+fn uint32in_scan(s: &str, typname: &str, whole: bool) -> Result<(u32, usize)> {
+    let (cvt, end) = uint64in_scan(s, typname, whole)?;
     let result = cvt as u32;
     if cvt != result as u64 && cvt != result as i32 as i64 as u64 {
         return Err(out_of_range(typname, s));
     }
-    Ok(result)
+    Ok((result, end))
 }
 
 /// `uint64in_subr`: strtoull with base 0 (a minus sign negates modulo
 /// 2^64), then only whitespace.
 pub fn uint64in_subr(s: &str, typname: &str) -> Result<u64> {
+    uint64in_scan(s, typname, true).map(|(v, _)| v)
+}
+
+fn uint64in_scan(s: &str, typname: &str, whole: bool) -> Result<(u64, usize)> {
     let b = s.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let mut i = 0;
@@ -152,16 +166,19 @@ pub fn uint64in_subr(s: &str, typname: &str) -> Result<u64> {
     if erange {
         return Err(out_of_range(typname, s));
     }
-    while is_space(at(i)) {
-        i += 1;
-    }
-    if i != b.len() {
-        return Err(invalid(typname, s));
+    let end = i;
+    if whole {
+        while is_space(at(i)) {
+            i += 1;
+        }
+        if i != b.len() {
+            return Err(invalid(typname, s));
+        }
     }
     if neg {
         cvt = cvt.wrapping_neg();
     }
-    Ok(cvt)
+    Ok((cvt, end))
 }
 
 pub fn int2out(v: i16) -> String {

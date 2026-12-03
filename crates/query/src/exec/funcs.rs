@@ -1178,6 +1178,14 @@ pub fn c_function(p: &catalog::PgProc) -> Option<Native> {
         }),
         // The same bytes under the other type.
         "test_bytea_to_text" | "test_text_to_bytea" => Native::Scalar(|_, a| Ok(a[0].clone())),
+        // catalog.c IsCatalogTextUniqueIndexOid's hard-coded list
+        "is_catalog_text_unique_index_oid" => Native::Scalar(|_, a| {
+            let Some(d) = &a[0] else { return Ok(None) };
+            Ok(Some(Datum::from_bool(matches!(
+                d.as_oid(),
+                6246 | 6002 | 3597 | 3593
+            ))))
+        }),
         "test_canonicalize_path" => Native::Scalar(|_, a| {
             let Some(d) = &a[0] else { return Ok(None) };
             let p = String::from_utf8_lossy(d.as_bytes());
