@@ -699,6 +699,11 @@ impl CatalogSnapshot {
     /// RowExclusiveLock on it first (`table_open(..., RowExclusiveLock)`),
     /// so a rewrite of the catalog (VACUUM FULL, CLUSTER) can't run
     /// meanwhile. Every catalog row write goes through here.
+    // ponytail: held to transaction end; stock releases it at table_close
+    // because its rewrite copies uncommitted rows with their xmin
+    // (heapam_relation_copy_for_cluster) and ours copies only visible
+    // ones, so our VACUUM FULL of a catalog waits for open DDL
+    // transactions. Copy raw tuples to drop the hold.
     pub fn write_locator(&self, x: &storage::Transaction, relid: Oid) -> Result<RelFileLocator> {
         let r = self.rel(relid).ok_or_else(|| lookup_failed(relid))?;
         let db = if r.relisshared { 0 } else { self.db.oid };
