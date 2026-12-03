@@ -16,6 +16,7 @@ use storage::Oid;
 use types::Datum;
 
 const PG_CLASS: Oid = 1259;
+const PG_TYPE: Oid = 1247;
 const STATS_MAX_DIMENSIONS: usize = 8;
 const MAX_STATISTICS_TARGET: i32 = 10000;
 
@@ -175,6 +176,8 @@ fn expr_refs(cat: &CatalogSnapshot, relid: Oid, exprs: &[Expr]) -> Result<Refs> 
         for r in crate::utility::expr_references(cat, e)? {
             out.push((r, b'n'));
         }
+        // the result type (recordDependencyOnSingleRelExpr)
+        out.push(((PG_TYPE, e.typ(), 0), b'n'));
         for v in e.vars() {
             out.push(((PG_CLASS, relid, v.varattno as i32), b'a'));
         }

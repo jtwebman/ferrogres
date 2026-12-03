@@ -467,7 +467,10 @@ pub(crate) fn build(
     }
     let layout = crate::indexcmds::heap_layout(cat, relid);
     let cx = crate::copy::bare_cx(ctx);
-    let base = &cat.columns(relid)[0];
+    // a zero-column table has no statistics objects, hence no entries
+    let Some(base) = cat.columns(relid).first() else {
+        return Ok(out);
+    };
     for e in entries {
         let st = &e.st;
         if e.skip {
