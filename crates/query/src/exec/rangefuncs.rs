@@ -627,7 +627,7 @@ fn enum_call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>
             cat.enums_of(t).next()
         };
         if let Some(e) = e {
-            safe(&cx.io, e.oid)?;
+            safe(cx.io, e.oid)?;
         }
         e.map(|e| Datum::from_oid(e.oid)).ok_or_else(|| {
             error!(
@@ -676,7 +676,7 @@ fn enum_call(cx: &FnCx, a: &[Option<Datum>], name: &str) -> Result<Option<Datum>
                     left_found = true;
                 }
                 if left_found {
-                    safe(&cx.io, e.oid)?;
+                    safe(cx.io, e.oid)?;
                     items.push(Some(Datum::from_oid(e.oid)));
                 }
                 if upper != 0 && upper == e.oid {

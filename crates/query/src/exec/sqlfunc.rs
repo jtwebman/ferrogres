@@ -835,7 +835,8 @@ impl SqlFnCall {
                 if let crate::spi::SpiStmt::Utility(raw) = special
                     && let parser::ast::Stmt::DeclareCursor(d) = &raw.stmt
                 {
-                    spi.declare_cursor(sql, d, &body.params, &vals).map_err(ctx)?;
+                    spi.declare_cursor(sql, d, &body.params, &vals)
+                        .map_err(ctx)?;
                 } else {
                     spi.execute_one(&cat, sql, special, &vals, 0).map_err(ctx)?;
                 }

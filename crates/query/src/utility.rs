@@ -941,9 +941,9 @@ pub(crate) fn column_def(
         }
     }
     let compression = match &col.compression {
-        Some(m) => crate::tablecmds::altertable::attribute_compression(
-            ps.cx.cat, ps.cx.sp, typid, m,
-        )?,
+        Some(m) => {
+            crate::tablecmds::altertable::attribute_compression(ps.cx.cat, ps.cx.sp, typid, m)?
+        }
         None => 0,
     };
     Ok((

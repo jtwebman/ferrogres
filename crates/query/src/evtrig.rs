@@ -1293,7 +1293,10 @@ fn collected(
                 ast::ReindexObjectType::Index => vec![rel],
                 ast::ReindexObjectType::Table if kind == b'p' => tables_indexes(
                     (post.find_all_inheritors(rel).into_iter())
-                        .filter(|&t| post.rel(t).is_some_and(|c| matches!(c.relkind, b'r' | b'm')))
+                        .filter(|&t| {
+                            post.rel(t)
+                                .is_some_and(|c| matches!(c.relkind, b'r' | b'm'))
+                        })
                         .collect(),
                 ),
                 ast::ReindexObjectType::Table => tables_indexes(vec![rel]),

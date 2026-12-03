@@ -248,9 +248,16 @@ impl Session {
             errors::sqlstate::UNSAFE_NEW_ENUM_VALUE_USAGE,
             "unsafe use of new value \"%s\" of enum type %s",
             e.map_or("", |e| e.enumlabel.as_str()),
-            e.map_or(String::new(), |e| analyze::format_type_be(cat, sp, e.enumtypid))
+            e.map_or(String::new(), |e| analyze::format_type_be(
+                cat,
+                sp,
+                e.enumtypid
+            ))
         )
-        .hint("New enum values must be committed before they can be used.", vec![]))
+        .hint(
+            "New enum values must be committed before they can be used.",
+            vec![],
+        ))
     }
 }
 

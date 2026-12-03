@@ -2133,9 +2133,7 @@ pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
             let Some(r) = &a[0] else { return Ok(None) };
             reply(get_partition_constraintdef(cx.io, r.as_oid()))
         }),
-        "satisfies_hash_partition" => {
-            Scalar(|cx, a| crate::partition::satisfies_hash(cx, a))
-        }
+        "satisfies_hash_partition" => Scalar(crate::partition::satisfies_hash),
         "pg_get_statisticsobjdef" => Scalar(|cx, a| {
             let Some(r) = &a[0] else { return Ok(None) };
             reply(get_statisticsobjdef(cx.io, r.as_oid(), false))

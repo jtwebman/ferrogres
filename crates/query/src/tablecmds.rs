@@ -2505,8 +2505,9 @@ fn exec_cmd<'a>(
                 }
                 None => None,
             };
-            // ATPrepAlterColumnType: no stored value of the row type
-            if matches!(tab.cur.rel(relid).map(|r| r.relkind), Some(b'r' | b'p')) {
+            // ATPrepAlterColumnType: no rewrite will check for stored values
+            // of the row type
+            if now.attgenerated == b'v' || tab.cur.rel(relid).is_some_and(|r| r.relkind == b'p') {
                 let reltype = tab.cur.rel(relid).map_or(0, |r| r.reltype);
                 let ccx = cx.with_cat(&tab.cur);
                 crate::typealter::find_composite_type_dependencies(&ccx, ctx, reltype, relid)?;
@@ -3790,7 +3791,8 @@ pub(crate) fn create_table_as(
             default_deps: Vec::new(),
             generated: 0,
             inhcount: 0,
-            is_local: true, compression: 0,
+            is_local: true,
+            compression: 0,
         });
     }
     if names.next().is_some() {

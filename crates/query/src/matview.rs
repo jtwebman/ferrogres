@@ -118,7 +118,8 @@ pub(crate) fn create(
             default_deps: Vec::new(),
             generated: 0,
             inhcount: 0,
-            is_local: true, compression: 0,
+            is_local: true,
+            compression: 0,
         });
     }
     if names.next().is_some() {

@@ -110,6 +110,7 @@ fn columns(cat: &CatalogSnapshot, table: &str, adbin: &HashMap<i16, String>) -> 
         generated: 0,
         inhcount: 0,
         is_local: true,
+        compression: 0,
     };
     match table {
         "t" => vec![

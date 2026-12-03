@@ -364,7 +364,7 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_numa_available" => Scalar(|_, _| Ok(Some(Datum::from_bool(false)))),
         "pg_get_shmem_allocations_numa" => Set(|_, _| {
             Err(error!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
+                sqlstate::INTERNAL_ERROR,
                 "libnuma initialization failed or NUMA is not supported on this platform"
             ))
         }),
@@ -380,7 +380,13 @@ pub fn native(prosrc: &str) -> Option<Native> {
                     "could not open relation with OID %u", relid
                 ));
             };
-            if !matches!(r.relkind, b'i' | b'I') || r.relam != storage::gin::GIN_AM_OID {
+            if !matches!(r.relkind, b'i' | b'I') {
+                return Err(error!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "\"%s\" is not an index", &r.relname
+                ));
+            }
+            if r.relam != storage::gin::GIN_AM_OID {
                 return Err(error!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "\"%s\" is not a GIN index", &r.relname

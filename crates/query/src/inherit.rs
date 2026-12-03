@@ -236,7 +236,8 @@ pub(crate) fn merge_attributes(
                         default_deps: Vec::new(),
                         generated: a.attgenerated,
                         inhcount: 1,
-                        is_local: false, compression: 0,
+                        is_local: false,
+                        compression: 0,
                     });
                     defaults.push(None);
                     inh.len() - 1
