@@ -6,11 +6,17 @@
 //! Vars that read it. A FROM-less one under an inner join vanishes
 //! (`remove_useless_result_rtes`).
 //!
-//! ponytail: no PlaceHolderVars. A subquery whose output read above the
-//! outer join nulling it would need one (a non-strict expression, or one
-//! of no Var of the subquery) stays a subquery scan, as does one with a
-//! WHERE on the preserved side of an outer join (no FromExpr nodes in our
-//! join tree), and whole-row references.
+//! An output read above the outer join nulling it (or in a FULL JOIN's
+//! quals) that isn't a strict expression of the subquery's own Vars
+//! becomes a PlaceHolderVar (`pullup_replace_vars_callback`): a column of
+//! the table that evaluates it ([`PlaceHolder`]); a FROM-less one there
+//! stays a subquery (stock's RTE_RESULT, shown as a Result).
+//!
+//! ponytail: PlaceHolderVars are evaluated at one plain table only (not
+//! at joins or RTE_RESULTs, no lateral ones), else the subquery stays a
+//! subquery scan, as does one with a WHERE on the preserved side of an
+//! outer join (no FromExpr nodes in our join tree), and whole-row
+//! references.
 
 use super::rels_of;
 use super::sublinks::{and_of, from_node, is_simple, level_varnos, merge_level};
@@ -113,8 +119,6 @@ pub(super) fn pull_up_subqueries(cat: &CatalogSnapshot, q: &mut Query) {
         || q.set_operations.is_some()
         || !q.row_marks.is_empty()
         || !q.locked.is_empty()
-        // (stock wraps every output in a PlaceHolderVar then)
-        || !q.grouping_sets.is_empty()
     {
         return;
     }
@@ -175,6 +179,42 @@ fn needs_phv(cat: &CatalogSnapshot, e: &Expr) -> bool {
         Expr::Var(v) => v.varlevelsup != 0,
         _ => level_varnos(e, 0).is_empty() || nonstrict(cat, e),
     }
+}
+
+/// `e` (at the scan of `rti`) with `rti`'s PlaceHolderVars replaced by
+/// their expressions.
+pub(super) fn expand_placeholders(q: &Query, rti: usize, e: &mut Expr) {
+    crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+        if v.varno != rti || v.varlevelsup != d || v.varattno < PHV_ATTNO {
+            return None;
+        }
+        let p = q
+            .placeholders
+            .iter()
+            .find(|p| p.rti == rti && p.attno == v.varattno)?;
+        Some(level_copy(&p.expr, d))
+    });
+}
+
+/// The quals of the FULL JOINs at and under `n`.
+fn full_join_quals(n: &mut JoinNode) -> Vec<&mut Expr> {
+    let JoinNode::Join(j) = n else {
+        return Vec::new();
+    };
+    let j = &mut **j;
+    let mut out = full_join_quals(&mut j.larg);
+    out.extend(full_join_quals(&mut j.rarg));
+    if j.jointype == JoinType::Full {
+        out.extend(&mut j.quals);
+    }
+    out
+}
+
+/// A table whose scan can compute PlaceHolderVars
+/// ([`super::Planner::virtual_scan`]).
+fn plain_table(cat: &CatalogSnapshot, rte: &RangeTblEntry) -> bool {
+    matches!(rte.kind, RteKind::Relation { relkind: b'r' | b'm', relid, inh, .. }
+        if !(inh && cat.rel(relid).is_some_and(|c| c.relhassubclass)))
 }
 
 /// `jointree_contains_lateral_outer_refs` (level-1 references of `sub`'s
@@ -270,30 +310,104 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
             }
         }
     }
-    // the outputs read above the outer join nulling it must not need
-    // PlaceHolderVars
-    let Some(_) = reads_outside(q, s.rti, None) else {
+    let Some(read) = reads_outside(q, s.rti, None) else {
         return;
     };
-    if s.nulling.is_some() {
-        let Some(outside) = reads_outside(q, s.rti, s.nulling.as_ref()) else {
-            return;
-        };
-        let phv = outside.iter().any(|a| {
-            sub.target_list
+    // ponytail: stock wraps every output in a PlaceHolderVar under
+    // grouping sets (`REPLACE_WRAP_ALL`); only distinct plain columns here
+    if !q.grouping_sets.is_empty() {
+        let mut cols = BTreeSet::new();
+        for a in &read {
+            match sub
+                .target_list
                 .iter()
                 .find(|t| t.resno == *a)
-                .is_none_or(|t| needs_phv(cat, &t.expr))
-        });
-        if phv {
+                .map(|t| &t.expr)
+            {
+                Some(Expr::Var(v)) if v.varlevelsup == 0 && cols.insert((v.varno, v.varattno)) => {}
+                _ => return,
+            }
+        }
+    }
+    // the outputs read above the outer join nulling it that need
+    // PlaceHolderVars
+    let mut phv_cols = Vec::new();
+    if let Some(nulling) = &s.nulling {
+        let Some(outside) = reads_outside(q, s.rti, Some(nulling)) else {
             return;
+        };
+        // and in FULL JOIN quals below it (`REPLACE_WRAP_VARFREE`)
+        let mut full = BTreeSet::new();
+        for e in full_join_quals(node_at(q, nulling)) {
+            walk_expr(e, 0, &mut |e, d| {
+                if let Expr::Var(v) = e
+                    && v.varno == s.rti
+                    && v.varlevelsup == d
+                {
+                    full.insert(v.varattno);
+                }
+                true
+            });
+        }
+        for a in &outside | &full {
+            let Some(t) = sub.target_list.iter().find(|t| t.resno == a) else {
+                return;
+            };
+            if needs_phv(cat, &t.expr) {
+                phv_cols.push(a);
+            }
         }
     }
     // where its FROM list and WHERE go
     let empty = sub.jointree.fromlist.is_empty();
     let quals = sub.jointree.quals.is_some();
     if empty && s.vanish.is_none() {
+        // stays a FROM-less subquery: stock's RTE_RESULT
+        q.rtable[s.rti - 1].kind = RteKind::Subquery(Box::new(sub));
         return;
+    }
+    // where each PlaceHolderVar is evaluated (`ph_eval_at`), in the
+    // subquery's range table (FROM-less: in ours, the relation it
+    // vanishes into): one plain table
+    let mut eval_at = Vec::new();
+    let sibling = (empty && !phv_cols.is_empty()).then(|| {
+        let mut pp = s.path.clone();
+        let side = pp.steps.pop()?;
+        match node_at(q, &pp) {
+            JoinNode::Join(j) => match if side { &j.larg } else { &j.rarg } {
+                JoinNode::Rel(r) => Some(*r),
+                _ => None,
+            },
+            _ => None,
+        }
+    });
+    let mut subrels = BTreeSet::new();
+    sub.jointree
+        .fromlist
+        .iter()
+        .for_each(|n| rels_of(n, &mut subrels));
+    for &a in &phv_cols {
+        let e = &sub.target_list.iter().find(|t| t.resno == a).unwrap().expr;
+        // ponytail: no lateral PlaceHolderVars (`ph_lateral`)
+        if !level_varnos(e, 1).is_empty() {
+            return;
+        }
+        let r = match sibling {
+            Some(Some(r)) => plain_table(cat, q.rte(r)).then_some(r),
+            Some(None) => None,
+            None => {
+                let used = &level_varnos(e, 0) & &subrels;
+                let at = if used.is_empty() { &subrels } else { &used };
+                match at.iter().collect::<Vec<_>>().as_slice() {
+                    [r] if plain_table(cat, sub.rte(**r)) => Some(**r + q.rtable.len()),
+                    _ => None,
+                }
+            }
+        };
+        // ponytail: one table evaluates it; stock also evaluates them at
+        // joins and RTE_RESULTs
+        let Some(r) = r else { return };
+        eval_at.push((a, r));
     }
     let top = s.path.steps.is_empty();
     // ponytail: in a nested FromExpr a LATERAL WHERE wouldn't reduce the
@@ -335,6 +449,41 @@ fn pull_up_one(cat: &CatalogSnapshot, q: &mut Query, s: &Slot, top_at: &mut usiz
     merge_level(q, &mut sub);
     let tlist = std::mem::take(&mut sub.target_list);
     let rti = s.rti;
+    // the reads above the nulling outer join read the PlaceHolderVars
+    let mut phvs = Vec::new();
+    for (a, r) in eval_at {
+        let e = tlist.iter().find(|t| t.resno == a).unwrap().expr.clone();
+        let attno = PHV_ATTNO + q.placeholders.iter().filter(|p| p.rti == r).count() as i16;
+        phvs.push((
+            a,
+            crate::analyze::var(r, attno, e.typ(), e.typmod(), e.collation()),
+        ));
+        q.placeholders.push(PlaceHolder {
+            rti: r,
+            attno,
+            expr: e,
+        });
+    }
+    if let Some(n) = s.nulling.as_ref().filter(|_| !phvs.is_empty()) {
+        let inside = std::mem::replace(node_at(q, n), JoinNode::Rel(usize::MAX));
+        map_query_vars(q, 0, &mut |v, d| {
+            if v.varno != rti || v.varlevelsup != d {
+                return None;
+            }
+            let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
+            Some(level_copy(p, d))
+        });
+        *node_at(q, n) = inside;
+        for e in full_join_quals(node_at(q, n)) {
+            crate::nodes::read::map_vars(e, 0, &mut |v, d| {
+                if v.varno != rti || v.varlevelsup != d {
+                    return None;
+                }
+                let (_, p) = phvs.iter().find(|p| p.0 == v.varattno)?;
+                Some(level_copy(p, d))
+            });
+        }
+    }
     map_query_vars(q, 0, &mut |v, d| {
         if v.varno != rti || v.varlevelsup != d {
             return None;

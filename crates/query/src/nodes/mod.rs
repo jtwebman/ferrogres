@@ -1564,7 +1564,22 @@ pub struct Query {
     /// `rowMarks`: what SELECT ... FOR UPDATE/SHARE locks of the relations
     /// in this query's own FROM.
     pub row_marks: Vec<RowMark>,
+    /// The PlaceHolderVars of pulled-up subqueries (planner only).
+    pub placeholders: Vec<PlaceHolder>,
 }
+
+/// `PlaceHolderVar` + `PlaceHolderInfo` of a single evaluation relation:
+/// `expr` computed at the scan of `rti` and read above it as the Var
+/// `(rti, attno)` (`attno` >= [`PHV_ATTNO`]), so outer joins above null it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceHolder {
+    pub rti: usize,
+    pub attno: i16,
+    pub expr: Expr,
+}
+
+/// The first attnum of [`PlaceHolder`] columns.
+pub const PHV_ATTNO: i16 = 10000;
 
 impl Query {
     /// `CommandIsReadOnly` is false: the command's tag when a read-only
@@ -1760,6 +1775,7 @@ impl Query {
                 _ => {}
             }
         }
+        out.extend(self.placeholders.iter().map(|p| &p.expr));
         out
     }
 
@@ -1814,6 +1830,7 @@ impl Query {
                 _ => {}
             }
         }
+        out.extend(self.placeholders.iter_mut().map(|p| &mut p.expr));
         out
     }
 }
