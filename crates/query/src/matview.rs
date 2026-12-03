@@ -142,6 +142,7 @@ pub(crate) fn create(
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),
         kind: b'm',
+        am: crate::utility::relation_am(cat, ctx, into.access_method.as_deref(), b'm', None)?,
     };
     let action = crate::nodes::out::actions_to_string(cat, std::slice::from_ref(&q));
     let refs = crate::view::query_references(cat, &q)?;

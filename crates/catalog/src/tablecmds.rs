@@ -1578,6 +1578,7 @@ impl CatalogSnapshot {
         if let Some((t, i)) = toast {
             let nt = NewToast {
                 oid: t,
+                am: rel.relam,
                 index: i,
                 namespace: cur.toast_namespace_for(rel.relnamespace),
                 owner: rel.relowner,
@@ -1681,6 +1682,7 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         let nt = NewToast {
             oid: t,
+            am: rel.relam,
             index: i,
             namespace: self.toast_namespace_for(rel.relnamespace),
             owner: rel.relowner,

@@ -493,7 +493,7 @@ enum Work<'a> {
     ClusterOn(Option<&'a str>),
     AddOf(&'a ast::TypeName),
     DropOf,
-    /// A partitioned table's `relam` (catalog only).
+    /// `relam`: catalog only for a partitioned table, else a rewrite.
     SetAccessMethod(Oid),
     /// SET LOGGED (`b'p'`) or SET UNLOGGED (`b'u'`).
     SetPersistence(u8),
@@ -726,6 +726,7 @@ fn alter_table_rec(
     const MISC: usize = 11;
     let mut ps = ParseState::new(cx);
     let mut chg_persistence = false;
+    let mut chg_am = false;
     let mut new_tablespace: Option<Oid> = None;
     // ATTypedTableRecursion: what ALTER TYPE does to the typed tables
     let mut typed: Vec<(Oid, ast::AlterTableCmd)> = Vec::new();
@@ -1234,10 +1235,17 @@ fn alter_table_rec(
                 }
             }
             T::SetAccessMethod => {
-                let am = altertable::prep_access_method(cx, ctx, &rel, cmd.name.as_deref())?;
+                if chg_am {
+                    return Err(error!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot have multiple SET ACCESS METHOD subcommands"
+                    ));
+                }
+                let am = altertable::prep_access_method(ctx, cat, &rel, cmd.name.as_deref())?;
                 if rel.relam == am {
                     (MISC, Work::Nothing)
                 } else {
+                    chg_am = true;
                     (MISC, Work::SetAccessMethod(am))
                 }
             }
@@ -2894,6 +2902,10 @@ fn exec_cmd<'a>(
         Work::DropOf => altertable::drop_of(ctx, tab)?,
         Work::SetAccessMethod(am) => {
             tab.cur = tab.cur.set_relam(ctx.xact, relid, am)?;
+            if tab.cur.rel(relid).is_some_and(|r| r.relkind != b'p') {
+                tab.rewrite = true;
+                tab.rewrite_reason |= 8; // AT_REWRITE_ACCESS_METHOD
+            }
         }
         Work::SetPersistence(p) => altertable::set_persistence(ctx, tab, p)?,
         Work::Nothing => {}
@@ -3919,6 +3931,7 @@ pub(crate) fn create_table_as(
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),
         kind: b'r',
+        am: crate::utility::relation_am(cat, ctx, into.access_method.as_deref(), b'r', None)?,
     };
     crate::utility::check_on_commit(into.on_commit, persistence)?;
     let (relid, snap) = cat.create_table(ctx.xact, &def)?;

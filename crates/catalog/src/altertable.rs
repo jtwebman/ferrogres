@@ -157,11 +157,19 @@ impl CatalogSnapshot {
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
-    /// `relam` of a relation without storage (ATExecSetAccessMethodNoStorage;
-    /// the access methods we have are pinned, so no dependency changes).
+    /// `relam` and the dependency on the access method
+    /// (ATExecSetAccessMethodNoStorage; swap_relation_files for a rewrite).
     pub fn set_relam(&self, x: &Transaction, relid: Oid, am: Oid) -> Result<CatalogSnapshot> {
         let mut rows = self.rows.clone();
         self.update_class(x, &mut rows, relid, |_, e| e.set("relam", oid(am)))?;
+        self.delete_where(x, PG_DEPEND, 7, |v| {
+            let o = |i: usize| v[i].as_ref().map_or(0, |d: &Datum| d.as_oid());
+            o(0) == PG_CLASS && o(1) == relid && o(3) == crate::opcmds::PG_AM
+        })?;
+        if am != 0 {
+            let w = Writer { snap: self, x };
+            w.depend((PG_CLASS, relid, 0), (crate::opcmds::PG_AM, am, 0), b'n')?;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 

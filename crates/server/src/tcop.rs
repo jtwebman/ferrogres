@@ -1486,6 +1486,9 @@ impl Session {
             Some(v) => {
                 self.check_transaction_setting(name, v)?;
                 self.check_role_setting(name, v)?;
+                if self.xact.tx().is_ok() {
+                    query::varcmds::check_table_am_setting(&self.catalog, name, v)?;
+                }
                 self.check_ts_config_setting(name, v)?
             }
             None => None,

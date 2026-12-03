@@ -162,6 +162,30 @@ pub fn check_ts_config_setting(
     )))
 }
 
+/// The catalog part of `check_default_table_access_method` (tableamapi.c,
+/// with `get_table_am_oid(missing_ok)`); the empty and too-long checks
+/// are the GUC crate's hook.
+pub fn check_table_am_setting(cat: &CatalogSnapshot, name: &str, v: &str) -> Result<()> {
+    if !name.eq_ignore_ascii_case("default_table_access_method") || v.is_empty() || v.len() >= 64 {
+        return Ok(());
+    }
+    match cat.am_by_name(v) {
+        Some(am) if am.amtype != b't' => Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access method \"%s\" is not of type %s", &am.amname, "TABLE"
+        )),
+        Some(_) => Ok(()),
+        None => Err(error!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"%s\": \"%s\"", "default_table_access_method", v
+        )
+        .detail(
+            "Table access method \"%s\" does not exist.",
+            errors::args![v],
+        )),
+    }
+}
+
 /// `ExecSetVariableStmt` for procedural code. `snap`: a snapshot was
 /// taken in this transaction. SET ROLE and SESSION AUTHORIZATION change
 /// what the running statement is, which only the server can do.
@@ -181,6 +205,7 @@ pub fn set(ctx: &QueryCtx, s: &VariableSetStmt, snap: bool) -> Result<()> {
         let canon = match v {
             Some(v) => {
                 check_transaction_setting(&g, sub, snap, name, v)?;
+                check_table_am_setting(ctx.catalog, name, v)?;
                 check_ts_config_setting(ctx.catalog, ctx.search_path, name, v)?
             }
             None => None,
