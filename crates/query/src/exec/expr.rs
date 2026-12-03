@@ -1300,7 +1300,9 @@ impl ExprState {
                     }
                     vals.push(v);
                 }
-                f(&vals, io.dt)?
+                let r = f(&vals, io.dt);
+                super::typeio::drain_dt_warnings(io);
+                r?
             }
             // the DEFAULT marker of a view column with no default
             ExprState::NextValue(0, _) => None,

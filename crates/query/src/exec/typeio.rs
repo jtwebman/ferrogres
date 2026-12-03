@@ -61,6 +61,18 @@ pub fn default_dt() -> &'static types::DateTimeConfig {
     &D
 }
 
+/// Move the WARNINGs functions left in the `DateTimeConfig` to the session.
+pub fn drain_dt_warnings(io: &IoCx) {
+    let mut w = io.dt.warnings.lock().unwrap();
+    if w.is_empty() {
+        return;
+    }
+    match &io.env {
+        Some(env) => env.session.notices.borrow_mut().extend(w.drain(..)),
+        None => w.clear(),
+    }
+}
+
 /// The session behind a running query.
 #[derive(Clone, Copy)]
 pub struct Env<'a> {
