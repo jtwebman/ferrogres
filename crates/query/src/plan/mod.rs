@@ -3043,13 +3043,12 @@ impl Planner<'_, '_> {
         }
     }
 
-    /// An estimator of this level's plans (with costs only).
-    /// The ORDER BY and window clauses (the first of equal ones) that
-    /// could sort on each expression.
+    /// The ORDER BY, DISTINCT and window clauses (the first of equal
+    /// ones) that could sort on each expression.
     fn order_clauses(&self) -> Vec<&SortGroupClause> {
         let q = self.q;
         let mut out: Vec<&SortGroupClause> = Vec::new();
-        let all = (q.sort_clause.iter()).chain(
+        let all = (q.sort_clause.iter().chain(&q.distinct_clause)).chain(
             q.window_clause
                 .iter()
                 .flat_map(|w| w.partition_clause.iter().chain(&w.order_clause)),
@@ -3115,6 +3114,7 @@ impl Planner<'_, '_> {
         self.g.env.is_some_and(|e| e.enable.incremental_sort)
     }
 
+    /// An estimator of this level's plans (with costs only).
     fn estimator(&self) -> Option<crate::explain::Estimator<'_>> {
         let env = self.g.env?;
         let g = &*self.g;
