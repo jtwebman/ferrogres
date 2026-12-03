@@ -10,7 +10,7 @@
 
 use crate::CatalogSnapshot;
 use crate::pseudo::RECORD;
-use crate::record::{DescOf, Record, builtin_attr, deform_with, named_desc};
+use crate::record::{COMPOSITE, DescOf, NAMES, Record, builtin_attr, deform_with, named_desc};
 use errors::{Result, error, sqlstate};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -175,9 +175,9 @@ fn dir_record_support(dir: Arc<RecordDir>, mode: RecordMode) -> Support {
         let of: DescOf = &|typid, ids| {
             if typid == RECORD {
                 ids.iter()
-                    .map(|&t| match dir.attrs.get(&t) {
-                        Some(a) => Ok(a.clone()),
-                        None => builtin_attr(t),
+                    .map(|&t| match dir.attrs.get(&(t & !(COMPOSITE | NAMES))) {
+                        Some(a) if t & COMPOSITE == 0 => Ok(a.clone()),
+                        _ => builtin_attr(t),
                     })
                     .collect::<Result<_>>()
             } else {
@@ -358,7 +358,7 @@ impl CatalogSnapshot {
                 let mut tab = HashMap::new();
                 for r in self.rows.range.iter() {
                     let t = if multi { r.rngmultitypid } else { r.rngtypid };
-                    if let Ok(s) = self.range_cmp_support(r.rngtypid, multi) {
+                    if let Ok(s) = self.range_cmp_support(t, multi) {
                         tab.insert(t, s);
                     }
                 }

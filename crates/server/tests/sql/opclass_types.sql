@@ -75,7 +75,7 @@ select count(*) from t a join t b on a.r = b.r;
 select count(*) from t a join t b on a.g = b.g;
 
 -- errors
-select row(1, 2)::rt < row(1, 2, 3);
+select r < row(1, 2, 3) from t where id = 1;
 select row(1, 'a') < row(1, 2);
 select array_position(array['(1,1)'::point], '(1,1)'::point);
 
@@ -117,7 +117,7 @@ create table prec1 partition of prec for values in (row(1, 'a'), row(2, 'b'));
 create table prec2 partition of prec default;
 insert into prec values (row(1, 'a'), 1), (row(2, 'b'), 2), (row(3, 'c'), 3);
 select tableoid::regclass, * from prec order by v;
-select * from prec where r = row(2, 'b');
+select * from prec where r = row(2, 'b')::rt;
 
 create table pa (a text[], v int) partition by list (a);
 create table pa1 partition of pa for values in ('{a,b}');
@@ -147,3 +147,17 @@ create table prh0 partition of prh for values with (modulus 2, remainder 0);
 create table prh1 partition of prh for values with (modulus 2, remainder 1);
 insert into prh values (row(1, 'a'), 1), (row(2, 'b'), 2), (row(3, null), 3);
 select tableoid::regclass, * from prh order by v;
+
+-- multiranges and user-defined range types
+create table tm (id int, m int4multirange);
+insert into tm values (1, '{[5,7)}'), (2, '{[1,3),[8,9)}'), (3, '{}'), (4, '{[1,3)}');
+create index tm_m on tm (m);
+select id from tm order by m, id;
+select id from tm where m > '{[1,3)}' order by m, id;
+create type myrange as range (subtype = float8);
+create table tu (id int, r myrange);
+insert into tu values (1, '[1.5,3)'), (2, '[0.5,9)'), (3, 'empty'), (4, '[1.5,2)');
+create index tu_r on tu (r);
+select id from tu order by r, id;
+select id from tu where r >= '[1.5,2)' order by r, id;
+select array_sort(array['[3.5,4)', '[1,2)']::myrange[]);

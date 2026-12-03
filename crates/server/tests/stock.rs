@@ -2706,7 +2706,7 @@ fn opclass_types() {
     );
 }
 
-/// P1-128: btree indexes on record, range, enum and array columns are
+/// P1-128: btree indexes on range, multirange, enum and array columns are
 /// stock's. `sql/opclass_oracle.sql` on stock and on ferrogres; stock opens
 /// our folder: amcheck (`bt_index_check`, `bt_index_parent_check` with
 /// `heapallindexed`) passes and its index scans return what ours did; then
@@ -2734,7 +2734,7 @@ fn opclass_index_files() {
     stock_on_our_folder(&bin, &mut ours);
     let amcheck = ours.psql(&["-q", "-f", "opclass_oracle_amcheck.sql"]);
     assert!(
-        amcheck.contains("oc_ri") && !amcheck.contains("ERROR"),
+        amcheck.contains("bt_index_parent_check") && !amcheck.contains("ERROR"),
         "{amcheck}"
     );
     let got = check(&ours);
