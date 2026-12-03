@@ -7151,6 +7151,18 @@ fn agg_window_plans() {
     );
 }
 
+/// `sql/incremental_sort.sql` (P1-154: Incremental Sort over sorted
+/// subqueries, index prefixes and window orders; bounded sorts, rescans,
+/// EXPLAIN ANALYZE group info); results and plans, both protocols.
+#[test]
+fn incremental_sort() {
+    difftest_file(
+        "incremental_sort.sql",
+        include_str!("sql/incremental_sort.sql"),
+        40,
+    );
+}
+
 /// The pg_aggregate, pg_proc and pg_depend rows of `sql/agg_gaps.sql`'s
 /// CREATE AGGREGATEs, read back by stock from our folder, equal stock's own.
 #[test]

@@ -566,6 +566,7 @@ impl super::Planner<'_, '_> {
                         keys
                     },
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(input.clone()),
                 },
                 None => input.clone(),

@@ -266,11 +266,48 @@ impl Params {
 
     /// `cost_tuplesort` plus the input cost (`cost_sort`).
     pub fn sort(&self, input: Est, limit: Option<f64>) -> Est {
-        let tuples = input.rows.max(2.0);
+        let (startup, run) = self.tuplesort(input.rows, input.width, limit);
+        let startup = startup + input.total;
+        Est {
+            startup,
+            total: startup + run,
+            rows: input.rows,
+            width: input.width,
+        }
+    }
+
+    /// `cost_incremental_sort` over input sorted on keys with `groups`
+    /// distinct values (`None`: unknown, `DEFAULT_NUM_DISTINCT`).
+    pub fn incremental_sort(&self, input: Est, groups: Option<f64>, limit: Option<f64>) -> Est {
+        let input_tuples = input.rows.max(2.0);
+        let input_groups = groups.unwrap_or(input_tuples.min(200.0));
+        let input_run = input.total - input.startup;
+        let group_tuples = input_tuples / input_groups;
+        let group_input_run = input_run / input_groups;
+        let (gs, gr) = self.tuplesort(group_tuples, input.width, limit);
+        let startup = gs + input.startup + group_input_run;
+        let mut run =
+            gr + (gr + gs) * (input_groups - 1.0) + group_input_run * (input_groups - 1.0);
+        // group detection: one extra copy and comparison per row
+        // (comparison_cost 0.0, as create_incremental_sort_path passes it)
+        run += self.cpu_tuple_cost * input_tuples;
+        // tuplesort_reset per group
+        run += 2.0 * self.cpu_tuple_cost * input_groups;
+        Est {
+            startup,
+            total: startup + run,
+            rows: input_tuples,
+            width: input.width,
+        }
+    }
+
+    /// `cost_tuplesort`: (startup, run) costs of sorting `rows`.
+    fn tuplesort(&self, rows: f64, width: i32, limit: Option<f64>) -> (f64, f64) {
+        let tuples = rows.max(2.0);
         let comparison = 2.0 * self.cpu_operator_cost;
-        let input_bytes = relation_byte_size(tuples, input.width);
+        let input_bytes = relation_byte_size(tuples, width);
         let (out_tuples, out_bytes) = match limit {
-            Some(l) if l > 0.0 && l < tuples => (l, relation_byte_size(l, input.width)),
+            Some(l) if l > 0.0 && l < tuples => (l, relation_byte_size(l, width)),
             _ => (tuples, input_bytes),
         };
         let mem = self.work_mem * 1024.0;
@@ -296,13 +333,7 @@ impl Params {
         } else {
             comparison * tuples * tuples.log2()
         };
-        let startup = startup + input.total;
-        Est {
-            startup,
-            total: startup + self.cpu_operator_cost * tuples,
-            rows: input.rows,
-            width: input.width,
-        }
+        (startup, self.cpu_operator_cost * tuples)
     }
 
     /// `cost_rescan`: (startup, total) of running `p` again.
@@ -314,7 +345,7 @@ impl Params {
         let kind = match p {
             Plan::FunctionScan { .. } | Plan::TableFuncScan { .. } => Rescan::Function,
             Plan::CteScan { .. } | Plan::WorkTableScan { .. } => Rescan::Tuplestore,
-            Plan::Sort { .. } | Plan::Material { .. } => Rescan::Materialized,
+            Plan::Sort { presorted: 0, .. } | Plan::Material { .. } => Rescan::Materialized,
             Plan::Memoize {
                 ndistinct,
                 entries,

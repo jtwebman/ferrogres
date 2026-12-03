@@ -1126,6 +1126,7 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         param_scans: HashMap::new(),
         virt: HashMap::new(),
         run_conds,
+        scan_order: Vec::new(),
     };
     let cat = p.cat;
 
@@ -1329,13 +1330,13 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
                         qual: top_quals,
                         child: child.map(Box::new),
                     },
-                    Some(Vec::new()),
+                    Some(p.scan_order.clone()),
                 )]
             };
         let mut out = Vec::new();
         for (mut plan, mut hashed) in cands {
             if q.has_window_funcs {
-                let (w, order) = p.windows(plan)?;
+                let (w, order) = p.windows(plan, hashed.unwrap_or_default())?;
                 plan = w;
                 hashed = Some(order);
             }
@@ -1652,6 +1653,10 @@ struct Planner<'a, 'g> {
     virt: HashMap<usize, VirtScan>,
     /// Run conditions on the window functions of output columns.
     run_conds: Vec<(usize, wincond::RunCond)>,
+    /// The ORDER BY / window clauses the lone FROM item's rows come
+    /// sorted on (its path's pathkeys, `convert_subquery_pathkeys` for a
+    /// subquery).
+    scan_order: Vec<SortGroupClause>,
 }
 
 /// A scan's output attnums, and the VIRTUAL columns among them with their
@@ -2297,8 +2302,10 @@ fn upper_disabled(mut p: &Plan, en: &indxpath::Enable) -> u32 {
     let mut n = 0;
     loop {
         p = match p {
-            Plan::Sort { child, .. } => {
-                n += !en.sort as u32;
+            Plan::Sort {
+                child, presorted, ..
+            } => {
+                n += (!en.sort && *presorted == 0) as u32;
                 child
             }
             Plan::Agg {
@@ -2410,6 +2417,23 @@ fn add_path(list: &mut Vec<(usize, Path)>, new: (usize, Path), startup: bool) {
         }
     }
     list.push(new);
+}
+
+/// `pathkeys_count_contained_in` over sort clauses: how many leading
+/// clauses of `want` the rows sorted on `have` are sorted on already.
+fn common_prefix(want: &[&SortGroupClause], have: &[&SortGroupClause]) -> usize {
+    want.iter()
+        .zip(have)
+        .take_while(|(a, b)| {
+            a.tle_sort_group_ref == b.tle_sort_group_ref
+                && a.sortop == b.sortop
+                && a.nulls_first == b.nulls_first
+        })
+        .count()
+}
+
+fn want_of(l: &[SortGroupClause]) -> Vec<&SortGroupClause> {
+    l.iter().collect()
 }
 
 /// A column of an `Agg`'s output.
@@ -2774,12 +2798,14 @@ impl Planner<'_, '_> {
                 input = Plan::Sort {
                     keys: agg_sort,
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(input),
                 };
             } else if !group.is_empty() {
                 input = Plan::Sort {
                     keys: group.clone(),
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(input),
                 };
             }
@@ -2851,17 +2877,55 @@ impl Planner<'_, '_> {
                     } else {
                         dclauses.clone()
                     };
-                let keys = sort_keys(cat, &q.target_list, &by)?;
                 let dkeys = sort_keys(cat, &q.target_list, &dclauses)?;
-                let unique = Plan::Unique {
-                    keys: dkeys,
-                    child: Box::new(Plan::Sort {
-                        keys,
-                        exprs: Vec::new(),
-                        child: Box::new(plan),
-                    }),
+                // get_useful_pathkeys_for_distinct: also the input's
+                // leading keys first, then the rest
+                let same = |a: &SortGroupClause, b: &SortGroupClause| {
+                    (a.tle_sort_group_ref, a.sortop, a.nulls_first)
+                        == (b.tle_sort_group_ref, b.sortop, b.nulls_first)
                 };
-                cands.insert(0, (unique, by));
+                let mut bys = vec![by.clone()];
+                if self.g.env.is_some_and(|e| e.enable.distinct_reordering) {
+                    let mut useful: Vec<&SortGroupClause> = Vec::new();
+                    for c in &sorted {
+                        if !by.iter().any(|b| same(b, c))
+                            || (q.has_distinct_on && !dclauses.iter().any(|d| same(d, c)))
+                        {
+                            break;
+                        }
+                        useful.push(c);
+                    }
+                    if !useful.is_empty() && (useful.len() == by.len() || self.incremental_sort()) {
+                        for b in &by {
+                            if !useful.iter().any(|u| same(u, b)) {
+                                useful.push(b);
+                            }
+                        }
+                        if !useful.iter().zip(&by).all(|(a, b)| same(a, b)) {
+                            bys.push(useful);
+                        }
+                    }
+                }
+                for by in bys {
+                    let keys = sort_keys(cat, &q.target_list, &by)?;
+                    // make_ordered_path
+                    let n = common_prefix(&by, &sorted);
+                    let child = if n == by.len() {
+                        plan.clone()
+                    } else {
+                        Plan::Sort {
+                            keys,
+                            exprs: Vec::new(),
+                            presorted: if self.incremental_sort() { n } else { 0 },
+                            child: Box::new(plan.clone()),
+                        }
+                    };
+                    let unique = Plan::Unique {
+                        keys: dkeys.clone(),
+                        child: Box::new(child),
+                    };
+                    cands.insert(0, (unique, by));
+                }
             }
         }
         // make_pathkeys_for_sortclauses: ORDER BY keys a WHERE clause
@@ -2885,18 +2949,15 @@ impl Planner<'_, '_> {
         }
         let mut out = Vec::new();
         for (mut plan, sorted) in cands {
-            let satisfied = (self.presorted && !q.has_window_funcs)
-                || (order.len() <= sorted.len()
-                    && order.iter().zip(&sorted).all(|(a, b)| {
-                        a.tle_sort_group_ref == b.tle_sort_group_ref
-                            && a.sortop == b.sortop
-                            && a.nulls_first == b.nulls_first
-                    }));
+            // pathkeys_count_contained_in
+            let n = common_prefix(&order, &sorted);
+            let satisfied = (self.presorted && !q.has_window_funcs) || n == order.len();
             if !satisfied {
                 let keys = sort_keys(cat, &q.target_list, &order)?;
                 plan = Plan::Sort {
                     keys,
                     exprs: Vec::new(),
+                    presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(plan),
                 };
             }
@@ -2980,6 +3041,103 @@ impl Planner<'_, '_> {
             layout: Vec::new(),
             child: Box::new(child),
         }
+    }
+
+    /// The ORDER BY, DISTINCT and window clauses (the first of equal
+    /// ones) that could sort on each expression.
+    fn order_clauses(&self) -> Vec<&SortGroupClause> {
+        let q = self.q;
+        let mut out: Vec<&SortGroupClause> = Vec::new();
+        let all = (q.sort_clause.iter().chain(&q.distinct_clause)).chain(
+            q.window_clause
+                .iter()
+                .flat_map(|w| w.partition_clause.iter().chain(&w.order_clause)),
+        );
+        for c in all {
+            if !out.iter().any(|o| {
+                (o.tle_sort_group_ref, o.sortop, o.nulls_first)
+                    == (c.tle_sort_group_ref, c.sortop, c.nulls_first)
+            }) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Scan pathkeys as the upper query's sort clauses, as far as some
+    /// ORDER BY or window clause sorts like them.
+    fn clauses_of(&self, keys: &[indxpath::PathKey]) -> Vec<SortGroupClause> {
+        let (q, cat) = (self.q, self.cat);
+        let cands = self.order_clauses();
+        let mut out = Vec::new();
+        for k in keys {
+            let found = cands.iter().find(|c| {
+                indxpath::sort_pathkeys(cat, &q.target_list, std::slice::from_ref(**c), &[])
+                    .is_some_and(|pk| pk.len() == 1 && pk[0] == *k)
+            });
+            match found {
+                Some(c) => out.push((*c).clone()),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as the
+    /// upper query's sort clauses on its output columns (scan `rti`).
+    fn subquery_order(&self, rti: usize, sub: &Query) -> Vec<SortGroupClause> {
+        let q = self.q;
+        let cands = self.order_clauses();
+        let mut out = Vec::new();
+        for sc in &sub.sort_clause {
+            let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
+            if tle.resjunk {
+                break;
+            }
+            let found = cands.iter().find(|c| {
+                let e = &q.target_list[sort_group_col(&q.target_list, c)].expr;
+                c.sortop == sc.sortop
+                    && c.nulls_first == sc.nulls_first
+                    && matches!(cost::strip(e), Expr::Var(v)
+                        if v.varno == rti && v.varlevelsup == 0 && v.varattno == tle.resno)
+            });
+            match found {
+                Some(c) => out.push((*c).clone()),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// `convert_subquery_pathkeys`: subquery `sub`'s ORDER BY as
+    /// pathkeys on its output columns (scan `rti`).
+    fn subquery_pathkeys(&self, rti: usize, sub: &Query) -> Vec<indxpath::PathKey> {
+        let mut out = Vec::new();
+        for sc in &sub.sort_clause {
+            let tle = &sub.target_list[sort_group_col(&sub.target_list, sc)];
+            let Some((family, _, strategy)) =
+                crate::analyze::ordering_op_properties(self.cat, sc.sortop)
+            else {
+                break;
+            };
+            if tle.resjunk {
+                break;
+            }
+            let e = &tle.expr;
+            out.push(indxpath::PathKey {
+                expr: crate::analyze::var(rti, tle.resno, e.typ(), e.typmod(), e.collation()),
+                opfamily: family,
+                collation: e.collation(),
+                reverse: strategy == indxpath::BT_GT,
+                nulls_first: sc.nulls_first,
+            });
+        }
+        out
+    }
+
+    /// `enable_incremental_sort` (and costs to plan with).
+    fn incremental_sort(&self) -> bool {
+        self.g.env.is_some_and(|e| e.enable.incremental_sort)
     }
 
     /// An estimator of this level's plans (with costs only).
@@ -3151,10 +3309,16 @@ impl Planner<'_, '_> {
             .iter()
             .map(|t| cost::expr_width(cat, &t.expr))
             .sum();
+        let order = match q.has_window_funcs {
+            true => indxpath::sort_pathkeys(cat, &q.target_list, &q.sort_clause, quals)
+                .unwrap_or_default(),
+            false => Vec::new(),
+        };
         self.want = Some((
             *rti,
             indxpath::Want {
                 pathkeys,
+                order,
                 merge: Vec::new(),
                 limit,
                 width,
@@ -3503,8 +3667,12 @@ impl Planner<'_, '_> {
                                 self.scan_paths.insert(rti, paths);
                                 plan
                             } else {
-                                let (plan, sorted) = indxpath::best_scan(self.cat, env, &w, &sr)?;
+                                let (plan, sorted, keys) =
+                                    indxpath::best_scan(self.cat, env, &w, &sr)?;
                                 self.presorted = want.is_some() && sorted;
+                                if want.is_some() {
+                                    self.scan_order = self.clauses_of(&keys);
+                                }
                                 plan
                             }
                         }
@@ -3582,6 +3750,10 @@ impl Planner<'_, '_> {
                             None => pp.push((id, e)),
                         }
                     }
+                    let lone = matches!(self.q.jointree.fromlist.as_slice(), [JoinNode::Rel(r)] if *r == rti);
+                    if lone {
+                        self.scan_order = self.subquery_order(rti, &sub);
+                    }
                     let plan = Plan::SubqueryScan {
                         scanrelid: rti,
                         ncols: sub.target_list.iter().filter(|t| !t.resjunk).count(),
@@ -3590,6 +3762,12 @@ impl Planner<'_, '_> {
                         level: Some(level),
                         projects: sub.target_list.iter().any(|t| t.resjunk),
                     };
+                    // convert_subquery_pathkeys: a joined subquery's path
+                    // keeps its ORDER BY as pathkeys on its output columns
+                    if !lone && !sub.sort_clause.is_empty() && pp.is_empty() {
+                        let keys = self.subquery_pathkeys(rti, &sub);
+                        self.scan_paths.insert(rti, vec![(plan.clone(), keys, 0)]);
+                    }
                     return Ok((plan, pp));
                 }
                 RteKind::Cte {
@@ -3808,6 +3986,7 @@ impl Planner<'_, '_> {
                         child: Box::new(Plan::Sort {
                             keys,
                             exprs: Vec::new(),
+                            presorted: 0,
                             child: Box::new(plan),
                         }),
                     },
@@ -3894,6 +4073,7 @@ impl Planner<'_, '_> {
                 Box::new(Plan::Sort {
                     keys: keys.clone(),
                     exprs: Vec::new(),
+                    presorted: 0,
                     child: Box::new(child),
                 })
             };
@@ -4101,7 +4281,11 @@ impl Planner<'_, '_> {
     /// needs, then per active window in `select_active_windows` order a
     /// `Sort` and a `WindowAgg`. The projection reads their results; its
     /// qual (WHERE or HAVING) moves down to that first `Result`.
-    fn windows(&self, plan: Plan) -> Result<(Plan, Vec<SortGroupClause>)> {
+    fn windows(
+        &self,
+        plan: Plan,
+        input: Vec<SortGroupClause>,
+    ) -> Result<(Plan, Vec<SortGroupClause>)> {
         let Plan::Result {
             mut tlist,
             qual,
@@ -4242,20 +4426,23 @@ impl Planner<'_, '_> {
                 }
             }
             // the first window's input may come sorted (the scan's order)
-            if k == 0 && self.presorted {
-                cur = pathkeys.clone();
+            if k == 0 {
+                // the rows of the scan (or grouping) come sorted already
+                cur = input.clone();
+                if self.presorted
+                    && common_prefix(&want_of(&pathkeys), &want_of(&cur)) < pathkeys.len()
+                {
+                    cur = pathkeys.clone();
+                }
             }
-            // pathkeys_count_contained_in
-            let sorted = pathkeys.len() <= cur.len()
-                && pathkeys.iter().zip(&cur).all(|(a, b)| {
-                    a.tle_sort_group_ref == b.tle_sort_group_ref
-                        && a.sortop == b.sortop
-                        && a.nulls_first == b.nulls_first
-                });
-            if !sorted {
+            // pathkeys_count_contained_in; with presorted keys an
+            // incremental sort (create_one_window_path)
+            let n = common_prefix(&want_of(&pathkeys), &want_of(&cur));
+            if n < pathkeys.len() {
                 plan = Plan::Sort {
                     keys: sk(&mut pathkeys.iter())?,
                     exprs: Vec::new(),
+                    presorted: if self.incremental_sort() { n } else { 0 },
                     child: Box::new(plan),
                 };
                 cur = pathkeys;
