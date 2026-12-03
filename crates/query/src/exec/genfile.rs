@@ -15,7 +15,8 @@ fn s(a: &Option<Datum>) -> String {
     String::from_utf8_lossy(a.as_ref().unwrap().as_bytes()).into_owned()
 }
 
-/// `convert_and_check_filename`
+/// `convert_and_check_filename`: the path to open, relative names under the
+/// data directory.
 fn check_filename(cx: &FnCx, name: &str) -> Result<std::path::PathBuf> {
     let env = cx.io.env.expect("session");
     let root = env.xact.cluster().smgr.root().to_path_buf();
@@ -56,11 +57,11 @@ fn check_filename(cx: &FnCx, name: &str) -> Result<std::path::PathBuf> {
 /// `read_binary_file`: None if missing and `missing_ok`.
 fn read_binary(
     path: &std::path::Path,
+    shown: &str,
     off: i64,
     len: i64,
     missing_ok: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let shown = path.to_string_lossy();
     if len > 0x3fff_ffff - 4 {
         return Err(error!(
             sqlstate::INVALID_PARAMETER_VALUE,
@@ -74,7 +75,7 @@ fn read_binary(
             return Err(error!(
                 crate::copy::file_code(&e),
                 "could not open file \"%s\" for reading: %m",
-                shown.as_ref(),
+                shown,
                 crate::copy::strerror(&e)
             ));
         }
@@ -88,7 +89,7 @@ fn read_binary(
         error!(
             crate::copy::file_code(&e),
             "could not seek in file \"%s\": %m",
-            shown.as_ref(),
+            shown,
             crate::copy::strerror(&e)
         )
     })?;
@@ -102,7 +103,7 @@ fn read_binary(
         error!(
             crate::copy::file_code(&e),
             "could not read file \"%s\": %m",
-            shown.as_ref(),
+            shown,
             crate::copy::strerror(&e)
         )
     })?;
@@ -133,7 +134,7 @@ fn read_file(
     }
     let missing_ok = missing && a.last().unwrap().as_ref().unwrap().as_bool();
     let path = check_filename(cx, &s(&a[0]))?;
-    let Some(buf) = read_binary(&path, off, len, missing_ok)? else {
+    let Some(buf) = read_binary(&path, &s(&a[0]), off, len, missing_ok)? else {
         return Ok(None);
     };
     if text {
@@ -159,7 +160,7 @@ fn ls_dir(cx: &FnCx, a: &[Option<Datum>]) -> Result<Rows> {
             return Err(error!(
                 crate::copy::file_code(&e),
                 "could not open directory \"%s\": %m",
-                path.to_string_lossy().as_ref(),
+                s(&a[0]).as_str(),
                 crate::copy::strerror(&e)
             ));
         }

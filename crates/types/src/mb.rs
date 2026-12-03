@@ -389,3 +389,28 @@ pub fn convert(src: &str, dst: &str, s: &[u8]) -> Result<Vec<u8>> {
     }
     from_utf8(dst, &to_utf8(src, s)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euc_kr_gb18030_latin9() {
+        let kr = b"\xbc\xf6\xc7\xd0";
+        assert_eq!(to_utf8("EUC_KR", kr).unwrap(), "수학".as_bytes());
+        assert_eq!(from_utf8("EUC_KR", "수학".as_bytes()).unwrap(), kr);
+        assert_eq!(from_utf8("GB18030", "あ".as_bytes()).unwrap(), b"\xa4\xa2");
+        assert!(to_utf8("EUC_JP", "あ".as_bytes()).is_err());
+        assert_eq!(from_utf8("LATIN9", "€".as_bytes()).unwrap(), b"\xa4");
+    }
+
+    #[test]
+    fn normalization() {
+        let n = |s: &str, f: &str| {
+            crate::unicode_norm::unicode_normalize(s.as_bytes(), f.as_bytes()).unwrap()
+        };
+        assert_eq!(n("a\u{308}", "NFC"), "\u{e4}".as_bytes());
+        assert_eq!(n("\u{ac01}", "NFD"), "\u{1100}\u{1161}\u{11a8}".as_bytes());
+        assert_eq!(n("\u{24d1}", "NFKC"), b"b");
+    }
+}

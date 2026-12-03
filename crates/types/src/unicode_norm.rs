@@ -54,7 +54,7 @@ fn decompose_code(code: u32, compat: bool, out: &mut Vec<u32>) {
         let s = code - SBASE;
         out.push(LBASE + s / NCOUNT);
         out.push(VBASE + (s % NCOUNT) / TCOUNT);
-        if s % TCOUNT != 0 {
+        if !s.is_multiple_of(TCOUNT) {
             out.push(TBASE + s % TCOUNT);
         }
         return;
@@ -74,7 +74,7 @@ fn recompose_code(start: u32, code: u32) -> Option<u32> {
         return Some(SBASE + ((start - LBASE) * VCOUNT + (code - VBASE)) * TCOUNT);
     }
     if (SBASE..SBASE + SCOUNT).contains(&start)
-        && (start - SBASE) % TCOUNT == 0
+        && (start - SBASE).is_multiple_of(TCOUNT)
         && code > TBASE
         && code < TBASE + TCOUNT
     {

@@ -1095,11 +1095,20 @@ impl TzDb {
     /// `pg_tzenumerate_*`: the names of all usable zones in the zone directory.
     pub fn zone_names(&self) -> Vec<String> {
         fn walk(base: &std::path::Path, rel: &str, out: &mut Vec<String>) {
-            let Ok(rd) = std::fs::read_dir(base.join(rel)) else { return };
-            let mut names: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            let Ok(rd) = std::fs::read_dir(base.join(rel)) else {
+                return;
+            };
+            let mut names: Vec<_> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
             names.sort();
             for n in names.into_iter().filter(|n| !n.starts_with('.')) {
-                let r = if rel.is_empty() { n } else { format!("{rel}/{n}") };
+                let r = if rel.is_empty() {
+                    n
+                } else {
+                    format!("{rel}/{n}")
+                };
                 if base.join(&r).is_dir() {
                     walk(base, &r, out);
                 } else {

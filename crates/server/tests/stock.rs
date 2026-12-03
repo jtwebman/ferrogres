@@ -1360,6 +1360,37 @@ fn functions() {
     }
 }
 
+/// `sql/builtin_fns.sql` (P1-148: parse_ident, gamma/erf, random ranges,
+/// normalize, encoding conversions, file reads) through `difftest`, simple
+/// and extended protocol, each on fresh folders: zero differences.
+#[test]
+fn builtin_fns() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/builtin_fns.sql"));
+    for extended in [false, true] {
+        let (stock, ours) = both(&bin);
+        let mut a = difftest::Session::connect(config(&stock)).unwrap();
+        let mut b = difftest::Session::connect(config(&ours)).unwrap();
+        let opts = difftest::Options {
+            extended,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let sum =
+            difftest::compare(&mut a, &mut b, &script, "builtin_fns.sql", &opts, &mut out).unwrap();
+        assert!(sum.statements > 40, "{sum:?}");
+        assert_eq!(
+            sum.differ,
+            0,
+            "extended={extended}:\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
+
 /// `sql/arrays.sql` (P1-20) through `difftest`, simple and extended
 /// protocol, each on fresh folders: zero differences.
 #[test]

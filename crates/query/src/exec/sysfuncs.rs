@@ -38,7 +38,11 @@ fn zone_abbrevs(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
             continue;
         }
         if let Some((gmtoff, isdst)) = cx.io.dt.timezone.interpret_abbrev(&ab, t) {
-            rows.push(vec![text(&ab), offset(gmtoff), Some(Datum::from_bool(isdst))]);
+            rows.push(vec![
+                text(&ab),
+                offset(gmtoff),
+                Some(Datum::from_bool(isdst)),
+            ]);
         }
     }
     Ok(Box::new(rows.into_iter().map(Ok)))
@@ -113,6 +117,7 @@ fn int4_array(v: &[i32]) -> Option<Datum> {
 // ponytail: static rows, not real allocator statistics.
 fn memory_contexts(_: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
     // (name, path, total bytes, blocks, free bytes, free chunks)
+    #[allow(clippy::type_complexity)]
     let ctxs: &[(&str, &[i32], i64, i64, i64, i64)] = &[
         ("TopMemoryContext", &[1], 97_696, 5, 9_536, 10),
         ("CacheMemoryContext", &[1, 2], 524_288, 7, 164_000, 4),

@@ -453,10 +453,10 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_convert_from" => Scalar(|_, a| {
             let enc = enc_arg(
                 &a[1],
-                sqlstate::UNDEFINED_OBJECT,
+                sqlstate::INVALID_PARAMETER_VALUE,
                 "invalid source encoding name",
             )?;
-            Ok(Some(text(types::mb::convert(enc, "UTF8", bytes(&a[0]))?)))
+            Ok(Some(text(convert_checked(enc, "UTF8", bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c PG_encoding_to_char
         "PG_encoding_to_char" => Scalar(|_, a| {
@@ -475,16 +475,16 @@ pub fn native(prosrc: &str) -> Option<Native> {
                 sqlstate::INVALID_PARAMETER_VALUE,
                 "invalid destination encoding name",
             )?;
-            Ok(Some(text(types::mb::convert(src, dst, bytes(&a[0]))?)))
+            Ok(Some(text(convert_checked(src, dst, bytes(&a[0]))?)))
         }),
         // matches src/backend/utils/mb/mbutils.c pg_convert_to
         "pg_convert_to" => Scalar(|_, a| {
             let enc = enc_arg(
                 &a[1],
-                sqlstate::UNDEFINED_OBJECT,
+                sqlstate::INVALID_PARAMETER_VALUE,
                 "invalid destination encoding name",
             )?;
-            Ok(Some(text(types::mb::convert("UTF8", enc, bytes(&a[0]))?)))
+            Ok(Some(text(convert_checked("UTF8", enc, bytes(&a[0]))?)))
         }),
         // matches src/backend/access/index/amapi.c amvalidate
         // ponytail: every existing operator class validates (btvalidate,
@@ -1174,6 +1174,12 @@ pub(crate) fn prng<T>(cx: &FnCx, f: impl FnOnce(&mut Prng) -> T) -> Result<T> {
     let r = f(&mut p);
     cell.set(Some(p.0));
     Ok(r)
+}
+
+/// `pg_convert`: the source is verified, then converted.
+fn convert_checked(src: &str, dst: &str, b: &[u8]) -> Result<Vec<u8>> {
+    types::mb::verify(src, b)?;
+    types::mb::convert(src, dst, b)
 }
 
 /// An encoding name argument as `pg_encoding_to_char` spells it.
