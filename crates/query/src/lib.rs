@@ -846,6 +846,7 @@ fn run_datums(
     p: &Prepared,
     sink: &mut dyn FnMut(exec::expr::Row) -> Result<()>,
 ) -> Result<u64> {
+    exec::record::check_function_vars(&cx.io, &p.query)?;
     if let nodes::Plan::ModifyTable { .. } = p.plan.plan {
         let (count, rows) = exec::modify::run(cx, &p.plan.plan)?;
         for r in rows {
