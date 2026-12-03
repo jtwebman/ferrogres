@@ -7034,3 +7034,14 @@ fn from_items() {
 fn pgstat() {
     difftest_file("pgstat.sql", include_str!("sql/pgstat.sql"), 60);
 }
+
+/// P1-151: small features (subscripts, width_bucket, advisory locks, visibility,
+/// amutils, WITH TIES, SQL record functions, SRFs in GROUP BY, misc functions).
+#[test]
+fn small_features_109() {
+    difftest_file(
+        "small_features_109.sql",
+        include_str!("sql/small_features_109.sql"),
+        40,
+    );
+}
