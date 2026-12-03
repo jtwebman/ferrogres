@@ -57,11 +57,13 @@
 
 pub(crate) mod clauses;
 pub mod cost;
+mod equivclass;
 mod gsets;
 pub mod indxpath;
 pub(crate) mod inherit;
 mod joinpath;
 mod merge;
+mod outerjoin;
 pub(crate) mod partprune;
 mod sublinks;
 
@@ -613,6 +615,20 @@ fn convert_sublinks(g: &mut Glob, e: &mut Expr) -> Result<()> {
         && testexpr
             .as_ref()
             .is_some_and(|t| testexpr_is_hashable(g.cat, t, &param_ids));
+    // matches subselect.c build_subplan: an uncorrelated ANY / ALL subplan
+    // read for each outer row gets a Material on top (materialize_finished_plan)
+    let mut plan = plan;
+    if matches!(s.sub_link_type, SubLinkType::Any | SubLinkType::All)
+        && par_params.is_empty()
+        && !use_hash_table
+        && g.env.is_some_and(|e| e.enable.material)
+        && !materializes_output(&plan)
+    {
+        plan = Plan::Material {
+            child: Box::new(plan),
+            for_merge: false,
+        };
+    }
     let sp = SubPlan {
         use_hash_table,
         sub_link_type: s.sub_link_type,
@@ -1039,6 +1055,9 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
     for e in q.rtable.iter_mut().flat_map(|r| &mut r.security_quals) {
         fold_consts(g.cat, e);
     }
+    if g.env.is_some() {
+        outerjoin::reduce_outer_joins(g.cat, &mut q);
+    }
     let inh = expand_inherited_tables(g.cat, &mut q)?;
     let q = &q;
     let mut p = Planner {
@@ -1102,6 +1121,11 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
         {
             let mut cs = Vec::new();
             conjuncts(w, &mut cs);
+            if let [JoinNode::Rel(r)] = q.jointree.fromlist.as_slice()
+                && q.rte(*r).security_quals.is_empty()
+            {
+                cs = equivclass::base_quals(cat, cs);
+            }
             let mut nulls = BTreeSet::new();
             for n in &q.jointree.fromlist {
                 nullable(n, &mut nulls);
@@ -1806,6 +1830,19 @@ fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
 /// A constant FALSE or NULL qual.
 fn is_const_false(e: &Expr) -> bool {
     matches!(e, Expr::Const(k) if !k.value.as_ref().is_some_and(|d| d.as_bool()))
+}
+
+/// `ExecMaterializesOutput`.
+pub(crate) fn materializes_output(p: &Plan) -> bool {
+    matches!(
+        p,
+        Plan::Material { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::TableFuncScan { .. }
+            | Plan::CteScan { .. }
+            | Plan::WorkTableScan { .. }
+            | Plan::Sort { .. }
+    )
 }
 
 /// The empty stand-in for `p`, which reads `relids`.

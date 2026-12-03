@@ -2506,7 +2506,12 @@ impl<'a> Estimator<'a> {
             }
             _ => c.per_tuple += run,
         }
-        c.per_tuple += e.startup;
+        // an uncorrelated subplan that materializes pays its startup once
+        if sp.par_params.is_empty() && crate::plan::materializes_output(&sp.plan) {
+            c.startup += e.startup;
+        } else {
+            c.per_tuple += e.startup;
+        }
         c
     }
 
@@ -3433,7 +3438,7 @@ impl<'a> Estimator<'a> {
             .iter()
             .map(|c| self.selectivity(&[c], lvl))
             .product();
-        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        let tuples = clamp_row_est(sel * o.rows * i.rows);
         let bucket = |nb: f64| {
             keys.iter()
                 .map(|k| self.bucketsize(k, nb, lvl))
@@ -3463,7 +3468,7 @@ impl<'a> Estimator<'a> {
             .iter()
             .map(|c| self.selectivity(&[c], lvl))
             .product();
-        let tuples = clamp_row_est(o.rows * i.rows * sel);
+        let tuples = clamp_row_est(sel * o.rows * i.rows);
         self.cp.mergejoin_ex(
             o,
             i,
