@@ -1176,7 +1176,7 @@ Test for the phase: data folders swap both ways with stock.
 - done when: `explain (costs off)` index blocks in create_index.sql/select.sql match stock for btree.
 
 ### P2-4c catalog index maintenance + constraints on btree
-- status: todo (FOREIGN KEY part done; left: catalog index maintenance, unique-OID check, REINDEX SCHEMA/SYSTEM/DATABASE; FK leftovers → P1-89)
+- status: doing (agent p2-4c: catalog index maintenance + catalog DML; FOREIGN KEY part done earlier; FK leftovers → P1-89)
 - deps: P2-4a
 - owns: crates/catalog, crates/query
 - do: maintain system catalog indexes on every catalog write (stock opens our DDL without `ignore_system_indexes`; then allow DML on system catalogs again), unique-OID check across catalogs, REINDEX SCHEMA/SYSTEM/DATABASE, FOREIGN KEY constraints with RI triggers after P1-65 (or a built-in RI path).
