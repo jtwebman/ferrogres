@@ -1286,6 +1286,7 @@ impl Reader<'_> {
                 security_barrier,
                 security_quals: Vec::new(),
                 perm: None,
+                tablesample: None,
             },
             lateral,
         ))

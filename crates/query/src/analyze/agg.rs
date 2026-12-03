@@ -779,6 +779,7 @@ pub(super) fn parse_check_aggregates(cx: &Cx, q: &mut Query) -> Result<()> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
     }
     // Per spec, aggregates can't appear in a recursive term.

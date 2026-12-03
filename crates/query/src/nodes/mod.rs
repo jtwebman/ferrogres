@@ -1395,6 +1395,8 @@ pub struct RangeTblEntry {
     /// kept when a view's entry becomes its subquery, so the view itself
     /// is still checked.
     pub perm: Option<Box<crate::aclchk::RelPerm>>,
+    /// `TABLESAMPLE` of a relation entry.
+    pub tablesample: Option<Box<TableSampleClause>>,
 }
 
 impl RangeTblEntry {
@@ -1407,7 +1409,28 @@ impl RangeTblEntry {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         }
+    }
+}
+
+/// `TableSampleClause`: the sampling method's handler (`system` or
+/// `bernoulli`), its arguments (the percentage, as `real`) and the
+/// REPEATABLE seed (`double precision`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSampleClause {
+    pub tsmhandler: Oid,
+    pub args: Vec<Expr>,
+    pub repeatable: Option<Expr>,
+}
+
+impl TableSampleClause {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.args.iter().chain(&self.repeatable)
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.args.iter_mut().chain(&mut self.repeatable)
     }
 }
 

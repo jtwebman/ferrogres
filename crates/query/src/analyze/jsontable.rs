@@ -134,6 +134,7 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
         let ns = NsItem {
             rtindex,

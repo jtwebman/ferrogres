@@ -671,6 +671,7 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
         let columns = (0..types.len())
             .map(|i| {
@@ -726,6 +727,7 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
         let columns = cols
             .iter()

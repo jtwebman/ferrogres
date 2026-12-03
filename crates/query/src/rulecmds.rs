@@ -111,6 +111,7 @@ pub(crate) fn placeholder(
         security_barrier: false,
         security_quals: Vec::new(),
         perm: None,
+        tablesample: None,
     };
     let ns = NsItem {
         rtindex: rti,

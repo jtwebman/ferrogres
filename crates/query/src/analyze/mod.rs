@@ -1242,6 +1242,7 @@ fn transform_values_clause(mut ps: ParseState, s: &ast::SelectStmt) -> Result<Qu
         security_barrier: false,
         security_quals: Vec::new(),
         perm: None,
+        tablesample: None,
     });
     let columns: Vec<Option<Expr>> = (0..ncols)
         .map(|i| {
@@ -1376,6 +1377,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                     security_barrier: false,
                     security_quals: Vec::new(),
                     perm: None,
+                    tablesample: None,
                 });
                 ps.joinlist.push(JoinNode::Rel(rti));
                 let vars = (0..n)
@@ -1430,6 +1432,7 @@ fn transform_insert_stmt(mut ps: ParseState, stmt: &ast::InsertStmt) -> Result<Q
                 security_barrier: false,
                 security_quals: Vec::new(),
                 perm: None,
+                tablesample: None,
             });
             for v in &mut vars {
                 if let Expr::Var(v) = v {

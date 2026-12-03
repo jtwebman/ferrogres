@@ -99,6 +99,7 @@ pub(super) fn expand_inherited_tables(
                 security_barrier: false,
                 security_quals: Vec::new(),
                 perm: None,
+                tablesample: None,
             });
             let kid = InhChild {
                 rti: q.rtable.len(),

@@ -99,6 +99,7 @@ impl ParseState<'_> {
                     security_barrier: false,
                     security_quals: Vec::new(),
                     perm: None,
+                    tablesample: None,
                 });
                 let ns = NsItem {
                     rtindex,
@@ -267,10 +268,8 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
-        if j.join_using_alias.is_some() {
-            return Err(not_supported("JOIN USING aliases"));
-        }
         let mut names = Alias {
             aliasname: "unnamed_join".into(),
             colnames: res_colnames,
@@ -301,6 +300,21 @@ impl ParseState<'_> {
             returning: Default::default(),
             dontexpand: 0,
         };
+        // A USING alias names just the merged columns (the join's first
+        // ones), visible like a table name inside the join.
+        if let Some(ua) = &j.join_using_alias {
+            let jns = vec![NsItem {
+                names: Alias {
+                    aliasname: ua.aliasname.clone(),
+                    colnames: using.clone(),
+                },
+                columns: ns.columns[..using.len()].to_vec(),
+                rel_visible: true,
+                ..ns.clone()
+            }];
+            check_namespace_conflicts(self, &jns, &my_namespace)?;
+            my_namespace.extend(jns);
+        }
         if j.alias.is_some() {
             my_namespace.clear();
         } else {
@@ -1262,6 +1276,7 @@ impl ParseState<'_> {
             security_barrier: false,
             security_quals: Vec::new(),
             perm: None,
+            tablesample: None,
         });
         let ns = NsItem {
             rtindex,

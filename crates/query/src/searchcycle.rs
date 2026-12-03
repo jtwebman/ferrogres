@@ -38,6 +38,7 @@ fn subquery_rte(name: &str, colnames: Vec<String>, q: Query) -> RangeTblEntry {
         security_barrier: false,
         security_quals: Vec::new(),
         perm: None,
+        tablesample: None,
     }
 }
 
