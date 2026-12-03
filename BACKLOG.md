@@ -889,6 +889,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: SP-GiST with stock's on-disk format (spgist_private.h: metapage, inner/leaf tuples, nodes, redirect/placeholder tuples, page types, last-used-page cache), `spgdoinsert` (choose/split/addNode, picksplit), scans (`inner_consistent`/`leaf_consistent`, ordered scans via `KNN` distance if cheap), VACUUM, WAL records like stock's spgist rmgr (pg_waldump) + our redo; built-in opclasses in order of regress use: quad_point_ops / kd_point_ops (point), range_ops, text_ops (radix tree), inet_ops, box_ops / poly_ops (quad tree over boxes); `spgcostestimate`; EXPLAIN like stock.
 - done when: create_index_spgist, spgist, box, inet, polygon and rangetypes spgist parts match stock when run individually through psql; stock opens an SP-GiST index we built (amcheck has no spgist: compare index scans + page bytes) and we read stock's; regress count not lower.
 
+### P4-5 BRIN access method
+- status: doing (agent p4-5)
+- deps: P2-2, P2-3a
+- owns: crates/storage (new brin module + WAL/redo), crates/types (brin opclass support fns), crates/catalog/crates/query (AM dispatch points for brin only)
+- do: BRIN with stock's on-disk format (brin_page.h: metapage, revmap pages, regular pages, BrinTuple/BrinMemTuple, pages_per_range), build/insert/summarize (`brin_summarize_new_values`, `brin_summarize_range`, `brin_desummarize_range`, autosummarize as a no-op GUC), bitmap scans with consistent fns, VACUUM, WAL records like stock's brin rmgr + our redo; opclasses: minmax (all btree-orderable built-ins), inclusion (box, inet, range), bloom, minmax-multi; `brincostestimate`; `brin_page_items`-free oracle (pageinspect if built in build/pg-install, else page bytes).
+- done when: brin, brin_bloom, brin_multi regress files match stock individually (plus brin parts of indexing/stats/privileges/vacuum); stock opens our BRIN index and returns the same rows, we read stock's; pg_waldump types match; regress count not lower.
+
 ### P4-4b SP-GiST slice 2 — inet_ops, range_ops, leftovers
 - status: todo
 - deps: P4-4
