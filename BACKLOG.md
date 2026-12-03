@@ -910,6 +910,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P1-139 partition opclasses, DROP OWNED/role deps, typed-table WITH OPTIONS
+- status: doing (agent p1-139)
+- deps: —
+- owns: crates/query (partition.rs, DROP OWNED/REASSIGN OWNED, DROP ROLE, typed tables in tablecmds), crates/catalog (shdepend), crates/parser (typed-table column options) — not the planner selectivity/cost code or analyze (P2-9)
+- do: (1) partition keys with user-defined opclasses whose support fns are SQL/plpgsql (partition.rs "partitioning with operator class X is not supported yet": hash support fn 2 via fmgr call, btree cmp fn 1) — insert, create_table, create_function_sql, update, alter_table, partition_prune, hash_part; (2) DROP ROLE "cannot be dropped because some objects depend on it" in multirangetypes, privileges, matview, lock, subscription, dependency, tablespace: DROP OWNED / REASSIGN OWNED for every object kind (pg_shdepend owner + ACL entries, "this kind of object is not supported yet"), ACL dependency cleanup on DROP SCHEMA ... CASCADE; (3) CREATE TABLE OF type (col WITH OPTIONS ...) — typed_table, object_address (pg_get_object_address empty name list msg), identity, generated_stored, generated_virtual.
+- done when: those hunks gone from the listed files run individually through psql; stock test 0 diffs; regress count not lower.
+
 ### P2-9 ANALYZE statistics + selectivity from pg_statistic
 - status: doing (agent p2-9)
 - deps: —
