@@ -570,6 +570,17 @@ pub fn function(cat: &CatalogSnapshot, funcid: Oid) -> Result<(Builtin, bool)> {
         (Impl::Full(_), strict) if cat.builtin(funcid).is_some() => {
             Ok((cat.builtin(funcid).unwrap(), strict))
         }
+        // regexp operators (session cache natives): the cache-free built-in
+        (Impl::Native(_), strict)
+            if cat
+                .proc(funcid)
+                .is_some_and(|p| types::builtin(&p.prosrc).is_some()) =>
+        {
+            Ok((
+                types::builtin(&cat.proc(funcid).unwrap().prosrc).unwrap(),
+                strict,
+            ))
+        }
         // range and enum comparisons: the catalog-free versions
         (_, strict)
             if cat

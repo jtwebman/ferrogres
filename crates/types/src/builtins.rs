@@ -427,6 +427,7 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "dround" => f1!(dround), "dtrunc" => f1!(dtrunc), "dsign" => f1!(dsign),
         "dceil" => f1!(|x: f64| x.ceil()), "dfloor" => f1!(|x: f64| x.floor()),
         "dsqrt" => f1!(dsqrt), "dcbrt" => f1!(dcbrt),
+        "derf" => f1!(derf), "derfc" => f1!(derfc), "dgamma" => f1!(dgamma), "dlgamma" => f1!(dlgamma),
     }
 
     // strings
@@ -621,6 +622,9 @@ static TABLE: LazyLock<HashMap<&'static str, Builtin>> = LazyLock::new(|| {
         "text_starts_with" => f2!(text_starts_with),
         "to_bin32" => f1!(to_bin32), "to_bin64" => f1!(to_bin64), "to_oct32" => f1!(to_oct32),
         "to_oct64" => f1!(to_oct64), "to_hex32" => f1!(to_hex32), "to_hex64" => f1!(to_hex64),
+        "unicode_normalize_func" => f2!(unicode_normalize), "unicode_is_normalized" => f2!(unicode_is_normalized),
+        "unicode_assigned" => f1!(unicode_assigned), "unicode_version" => (|_: &[Datum]| Ret::ret(unicode_version().to_string())) as Builtin,
+        "parse_ident" => (|a: &[Datum]| crate::parseident::parse_ident(a[0].as_bytes(), a[1].as_bool())) as Builtin,
         "quote_ident" => f1!(quote_ident), "quote_literal" => f1!(quote_literal), "unistr" => f1!(unistr),
         "nameconcatoid" => f2!(nameconcatoid),
         "md5_text" => f1!(md5_hex), "md5_bytea" => f1!(md5_hex),

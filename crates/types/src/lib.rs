@@ -60,12 +60,17 @@ mod int;
 pub mod json;
 pub mod jsonb;
 pub mod jsonpath;
+mod libm;
 mod like;
 pub mod lz4;
 pub mod mac;
+pub mod mb;
+#[rustfmt::skip]
+mod mb_tables;
 pub mod multirange;
 pub mod network;
 mod numeric;
+mod parseident;
 pub mod pg_lsn;
 pub mod pglz;
 pub mod pgmcv;
@@ -79,6 +84,9 @@ mod strfuncs;
 mod text;
 pub mod tid;
 pub mod tsearch;
+mod unicode_norm;
+#[rustfmt::skip]
+mod unicode_tables;
 pub mod uuid;
 pub mod varbit;
 pub mod varlena;
@@ -98,6 +106,7 @@ pub use like::*;
 pub use numeric::*;
 pub use strfuncs::*;
 pub use text::*;
+pub use unicode_norm::*;
 
 pub type Oid = u32;
 

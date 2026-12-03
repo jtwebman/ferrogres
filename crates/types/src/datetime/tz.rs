@@ -959,6 +959,21 @@ impl Tz {
         )
     }
 
+    /// The abbreviations the zone defines (`pg_get_next_timezone_abbrev`).
+    pub fn abbrevs(&self) -> Vec<String> {
+        let sp = &self.state;
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < sp.chars.len() {
+            let s = sp.cstr(i);
+            if !s.is_empty() {
+                v.push(String::from_utf8_lossy(s).into_owned());
+            }
+            i += s.len() + 1;
+        }
+        v
+    }
+
     /// `pg_interpret_timezone_abbrev`: the (gmtoff, isdst) the abbreviation
     /// meant in this zone at or near Unix time `t`, if the zone uses it.
     /// `abbrev` is upper-cased first (C callers do that before calling).
@@ -1075,6 +1090,37 @@ impl TzDb {
     /// [`TzDb::find_share_dir`]).
     pub fn find_dir() -> Option<PathBuf> {
         Self::find_share_dir().map(|d| d.join("timezone"))
+    }
+
+    /// `pg_tzenumerate_*`: the names of all usable zones in the zone directory.
+    pub fn zone_names(&self) -> Vec<String> {
+        fn walk(base: &std::path::Path, rel: &str, out: &mut Vec<String>) {
+            let Ok(rd) = std::fs::read_dir(base.join(rel)) else {
+                return;
+            };
+            let mut names: Vec<_> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for n in names.into_iter().filter(|n| !n.starts_with('.')) {
+                let r = if rel.is_empty() {
+                    n
+                } else {
+                    format!("{rel}/{n}")
+                };
+                if base.join(&r).is_dir() {
+                    walk(base, &r, out);
+                } else {
+                    out.push(r);
+                }
+            }
+        }
+        let mut v = Vec::new();
+        if let Some(d) = &self.dir {
+            walk(d, "", &mut v);
+        }
+        v
     }
 
     /// `pg_tzset(name)`: case-insensitive; `None` if unknown.
