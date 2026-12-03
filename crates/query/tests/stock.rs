@@ -1029,8 +1029,9 @@ fn cancel_and_insert() {
         "insert into pg_am (amname, amhandler, amtype) values ('x', 0, 'i')",
         false,
     );
+    // Catalog DML goes through (P2-4c): stock's errors.
     assert!(
-        r.contains("0A000") && r.contains("indexes are not supported yet"),
+        r.contains("23502") && r.contains("null value in column \"oid\" of relation \"pg_am\""),
         "{r}"
     );
     let r = answer(
@@ -1038,7 +1039,10 @@ fn cancel_and_insert() {
         "insert into pg_am (amname, amtype) values ('a', 'i'), ('b', 't')",
         false,
     );
-    assert!(r.contains("indexes are not supported yet"), "{r}");
+    assert!(r.contains("23502"), "{r}");
     let r = answer(o, "insert into pg_am select * from pg_am", false);
-    assert!(r.contains("indexes are not supported yet"), "{r}");
+    assert!(
+        r.contains("23505") && r.contains("unique constraint \"pg_am_"),
+        "{r}"
+    );
 }
