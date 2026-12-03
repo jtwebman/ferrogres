@@ -925,6 +925,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-174 user-defined access methods on built-in handlers; table AMs
+- status: doing (agent, branch p1-174)
+- deps: —
+- owns: crates/query (amcmds, index AM dispatch by pg_am.amhandler, opclass DDL for such AMs, tablecmds CREATE TABLE USING / SET ACCESS METHOD, GUC default_table_access_method), crates/catalog (pg_class.relam, deps on pg_am)
+- do: create_am: an index AM created with a built-in handler (`CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler`) works like that AM: CREATE OPERATOR CLASS/FAMILY for it, CREATE INDEX USING gist2, planner treats it as gist (dispatch by amhandler, not amname), dependencies (DROP ACCESS METHOD gist2 → "cannot drop access method %s because other objects depend on it" / CASCADE). Table AMs: CREATE TABLE/MATVIEW/partitioned ... USING (relam set, pg_depend on the AM), heap2 = heap_tableam_handler alias, default_table_access_method GUC with check hook msgids ("cannot be empty", "Table access method \"%s\" does not exist", "access method \"%s\" is not of type TABLE"), ALTER TABLE / MATVIEW SET ACCESS METHOD (rewrite, event_trigger table_rewrite reason 8), partitioned tables' relam inheritance.
+- done when: create_am hunks for the above gone and event_trigger passes (run individually); stock test 0 diffs; regress count not lower.
+
 ### P1-173 reloptions: toast.* namespace, validation; VACUUM option leftovers
 - status: done (left: ALTER TABLE SET (toast.x) on a table without a toast table drops the option (stock creates the toast table); vacuum: pg_relation_size after VACUUM (TRUNCATE FALSE) on temp table, VACUUM (PROCESS_MAIN FALSE, FULL) rewrites main (exec_vacuum_inner ignores process_main/process_toast for FULL), pg_column_toast_chunk_id; partitioned ANALYZE reltuples is a stand-in for inherited stats)
 - deps: —
