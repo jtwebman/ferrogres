@@ -2580,10 +2580,16 @@ impl<'a> Estimator<'a> {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
             }
             Plan::WindowAgg {
+                funcs,
+                child,
                 run_condition,
                 qual,
                 ..
             } => {
+                // the window functions' arguments (over the input)
+                for f in funcs {
+                    v.extend(f.args.iter().chain(&f.aggfilter).map(|e| (e, &**child, lvl)));
+                }
                 own(run_condition, &mut v);
                 own(qual, &mut v);
             }
