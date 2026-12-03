@@ -47,7 +47,6 @@ impl<'a, 'b> Dp<'a, 'b> {
 
     /// `set_rtable_names` and `set_relation_column_names` for `q`.
     pub(super) fn query_ns(&self, q: &Query) -> Ns {
-        let cat = self.cat();
         let mut used: HashMap<String, u32> = HashMap::new();
         for p in &self.ns {
             for n in p.names.iter().flatten() {
@@ -81,58 +80,7 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }));
         }
-        let mut cols = Vec::new();
-        for rte in &q.rtable {
-            if matches!(rte.kind, RteKind::Join { .. }) {
-                cols.push(Cols::default());
-                continue;
-            }
-            let real: Vec<Option<String>> = match &rte.kind {
-                RteKind::Relation { relid, .. } => cat
-                    .columns(*relid)
-                    .iter()
-                    .map(|a| (!a.attisdropped).then(|| a.attname.clone()))
-                    .collect(),
-                _ => rte
-                    .eref
-                    .colnames
-                    .iter()
-                    .map(|c| (!c.is_empty()).then(|| c.clone()))
-                    .collect(),
-            };
-            let mut c = Cols {
-                colnames: vec![None; real.len()],
-                ..Default::default()
-            };
-            let mut changed = false;
-            for (i, r) in real.iter().enumerate() {
-                let Some(r) = r else { continue };
-                let mut name = match &rte.alias {
-                    Some(a) if i < a.colnames.len() => a.colnames[i].clone(),
-                    _ => r.clone(),
-                };
-                // make_colname_unique
-                if c.colnames.iter().flatten().any(|n| *n == name) {
-                    let base = name.clone();
-                    let mut n = 0;
-                    while c.colnames.iter().flatten().any(|x| *x == name) {
-                        n += 1;
-                        name = format!("{base}_{n}");
-                    }
-                }
-                changed |= name != *r;
-                c.colnames[i] = Some(name.clone());
-                c.new_colnames.push(name);
-            }
-            c.printaliases = match &rte.kind {
-                RteKind::Relation { .. } => changed,
-                RteKind::Function { .. } => true,
-                RteKind::TableFunc(_) => false,
-                _ if rte.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) => true,
-                _ => changed,
-            };
-            cols.push(c);
-        }
+        let cols = self.column_names(q);
         Ns {
             names,
             cols,
@@ -159,16 +107,21 @@ impl<'a, 'b> Dp<'a, 'b> {
             return None;
         }
         let ns = &self.ns[n - 1 - lev];
+        // a column of an aliased join is printed as the join's
+        let (varno, varattno) = match v.varsyn {
+            Syn(j, a) if j > 0 && j <= ns.names.len() && ns.cols[j - 1].is_join => (j, a),
+            _ => (v.varno, v.varattno),
+        };
         // might be returning old/new column value
         let refname = match v.varreturningtype {
             ReturningType::Old => ns.ret_old.clone(),
             ReturningType::New => ns.ret_new.clone(),
-            ReturningType::Default => ns.names[v.varno - 1].clone(),
+            ReturningType::Default => ns.names[varno - 1].clone(),
         };
-        let attname: Option<String> = match v.varattno {
+        let attname: Option<String> = match varattno {
             0 => None,
             a if a > 0 => Some(
-                ns.cols[v.varno - 1]
+                ns.cols[varno - 1]
                     .colnames
                     .get(a as usize - 1)
                     .cloned()
@@ -1221,8 +1174,14 @@ impl<'a, 'b> Dp<'a, 'b> {
                 }
             }
             JoinNode::Join(j) => {
-                let need_paren_on_right = self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_));
-                if !self.pretty.paren {
+                let has_alias = |n: &JoinNode| match n {
+                    JoinNode::Join(x) => q.rtable[x.rtindex - 1].alias.is_some(),
+                    JoinNode::Rel(_) => false,
+                };
+                let aliased = has_alias(n);
+                let need_paren_on_right =
+                    self.pretty.paren && !matches!(j.rarg, JoinNode::Rel(_)) && !has_alias(&j.rarg);
+                if !self.pretty.paren || aliased {
                     self.buf.push('(');
                 }
                 self.item_def(&j.larg, q);
@@ -1247,7 +1206,18 @@ impl<'a, 'b> Dp<'a, 'b> {
                 if need_paren_on_right {
                     self.buf.push(')');
                 }
-                if let Some(quals) = &j.quals {
+                if !j.info.using.is_empty() {
+                    let names = self.ns[self.ns.len() - 1].cols[j.rtindex - 1]
+                        .using_names
+                        .iter()
+                        .map(|n| quote(n))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = write!(self.buf, " USING ({names})");
+                    if let Some(a) = &j.info.using_alias {
+                        let _ = write!(self.buf, " AS {}", quote(&a.aliasname));
+                    }
+                } else if let Some(quals) = &j.quals {
                     self.buf.push_str(" ON ");
                     if !self.pretty.paren {
                         self.buf.push('(');
@@ -1259,8 +1229,13 @@ impl<'a, 'b> Dp<'a, 'b> {
                 } else if j.jointype != parser::ast::JoinType::Inner {
                     self.buf.push_str(" ON TRUE");
                 }
-                if !self.pretty.paren {
+                if !self.pretty.paren || aliased {
                     self.buf.push(')');
+                }
+                if aliased {
+                    let name = self.ns[self.ns.len() - 1].names[j.rtindex - 1].clone();
+                    let _ = write!(self.buf, " {}", quote(&name.unwrap_or_default()));
+                    self.column_alias_list(j.rtindex);
                 }
             }
         }

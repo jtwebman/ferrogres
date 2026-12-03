@@ -1762,6 +1762,7 @@ pub(crate) fn var(
         varcollid,
         varlevelsup: 0,
         varreturningtype: Default::default(),
+        varsyn: Default::default(),
         location: Loc(-1),
     })
 }

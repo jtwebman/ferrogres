@@ -247,6 +247,18 @@ pub enum ReturningType {
     New,
 }
 
+/// The syntactic referent of a [`Var`] (`varnosyn`/`varattnosyn`): a column
+/// of an aliased JOIN that the analyzer replaced by what it stands for, kept
+/// so ruleutils can print `alias.col`. `(0, 0)` is none. Never compared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Syn(pub usize, pub i16);
+
+impl PartialEq for Syn {
+    fn eq(&self, _: &Syn) -> bool {
+        true
+    }
+}
+
 /// A column of a range table entry. `varattno` < 0 is a system column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Var {
@@ -259,6 +271,7 @@ pub struct Var {
     /// Query levels up (0 = this query), for outer references.
     pub varlevelsup: u32,
     pub varreturningtype: ReturningType,
+    pub varsyn: Syn,
     pub location: Loc,
 }
 
@@ -1466,6 +1479,22 @@ pub struct JoinTree {
     pub quals: Option<Expr>,
     /// Its own (join) range table entry.
     pub rtindex: usize,
+    pub info: JoinInfo,
+}
+
+/// What ruleutils needs of a join besides its quals: `JoinExpr`'s
+/// `usingClause`, `isNatural`, `join_using_alias` and the join RTE's
+/// `joinmergedcols`, `joinleftcols`, `joinrightcols`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct JoinInfo {
+    pub using: Vec<String>,
+    pub natural: bool,
+    pub using_alias: Option<Alias>,
+    pub mergedcols: usize,
+    /// Input column numbers: the merged columns, then the left-only (right)
+    /// ones.
+    pub leftcols: Vec<usize>,
+    pub rightcols: Vec<usize>,
 }
 
 /// `FromExpr`: the FROM list (implicitly cross-joined) and WHERE.

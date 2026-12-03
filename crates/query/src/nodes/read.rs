@@ -14,6 +14,7 @@ pub fn string_to_node(s: &str) -> Result<Expr> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     let e = r.node()?.ok_or_else(|| r.bad())?;
     r.end()?;
@@ -26,6 +27,7 @@ pub fn string_to_list(s: &str) -> Result<Vec<Expr>> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     let l = r.list(Reader::expr)?;
     r.end()?;
@@ -38,6 +40,7 @@ pub fn string_to_partbound(s: &str) -> Result<PartitionBoundSpec> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     r.expect("{")?;
     r.expect("PARTITIONBOUNDSPEC")?;
@@ -91,6 +94,9 @@ struct Reader<'a> {
     pos: usize,
     /// The last Query read was a rule's NOTHING action (`CMD_NOTHING`).
     nothing: bool,
+    /// `joinmergedcols`, `joinleftcols` and `joinrightcols` of the join
+    /// entries of the query being read, in range table order.
+    joins: Vec<(usize, Vec<usize>, Vec<usize>)>,
 }
 
 fn coercion_form(v: i32) -> Option<CoercionForm> {
@@ -368,9 +374,17 @@ impl<'a> Reader<'a> {
                     1 => ReturningType::Old,
                     _ => ReturningType::New,
                 };
-                self.int("varnosyn")?;
-                self.int("varattnosyn")?;
+                let synno: i32 = self.int("varnosyn")?;
+                let synatt: i32 = self.int("varattnosyn")?;
+                // Only a referent other than the Var itself is kept (what
+                // `out.rs` writes for a flattened join column).
+                let varsyn = if synno > 0 && (synno as usize, synatt) != (varno, varattno as i32) {
+                    Syn(synno as usize, synatt as i16)
+                } else {
+                    Syn::default()
+                };
                 Expr::Var(Var {
+                    varsyn,
                     varno,
                     varattno,
                     vartype,
@@ -1020,6 +1034,7 @@ pub fn string_to_body(s: &str) -> Result<Vec<Query>> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     let out = if r.peek() == Some("(") {
         r.expect("(")?;
@@ -1040,6 +1055,7 @@ pub fn string_to_rule_actions(s: &str) -> Result<Vec<Option<Query>>> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     let l = r.list(|r| {
         r.nothing = false;
@@ -1056,6 +1072,7 @@ pub fn string_to_queries(s: &str) -> Result<Vec<Query>> {
         s,
         pos: 0,
         nothing: false,
+        joins: Vec::new(),
     };
     let l = r.list(Reader::query)?;
     r.end()?;
@@ -1252,11 +1269,12 @@ impl Reader<'_> {
             }
             2 => {
                 let jointype = self.join_type()?;
-                self.int("joinmergedcols")?;
+                let merged = self.num("joinmergedcols")?;
                 let aliasvars = self.list_field("joinaliasvars", Reader::node)?;
-                for f in ["joinleftcols", "joinrightcols", "join_using_alias"] {
-                    self.skip_field(f)?;
-                }
+                let left = self.num_list("joinleftcols")?;
+                let right = self.num_list("joinrightcols")?;
+                self.skip_field("join_using_alias")?;
+                self.joins.push((merged, left, right));
                 RteKind::Join {
                     jointype,
                     // Dropped columns are NULL entries.
@@ -1446,13 +1464,15 @@ impl Reader<'_> {
             Some("RANGETBLREF") => JoinNode::Rel(self.num("rtindex")?),
             Some("JOINEXPR") => {
                 let jointype = self.join_type()?;
-                self.boolean("isNatural")?;
+                let natural = self.boolean("isNatural")?;
                 self.expect(":larg")?;
                 let larg = self.join_node()?;
                 self.expect(":rarg")?;
                 let rarg = self.join_node()?;
-                self.skip_field("usingClause")?;
-                self.skip_field("join_using_alias")?;
+                self.expect(":usingClause")?;
+                let using = self.strings()?;
+                self.expect(":join_using_alias")?;
+                let using_alias = self.alias()?;
                 let quals = self.node_field("quals")?;
                 self.skip_field("alias")?;
                 JoinNode::Join(Box::new(JoinTree {
@@ -1461,6 +1481,12 @@ impl Reader<'_> {
                     rarg,
                     quals,
                     rtindex: self.num("rtindex")?,
+                    info: JoinInfo {
+                        using,
+                        natural,
+                        using_alias,
+                        ..Default::default()
+                    },
                 }))
             }
             _ => return Err(self.bad()),
@@ -1718,13 +1744,33 @@ impl Reader<'_> {
         self.boolean("hasGroupRTE")?;
         self.boolean("isReturn")?;
         q.cte_list = self.list_field("cteList", Reader::cte)?;
+        let outer_joins = std::mem::take(&mut self.joins);
         let rtable = self.list_field("rtable", Reader::rte)?;
+        let mut joins = std::mem::replace(&mut self.joins, outer_joins).into_iter();
+        let mut join_cols = std::collections::HashMap::new();
+        for (i, (rte, _)) in rtable.iter().enumerate() {
+            if matches!(rte.kind, RteKind::Join { .. }) {
+                join_cols.extend(joins.next().map(|c| (i + 1, c)));
+            }
+        }
         self.skip_field("rteperminfos")?;
         self.expect(":jointree")?;
         self.expect("{")?;
         self.expect("FROMEXPR")?;
         q.jointree.fromlist = self.list_field("fromlist", Reader::join_node)?;
         q.jointree.quals = self.node_field("quals")?;
+        fn fill(n: &mut JoinNode, cols: &mut std::collections::HashMap<usize, (usize, Vec<usize>, Vec<usize>)>) {
+            if let JoinNode::Join(j) = n {
+                if let Some((m, l, r)) = cols.remove(&j.rtindex) {
+                    (j.info.mergedcols, j.info.leftcols, j.info.rightcols) = (m, l, r);
+                }
+                fill(&mut j.larg, cols);
+                fill(&mut j.rarg, cols);
+            }
+        }
+        for n in &mut q.jointree.fromlist {
+            fill(n, &mut join_cols);
+        }
         self.expect("}")?;
         self.fixed("mergeActionList", "<>")?;
         self.fixed("mergeTargetRelation", "0")?;
@@ -1793,12 +1839,22 @@ pub(crate) fn level_copy(e: &Expr, d: u32) -> Expr {
 /// expressions (lower joins come first in the range table).
 fn flatten_join_vars(q: &mut Query) {
     let mut joins: Vec<Option<Vec<Expr>>> = vec![None; q.rtable.len() + 1];
+    let aliased: Vec<bool> = std::iter::once(false)
+        .chain(q.rtable.iter().map(|r| r.alias.is_some()))
+        .collect();
     let subst = |joins: &[Option<Vec<Expr>>], v: &Var, d: u32| -> Option<Expr> {
         if v.varlevelsup != d || v.varattno <= 0 {
             return None;
         }
         let j = joins.get(v.varno)?.as_ref()?;
-        Some(level_copy(j.get(v.varattno as usize - 1)?, d))
+        let mut e = level_copy(j.get(v.varattno as usize - 1)?, d);
+        // A column of an aliased join prints as `alias.col`.
+        if aliased[v.varno]
+            && let Expr::Var(x) = &mut e
+        {
+            x.varsyn = Syn(v.varno, v.varattno);
+        }
+        Some(e)
     };
     for i in 0..q.rtable.len() {
         if let RteKind::Join { aliasvars, .. } = &mut q.rtable[i].kind {

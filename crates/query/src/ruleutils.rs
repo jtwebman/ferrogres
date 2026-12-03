@@ -60,7 +60,21 @@ struct Cols {
     colnames: Vec<Option<String>>,
     /// The names to print in a column alias list.
     new_colnames: Vec<String>,
+    /// Parallel to `new_colnames`: not a column of the entry as written
+    /// (added since a view was made).
+    is_new_col: Vec<bool>,
     printaliases: bool,
+    is_join: bool,
+    /// Join entries: the input entries, and which input column (0: none)
+    /// each join column comes from.
+    leftrti: usize,
+    rightrti: usize,
+    leftattnos: Vec<usize>,
+    rightattnos: Vec<usize>,
+    /// The names chosen for USING columns of this join.
+    using_names: Vec<String>,
+    /// USING names assigned by the joins above this entry.
+    parent_using: Vec<String>,
 }
 
 /// `deparse_namespace` without the plan fields: one query level.
@@ -134,7 +148,7 @@ fn relation_ns(cat: &CatalogSnapshot, relid: Oid) -> Ns {
         cols: vec![Cols {
             new_colnames: colnames.iter().flatten().cloned().collect(),
             colnames,
-            printaliases: false,
+            ..Default::default()
         }],
         ctes: Vec::new(),
         subq: Vec::new(),
@@ -1930,6 +1944,7 @@ fn reply(r: Result<Option<String>>) -> Result<Option<Datum>> {
 
 mod field;
 mod funcdef;
+mod names;
 mod query;
 
 pub fn native(prosrc: &str) -> Option<crate::exec::funcs::Native> {
