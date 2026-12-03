@@ -216,7 +216,9 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
             };
             let oid = lookup_func_with_args(&cx, rn.rename_type, owa, false)?.unwrap();
             let p = ctx.catalog.proc(oid).unwrap();
-            check_owner(ctx, p)?;
+            // matches alter.c AlterObjectRename_internal
+            check_owner_generic(ctx, p)?;
+            crate::opcmds::check_schema_create(cx.cat, ctx, p.pronamespace)?;
             check_no_conflict(&cx, &rn.newname, &p.proargtypes, p.pronamespace)?;
             let vals = vec![("proname", name_datum(&rn.newname))];
             r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
@@ -226,8 +228,28 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 return Err(crate::analyze::not_supported("this ALTER"));
             };
             let oid = lookup_func_with_args(&cx, a.object_type, owa, false)?.unwrap();
-            check_owner(ctx, ctx.catalog.proc(oid).unwrap())?;
+            let p = ctx.catalog.proc(oid).unwrap();
             let role = role_oid(ctx, &a.newowner)?;
+            // matches src/backend/commands/alter.c AlterObjectOwner_internal
+            if role != p.proowner && !ctx.superuser {
+                check_owner_generic(ctx, p)?;
+                if !cx.cat.member_can_set_role(ctx.role, role) {
+                    let n = cx.cat.authid(role).map_or(String::new(), |r| r.rolname.clone());
+                    return Err(error!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "must be able to SET ROLE \"%s\"", n
+                    ));
+                }
+                if !cx.cat.object_aclcheck(
+                    catalog::PG_NAMESPACE_RELID,
+                    p.pronamespace,
+                    role,
+                    catalog::ACL_CREATE,
+                ) {
+                    let nsp = cx.cat.namespace(p.pronamespace).map_or("", |n| n.nspname.as_str());
+                    return Err(crate::aclchk::aclcheck_error(ObjectType::Schema, nsp));
+                }
+            }
             let vals = vec![("proowner", Some(types::Datum::from_oid(role)))];
             r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
         }
@@ -239,12 +261,20 @@ pub fn run(sql: &str, stmt: &Stmt, ctx: &QueryCtx) -> Result<UtilityResult> {
                 return Ok(r);
             };
             let p = ctx.catalog.proc(oid).unwrap();
-            check_owner(ctx, p)?;
+            // matches alter.c AlterObjectNamespace_oid / _internal
             let nsp = ctx
                 .catalog
                 .lookup_explicit_namespace(ctx.search_path, &a.newschema, false)?
                 .unwrap();
+            crate::opcmds::check_schema_create(cx.cat, ctx, nsp)?;
+            if cx.cat.temp_backend(nsp).is_some() || cx.cat.temp_backend(p.pronamespace).is_some() {
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot move objects into or out of temporary schemas"
+                ));
+            }
             if nsp != p.pronamespace {
+                check_owner_generic(ctx, p)?;
                 check_no_conflict(&cx, &p.proname, &p.proargtypes, nsp)?;
                 let vals = vec![("pronamespace", Some(types::Datum::from_oid(nsp)))];
                 r.catalog = Some(ctx.catalog.alter_proc(ctx.xact, oid, &vals)?);
@@ -336,6 +366,14 @@ fn check_owner(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
         what,
         args![&p.proname],
     ))
+}
+
+/// The owner check of alter.c's generic commands: always says "function".
+fn check_owner_generic(ctx: &QueryCtx, p: &PgProc) -> Result<()> {
+    if crate::aclchk::owns(ctx, p.proowner) {
+        return Ok(());
+    }
+    Err(crate::aclchk::not_owner_error(ObjectType::Function, &p.proname))
 }
 
 /// `IsThereFunctionInNamespace`.
