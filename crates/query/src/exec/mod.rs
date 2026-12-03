@@ -18,6 +18,7 @@ pub mod rangefuncs;
 pub mod record;
 pub(crate) mod regproc;
 pub mod seqfuncs;
+pub mod dbsizefuncs;
 mod sort;
 pub mod sqlfunc;
 pub mod sqljson;
