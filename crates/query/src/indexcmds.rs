@@ -1168,13 +1168,42 @@ fn check_unique_partition_key(
                 errors::args![ctype],
             ));
         }
-        let found = def.columns[..def.nkeyatts].iter().any(|c| {
-            c.attnum == k.attnum
-                && c.collation == k.collation
-                && cat
+        // Same notion of equality: the partition key's = against the
+        // index's (WITHOUT OVERLAPS / EXCLUDE: the column's operator).
+        let strat = if key.strategy == b'h' { 1 } else { 3 };
+        let ptkey_eqop = cat
+            .amop(k.opfamily, k.opcintype, k.opcintype, strat)
+            .map_or(0, |a| a.amopopr);
+        let con = def.constraint.as_ref();
+        let excl = con.and_then(|c| c.exclop.as_ref());
+        let period = con.is_some_and(|c| c.period);
+        let mut found = false;
+        for (j, c) in def.columns[..def.nkeyatts].iter().enumerate() {
+            if c.attnum != k.attnum || c.collation != k.collation {
+                continue;
+            }
+            let idx_eqop = match (def.unique && !period, excl) {
+                (true, _) => cat
                     .opclass(c.opclass)
-                    .is_some_and(|o| o.opcfamily == k.opfamily || key.strategy == b'h')
-        });
+                    .and_then(|o| cat.amop(o.opcfamily, o.opcintype, o.opcintype, 3))
+                    .map_or(0, |a| a.amopopr),
+                (false, Some(ex)) => ex.get(j).copied().unwrap_or(0),
+                _ => 0,
+            };
+            if idx_eqop == ptkey_eqop {
+                found = true;
+                break;
+            }
+            if excl.is_some() {
+                let att = cat.attribute(relid, k.attnum).unwrap();
+                return Err(error!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot match partition key to index on column \"%s\" using non-equal operator \"%s\"",
+                    &att.attname,
+                    cat.oper(idx_eqop).map_or(String::new(), |o| o.oprname.clone())
+                ));
+            }
+        }
         if !found {
             let rel = cat.rel(relid).unwrap();
             let att = cat.attribute(relid, k.attnum).unwrap();
