@@ -2083,6 +2083,25 @@ pub(crate) fn materializes_output(p: &Plan) -> bool {
     )
 }
 
+/// A plan proven to return no rows: a dummy rel, or a subquery whose
+/// final relation is one (`set_subquery_pathlist`), projected, sorted or
+/// limited.
+fn is_dummy_plan(p: &Plan) -> bool {
+    match p {
+        Plan::Dummy { .. } => true,
+        Plan::SubqueryScan { child, .. }
+        | Plan::Result {
+            child: Some(child), ..
+        }
+        | Plan::ProjectSet {
+            child: Some(child), ..
+        }
+        | Plan::Sort { child, .. }
+        | Plan::Limit { child, .. } => is_dummy_plan(child),
+        _ => false,
+    }
+}
+
 /// The empty stand-in for `p`, which reads `relids`.
 fn dummy(p: &Plan, relids: BTreeSet<usize>) -> Plan {
     Plan::Dummy {
