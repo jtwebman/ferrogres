@@ -23,6 +23,8 @@ pub(crate) use storage::brin::BRIN_AM_OID;
 
 // support procs (brin_internal.h, brin_inclusion.c)
 const PROCNUM_OPCINFO: i16 = 1;
+const PROCNUM_HASH: i16 = 11;
+const PROCNUM_DISTANCE: i16 = 11;
 const INCL_MERGE: i16 = 11;
 const INCL_MERGEABLE: i16 = 12;
 const INCL_CONTAINS: i16 = 13;
@@ -62,6 +64,8 @@ const RT_SUPER_EQUAL: i16 = 27;
 enum Kind {
     Minmax,
     Inclusion,
+    Bloom,
+    Multi,
 }
 
 /// One index column's opclass (`BrinOpcInfo` + its cached procs).
@@ -74,6 +78,14 @@ struct Col {
     /// The type of values given to the opclass (the indexed column's).
     input: Oid,
     coll: Oid,
+    /// The index column's type attribute (minmax-multi serializes values).
+    attr: Attr,
+    ppr: u32,
+    /// Bloom: `n_distinct_per_range`, `false_positive_rate` (0: default).
+    nd: f64,
+    fpr: f64,
+    /// Minmax-multi `values_per_range`.
+    vpr: usize,
     /// Compiled `a op b` / `proc(a, b)` calls: (proc?, left, right, num).
     calls: RefCell<HashMap<CallKey, Option<Rc<ExprState>>>>,
 }
@@ -143,6 +155,8 @@ pub(crate) fn brin_index(
         let kind = match p.prosrc.as_str() {
             "brin_minmax_opcinfo" => Kind::Minmax,
             "brin_inclusion_opcinfo" => Kind::Inclusion,
+            "brin_bloom_opcinfo" => Kind::Bloom,
+            "brin_minmax_multi_opcinfo" => Kind::Multi,
             _ => return Err(unsupported(&o.opcname)),
         };
         let a = atts.get(i).ok_or_else(|| unsupported(&o.opcname))?;
@@ -155,9 +169,20 @@ pub(crate) fn brin_index(
         };
         let attr = a.attr();
         let b = catalog::record::attr_of_type(cat, types::typoid::BOOL);
+        let summary = |t| vec![catalog::record::attr_of_type(cat, t)];
+        let opt = |n: &str| {
+            let pre = format!("{n}=");
+            (a.attoptions.iter().flatten())
+                .find_map(|o| o.strip_prefix(&pre)?.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        let ppr = pages_per_range(rel.reloptions.as_ref());
+        let col_attr = attr.clone();
         stored.push(match kind {
             Kind::Minmax => vec![attr.clone(), attr],
             Kind::Inclusion => vec![attr, b.clone(), b],
+            Kind::Bloom => summary(types::typoid::PG_BRIN_BLOOM_SUMMARY),
+            Kind::Multi => summary(types::typoid::PG_BRIN_MINMAX_MULTI_SUMMARY),
         });
         cols.push(Col {
             kind,
@@ -166,6 +191,20 @@ pub(crate) fn brin_index(
             typ: a.atttypid,
             input,
             coll: ind.indcollation.get(i).copied().unwrap_or(0),
+            attr: col_attr,
+            ppr,
+            nd: match opt("n_distinct_per_range") {
+                v if v != 0.0 => v,
+                _ => types::brin::BLOOM_DEFAULT_NDISTINCT,
+            },
+            fpr: match opt("false_positive_rate") {
+                v if v != 0.0 => v,
+                _ => types::brin::BLOOM_DEFAULT_FPR,
+            },
+            vpr: match opt("values_per_range") {
+                v if v != 0.0 => v as usize,
+                _ => 32,
+            },
             calls: RefCell::default(),
         });
     }
@@ -316,6 +355,24 @@ impl Col {
             .map(|v| v.is_some_and(|d| d.as_bool())))
     }
 
+    /// The bloom opclass's hash of `v` (support proc 11).
+    fn hash(&self, cx: &ExecCx, v: &Datum) -> Result<u32> {
+        match self.proc(cx, PROCNUM_HASH, &[v])? {
+            Some(Some(d)) => Ok(d.as_i32() as u32),
+            _ => Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "invalid opclass definition"
+            )),
+        }
+    }
+
+    /// The summary of a minmax-multi column, read back from its tuple.
+    fn read_ranges(&self, col: &Values) -> (types::brin::Ranges, u32) {
+        let b = col.values[0].as_bytes();
+        let stored_max = i32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        types::brin::range_deserialize(stored_max, b, self.attr.len, self.attr.byval)
+    }
+
     /// The opclass's `add_value`.
     fn add_value(&self, cx: &ExecCx, col: &mut Values, v: &Datum) -> Result<bool> {
         match self.kind {
@@ -336,6 +393,39 @@ impl Col {
                     updated = true;
                 }
                 Ok(updated)
+            }
+            // brin_bloom_add_value
+            Kind::Bloom => {
+                let mut updated = false;
+                if col.allnulls {
+                    let nd = types::brin::bloom_ndistinct(self.nd, self.ppr);
+                    col.values = vec![Datum::from_bytes(types::brin::bloom_init(nd, self.fpr)?)];
+                    col.allnulls = false;
+                    updated = true;
+                }
+                let h = self.hash(cx, v)?;
+                let mut f = col.values[0].as_bytes().to_vec();
+                if types::brin::bloom_add(&mut f, h) {
+                    col.values[0] = Datum::from_bytes(f);
+                    updated = true;
+                }
+                Ok(updated)
+            }
+            // brin_minmax_multi_add_value
+            Kind::Multi => {
+                let mut modified = false;
+                if col.allnulls {
+                    col.mem = Some(crate::brinmulti::new_ranges(self.vpr, self.ppr));
+                    col.allnulls = false;
+                    modified = true;
+                } else if col.mem.is_none() {
+                    let (mut r, _) = self.read_ranges(col);
+                    r.maxvalues = crate::brinmulti::buffer_size(r.maxvalues, self.ppr);
+                    col.mem = Some(r);
+                }
+                let ops = ColOps { col: self, cx };
+                modified |= crate::brinmulti::add_value(&ops, col.mem.as_mut().unwrap(), v)?;
+                Ok(modified)
             }
             // brin_inclusion_add_value
             Kind::Inclusion => {
@@ -399,6 +489,18 @@ impl Col {
                     "invalid strategy number %d", strategy as i32
                 )),
             },
+            // brin_bloom_consistent (one key)
+            Kind::Bloom => match strategy {
+                1 => Ok(types::brin::bloom_contains(
+                    v[0].as_bytes(),
+                    self.hash(cx, q)?,
+                )),
+                _ => Err(error!(
+                    sqlstate::INTERNAL_ERROR,
+                    "invalid strategy number %d", strategy as i32
+                )),
+            },
+            Kind::Multi => unreachable!("minmax-multi checks all keys at once"),
             // brin_inclusion_consistent
             Kind::Inclusion => {
                 if v[1].as_bool() {
@@ -448,6 +550,26 @@ impl Col {
                     a.values[1] = b.values[1].clone();
                 }
             }
+            // brin_bloom_union
+            Kind::Bloom => {
+                let mut f = a.values[0].as_bytes().to_vec();
+                types::brin::bloom_union(&mut f, b.values[0].as_bytes());
+                a.values[0] = Datum::from_bytes(f);
+            }
+            // brin_minmax_multi_union
+            Kind::Multi => {
+                let (mut ra, typid) = self.read_ranges(a);
+                let (rb, _) = self.read_ranges(b);
+                let ops = ColOps { col: self, cx };
+                crate::brinmulti::union(&ops, &mut ra, &rb)?;
+                a.values[0] = Datum::from_bytes(types::brin::range_serialize(
+                    &ra,
+                    typid,
+                    self.attr.len,
+                    self.attr.byval,
+                ));
+                a.mem = None;
+            }
             // brin_inclusion_union
             Kind::Inclusion => {
                 if !a.values[2].as_bool() && b.values[2].as_bool() {
@@ -480,12 +602,76 @@ impl Col {
     }
 }
 
+/// The column's operators for minmax-multi's range buffer.
+struct ColOps<'a> {
+    col: &'a Col,
+    cx: &'a ExecCx<'a>,
+}
+
+impl crate::brinmulti::Ops for ColOps<'_> {
+    fn lt(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        self.col.op(self.cx, self.col.typ, BT_LT, a, b)
+    }
+    fn gt(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        self.col.op(self.cx, self.col.typ, BT_GT, a, b)
+    }
+    fn eq(&self, a: &Datum, b: &Datum) -> Result<bool> {
+        self.col.op(self.cx, self.col.typ, BT_EQ, a, b)
+    }
+    fn dist(&self, a: &Datum, b: &Datum) -> Result<f64> {
+        match self.col.proc(self.cx, PROCNUM_DISTANCE, &[a, b])? {
+            Some(Some(d)) => Ok(d.as_f64()),
+            _ => Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "invalid opclass definition"
+            )),
+        }
+    }
+}
+
+impl Col {
+    /// The opclass's `consistent` for all of a column's keys (strategy,
+    /// subtype, argument): minmax-multi needs them at once.
+    fn consistent_all(
+        &self,
+        cx: &ExecCx,
+        col: &Values,
+        keys: &[(i16, Oid, &Datum)],
+    ) -> Result<bool> {
+        if self.kind == Kind::Multi {
+            let (r, _) = self.read_ranges(col);
+            return crate::brinmulti::consistent(&r, keys, &mut |s, sub, a, b| {
+                self.op(cx, sub, s, a, b)
+            });
+        }
+        for &(s, sub, q) in keys {
+            if !self.consistent(cx, col, s, sub, q)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl BrinDesc {
     pub fn natts(&self) -> usize {
         self.cols.len()
     }
 
-    fn form(&self, cx: &ExecCx, blk: u32, mt: &MemTuple) -> Result<Vec<u8>> {
+    fn form(&self, cx: &ExecCx, blk: u32, mt: &mut MemTuple) -> Result<Vec<u8>> {
+        // bv_serialize
+        for (col, c) in self.cols.iter().zip(&mut mt.cols) {
+            if let (Kind::Multi, Some(r), false) = (col.kind, c.mem.as_mut(), c.allnulls) {
+                let ops = ColOps { col, cx };
+                c.values = vec![crate::brinmulti::serialize(
+                    &ops,
+                    r,
+                    col.typ,
+                    col.attr.len,
+                    col.attr.byval,
+                )?];
+            }
+        }
         brin::form_tuple(&self.stored, blk, mt, cx.xact.default_toast_compression())
     }
 
@@ -561,14 +747,14 @@ impl BrinDesc {
         let mut n = 0.0;
         for (tid, values) in rows {
             while tid.0 > cur + (ppr - 1) {
-                brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mt)?)?;
+                brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mut mt)?)?;
                 n += 1.0;
                 cur += ppr;
                 mt = MemTuple::new(self.natts());
             }
             self.add_values(cx, &mut mt, &values)?;
         }
-        brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mt)?)?;
+        brin::insert_tuple(x, &self.ix, cur, &self.form(cx, cur, &mut mt)?)?;
         n += 1.0;
         // brin_fill_empty_ranges
         let last = if nblocks > 0 {
@@ -576,7 +762,7 @@ impl BrinDesc {
         } else {
             0
         };
-        let empty = self.form(cx, 0, &MemTuple::new(self.natts()))?;
+        let empty = self.form(cx, 0, &mut MemTuple::new(self.natts()))?;
         let mut blk = cur as u64 + ppr as u64;
         while blk < last as u64 + ppr as u64 {
             let mut t = empty.clone();
@@ -601,7 +787,7 @@ impl BrinDesc {
             if !self.add_values(cx, &mut mt, values)? {
                 return Ok(());
             }
-            let new = self.form(cx, heap_blk, &mt)?;
+            let new = self.form(cx, heap_blk, &mut mt)?;
             if brin::update_tuple(cx.xact, &self.ix, heap_blk, at, &t, &new)? {
                 return Ok(());
             }
@@ -659,7 +845,7 @@ impl BrinDesc {
             self.add_values(cx, &mut mt, v)?;
         }
         loop {
-            let new = self.form(cx, blk, &mt)?;
+            let new = self.form(cx, blk, &mut mt)?;
             if brin::update_tuple(x, &self.ix, blk, at, &ph, &new)? {
                 return Ok(());
             }
@@ -747,10 +933,8 @@ impl BrinDesc {
             if bval.allnulls {
                 return Ok(false);
             }
-            for (strategy, subtype, arg) in ops {
-                if !col.consistent(cx, bval, strategy, subtype, arg)? {
-                    return Ok(false);
-                }
+            if !col.consistent_all(cx, bval, &ops)? {
+                return Ok(false);
             }
         }
         Ok(true)
