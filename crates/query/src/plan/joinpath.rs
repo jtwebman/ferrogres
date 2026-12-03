@@ -2766,8 +2766,8 @@ impl Planner<'_, '_> {
             info.ecs.push(ec);
         }
         let joinclauses: Vec<usize> = inner.into_iter().chain(on).collect();
-        // query_pathkeys: a plain SELECT's ORDER BY (no LIMIT: no
-        // fractional costs here)
+        // query_pathkeys: a plain SELECT's ORDER BY (with LIMIT too: a
+        // presorted path cheaper in total is cheaper for any fraction)
         let q = self.q;
         let order = if q.command_type == CmdType::Select
             && !q.has_aggs
@@ -2775,8 +2775,6 @@ impl Planner<'_, '_> {
             && q.having_qual.is_none()
             && !q.has_window_funcs
             && q.distinct_clause.is_empty()
-            && q.limit_count.is_none()
-            && q.limit_offset.is_none()
             && !q.target_list.iter().any(|t| super::has_srf(&t.expr))
         {
             super::indxpath::sort_pathkeys(cat, &q.target_list, &q.sort_clause, &[])
