@@ -494,12 +494,10 @@ pub(crate) fn multi_delete(p: &mut [u8], offs: &[u16]) {
         }
     }
     p[12..14].copy_from_slice(&((page::HEADER_SIZE + 4 * kept.len()) as u16).to_le_bytes());
-    // compactify_tuples: the tuples packed against pd_special, the one
-    // highest on the page staying highest
-    let mut by_pos = kept.clone();
-    by_pos.sort_by_key(|a| std::cmp::Reverse(a.1.off));
+    // compactify_tuples: the tuples packed down from pd_special in line
+    // pointer order (free space keeps its old bytes)
     let mut upper = special;
-    for (n, id) in by_pos {
+    for (n, id) in kept {
         let len = (id.len as usize).next_multiple_of(8);
         upper -= len;
         p[upper..upper + len].copy_from_slice(&old[id.off as usize..id.off as usize + len]);
@@ -593,6 +591,14 @@ impl Rel<'_> {
         if !page::is_new(&dst[..]) {
             crate::xlog::set_page_lsn(&mut dst[..], lsn);
         }
+        Ok(())
+    }
+
+    /// Put a page initialized from scratch (`_hash_pageinit`: `pd_lsn` 0,
+    /// so a record not marking it `WILL_INIT` carries its image).
+    pub fn put_new(&mut self, blk: u32, p: &[u8]) -> Result<()> {
+        let dst = (self.pool).page(&self.c.smgr, self.c.checksums(), self.loc, self.fork, blk)?;
+        dst.copy_from_slice(p);
         Ok(())
     }
 

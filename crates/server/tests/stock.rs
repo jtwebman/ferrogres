@@ -2548,6 +2548,79 @@ fn hash_index() {
     }
 }
 
+/// P4-3: hash index files are stock's. `sql/hash_oracle.sql` (builds,
+/// splits, overflow pages, VACUUM) on stock and on ferrogres; stock opens
+/// our folder and sees the same index pages (`pageinspect`: all bytes but
+/// LSN and checksum) and scan results as in its own. Then ferrogres opens
+/// stock's folder and both write more (`sql/hash_oracle_more.sql`) into the
+/// other's indexes: the same scan results, and stock then sees the same
+/// pages in both folders but for heap TIDs (stock's VACUUM left free heap
+/// space that its inserts reuse).
+#[test]
+fn hash_index_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "hash_oracle.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let check = |s: &Server| -> String {
+        // (stock warns, with context, about catalog indexes it uses)
+        s.psql(&["-c", "create extension if not exists pageinspect"]);
+        (s.psql(&["-q", "-f", "hash_oracle_check.sql"]).lines())
+            .filter(|l| !l.contains("despite IgnoreSystemIndexes"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    stock_on_our_folder(&bin, &mut ours);
+    let (want, got) = (check(&stock), check(&ours));
+    assert!(
+        want.contains("overflow") && !want.contains("ERROR"),
+        "{want}"
+    );
+    assert!(want == got, "{}", first_diff(&want, &got));
+    let raw = |s: &Server| s.psql(&["-f", "hash_oracle_raw.sql"]);
+    let (want, got) = (raw(&stock), raw(&ours));
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // ferrogres on stock's folder, stock on ours
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !stock.psql(&["-c", "select 1"]).contains("(1 row)") {
+        assert!(
+            Instant::now() < deadline,
+            "ferrogres did not finish starting"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "hash_oracle_more.sql"]);
+        assert!(!out.contains("ERROR"), "{out}");
+    }
+    let rows = [
+        "-c",
+        "set enable_seqscan = off",
+        "-c",
+        "set enable_bitmapscan = off",
+        "-c",
+        "select count(*), sum(id) from hx where k = 7",
+        "-c",
+        "select id from hx where k = 3000 or k = 29999",
+        "-c",
+        "select count(*) from hy where t = md5('44444')",
+    ];
+    let (want, got) = (ours.psql(&rows), stock.psql(&rows));
+    assert!(!got.contains("ERROR"), "{got}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut stock);
+    start_stock_on(&bin, &stock);
+    let (want, got) = (check(&ours), check(&stock));
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// `sql/exclude.sql` (P4-2: EXCLUDE USING gist and WITHOUT OVERLAPS
 /// constraints: catalog rows, deparsing, checks, errors) through
 /// `difftest`: zero differences.
@@ -4466,6 +4539,99 @@ fn wal_records_match_stock() {
     assert!(dumps[1].contains("Sequence"), "{}", dumps[1]);
     assert!(dumps[1].contains(" LOCK\n"), "{}", dumps[1]);
     assert!(dumps[1].contains("CREATE_ID"), "{}", dumps[1]);
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P4-3: the hash index records (and the bucket pages' `FPI`s) a build,
+/// inserts with splits and overflow pages, VACUUM of an aborted insert
+/// and an unlogged index's init fork write, as `pg_waldump` shows them
+/// (rmgr, lengths, record type), are stock's. Other rmgrs are left out:
+/// stock's VACUUM also prunes the heap.
+#[test]
+fn hash_wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table h (a int, b text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into h select g, md5(g::text) from generate_series(1, 1000) g",
+        "-c",
+        "create unlogged table hu (a int)",
+    ];
+    let work = [
+        "-c",
+        "create index h_a on h using hash (a)",
+        "-c",
+        "insert into h select g, 'x' from generate_series(1001, 4000) g",
+        "-c",
+        "insert into h select 7, 'y' from generate_series(1, 600) g",
+        "-c",
+        "begin; insert into h select 8, 'z' from generate_series(1, 700) g; rollback",
+        "-c",
+        "vacuum (index_cleanup on) h",
+        "-c",
+        "insert into h select 9, 'w' from generate_series(1, 100) g",
+        "-c",
+        "create index hu_a on hu using hash (a)",
+        "-c",
+        "insert into hu select generate_series(1, 10)",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let wd = waldump(&bin, &data, &start);
+        std::fs::write(format!("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/wd_{is_stock}.txt"), &wd).ok();
+        let records: String = (wd.lines())
+            .filter_map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                // ponytail: VACUUM's heap truncation logs FSM/VM page images
+                // (FreeSpaceMapPrepareTruncateRel, visibilitymap_prepare_truncate)
+                // that we don't yet; not hash records, so left out here.
+                let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
+                (rmgr == "Hash" || (kind == "FPI" && !fsm_vm))
+                    .then(|| format!("{rmgr} {lens} {kind}\n"))
+            })
+            .collect();
+        dumps.push(records);
+    }
+    for kind in [
+        "INIT_META_PAGE",
+        "INIT_BITMAP_PAGE",
+        "INSERT",
+        "ADD_OVFL_PAGE",
+        "SPLIT_ALLOCATE_PAGE",
+        "SPLIT_PAGE",
+        "SPLIT_COMPLETE",
+        "SPLIT_CLEANUP",
+        "DELETE",
+        "UPDATE_META_PAGE",
+    ] {
+        assert!(
+            dumps[0].contains(&format!(" {kind}\n")),
+            "stock has no {kind}:\n{}",
+            dumps[0]
+        );
+    }
+    std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_stock.txt", &dumps[0]).ok();
+    std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_ours.txt", &dumps[1]).ok();
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 

@@ -1280,6 +1280,8 @@ impl CatalogSnapshot {
                 storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
             }
         } else if index && rel.relam == storage::hash::HASH_AM_OID {
+            // ponytail: 2 buckets; stock reindexes with estimate_rel_size (10
+            // pages x density) buckets. Size from the estimate if layouts must match.
             let ix = self.hash_index(relid, new);
             storage::hash::insert::build_empty(x, &ix, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {

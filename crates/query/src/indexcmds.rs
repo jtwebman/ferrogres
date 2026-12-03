@@ -835,6 +835,12 @@ pub(crate) fn define_index_with(
                 o.opckeytype
             }
         });
+        // amkeytype: hash index tuples hold an int4 hash code
+        let keytype = if keytype == 0 && hash && i < nkey {
+            types::typoid::INT4
+        } else {
+            keytype
+        };
         if keytype != 0
             && keytype != col.typid
             && let Some(kt) = cat.typ(keytype)

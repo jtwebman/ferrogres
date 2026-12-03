@@ -346,7 +346,7 @@ fn freeovflpage(
     if mod_wbuf {
         r.put(wblk, &wp[..])?;
     }
-    r.put(ovflblk, &op[..])?;
+    r.put_new(ovflblk, &op[..])?;
     if let Some(p) = &prevp {
         r.put(prevblk, &p[..])?;
     }
