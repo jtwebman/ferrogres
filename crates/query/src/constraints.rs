@@ -1166,6 +1166,9 @@ pub(crate) fn validate_constraint(
         let pk = con.confrelid;
         return crate::fkeys::validate_rec(ctx, cat, &con, pk);
     }
+    if con.contype == b'n' {
+        return validate_not_null(ctx, cat, relid, &con, (recurse, recursing));
+    }
     if con.contype != b'c' {
         return Err(not_supported(
             "VALIDATE CONSTRAINT of this type of constraint",
@@ -1190,6 +1193,49 @@ pub(crate) fn validate_constraint(
     if cat.rel(relid).is_some_and(|r| r.relkind != b'f') {
         verify_checks(&cat, ctx, relid, &[(name.to_string(), expr)])?;
     }
+    let next = cat.validate_constraint(ctx.xact, con.oid)?;
+    ctx.xact.command_counter_increment()?;
+    Ok(next)
+}
+
+/// VALIDATE CONSTRAINT of a not-null constraint: the children's first
+/// (found by column name), then a scan of this table's rows.
+// matches commands/tablecmds.c QueueNNConstraintValidation
+fn validate_not_null(
+    ctx: &QueryCtx,
+    mut cat: CatalogSnapshot,
+    relid: Oid,
+    con: &catalog::PgConstraint,
+    (recurse, recursing): (bool, bool),
+) -> Result<CatalogSnapshot> {
+    let attnum = (con.conkey.as_deref())
+        .and_then(|k| k.first())
+        .copied()
+        .unwrap_or(0);
+    let colname = (cat.attribute(relid, attnum))
+        .map(|a| a.attname.clone())
+        .unwrap_or_default();
+    if !recursing && !con.connoinherit {
+        for child in cat.find_all_inheritors(relid) {
+            if child == relid {
+                continue;
+            }
+            if !recurse {
+                return Err(error!(
+                    sqlstate::INVALID_TABLE_DEFINITION,
+                    "constraint must be validated on child tables too"
+                ));
+            }
+            let cc = (cat.attribute_by_name(child, &colname))
+                .and_then(|a| cat.not_null_constraint(child, a.attnum))
+                .filter(|c| !c.convalidated)
+                .map(|c| c.conname.clone());
+            if let Some(n) = cc {
+                cat = validate_constraint(ctx, &cat, child, &n, (false, true))?;
+            }
+        }
+    }
+    crate::tablecmds::verify_column_not_null(&cat, ctx, relid, attnum)?;
     let next = cat.validate_constraint(ctx.xact, con.oid)?;
     ctx.xact.command_counter_increment()?;
     Ok(next)

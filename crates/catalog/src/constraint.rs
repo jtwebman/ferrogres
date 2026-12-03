@@ -552,10 +552,15 @@ impl CatalogSnapshot {
 
     /// VALIDATE CONSTRAINT's catalog part (`convalidated`).
     pub fn validate_constraint(&self, x: &Transaction, con: Oid) -> Result<CatalogSnapshot> {
+        self.set_convalidated(x, con, true)
+    }
+
+    /// Set `convalidated` (false: a NOT VALID not-null constraint).
+    pub fn set_convalidated(&self, x: &Transaction, con: Oid, v: bool) -> Result<CatalogSnapshot> {
         let new = self.update::<PgConstraint>(
             x,
             |c| c.oid == con,
-            |_, e| e.set("convalidated", boolean(true)),
+            |_, e| e.set("convalidated", boolean(v)),
         )?;
         let mut rows = self.rows.clone();
         swap_in(&mut rows.constraint, new, |r| r.oid);

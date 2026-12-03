@@ -15,3 +15,5 @@ select count(*) as checked from pg_index
 \d+ ex1
 \d+ pk1c
 \d+ nn5c
+insert into nnv5 values (null);
+\d+ nnv5

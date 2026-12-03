@@ -759,6 +759,14 @@ pub(crate) fn merge_into_existing(cat: &CatalogSnapshot, child: Oid, parent: Oid
                 &c.relname
             ));
         }
+        if pc.convalidated && !cc.convalidated {
+            return Err(error!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "constraint \"%s\" conflicts with NOT VALID constraint on child table \"%s\"",
+                &cc.conname,
+                &c.relname
+            ));
+        }
     }
     Ok(())
 }
