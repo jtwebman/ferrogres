@@ -69,4 +69,15 @@ create index t3_a on t3 (a);
 alter table t3 alter column b type varchar(30);
 truncate t3;
 drop index t3_a;
+-- DML on system catalogs: index entries, and the session sees it
+update pg_class set reltuples = 10 where relname = 't3';
+select relname, reltuples from pg_class where relname = 't3';
+update pg_class set reloptions = '{fillfactor=13,illegal_option=4}' where oid = 't3'::regclass;
+alter table t3 reset (illegal_option);
+select reloptions from pg_class where oid = 't3'::regclass;
+begin;
+update pg_attribute set attoptions = null where attrelid = 't3'::regclass;
+delete from pg_description where objoid = 't1'::regclass and objsubid = 1;
+rollback;
+select col_description('t1'::regclass, 1);
 reset search_path;

@@ -43,10 +43,19 @@ pub(crate) fn check_writable(rel: &PgClass) -> Result<()> {
     if rel.relkind != b'r' {
         return Err(cannot_write(rel, "relations other than plain tables"));
     }
-    // Catalog indexes aren't kept up to date by our DDL yet (P2-4b), so
-    // don't start writing entries into them from DML either.
-    if rel.relhasindex && rel.oid < storage::xact::FIRST_NORMAL_OBJECT_ID {
-        return Err(cannot_write(rel, "indexes"));
+    Ok(())
+}
+
+/// After DML on a system catalog, the session's next commands see the
+/// change (the catalog invalidation `CommandCounterIncrement` sends).
+pub(crate) fn catalog_written(cx: &ExecCx, relid: storage::Oid) -> Result<()> {
+    if relid >= storage::xact::FIRST_NORMAL_OBJECT_ID {
+        return Ok(());
+    }
+    if let Some(env) = cx.io.env
+        && let Some(new) = cx.io.cat.reread(cx.xact, relid)?
+    {
+        env.session.set_catalog(std::sync::Arc::new(new));
     }
     Ok(())
 }
@@ -1069,6 +1078,14 @@ pub(crate) fn run_into(
     plan: &Plan,
     after: &mut AfterQueue,
 ) -> Result<(u64, Vec<Row>)> {
+    let out = run_rows(cx, plan, after)?;
+    if let Plan::ModifyTable { relid, .. } = plan {
+        catalog_written(cx, *relid)?;
+    }
+    Ok(out)
+}
+
+fn run_rows(cx: &ExecCx, plan: &Plan, after: &mut AfterQueue) -> Result<(u64, Vec<Row>)> {
     let Plan::ModifyTable {
         operation,
         relid,
