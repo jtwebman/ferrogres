@@ -1383,19 +1383,26 @@ fn infer_arbiter_indexes(
         return Ok(Vec::new());
     }
     // The index expressions' Vars are those of table 1.
+    fn table_one(e: &mut Expr) {
+        if let Expr::Var(v) = e {
+            v.varno = 1;
+        }
+        for c in e.children_mut() {
+            table_one(c);
+        }
+    }
     fn as_table_one(e: &Expr) -> String {
         let mut e = e.clone();
-        fn go(e: &mut Expr) {
-            if let Expr::Var(v) = e {
-                v.varno = 1;
-            }
-            for c in e.children_mut() {
-                go(c);
-            }
-        }
-        go(&mut e);
+        table_one(&mut e);
         node_to_string(&e)
     }
+    // RelationGetIndexExpressions / RelationGetIndexPredicate:
+    // eval_const_expressions, as the ON CONFLICT clause had
+    let folded = |mut e: Expr| {
+        fold_consts(cat, &mut e);
+        table_one(&mut e);
+        e
+    };
     let mut infer_attrs: Vec<i16> = Vec::new();
     let mut infer_exprs: Vec<String> = Vec::new();
     for el in &oc.arbiter_elems {
@@ -1430,8 +1437,9 @@ fn infer_arbiter_indexes(
     let mut results: Vec<storage::Oid> = Vec::new();
     let mut indexes: Vec<&catalog::PgIndex> = cat.indexes_of(relid).collect();
     indexes.sort_by_key(|i| i.indexrelid);
+    let partitioned = cat.rel(relid).is_some_and(|r| r.relkind == b'p');
     for ind in indexes {
-        if !ind.indisready {
+        if !ind.indisready || (partitioned && !ind.indisvalid) {
             continue;
         }
         if let Some(ci) = from_constraint {
@@ -1455,7 +1463,10 @@ fn infer_arbiter_indexes(
             continue;
         }
         let idx_exprs: Vec<Expr> = match &ind.indexprs {
-            Some(s) => crate::nodes::read::string_to_list(s)?,
+            Some(s) => crate::nodes::read::string_to_list(s)?
+                .into_iter()
+                .map(folded)
+                .collect(),
             None => Vec::new(),
         };
         let mut next_expr = idx_exprs.iter();
@@ -1531,25 +1542,24 @@ fn infer_arbiter_indexes(
             continue;
         }
         // partial index: its predicate must be implied by the WHERE of the
-        // ON CONFLICT (predicate_implied_by, here: each conjunct of the
-        // predicate is one of the WHERE's)
-        match (&ind.indpred, &oc.arbiter_where) {
-            (None, _) => {}
-            (Some(p), Some(w)) => {
-                let mut have = Vec::new();
-                conjuncts(w.clone(), &mut have);
-                let have: Vec<String> = have.iter().map(as_table_one).collect();
-                let mut need = Vec::new();
-                conjuncts(crate::nodes::read::string_to_node(p)?, &mut need);
-                if need.iter().any(|n| !have.contains(&as_table_one(n))) {
-                    continue;
-                }
+        // ON CONFLICT (predicate_implied_by)
+        if let Some(p) = &ind.indpred {
+            let mut have = Vec::new();
+            if let Some(w) = &oc.arbiter_where {
+                conjuncts(folded(w.clone()), &mut have);
             }
-            (Some(_), None) => continue,
+            let mut need = Vec::new();
+            conjuncts(folded(crate::nodes::read::string_to_node(p)?), &mut need);
+            if !indxpath::implied_by_list(cat, &need, &have) {
+                continue;
+            }
         }
         results.push(ind.indexrelid);
     }
-    if results.is_empty() {
+    let valid = results
+        .iter()
+        .any(|&o| cat.index(o).is_some_and(|i| i.indisvalid));
+    if !valid {
         return Err(error!(
             sqlstate::INVALID_COLUMN_REFERENCE,
             "there is no unique or exclusion constraint matching the ON CONFLICT specification"

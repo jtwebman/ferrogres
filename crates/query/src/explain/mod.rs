@@ -2543,7 +2543,10 @@ impl<'a> Estimator<'a> {
                 v.extend(offset.iter().chain(count).map(|e| (e, p, lvl)));
             }
             Plan::ModifyTable {
-                returning, wcos, ..
+                returning,
+                wcos,
+                on_conflict,
+                ..
             } => {
                 v.extend(
                     wcos.iter()
@@ -2551,6 +2554,11 @@ impl<'a> Estimator<'a> {
                         .map(|e| (e, p, lvl)),
                 );
                 own(returning, &mut v);
+                // onConflictSet / onConflictWhere
+                if let Some(oc) = on_conflict {
+                    v.extend(oc.set.iter().map(|(_, e)| (e, p, lvl)));
+                    v.extend(oc.where_clause.iter().map(|e| (e, p, lvl)));
+                }
             }
             _ => {}
         }
