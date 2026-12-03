@@ -791,7 +791,14 @@ fn restrict(
         let fk_period = att(cat, fk_rel, i.fk[n - 1]);
         sql.push_str(" AND NOT coalesce(");
         let mut inter = String::from("(");
-        qual(cat, &mut inter, "", (&qname(&fk_period.0), fk_period.1), intersect, (&p, pk_period.1));
+        qual(
+            cat,
+            &mut inter,
+            "",
+            (&qname(&fk_period.0), fk_period.1),
+            intersect,
+            (&p, pk_period.1),
+        );
         inter.push(')');
         let mut repl = format!(
             "(SELECT pg_catalog.range_agg(r) FROM (SELECT y.{} r FROM {}{} y",
@@ -802,10 +809,24 @@ fn restrict(
         for k in 0..n {
             let (pname, pt) = att(cat, pk_rel, i.pk[k]);
             let sep = if k == 0 { "WHERE" } else { "AND" };
-            qual(cat, &mut repl, sep, (&format!("${}", k + 1), pt), i.pp[k], (&qname(&pname), pt));
+            qual(
+                cat,
+                &mut repl,
+                sep,
+                (&format!("${}", k + 1), pt),
+                i.pp[k],
+                (&qname(&pname), pt),
+            );
         }
         repl.push_str(" FOR KEY SHARE OF y) y2)");
-        qual(cat, &mut sql, "", (&inter, fk_period.1), agged, (&repl, ANYMULTIRANGE));
+        qual(
+            cat,
+            &mut sql,
+            "",
+            (&inter, fk_period.1),
+            agged,
+            (&repl, ANYMULTIRANGE),
+        );
         sql.push_str(", false)");
     }
     sql.push_str(" FOR KEY SHARE OF x");

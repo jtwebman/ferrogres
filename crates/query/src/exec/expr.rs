@@ -863,7 +863,10 @@ fn domain_check_folded(
             }
             Expr::Const(_) => {}
             _ => {
-                let t = io.cat.typ(typ).map_or(typ.to_string(), |t| t.typname.clone());
+                let t = io
+                    .cat
+                    .typ(typ)
+                    .map_or(typ.to_string(), |t| t.typname.clone());
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "input of type %s is not supported yet", t

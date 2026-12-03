@@ -1200,7 +1200,8 @@ fn check_unique_partition_key(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "cannot match partition key to index on column \"%s\" using non-equal operator \"%s\"",
                     &att.attname,
-                    cat.oper(idx_eqop).map_or(String::new(), |o| o.oprname.clone())
+                    cat.oper(idx_eqop)
+                        .map_or(String::new(), |o| o.oprname.clone())
                 ));
             }
         }

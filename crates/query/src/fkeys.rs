@@ -221,7 +221,11 @@ pub(crate) fn find_period_opers(cat: &CatalogSnapshot, opclass: Oid) -> Result<(
                 error!(
                     sqlstate::UNDEFINED_OBJECT,
                     "could not identify a contained-by operator for type %s",
-                    if t == ANYRANGE { "anyrange" } else { "anymultirange" }
+                    if t == ANYRANGE {
+                        "anyrange"
+                    } else {
+                        "anymultirange"
+                    }
                 )
             })
     };
@@ -437,7 +441,10 @@ pub(crate) fn add_foreign_key(
     }
     // Some actions are unsupported for foreign keys using PERIOD.
     if c.fk_with_period {
-        for (a, what) in [(c.fk_upd_action, "ON UPDATE"), (c.fk_del_action, "ON DELETE")] {
+        for (a, what) in [
+            (c.fk_upd_action, "ON UPDATE"),
+            (c.fk_del_action, "ON DELETE"),
+        ] {
             if matches!(a, b'r' | b'c' | b'n' | b'd') {
                 return Err(error!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -467,8 +474,12 @@ pub(crate) fn add_foreign_key(
         let for_overlaps = with_period && i == pks.len() - 1;
         let strategy = translate_cmptype(cat, opc.opcmethod, fam, if for_overlaps { 7 } else { 3 });
         if strategy == 0 {
-            let am = cat.am(opc.opcmethod).map_or(String::new(), |a| a.amname.clone());
-            let famname = cat.opfamily(fam).map_or(String::new(), |f| f.opfname.clone());
+            let am = cat
+                .am(opc.opcmethod)
+                .map_or(String::new(), |a| a.amname.clone());
+            let famname = cat
+                .opfamily(fam)
+                .map_or(String::new(), |f| f.opfname.clone());
             return Err(match for_overlaps {
                 true => error!(
                     sqlstate::UNDEFINED_OBJECT,
