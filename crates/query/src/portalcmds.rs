@@ -51,6 +51,8 @@ pub struct Portal {
     /// one past the last after running off the end.
     cur: usize,
     cur_tid: CurTid,
+    /// The rows FOR UPDATE/SHARE locked for the current row.
+    cur_locked: Vec<(Oid, Tid)>,
     at_start: bool,
     at_end: bool,
     /// `portalPos`.
@@ -97,6 +99,7 @@ impl Portal {
             skip: 0,
             cur: 0,
             cur_tid: None,
+            cur_locked: Vec::new(),
             at_start: true,
             at_end: false,
             pos: 0,
@@ -170,6 +173,7 @@ impl Portal {
         };
         let t = self.node.as_ref().and_then(Node::current_tid);
         self.cur_tid = t;
+        self.cur_locked = self.node.as_ref().map_or_else(Vec::new, Node::locked_tids);
         if self.scroll() {
             self.store.push_back((r.clone(), t));
         } else {
@@ -476,6 +480,18 @@ pub(crate) fn supports_backward(p: &crate::nodes::Plan) -> bool {
 /// `PerformCursorOpen` (with `transformDeclareCursorStmt`'s checks). The
 /// caller checked the transaction block (`RequireTransactionBlock`).
 pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<UtilityResult> {
+    declare_with(sql, d, ctx, None, Vec::new())
+}
+
+/// DECLARE CURSOR in a function body: `$n` are resolved by `hooks` and
+/// take their values from `ext`, which the portal keeps.
+pub(crate) fn declare_with(
+    sql: &str,
+    d: &DeclareCursorStmt,
+    ctx: &QueryCtx,
+    hooks: Option<&dyn crate::analyze::ParamHooks>,
+    ext: Vec<Option<Datum>>,
+) -> Result<UtilityResult> {
     let both = |a, b| {
         error!(
             sqlstate::INVALID_CURSOR_DEFINITION,
@@ -494,7 +510,7 @@ pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<Utili
         stmt_location: 0,
         stmt_len: 0,
     };
-    let p = crate::prepare(sql, &raw, ctx)?;
+    let p = crate::prepare_full(sql, &raw, ctx, false, None, None, hooks)?;
     let locking = match &raw.stmt {
         Stmt::Select(s) if !s.locking_clause.is_empty() => Some(&s.locking_clause[..]),
         _ => None,
@@ -548,7 +564,7 @@ pub fn declare(sql: &str, d: &DeclareCursorStmt, ctx: &QueryCtx) -> Result<Utili
     }
     let locks = locking.map(|l| locked_rels(&p.query, l));
     let mut notices = p.take_notices();
-    let portal = Portal::start(ctx, Rc::new(p), Vec::new(), options)?;
+    let portal = Portal::start(ctx, Rc::new(p), ext, options)?;
     notices.extend(portal.prepared.take_notices());
     ctx.session.cursors.borrow_mut().insert(
         d.portalname.clone(),
@@ -675,9 +691,11 @@ pub(crate) fn current_of_tid(
             "cursor \"%s\" is not positioned on a row", n
         ));
     }
-    // ponytail: the current row of a FOR UPDATE join cursor isn't
-    // tracked (stock reads the row mark's ctid): it matches nothing.
-    let Some((rel, tid)) = c.portal.cur_tid else {
+    let cur = match c.portal.cur_locked.iter().find(|(r, _)| *r == relid) {
+        Some(&l) => Some(l),
+        None => c.portal.cur_tid,
+    };
+    let Some((rel, tid)) = cur else {
         return Ok(None);
     };
     let loc = io.cat.locator(env.xact.cluster(), rel)?;

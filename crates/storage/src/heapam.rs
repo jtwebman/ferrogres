@@ -707,7 +707,8 @@ pub fn delete_wait(
 /// transaction, waiting (`policy` Block) for conflicting holders, skipping
 /// the row (`TmFailure::WouldBlock`) or failing (NOWAIT). `Updated` /
 /// `Deleted` when a committed transaction changed it; `SelfModified` when
-/// this one did, in this command or a later one.
+/// this one did, in this command or a later one. `cid` is the executor's
+/// `es_output_cid` (a cursor's is its DECLARE's).
 pub fn lock_tuple(
     x: &Transaction,
     w: &Wait,
@@ -715,9 +716,10 @@ pub fn lock_tuple(
     rel: RelFileLocator,
     tid: Tid,
     mode: LockMode,
+    cid: CommandId,
 ) -> Result<Result<(), TmFailure>> {
     let c = x.cluster();
-    let cid = x.command_id(true);
+    x.command_id(true);
     let mut first = true;
     let would_block = || {
         error!(

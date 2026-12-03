@@ -139,7 +139,7 @@ pub fn prepare_stmt(sql: &str, s: &PrepareStmt, ctx: &QueryCtx) -> Result<Utilit
         stmt_len: 0,
     };
     // planning errors (constant folding) wait for EXECUTE
-    let p = crate::prepare_full(sql, &raw, ctx, true, Some(&pp), None)?;
+    let p = crate::prepare_full(sql, &raw, ctx, true, Some(&pp), None, None)?;
     let types = pp.types.into_inner();
     if let Some(i) = types
         .iter()
@@ -287,7 +287,7 @@ pub fn plan_execute(
         variable: false,
     };
     let p = if custom {
-        let p = crate::prepare_full(&ent.sql, &raw, ctx, false, Some(&pp), Some(&vals))?;
+        let p = crate::prepare_full(&ent.sql, &raw, ctx, false, Some(&pp), Some(&vals), None)?;
         ent.cache.custom_plans.set(ent.cache.custom_plans.get() + 1);
         Rc::new(p)
     } else {
@@ -306,6 +306,7 @@ pub fn plan_execute(
                     ctx,
                     false,
                     Some(&pp),
+                    None,
                     None,
                 )?);
                 if let Some(now) = cat {

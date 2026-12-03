@@ -562,7 +562,7 @@ pub fn prepare_for_bind_params(
         ),
         variable: true,
     };
-    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None)?;
+    let p = prepare_full(sql, stmt, ctx, true, Some(&pp), None, None)?;
     Ok((p, pp.types.into_inner()))
 }
 
@@ -579,7 +579,7 @@ pub fn prepare_for_bind(sql: &str, stmt: &RawStmt, ctx: &QueryCtx) -> Result<Pre
 }
 
 fn prepare_with(sql: &str, stmt: &RawStmt, ctx: &QueryCtx, defer: bool) -> Result<Prepared> {
-    prepare_full(sql, stmt, ctx, defer, None, None)
+    prepare_full(sql, stmt, ctx, defer, None, None, None)
 }
 
 /// [`prepare_with`] for a statement with `$n` parameters (`pp`) and, for a
@@ -591,13 +591,14 @@ pub(crate) fn prepare_full(
     defer: bool,
     pp: Option<&analyze::ParseParams>,
     bound: Option<&[Option<types::Datum>]>,
+    hooks: Option<&dyn analyze::ParamHooks>,
 ) -> Result<Prepared> {
     let cx = analyze::Cx {
         cat: ctx.catalog,
         sp: ctx.search_path,
         dt: ctx.dt,
         sql,
-        params: pp.map(|p| p as &dyn analyze::ParamHooks),
+        params: pp.map(|p| p as &dyn analyze::ParamHooks).or(hooks),
         warnings: Default::default(),
         opened: Default::default(),
     };

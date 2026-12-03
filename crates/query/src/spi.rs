@@ -766,6 +766,21 @@ impl<'a> Spi<'a> {
         f(&ctx)
     }
 
+    /// DECLARE CURSOR in a SQL function: `$n` come from `hooks` and `params`.
+    pub(crate) fn declare_cursor(
+        &self,
+        sql: &str,
+        d: &parser::ast::DeclareCursorStmt,
+        hooks: &dyn ParamHooks,
+        params: &[Option<Datum>],
+    ) -> Result<()> {
+        let r = self.with_ctx(|ctx| {
+            crate::portalcmds::declare_with(sql, d, ctx, Some(hooks), params.to_vec())
+        })?;
+        self.session().notices.borrow_mut().extend(r.notices);
+        Ok(())
+    }
+
     fn utility(&self, cat: &CatalogSnapshot, sql: &str, raw: &RawStmt) -> Result<SpiResult> {
         match &raw.stmt {
             Stmt::VariableSet(v) => {

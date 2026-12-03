@@ -323,7 +323,7 @@ fn lock_row(
         W::Error => WaitPolicy::Error,
     };
     let w = cx.wait(rel);
-    match storage::heapam::lock_tuple(cx.xact, &w, policy, loc, tid, mode)? {
+    match storage::heapam::lock_tuple(cx.xact, &w, policy, loc, tid, mode, cx.snapshot.curcid)? {
         Ok(()) => Ok(true),
         Err(TmFailure::WouldBlock | TmFailure::SelfModified { .. }) => Ok(false),
         Err(TmFailure::Deleted { .. }) if !cx.xact_snapshot => Ok(false),
@@ -394,6 +394,9 @@ pub enum Node {
     LockRows {
         child: Box<Node>,
         marks: Vec<(crate::nodes::LockMark, storage::RelFileLocator, String)>,
+        /// The rows locked for the row returned last (`WHERE CURRENT OF`
+        /// reads the row mark's ctid, execCurrent.c `execCurrentOf`).
+        last: Vec<(Oid, storage::Tid)>,
     },
     Limit {
         child: Box<Node>,
@@ -822,6 +825,7 @@ fn init_node<'a>(cx: &ExecCx<'a>, plan: &Plan) -> Result<Node> {
             width: child.layout().len(),
         },
         Plan::LockRows { marks, child } => Node::LockRows {
+            last: Vec::new(),
             child: Box::new(init(cx, child)?),
             marks: marks
                 .iter()
@@ -1225,6 +1229,17 @@ impl<'a> Node {
         }
     }
 
+    /// The rows a LockRows node under Limit and Result nodes locked last.
+    pub fn locked_tids(&self) -> Vec<(Oid, storage::Tid)> {
+        match self {
+            Node::LockRows { last, .. } => last.clone(),
+            Node::Limit { child, .. } | Node::Subquery { child, .. } => child.locked_tids(),
+            Node::Result { child: Some(c), .. } => c.locked_tids(),
+            Node::Instr(i) => i.inner.locked_tids(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn next(&mut self, cx: &ExecCx<'a>) -> Result<Option<Row>> {
         match self {
             Node::Result {
@@ -1520,7 +1535,7 @@ impl<'a> Node {
                 }
                 Ok(rows.as_mut().unwrap().next())
             }
-            Node::LockRows { child, marks } => 'row: loop {
+            Node::LockRows { child, marks, last } => 'row: loop {
                 let Some(row) = child.next(cx)? else {
                     break Ok(None);
                 };
@@ -1529,6 +1544,13 @@ impl<'a> Node {
                         continue 'row;
                     }
                 }
+                *last = marks
+                    .iter()
+                    .filter_map(|(m, ..)| {
+                        let d = row[m.col].as_ref()?;
+                        Some((m.relid, types::tid::tid_parts(d.as_bytes())))
+                    })
+                    .collect();
                 break Ok(Some(row));
             },
             Node::Limit {
