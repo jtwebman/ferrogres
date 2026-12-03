@@ -903,8 +903,15 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P1-137 VACUUM follow-ups from P1-135 (correctness/compat)
+- status: todo
+- deps: P1-135
+- owns: crates/storage (nbtree page deletion, heap on-access pruning, vacuumlazy), crates/query/src/vacuum.rs
+- do: btree page deletion + recycling via FSM (nbtree.c btvacuumpage / nbtpage.c _bt_pagedel, XLOG_BTREE_MARK_PAGE_HALFDEAD/UNLINK_PAGE, reuse); heap_page_prune_opt on reads (pruneheap.c) with stock's WAL; advance relfrozenxid/relminmxid + datfrozenxid; freeze multixact xmax; vacuum_freeze_min_age/table_age GUCs; heap fillfactor on insert; per-session insert target block; GIN/GiST VACUUM with stock's record types instead of page images.
+- done when: vacuum_files/vacuum_wal_records_match_stock extended to empty a btree leaf and to read-then-prune, still match stock; regress count not lower.
+
 ### P1-135 planner/heap gaps found by P4-4
-- status: doing (agent p1-135)
+- status: done
 - deps: —
 - owns: crates/query (plan: pathkeys for window ORDER BY, indxpath support-function index conditions), crates/storage (heap free-space map, VACUUM dead tuples)
 - do: (1) window functions' ORDER BY never uses an index order — include window pathkeys in the wanted orderings (planner.c `standard_qp_callback` / `make_pathkeys_for_window`) — last diff in box/polygon, part of create_index_spgist; (2) index conditions from planner support functions (`SupportRequestIndexCondition`: `starts_with()` → `^@`, LIKE/regex prefix → range quals for btree) (like.c/`match_pattern_prefix`); (3) heap: no free space map backfill (rows land on different pages than stock), multi-column row layout differs (74 vs 75 pages), **VACUUM never treats committed deletes as dead so their index entries stay** (correctness of VACUUM, bloat).
@@ -1209,6 +1216,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-135: lazy VACUUM really removes dead rows (HOT pruning, index bulk delete for all AMs, second heap pass, tail truncation, freezing, FPI_FOR_HINT, stats), FSM in stock's layout drives insert placement (74/75-page gap gone), window ORDER BY from index order, LIKE/regex/starts_with/^@ index quals. Gaps -> P1-137 (btree page deletion, on-access pruning, relfrozenxid); LIKE estimates need P2-9 stats.
 - P1-136 temp schema cleanup (`drop_relations_in`) = `find_dependent_objects` from the namespace with cascade, root skipped, quiet; `pg_toast_temp_N` cleaned too, at session end, DISCARD and when a session inherits a leftover namespace. Test `temp_cleanup` (3 rounds of sessions with dependent views/sequences/types/functions/partitions).
 - Regress 60/243 after P4-4 + P1-134 (async, largeobject, spgist, txid, xid). foreign_data dropped: temp-schema cleanup doesn't cascade (P1-136); kept in passlist.
 - P1-134 large objects (`catalog::largeobject`: pg_largeobject/_metadata rows, all lo_* fns, GRANT/ALTER OWNER/COMMENT ON LARGE OBJECT, psql \lo_* via fastpath FunctionCall); txid_*/pg_current_xact_id/pg_snapshot/pg_xact_status (`Cluster::next_full_xid`); ALTER DATABASE options/RENAME/OWNER, ALTER TABLESPACE RENAME/OWNER/SET/RESET; LISTEN/NOTIFY delivery across sessions (`query::NotifyHub`, NotificationResponse before next command/ReadyForQuery), pg_notify, pg_listening_channels. async regress file 0 diffs. Tests `largeobjects`, `alter_database`, `notify_two_sessions`.
