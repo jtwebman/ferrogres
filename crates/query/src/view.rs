@@ -620,6 +620,7 @@ pub(crate) fn create_view(
         inherited_not_nulls: Vec::new(),
         reserved_constraint_names: Vec::new(),
         kind: b'v',
+        am: 0,
     };
     let (_, snap) = cat.create_view(ctx.xact, &def, &action, &refs)?;
     Ok(Some(snap))

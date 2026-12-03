@@ -894,45 +894,21 @@ pub(super) fn drop_of(ctx: &QueryCtx, tab: &mut Altered) -> Result<()> {
 
 // --- SET ACCESS METHOD, SET TABLESPACE, SET LOGGED / UNLOGGED ---
 
-/// `ATPrepSetAccessMethod`: heap is the only table access method, so
-/// the only possible change is a catalog-only one for relations without
-/// storage, which we don't have yet.
+/// `ATPrepSetAccessMethod`: the new `relam` (DEFAULT on a partitioned table: 0).
 pub(super) fn prep_access_method(
-    cx: &Cx,
     ctx: &QueryCtx,
+    cat: &CatalogSnapshot,
     rel: &catalog::PgClass,
     amname: Option<&str>,
 ) -> Result<Oid> {
-    let cat = cx.cat;
-    let default;
-    let name = match amname {
-        Some(n) => n,
-        None if rel.relkind == b'p' => return Ok(0),
+    match amname {
+        Some(n) => crate::utility::table_am_oid(cat, n),
+        None if rel.relkind == b'p' => Ok(0),
         None => {
-            default = ctx
-                .guc
-                .guc()
-                .get("default_table_access_method")
-                .unwrap_or_default();
-            &default
+            let d = ctx.guc.guc().str("default_table_access_method").to_string();
+            crate::utility::table_am_oid(cat, &d)
         }
-    };
-    let am = cat.am_by_name(name).ok_or_else(|| {
-        error!(
-            sqlstate::UNDEFINED_OBJECT,
-            "access method \"%s\" does not exist", name
-        )
-    })?;
-    if am.amtype != b't' {
-        return Err(error!(
-            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "access method \"%s\" is not of type %s", &am.amname, "TABLE"
-        ));
     }
-    if rel.relam != am.oid && rel.relkind != b'p' {
-        return Err(not_supported("changing the access method of a relation"));
-    }
-    Ok(am.oid)
 }
 
 /// `ATPrepSetTableSpace`: the tablespace (0: the database's default).

@@ -496,12 +496,13 @@ pub(crate) fn define_index_with(
             "access method \"%s\" does not exist", am
         ));
     };
-    let gin = am_oid == crate::ginutil::GIN_AM_OID;
-    let gist = am_oid == crate::gistutil::GIST_AM_OID;
-    let hash = am_oid == storage::hash::HASH_AM_OID;
-    let spgist = am_oid == storage::spgist::SPGIST_AM_OID;
-    let brin = am_oid == crate::brinutil::BRIN_AM_OID;
-    if am != "btree" && !gin && !gist && !hash && !spgist && !brin {
+    let kind = cat.am_kind(am_oid);
+    let gin = kind == crate::ginutil::GIN_AM_OID;
+    let gist = kind == crate::gistutil::GIST_AM_OID;
+    let hash = kind == storage::hash::HASH_AM_OID;
+    let spgist = kind == storage::spgist::SPGIST_AM_OID;
+    let brin = kind == crate::brinutil::BRIN_AM_OID;
+    if kind != crate::analyze::BTREE_AM_OID && !gin && !gist && !hash && !spgist && !brin {
         return Err(not_supported(
             "index access methods other than btree, gin, gist, hash, spgist and brin",
         ));
@@ -1607,37 +1608,23 @@ fn index_info(
     layout: &Layout,
 ) -> Result<IndexInfo> {
     let ind = cat.index(index).unwrap();
-    let is_gin = cat
-        .rel(index)
-        .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID);
-    let gist = if cat
-        .rel(index)
-        .is_some_and(|r| r.relam == crate::gistutil::GIST_AM_OID)
-    {
+    let is_gin = cat.rel_am(index) == crate::ginutil::GIN_AM_OID;
+    let gist = if cat.rel_am(index) == crate::gistutil::GIST_AM_OID {
         Some(crate::gistutil::gist_index(cat, c, index)?)
     } else {
         None
     };
-    let hash = if cat
-        .rel(index)
-        .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID)
-    {
+    let hash = if cat.rel_am(index) == storage::hash::HASH_AM_OID {
         Some(crate::hashutil::hash_index(cat, c, index)?)
     } else {
         None
     };
-    let spgist = if cat
-        .rel(index)
-        .is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID)
-    {
+    let spgist = if cat.rel_am(index) == storage::spgist::SPGIST_AM_OID {
         Some(crate::spgistutil::spgist_index(cat, c, index)?)
     } else {
         None
     };
-    let brin = if cat
-        .rel(index)
-        .is_some_and(|r| r.relam == crate::brinutil::BRIN_AM_OID)
-    {
+    let brin = if cat.rel_am(index) == crate::brinutil::BRIN_AM_OID {
         Some(crate::brinutil::brin_index(cat, c, index)?)
     } else {
         None

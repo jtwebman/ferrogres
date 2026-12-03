@@ -1377,12 +1377,13 @@ impl CatalogSnapshot {
         };
         self.create_rel_storage(x, new, rel.relpersistence)?;
         let index = rel.relkind == b'i';
-        if index && rel.relam == storage::gin::GIN_AM_OID {
+        let am = self.am_kind(rel.relam);
+        if index && am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {
                 storage::gin::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
             }
-        } else if index && rel.relam == storage::hash::HASH_AM_OID {
+        } else if index && am == storage::hash::HASH_AM_OID {
             // ponytail: 2 buckets; stock reindexes with estimate_rel_size (10
             // pages x density) buckets. Size from the estimate if layouts must match.
             let ix = self.hash_index(relid, new);
@@ -1390,7 +1391,7 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
             }
-        } else if index && rel.relam == storage::brin::BRIN_AM_OID {
+        } else if index && am == storage::brin::BRIN_AM_OID {
             // brinbuild of the empty table
             let ix = storage::brin::BrinIndex {
                 loc: new,
@@ -1402,12 +1403,12 @@ impl CatalogSnapshot {
             if rel.relpersistence == b'u' {
                 storage::brin::build_empty(x.cluster(), new, storage::Fork::Init, ppr)?;
             }
-        } else if index && rel.relam == storage::spgist::SPGIST_AM_OID {
+        } else if index && am == storage::spgist::SPGIST_AM_OID {
             storage::spgist::insert::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {
                 storage::spgist::insert::build_empty(x.cluster(), new, storage::Fork::Init)?;
             }
-        } else if index && rel.relam == storage::gist::GIST_AM_OID {
+        } else if index && am == storage::gist::GIST_AM_OID {
             storage::gist::build::build_empty(x.cluster(), new, storage::Fork::Main)?;
             if rel.relpersistence == b'u' {
                 storage::gist::build::build_empty(x.cluster(), new, storage::Fork::Init)?;
@@ -1577,6 +1578,7 @@ impl CatalogSnapshot {
         if let Some((t, i)) = toast {
             let nt = NewToast {
                 oid: t,
+                am: rel.relam,
                 index: i,
                 namespace: cur.toast_namespace_for(rel.relnamespace),
                 owner: rel.relowner,
@@ -1680,6 +1682,7 @@ impl CatalogSnapshot {
         let mut rows = self.rows.clone();
         let nt = NewToast {
             oid: t,
+            am: rel.relam,
             index: i,
             namespace: self.toast_namespace_for(rel.relnamespace),
             owner: rel.relowner,

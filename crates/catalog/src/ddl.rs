@@ -42,7 +42,6 @@ pub(crate) const PG_REWRITE: Oid = 2618;
 pub(crate) const PG_COLLATION: Oid = 3456;
 pub(crate) const PG_TOAST_NAMESPACE: Oid = 99;
 pub(crate) const BTREE_AM: Oid = 403;
-pub(crate) const HEAP_AM: Oid = 2;
 pub(crate) const BOOTSTRAP_SUPERUSERID: Oid = 10;
 pub(crate) const DEFAULT_COLLATION_OID: Oid = 100;
 /// `FirstUnpinnedObjectId`: dependencies on objects below it aren't recorded.
@@ -114,6 +113,8 @@ pub struct CreateTable {
     /// composite type (`CREATE TYPE ... AS (...)`, no storage, no system
     /// columns).
     pub kind: u8,
+    /// `relam`: the table access method (0 for relations without one).
+    pub am: Oid,
 }
 
 /// `pg_class.reloptions` / `attoptions` from `name=value` items.
@@ -315,6 +316,8 @@ const SYSTEM_COLUMNS: [(&str, i16, Oid, i16, bool, u8); 6] = [
 /// The TOAST table to make for a relation.
 pub(crate) struct NewToast {
     pub oid: Oid,
+    /// The parent's `relam` (create_toast_table).
+    pub am: Oid,
     pub index: Oid,
     pub namespace: Oid,
     pub owner: Oid,
@@ -672,7 +675,7 @@ impl CatalogSnapshot {
             namespace: t.namespace,
             reltype: 0,
             owner: t.owner,
-            am: HEAP_AM,
+            am: t.am,
             pages: 0,
             tuples: -1.0,
             toastrelid: 0,
@@ -1060,7 +1063,7 @@ impl CatalogSnapshot {
                 namespace: def.namespace,
                 reltype: type_oid,
                 owner: def.owner,
-                am: if stored { HEAP_AM } else { 0 },
+                am: def.am,
                 pages: 0,
                 tuples: -1.0,
                 toastrelid: toast_oid,
@@ -1159,6 +1162,14 @@ impl CatalogSnapshot {
         if !composite {
             w.depend((PG_CLASS, relid, 0), (PG_NAMESPACE, def.namespace, 0), b'n')?;
         }
+        // heap.c: the access method (not for TOAST, whose table depends on it)
+        if def.am != 0 {
+            w.depend(
+                (PG_CLASS, relid, 0),
+                (crate::opcmds::PG_AM, def.am, 0),
+                b'n',
+            )?;
+        }
 
         // pg_attrdef (StoreAttrDefault)
         for &(def_oid, attnum, adbin, deps, generated) in &attrdefs {
@@ -1216,6 +1227,7 @@ impl CatalogSnapshot {
         if toast {
             let t = NewToast {
                 oid: toast_oid,
+                am: def.am,
                 index: toast_index,
                 namespace: self.toast_namespace_for(def.namespace),
                 owner: def.owner,

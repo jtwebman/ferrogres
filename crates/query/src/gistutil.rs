@@ -269,21 +269,20 @@ fn amop_of(cat: &CatalogSnapshot, opno: Oid, fam: Oid, purpose: u8) -> Result<(u
 impl GistKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<GistKeys> {
         let cat = cx.io.cat;
-        let ix =
-            if (cat.rel(spec.indexid)).is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID) {
-                Ix::Spg(crate::spgistutil::spgist_index(
-                    cat,
-                    cx.cluster,
-                    spec.indexid,
-                )?)
-            } else {
-                Ix::Gist(gist_index_limits(
-                    cat,
-                    cx.cluster,
-                    spec.indexid,
-                    crate::ginutil::trgm_limits(Some(&cx.io)),
-                )?)
-            };
+        let ix = if cat.rel_am(spec.indexid) == storage::spgist::SPGIST_AM_OID {
+            Ix::Spg(crate::spgistutil::spgist_index(
+                cat,
+                cx.cluster,
+                spec.indexid,
+            )?)
+        } else {
+            Ix::Gist(gist_index_limits(
+                cat,
+                cx.cluster,
+                spec.indexid,
+                crate::ginutil::trgm_limits(Some(&cx.io)),
+            )?)
+        };
         Ok(GistKeys {
             ix,
             q: ScanQuals::new(cx, spec)?,

@@ -272,6 +272,7 @@ fn create_and_drop_like_stock() {
         reserved_constraint_names: Vec::new(),
         inherited_not_nulls: Vec::new(),
         kind: b'r',
+        am: 2,
     };
 
     // 1. Create the twins and fill one; committed.

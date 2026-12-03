@@ -2824,6 +2824,33 @@ fn gist() {
     assert!(sum.statements > 100, "{sum:?}");
 }
 
+/// `sql/access_methods.sql` (P1-174: index AMs made on built-in handlers,
+/// table AMs: CREATE ... USING, default_table_access_method, SET ACCESS
+/// METHOD, dependencies) through `difftest`: zero differences.
+#[test]
+fn access_methods() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let script = difftest::split::split(include_str!("sql/access_methods.sql"));
+    let (stock, ours) = both(&bin);
+    let mut a = difftest::Session::connect(config(&stock)).unwrap();
+    let mut b = difftest::Session::connect(config(&ours)).unwrap();
+    let mut out = Vec::new();
+    let sum = difftest::compare(
+        &mut a,
+        &mut b,
+        &script,
+        "access_methods.sql",
+        &difftest::Options::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(sum.differ, 0, "{}", String::from_utf8_lossy(&out));
+    assert!(sum.statements > 80, "{sum:?}");
+}
+
 /// `sql/hash_index.sql` (P4-3: hash indexes: builds, splits, overflow
 /// pages, index/bitmap scans, VACUUM, REINDEX, TRUNCATE, plans with and
 /// without costs, errors) through `difftest`, simple and extended

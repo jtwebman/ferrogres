@@ -826,27 +826,16 @@ impl Rel<'_, '_> {
         let mut out = Vec::new();
         for id in ids {
             let Some(ind) = cat.index(id) else { continue };
-            let is_gin = cat
-                .rel(id)
-                .is_some_and(|c| c.relam == crate::ginutil::GIN_AM_OID);
-            let is_spgist = cat
-                .rel(id)
-                .is_some_and(|c| c.relam == storage::spgist::SPGIST_AM_OID);
+            let is_gin = cat.rel_am(id) == crate::ginutil::GIN_AM_OID;
+            let is_spgist = cat.rel_am(id) == storage::spgist::SPGIST_AM_OID;
             // SP-GiST takes GiST's paths (unordered, amcanorderbyop, NULL
             // tests); only its cost estimate differs
-            let is_gist = is_spgist
-                || cat
-                    .rel(id)
-                    .is_some_and(|c| c.relam == crate::gistutil::GIST_AM_OID);
-            let is_hash = cat
-                .rel(id)
-                .is_some_and(|c| c.relam == storage::hash::HASH_AM_OID);
-            let is_brin = cat
-                .rel(id)
-                .is_some_and(|c| c.relam == crate::brinutil::BRIN_AM_OID);
+            let is_gist = is_spgist || cat.rel_am(id) == crate::gistutil::GIST_AM_OID;
+            let is_hash = cat.rel_am(id) == storage::hash::HASH_AM_OID;
+            let is_brin = cat.rel_am(id) == crate::brinutil::BRIN_AM_OID;
             if !ind.indisvalid
-                || cat.rel(id).is_none_or(|c| {
-                    c.relam != BTREE_AM_OID && !is_gin && !is_gist && !is_hash && !is_brin
+                || cat.rel(id).is_none_or(|_| {
+                    cat.rel_am(id) != BTREE_AM_OID && !is_gin && !is_gist && !is_hash && !is_brin
                 })
             {
                 continue;

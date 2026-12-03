@@ -1381,6 +1381,8 @@ pub(crate) fn create_relation_ext(
     }
     let inh_checks = std::mem::take(&mut m.checks);
     let inh_gens = std::mem::take(&mut m.gen_exprs);
+    let parent = stmt.partbound.as_ref().and(m.parents.first().copied());
+    let am = relation_am(cat, ctx, stmt.access_method.as_deref(), kind, parent)?;
     let def = CreateTable {
         name: rv.relname.clone(),
         namespace,
@@ -1398,6 +1400,7 @@ pub(crate) fn create_relation_ext(
             .filter_map(|c| c.conname.clone())
             .collect(),
         kind,
+        am,
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
     if of_type != 0 {
@@ -1580,6 +1583,47 @@ fn not_null_constraints(
         }
     }
     Ok(noinh)
+}
+
+/// `get_table_am_oid` (amcmds.c `get_am_type_oid`).
+pub(crate) fn table_am_oid(cat: &CatalogSnapshot, name: &str) -> Result<Oid> {
+    let am = cat.am_by_name(name).ok_or_else(|| {
+        error!(
+            sqlstate::UNDEFINED_OBJECT,
+            "access method \"%s\" does not exist", name
+        )
+    })?;
+    if am.amtype != b't' {
+        return Err(error!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "access method \"%s\" is not of type %s", &am.amname, "TABLE"
+        ));
+    }
+    Ok(am.oid)
+}
+
+/// `DefineRelation`'s access method: the one named, else a partition's
+/// parent's, else (relkinds with a table AM) default_table_access_method.
+pub(crate) fn relation_am(
+    cat: &CatalogSnapshot,
+    ctx: &QueryCtx,
+    name: Option<&str>,
+    kind: u8,
+    parent: Option<Oid>,
+) -> Result<Oid> {
+    if let Some(n) = name {
+        return table_am_oid(cat, n);
+    }
+    let has_am = matches!(kind, b'r' | b'm');
+    if !has_am && kind != b'p' {
+        return Ok(0);
+    }
+    let am = parent.and_then(|p| cat.rel(p)).map_or(0, |r| r.relam);
+    if has_am && am == 0 {
+        let d = ctx.guc.guc().str("default_table_access_method").to_string();
+        return table_am_oid(cat, &d);
+    }
+    Ok(am)
 }
 
 /// The tablespace for a new table (tablecmds.c `DefineRelation`,

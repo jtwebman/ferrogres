@@ -5,7 +5,7 @@
 //! TimeZone/log_timezone (names shown as given, no offsets/abbrevs),
 //! timezone_abbreviations, lc_* (no setlocale check), role and
 //! session_authorization (no role lookup), default_text_search_config,
-//! default_table_access_method, default_tablespace, temp_tablespaces'
+//! default_table_access_method's catalog part, default_tablespace, temp_tablespaces'
 //! catalog part, transaction_* (no snapshot/subxact state), client_encoding's
 //! conversion check, max_stack_depth's rlimit check, temp_buffers,
 //! backtrace_functions, debug_io_direct, log_connections,
@@ -393,6 +393,20 @@ pub(crate) fn check(g: &Guc, name: &str, v: &mut Val, _source: Source) -> Result
         }
         ("search_path" | "temp_tablespaces", Val::Str(Some(s))) => {
             split_identifier_string(s, b',').ok_or_else(list_invalid)?;
+        }
+        // tableamapi.c check_default_table_access_method; the catalog lookup
+        // is query::varcmds::check_table_am_setting
+        ("default_table_access_method", Val::Str(Some(s))) if s.is_empty() => {
+            return Err(detail(msg(
+                "\"%s\" cannot be empty.",
+                args!["default_table_access_method"],
+            )));
+        }
+        ("default_table_access_method", Val::Str(Some(s))) if s.len() >= 64 => {
+            return Err(detail(msg(
+                "\"%s\" is too long (maximum %d characters).",
+                args!["default_table_access_method", 63],
+            )));
         }
         ("output_plugin_libraries", Val::Str(Some(s))) => {
             split_guc_list(s, b',').ok_or_else(list_invalid)?;

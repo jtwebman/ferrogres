@@ -562,17 +562,17 @@ impl<'a> IndexScanNode {
         };
         let l = layout_of(&plan.layout());
         let cat = cx.io.cat;
-        let is_gist = cat
-            .rel(index.indexid)
-            .is_some_and(|r| crate::gistutil::gist_like(r.relam));
+        let is_gist = crate::gistutil::gist_like(cat.rel_am(index.indexid));
         let hash = match cat.rel(index.indexid) {
-            Some(r) if r.relam == storage::hash::HASH_AM_OID => Some(Box::new(HashNode {
-                keys: crate::hashutil::HashKeys::new(cx, index)?,
-                recheck: (index.quals.iter())
-                    .map(|(_, e)| compile(cat, e, &l))
-                    .collect::<Result<_>>()?,
-                tids: None,
-            })),
+            Some(_) if cat.rel_am(index.indexid) == storage::hash::HASH_AM_OID => {
+                Some(Box::new(HashNode {
+                    keys: crate::hashutil::HashKeys::new(cx, index)?,
+                    recheck: (index.quals.iter())
+                        .map(|(_, e)| compile(cat, e, &l))
+                        .collect::<Result<_>>()?,
+                    tids: None,
+                }))
+            }
             _ => None,
         };
         Ok(IndexScanNode {
@@ -728,11 +728,7 @@ impl BitmapTree {
     fn new(cx: &ExecCx, p: &Plan, heap: &Layout) -> Result<BitmapTree> {
         Ok(match p {
             Plan::BitmapIndexScan { index, .. }
-                if cx
-                    .io
-                    .cat
-                    .rel(index.indexid)
-                    .is_some_and(|r| r.relam == crate::ginutil::GIN_AM_OID) =>
+                if cx.io.cat.rel_am(index.indexid) == crate::ginutil::GIN_AM_OID =>
             {
                 BitmapTree::Gin(
                     cx.instr
@@ -743,11 +739,7 @@ impl BitmapTree {
                 )
             }
             Plan::BitmapIndexScan { index, .. }
-                if cx
-                    .io
-                    .cat
-                    .rel(index.indexid)
-                    .is_some_and(|r| crate::gistutil::gist_like(r.relam)) =>
+                if crate::gistutil::gist_like(cx.io.cat.rel_am(index.indexid)) =>
             {
                 BitmapTree::Gist(
                     cx.instr
@@ -758,11 +750,7 @@ impl BitmapTree {
                 )
             }
             Plan::BitmapIndexScan { index, .. }
-                if cx
-                    .io
-                    .cat
-                    .rel(index.indexid)
-                    .is_some_and(|r| r.relam == storage::hash::HASH_AM_OID) =>
+                if cx.io.cat.rel_am(index.indexid) == storage::hash::HASH_AM_OID =>
             {
                 BitmapTree::Hash(
                     cx.instr
@@ -773,11 +761,7 @@ impl BitmapTree {
                 )
             }
             Plan::BitmapIndexScan { index, .. }
-                if cx
-                    .io
-                    .cat
-                    .rel(index.indexid)
-                    .is_some_and(|r| r.relam == crate::brinutil::BRIN_AM_OID) =>
+                if cx.io.cat.rel_am(index.indexid) == crate::brinutil::BRIN_AM_OID =>
             {
                 BitmapTree::Brin(
                     cx.instr
