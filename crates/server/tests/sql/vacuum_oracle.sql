@@ -48,3 +48,9 @@ create table lk (id int4, t text) with (autovacuum_enabled = off);
 create index lk_t on lk (t);
 insert into lk select g, repeat(md5(g::text), 100 + g % 50) from generate_series(1, 300) g;
 create index lk_t2 on lk (t);
+-- P1-137: heap fillfactor (saveFreeSpace) on insert, after VACUUM too
+create table ff (id int4, t text) with (fillfactor = 30, autovacuum_enabled = off);
+insert into ff select g, md5(g::text) from generate_series(1, 2000) g;
+delete from ff where id % 5 = 0 or id between 300 and 500;
+vacuum ff;
+insert into ff select g, md5(g::text) from generate_series(2001, 2600) g;

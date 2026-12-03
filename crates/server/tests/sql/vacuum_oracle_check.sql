@@ -40,3 +40,8 @@ set enable_bitmapscan = off;
 select count(*), sum(id) from d where id between 1000 and 12000;
 select count(*), sum(id) from d2 where id < 8000;
 select id, length(t) from lk where t = repeat(md5('77'), 127);
+reset all;
+select relpages, reltuples, pg_relation_size('ff') / 8192 as blocks from pg_class where relname = 'ff';
+select 'ff' as rel, blkno, avail from pg_freespace('ff') where avail > 0;
+select md5(string_agg(ctid::text || ':' || id, ',' order by ctid)) from ff;
+select (ctid::text::point)[0] as blk, count(*) from ff group by 1 order by 1 limit 5;
