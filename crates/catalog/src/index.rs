@@ -343,6 +343,8 @@ impl CatalogSnapshot {
         } else if heap.relpersistence == b'u' && def.am == storage::hash::HASH_AM_OID {
             let ix = snap.hash_index(ioid, loc);
             storage::hash::insert::build_empty(x, &ix, storage::Fork::Init)?;
+        } else if heap.relpersistence == b'u' && def.am == storage::spgist::SPGIST_AM_OID {
+            storage::spgist::insert::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' && def.am == storage::gin::GIN_AM_OID {
             storage::gin::build::build_empty(x.cluster(), loc, storage::Fork::Init)?;
         } else if heap.relpersistence == b'u' {

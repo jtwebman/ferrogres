@@ -20,6 +20,11 @@ use types::range::Canonical;
 /// `pg_am` OID of gist.
 pub(crate) const GIST_AM_OID: Oid = 783;
 
+/// GiST or SP-GiST: the AMs scanned through [`GistKeys`].
+pub(crate) fn gist_like(am: Oid) -> bool {
+    am == GIST_AM_OID || am == storage::spgist::SPGIST_AM_OID
+}
+
 fn unsupported(name: &str) -> errors::PgError {
     error!(
         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -127,7 +132,7 @@ pub(crate) fn column_opclass(
 
 /// The heap-side type of each key column of `index` (the column's, or
 /// the expression's).
-fn value_types(cat: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>> {
+pub(crate) fn value_types(cat: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>> {
     let ind = cat
         .index(index)
         .ok_or_else(|| lookup_failed("index", index))?;
@@ -229,11 +234,24 @@ enum Qual {
     Null(usize, bool),
 }
 
-/// A GiST index's conditions and ORDER BY keys, compiled.
-pub(crate) struct GistKeys {
-    ix: GistIndex,
+/// An index scan's conditions and ORDER BY keys, compiled (GiST and
+/// SP-GiST share them).
+pub(crate) struct ScanQuals {
     quals: Vec<Qual>,
     orderbys: Vec<(usize, u16, Oid, ExprState)>,
+}
+
+/// The index a [`GistKeys`] scans.
+enum Ix {
+    Gist(GistIndex),
+    Spg(storage::spgist::SpgIndex),
+}
+
+/// A GiST (or SP-GiST: same planner and executor paths) index's
+/// conditions and ORDER BY keys, compiled.
+pub(crate) struct GistKeys {
+    ix: Ix,
+    q: ScanQuals,
 }
 
 fn amop_of(cat: &CatalogSnapshot, opno: Oid, fam: Oid, purpose: u8) -> Result<(u16, Oid)> {
@@ -251,12 +269,64 @@ fn amop_of(cat: &CatalogSnapshot, opno: Oid, fam: Oid, purpose: u8) -> Result<(u
 impl GistKeys {
     pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<GistKeys> {
         let cat = cx.io.cat;
-        let ix = gist_index_limits(
-            cat,
-            cx.cluster,
-            spec.indexid,
-            crate::ginutil::trgm_limits(Some(&cx.io)),
-        )?;
+        let ix =
+            if (cat.rel(spec.indexid)).is_some_and(|r| r.relam == storage::spgist::SPGIST_AM_OID) {
+                Ix::Spg(crate::spgistutil::spgist_index(
+                    cat,
+                    cx.cluster,
+                    spec.indexid,
+                )?)
+            } else {
+                Ix::Gist(gist_index_limits(
+                    cat,
+                    cx.cluster,
+                    spec.indexid,
+                    crate::ginutil::trgm_limits(Some(&cx.io)),
+                )?)
+            };
+        Ok(GistKeys {
+            ix,
+            q: ScanQuals::new(cx, spec)?,
+        })
+    }
+
+    /// `gistgetbitmap`: the matching TIDs; returns the index searches.
+    pub fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<usize> {
+        let Some((keys, _)) = self.q.keys(cx)? else {
+            return Ok(0);
+        };
+        let hits = match &self.ix {
+            Ix::Gist(ix) => scan::search(cx.cluster, ix, &keys, &[], Mode::Bitmap)?,
+            Ix::Spg(ix) => storage::spgist::scan::search(cx.cluster, ix, &keys, &[], false)?,
+        };
+        for h in hits {
+            out.insert(h.tid);
+        }
+        Ok(1)
+    }
+
+    /// `gistgettuple` until the end: the rows in scan order.
+    pub fn hits(&self, cx: &ExecCx) -> Result<(Vec<Hit>, usize)> {
+        let Some((keys, obs)) = self.q.keys(cx)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let hits = match &self.ix {
+            Ix::Gist(ix) => scan::search(
+                cx.cluster,
+                ix,
+                &keys,
+                &obs,
+                Mode::Tuples { want_itup: false },
+            )?,
+            Ix::Spg(ix) => storage::spgist::scan::search(cx.cluster, ix, &keys, &obs, false)?,
+        };
+        Ok((hits, 1))
+    }
+}
+
+impl ScanQuals {
+    pub fn new(cx: &ExecCx, spec: &IndexScanSpec) -> Result<ScanQuals> {
+        let cat = cx.io.cat;
         let ind = cat.index(spec.indexid).unwrap();
         let fam = |col: usize| {
             cat.opclass(ind.indclass[col - 1])
@@ -295,15 +365,11 @@ impl GistKeys {
             let (strategy, subtype) = amop_of(cat, o.opno, fam(*col), b'o')?;
             orderbys.push((*col, strategy, subtype, compile(cat, &o.args[1], &empty)?));
         }
-        Ok(GistKeys {
-            ix,
-            quals,
-            orderbys,
-        })
+        Ok(ScanQuals { quals, orderbys })
     }
 
     /// The scan keys (`None`: a NULL comparison value, nothing matches).
-    fn keys(&self, cx: &ExecCx) -> Result<Option<(Vec<ScanKey>, Vec<OrderBy>)>> {
+    pub fn keys(&self, cx: &ExecCx) -> Result<Option<(Vec<ScanKey>, Vec<OrderBy>)>> {
         let mut keys = Vec::new();
         for q in &self.quals {
             keys.push(match q {
@@ -345,33 +411,5 @@ impl GistKeys {
             });
         }
         Ok(Some((keys, obs)))
-    }
-
-    /// `gistgetbitmap`: the matching TIDs; returns the index searches.
-    pub fn tids(&self, cx: &ExecCx, out: &mut BTreeSet<Tid>) -> Result<usize> {
-        let Some((keys, _)) = self.keys(cx)? else {
-            return Ok(0);
-        };
-        for h in scan::search(cx.cluster, &self.ix, &keys, &[], Mode::Bitmap)? {
-            out.insert(h.tid);
-        }
-        Ok(1)
-    }
-
-    /// `gistgettuple` until the end: the rows in scan order.
-    pub fn hits(&self, cx: &ExecCx) -> Result<(Vec<Hit>, usize)> {
-        let Some((keys, obs)) = self.keys(cx)? else {
-            return Ok((Vec::new(), 0));
-        };
-        Ok((
-            scan::search(
-                cx.cluster,
-                &self.ix,
-                &keys,
-                &obs,
-                Mode::Tuples { want_itup: false },
-            )?,
-            1,
-        ))
     }
 }
