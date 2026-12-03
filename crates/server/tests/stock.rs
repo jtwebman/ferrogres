@@ -4963,6 +4963,155 @@ fn hash_wal_records_match_stock() {
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 
+/// P4-4: the SP-GiST records (and the build's `FPI`s) of builds, inserts
+/// (leaf chains moved, picksplits, added nodes, split prefixes), VACUUM of
+/// aborted inserts (leaf pages, a leaf root, redirects) and an unlogged
+/// index's init fork, as `pg_waldump` shows them (rmgr, lengths, record
+/// type), are stock's. Keys don't repeat: stock picks allTheSame nodes at
+/// random.
+#[test]
+fn spgist_wal_records_match_stock() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    let setup = [
+        "-c",
+        "create table s (id int4, p point, t text) with (autovacuum_enabled = off)",
+        "-c",
+        "insert into s select i, point(i % 97, (i * 31) % 89), 'w' || i from generate_series(1, 1500) i",
+        "-c",
+        "create table s2 (t text) with (autovacuum_enabled = off)",
+        "-c",
+        "create unlogged table su (p point)",
+    ];
+    let work = [
+        "-c",
+        "create index s_p on s using spgist (p)",
+        "-c",
+        "create index s_t on s using spgist (t)",
+        "-c",
+        "insert into s select i, point(i % 97 + 0.5, (i * 31) % 89 + 0.25), 'v' || i || repeat('y', (i - 1501) / 10) \
+         from generate_series(1501, 3000) i",
+        "-c",
+        "begin; insert into s select i, point(i % 97 + 0.75, (i * 31) % 89 + 0.75), 'r' || i || repeat('z', 200) \
+         from generate_series(3001, 3500) i; rollback",
+        "-c",
+        "create index s2_t on s2 using spgist (t)",
+        "-c",
+        "insert into s2 values ('abc'), ('abd')",
+        "-c",
+        "begin; insert into s2 values ('abcdef'), ('x'); rollback",
+        "-c",
+        "vacuum s, s2",
+        "-c",
+        "insert into s select i, point(i % 97 + 0.125, (i * 31) % 89 + 0.5), 'u' || i || repeat('q', 300) \
+         from generate_series(4001, 4300) i",
+        "-c",
+        "create index su_p on su using spgist (p)",
+        "-c",
+        "insert into su select point(i, i) from generate_series(1, 10) i",
+    ];
+    let mut dumps = Vec::new();
+    for (s, is_stock) in [(&mut stock, true), (&mut ours, false)] {
+        let out = s.psql(&setup);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        restart(&bin, s, is_stock);
+        let data = s.dir.join("data");
+        let start = controldata(&bin, &data, "Latest checkpoint location");
+        let out = s.psql(&work);
+        assert!(!out.contains("ERROR"), "{out}");
+        stop(&bin, s);
+        let wd = waldump(&bin, &data, &start);
+        let records: String = (wd.lines())
+            .filter_map(|l| {
+                let rmgr = l.split_whitespace().nth(1).unwrap_or("");
+                let lens = (l.split("(rec/tot):").nth(1))
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .replace(' ', "");
+                let desc = l.split("desc: ").nth(1).unwrap_or("");
+                let kind = desc.split_whitespace().next().unwrap_or("");
+                let fsm_vm = l.contains(" fork fsm ") || l.contains(" fork vm ");
+                (rmgr == "SPGist" || (kind == "FPI" && !fsm_vm))
+                    .then(|| format!("{rmgr} {lens} {kind}\n"))
+            })
+            .collect();
+        dumps.push(records);
+    }
+    for kind in [
+        "ADD_LEAF",
+        "MOVE_LEAFS",
+        "ADD_NODE",
+        "SPLIT_TUPLE",
+        "PICKSPLIT",
+        "VACUUM_LEAF",
+        "VACUUM_ROOT",
+        "VACUUM_REDIRECT",
+    ] {
+        assert!(
+            dumps[0].contains(&format!(" {kind}\n")),
+            "stock has no {kind}:\n{}",
+            dumps[0]
+        );
+    }
+    assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
+}
+
+/// P4-4: SP-GiST builds, inserts and VACUUM (`sql/spgist_oracle.sql`, then
+/// `sql/spgist_oracle_more.sql`) after a checkpoint, then a crash: stock
+/// recovers ferrogres's WAL and ferrogres stock's (`-m immediate`), and
+/// both scan (`sql/spgist_oracle_check.sql`) as a stock that ran cleanly.
+#[test]
+fn spgist_wal_recovery() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut ours, stock_crashed, clean) = std::thread::scope(|s| {
+        let a = s.spawn(|| Server::start(&bin, false, next_tag()));
+        let b = s.spawn(|| Server::start(&bin, true, next_tag()));
+        let c = s.spawn(|| Server::start(&bin, true, next_tag()));
+        (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+    });
+    let mut stock_crashed = stock_crashed;
+    for s in [&ours, &stock_crashed, &clean] {
+        let out = s.psql(&[
+            "-q",
+            "-c",
+            "checkpoint",
+            "-f",
+            "spgist_oracle.sql",
+            "-f",
+            "spgist_oracle_more.sql",
+        ]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let mut child = ours.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    start_stock_on(&bin, &ours);
+    let log = std::fs::read_to_string(ours.dir.join("log")).unwrap();
+    assert!(log.contains("redo starts at"), "{log}");
+    let st = Command::new(bin.join("pg_ctl"))
+        .arg("-D")
+        .arg(stock_crashed.dir.join("data"))
+        .args(["-m", "immediate", "-w", "stop"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    restart(&bin, &mut stock_crashed, false);
+    let check = |s: &Server| s.psql(&["-f", "spgist_oracle_check.sql"]);
+    let want = check(&clean);
+    assert!(!want.contains("ERROR"), "{want}");
+    for s in [&ours, &stock_crashed] {
+        let got = check(s);
+        assert!(want == got, "{}", first_diff(&want, &got));
+    }
+}
+
 /// `sql/wal_check.sql` without its amcheck part (stock only).
 fn wal_check_ours() -> String {
     let all = std::fs::read_to_string(

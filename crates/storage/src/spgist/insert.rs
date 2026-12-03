@@ -1020,6 +1020,8 @@ fn init(r: &mut Rel, have: u32) -> Result<()> {
 pub fn build(x: &Transaction, ix: &SpgIndex, rows: Vec<(Tid, Vec<Option<Datum>>)>) -> Result<f64> {
     let c = x.cluster();
     let mut pool = c.buffers.lock();
+    // log_newpage_range(page_std): stale bytes in free space aren't logged
+    pool.standard_pages(ix.loc);
     // a REINDEXed or TRUNCATEd index's new file has build_empty's pages
     let have = pool.nblocks(&c.smgr, ix.loc, Fork::Main)?;
     if have != 0 && have != 3 {
