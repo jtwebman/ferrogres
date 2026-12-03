@@ -365,7 +365,85 @@ impl<'a, 'b> Dp<'a, 'b> {
         } else {
             self.buf.push_str("DEFAULT VALUES");
         }
+        if let Some(oc) = &q.on_conflict {
+            self.on_conflict(oc, relid);
+        }
         self.returning_clause(q);
+    }
+
+    /// `get_insert_query_def`'s ON CONFLICT.
+    fn on_conflict(&mut self, oc: &OnConflictExpr, relid: Oid) {
+        self.buf.push_str(" ON CONFLICT");
+        if !oc.arbiter_elems.is_empty() {
+            self.buf.push('(');
+            // InferenceElem: only the target's columns, unprefixed
+            let save = std::mem::replace(&mut self.varprefix, false);
+            for (i, e) in oc.arbiter_elems.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                let parens = !matches!(&e.expr, Expr::Var(_))
+                    && !matches!(&e.expr, Expr::Func(f) if f.funcformat == CoercionForm::ExplicitCall);
+                if parens {
+                    self.buf.push('(');
+                }
+                self.expr(&e.expr, false);
+                if parens {
+                    self.buf.push(')');
+                }
+                if e.infercollid != 0 {
+                    let n = super::generate_collation_name(self.io.cat, self.io.sp, e.infercollid);
+                    let _ = write!(self.buf, " COLLATE {n}");
+                }
+                if e.inferopclass != 0 {
+                    let typ = self.io.cat.opclass(e.inferopclass).map_or(0, |o| o.opcintype);
+                    let _ = super::opclass_name(self.io, e.inferopclass, typ, &mut self.buf);
+                }
+            }
+            self.buf.push(')');
+            if let Some(w) = &oc.arbiter_where {
+                self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+                self.expr(w, false);
+            }
+            self.varprefix = save;
+        } else if oc.constraint != 0 {
+            let n = self.io.cat.constraint(oc.constraint).map_or("", |c| c.conname.as_str());
+            let _ = write!(self.buf, " ON CONSTRAINT {}", quote(n));
+        }
+        match oc.action {
+            OnConflictKind::Nothing => self.buf.push_str(" DO NOTHING"),
+            OnConflictKind::Update => {
+                // get_update_query_targetlist_def
+                // ponytail: no multiple-column (MULTIEXPR) SET form here.
+                self.buf.push_str(" DO UPDATE SET ");
+                for (i, (attnum, e)) in oc.set.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    let col = (self.io.cat.attribute(relid, *attnum))
+                        .map_or(String::new(), |a| a.attname.clone());
+                    self.buf.push_str(&quote(&col));
+                    self.buf.push_str(" = ");
+                    self.expr(e, false);
+                }
+            }
+            OnConflictKind::Select => {
+                self.buf.push_str(" DO SELECT");
+                self.buf.push_str(match oc.lock_strength {
+                    1 => " FOR KEY SHARE",
+                    2 => " FOR SHARE",
+                    3 => " FOR NO KEY UPDATE",
+                    4 => " FOR UPDATE",
+                    _ => "",
+                });
+            }
+        }
+        if oc.action != OnConflictKind::Nothing
+            && let Some(w) = &oc.where_clause
+        {
+            self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.expr(w, false);
+        }
     }
 
     /// `get_update_query_def`.

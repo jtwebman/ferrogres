@@ -740,6 +740,22 @@ fn rewrite_rule_action(
             map_query_vars(sub, 0, &mut f);
         }
     }
+    // the triggering query must have a RETURNING clause too
+    if action
+        .on_conflict
+        .as_ref()
+        .is_some_and(|oc| oc.action == crate::nodes::OnConflictKind::Select)
+        && (action.returning_list.is_empty() || q.returning_list.is_empty())
+    {
+        return Err(error!(
+            sqlstate::SYNTAX_ERROR,
+            "ON CONFLICT DO SELECT requires a RETURNING clause"
+        )
+        .detail(
+            "A rule action is INSERT ... ON CONFLICT DO SELECT, which requires a RETURNING clause.",
+            vec![],
+        ));
+    }
     if q.returning_list.is_empty() {
         action.returning_list.clear();
     } else if !action.returning_list.is_empty() {
