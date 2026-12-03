@@ -563,7 +563,7 @@ impl Smgr {
                     let (from, to) = (db.join(n), db.join(n.replacen("_init", "", 1)));
                     fs::copy(&from, &to).map_err(|e| fail("copy file", &from, &e))?;
                     File::open(&to)
-                        .and_then(|f| f.sync_all())
+                        .and_then(|f| crate::fsync::fsync_file(&f))
                         .map_err(|e| fail("fsync file", &to, &e))?;
                 }
             }
@@ -576,10 +576,12 @@ impl Smgr {
         self.root.join(path).is_dir()
     }
 
-    /// Copy a database directory's files into a new directory, fsynced
-    /// (copydir.c `copydir` without recursion, as `CreateDatabaseUsingFileCopy`
-    /// uses it). `pg_internal.init` (the relcache init file) is left out, as
-    /// the default WAL_LOG strategy leaves it out: it is rebuilt on connect.
+    /// Copy a database directory's files into a new directory (copydir.c
+    /// `copydir` without recursion, as `CreateDatabaseUsingFileCopy` uses
+    /// it); [`Smgr::sync_dir`] fsyncs them, which copydir does after the
+    /// copy loop too. `pg_internal.init` (the relcache init file) is left
+    /// out, as the default WAL_LOG strategy leaves it out: it is rebuilt on
+    /// connect.
     pub fn copy_dir(&self, src: &str, dst: &str) -> Result<()> {
         let io = |what: &'static str, path: &str, e: &io::Error| {
             let (code, m) = file_error(e);
@@ -601,13 +603,28 @@ impl Smgr {
             let shown = format!("{src}/{}", name.to_string_lossy());
             std::fs::copy(&from, &dest)
                 .map_err(|e| io("could not copy file \"%s\": %m", &shown, &e))?;
-            File::open(&dest)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| fsync_error(&shown, &e))?;
+        }
+        Ok(())
+    }
+
+    /// fsync every file of a directory [`Smgr::copy_dir`] made, then the
+    /// directory itself (copydir.c's second loop). Plain `fsync(2)` like
+    /// `pg_fsync`, not `sync_all` (`F_FULLFSYNC` on macOS, ~30x slower).
+    pub fn sync_dir(&self, dir: &str) -> Result<()> {
+        let to = self.root.join(dir);
+        let entries = std::fs::read_dir(&to).map_err(|e| open_error(dir, &e))?;
+        for ent in entries {
+            let ent = ent.map_err(|e| open_error(dir, &e))?;
+            if ent.file_type().is_ok_and(|t| t.is_file()) {
+                let shown = format!("{dir}/{}", ent.file_name().to_string_lossy());
+                File::open(ent.path())
+                    .and_then(|f| crate::fsync::fsync_file(&f))
+                    .map_err(|e| fsync_error(&shown, &e))?;
+            }
         }
         File::open(&to)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| fsync_error(dst, &e))
+            .and_then(|f| crate::fsync::fsync_file(&f))
+            .map_err(|e| fsync_error(dir, &e))
     }
 
     /// Remove a database directory and everything in it (`rmtree`). Like

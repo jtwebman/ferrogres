@@ -993,7 +993,8 @@ impl Transaction {
         self.pending_deletes
             .borrow_mut()
             .push((Pending::Db(dst), false, self.nest_level()));
-        // Hold the pool so nobody changes src's pages mid-copy.
+        // Hold the pool so nobody changes src's pages mid-copy (stock has
+        // no connection to src instead: CountOtherDBBackends + its lock).
         let mut pool = c.buffers.lock();
         c.smgr.copy_dir(&from, &to)?;
         pool.copy_db(src, dst);
@@ -1010,7 +1011,10 @@ impl Transaction {
             .u32(src.oid)
             .u32(src.tablespace);
         c.log(&r, true)?;
-        Ok(())
+        // The fsyncs take long and need no pool: every session's next page
+        // read waits on it (P1-140). Replay redoes the copy if we crash first.
+        drop(pool);
+        c.smgr.sync_dir(&to)
     }
 
     /// DROP DATABASE: remove the directory and forget its pages when we

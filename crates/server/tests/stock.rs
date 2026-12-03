@@ -1974,6 +1974,49 @@ fn databases() {
     assert!(a == b, "databases.sql: {}", first_diff(&a, &b));
 }
 
+/// CREATE DATABASE doesn't stall other sessions (P1-140): its fsyncs once
+/// ran under the buffer pool lock, so every page read anywhere waited ~1.5 s
+/// (5 s+ under the regress schedule's load).
+#[test]
+fn createdb_no_stall() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let ours = Server::start(&bin, false, next_tag());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (create, worst) = std::thread::scope(|s| {
+        let probe = s.spawn(|| {
+            let mut p = difftest::Session::connect(config(&ours)).unwrap();
+            let mut worst = Duration::ZERO;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                p.run("select count(*) from pg_class", None, false, false);
+                worst = worst.max(t.elapsed());
+            }
+            worst
+        });
+        let mut c = difftest::Session::connect(config(&ours)).unwrap();
+        let t = Instant::now();
+        for i in 0..3 {
+            c.run(
+                &format!("create database nostall{i} template template0"),
+                None,
+                false,
+                false,
+            );
+        }
+        let create = t.elapsed() / 3;
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (create, probe.join().unwrap())
+    });
+    eprintln!("createdb {create:?}, worst probe {worst:?}");
+    assert!(
+        worst < Duration::from_millis(500),
+        "a trivial query took {worst:?} while CREATE DATABASE ran ({create:?} each)"
+    );
+}
+
 /// Other sessions in the database: CREATE DATABASE from it and DROP
 /// DATABASE wait 5 s, then fail with stock's DETAIL; FORCE ends them.
 #[test]
@@ -1989,6 +2032,17 @@ fn databases_in_use() {
         until_ready(&mut r);
         out += &srv.psql(&["-c", "create database p16copy template p16busy"]);
         out += &srv.psql(&["-c", "drop database p16busy"]);
+        out += &srv.psql(&["-c", "drop database p16busy with (force)"]);
+        let m = comparable(wire::read_backend(&mut r).unwrap());
+        out += &format!("{m:?}\n");
+        // A running statement ends with the same FATAL, not a cancel ERROR.
+        out += &srv.psql(&["-c", "create database p16busy"]);
+        let (mut s, mut r) = srv.connect_to("p16busy");
+        until_ready(&mut r);
+        F::Query("select pg_sleep(60)".into())
+            .write(&mut s)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         out += &srv.psql(&["-c", "drop database p16busy with (force)"]);
         let m = comparable(wire::read_backend(&mut r).unwrap());
         out += &format!("{m:?}\n");

@@ -722,6 +722,16 @@ fn command_loop<S: Read + Write>(c: &mut Conn<S>, sess: &mut Session) -> io::Res
             .unwrap_or_else(|p| Err(panic_error(&*p))),
         };
         if let Err(e) = r {
+            // ProcessInterrupts' ProcDiePending: a shutdown (or DROP
+            // DATABASE FORCE) also cancels the running statement, which
+            // then ends the session with this FATAL, not the cancel ERROR.
+            if e.code == sqlstate::QUERY_CANCELED && sess.flags.terminate.load(Ordering::SeqCst) {
+                return c.report(&report!(
+                    Fatal,
+                    sqlstate::ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command"
+                ));
+            }
             sess.error(&mut c.out, e);
             // elog.c send_message_to_frontend flushes every error, so a
             // pipelining client sees it before its Sync (psql's \getresults).

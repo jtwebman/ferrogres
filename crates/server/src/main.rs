@@ -322,6 +322,7 @@ fn shutdown(shared: &Shared, socket_files: &[PathBuf]) {
     ));
     for h in shared.sessions.lock().unwrap().values() {
         h.flags.terminate.store(true, Ordering::SeqCst);
+        h.flags.cancel.store(true, Ordering::SeqCst);
         (h.wake)();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
