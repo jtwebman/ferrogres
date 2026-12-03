@@ -98,10 +98,18 @@ fn conf_lines(path: &std::path::Path) -> Vec<(i32, Vec<String>)> {
 
 fn prefix_mask(v6: bool, bits: u32) -> String {
     if v6 {
-        let m = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+        let m = if bits == 0 {
+            0
+        } else {
+            u128::MAX << (128 - bits)
+        };
         std::net::Ipv6Addr::from(m).to_string()
     } else {
-        let m = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+        let m = if bits == 0 {
+            0
+        } else {
+            u32::MAX << (32 - bits)
+        };
         std::net::Ipv4Addr::from(m).to_string()
     }
 }
@@ -265,7 +273,12 @@ fn multixact_stats(cx: &FnCx, _: &[Option<Datum>]) -> Result<Rows> {
 /// `record_send` (rowtypes.c): attribute count, then (type oid, length, bytes) per column.
 fn record_send(io: &super::typeio::IoCx, d: &Datum) -> Result<Vec<u8>> {
     let r = super::record::deform(io.cat, d)?;
-    let live: Vec<_> = r.desc.iter().zip(&r.vals).filter(|(a, _)| a.typid != 0).collect();
+    let live: Vec<_> = r
+        .desc
+        .iter()
+        .zip(&r.vals)
+        .filter(|(a, _)| a.typid != 0)
+        .collect();
     let mut out = (live.len() as i32).to_be_bytes().to_vec();
     for (a, v) in live {
         out.extend(a.typid.to_be_bytes());
@@ -293,7 +306,9 @@ pub fn native(prosrc: &str) -> Option<Native> {
         "pg_ident_file_mappings" => Native::Set(ident_mappings),
         "pg_get_wait_events" => Native::Set(wait_events),
         // ponytail: no postgresql.conf parse, no prepared transactions, no AIO or shared memory to show.
-        "show_all_file_settings" | "pg_prepared_xact" | "pg_get_aios"
+        "show_all_file_settings"
+        | "pg_prepared_xact"
+        | "pg_get_aios"
         | "pg_get_shmem_allocations" => Native::Set(|_, _| rows(Vec::new())),
         "pg_tablespace_location" => Native::Scalar(tablespace_location),
         "PG_char_to_encoding" => Native::Scalar(|_, a| {
@@ -304,9 +319,12 @@ pub fn native(prosrc: &str) -> Option<Native> {
             ))))
         }),
         "pg_settings_get_flags" => Native::Scalar(settings_get_flags),
-        "record_send" => {
-            Native::Scalar(|cx, a| Ok(Some(Datum::from_bytes(record_send(cx.io, a[0].as_ref().unwrap())?))))
-        }
+        "record_send" => Native::Scalar(|cx, a| {
+            Ok(Some(Datum::from_bytes(record_send(
+                cx.io,
+                a[0].as_ref().unwrap(),
+            )?)))
+        }),
         "pg_get_multixact_stats" => Native::Set(multixact_stats),
         // matches src/backend/replication/logical/origin.c replorigin_create
         "pg_replication_origin_create" => Native::Scalar(|_, a| {

@@ -31,14 +31,14 @@ pub mod sqljson;
 pub mod statfuncs;
 mod sysfk;
 pub mod sysfuncs;
+pub mod sysviewfuncs;
 mod tablefunc;
 pub(crate) mod tidscan;
 pub mod tsfuncs;
 mod tuplehash;
 pub mod typeio;
-pub mod walfuncs;
 pub mod wait_events;
-pub mod sysviewfuncs;
+pub mod walfuncs;
 pub mod window;
 pub mod xidfuncs;
 

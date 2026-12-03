@@ -1420,6 +1420,14 @@ fn functions() {
     }
 }
 
+/// `sql/builtins_145.sql` (P1-182: pg_config, hba/ident views, wait events,
+/// settings flags, tablespace location, cross-type timestamp comparisons
+/// under ANY, record_send); both protocols.
+#[test]
+fn builtins_145() {
+    difftest_file("builtins_145.sql", include_str!("sql/builtins_145.sql"), 15);
+}
+
 /// `sql/builtin_fns.sql` (P1-148: parse_ident, gamma/erf, random ranges,
 /// normalize, encoding conversions, file reads) through `difftest`, simple
 /// and extended protocol, each on fresh folders: zero differences.
