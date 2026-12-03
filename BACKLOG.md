@@ -903,6 +903,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
 - done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
 
+### P1-138 near-pass sweep from the 60/243 run
+- status: doing (agent p1-138)
+- deps: —
+- owns: crates/parser, crates/query, crates/catalog, crates/types (not index AM / brin code, not crates/storage)
+- do: files with the smallest diffs vs expected (60-run diffs saved in main checkout `build/scratch/diffs60.txt`), roughly in this order: copyselect (COPY (SELECT INTO) msg), create_operator (postfix operator msg), errors (missing LINE/position on drop aggregate), transactions (transaction_read_only can't be set locally in functions), maintain_every, mvcc, type_sanity (is_catalog_text_unique_index_oid), oid (input error echoes whole string), timestamptz (deparse `AT TIME ZONE`), bit (deparse `"bit"` quoting in format_type), opr_sanity (pg_encoding_to_char, convert), strings, euc_kr, event_trigger_login (login event triggers), fast_default (rewrite reasons, atthasmissing for volatile defaults), jsonb_jsonpath (TIME(n) precision warnings), case, create_role, portals_inflight, replica_identity, tsearch, matview, oid8, pg_dependencies, pg_lsn, psql_crosstab, alter_column_type, select_having, create_procedure, insert_conflict, polygon, combocid, namespace, enum, portals. Skip json/jsonb histogram_bounds (needs ANALYZE stats, P2-9) and C-language test functions from regress.so.
+- done when: each fixed file matches expected run individually through psql (or its remaining diff is noted here); stock test covering the fixes 0 diffs; regress count ≥ 60.
+
 ### P1-137 VACUUM follow-ups from P1-135 (correctness/compat)
 - status: todo
 - deps: P1-135
