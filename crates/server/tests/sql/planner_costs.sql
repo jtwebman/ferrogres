@@ -1,4 +1,5 @@
--- P1-169: innerrel_is_unique (analyzejoins.c): an inner side proven to
+-- P1-169: planner cost gaps.
+-- innerrel_is_unique (analyzejoins.c): an inner side proven to
 -- have one match per outer row by a unique index (join clauses, or
 -- restrictions to constants) or by a subquery's DISTINCT / GROUP BY /
 -- UNION / aggregate is "Inner Unique", and its join is costed as stopping
@@ -37,8 +38,34 @@ EXPLAIN SELECT * FROM iu1 JOIN (SELECT w, max(id) FROM iu3 GROUP BY w) s ON iu1.
 EXPLAIN SELECT * FROM iu1 JOIN (SELECT max(id) AS m FROM iu3) s ON iu1.v = s.m;
 EXPLAIN (FORMAT JSON, COSTS OFF) SELECT iu1.id FROM iu1 JOIN iu2 ON iu1.id = iu2.id;
 
+-- mergejoinscansel: a merge join reads its inputs only over the range
+-- where both have values (histogram and MCV ends)
+CREATE TABLE ms1 (a int, b int8, c int);
+CREATE TABLE ms2 (a int, b int8);
+INSERT INTO ms1 SELECT g, g, g % 100 FROM generate_series(1, 10000) g;
+INSERT INTO ms2 SELECT g % 700 + 300, g % 700 + 300 FROM generate_series(1, 2000) g;
+INSERT INTO ms2 SELECT NULL, NULL FROM generate_series(1, 50) g;
+CREATE INDEX ms1_a ON ms1 (a);
+CREATE INDEX ms1_b ON ms1 (b);
+ANALYZE ms1, ms2;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.a = ms2.a;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.b = ms2.a;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.a = ms2.b;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.a = ms2.a ORDER BY ms1.a DESC;
+EXPLAIN SELECT * FROM ms2 LEFT JOIN ms1 ON ms1.a = ms2.a;
+EXPLAIN SELECT * FROM ms1 LEFT JOIN ms2 ON ms1.a = ms2.a;
+EXPLAIN SELECT * FROM ms1 WHERE NOT EXISTS (SELECT 1 FROM ms2 WHERE ms2.a = ms1.a);
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.c = ms2.a;
+SET enable_hashjoin = off;
+SET enable_nestloop = off;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.c = ms2.a;
+EXPLAIN SELECT * FROM ms1 JOIN ms2 ON ms1.a = ms2.a ORDER BY ms1.a NULLS FIRST;
+RESET enable_hashjoin;
+RESET enable_nestloop;
+
 -- results
 SELECT count(*) FROM iu1 JOIN iu2 ON iu1.id = iu2.id;
 SELECT count(*) FROM iu3 LEFT JOIN iu2 ON iu3.id = iu2.id;
 SELECT count(*) FROM iu1 JOIN (SELECT DISTINCT w FROM iu3) s ON iu1.v = s.w;
 SELECT count(*) FROM iu3 JOIN iu4 ON iu3.id = iu4.a AND iu3.w = iu4.b;
+SELECT count(*), min(ms1.a), max(ms1.a) FROM ms1 JOIN ms2 ON ms1.a = ms2.a;

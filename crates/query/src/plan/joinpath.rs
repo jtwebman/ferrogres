@@ -1641,9 +1641,24 @@ impl<'a> Solver<'_, 'a> {
         // clauses
         let skip_mark = s.factors.is_some() && others.is_empty();
         let no_rescan = skip_mark || s.jointype == JoinType::UniqueOuter;
+        // cached_scansel of the first clause by the first outer pathkey
+        let scansel = {
+            let okeys = outer_sort.as_deref().unwrap_or(&o.pathkeys);
+            let strategy = okeys.first().map_or((0, false, false), |pk| {
+                (pk.opfamily, pk.reverse, pk.nulls_first)
+            });
+            let first = mcs.first();
+            self.est.merge_scansel(
+                first.map(|m| &self.clauses[m.0]),
+                first.is_some_and(|m| m.1),
+                strategy,
+                s.jointype,
+                LVL,
+            )
+        };
         let (bare, matest, mat_cheaper) = self
             .est
-            .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, LVL);
+            .mergejoin_est(oe, ie, &mc, &others, s.rows, no_rescan, scansel, LVL);
         // final_cost_mergejoin's choices (PGS_MERGEJOIN_PLAIN/_MATERIALIZE)
         let plain_ok = self.en.mergejoin;
         let mat_ok = self.en.mergejoin && self.en.material;
