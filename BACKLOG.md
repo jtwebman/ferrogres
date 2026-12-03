@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-151 small-feature sweep from the 109/243 run
+- status: doing (agent p1-151)
+- deps: —
+- owns: crates/types, crates/query (exec funcs, analyze for SRFs/limit), crates/catalog (visibility fns) — not aggregates/window (P1-150), not plan/pullup (P1-123)
+- do: by errors per file (109-run diffs in main checkout `build/scratch/diffs109.txt`): point/box subscripting `p[0]`, `b[1]` incl. assignment (geometry 14, arrays 9, point, create_index, gist, create_am); width_bucket (all forms, arrays 8); pg_advisory_xact_lock & the rest of the advisory family on our lock manager (advisory_lock); has_largeobject_privilege (privileges 27); pg_opfamily_is_visible / pg_opclass_is_visible / other *_is_visible (psql); pg_indexam_has_property / pg_index_has_property / pg_index_column_has_property / pg_indexam_progress_phasename (amutils); pg_get_catalog_foreign_keys (oidjoins); misc_functions' pg_split_walfile_name, pg_walfile_name(_offset), pg_stat_file, pg_ls_waldir etc.; FETCH FIRST ... WITH TIES (limit 8); SQL functions returning rows outside FROM (rangefuncs 6); set-returning functions in GROUP BY (tsrf 7, groupingsets, subselect); toast. reloptions (reloptions, alter_table, vacuum).
+- done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-150 aggregate and window-function gaps
 - status: doing (agent p1-150)
 - deps: —
