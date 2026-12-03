@@ -7507,6 +7507,14 @@ fn subquery_stats() {
     );
 }
 
+/// `sql/join_removal.sql` (P1-176: left joins to a relation distinct for
+/// the join quals and read nowhere else are removed; semi joins to one are
+/// inner joins).
+#[test]
+fn join_removal() {
+    difftest_file("join_removal.sql", include_str!("sql/join_removal.sql"), 20);
+}
+
 /// `sql/planner_costs.sql` (P1-169: innerrel_is_unique for unique indexes
 /// and DISTINCT / GROUP BY / UNION / aggregate subqueries, "Inner Unique"
 /// and the first-match join costs; mergejoinscansel); plans with costs,
