@@ -785,6 +785,48 @@ pub fn dcbrt(v: f64) -> f64 {
     v.cbrt()
 }
 
+/// `derf`
+pub fn derf(v: f64) -> Result<f64> {
+    let r = crate::libm::erf(v);
+    if r.is_infinite() {
+        return Err(overflow());
+    }
+    Ok(r)
+}
+/// `derfc`
+pub fn derfc(v: f64) -> Result<f64> {
+    let r = crate::libm::erfc(v);
+    if r.is_infinite() {
+        return Err(overflow());
+    }
+    Ok(r)
+}
+/// `dgamma`: tgamma with the overflow/underflow reporting of float.c.
+pub fn dgamma(v: f64) -> Result<f64> {
+    if v.is_nan() {
+        return Ok(v);
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { Err(overflow()) } else { Ok(v) };
+    }
+    let r = crate::libm::tgamma(v);
+    if r.is_infinite() || r.is_nan() {
+        return Err(if r != 0.0 { overflow() } else { underflow() });
+    }
+    if r == 0.0 {
+        return Err(underflow());
+    }
+    Ok(r)
+}
+/// `dlgamma`
+pub fn dlgamma(v: f64) -> Result<f64> {
+    let r = crate::libm::lgamma(v);
+    if r.is_infinite() && !v.is_infinite() {
+        return Err(overflow());
+    }
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

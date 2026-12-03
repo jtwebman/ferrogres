@@ -565,6 +565,29 @@ pub fn native(prosrc: &str) -> Option<Native> {
             check_bounds(lo <= hi)?;
             Ok(Some(Datum::from_i64(prng(cx, |s| s.int64_range(lo, hi))?)))
         }),
+        "date_random" => Scalar(|cx, a| {
+            let (lo, hi) = (a[0].as_ref().unwrap().as_i32(), a[1].as_ref().unwrap().as_i32());
+            check_bounds(lo <= hi)?;
+            if lo == i32::MIN || hi == i32::MAX {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "lower and upper bounds must be finite"
+                ));
+            }
+            let v = prng(cx, |s| s.int64_range(lo as i64, hi as i64))?;
+            Ok(Some(Datum::from_i32(v as i32)))
+        }),
+        "timestamp_random" | "timestamptz_random" => Scalar(|cx, a| {
+            let (lo, hi) = (int_arg(&a[0]), int_arg(&a[1]));
+            check_bounds(lo <= hi)?;
+            if lo == i64::MIN || hi == i64::MAX {
+                return Err(error!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "lower and upper bounds must be finite"
+                ));
+            }
+            Ok(Some(Datum::from_i64(prng(cx, |s| s.int64_range(lo, hi))?)))
+        }),
         "numeric_random" => Scalar(|cx, a| {
             let (lo, hi) = (bytes(&a[0]), bytes(&a[1]));
             let r = prng(cx, |s| {
