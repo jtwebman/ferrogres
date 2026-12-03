@@ -2831,6 +2831,12 @@ impl<'a> Estimator<'a> {
                     .map(|f| self.function_rows(&f.funcexpr))
                     .fold(1.0, f64::max);
                 let mut e = scan(qual, tuples, 0.0, fc.startup + fc.per_tuple);
+                if let Plan::FunctionScan { scanrelid, .. } = p {
+                    // relid 0: no statistics, but estimate_num_groups sees its size
+                    self.rels
+                        .borrow_mut()
+                        .insert((lvl, *scanrelid), (tuples, e.rows, 0));
+                }
                 e.width = functions
                     .iter()
                     .map(|f| cost::expr_width(self.cat, &f.funcexpr))
