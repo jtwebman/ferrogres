@@ -461,6 +461,13 @@ impl Ece<'_, '_> {
                 p.expr = self.fold(p.expr)?;
                 Expr::JsonIsPredicate(p)
             }
+            Expr::XmlExpr(mut x) => {
+                x.args = std::mem::take(&mut x.args)
+                    .into_iter()
+                    .map(|a| self.fold(a))
+                    .collect::<Result<_>>()?;
+                Expr::XmlExpr(x)
+            }
             Expr::NamedArg(mut n) => {
                 n.arg = self.fold(n.arg)?;
                 Expr::NamedArg(n)

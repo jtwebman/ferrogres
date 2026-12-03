@@ -1290,6 +1290,11 @@ impl<'a> Ex<'a> {
                 ));
                 buf.push(')');
             }
+            Expr::XmlExpr(x) => {
+                buf.push('(');
+                self.expr(buf, &x.args[0], ctx, lvl, prefix, true);
+                buf.push_str(" IS DOCUMENT)");
+            }
             Expr::SubPlan(sp) => self.subplan_ref(buf, sp, ctx, lvl, prefix),
         }
     }

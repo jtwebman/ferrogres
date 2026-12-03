@@ -1133,6 +1133,17 @@ impl<'a, 'b> Dp<'a, 'b> {
             }
             Expr::JsonConstructor(c) => self.json_constructor(c),
             Expr::JsonExpr(j) => self.json_expr(j, showimplicit),
+            // matches src/backend/utils/adt/ruleutils.c get_rule_expr T_XmlExpr (IS_DOCUMENT)
+            Expr::XmlExpr(x) => {
+                if !self.pretty.paren {
+                    self.buf.push('(');
+                }
+                self.expr_paren(&x.args[0], false, e);
+                self.buf.push_str(" IS DOCUMENT");
+                if !self.pretty.paren {
+                    self.buf.push(')');
+                }
+            }
             Expr::JsonIsPredicate(p) => {
                 if !self.pretty.paren {
                     self.buf.push('(');

@@ -988,6 +988,7 @@ fn check_simple_rowfilter(cx: &Cx, e: &Expr) -> Result<()> {
             | Expr::Row(_)
             | Expr::Coalesce(_)
             | Expr::MinMax(_)
+            | Expr::XmlExpr(_)
             | Expr::NullTest(_)
             | Expr::BooleanTest(_) => {}
             _ => {

@@ -95,6 +95,16 @@ pub enum Expr {
     JsonIsPredicate(Box<JsonIsPredicate>),
     /// JSON_EXISTS / JSON_QUERY / JSON_VALUE (`JsonExpr`).
     JsonExpr(Box<JsonExpr>),
+    /// `xml IS DOCUMENT` (`XmlExpr`; the other XML ops aren't analyzed yet).
+    XmlExpr(Box<XmlExpr>),
+}
+
+/// `XmlExpr`, so far only `IS_DOCUMENT` (one xml argument, boolean result).
+#[derive(Clone, Debug, PartialEq)]
+pub struct XmlExpr {
+    pub op: parser::ast::XmlExprOp,
+    pub args: Vec<Expr>,
+    pub location: Loc,
 }
 
 /// `JsonBehavior`: `expr` is the value (`None` for ERROR); `coerce` says to
@@ -741,7 +751,11 @@ impl Expr {
             Expr::Func(f) => f.funcresulttype,
             Expr::NamedArg(n) => n.arg.typ(),
             Expr::Op(o) => o.opresulttype,
-            Expr::ScalarArrayOp(_) | Expr::Bool(_) | Expr::NullTest(_) | Expr::BooleanTest(_) => {
+            Expr::ScalarArrayOp(_)
+            | Expr::Bool(_)
+            | Expr::NullTest(_)
+            | Expr::BooleanTest(_)
+            | Expr::XmlExpr(_) => {
                 types::typoid::BOOL
             }
             Expr::Relabel(r) => r.resulttype,
@@ -859,6 +873,7 @@ impl Expr {
             Expr::ScalarArrayOp(_)
             | Expr::Bool(_)
             | Expr::NullTest(_)
+            | Expr::XmlExpr(_)
             | Expr::BooleanTest(_)
             | Expr::NextValue(_)
             | Expr::GroupingFunc(_)
@@ -920,6 +935,7 @@ impl Expr {
             Expr::Op(o) => leftmost(o.location.0, list(&o.args)),
             Expr::ScalarArrayOp(o) => leftmost(o.location.0, list(&o.args)),
             Expr::Bool(b) => leftmost(b.location.0, list(&b.args)),
+            Expr::XmlExpr(x) => leftmost(x.location.0, list(&x.args)),
             Expr::Relabel(r) => leftmost(r.location.0, r.arg.location()),
             Expr::Collate(c) => leftmost(c.location.0, c.arg.location()),
             Expr::Returning(r) => r.retexpr.location(),
@@ -970,6 +986,7 @@ impl Expr {
             | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
             Expr::CurrentOf(c) => c.args.iter().collect(),
+            Expr::XmlExpr(x) => x.args.iter().collect(),
             Expr::SubLink(s) => s.testexpr.iter().collect(),
             Expr::SubPlan(s) => s.testexpr.iter().chain(&s.args).collect(),
             Expr::Func(f) => f.args.iter().collect(),
@@ -1041,6 +1058,7 @@ impl Expr {
             | Expr::MergeSupportFunc(_)
             | Expr::NextValue(_) => vec![],
             Expr::CurrentOf(c) => c.args.iter_mut().collect(),
+            Expr::XmlExpr(x) => x.args.iter_mut().collect(),
             Expr::SubLink(s) => s.testexpr.iter_mut().collect(),
             Expr::SubPlan(s) => {
                 let s = &mut **s;

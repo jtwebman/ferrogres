@@ -1155,6 +1155,21 @@ pub fn compile(cat: &CatalogSnapshot, e: &Expr, layout: &Layout) -> Result<ExprS
             None => return Err(crate::analyze::not_supported("this SQL function")),
         },
         Expr::NextValue(n) => ExprState::NextValue(n.seqid, n.type_id),
+        // ExecEvalXmlExpr IS_DOCUMENT: null in, null out; else xml_is_document,
+        // which without libxml is NO_XML_SUPPORT.
+        Expr::XmlExpr(x) => ExprState::Native(Box::new(NativeCall {
+            f: |_, _| Err(super::typeio::no_xml_support()),
+            strict: true,
+            args: x
+                .args
+                .iter()
+                .map(|a| compile(cat, a, layout))
+                .collect::<Result<_>>()?,
+            argtypes: vec![142],
+            rettype: types::typoid::BOOL,
+            variadic: false,
+            collation: 0,
+        })),
         Expr::CurrentOf(c) => {
             use super::typeio::oid::TID;
             use types::typoid::{OID, TEXT};

@@ -678,6 +678,23 @@ impl<'a> Reader<'a> {
                 args: self.list_field("args", Reader::expr)?,
                 location: self.location()?,
             }),
+            "XMLEXPR" => {
+                if self.int("op")? != 7 {
+                    return Err(self.bad()); // only IS_DOCUMENT so far
+                }
+                for f in ["name", "named_args", "arg_names"] {
+                    self.skip_field(f)?;
+                }
+                let args = self.list_field("args", Reader::expr)?;
+                for f in ["xmloption", "indent", "type", "typmod"] {
+                    self.skip_field(f)?;
+                }
+                Expr::XmlExpr(Box::new(crate::nodes::XmlExpr {
+                    op: parser::ast::XmlExprOp::Document,
+                    args,
+                    location: self.location()?,
+                }))
+            }
             "MINMAXEXPR" => Expr::MinMax(MinMaxExpr {
                 minmaxtype: self.oid("minmaxtype")?,
                 minmaxcollid: self.oid("minmaxcollid")?,

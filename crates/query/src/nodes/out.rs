@@ -648,6 +648,15 @@ fn node(s: &mut Out, e: &Expr) {
                 p.expr_base_type
             );
         }
+        // outXmlExpr; op 7 = IS_DOCUMENT
+        Expr::XmlExpr(x) => {
+            s.push_str("{XMLEXPR :op 7 :name <> :named_args <> :arg_names <> :args ");
+            list(s, &x.args, node);
+            w!(
+                " :xmloption 1 :indent false :type 0 :typmod -1 :location {}}}",
+                x.location.0
+            );
+        }
         Expr::CurrentOf(c) => {
             let cvarno = match c.args.first() {
                 Some(Expr::Var(v)) => v.varno,
