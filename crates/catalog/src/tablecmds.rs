@@ -1329,6 +1329,20 @@ impl CatalogSnapshot {
         cur.delete_where(x, PG_STATISTIC, 2, |v| {
             o(v, 0) == relid && s2(v, 1) == attnum
         })?;
+        // The snapshot's copy of those rows goes too (the planner reads it).
+        let mut m = (*rows.statistic.0).clone();
+        m.retain(|k, _| (k.0, k.1) != (relid, attnum));
+        rows.statistic = crate::Statistics(std::sync::Arc::new(m));
+        // Extended statistics using the column: stock rebuilds the objects
+        // (ATPostAlterTypeCleanup), which leaves them without data until the
+        // next ANALYZE; the old data is for the old type.
+        let stxs: Vec<Oid> = (cur.column_dependents(x, relid, attnum)?.iter())
+            .filter(|d| d.0 == crate::PG_STATISTIC_EXT)
+            .map(|d| d.1)
+            .collect();
+        if !stxs.is_empty() {
+            cur.delete_where(x, crate::PG_STATISTIC_EXT_DATA, 1, |v| stxs.contains(&o(v, 0)))?;
+        }
         Ok(CatalogSnapshot::new(self.db, rows))
     }
 
