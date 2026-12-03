@@ -917,6 +917,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-148 missing built-in functions and encodings
+- status: doing (agent p1-148)
+- deps: —
+- owns: crates/types (functions, encodings), crates/query (function registry/fmgr glue only)
+- do: name parse_ident; float8 gamma/lgamma/erf/erfc; random(min,max) for int/bigint/numeric + random_normal + setseed determinism like stock (random); unicode normalize/is_normalized (port upstream's src/include/common/unicode_norm_table.h + unicode_normprops_table.h as a generated Rust table file; unicode_1, collate.icu); nameregexeq & friends (sequence); pg_timezone_abbrevs_zone, pg_get_backend_memory_contexts (sysviews); encoding conversions EUC_KR, GB18030, EUC_JP etc. from upstream's src/backend/utils/mb/Unicode/*.map (generated Rust tables, no new crate) + pg_read_binary_file (euc_kr, copyencoding, conversion); then other "function X is not implemented yet" in the 91 diffs by file count.
+- done when: those hunks gone from name, float8, random, unicode_1, sequence, sysviews, euc_kr, copyencoding run individually; stock test 0 diffs; regress count not lower.
+
 ### P1-147 cumulative statistics (pgstat)
 - status: doing (agent p1-147)
 - deps: —
@@ -925,7 +932,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: stats, stats_rewrite, vacuum, guc, copy, sysviews hunks about pg_stat_* gone (run individually); stock test 0 diffs (counters after a scripted workload equal stock's); regress count not lower.
 
 ### P1-145 near-pass sweep from the 91/243 run
-- status: doing (agent p1-145)
+- status: done (left: publication XML IS DOCUMENT; index_including row-comparison index quals; create_table whole-row partition key deparse + "being used by active queries"; database ALTER DATABASE SET TABLESPACE; portals_inflight portal-in-setup drop + pg_cursors; copydml utility actions in rules + AFTER-trigger notice order; namespace ANALYZE on index exprs + CLUSTER sort path; create_procedure INOUT record→composite; strings SQL-fn CONTEXT + TOAST compression; mvcc kill_prior_tuple; select partial-index filter under FOR UPDATE; alter_column_type; not examined: generated_stored, hash_part, combocid, enum, select_into, gin, portals, create_schema, event_trigger, privileges, create_index, geometry, arrays, create_am, gist, compression, tsearch; encodings → P1-148)
 - deps: —
 - owns: crates/parser, crates/query, crates/catalog, crates/types (not planner join search / plan/joinpath.rs, not FROM-clause analysis — P1-146)
 - do: smallest diffs first (91-run diffs saved in main checkout `build/scratch/diffs91.txt`): mvcc, select, insert, namespace, opr_sanity (oidvectoreq), euc_kr (EUC_KR conversion), tstypes (tsvectorin), database (ALTER DATABASE SET TABLESPACE), publication, strings, tsearch, oid8, pg_lsn, portals_inflight (cursor already in use), replica_identity, create_procedure (record → composite cast for INOUT), index_including, create_cast (I/O of types made by CREATE TYPE with SQL I/O fns), alter_column_type, copyencoding (GB18030, pg_read_binary_file), create_table, insert_conflict (arbiter matching), event_trigger + create_index + privileges (REINDEX SCHEMA/SYSTEM/DATABASE), hash_func (varbit/oidvector/range extended hashes), compression, generated_stored, hash_part, create_schema, combocid, enum, tid (currtid2), point/box subscripting (arrays, geometry, point, create_am, create_index, gist), portals, copydml (COPY (INSERT/UPDATE/DELETE ... RETURNING)), gin (gin_clean_pending_list), select_into (EXPLAIN CREATE TABLE AS). Skip C-language regress.so functions, numa.
