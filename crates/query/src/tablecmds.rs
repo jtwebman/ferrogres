@@ -550,6 +550,8 @@ fn cmd_name(t: T) -> &'static str {
         T::ValidateConstraint => "VALIDATE CONSTRAINT",
         T::AlterConstraint => "ALTER CONSTRAINT",
         T::ReplicaIdentity => "REPLICA IDENTITY",
+        T::SetOptions => "ALTER COLUMN ... SET",
+        T::ResetOptions => "ALTER COLUMN ... RESET",
         T::SetStatistics => "ALTER COLUMN ... SET STATISTICS",
         T::SetStorage => "ALTER COLUMN ... SET STORAGE",
         T::SetCompression => "ALTER COLUMN ... SET COMPRESSION",
@@ -2980,7 +2982,11 @@ pub(crate) fn rename(
     }
     if matches!(
         stmt.rename_type,
-        ObjectType::Table | ObjectType::View | ObjectType::Matview | ObjectType::ForeignTable
+        ObjectType::Table
+            | ObjectType::View
+            | ObjectType::Matview
+            | ObjectType::ForeignTable
+            | ObjectType::Index
     ) {
         let Some(relid) = alter_target(cx, ctx, rv, stmt.missing_ok)? else {
             skip_notice(notices, &rv.relname);
@@ -3010,7 +3016,20 @@ pub(crate) fn rename(
                 "\"%s\" is not a materialized view", &rv.relname
             ));
         }
-        return Ok(Some(cat.rename_relation(ctx.xact, relid, &stmt.newname)?));
+        let snap = cat.rename_relation(ctx.xact, relid, &stmt.newname)?;
+        // RenameRelationInternal: an index renames its constraint too
+        if matches!(cat.rel(relid).map(|r| r.relkind), Some(b'i' | b'I'))
+            && let Some(con) = (cat.rows.constraint.iter())
+                .find(|k| k.conindid == relid && matches!(k.contype, b'p' | b'u' | b'x'))
+        {
+            ctx.xact.command_counter_increment()?;
+            return Ok(Some(snap.rename_constraint(
+                ctx.xact,
+                con.oid,
+                &stmt.newname,
+            )?));
+        }
+        return Ok(Some(snap));
     }
     // renameatt
     let Some(relid) = cat.range_var_get_relid(

@@ -100,6 +100,7 @@ fn handles_table_utility(stmt: &Stmt) -> bool {
             matches!(
                 r.rename_type,
                 ObjectType::Attribute
+                    | ObjectType::Index
                     | ObjectType::Table
                     | ObjectType::View
                     | ObjectType::Matview
@@ -216,6 +217,7 @@ fn command_name(stmt: &Stmt) -> &'static str {
         Stmt::AlterTable(a) if a.objtype == ObjectType::Index => "ALTER INDEX",
         Stmt::AlterTable(a) if a.objtype == ObjectType::Type => "ALTER TYPE",
         Stmt::Rename(r) if r.rename_type == ObjectType::Attribute => "ALTER TYPE",
+        Stmt::Rename(r) if r.rename_type == ObjectType::Index => "ALTER INDEX",
         _ => "ALTER TABLE",
     }
 }
