@@ -15,7 +15,8 @@ Later phases are coarse on purpose; split them into tasks when we get there.
 
 Decisions that need a human. Agents: add here, then work on something else.
 
-(none open)
+Q3. **ICU collations (wrong results today).** collate.icu.utf8 (1,328 diff lines) sorts and compares ICU-collated text by raw bytes: wrong ORDER BY and WHERE results, not just output format. Options: (a) link the system ICU C library via FFI (needs ICU at build time, unsafe FFI + fuzz target, breaks the "few dependencies"/WASM goals unless optional), (b) implement the Unicode Collation Algorithm in Rust with generated DUCET/CLDR root tables (no dependency, works in WASM, big job; tailorings like `und-u-kf-upper` and nondeterministic collations on top), (c) leave ICU as a documented deviation for now. Lead's recommendation: (b), root collation first, behind the existing collation provider code.
+
 
 Answered:
 - Q1. Push finished tasks straight to `main`. No GitHub Actions CI until a beta (CPU credits); all checks run locally via `scripts/check.sh`.
@@ -923,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - owns: crates/query (analyze/transform of targets and FROM functions, exec of FieldStore/record expansion), crates/parser if needed
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
+
+### P1-168 polymorphic range/multirange resolution and unknown literals
+- status: doing (agent, branch p1-168)
+- deps: —
+- owns: crates/query (analyze: function resolution, parse_coerce polymorphic resolution; SQL function bodies), crates/types only if a range/multirange helper is missing
+- do: polymorphism regress: anyrange/anymultirange/anycompatiblerange/anycompatiblemultirange arguments and results ("range types is not supported yet", polyf(int4range…)/polyf(int4multirange…) not found, lower(anycompatiblemultirange)); "failed to find conversion function from unknown to integer/text" (unknown literals reaching polymorphic SQL functions / defaults, e.g. polyf(null), dfunc(a => 1)); "input of type cstring is not supported yet". Match parse_coerce.c enforce_generic_type_consistency / resolve_polymorphic_argtypes / check_generic_type_consistency and funcapi.c resolve_polymorphic_tupdesc.
+- done when: those hunks gone from polymorphism run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-167 identity columns on partitioned tables
 - status: todo
