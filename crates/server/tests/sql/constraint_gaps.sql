@@ -146,3 +146,61 @@ select conrelid::regclass::text as rel, conname, convalidated, conislocal, conin
 select attrelid::regclass::text as rel, attname, attnotnull from pg_attribute
   where attrelid::regclass::text like 'nnv%' and attnum > 0 order by 1, 2;
 select * from nnv5 where id is not null order by 1;
+-- deferrable UNIQUE / PRIMARY KEY / EXCLUDE (P1-143b)
+create table exd1 (i int unique deferrable, t text);
+insert into exd1 values (0, 'a'), (1, 'b'), (2, 'c');
+update exd1 set i = i + 1;
+insert into exd1 values (1, 'x');
+begin;
+set constraints exd1_i_key deferred;
+insert into exd1 values (1, 'y');
+delete from exd1 where t = 'a';
+commit;
+begin;
+set constraints all deferred;
+insert into exd1 values (2, 'z');
+set constraints all immediate;
+rollback;
+create table exd2 (i int primary key deferrable initially deferred, t text);
+insert into exd2 values (1, 'a'), (2, 'b');
+begin;
+insert into exd2 values (1, 'c');
+update exd2 set t = 'cc' where t = 'c';
+commit;
+begin;
+insert into exd2 values (2, 'd');
+update exd2 set i = 3 where t = 'd';
+commit;
+insert into exd2 values (1, 'e') on conflict do nothing;
+create table exd3 (f1 int, f2 int, constraint exd3_con exclude (f1 with =) initially deferred);
+insert into exd3 values (1), (2);
+insert into exd3 values (1) on conflict on constraint exd3_con do nothing;
+begin;
+insert into exd3 values (2, 1);
+delete from exd3 where f1 = 2 and f2 is null;
+update exd3 set f2 = 2 where f1 = 2;
+commit;
+begin;
+insert into exd3 values (3), (3);
+commit;
+create table exd4 (i int);
+create unique index exd4_i on exd4 (i);
+alter table exd4 add constraint exd4_u unique using index exd4_i deferrable initially deferred;
+select * from exd1 order by 1, 2;
+select * from exd2 order by 1, 2;
+select * from exd3 order by 1, 2;
+select tgrelid::regclass::text as rel, regexp_replace(tgname, '_[0-9]+$', '') as name, tgfoid::regproc, tgtype,
+       tgisinternal, tgconstrrelid, tgconstrindid::regclass, c.conname, tgdeferrable, tginitdeferred, tgnargs
+  from pg_trigger t join pg_constraint c on c.oid = t.tgconstraint
+  where tgrelid::regclass::text like 'exd%' order by 1, 2;
+alter table exd1 drop constraint exd1_i_key;
+select count(*) from pg_trigger where tgrelid = 'exd1'::regclass;
+-- expression keys in error details
+create table exd5 (c1 circle, c2 text, exclude using gist (c1 with &&, (c2::circle) with &&));
+insert into exd5 values ('<(0,0), 5>', '<(0,0), 5>');
+insert into exd5 values ('<(1,1), 5>', '<(0,0), 4>');
+insert into exd5 values ('<(9,9), 1>', '<(9,9), 1>'), ('<(9,9), 1>', '<(9,9), 1>');
+alter table exd5 add exclude using gist (c1 with &&, (c2::circle) with &&);
+create table exd6 (a int, b text);
+create unique index exd6_x on exd6 (a, lower(b), (a + 1));
+insert into exd6 values (1, 'A'), (1, 'a');

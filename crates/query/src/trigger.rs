@@ -943,6 +943,8 @@ struct Trig {
     when: Option<std::result::Result<ExprState, PgError>>,
     /// A foreign key's `RI_FKey_*` trigger.
     ri: Option<crate::ri_triggers::RiFn>,
+    /// A DEFERRABLE constraint's `unique_key_recheck` trigger.
+    recheck: bool,
 }
 
 /// A table's triggers (`TriggerDesc`), in firing (name) order.
@@ -995,6 +997,9 @@ impl RelTriggers {
                 args: t.args(),
                 when,
                 ri: crate::ri_triggers::RiFn::of(cat, t.tgfoid),
+                recheck: (cat.proc(t.tgfoid)).is_some_and(|p| {
+                    p.prolang == catalog::INTERNAL_LANGUAGE_ID && p.prosrc == "unique_key_recheck"
+                }),
             });
         }
         let keep: Vec<usize> = (0..natts).filter(|&i| !attrs[i].attisdropped).collect();
@@ -1555,6 +1560,17 @@ impl AfterQueue {
                 Some(true) if !pk_side => continue,
                 _ => {}
             }
+            // queued only for a row that might conflict (AfterTriggerSaveEvent's
+            // recheckIndexes)
+            if t.recheck {
+                let (Some(n), Some(tid)) = (new, tids.1) else {
+                    continue;
+                };
+                let index = t.row.tgconstrindid;
+                if !crate::indexcmds::unique_recheck(cx, rt.rel.oid, index, n, tid, false)? {
+                    continue;
+                }
+            }
             if let Some(f) = t.ri
                 && event & (UPDATE | DELETE) != 0
                 && !crate::ri_triggers::needed(
@@ -1631,6 +1647,15 @@ impl AfterQueue {
             std::mem::take(&mut *self.0.borrow_mut()).into();
         while let Some(e) = q.pop_front() {
             let t = &e.rt.trigs[e.trig];
+            if t.recheck
+                && let (Some(n), Some(tid)) = (e.new.as_ref(), e.new_tid)
+            {
+                let t0 = std::time::Instant::now();
+                let index = t.row.tgconstrindid;
+                crate::indexcmds::unique_recheck(cx, e.rt.rel.oid, index, n, tid, true)?;
+                cx.trigger_fired(e.rt.rel.oid, &t.row, t0.elapsed().as_secs_f64());
+                continue;
+            }
             if let Some(f) = t.ri {
                 let mut spill = AfterQueue(Default::default(), trans.clone());
                 let t0 = std::time::Instant::now();

@@ -56,6 +56,8 @@ struct InsertState {
     postingoff: i32,
     /// `check_unique` found a live entry for this heap tuple.
     conflict: Option<Tid>,
+    /// `UNIQUE_CHECK_EXISTING`: the entry being rechecked (not a conflict).
+    own: Option<Tid>,
 }
 
 /// `_bt_doinsert`: add `values` pointing at heap tuple `htid` of `heap`.
@@ -153,6 +155,7 @@ fn insert_once(
         stricthigh: 0,
         postingoff: 0,
         conflict: None,
+        own: None,
     };
     if checkingunique {
         if let Some(xwait) = r.check_unique(&mut st, x, heap, dup)? {
@@ -185,6 +188,19 @@ pub fn find_conflict(
     heap: RelFileLocator,
     values: &[Option<Datum>],
 ) -> Result<Option<Tid>> {
+    find_other(x, ix, heap, values, None)
+}
+
+/// [`find_conflict`] for the entry already there for heap tuple `own`
+/// (`UNIQUE_CHECK_EXISTING`, a deferred uniqueness check): another live
+/// entry with an equal key.
+pub fn find_other(
+    x: &Transaction,
+    ix: &BtIndex,
+    heap: RelFileLocator,
+    values: &[Option<Datum>],
+    own: Option<Tid>,
+) -> Result<Option<Tid>> {
     let c = x.cluster();
     let itup = form_tuple(&ix.atts, values, (0, 0))?;
     let mut pool = c.buffers.lock();
@@ -214,6 +230,7 @@ pub fn find_conflict(
         stricthigh: 0,
         postingoff: 0,
         conflict: None,
+        own,
     };
     match r.check_unique(&mut st, x, heap, &|| {
         error!(sqlstate::UNIQUE_VIOLATION, "conflict")
@@ -484,7 +501,9 @@ impl Rel<'_> {
                     } else {
                         posting_tid(&curitup, curposti)
                     };
-                    if let Some((xmin, xmax)) = self.fetch_dirty(x, heap, htid)? {
+                    if Some(htid) != st.own
+                        && let Some((xmin, xmax)) = self.fetch_dirty(x, heap, htid)?
+                    {
                         if let Some(xwait) = xmin.or(xmax) {
                             // The caller waits for it and starts over.
                             st.conflict = Some(htid);

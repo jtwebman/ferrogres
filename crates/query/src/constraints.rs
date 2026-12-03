@@ -6,10 +6,9 @@
 //! `ATExecValidateConstraint`). The rows are written by `catalog`'s
 //! constraint module and the indexes by [`crate::indexcmds`].
 //!
-//! FOREIGN KEYs are [`crate::fkeys`]. Not here: EXCLUDE constraints, NOT ENFORCED CHECKs'
-//! effects beyond the catalog flag, deferred checking (DEFERRABLE is stored;
-//! a unique violation is always reported at once and there is no
-//! `unique_key_recheck` trigger), partitioned tables.
+//! FOREIGN KEYs are [`crate::fkeys`]. Not here: NOT ENFORCED CHECKs' effects beyond
+//! the catalog flag. DEFERRABLE UNIQUE/PRIMARY KEY/EXCLUDE are checked by
+//! their `unique_key_recheck` triggers ([`crate::indexcmds::unique_recheck`]).
 
 use crate::QueryCtx;
 use crate::analyze::collate::try_assign_expr_collations;

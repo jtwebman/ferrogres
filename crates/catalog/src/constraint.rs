@@ -4,8 +4,8 @@
 //! tablecmds.c `ATExecDropConstraint`/`ATExecValidateConstraint`).
 //!
 //! The query crate cooks the expressions, picks names and checks for
-//! conflicts; these write the rows. A deferrable constraint gets no
-//! `unique_key_recheck` trigger (there are no triggers yet).
+//! conflicts; these write the rows. A deferrable constraint gets its
+//! `unique_key_recheck` trigger (`CatalogSnapshot::create_index`).
 
 use crate::ddl::*;
 use crate::index::sort_deps;
@@ -678,7 +678,11 @@ impl CatalogSnapshot {
             },
         )?;
         swap_in(&mut rows.index, new, |r| r.indexrelid);
-        let snap = CatalogSnapshot::new(self.db, rows);
+        let mut snap = CatalogSnapshot::new(self.db, rows);
+        if c.deferrable {
+            x.command_counter_increment()?;
+            snap = snap.unique_recheck_trigger(x, index, c)?;
+        }
         if c.name != self.rel_row(index)?.relname {
             return snap.rename_relation(x, index, &c.name);
         }
