@@ -348,6 +348,16 @@ fn inline_function(
         warnings: Default::default(),
         opened: Default::default(),
     };
+    if cat.typ(rettype).is_some_and(|t| t.typtype == b'p')
+        && rettype != crate::exec::typeio::oid::VOID
+        && rettype != catalog::pseudo::RECORD
+    {
+        return Err(during(error!(
+            sqlstate::INVALID_FUNCTION_DEFINITION,
+            "return type %s is not supported for SQL functions",
+            cx.format_type(rettype)
+        )));
+    }
     let body = query.target_list[0].expr.clone();
     let bt = body.typ();
     // A VOID function inlines only as a redirection to another VOID expression.
