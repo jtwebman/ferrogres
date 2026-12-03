@@ -17,8 +17,8 @@
 //! that depend on the order among peers (row_number, ROWS frames, lag)
 //! can differ from stock's until `Sort` sorts the way tuplesort does.
 
-use super::agg::{AggRun, State};
-use super::expr::{ExprState, Layout, Row, compile, function};
+use super::agg::{AggRun, Call, State};
+use super::expr::{ExprState, Layout, Row, compile};
 use super::{ExecCx, Node, compare};
 use crate::nodes::{Aggref, Loc, SortKey, TargetEntry, WindowClause, WindowFunc};
 use errors::{Result, error, sqlstate};
@@ -30,7 +30,7 @@ use parser::ast::{
     FRAMEOPTION_START_UNBOUNDED_PRECEDING, NO_NULLTREATMENT, PARSER_IGNORE_NULLS,
 };
 use std::cmp::Ordering;
-use types::{Builtin, Datum, Support};
+use types::{Datum, Support};
 
 const EXCLUSION: i32 =
     FRAMEOPTION_EXCLUDE_CURRENT_ROW | FRAMEOPTION_EXCLUDE_GROUP | FRAMEOPTION_EXCLUDE_TIES;
@@ -85,8 +85,9 @@ pub struct WindowNode {
     opts: i32,
     start: Option<ExprState>,
     end: Option<ExprState>,
-    start_fn: Option<Builtin>,
-    end_fn: Option<Builtin>,
+    /// The in_range support functions (any of them read session state).
+    start_fn: Option<Call>,
+    end_fn: Option<Call>,
     asc: bool,
     nulls_first: bool,
     funcs: Vec<Func>,
@@ -197,9 +198,12 @@ impl<'a> WindowNode {
         }
         let none = Layout::new();
         let off = |e: &Option<crate::nodes::Expr>| e.as_ref().map(|e| compile(cat, e, &none));
-        let in_range = |f| {
+        let in_range = |f: storage::Oid| {
             (f != 0)
-                .then(|| function(cat, f).map(|(f, _)| f))
+                .then(|| {
+                    let argtypes = cat.proc(f).map_or(vec![], |p| p.proargtypes.clone());
+                    Call::new(cat, f, &argtypes, types::typoid::BOOL, 0)
+                })
                 .transpose()
         };
         Ok(WindowNode {
@@ -394,22 +398,22 @@ impl Part<'_, '_> {
     /// `in_range(val, base, offset, sub, less)`.
     fn in_range(
         &self,
-        f: &Option<Builtin>,
+        f: &Option<Call>,
         val: &Datum,
         base: &Datum,
         off: &Datum,
         sub: bool,
         less: bool,
     ) -> Result<bool> {
-        let f = f.expect("RANGE offset without in_range function");
-        Ok(f(&[
-            val.clone(),
-            base.clone(),
-            off.clone(),
-            Datum::from_bool(sub),
-            Datum::from_bool(less),
-        ])?
-        .as_bool())
+        let f = f.as_ref().expect("RANGE offset without in_range function");
+        let args = [
+            Some(val.clone()),
+            Some(base.clone()),
+            Some(off.clone()),
+            Some(Datum::from_bool(sub)),
+            Some(Datum::from_bool(less)),
+        ];
+        Ok(f.call(self.cx, &args)?.is_some_and(|v| v.as_bool()))
     }
 
     /// `update_frameheadpos` + `update_frametailpos` for row `cur`.
