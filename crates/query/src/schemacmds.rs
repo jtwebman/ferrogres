@@ -140,7 +140,7 @@ fn set_schema_name(cx: &Cx, rv: &mut ast::RangeVar, schema: &str) -> Result<()> 
 /// `transformCreateSchemaStmtElements`: fill in schema names and order the
 /// elements (sequences, tables, views, indexes, triggers, grants).
 fn schema_elements(cx: &Cx, elts: &[Stmt], schema: &str) -> Result<Vec<Stmt>> {
-    let mut groups: [Vec<Stmt>; 6] = Default::default();
+    let mut groups: [Vec<Stmt>; 7] = Default::default();
     for e in elts {
         let mut e = e.clone();
         let g = match &mut e {
@@ -150,6 +150,46 @@ fn schema_elements(cx: &Cx, elts: &[Stmt], schema: &str) -> Result<Vec<Stmt>> {
             }
             Stmt::Create(s) => {
                 set_schema_name(cx, &mut s.relation, schema)?;
+                // transformCreateSchemaCreateTable: foreign keys become
+                // ALTER TABLE ADD CONSTRAINT after everything else
+                let alter = |c: ast::Constraint| {
+                    Stmt::AlterTable(Box::new(ast::AlterTableStmt {
+                        relation: s.relation.clone(),
+                        cmds: vec![ast::AlterTableCmd {
+                            subtype: ast::AlterTableType::AddConstraint,
+                            def: Some(ast::Node::Constraint(Box::new(c))),
+                            ..Default::default()
+                        }],
+                        objtype: ast::ObjectType::Table,
+                        missing_ok: false,
+                    }))
+                };
+                let mut fks = Vec::new();
+                let mut kept = Vec::new();
+                for elt in std::mem::take(&mut s.table_elts) {
+                    match elt {
+                        ast::TableElt::Constraint(c) if c.contype == ast::ConstrType::Foreign => {
+                            fks.push(alter(c));
+                        }
+                        ast::TableElt::ColumnDef(mut col) => {
+                            let mut rest = Vec::new();
+                            for mut c in crate::constraints::constraint_attrs(cx, &col.constraints)?
+                            {
+                                if c.contype == ast::ConstrType::Foreign {
+                                    c.fk_attrs = vec![col.colname.clone()];
+                                    fks.push(alter(c));
+                                } else {
+                                    rest.push(c);
+                                }
+                            }
+                            col.constraints = rest;
+                            kept.push(ast::TableElt::ColumnDef(col));
+                        }
+                        other => kept.push(other),
+                    }
+                }
+                s.table_elts = kept;
+                groups[6].extend(fks);
                 1
             }
             Stmt::View(s) => {
