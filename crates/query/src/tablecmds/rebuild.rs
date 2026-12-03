@@ -450,6 +450,9 @@ pub(super) fn exec(
         } => {
             let cur = copy(&tab.cur);
             let pcx = cx.with_cat(&cur);
+            // ponytail: no TryReuseForeignKey, so the rows are always checked
+            // again (same outcome, a scan stock skips when neither side is
+            // rewritten and the equality operators stay).
             let (next, verify) = crate::fkeys::add_foreign_key(&pcx, ctx, &cur, fkrel, &con)?;
             tab.cur = next;
             tab.verify_fks.extend(verify);

@@ -415,8 +415,7 @@ $$;
 create event trigger no_rewrite_allowed on table_rewrite
   execute procedure test_evtrig_no_rewrite();
 
--- (no primary key: rewriting a table with indexes is not implemented yet)
-create table rewriteme (id serial, foo float, bar timestamptz);
+create table rewriteme (id serial primary key, foo float, bar timestamptz);
 insert into rewriteme
      select x * 1.001 from generate_series(1, 500) as t(x);
 alter table rewriteme alter column foo type numeric;
