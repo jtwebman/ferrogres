@@ -712,13 +712,24 @@ fn conflict_target<'p>(
 ) -> Result<Conflict<'p>> {
     let cat = cx.io.cat;
     let attrs = main.attrs;
-    let mut layout: Layout = attrs
-        .iter()
-        .enumerate()
-        .map(|(i, a)| ((rti, a.attnum), i))
-        .collect();
-    for (i, a) in attrs.iter().enumerate() {
-        layout.insert((plan.excl_rel_index, a.attnum), attrs.len() + i);
+    // The clauses name the statement's table's columns; a partition's row
+    // has its own (ExecInitPartitionInfo maps them: map_variable_attnos).
+    let pos = |attno: i16| -> Option<usize> {
+        match &main.map {
+            Some(map) => map
+                .get(attno as usize - 1)
+                .filter(|&&m| m > 0)
+                .map(|&m| m as usize - 1),
+            None => Some(attno as usize - 1),
+        }
+    };
+    let nroot = main.map.as_ref().map_or(attrs.len(), Vec::len);
+    let mut layout = Layout::new();
+    for attno in 1..=nroot as i16 {
+        if let Some(i) = pos(attno) {
+            layout.insert((rti, attno), i);
+            layout.insert((plan.excl_rel_index, attno), attrs.len() + i);
+        }
     }
     let arbiters = if plan.arbiters.is_empty() {
         (main.indexes.iter().enumerate())
@@ -758,13 +769,12 @@ fn conflict_target<'p>(
         plan,
         checks,
         arbiters,
-        set: plan
-            .set
-            .iter()
-            .map(|(n, e)| Ok((*n as usize - 1, compile(cat, e, &layout)?)))
+        set: (plan.set.iter())
+            .filter_map(|(n, e)| Some((pos(*n)?, e)))
+            .map(|(i, e)| Ok((i, compile(cat, e, &layout)?)))
             .collect::<Result<_>>()?,
-        set_cols: (1..=attrs.len() as i16)
-            .map(|n| plan.set.iter().any(|s| s.0 == n))
+        set_cols: (0..attrs.len())
+            .map(|i| plan.set.iter().any(|s| pos(s.0) == Some(i)))
             .collect(),
         where_clause: plan
             .where_clause
@@ -1236,15 +1246,6 @@ pub(crate) fn run_into(
     let mut leaf_conflicts: Vec<(storage::Oid, Conflict)> = Vec::new();
     if let (Some(oc), true) = (on_conflict, partitioned && *operation == CmdType::Insert) {
         for leaf in crate::plan::inherit::partition_leaves(cat, *relid)? {
-            let map = crate::plan::inherit::translation(cat, *relid, leaf)?;
-            if oc.action == OnConflictKind::Update
-                && map.iter().enumerate().any(|(i, &m)| m != i as i16 + 1)
-            {
-                return Err(error!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "INSERT ... ON CONFLICT DO UPDATE into partitions with other column orders is not supported yet"
-                ));
-            }
             ensure_target(cx, &mut others, *relid, leaf, *operation)?;
             let t = others.iter().find(|o| o.0 == leaf).unwrap().1.clone();
             leaf_conflicts.push((leaf, conflict_target(cx, oc, &t, *rti, wcos)?));
@@ -1253,11 +1254,14 @@ pub(crate) fn run_into(
     // fireBSTriggers
     let event = crate::trigger::event_of(*operation);
     let upd = Some(&updated[..]);
-    let set_cols = conflict
+    let set_cols = on_conflict
         .as_ref()
-        .or(leaf_conflicts.first().map(|l| &l.1))
-        .filter(|c| c.plan.action == OnConflictKind::Update)
-        .map(|c| c.set_cols.clone());
+        .filter(|_| on_conflict_update && (conflict.is_some() || !leaf_conflicts.is_empty()))
+        .map(|c| {
+            (1..=attrs.len() as i16)
+                .map(|n| c.set.iter().any(|s| s.0 == n))
+                .collect::<Vec<_>>()
+        });
     if let Some(rt) = &main.trigs {
         rt.before_statement(cx, event, upd)?;
         if let Some(c) = &set_cols {
@@ -1952,10 +1956,11 @@ impl<'c> Mt<'c, '_, '_> {
                     && let Some((new, ntid, oldrow)) =
                         on_conflict_update(cx, t, c, h, &wrow, self.after, &main)?
                 {
+                    // RETURNING reads the statement's table's columns
                     if self.want_old {
-                        self.old = Some((oldrow, h, tableoid));
+                        self.old = Some((in_main(t, &oldrow), h, tableoid));
                     }
-                    return Ok(Some((new, ntid, tableoid)));
+                    return Ok(Some((in_main(t, &new), ntid, tableoid)));
                 }
                 return Ok(None);
             }
