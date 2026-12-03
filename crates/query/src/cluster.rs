@@ -334,8 +334,8 @@ fn read_rows(ctx: &QueryCtx, cat: &CatalogSnapshot, relid: Oid, index: Oid) -> R
             .collect())
     };
     let mut rows = Vec::new();
-    // ponytail: catalog indexes miss our own catalog writes (P2-4c), so a
-    // catalog's rows are sorted on the index's key columns instead.
+    // A catalog's rows are sorted on the index's key columns (the same
+    // order; also right for folders whose catalog indexes predate P2-4c).
     let catalog = relid < storage::xact::FIRST_NORMAL_OBJECT_ID;
     if index == 0 || catalog {
         for t in x.scan(loc, &snap)? {
@@ -396,6 +396,9 @@ fn rebuild_relation(
     let rows = read_rows(ctx, cat, relid, index)?;
     let (st, mut cur) = cat.rewrite_table(x, relid)?;
     x.command_counter_increment()?;
+    // reindex_relation's REINDEX_REL_SUPPRESS_INDEX_USE: the indexes point
+    // into the old file, so catalog writes skip them until rebuilt
+    cur.rows.pending_reindex = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     let desc = cur.tuple_desc(relid);
     for r in &rows {
         heapam::insert(x, st.new, &desc, r)?;
@@ -404,7 +407,7 @@ fn rebuild_relation(
     crate::tablecmds::note_created(ctx, relid)?;
     // copy_table_data's statistics
     let pages = x.cluster().nblocks(st.new)? as i32;
-    if let Some(n) = cur.set_rel_stats(x, relid, pages, rows.len() as f32, Some((0, 0)))? {
+    if let Some(n) = cur.set_rel_stats(x, relid, pages, rows.len() as f32, Some((0, 0)), false)? {
         cur = n;
         x.command_counter_increment()?;
     }
@@ -412,8 +415,10 @@ fn rebuild_relation(
     let mut ixs: Vec<Oid> = cur.indexes_of(relid).map(|i| i.indexrelid).collect();
     ixs.sort_unstable();
     for ix in ixs {
-        let next = cur.reindex_new_file(x, ix)?;
+        let mut next = cur.reindex_new_file(x, ix)?;
         x.command_counter_increment()?;
+        // ResetReindexProcessing: the build's own pg_class updates go in
+        next.rows.pending_reindex.retain(|&i| i != ix);
         cur = crate::indexcmds::build_index(ctx, &next, ix, true)?;
     }
     Ok(cur)

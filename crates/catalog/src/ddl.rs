@@ -1,17 +1,8 @@
 //! CREATE TABLE and DROP TABLE: the catalog rows stock 19 writes
 //! (src/backend/catalog/heap.c `heap_create_with_catalog`, pg_type.c,
 //! toasting.c, index.c, dependency.c, pg_constraint.c), inserted and deleted
-//! with the storage crate's heap writes in the caller's transaction.
-//!
-//! # Catalog indexes are not maintained
-//!
-//! Stock finds catalog rows through their btree indexes (syscache lookups
-//! are index scans). We write heap rows only, so after our DDL a stock
-//! server sees our tables only with `ignore_system_indexes = on` (which
-//! makes every catalog lookup a heap scan), and a stock server without it
-//! would miss them, or create duplicates. Writing catalog index entries
-//! needs btree inserts (phase 2). User tables created by stock and written
-//! by us need no index work (as long as they have no indexes).
+//! with the storage crate's heap writes in the caller's transaction (and
+//! catalog index entries, `crate::indexing`).
 //!
 //! # Also not here
 //!
@@ -180,7 +171,7 @@ impl Writer<'_> {
             })
             .collect();
         assert_eq!(vals.len(), desc.len(), "extra values for catalog {relid}");
-        heapam::insert(self.x, self.loc(relid)?, &desc, &values)?;
+        (self.snap).tuple_insert(self.x, relid, self.loc(relid)?, &desc, &values)?;
         Ok((desc, values))
     }
 

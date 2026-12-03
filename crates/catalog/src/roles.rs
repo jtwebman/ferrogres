@@ -13,7 +13,7 @@ use crate::ddl::{BOOTSTRAP_SUPERUSERID, Writer, boolean, ch, int4, is_pinned, na
 use crate::tablecmds::swap_in;
 use crate::{CatalogSnapshot, PgAuthMembers, PgAuthid};
 use errors::Result;
-use storage::{Oid, Transaction, heapam};
+use storage::{Oid, Transaction};
 use types::Datum;
 
 const PG_AUTHID: Oid = 1260;
@@ -106,7 +106,7 @@ impl CatalogSnapshot {
             for (c, val) in sets {
                 v[pos(c)] = val.clone();
             }
-            if heapam::update(x, loc, tid, &desc, &v)?.is_err() {
+            if self.tuple_update(x, relid, loc, tid, &desc, &v)?.is_err() {
                 return Err(errors::error!(
                     errors::sqlstate::INTERNAL_ERROR,
                     "tuple concurrently updated"

@@ -42,6 +42,7 @@ mod evtrig;
 mod extension;
 mod foreign;
 mod index;
+mod indexing;
 mod largeobject;
 mod misccmds;
 mod namespace;
@@ -193,6 +194,10 @@ pub struct Rows {
     pub relmap_xid: storage::TransactionId,
     /// The blessed anonymous row types (`Cluster::record_types`).
     pub record_types: std::sync::Arc<storage::heap::RecordTypes>,
+    /// Indexes of a relation just rewritten (VACUUM FULL, CLUSTER) that
+    /// aren't rebuilt yet: catalog writes skip them (index.c
+    /// `SetReindexPending`, `ReindexIsProcessingIndex`).
+    pub pending_reindex: Vec<Oid>,
 }
 
 type Ix<K> = HashMap<K, usize>;
@@ -382,6 +387,7 @@ fn fill(c: &Cluster, db: Db, rows: &mut Rows, only: Option<(&Rows, &Rows)>) -> R
         identity_seqs: _,
         relmap_xid: _,
         record_types: _,
+        pending_reindex: _,
     } = rows;
     macro_rules! changed {
         ($f:ident) => {
@@ -519,6 +525,96 @@ impl CatalogSnapshot {
         };
         fill(c, db, &mut rows, None)?;
         Ok(CatalogSnapshot::new(db, rows))
+    }
+
+    /// After DML on catalog `relid` (UPDATE pg_class ...): its rows as
+    /// `x` now sees them, like stock's invalidation at the next command;
+    /// `None` if the snapshot doesn't cache that catalog.
+    // ponytail: derived data (ACLs, SQL bodies, identity sequences) isn't
+    // reread; a commit of the change rereads it for other sessions.
+    pub fn reread(&self, x: &storage::Transaction, relid: Oid) -> Result<Option<CatalogSnapshot>> {
+        fn relid_of<R: Row>(_: &[R]) -> Oid {
+            R::RELID
+        }
+        fn get_in<R: Row>(
+            x: &storage::Transaction,
+            s: &CatalogSnapshot,
+            _: &[R],
+        ) -> Result<Vec<R>> {
+            let c = x.cluster();
+            let desc = s.tuple_desc(R::RELID);
+            let relname = &s
+                .rel(R::RELID)
+                .ok_or_else(|| lookup_failed(R::RELID))?
+                .relname;
+            let (idx, n) = row_columns::<R>(&desc, relname)?;
+            let snap = x.snapshot();
+            let mut out = Vec::new();
+            for t in x.scan(s.locator(c, R::RELID)?, &snap)? {
+                out.push(to_row(c, &t?, &desc[..n], &idx, relname)?);
+            }
+            Ok(out)
+        }
+        let mut rows = self.rows.clone();
+        let mut hit = false;
+        macro_rules! reread {
+            ($($f:ident),* $(,)?) => {$(
+                if relid_of(&rows.$f) == relid {
+                    rows.$f = get_in(x, self, &rows.$f)?;
+                    hit = true;
+                }
+            )*};
+        }
+        reread!(
+            database,
+            class,
+            attribute,
+            authid,
+            auth_members,
+            namespace,
+            typ,
+            proc,
+            aggregate,
+            operator,
+            cast,
+            attrdef,
+            constraint,
+            collation,
+            conversion,
+            am,
+            opclass,
+            opfamily,
+            amop,
+            amproc,
+            db_role_setting,
+            language,
+            inherits,
+            partitioned_table,
+            range,
+            enums,
+            ts_parser,
+            ts_template,
+            ts_dict,
+            ts_config,
+            ts_config_map,
+            extension,
+            rewrite,
+            policy,
+            statistic_ext,
+            event_trigger,
+            default_acl,
+            publication,
+            publication_rel,
+            publication_namespace,
+            subscription_rel,
+            fdw,
+            foreign_server,
+            user_mapping,
+            foreign_table,
+            trigger,
+            index,
+        );
+        Ok(hit.then(|| CatalogSnapshot::new(self.db, rows)))
     }
 
     /// The catalogs after a DDL commit when someone else's DDL committed

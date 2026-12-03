@@ -4,7 +4,7 @@
 
 use crate::CatalogSnapshot;
 use errors::{Result, error, sqlstate};
-use storage::{Oid, Transaction, heapam};
+use storage::{Oid, Transaction};
 use types::Datum;
 
 /// A catalog row's values by column.
@@ -44,16 +44,17 @@ impl CatalogSnapshot {
         for t in x.scan(loc, &snap)? {
             let t = t?;
             if key(&t.deform(x.cluster(), &desc)?) {
-                heapam::update(x, loc, t.tid, &desc, vals)?.map_err(|f| match f {
-                    storage::TmFailure::SelfModified { .. } => {
-                        error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")
-                    }
-                    _ => error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"),
-                })?;
+                self.tuple_update(x, relid, loc, t.tid, &desc, vals)?
+                    .map_err(|f| match f {
+                        storage::TmFailure::SelfModified { .. } => {
+                            error!(sqlstate::INTERNAL_ERROR, "tuple already updated by self")
+                        }
+                        _ => error!(sqlstate::INTERNAL_ERROR, "tuple concurrently updated"),
+                    })?;
                 return Ok(());
             }
         }
-        heapam::insert(x, loc, &desc, vals)?;
+        self.tuple_insert(x, relid, loc, &desc, vals)?;
         Ok(())
     }
 

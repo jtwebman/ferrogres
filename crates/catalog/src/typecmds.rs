@@ -14,7 +14,7 @@ use crate::ddl::{
 use crate::proc_ddl::ProcDef;
 use crate::{CatalogSnapshot, PgEnum, PgRange, PgType};
 use errors::{Msg, Result, args, error, report, sqlstate};
-use storage::{Oid, Transaction, heapam};
+use storage::{Oid, Transaction};
 use types::Datum;
 
 #[path = "basetype.rs"]
@@ -343,7 +343,10 @@ impl CatalogSnapshot {
                     .expect("catalog column");
                 values[i] = v.clone();
             }
-            if heapam::update(x, loc, t.tid, &desc, &values)?.is_err() {
+            if self
+                .tuple_update(x, relid, loc, t.tid, &desc, &values)?
+                .is_err()
+            {
                 return Err(error!(
                     sqlstate::INTERNAL_ERROR,
                     "tuple concurrently updated"

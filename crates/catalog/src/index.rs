@@ -419,7 +419,7 @@ impl CatalogSnapshot {
                     || rel.relallfrozen != allfrozen));
         let mut rows = self.rows.clone();
         if dirty {
-            self.update_class(x, &mut rows, relid, |_, e| {
+            self.update_class_inplace(x, &mut rows, relid, |_, e| {
                 e.set("relhasindex", boolean(hasindex));
                 if update_stats {
                     e.set("relpages", int4(pages));

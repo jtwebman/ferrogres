@@ -1808,7 +1808,7 @@ fn function_rows() {
     assert!(st.success());
     assert!(child.wait().unwrap().success());
     let opts = format!(
-        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        "-p {} -k {} -c listen_addresses=",
         ours.port,
         ours.dir.display()
     );
@@ -2011,8 +2011,7 @@ fn databases_in_use() {
 }
 
 /// Writes through ferrogres, a fast shutdown (SIGTERM), then stock opens the
-/// same folder (with `ignore_system_indexes`, as our catalog rows have no
-/// index entries yet) and reads the committed rows.
+/// same folder and reads the committed rows.
 #[test]
 fn stock_reads_our_folder() {
     let Some(bin) = bindir() else {
@@ -2065,7 +2064,7 @@ fn stock_reads_our_folder() {
     assert!(child.wait().unwrap().success());
     // Ours is gone; stock (`Drop` stops it) runs on the same folder.
     let opts = format!(
-        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        "-p {} -k {} -c listen_addresses=",
         ours.port,
         ours.dir.display()
     );
@@ -2116,9 +2115,39 @@ fn stock_reads_our_folder() {
     );
 }
 
+/// P2-4c: `sql/catalog_indexes.sql` (broad DDL) on both servers, then
+/// stock opens our folder with its system indexes on: amcheck's
+/// `bt_index_check(heapallindexed)` passes on every catalog index, and
+/// `\d`-style lookups, our data and stock's own DDL there (unique checks
+/// against our rows) give what they give on stock's folder.
+#[test]
+fn catalog_indexes() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stock.psql(&["-q", "-f", "catalog_indexes.sql"]));
+        let b = s.spawn(|| ours.psql(&["-q", "-f", "catalog_indexes.sql"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(!a.contains("ERROR"), "stock:\n{a}");
+    assert!(a == b, "catalog_indexes.sql: {}", first_diff(&a, &b));
+    let check = ["-q", "-f", "catalog_indexes_check.sql"];
+    let want = stock.psql(&check);
+    assert!(want.contains(" checked \n---------\n t\n"), "{want}");
+    stock_on_our_folder(&bin, &mut ours);
+    let got = ours.psql(&check);
+    assert!(
+        want == got,
+        "catalog_indexes_check.sql: {}",
+        first_diff(&want, &got)
+    );
+}
+
 /// Stop ferrogres (SIGTERM: a clean shutdown) and start stock on its
-/// folder with `ignore_system_indexes` (our catalog rows have no index
-/// entries yet).
+/// folder.
 fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
     let mut child = ours.child.take().unwrap();
     let st = Command::new("kill")
@@ -2133,7 +2162,7 @@ fn stock_on_our_folder(bin: &Path, ours: &mut Server) {
 /// Start stock (`Drop` stops it) on our folder, ours being gone.
 fn start_stock_on(bin: &Path, ours: &Server) {
     let opts = format!(
-        "-p {} -k {} -c listen_addresses= -c ignore_system_indexes=on",
+        "-p {} -k {} -c listen_addresses=",
         ours.port,
         ours.dir.display()
     );
@@ -5536,7 +5565,12 @@ fn brin_wal_recovery() {
     assert!(!want.contains("ERROR"), "{want}");
     for s in [&ours, &stock_crashed] {
         let got = check(s);
-        assert!(want == got, "{}", first_diff(&want, &got));
+        assert!(
+            want == got,
+            "{}: {}",
+            s.dir.display(),
+            first_diff(&want, &got)
+        );
     }
 }
 

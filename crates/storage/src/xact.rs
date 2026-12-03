@@ -1087,6 +1087,12 @@ impl Transaction {
             drop(st);
             c.transam.ended.notify_all();
             r?;
+        } else if commit && c.buffers.wal_open() {
+            // ponytail: no WAL writer, so a commit without an xid flushes
+            // what was logged (VACUUM's records, in-place updates) rather
+            // than leave it to walwriter's async flush; costs an fsync
+            // only when something is unflushed.
+            c.buffers.with_wal(false, |w, s| w.flush(s))?;
         }
         for (p, at_commit, _) in self.pending_deletes.take() {
             if at_commit == commit {

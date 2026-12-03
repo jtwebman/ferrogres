@@ -113,7 +113,19 @@ impl CatalogSnapshot {
         &self,
         x: &Transaction,
         pred: impl Fn(&R) -> bool,
+        edit: impl FnMut(&R, &mut Ed),
+    ) -> Result<Vec<R>> {
+        self.update_with(x, pred, edit, false)
+    }
+
+    /// [`Self::update`], or with `inplace` `systable_inplace_update_finish`
+    /// (no new row version; a regular update if the length changes).
+    fn update_with<R: Row>(
+        &self,
+        x: &Transaction,
+        pred: impl Fn(&R) -> bool,
         mut edit: impl FnMut(&R, &mut Ed),
+        inplace: bool,
     ) -> Result<Vec<R>> {
         let desc = self.tuple_desc(R::RELID);
         let loc = self.write_locator(x, R::RELID)?;
@@ -129,7 +141,10 @@ impl CatalogSnapshot {
                     vals: &mut vals,
                 },
             );
-            heapam::update(x, loc, tid, &desc, &vals)?.map_err(tuple_failed)?;
+            if !(inplace && heapam::inplace_update(x, loc, tid, &desc, &vals)?) {
+                self.tuple_update(x, R::RELID, loc, tid, &desc, &vals)?
+                    .map_err(tuple_failed)?;
+            }
             out.push(typed(&desc, &vals));
         }
         Ok(out)
@@ -143,6 +158,20 @@ impl CatalogSnapshot {
         edit: impl FnMut(&PgClass, &mut Ed),
     ) -> Result<()> {
         let new = self.update::<PgClass>(x, |r| r.oid == relid, edit)?;
+        swap_in(&mut rows.class, new, |r| r.oid);
+        Ok(())
+    }
+
+    /// [`Self::update_class`] in place (vacuum.c `vac_update_relstats`,
+    /// index.c `index_update_stats`).
+    pub(crate) fn update_class_inplace(
+        &self,
+        x: &Transaction,
+        rows: &mut crate::Rows,
+        relid: Oid,
+        edit: impl FnMut(&PgClass, &mut Ed),
+    ) -> Result<()> {
+        let new = self.update_with::<PgClass>(x, |r| r.oid == relid, edit, true)?;
         swap_in(&mut rows.class, new, |r| r.oid);
         Ok(())
     }
