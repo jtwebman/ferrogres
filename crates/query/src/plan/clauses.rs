@@ -310,6 +310,11 @@ impl Ece<'_, '_> {
 
     fn query(&mut self, q: &mut Query) -> Result<()> {
         let saved = self.case_val.take();
+        // root->hasHavingQual: HAVING makes the query aggregated even if the
+        // clause folds away (grouping_planner)
+        if q.having_qual.is_some() && q.group_clause.is_empty() && q.grouping_sets.is_empty() {
+            q.has_aggs = true;
+        }
         for c in &mut q.cte_list {
             self.query(&mut c.query)?;
         }

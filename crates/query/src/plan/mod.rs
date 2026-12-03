@@ -459,6 +459,11 @@ fn having_to_where(cat: &CatalogSnapshot, q: &mut Query) {
     let Some(h) = q.having_qual.take() else {
         return;
     };
+    // root->hasHavingQual: HAVING makes the query aggregated even if the
+    // clause later folds away (grouping_planner)
+    if q.group_clause.is_empty() && q.grouping_sets.is_empty() {
+        q.has_aggs = true;
+    }
     let mut cs = Vec::new();
     conjuncts(h, &mut cs);
     // With grouping sets, a clause over a column some set nulls needs the
@@ -1243,7 +1248,29 @@ fn plan_level(g: &mut Glob, q: &Query) -> Result<(Plan, Vec<RangeTblEntry>)> {
             child = Some(dummy(c, relids));
             top_quals.clear();
         }
+        // create_degenerate_grouping_paths: HAVING without GROUP BY or
+        // aggregates yields one row (or none) and never reads the input.
+        let mut has_agg = false;
+        for e in q.target_list.iter().map(|t| &t.expr).chain(&q.having_qual) {
+            walk_expr(e, 0, &mut |n, _| {
+                has_agg |= matches!(n, Expr::Aggref(_));
+                !has_agg
+            });
+        }
         let cands = if q.has_aggs
+            && !has_agg
+            && q.group_clause.is_empty()
+            && q.grouping_sets.is_empty()
+        {
+            vec![(
+                Plan::Result {
+                    tlist: q.target_list.iter().map(|t| t.expr.clone()).collect(),
+                    qual: q.having_qual.iter().cloned().collect(),
+                    child: None,
+                },
+                Some(Vec::new()),
+            )]
+        } else if q.has_aggs
             || !q.group_clause.is_empty()
             || q.having_qual.is_some()
             || !q.grouping_sets.is_empty()
