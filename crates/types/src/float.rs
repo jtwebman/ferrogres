@@ -870,7 +870,9 @@ pub fn float8_accum(t: &[u8], x: f64) -> Result<Vec<u8>> {
     let n = n0 + 1.0;
     let sx = sx0 + x;
     if n0 > 0.0 {
-        let tmp = x * n - sx;
+        // `x * N - Sx` is one fused multiply-subtract in stock's build
+        // (clang contracts it on arm64), hence mul_add; also below.
+        let tmp = x.mul_add(n, -sx);
         sxx += tmp * tmp / (n * n0);
         if sx.is_infinite() || sxx.is_infinite() {
             if !sx0.is_infinite() && !x.is_infinite() {
@@ -931,17 +933,17 @@ pub fn float8_regr_accum(t: &[u8], y: f64, x: f64) -> Result<Vec<u8>> {
         if y != cy || y.is_nan() {
             cy = f64::NAN;
         }
-        let tmpx = x * n - sx;
-        let tmpy = y * n - sy;
+        let tmpx = x.mul_add(n, -sx);
+        let tmpy = y.mul_add(n, -sy);
         let scale = 1.0 / (n * n0);
         if cx.is_nan() {
-            sxx += tmpx * tmpx * scale;
+            sxx = (tmpx * tmpx).mul_add(scale, sxx);
         }
         if cy.is_nan() {
-            syy += tmpy * tmpy * scale;
+            syy = (tmpy * tmpy).mul_add(scale, syy);
         }
         if cx.is_nan() && cy.is_nan() {
-            sxy += tmpx * tmpy * scale;
+            sxy = (tmpx * tmpy).mul_add(scale, sxy);
         } else if x.is_nan() || x.is_infinite() || y.is_nan() || y.is_infinite() {
             sxy = f64::NAN;
         }

@@ -161,8 +161,8 @@ impl<'a> WindowNode {
                 // move, no volatile arguments or FILTER
                 let volatile = (w.args.iter().chain(&w.aggfilter))
                     .any(|e| crate::plan::cost::func_volatility(cat, e, b'v'));
-                let moving = wc.frame_options & FRAMEOPTION_START_UNBOUNDED_PRECEDING == 0
-                    && !volatile;
+                let moving =
+                    wc.frame_options & FRAMEOPTION_START_UNBOUNDED_PRECEDING == 0 && !volatile;
                 Kind::Agg(Box::new(AggRun::new_window(&cx.io, &a, layout, moving)?))
             } else {
                 match p.prosrc.as_str() {

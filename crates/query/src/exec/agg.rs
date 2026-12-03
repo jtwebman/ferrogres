@@ -464,13 +464,7 @@ impl AggRun {
                 let call = if f.is_none() || !strict {
                     let mut types = vec![transtype];
                     types.extend(&a.aggargtypes);
-                    Some(Call::new(
-                        cat,
-                        transfn,
-                        &types,
-                        transtype,
-                        a.inputcollid,
-                    )?)
+                    Some(Call::new(cat, transfn, &types, transtype, a.inputcollid)?)
                 } else {
                     None
                 };

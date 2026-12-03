@@ -7045,3 +7045,57 @@ fn small_features_109() {
         40,
     );
 }
+
+/// `sql/agg_gaps.sql` (P1-150: regr/corr aggregates, transition and final
+/// functions in any language, polymorphic and variadic aggregates, CREATE
+/// [OR REPLACE] AGGREGATE checks, moving aggregates, RANGE offsets of
+/// session-dependent types); both protocols.
+#[test]
+fn agg_gaps() {
+    difftest_file("agg_gaps.sql", include_str!("sql/agg_gaps.sql"), 70);
+}
+
+/// The pg_aggregate, pg_proc and pg_depend rows of `sql/agg_gaps.sql`'s
+/// CREATE AGGREGATEs, read back by stock from our folder, equal stock's own.
+#[test]
+fn agg_gaps_rows() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (stock, mut ours) = both(&bin);
+    std::thread::scope(|s| {
+        s.spawn(|| stock.psql(&["-f", "agg_gaps.sql"]));
+        s.spawn(|| ours.psql(&["-f", "agg_gaps.sql"]));
+    });
+    stock_on_our_folder(&bin, &mut ours);
+    let q = [
+        "-c",
+        "set enable_indexscan = off",
+        "-c",
+        "select a.aggfnoid::regprocedure, a.aggkind, a.aggnumdirectargs, a.aggtransfn, \
+         a.aggfinalfn, a.aggcombinefn, a.aggserialfn, a.aggdeserialfn, a.aggmtransfn, \
+         a.aggminvtransfn, a.aggmfinalfn, a.aggfinalextra, a.aggmfinalextra, \
+         a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop, a.aggtranstype::regtype, \
+         a.aggtransspace, a.aggmtranstype::regtype, a.aggmtransspace, a.agginitval, \
+         a.aggminitval, p.prorettype::regtype, p.provariadic::regtype, p.prokind, \
+         p.proargtypes::regtype[], p.proallargtypes::regtype[], p.proargmodes, \
+         p.proargnames, p.proparallel, p.prosrc \
+         from pg_aggregate a join pg_proc p on p.oid = a.aggfnoid \
+         where a.aggfnoid >= 16384 order by a.aggfnoid::regprocedure::text",
+        "-c",
+        "select pg_describe_object(classid, objid, objsubid) o, \
+         pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype \
+         from pg_depend d join pg_aggregate a on d.objid = a.aggfnoid \
+         where classid = 1255 and objid >= 16384 order by 1, 2, 3",
+    ];
+    let (a, b) = (stock.psql(&q), ours.psql(&q));
+    // Stock on our folder warns that it reads TOAST through its index.
+    let b: String = b
+        .lines()
+        .filter(|l| !l.starts_with("WARNING:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(a.contains("log_agg") && a.contains("my_pdisc"), "{a}");
+    assert!(a == b, "{}", first_diff(&a, &b));
+}
