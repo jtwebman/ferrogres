@@ -924,6 +924,13 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - do: "assignment to a subfield is not supported yet" (alter_table, arrays, domain, insert, rowtypes: INSERT/UPDATE SET col.field = .., col[i].field, FieldStore/SubscriptingRef assignment chains, transformAssignmentIndirection); "expanding a record that is not a row constructor is not supported yet" (conversion, object_address, polymorphism, publication, rowtypes: (expr).* and SELECT (f(x)).* expansion, ExpandRowReference / ExpandIndirectionStar, record typmod lookup); "functions returning composite types in FROM is not supported yet" (create_view, plpgsql, rangefuncs: FROM f() with composite/RECORD result + column definition lists, ROWS FROM, WITH ORDINALITY over composite).
 - done when: those hunks gone from the listed files run individually; stock test 0 diffs; regress count ≥ 85.
 
+### P1-161 dummy relations: provably-empty scans and joins
+- status: doing (agent, branch p1-161)
+- deps: —
+- owns: crates/query (plan: joinrels, relation exclusion, dummy paths; EXPLAIN Result/Replaces if needed)
+- do: upstream's dummy-rel handling: constant-false/NULL restrictions and contradictory quals mark a base rel dummy (relation_excluded_by_constraints incl. constraint_exclusion=partition/on, predicate_refuted_by on CHECK/NOT NULL); joinrels.c populate_joinrel_with_paths (inner join with a dummy side → dummy join; outer join with dummy nullable side keeps the outer rel; restriction_is_constant_false join clauses incl. FULL JOIN), mark_dummy_rel, dummy Appends; EXPLAIN `Result` + `Replaces: Scan on x` / `Join on a, b` + `One-Time Filter: false` exactly like stock.
+- done when: the One-Time Filter: false / Replaces hunks gone from join, predicate, union, generated_virtual, subselect (run individually); stock test 0 diffs; regress count not lower.
+
 ### P1-160 temporal foreign keys (PERIOD) and WITHOUT OVERLAPS leftovers
 - status: doing (agent, branch p1-160)
 - deps: —
