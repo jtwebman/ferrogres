@@ -3,6 +3,7 @@ bitmapops
 boolean
 char
 circle
+cluster
 collate.windows.win1252
 comments
 create_misc
@@ -24,6 +25,8 @@ jsonpath
 jsonpath_encoding
 line
 lseg
+macaddr
+macaddr8
 md5
 misc_sanity
 money
@@ -37,6 +40,7 @@ prepared_xacts
 regproc
 roleattributes
 sanity_check
+security_label
 select_implicit
 test_setup
 text
@@ -44,4 +48,5 @@ time
 timestamp
 timetz
 tsdicts
+uuid
 varchar
