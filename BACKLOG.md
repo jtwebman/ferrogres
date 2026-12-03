@@ -933,7 +933,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those "is not implemented yet" errors gone from the listed files run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-181 wrong result: DISTINCT ON subquery with a set-returning function flattened
-- status: doing (agent, branch p1-181)
+- status: done (left: Subquery Scan not shown when a Hash/Sort needs fewer columns than the subquery outputs (EXPLAIN); plan comparison counts the postponed ProjectSet cost (one DISTINCT ON picks Incremental Sort, stock Sort; no reordering Result); expensive tlist items under LIMIT and sublink columns not postponed; VERBOSE scan column list under ProjectSet)
 - deps: —
 - owns: crates/query (plan: pullup / subquery flattening, SRF placement)
 - do: correctness. join regress, "join removal is not possible when the subquery has DISTINCT ON and a set-returning function": returns 3 rows, stock 4. The DISTINCT ON subquery is flattened so the SRF runs before Unique. Match prepjointree.c is_simple_subquery (no pull-up with distinctClause / hasTargetSRFs / ...) and planner.c SRF placement (ProjectSet above Unique); audit pull-up guards for the other is_simple_subquery conditions (LIMIT, GROUP BY, aggregates, window fns, set ops, FOR UPDATE, volatile in target with outer join) since the same hole may exist.
@@ -1574,6 +1574,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-181: root cause was not pull-up: no make_sort_input_target, so tlist SRFs ran below Sort/Unique (DISTINCT ON dropped rows; top-level too). Now SRFs/volatile non-key columns postponed past Sort/Unique (RESULT_VARNO refs into the sorted input), FOR UPDATE + SRF error; pull-up audit vs is_simple_subquery found one hole: volatility didn't look into sublinks (cost::func_volatility). join 6992→6981. Stock test pullup_guards.
 - P1-179: ALTER FUNCTION/AGGREGATE OWNER/RENAME/SET SCHEMA in alter.c check order (SET ROLE, schema CREATE, then conflicts); TRUNCATE in a subtransaction gets new files at the current level (xact is_current_level), so COPY FREEZE works; whole-row CHECK name; composite domains as SQL function results/FROM; domain CHECK evaluation errors hard in pg_input_error_info. alter_generic passes individually. Stock test sweep_145.
 - P1-176: plan/analyzejoins.rs remove_useless_outer_joins (join-tree based, iterates; uniqueness via rel_is_distinct_for/query_is_distinct_for; attr use incl. PHVs, lateral refs, sublinks, rowmarks) + reduce_unique_semijoins. join individual 7719→6992; subselect unchanged (tenk1 indexes aren't unique in stock either). Stock test join_removal.
 - P1-178: EXPLAIN [ANALYZE] SELECT INTO / CTAS EXECUTE (incl. WITH NO DATA never executed); DECLARE CURSOR ... INTO analyzed before the transaction-block check; hash partition keys with user SQL/plpgsql support fns (routing + satisfies_hash_partition, CONTEXT lines). select_into 38→0, update 80→53, create_function_sql 98→86. Stock test explain_ctas_partopclass.
