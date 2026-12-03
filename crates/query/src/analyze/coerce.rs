@@ -147,6 +147,13 @@ impl Cx<'_> {
         }
     }
 
+    /// `typeIsOfTypedTable`: `reltype` is the row type of a typed table of
+    /// type `reloftype` (or a domain over it).
+    fn type_is_of_typed_table(&self, reltype: Oid, reloftype: Oid) -> bool {
+        let relid = self.cat.typ(self.cat.base_type(reltype)).map_or(0, |t| t.typrelid);
+        relid != 0 && self.cat.rel(relid).is_some_and(|r| r.reloftype == reloftype)
+    }
+
     /// `can_coerce_type`.
     pub fn can_coerce_type(&self, inputs: &[Oid], targets: &[Oid], cc: CoercionContext) -> bool {
         let mut have_generics = false;
@@ -179,7 +186,10 @@ impl Cx<'_> {
             if target == RECORDARRAY && self.is_complex(self.cat.element_type(input)) {
                 continue;
             }
-            // ponytail: no typeInheritsFrom / typeIsOfTypedTable (no inheritance yet).
+            if self.type_is_of_typed_table(input, target) {
+                continue;
+            }
+            // ponytail: no typeInheritsFrom.
             return false;
         }
         !have_generics || self.check_generic_type_consistency(inputs, targets)
@@ -307,6 +317,11 @@ impl Cx<'_> {
         }
         if target == RECORD && self.is_complex(input) {
             return Ok(node);
+        }
+        if self.type_is_of_typed_table(input, target) {
+            // ponytail: a ConvertRowtypeExpr in stock; a typed table's columns
+            // are the type's, so relabeling is enough.
+            return Ok(relabel(node, target, -1, cformat, location));
         }
         if target == RECORDARRAY {
             return Err(super::not_supported("row type coercion"));

@@ -1037,9 +1037,52 @@ pub(crate) fn create_relation_ext(
             "partitioned tables cannot be unlogged"
         ));
     }
+    // transformOfType: the type's columns come first.
+    let mut of_type = 0;
+    if let Some(tn) = &stmt.of_typename {
+        of_type = ps.typename_type_id_and_mod(tn)?.0;
+        crate::tablecmds::check_of_type(cx, cat, of_type)?;
+        let typ = cat.typ(of_type).unwrap();
+        for a in cat.attributes(typ.typrelid) {
+            if a.attnum > 0 && !a.attisdropped {
+                columns.push(ColumnDef {
+                    name: a.attname.clone(),
+                    typid: a.atttypid,
+                    typmod: a.atttypmod,
+                    ndims: 0,
+                    collation: Some(a.attcollation),
+                    not_null: false,
+                    not_null_name: None,
+                    default_deps: Vec::new(),
+                    generated: 0,
+                    default: None,
+                    inhcount: 0,
+                    is_local: true,
+                });
+            }
+        }
+    }
     for elt in &stmt.table_elts {
         let col = match elt {
-            TableElt::ColumnDef(c) if stmt.partbound.is_some() && c.type_name.names.is_empty() => {
+            TableElt::ColumnDef(c)
+                if (stmt.partbound.is_some() || of_type != 0) && c.type_name.names.is_empty() =>
+            {
+                if of_type != 0 {
+                    for k in &c.constraints {
+                        let what = match k.contype {
+                            ConstrType::Identity => "identity",
+                            ConstrType::Generated => "generated",
+                            _ => continue,
+                        };
+                        return Err(ps.pos(
+                            error!(
+                                sqlstate::FEATURE_NOT_SUPPORTED,
+                                "%s columns are not supported on typed tables", what
+                            ),
+                            k.location,
+                        ));
+                    }
+                }
                 let folded = crate::constraints::constraint_attrs(cx, &c.constraints)?;
                 crate::constraints::collect_column(cx, &c.colname, &folded, &mut tcons)?;
                 part_opts.push(c);
@@ -1199,6 +1242,10 @@ pub(crate) fn create_relation_ext(
         kind,
     };
     let (relid, mut snap) = cat.create_table(ctx.xact, &def)?;
+    if of_type != 0 {
+        ctx.xact.command_counter_increment()?;
+        snap = snap.set_reloftype(ctx.xact, relid, of_type)?;
+    }
     // The generation expressions need the table to exist.
     let mut own_gen: Vec<(String, &ast::Node)> = stmt
         .table_elts
