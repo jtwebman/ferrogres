@@ -6827,3 +6827,14 @@ fn constraint_gaps() {
         );
     }
 }
+
+/// `sql/memoize_lateral.sql` (P1-123 slice 3: LATERAL items in the join
+/// search, quals pushed into subqueries, Memoize).
+#[test]
+fn memoize_lateral() {
+    difftest_file(
+        "memoize_lateral.sql",
+        include_str!("sql/memoize_lateral.sql"),
+        25,
+    );
+}
