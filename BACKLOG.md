@@ -961,7 +961,7 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 - done when: those hunks gone from polymorphism run individually; stock test 0 diffs; regress count not lower.
 
 ### P1-167 identity columns on partitioned tables
-- status: doing (agent, branch p1-167)
+- status: done (left: attaching an already-partitioned table doesn't give its sub-partitions the identity — stock CreateInheritance doesn't either)
 - deps: —
 - owns: crates/query (seqcmds identity, tablecmds partition create/attach)
 - do: identity ALTERs (ADD/SET/DROP IDENTITY) recurse to partitions; new/attached partitions inherit the parent's identity (shared sequence); "cannot add identity to a column of only the partitioned table", "cannot add identity to a column of a partition" and related tablecmds.c msgids; seqcmds.rs handles identity only for relkinds r/f today.
@@ -1504,6 +1504,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P1-167: identity on partitioned tables — catalog identity_sequence resolves via topmost ancestor, PARTITION OF/ATTACH copy attidentity, DETACH clears it, ADD/SET/DROP IDENTITY + ADD COLUMN identity recurse with tablecmds msgids; owned sequences follow SET LOGGED/UNLOGGED. identity individual 141→0. Stock test identity_partitioned.
 - P1-172: extstats_build returns early on zero-column tables (was cat.columns()[0] panic); CREATE STATISTICS records a dependency on each expression's result type, so ALTER TYPE refuses (statscmds.rs expr_refs). Cases added to stock test ext_stats_build.
 - P1-158: grouping and DISTINCT over presorted index/subquery/merge-join input, GROUP BY keys reordered to the input order, EC-redundant GROUP BY keys dropped, EXPLAIN Presorted Key without direction. Stock test group_presorted.
 - P1-170: ANALYZE builds pg_statistic_ext_data (extstats_build.rs: ndistinct, functional dependencies, MCV lists, expression stats, stattarget, warnings with schema/table). Stock test ext_stats_build.
