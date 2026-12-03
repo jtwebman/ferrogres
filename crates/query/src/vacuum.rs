@@ -167,6 +167,8 @@ struct Opts {
     /// INDEX_CLEANUP: unset, AUTO (`Some(None)`), ON or OFF.
     index_cleanup: Option<Option<bool>>,
     truncate: Option<bool>,
+    /// ONLY_DATABASE_STATS: no relation is processed.
+    only_database_stats: bool,
 }
 
 /// `ExecVacuum`'s option parsing and sanity checks.
@@ -262,6 +264,7 @@ fn parse_options(cx: &Cx, stmt: &ast::VacuumStmt) -> Result<Opts> {
         disable_page_skipping,
         index_cleanup,
         truncate,
+        only_database_stats,
     };
     if full && nworkers > 0 {
         return Err(error!(
@@ -373,7 +376,9 @@ pub(crate) fn exec_vacuum(
     let _ = stmttype;
     // (relid, column list)
     let mut rels: Vec<(Oid, &[String])> = Vec::new();
-    if stmt.rels.is_empty() {
+    if o.only_database_stats {
+        // vacuum(): only vac_update_datfrozenxid
+    } else if stmt.rels.is_empty() {
         // get_all_vacuum_rels
         for r in &cat.rows.class {
             if !matches!(r.relkind, b'r' | b'm' | b'p') {
@@ -447,6 +452,22 @@ pub(crate) fn exec_vacuum(
             storage::lmgr::SHARE_UPDATE_EXCLUSIVE
         };
         crate::lockcmds::lock_rel(ctx, relid, mode)?;
+        // vacuum_open_relation: a table another session dropped (or
+        // rewrote) since the statement's catalog snapshot is skipped. The
+        // lock waited out its DROP, so its file is gone by now.
+        // ponytail: the file stands in for the syscache recheck; a
+        // rewritten table is skipped rather than vacuumed under its new
+        // relfilenode.
+        if stmt.rels.is_empty()
+            && r.relkind != b'p'
+            && r.relpersistence == b'p'
+            && !ctx.xact.cluster().smgr.exists(
+                &cat.locator(ctx.xact.cluster(), relid)?,
+                storage::Fork::Main,
+            )
+        {
+            continue;
+        }
         if o.vacuum {
             if !matches!(r.relkind, b'r' | b'm' | b't' | b'p') {
                 warning(
