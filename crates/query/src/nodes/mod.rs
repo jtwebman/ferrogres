@@ -2129,6 +2129,22 @@ pub enum Plan {
         child: Box<Plan>,
         for_merge: bool,
     },
+    /// A cache of a parameterized nested loop inner side's rows by the
+    /// values of `keys` (outer-side expressions; nodeMemoize.c), filled
+    /// and read by the [`Plan::NestLoop`] above it. `binary`: keys compare
+    /// bytewise. The planner's estimates (for EXPLAIN): `calls` lookups,
+    /// `ndistinct` keys, `entries` capacity, `hit_ratio`.
+    Memoize {
+        child: Box<Plan>,
+        keys: Vec<Expr>,
+        binary: bool,
+        calls: f64,
+        ndistinct: f64,
+        entries: u32,
+        hit_ratio: f64,
+        /// `hash_mem` (bytes) when planned: the cache's memory limit.
+        mem_limit: u64,
+    },
     /// Rows of `child` (sorted on `keys`) that differ from the previous
     /// one on `keys` (nodeUnique.c).
     Unique {
@@ -2416,9 +2432,10 @@ impl Plan {
                 l.extend(inner.layout());
                 l
             }
-            Plan::Hash { child } | Plan::Material { child, .. } | Plan::Sort { child, .. } => {
-                child.layout()
-            }
+            Plan::Hash { child }
+            | Plan::Material { child, .. }
+            | Plan::Memoize { child, .. }
+            | Plan::Sort { child, .. } => child.layout(),
             // a hashed DISTINCT returns its input's columns (a semi join's
             // unique-ified RHS: a scan's)
             Plan::Agg {

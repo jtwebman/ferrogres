@@ -532,6 +532,8 @@ enum Shape {
     Rel(usize, usize),
     /// A parameterized scan of a relation.
     Param(usize, Rc<ParamPath>),
+    /// A Memoize over a parameterized inner side.
+    Memo(Rc<Shape>, Rc<Memo>),
     Join {
         method: Method,
         jointype: JoinType,
@@ -556,6 +558,16 @@ enum Shape {
     },
 }
 
+impl Shape {
+    /// The shape under a Memoize.
+    fn unmemo(&self) -> &Shape {
+        match self {
+            Shape::Memo(c, _) => c,
+            s => s,
+        }
+    }
+}
+
 /// A parameterized index scan of a base relation (an `IndexPath` with
 /// `param_info`).
 struct ParamPath {
@@ -568,6 +580,17 @@ struct ParamPath {
     /// classes of those that are class-made.
     clauses: Vec<usize>,
     ecs: Vec<usize>,
+}
+
+/// A `MemoizePath`'s cache keys and estimates.
+struct Memo {
+    keys: Vec<Expr>,
+    binary: bool,
+    calls: f64,
+    ndistinct: f64,
+    entries: u32,
+    hit_ratio: f64,
+    mem_limit: u64,
 }
 
 /// Parameterized paths by (relation, required outer relations).
@@ -764,6 +787,8 @@ struct Solver<'s, 'a> {
     semi_unique: RefCell<Vec<(BTreeSet<usize>, f64)>>,
     /// `lateral_relids` of the LATERAL relations.
     lateral: &'s HashMap<usize, BTreeSet<usize>>,
+    /// Their scans' parameters.
+    lparams: &'s HashMap<usize, Vec<(usize, Expr)>>,
 }
 
 impl<'a> Solver<'_, 'a> {
@@ -791,6 +816,9 @@ impl<'a> Solver<'_, 'a> {
         match &*p.shape {
             Shape::Rel(r, k) => self.est.rescan(self.plan_of(*r, *k), p.est, LVL),
             Shape::Param(_, pp) => self.est.rescan(&pp.plan, p.est, LVL),
+            Shape::Memo(_, m) => {
+                (self.est.cp).memoize_rescan(p.est, m.ndistinct, m.entries, m.hit_ratio)
+            }
             Shape::Join {
                 method: Method::Hash { batches },
                 ..
@@ -1138,6 +1166,117 @@ impl<'a> Solver<'_, 'a> {
         reqs.into_iter()
             .filter_map(|req| Some((r, self.param_path(r, req, s)?)))
             .collect()
+    }
+
+    /// `paraminfo_get_equal_hashops` over a parameterized path's join
+    /// clauses: their outer-side expressions, and whether to compare them
+    /// bytewise (a clause that isn't a hashable equality).
+    fn clause_keys(&self, clauses: &[usize], orels: &BTreeSet<usize>) -> Option<(Vec<Expr>, bool)> {
+        let mut keys: Vec<Expr> = Vec::new();
+        let mut binary = false;
+        for &c in clauses {
+            let Expr::Op(op) = &self.clauses[c] else {
+                return None;
+            };
+            if op.args.len() != 2 {
+                return None;
+            }
+            binary |= !self.hashop[c];
+            let k = op.args.iter().find(|a| {
+                let v = varnos(a);
+                !v.is_empty() && v.is_subset(orels)
+            })?;
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        (!keys.is_empty()).then_some((keys, binary))
+    }
+
+    /// `innerrel_is_unique`, roughly: one of the clauses equates a column
+    /// of `r` with a unique index of its own to an outer expression.
+    fn unique_param_inner(&self, r: usize, clauses: &[usize], orels: &BTreeSet<usize>) -> bool {
+        let relid = self.scanrels[&r].relid;
+        clauses.iter().any(|&c| {
+            let (Some(_), Expr::Op(op)) = (self.mclause[c], &self.clauses[c]) else {
+                return false;
+            };
+            op.args.len() == 2
+                && op.args.iter().any(|a| {
+                    matches!(cost::strip(a), Expr::Var(v) if v.varno == r
+                        && cost::has_unique_index(self.est.cat, relid, v.varattno))
+                })
+                && op.args.iter().any(|a| {
+                    let v = varnos(a);
+                    !v.is_empty() && v.is_subset(orels)
+                })
+        })
+    }
+
+    /// `get_memoize_path`: a Memoize over inner path `ip` for outer path
+    /// `o`, caching by `keys` (`binary`: compared bytewise). ponytail: no
+    /// `inner_unique` (single-row mode), so never for semi or anti joins.
+    fn memoize_path(
+        &self,
+        s: &JoinSides,
+        o: &Path,
+        ip: &Path,
+        keys: Vec<Expr>,
+        binary: bool,
+    ) -> Option<Path> {
+        if !self.en.memoize || o.est.rows < 2.0 || keys.is_empty() {
+            return None;
+        }
+        if !matches!(
+            s.jointype,
+            JoinType::Inner | JoinType::Left | JoinType::UniqueOuter
+        ) {
+            return None;
+        }
+        let cat = self.est.cat;
+        if keys.iter().any(|k| func_volatility(cat, k, b'v')) {
+            return None;
+        }
+        // memoize_add_cache_key: the key types need a hash function
+        if !keys.iter().all(|k| {
+            cat.default_opclass(k.typ(), HASH_AM_OID)
+                .ok()
+                .flatten()
+                .is_some()
+        }) {
+            return None;
+        }
+        let calls = clamp_row_est(o.est.rows);
+        let refs: Vec<&Expr> = keys.iter().collect();
+        let (nd, default) = self.est.num_groups(&refs, calls, LVL);
+        let ndistinct = if default { calls } else { nd };
+        let est = Est {
+            startup: ip.est.startup + self.est.cp.cpu_tuple_cost,
+            total: ip.est.total + self.est.cp.cpu_tuple_cost,
+            ..ip.est
+        };
+        let key_width = keys.iter().map(|k| cost::expr_width(cat, k)).sum();
+        let (entries, hit_ratio) = self
+            .est
+            .cp
+            .memoize_estimates(est, calls, ndistinct, key_width);
+        Some(Path {
+            disabled: ip.disabled,
+            est,
+            shape: Rc::new(Shape::Memo(
+                ip.shape.clone(),
+                Rc::new(Memo {
+                    keys,
+                    binary,
+                    calls,
+                    ndistinct,
+                    entries,
+                    hit_ratio,
+                    mem_limit: self.est.cp.hash_mem() as u64,
+                }),
+            )),
+            pathkeys: ip.pathkeys.clone(),
+        })
     }
 
     /// The cheapest parameterized index scan of `r` given `req`'s rows
@@ -1500,12 +1639,37 @@ impl<'a> Solver<'_, 'a> {
             let qc = self
                 .est
                 .qual_cost(self.exprs(s.quals).into_iter().chain(self.exprs(s.filter)));
+            // innerrel->lateral_vars as cache keys
+            let mut keys: Vec<Expr> = Vec::new();
+            for (_, e) in (s.irels.iter())
+                .filter_map(|r| self.lparams.get(r))
+                .flatten()
+                .filter(|(_, e)| varnos(e).is_subset(s.orels))
+            {
+                if !keys.contains(e) {
+                    keys.push(e.clone());
+                }
+            }
             for o in s.outer {
                 let e = cp.nestloop_ex(o.est, ci.est, self.rescan(&ci), s.rows, qc, s.factors);
                 let pathkeys = self.join_pathkeys(s, &o.pathkeys);
                 let off = !self.en.nestloop as u32;
-                let p = self.join_path(s, Method::Nest, o, &ci, Vec::new(), e, off, pathkeys);
+                let p = self.join_path(
+                    s,
+                    Method::Nest,
+                    o,
+                    &ci,
+                    Vec::new(),
+                    e,
+                    off,
+                    pathkeys.clone(),
+                );
                 add_path(list, p);
+                if let Some(mp) = self.memoize_path(s, o, &ci, keys.clone(), true) {
+                    let e = cp.nestloop_ex(o.est, mp.est, self.rescan(&mp), s.rows, qc, s.factors);
+                    let p = self.join_path(s, Method::Nest, o, &mp, Vec::new(), e, off, pathkeys);
+                    add_path(list, p);
+                }
             }
             return;
         }
@@ -1610,6 +1774,34 @@ impl<'a> Solver<'_, 'a> {
                             pathkeys.clone(),
                         );
                         add_path(list, p);
+                        // get_memoize_path: with a unique inner side, every
+                        // qual of the join must be the scan's
+                        let blocked = (!rest.is_empty() || !s.filter.is_empty())
+                            && self.unique_param_inner(*r, &pp.clauses, s.orels);
+                        if !blocked
+                            && let Some((keys, binary)) = self.clause_keys(&pp.clauses, s.orels)
+                            && let Some(mp) = self.memoize_path(s, o, &ip, keys, binary)
+                        {
+                            let e = cp.nestloop_ex(
+                                o.est,
+                                mp.est,
+                                self.rescan(&mp),
+                                s.rows,
+                                qc,
+                                s.factors,
+                            );
+                            let p = self.join_path(
+                                &s2,
+                                Method::NestParam { rows: s.rows },
+                                o,
+                                &mp,
+                                Vec::new(),
+                                e,
+                                !self.en.nestloop as u32,
+                                pathkeys.clone(),
+                            );
+                            add_path(list, p);
+                        }
                     }
                 }
                 let useall = !nest_ok;
@@ -2646,6 +2838,7 @@ impl Planner<'_, '_> {
                 next_param: Cell::new(g.nparams),
                 semi_unique: RefCell::default(),
                 lateral: &lateral,
+                lparams: &lparams,
             };
             solver.query = (order.iter())
                 .map(|pk| {
@@ -2857,7 +3050,7 @@ impl EcInfo {
 fn shape_rels(s: &Shape) -> BTreeSet<usize> {
     match s {
         Shape::Rel(r, _) | Shape::Param(r, _) => BTreeSet::from([*r]),
-        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } => shape_rels(c),
+        Shape::Dummy(c, _) | Shape::Unique { child: c, .. } | Shape::Memo(c, _) => shape_rels(c),
         Shape::Join { outer, inner, .. } => &shape_rels(outer) | &shape_rels(inner),
     }
 }
@@ -2962,6 +3155,16 @@ impl Builder<'_> {
         match s {
             Shape::Rel(r, k) => self.plans[r][*k].0.clone(),
             Shape::Param(_, pp) => pp.plan.clone(),
+            Shape::Memo(c, m) => Plan::Memoize {
+                child: Box::new(self.build(c)),
+                keys: m.keys.clone(),
+                binary: m.binary,
+                calls: m.calls,
+                ndistinct: m.ndistinct,
+                entries: m.entries,
+                hit_ratio: m.hit_ratio,
+                mem_limit: m.mem_limit,
+            },
             Shape::Dummy(inner, relids) => dummy(&self.build(inner), relids.clone()),
             Shape::Unique {
                 child,
@@ -3110,7 +3313,7 @@ impl Builder<'_> {
                         }),
                         joinqual,
                         qual,
-                        params: match &**si {
+                        params: match si.unmemo() {
                             Shape::Param(_, pp) => pp.params.clone(),
                             _ => {
                                 // the LATERAL references the outer side supplies

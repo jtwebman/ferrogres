@@ -2753,7 +2753,15 @@ impl Planner<'_, '_> {
                     child: Box::new(plan),
                 };
             }
-            if q.limit_offset.is_some() || q.limit_count.is_some() {
+            // limit_needed: no node for OFFSET 0 or LIMIT ALL / NULL
+            let needed = |e: &Option<Expr>, offset: bool| match e {
+                None => false,
+                Some(Expr::Const(c)) => {
+                    c.value.as_ref().is_some_and(|d| !offset || d.as_i64() != 0)
+                }
+                Some(_) => true,
+            };
+            if needed(&q.limit_offset, true) || needed(&q.limit_count, false) {
                 plan = Plan::Limit {
                     offset: q.limit_offset.clone(),
                     count: q.limit_count.clone(),

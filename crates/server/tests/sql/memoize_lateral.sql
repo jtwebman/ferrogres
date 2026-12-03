@@ -56,3 +56,26 @@ select t.z, ss.w, ss.val from tiny t left join lateral
   (select t.z + 1 as w, pk.id, pk.val from pk) ss on ss.id = t.z order by 1;
 explain (analyze, costs off, summary off, timing off, buffers off)
 select pk.id, v.x from tiny t, pk join lateral (values (t.z), (t.z + 1)) v(x) on pk.id = v.x;
+-- Memoize: a cache of the inner side's rows by the outer values
+reset enable_memoize;
+create table rep (k int, f float8);
+insert into rep select g % 10, (g % 3)::float8 from generate_series(1, 300) g;
+insert into rep values (0, '-0'), (0, '0');
+analyze rep;
+explain (costs off)
+select count(*) from rep r join pk on pk.id = r.k + 1;
+explain (analyze, costs off, summary off, timing off, buffers off)
+select count(*) from rep r join pk on pk.id = r.k + 1;
+select count(*), sum(pk.grp) from rep r join pk on pk.id = r.k + 1;
+explain (analyze, costs off, summary off, timing off, buffers off)
+select count(pk2.note) from rep r left join pk2 on pk2.a = r.k;
+select count(*), sum(pk2.b) from rep r left join pk2 on pk2.a = r.k;
+-- LATERAL items cache by the values they read
+explain (analyze, costs off, summary off, timing off, buffers off)
+select sum(ss.s) from rep r, lateral (select sum(b) s from pk2 where pk2.a = r.k) ss;
+select sum(ss.s) from rep r, lateral (select sum(b) s from pk2 where pk2.a = r.k) ss;
+-- no cache without enable_memoize
+set enable_memoize = off;
+explain (costs off)
+select count(*) from rep r join pk on pk.id = r.k + 1;
+reset enable_memoize;

@@ -17,9 +17,8 @@ analyze pk;
 analyze pk2;
 analyze small;
 analyze tiny;
--- ponytail: no Memoize nodes yet, and merge joins need mergejoinscansel
+-- ponytail: merge joins need mergejoinscansel
 -- (P2-9b) to cost like stock
-set enable_memoize = off;
 set enable_mergejoin = off;
 
 -- a small outer side probes the index of the inner one
