@@ -72,7 +72,7 @@ impl SampleState {
             Some(r) => match r.eval(&[], cx, None)? {
                 // hashfloat8
                 Some(d) => match d.as_f64() {
-                    v if v == 0.0 => 0,
+                    0.0 => 0,
                     v if v.is_nan() => hash_bytes(&f64::NAN.to_le_bytes()),
                     v => hash_bytes(&v.to_le_bytes()),
                 },

@@ -3425,7 +3425,7 @@ impl Planner<'_, '_> {
                     // The columns it reads become parameters of the nested
                     // loop above (as for a LATERAL subquery).
                     let mut tf = tf.clone();
-                    let params = lateral_params(self.g, tf.exprs_mut().into_iter());
+                    let params = lateral_params(self.g, tf.exprs_mut());
                     let plan = Plan::TableFuncScan {
                         scanrelid: rti,
                         tf,
