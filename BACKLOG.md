@@ -883,11 +883,25 @@ Writes in phase 1 have no WAL yet (P2 adds it).
 
 
 ### P4-4 SP-GiST access method, slice 1
-- status: doing (agent p4-4)
+- status: done (left → P4-4b, P1-135)
 - deps: P2-2, P2-3a
 - owns: crates/storage (new spgist module, its WAL + redo), crates/catalog/crates/query (AM dispatch points for spgist only), crates/types (spgist opclass support fns)
 - do: SP-GiST with stock's on-disk format (spgist_private.h: metapage, inner/leaf tuples, nodes, redirect/placeholder tuples, page types, last-used-page cache), `spgdoinsert` (choose/split/addNode, picksplit), scans (`inner_consistent`/`leaf_consistent`, ordered scans via `KNN` distance if cheap), VACUUM, WAL records like stock's spgist rmgr (pg_waldump) + our redo; built-in opclasses in order of regress use: quad_point_ops / kd_point_ops (point), range_ops, text_ops (radix tree), inet_ops, box_ops / poly_ops (quad tree over boxes); `spgcostestimate`; EXPLAIN like stock.
 - done when: create_index_spgist, spgist, box, inet, polygon and rangetypes spgist parts match stock when run individually through psql; stock opens an SP-GiST index we built (amcheck has no spgist: compare index scans + page bytes) and we read stock's; regress count not lower.
+
+### P4-4b SP-GiST slice 2 — inet_ops, range_ops, leftovers
+- status: todo
+- deps: P4-4
+- owns: crates/storage (spgist), crates/types (spgist opclasses)
+- do: inet_ops (network_spgist.c), range_ops (rangetypes_spgist.c) — inet and rangetypes regress files need them; SP-GiST free space map; index-only scans returning index values; EXCLUDE with SP-GiST; redirect age by xmin horizon instead of "not in progress"; allTheSame random node choice (stock random too — test avoids it).
+- done when: inet and rangetypes SP-GiST parts match stock individually; regress count not lower.
+
+### P1-135 planner/heap gaps found by P4-4
+- status: todo
+- deps: —
+- owns: crates/query (plan: pathkeys for window ORDER BY, indxpath support-function index conditions), crates/storage (heap free-space map, VACUUM dead tuples)
+- do: (1) window functions' ORDER BY never uses an index order — include window pathkeys in the wanted orderings (planner.c `standard_qp_callback` / `make_pathkeys_for_window`) — last diff in box/polygon, part of create_index_spgist; (2) index conditions from planner support functions (`SupportRequestIndexCondition`: `starts_with()` → `^@`, LIKE/regex prefix → range quals for btree) (like.c/`match_pattern_prefix`); (3) heap: no free space map backfill (rows land on different pages than stock), multi-column row layout differs (74 vs 75 pages), **VACUUM never treats committed deletes as dead so their index entries stay** (correctness of VACUUM, bloat).
+- done when: box/polygon match stock; LIKE 'abc%' gives stock's Index Cond; a heap oracle test matches stock page counts after delete+vacuum+insert; regress count not lower.
 
 ### P4-3b hash index leftovers
 - status: todo
@@ -1181,6 +1195,7 @@ Rust extension API; compatibility layer for simple function-only C extensions (f
 ## Done log
 One line per finished task, newest first.
 
+- P4-4 SP-GiST `storage::spgist` (stock on-disk format page for page, full insert algorithm, index/bitmap/ordered-distance scans, VACUUM, all 8 WAL records + redo); opclasses quad_point, kd_point, text (radix), box, poly in `types::spgist*`; CREATE INDEX/REINDEX/TRUNCATE/unlogged/planner (`spgcostestimate`)/VACUUM wiring; commuted clause implied by its index cond; INSERT … SELECT coerces unknown literals. spgist regress file matches. Tests `spgist`, `spgist_index_files`, `spgist_wal_records_match_stock`, `spgist_wal_recovery`. Left → P4-4b, P1-135.
 - P1-133 pg_conversion catalog + CREATE/DROP/ALTER CONVERSION; DISCARD ALL/TEMP/PLANS, LISTEN/UNLISTEN/NOTIFY (session-local, no delivery yet), LOAD (built-in libraries only), SET TRANSACTION SNAPSHOT errors; `exec/dbsizefuncs.rs` pg_relation_size & friends + filenode/filepath/filenode_relation via smgr; utility statements (DDL, CTAS, ANALYZE, CALL with $n) inside SQL function bodies. Finding: the 11 "syntax error" files are unset `\gset` vars from failed function calls (→ P1-134). Test `small_gaps`.
 - P1-131 **server-killing stack overflow**: composite types could contain themselves (missing heap.c `CheckAttributeType`), so `recur1`/`two_ints` from alter_table/rangetypes made P1-128's comparison setup recurse forever in other sessions — now "composite type %s cannot be made a member of itself"; `errors::stack::check_stack_depth` (stock msg/hint/54001, live max_stack_depth; 64 MB session threads) in parser, analysis, expr compile/eval, function calls, type_cmp. Panics fixed: INSERT through views never inherits, polymorphic OUT coercion, aclitem hash builtins + "could not implement DISTINCT", stored ROW() of a grown type padded. Test `stack_depth`; regress run clean at 53/243. `scripts/regress.sh` honours `FERRO_SCHEDULE`.
 - P1-130 composite datums like `heap_form_tuple`+`heap_tuple_set_datum` (HEAP_IS_DATUM; named types tagged with pg_attver — REL_19 attribute versioning: low half in datum_typmod, high in t_ctid; anonymous records carry blessed typmod), stock's version checks/`DATUM_VERSION_MISMATCH` errors on read, trailer gone; cluster-wide anonymous record registry `storage::heap::RecordTypes` (assign_record_type_typmod); catalog-free comparison/hash callers via `function_support()` (per-snapshot composite cache). Stock reads our composites and we read stock's (`composite_files`, amcheck on composite-column btrees).

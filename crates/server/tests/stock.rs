@@ -4920,7 +4920,6 @@ fn hash_wal_records_match_stock() {
         assert!(!out.contains("ERROR"), "{out}");
         stop(&bin, s);
         let wd = waldump(&bin, &data, &start);
-        std::fs::write(format!("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/wd_{is_stock}.txt"), &wd).ok();
         let records: String = (wd.lines())
             .filter_map(|l| {
                 let rmgr = l.split_whitespace().nth(1).unwrap_or("");
@@ -4958,8 +4957,6 @@ fn hash_wal_records_match_stock() {
             dumps[0]
         );
     }
-    std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_stock.txt", &dumps[0]).ok();
-    std::fs::write("/Users/jturner/projects/ferrogres/.claude/worktrees/agent-a394013456eaedaa7/build/scratch/hw_ours.txt", &dumps[1]).ok();
     assert!(dumps[0] == dumps[1], "{}", first_diff(&dumps[0], &dumps[1]));
 }
 
