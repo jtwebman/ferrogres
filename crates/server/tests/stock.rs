@@ -2653,6 +2653,89 @@ fn hash_index_files() {
     assert!(want == got, "{}", first_diff(&want, &got));
 }
 
+/// The pages of index `name` in `s`'s folder (after a checkpoint), with
+/// what may differ between two servers blanked: `pd_lsn`, `pd_checksum`,
+/// the free space between `pd_lower` and `pd_upper` (old bytes), and the
+/// xid of SP-GiST redirect and placeholder tuples (the servers' xids
+/// differ).
+fn spgist_pages(s: &Server, name: &str) -> Vec<Vec<u8>> {
+    let q = format!(
+        "select (select oid from pg_database where datname = 'postgres') || '/' || relfilenode \
+         from pg_class where relname = '{name}'"
+    );
+    let out = s.psql(&["-q", "-c", "checkpoint", "-A", "-t", "-c", &q]);
+    let path = s.dir.join("data/base").join(out.trim());
+    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let u16_at = |p: &[u8], i: usize| u16::from_le_bytes([p[i], p[i + 1]]) as usize;
+    file.chunks(8192)
+        .map(|p| {
+            let mut p = p.to_vec();
+            p[..10].fill(0);
+            let (lower, upper) = (u16_at(&p, 12), u16_at(&p, 14));
+            if lower >= 24 && lower <= upper && upper <= 8192 {
+                for lp in (24..lower).step_by(4) {
+                    let w = u32::from_le_bytes(p[lp..lp + 4].try_into().unwrap());
+                    let (off, len) = ((w & 0x7FFF) as usize, (w >> 17) as usize);
+                    if len == 16 && off + 16 <= 8192 && matches!(p[off] & 3, 1 | 3) {
+                        p[off + 12..off + 16].fill(0);
+                    }
+                }
+                p[lower..upper].fill(0);
+            }
+            p
+        })
+        .collect()
+}
+
+/// P4-4: SP-GiST index files are stock's. `sql/spgist_oracle.sql` (builds
+/// and inserts of all four opclass kinds, NULLs, long values, VACUUM of an
+/// aborted insert) on stock and on ferrogres gives the same index pages
+/// (all bytes but LSN, checksum, free space and dead tuples' xids). Stock
+/// opens our folder and scans as in its own (`sql/spgist_oracle_check.sql`);
+/// then ferrogres opens stock's folder, both add rows to the other's
+/// indexes (`sql/spgist_oracle_more.sql`), and each scans the same.
+#[test]
+fn spgist_index_files() {
+    let Some(bin) = bindir() else {
+        eprintln!("skipping: stock Postgres binaries not found (run scripts/build-upstream.sh)");
+        return;
+    };
+    let (mut stock, mut ours) = both(&bin);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "spgist_oracle.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    for name in ["sq_quad", "sq_kd", "sq_t", "sq_b"] {
+        let (want, got) = (spgist_pages(&stock, name), spgist_pages(&ours, name));
+        assert!(want.len() > 30, "{name}: {} pages", want.len());
+        assert_eq!(want.len(), got.len(), "{name}: page count");
+        for (blk, (w, g)) in want.iter().zip(&got).enumerate() {
+            let at = w.iter().zip(g).position(|(a, b)| a != b);
+            assert!(at.is_none(), "{name} block {blk} differs at byte {at:?}");
+        }
+    }
+    let check = |s: &Server| s.psql(&["-f", "spgist_oracle_check.sql"]);
+    let want = check(&stock);
+    assert!(!want.contains("ERROR"), "{want}");
+    stock_on_our_folder(&bin, &mut ours);
+    let got = check(&ours);
+    assert!(want == got, "{}", first_diff(&want, &got));
+    // ferrogres on stock's folder, stock on ours
+    stop(&bin, &mut stock);
+    restart(&bin, &mut stock, false);
+    for s in [&stock, &ours] {
+        let out = s.psql(&["-q", "-f", "spgist_oracle_more.sql"]);
+        assert!(out.trim().is_empty(), "{out}");
+    }
+    let (want, got) = (check(&ours), check(&stock));
+    assert!(!want.contains("ERROR"), "{want}");
+    assert!(want == got, "{}", first_diff(&want, &got));
+    stop(&bin, &mut stock);
+    start_stock_on(&bin, &stock);
+    let got = check(&stock);
+    assert!(want == got, "{}", first_diff(&want, &got));
+}
+
 /// P1-127: `sql/alter_rewrite.sql` (ALTER TABLE rewrites of indexed
 /// tables, ALTER COLUMN TYPE re-making indexes and constraints, partitioned
 /// tables, refusals) through `difftest` on both protocols: zero differences.

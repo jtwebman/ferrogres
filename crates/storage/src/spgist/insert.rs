@@ -183,8 +183,10 @@ impl Rel<'_> {
         let (mut r, mut start) = (0u16, 0u16);
         if !replace_dead {
             for &d in &to_delete {
-                let mut it = self.tuple(current.blkno, d)?;
-                set_leaf_next(&mut it, r);
+                // set in place, as stock does: the deleted tuples' old
+                // bytes stay in the page's free space
+                set_leaf_next(item_mut(&mut self.page(current.blkno)?[..], d), r);
+                let it = self.tuple(current.blkno, d)?;
                 r = add_new_item(&mut self.page(nblk)?[..], &it, Some(&mut start))?;
                 to_insert.push(r);
                 leafdata.extend_from_slice(&it);

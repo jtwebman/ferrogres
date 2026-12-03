@@ -787,8 +787,12 @@ impl<'a> Rel<'a> {
                 init_page(&mut self.page(blk)?[..], pf);
                 return Ok(blk);
             }
-            // keep it for an inner page of its parity; the page stays
-            // zeroed (stock's initialized copy isn't marked dirty)
+            // keep it for an inner page of its parity. Stock initializes
+            // its buffer without marking it dirty: the page stays zeroed,
+            // but in a build log_newpage_range writes it out initialized.
+            if self.is_build {
+                init_page(&mut self.page(blk)?[..], pf);
+            }
             if pf & SPGIST_NULLS != 0 {
                 bf |= GBUF_NULLS;
             }
