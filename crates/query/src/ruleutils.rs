@@ -1025,6 +1025,29 @@ impl<'a, 'b> Dp<'a, 'b> {
                     self.buf.push(')');
                 }
             }
+            // `t.*` (the analyzer makes a whole-row Var a typed ROW of its columns)
+            Expr::Row(r)
+                if r.row_format == CoercionForm::ImplicitCast
+                    && r.row_typeid != 2249
+                    && let Some(Expr::Var(v)) = r.args.first()
+                    && v.varattno == 1
+                    && r.args.iter().enumerate().all(|(i, a)| match a {
+                        Expr::Var(w) => {
+                            w.varno == v.varno
+                                && w.varlevelsup == v.varlevelsup
+                                && w.varattno as usize == i + 1
+                        }
+                        Expr::Const(c) => c.value.is_none(),
+                        _ => false,
+                    }) =>
+            {
+                let v = Var {
+                    varattno: 0,
+                    vartype: r.row_typeid,
+                    ..v.clone()
+                };
+                self.variable(&v, false);
+            }
             Expr::Row(r) => {
                 self.buf.push_str("ROW(");
                 self.list(&r.args);
